@@ -168,3 +168,10 @@ name_id!(
     "practice id",
     "A promoted R&D result, unique within its tenant."
 );
+name_id!(
+    ProcedureId,
+    "procedure id",
+    "A named procedure within a tenant."
+);
+name_id!(RunId, "run id", "A run, unique within its tenant.");
+name_id!(StepId, "step id", "A stable step within a procedure.");

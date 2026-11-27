@@ -628,6 +628,7 @@ mod tests {
             tenant,
             actor: actor.clone(),
             role: Role::Staff,
+            run: None,
         };
         let profile = Command::DeclareMachineProfile {
             content: serde_json::from_value(json!({

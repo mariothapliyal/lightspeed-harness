@@ -32,6 +32,7 @@ fn hub(root: &Path) -> Hub {
         tenant: tenant("shop"),
         actor: actor("shop-staff"),
         role: Role::Staff,
+        run: None,
     };
     let hub = Hub::open(root)
         .with_geometry(Box::new(LocalGeometryWorker))
@@ -237,6 +238,7 @@ fn outside_agent_finds_a_blocker_revises_the_part_and_receives_a_changed_quote()
             tenant: tenant("buyer"),
             actor: actor("reviewer"),
             role: Role::Staff,
+            run: None,
         };
         assert!(
             hub.execute(
