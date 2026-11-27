@@ -412,7 +412,13 @@ fn solve_two(
         return Err(SolveError::UnreachableOrientation);
     }
     let x = x.clamp(-radius, radius);
-    let y = ((radius - x.abs()) * (radius + x.abs())).sqrt();
+    // Snap projection roundoff before the square root amplifies it.
+    let tangent_eps = (8.0 * f64::EPSILON / sine).min(ORIENTATION_EPS);
+    let (x, y) = if radius - x.abs() <= tangent_eps {
+        (radius.copysign(x), 0.0)
+    } else {
+        (x, ((radius - x.abs()) * (radius + x.abs())).sqrt())
+    };
     let mut branches = Vec::new();
     for (branch, height) in [(Branch::Positive, y), (Branch::Negative, -y)] {
         if y == 0.0 && branch == Branch::Negative {

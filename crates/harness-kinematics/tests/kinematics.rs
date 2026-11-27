@@ -283,6 +283,42 @@ fn singularity_resolves_free_angle_and_flags_nearby_targets() {
 }
 
 #[test]
+fn tangent_orientation_at_rotary_limits_has_one_solution() {
+    let mut profile = profile(&[Side::Head, Side::Head]);
+    profile.rotary[0].direction = Z;
+    profile.rotary[0].travel_deg = Travel {
+        min: -2.0,
+        max: 8.0,
+    };
+    profile.rotary[1].direction = Y;
+    profile.rotary[1].travel_deg = Travel {
+        min: 0.0,
+        max: 10.0,
+    };
+    profile.tool_axis = Vec3(0.0, 0.8, 0.6);
+    let machine = Machine::new(profile).unwrap();
+    let tool = tool();
+    let start = JointPose {
+        linear_mm: [1.0, 2.0, 3.0],
+        rotary_deg: vec![8.0, 0.0],
+    };
+    let target = machine.forward(&start, &tool).unwrap();
+    let inverse = machine
+        .inverse(target, &tool, InverseOptions::default())
+        .unwrap();
+    assert_eq!(inverse.solutions.len(), 1, "{inverse:?}");
+    assert!(inverse.rejected.is_empty());
+    assert!(inverse.singular);
+    let pose = &inverse.solutions[0].pose;
+    for (actual, expected) in pose.rotary_deg.iter().zip(start.rotary_deg) {
+        assert!((actual - expected).abs() < 1e-9);
+    }
+    let actual = machine.forward(pose, &tool).unwrap();
+    assert_vec(actual.tip_mm, target.tip_mm);
+    assert_vec(actual.axis, target.axis);
+}
+
+#[test]
 fn inverse_keeps_windings_and_distinguishes_branches() {
     let machine = Machine::new(profile(&[Side::Head, Side::Head])).unwrap();
     let tool = tool();
