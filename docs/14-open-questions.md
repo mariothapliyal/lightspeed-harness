@@ -14,7 +14,7 @@ Items that need Mario's decision, outside advice or more evidence. Nothing here 
 |---|---|---|
 | 1 | Core language: Rust for the hub and gates with Python for agents, or Python throughout? | Sets hiring, speed of first build and how hard the safety boundary is |
 | 2 | Does the harness move ahead of scheduling and job costing in the Lightspeed OS build order, or run beside them? | The stated order is quoting, scheduling, job costing |
-| 3 | Who are the customers the customer-agent surface is for? | Not guessed here; shapes identity, mandates and limits |
+| 3 | What default mandates and limits apply to a new account, given the harness serves everyone from hobbyists to industry professionals? | Sets how much an agent may commit without a person confirming |
 | 4 | Is a name wanted for the harness? | This section uses a plain description |
 | 5 | Which jobs, if any, may ever be released without a person's review? | Sets the top autonomy level |
 | 6 | Should any part of it be open-sourced (for example the benchmark or adapter contract)? | Affects licences chosen and outside trust |

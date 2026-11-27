@@ -23,7 +23,7 @@ Every link is a hash reference, so any finished part can be traced back to the r
 3. Refuse instead of guessing.
 4. The checker does not trust what it checks.
 5. Machines are declared, never assumed.
-6. Customer agents are first-class: same commands, narrower permissions.
+6. Customer agents are first-class and the harness is customer-agnostic, from hobbyists to industry professionals: same commands, narrower permissions.
 7. Models, engines and machines are swappable; data and memory are ours and our customers'.
 8. Every failure becomes a permanent test, rule or tool fix.
 

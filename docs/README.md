@@ -55,4 +55,4 @@ Not verified: any behaviour of a closed product, any vendor benchmark, any real 
 
 ## Rules these documents follow
 
-It names no customer segments, contains no costings, and shares only links that were opened.
+It is customer-agnostic, contains no costings, and shares only links that were opened.

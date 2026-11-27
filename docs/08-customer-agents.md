@@ -10,7 +10,24 @@ last_updated_utc: "2026-11-27"
 
 Customers' AI agents must be able to use the harness natively: upload a part, ask what is wrong with it, try changes, get prices and lead times, and place an order. They use the same commands as our own agents, with narrower permissions.
 
-This page names no customer types. Who the customers are is for Mario to define.
+## Customer-agnostic by design
+
+The harness serves anyone from a hobbyist to an industry professional through one set of contracts. It does not have a separate product per kind of customer.
+
+What differs between callers is data and policy, never code paths:
+
+| Varies by account | Examples |
+|---|---|
+| Requirements supplied | A sketch and a few dimensions, or a STEP file with full tolerances and inspection needs |
+| Evidence requested | A finished part, or a part with inspection records and full traceability |
+| Mandates and limits | Confirm every order by hand, or pre-agreed spending limits for an agent |
+| Guidance depth | Plain-language explanations and suggested defaults to confirm, or terse machine-readable findings |
+| Commercial terms | Set by the quoting system, outside the harness |
+
+Two rules keep this honest:
+
+1. **The safety and quality gates are the same for everyone.** A one-off part gets the same verification and release checks as a production order.
+2. **Missing information is asked for, not assumed.** A caller who gives little detail gets clear questions and proposed defaults to confirm. The harness does not guess on their behalf.
 
 ## Prior art
 

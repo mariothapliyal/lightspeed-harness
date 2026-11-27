@@ -11,7 +11,7 @@ last_updated_utc: "2026-11-27"
 One harness that takes a part from intent to an inspected, delivered component, used by three kinds of caller on equal terms:
 
 1. Lightspeed's own engineers and their agents, for in-house component R&D.
-2. Customers' agents, for ordering and optimising CNC parts.
+2. Customers' agents, for ordering and optimising CNC parts. The harness is customer-agnostic: the same contracts serve anyone from a hobbyist to an industry professional.
 3. Lightspeed OS itself, for quoting, scheduling and costing.
 
 It must not depend on any one AI model, CAD program, CAM engine or machine.
@@ -36,7 +36,7 @@ Each principle names the evidence it came from.
 | 6 | **One set of typed commands behind every surface.** | SolidCraft "everything is a command" |
 | 7 | **Machines are declared, never assumed.** | camlib machine definitions, MHS |
 | 8 | **Real, simulated, provisional and inferred facts stay labelled.** | Quoting-engine claim model |
-| 9 | **Customer agents are first-class.** Same commands, narrower permissions. | Mario's instruction |
+| 9 | **Customer agents are first-class, and the harness is customer-agnostic.** Same commands, narrower permissions, for a hobbyist or an industry professional alike. | Mario's instruction |
 | 10 | **Memory and data belong to us and our customers, not to a model vendor.** | Harrison Chase article |
 | 11 | **Every failure becomes a permanent test, rule or tool fix.** | Addy Osmani's ratchet |
 | 12 | **Say what is not proven.** Each release states its limits. | camlib "what is proven and what is not", Draftwright findings |
