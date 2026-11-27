@@ -271,7 +271,7 @@ impl Hub {
 
     fn run(&self, context: &Context, command: Command) -> Result<ToolResult> {
         let mut states = self.lock()?;
-        let _writer = self.log.lock_tenant(&context.tenant)?;
+        let writer = self.log.lock_tenant(&context.tenant)?;
         let state = self.loaded(&mut states, &context.tenant)?;
         let base_seq = state.seq;
         let plan = self.plan(context, state, command)?;
@@ -298,8 +298,8 @@ impl Hub {
             }
         }
         let mut result = plan.result;
-        let appended = self.log.append_all(
-            &context.tenant,
+        let appended = self.log.append_all_locked(
+            &writer,
             &context.actor,
             self.clock.now_ms(),
             Some(base_seq),

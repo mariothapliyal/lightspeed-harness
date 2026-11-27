@@ -92,6 +92,18 @@ struct Head {
     digest: Digest,
 }
 
+/// A tenant's cross-process write lock, released when dropped.
+pub struct TenantLock {
+    tenant: TenantId,
+    _file: fs::File,
+}
+
+fn parse_seq(bytes: &[u8]) -> Option<u64> {
+    serde_json::from_slice::<Head>(bytes)
+        .ok()
+        .map(|head| head.seq)
+}
+
 /// Stores each tenant's log as one JSON object per line in `<root>/<tenant>/events.jsonl`.
 ///
 /// `<root>/<tenant>/events.head` records the newest entry, so a log that has
@@ -133,10 +145,10 @@ impl FsEventLog {
         self.root.join(tenant.as_str()).join("events.head")
     }
 
-    /// Takes the tenant's cross-process write lock, held until the returned file is dropped.
+    /// Takes the tenant's cross-process write lock, held until the returned guard is dropped.
     /// Commands hold it from reading the state they are checked against until their
     /// entries are committed, so two processes never plan against the same history.
-    pub fn lock_tenant(&self, tenant: &TenantId) -> Result<fs::File> {
+    pub fn lock_tenant(&self, tenant: &TenantId) -> Result<TenantLock> {
         let dir = self.root.join(tenant.as_str());
         fs::create_dir_all(&dir)?;
         let file = OpenOptions::new()
@@ -145,7 +157,10 @@ impl FsEventLog {
             .write(true)
             .open(dir.join("events.lock"))?;
         file.lock()?;
-        Ok(file)
+        Ok(TenantLock {
+            tenant: tenant.clone(),
+            _file: file,
+        })
     }
 
     fn write_head(&self, tenant: &TenantId, head: &Head) -> Result<()> {
@@ -182,33 +197,41 @@ impl FsEventLog {
     }
 
     /// Checks that the log still reaches the newest entry that was recorded.
-    fn check_head(&self, tenant: &TenantId, events: &[Event]) -> Result<()> {
+    /// The head record's bytes, or `None` when there is no head yet.
+    fn head_bytes(&self, tenant: &TenantId) -> Result<Option<Vec<u8>>> {
         let file = match fs::File::open(self.head_path(tenant)) {
             Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                if events.is_empty() {
-                    return Ok(());
-                }
-                return Err(Error::DamagedLog {
-                    seq: events.len() as u64,
-                    reason: "the record of the newest entry is missing".into(),
-                });
-            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
+        };
+        let mut bytes = Vec::new();
+        file.take(MAX_HEAD_BYTES.saturating_add(1))
+            .read_to_end(&mut bytes)?;
+        Ok(Some(bytes))
+    }
+
+    /// Checks the entries against the head record read at the start of the same read,
+    /// so a writer committing meanwhile cannot make a sound log look damaged.
+    fn check_head(&self, events: &[Event], head: Option<&[u8]>) -> Result<()> {
+        let Some(bytes) = head else {
+            if events.is_empty() {
+                return Ok(());
+            }
+            return Err(Error::DamagedLog {
+                seq: events.len() as u64,
+                reason: "the record of the newest entry is missing".into(),
+            });
         };
         let damaged = |reason: String| Error::DamagedLog {
             seq: events.len() as u64 + 1,
             reason,
         };
-        let mut bytes = Vec::new();
-        file.take(MAX_HEAD_BYTES.saturating_add(1))
-            .read_to_end(&mut bytes)?;
         if bytes.len() as u64 > MAX_HEAD_BYTES {
             return Err(damaged(
                 "the record of the newest entry exceeds maximum size".into(),
             ));
         }
-        let head: Head = serde_json::from_slice(&bytes).map_err(|error| {
+        let head: Head = serde_json::from_slice(bytes).map_err(|error| {
             damaged(format!(
                 "the record of the newest entry is unreadable: {error}"
             ))
@@ -234,12 +257,7 @@ impl FsEventLog {
     /// The sequence number the head record commits, if there is a readable one.
     /// The newest committed entry's number, if the head record can be read.
     pub fn committed_seq(&self, tenant: &TenantId) -> Option<u64> {
-        let file = fs::File::open(self.head_path(tenant)).ok()?;
-        let mut bytes = Vec::new();
-        file.take(MAX_HEAD_BYTES).read_to_end(&mut bytes).ok()?;
-        serde_json::from_slice::<Head>(&bytes)
-            .ok()
-            .map(|head| head.seq)
+        parse_seq(&self.head_bytes(tenant).ok()??)
     }
 
     /// Reads and verifies the whole log for a tenant.
@@ -250,15 +268,17 @@ impl FsEventLog {
     /// Reads the entries the head record commits, and the log's length up to them.
     /// Anything after them was being written when the writer stopped, so it never happened.
     fn read_committed(&self, tenant: &TenantId) -> Result<(Vec<Event>, u64)> {
+        // The head is read once, before the log: the log only grows past what it commits.
+        let head = self.head_bytes(tenant)?;
         let file = match fs::File::open(self.path(tenant)) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                self.check_head(tenant, &[])?;
+                self.check_head(&[], head.as_deref())?;
                 return Ok((Vec::new(), 0));
             }
             Err(error) => return Err(error.into()),
         };
-        let committed = self.committed_seq(tenant).unwrap_or(u64::MAX);
+        let committed = head.as_deref().and_then(parse_seq).unwrap_or(u64::MAX);
         let mut reader = BufReader::new(file);
         let mut events = Vec::new();
         let mut prev = Digest::zero();
@@ -311,7 +331,7 @@ impl FsEventLog {
             prev = event.digest.clone();
             events.push(event);
         }
-        self.check_head(tenant, &events)?;
+        self.check_head(&events, head.as_deref())?;
         Ok((events, total_bytes))
     }
 
@@ -339,6 +359,20 @@ impl FsEventLog {
         base_seq: Option<u64>,
         kinds: Vec<EventKind>,
     ) -> Result<Vec<Event>> {
+        let lock = self.lock_tenant(tenant)?;
+        self.append_all_locked(&lock, actor, at_ms, base_seq, kinds)
+    }
+
+    /// `append_all` for a caller that already holds the tenant's lock.
+    pub fn append_all_locked(
+        &self,
+        lock: &TenantLock,
+        actor: &ActorId,
+        at_ms: u64,
+        base_seq: Option<u64>,
+        kinds: Vec<EventKind>,
+    ) -> Result<Vec<Event>> {
+        let tenant = &lock.tenant;
         let mut heads = self
             .heads
             .lock()
@@ -617,6 +651,51 @@ mod tests {
         assert_eq!(
             FsEventLog::new(dir.path()).read(&tenant()).unwrap().len(),
             5
+        );
+    }
+
+    #[test]
+    fn a_direct_append_waits_for_the_tenants_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = log_with_three(dir.path());
+        let held = log.lock_tenant(&tenant()).unwrap();
+        let root = dir.path().to_path_buf();
+        let writer = std::thread::spawn(move || {
+            let actor = ActorId::parse("library").unwrap();
+            FsEventLog::new(root).append(&tenant(), &actor, 9, part_created("d"))
+        });
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(!writer.is_finished());
+        assert_eq!(log.read(&tenant()).unwrap().len(), 3);
+        drop(held);
+        assert_eq!(writer.join().unwrap().unwrap().body.seq, 4);
+    }
+
+    #[test]
+    fn a_read_during_commits_never_reports_damage() {
+        let dir = tempfile::tempdir().unwrap();
+        log_with_three(dir.path());
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let log = FsEventLog::new(dir.path());
+                let actor = ActorId::parse("mario").unwrap();
+                for index in 0..300 {
+                    log.append(&tenant(), &actor, index, part_created(&format!("p{index}")))
+                        .unwrap();
+                }
+                done.store(true, std::sync::atomic::Ordering::Relaxed);
+            });
+            let reader = FsEventLog::new(dir.path());
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Err(error) = reader.read(&tenant()) {
+                    panic!("read during commits failed: {error}");
+                }
+            }
+        });
+        assert_eq!(
+            FsEventLog::new(dir.path()).read(&tenant()).unwrap().len(),
+            303
         );
     }
 
