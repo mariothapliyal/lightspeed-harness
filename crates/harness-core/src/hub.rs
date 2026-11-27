@@ -12,6 +12,7 @@ use crate::artifact::{ArtifactStore, FsArtifactStore};
 use crate::error::{Error, Result};
 use crate::event::{EventKind, FsEventLog};
 use crate::ids::{ActorId, Digest, PartId, TenantId};
+use crate::research::ResearchCommand;
 use crate::result::ToolResult;
 use crate::revision::RevisionContent;
 use crate::state::TenantState;
@@ -41,6 +42,8 @@ pub enum Command {
         material: Option<String>,
         quantity: Option<u32>,
     },
+    /// A command of the R&D harness.
+    Research(ResearchCommand),
 }
 
 pub trait Clock: Send + Sync {
@@ -206,12 +209,22 @@ impl Hub {
                 result.artifacts = content.artifacts.values().cloned().collect();
                 (EventKind::RevisionCreated { revision, content }, result)
             }
+            Command::Research(command) => {
+                let (record, result) = state.research.plan(command)?;
+                (EventKind::Research { record }, result)
+            }
         };
         TenantState::check_limits(&kind)?;
         state.check(&kind)?;
         if let EventKind::RevisionCreated { content, .. } = &kind {
             // A revision may only name files that can still be read intact.
             for artifact in content.artifacts.values() {
+                self.artifacts.verify(&context.tenant, artifact)?;
+            }
+        }
+        if let EventKind::Research { record } = &kind {
+            // Evidence must still be readable intact when a trial relies on it.
+            for artifact in record.evidence() {
                 self.artifacts.verify(&context.tenant, artifact)?;
             }
         }
@@ -233,7 +246,8 @@ impl Hub {
     }
 }
 
-fn refusal(error: &Error) -> ToolResult {
+/// The standard result for a command that was refused.
+pub fn refusal(error: &Error) -> ToolResult {
     let hint = match error {
         Error::Invalid { .. } => "Correct the input and send the command again. Nothing was changed.",
         Error::NotFound { .. } => {

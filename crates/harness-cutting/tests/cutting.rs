@@ -1,0 +1,451 @@
+#![allow(clippy::unwrap_used, clippy::panic)]
+
+use harness_cutting::{
+    chip_load_mm, cutting_power_kw, feed_per_tooth_for_chip_thickness_mm, feed_rate_mm_min,
+    material_removal_rate_cm3_min, max_chip_thickness_mm, mean_chip_thickness_mm,
+    mean_tangential_force_n, peak_tangential_force_n, second_moment_of_area_mm4, spindle_speed_rpm,
+    spindle_torque_n_m, surface_speed_m_min, tip_deflection_mm, CutMetrics, CuttingError,
+    MillingCut, SpecificCuttingForce, ToolSection, MAX_INPUT, MIN_INPUT,
+};
+
+fn close(actual: f64, expected: f64) {
+    let tolerance = 1e-9 * expected.abs().max(1.0);
+    if (actual - expected).abs() > tolerance {
+        panic!("expected {expected}, got {actual}");
+    }
+}
+
+#[test]
+fn surface_speed_and_spindle_speed_are_inverses() {
+    // pi * 10 mm * 10 000 rev/min = 314 159.27 mm/min
+    close(
+        surface_speed_m_min(10.0, 10_000.0).unwrap(),
+        314.159_265_358_979_3,
+    );
+    close(
+        spindle_speed_rpm(314.159_265_358_979_3, 10.0).unwrap(),
+        10_000.0,
+    );
+    close(
+        spindle_speed_rpm(100.0, 6.0).unwrap(),
+        5_305.164_769_729_845,
+    );
+}
+
+#[test]
+fn chip_load_and_feed_rate_are_inverses() {
+    close(chip_load_mm(1_500.0, 3, 10_000.0).unwrap(), 0.05);
+    close(feed_rate_mm_min(0.05, 3, 10_000.0).unwrap(), 1_500.0);
+}
+
+#[test]
+fn chip_thins_below_half_diameter_engagement() {
+    // ae/D = 0.1: 2 * sqrt(0.1 * 0.9) = 0.6
+    close(max_chip_thickness_mm(0.05, 10.0, 1.0).unwrap(), 0.03);
+    close(max_chip_thickness_mm(0.05, 10.0, 5.0).unwrap(), 0.05);
+    close(max_chip_thickness_mm(0.05, 10.0, 10.0).unwrap(), 0.05);
+    close(
+        feed_per_tooth_for_chip_thickness_mm(0.03, 10.0, 1.0).unwrap(),
+        0.05,
+    );
+    assert_eq!(
+        max_chip_thickness_mm(0.05, 10.0, 10.1),
+        Err(CuttingError::RadialExceedsDiameter)
+    );
+}
+
+#[test]
+fn mean_chip_thickness_is_below_the_maximum() {
+    // ae/D = 0.1: 0.05 * 0.2 / acos(0.8)
+    close(
+        mean_chip_thickness_mm(0.05, 10.0, 1.0).unwrap(),
+        0.015_539_988_763_581_697,
+    );
+    // Slotting: 0.05 * 2 / pi
+    close(
+        mean_chip_thickness_mm(0.05, 10.0, 10.0).unwrap(),
+        0.031_830_988_618_379_07,
+    );
+    assert_eq!(
+        mean_chip_thickness_mm(0.05, 10.0, 10.1),
+        Err(CuttingError::RadialExceedsDiameter)
+    );
+}
+
+#[test]
+fn handbook_cutting_force_is_corrected_to_the_chip_thickness() {
+    // 800 * 0.02^-0.25 = 800 * 2.659
+    let thin = SpecificCuttingForce::kienzle(800.0, 0.25, 0.02).unwrap();
+    close(thin.n_mm2(), 2_127.318_358_777_995_4);
+    // kc1.1 is the value at 1 mm, and a zero exponent means no correction.
+    close(
+        SpecificCuttingForce::kienzle(800.0, 0.25, 1.0)
+            .unwrap()
+            .n_mm2(),
+        800.0,
+    );
+    close(
+        SpecificCuttingForce::kienzle(800.0, 0.0, 0.02)
+            .unwrap()
+            .n_mm2(),
+        800.0,
+    );
+    for bad in [-0.1, 1.0, f64::NAN] {
+        assert_eq!(
+            SpecificCuttingForce::kienzle(800.0, bad, 0.02),
+            Err(CuttingError::KienzleExponent)
+        );
+    }
+    assert_eq!(
+        SpecificCuttingForce::at_cut_chip_thickness(0.0),
+        Err(CuttingError::NotPositive("specific cutting force"))
+    );
+
+    // The corrected value raises power by the same 2.659.
+    let handbook = SpecificCuttingForce::at_cut_chip_thickness(800.0).unwrap();
+    close(
+        cutting_power_kw(15.0, thin).unwrap() / cutting_power_kw(15.0, handbook).unwrap(),
+        2.659_147_948_472_494_2,
+    );
+}
+
+#[test]
+fn removal_rate_power_force_and_torque() {
+    // 1 mm * 10 mm * 1500 mm/min = 15 000 mm^3/min
+    let rate = material_removal_rate_cm3_min(1.0, 10.0, 1_500.0).unwrap();
+    close(rate, 15.0);
+    // 250 mm^3/s * 800 N/mm^2 = 200 W
+    let kc = SpecificCuttingForce::at_cut_chip_thickness(800.0).unwrap();
+    let power = cutting_power_kw(rate, kc).unwrap();
+    close(power, 0.2);
+    // 200 W / (314.159 m/min / 60) = 38.197 N
+    let speed = surface_speed_m_min(10.0, 10_000.0).unwrap();
+    let mean = mean_tangential_force_n(power, speed).unwrap();
+    close(mean, 38.197_186_342_054_88);
+    // 38.197 N * 5 mm = 0.191 N.m, the same as 200 W / (10 000 rev/min in rad/s)
+    let torque = spindle_torque_n_m(mean, 10.0).unwrap();
+    close(torque, 0.190_985_931_710_274_4);
+    close(
+        torque,
+        200.0 / (10_000.0 * 2.0 * std::f64::consts::PI / 60.0),
+    );
+}
+
+#[test]
+fn peak_force_is_several_times_the_revolution_average() {
+    // Same cut: 800 N/mm^2 * 10 mm * 0.03 mm = 240 N against a 38.2 N mean.
+    let kc = SpecificCuttingForce::at_cut_chip_thickness(800.0).unwrap();
+    let h_max = max_chip_thickness_mm(0.05, 10.0, 1.0).unwrap();
+    let peak = peak_tangential_force_n(kc, 10.0, h_max).unwrap();
+    close(peak, 240.0);
+    let mean = mean_tangential_force_n(0.2, surface_speed_m_min(10.0, 10_000.0).unwrap()).unwrap();
+    assert!(peak > 6.0 * mean);
+}
+
+#[test]
+fn cut_metrics_match_the_single_functions_and_round_trip_as_json() {
+    let cut = MillingCut {
+        tool_diameter_mm: 10.0,
+        flutes: 3,
+        spindle_rpm: 10_000.0,
+        feed_mm_min: 1_500.0,
+        radial_engagement_mm: 1.0,
+        axial_depth_mm: 10.0,
+    };
+    let metrics = cut.metrics().unwrap();
+    close(metrics.surface_speed_m_min, 314.159_265_358_979_3);
+    close(metrics.chip_load_mm, 0.05);
+    close(metrics.max_chip_thickness_mm, 0.03);
+    close(metrics.mean_chip_thickness_mm, 0.015_539_988_763_581_697);
+    close(metrics.material_removal_rate_cm3_min, 15.0);
+
+    let json = serde_json::to_string(&cut).unwrap();
+    assert_eq!(serde_json::from_str::<MillingCut>(&json).unwrap(), cut);
+    let json = serde_json::to_string(&metrics).unwrap();
+    // serde_json's default float parser may be one ulp off.
+    let read: CutMetrics = serde_json::from_str(&json).unwrap();
+    close(read.surface_speed_m_min, metrics.surface_speed_m_min);
+    close(read.chip_load_mm, metrics.chip_load_mm);
+    close(read.max_chip_thickness_mm, metrics.max_chip_thickness_mm);
+    close(read.mean_chip_thickness_mm, metrics.mean_chip_thickness_mm);
+    close(
+        read.material_removal_rate_cm3_min,
+        metrics.material_removal_rate_cm3_min,
+    );
+
+    let no_flutes = MillingCut { flutes: 0, ..cut };
+    assert_eq!(no_flutes.metrics(), Err(CuttingError::NoFlutes));
+}
+
+#[test]
+fn uniform_tool_deflects_as_a_plain_cantilever() {
+    // I = pi * 10^4 / 64 = 490.874 mm^4
+    close(
+        second_moment_of_area_mm4(10.0).unwrap(),
+        490.873_852_123_405_2,
+    );
+    // F L^3 / (3 E I) = 100 * 30^3 / (3 * 600 000 * 490.874)
+    let whole = [ToolSection {
+        length_mm: 30.0,
+        diameter_mm: 10.0,
+    }];
+    let deflection = tip_deflection_mm(100.0, 600.0, &whole).unwrap();
+    close(deflection, 0.003_055_775_206_611_57);
+
+    let split = [
+        ToolSection {
+            length_mm: 12.0,
+            diameter_mm: 10.0,
+        },
+        ToolSection {
+            length_mm: 18.0,
+            diameter_mm: 10.0,
+        },
+    ];
+    close(tip_deflection_mm(100.0, 600.0, &split).unwrap(), deflection);
+}
+
+#[test]
+fn stepped_tool_matches_the_closed_form() {
+    // Tip section 10 mm long at 8 mm, then 20 mm at 10 mm, 100 N, 600 GPa:
+    // F / (3 E) * (10^3 / I8 + (30^3 - 10^3) / I10)
+    let sections = [
+        ToolSection {
+            length_mm: 10.0,
+            diameter_mm: 8.0,
+        },
+        ToolSection {
+            length_mm: 20.0,
+            diameter_mm: 10.0,
+        },
+    ];
+    let i8 = std::f64::consts::PI * 4096.0 / 64.0;
+    let i10 = std::f64::consts::PI * 10_000.0 / 64.0;
+    let expected = 100.0 / (3.0 * 600_000.0) * (1_000.0 / i8 + 26_000.0 / i10);
+    let stepped = tip_deflection_mm(100.0, 600.0, &sections).unwrap();
+    close(stepped, expected);
+
+    let uniform = [ToolSection {
+        length_mm: 30.0,
+        diameter_mm: 10.0,
+    }];
+    assert!(stepped > tip_deflection_mm(100.0, 600.0, &uniform).unwrap());
+}
+
+#[test]
+fn deflection_scales_with_force_and_the_cube_of_stickout() {
+    let at = |force: f64, length_mm: f64| {
+        tip_deflection_mm(
+            force,
+            600.0,
+            &[ToolSection {
+                length_mm,
+                diameter_mm: 10.0,
+            }],
+        )
+        .unwrap()
+    };
+    close(at(200.0, 30.0), 2.0 * at(100.0, 30.0));
+    close(at(100.0, 60.0), 8.0 * at(100.0, 30.0));
+}
+
+#[test]
+fn bad_input_is_refused() {
+    for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        assert_eq!(
+            surface_speed_m_min(bad, 1_000.0),
+            Err(CuttingError::NotPositive("tool diameter"))
+        );
+        assert_eq!(
+            chip_load_mm(100.0, 2, bad),
+            Err(CuttingError::NotPositive("spindle speed"))
+        );
+        assert_eq!(
+            material_removal_rate_cm3_min(1.0, bad, 100.0),
+            Err(CuttingError::NotPositive("axial depth"))
+        );
+        assert_eq!(
+            tip_deflection_mm(
+                10.0,
+                600.0,
+                &[ToolSection {
+                    length_mm: bad,
+                    diameter_mm: 10.0
+                }]
+            ),
+            Err(CuttingError::NotPositive("section length"))
+        );
+    }
+    assert_eq!(chip_load_mm(100.0, 0, 1_000.0), Err(CuttingError::NoFlutes));
+    assert_eq!(
+        tip_deflection_mm(10.0, 600.0, &[]),
+        Err(CuttingError::NoSections)
+    );
+    assert_eq!(
+        CuttingError::NotPositive("force").to_string(),
+        "force must be finite and greater than zero"
+    );
+}
+
+fn usable(result: Result<f64, CuttingError>) {
+    let value = result.unwrap();
+    if !value.is_finite() || value <= 0.0 {
+        panic!("expected a finite value above zero, got {value}");
+    }
+}
+
+#[test]
+fn inputs_outside_the_declared_range_are_refused_not_miscomputed() {
+    // Each of these once gave a false overflow or a silent 0.0.
+    assert_eq!(
+        surface_speed_m_min(1e308, 1.0),
+        Err(CuttingError::OutOfRange("tool diameter"))
+    );
+    assert_eq!(
+        chip_load_mm(1e308, 2, 1e308),
+        Err(CuttingError::OutOfRange("feed rate"))
+    );
+    assert_eq!(
+        feed_rate_mm_min(f64::MAX, 4, 10.0),
+        Err(CuttingError::OutOfRange("chip load"))
+    );
+    assert_eq!(
+        material_removal_rate_cm3_min(1e-200, 1e-200, 1e300),
+        Err(CuttingError::OutOfRange("radial engagement"))
+    );
+    assert_eq!(
+        max_chip_thickness_mm(0.25, 1e200, 1e-200),
+        Err(CuttingError::OutOfRange("tool diameter"))
+    );
+    assert_eq!(
+        feed_per_tooth_for_chip_thickness_mm(f64::MAX, 10.0, 1.0),
+        Err(CuttingError::OutOfRange("chip thickness"))
+    );
+    assert_eq!(
+        second_moment_of_area_mm4(1e77),
+        Err(CuttingError::OutOfRange("section diameter"))
+    );
+    let section = |length_mm| ToolSection {
+        length_mm,
+        diameter_mm: 10.0,
+    };
+    assert_eq!(
+        tip_deflection_mm(1e308, 1e306, &[section(1.0)]),
+        Err(CuttingError::OutOfRange("force"))
+    );
+    assert_eq!(
+        tip_deflection_mm(1e-300, 200.0, &[section(1e105)]),
+        Err(CuttingError::OutOfRange("force"))
+    );
+    assert_eq!(
+        surface_speed_m_min(MAX_INPUT * 1.000_001, 1.0),
+        Err(CuttingError::OutOfRange("tool diameter"))
+    );
+    assert_eq!(
+        surface_speed_m_min(MIN_INPUT * 0.999_999, 1.0),
+        Err(CuttingError::OutOfRange("tool diameter"))
+    );
+}
+
+#[test]
+fn every_corner_of_the_input_range_gives_a_usable_result() {
+    let ends = [MIN_INPUT, MAX_INPUT];
+    for a in ends {
+        for b in ends {
+            usable(surface_speed_m_min(a, b));
+            usable(spindle_speed_rpm(a, b));
+            usable(cutting_power_kw(
+                a,
+                SpecificCuttingForce::at_cut_chip_thickness(b).unwrap(),
+            ));
+            usable(mean_tangential_force_n(a, b));
+            usable(spindle_torque_n_m(a, b));
+            usable(SpecificCuttingForce::kienzle(a, 0.999, b).map(|kc| kc.n_mm2()));
+            for flutes in [1, u32::MAX] {
+                usable(chip_load_mm(a, flutes, b));
+                usable(feed_rate_mm_min(a, flutes, b));
+            }
+            for c in ends {
+                usable(material_removal_rate_cm3_min(a, b, c));
+                usable(peak_tangential_force_n(
+                    SpecificCuttingForce::at_cut_chip_thickness(a).unwrap(),
+                    b,
+                    c,
+                ));
+                // Radial engagement cannot exceed the diameter.
+                if c <= b {
+                    usable(max_chip_thickness_mm(a, b, c));
+                    usable(mean_chip_thickness_mm(a, b, c));
+                    usable(feed_per_tooth_for_chip_thickness_mm(a, b, c));
+                }
+                for d in ends {
+                    let section = ToolSection {
+                        length_mm: c,
+                        diameter_mm: d,
+                    };
+                    usable(tip_deflection_mm(a, b, &[section, section]));
+                }
+            }
+        }
+        usable(second_moment_of_area_mm4(a));
+    }
+}
+
+#[test]
+fn a_cut_with_every_field_in_range_is_not_refused_for_its_derived_chip_load() {
+    let cut = MillingCut {
+        tool_diameter_mm: 10.0,
+        flutes: 1,
+        spindle_rpm: 10.0,
+        feed_mm_min: MIN_INPUT,
+        radial_engagement_mm: 1.0,
+        axial_depth_mm: 1.0,
+    };
+    // 1e-9 / 10 = 1e-10 mm, below the input range.
+    let metrics = cut.metrics().unwrap();
+    close(metrics.chip_load_mm / 1e-10, 1.0);
+    close(metrics.max_chip_thickness_mm / 6e-11, 1.0);
+    close(metrics.mean_chip_thickness_mm / 1e-10, 0.2 / 0.8_f64.acos());
+
+    let fast = MillingCut {
+        feed_mm_min: MAX_INPUT,
+        spindle_rpm: MIN_INPUT,
+        ..cut
+    };
+    // 1e9 / 1e-9 = 1e18 mm, above the input range.
+    close(fast.metrics().unwrap().max_chip_thickness_mm / 6e17, 1.0);
+}
+
+#[test]
+fn a_short_thin_section_behind_a_long_stiff_one_still_bends() {
+    let tip = ToolSection {
+        length_mm: MAX_INPUT,
+        diameter_mm: MAX_INPUT,
+    };
+    let holder_end = ToolSection {
+        length_mm: MIN_INPUT,
+        diameter_mm: MIN_INPUT,
+    };
+    // The thin section adds F / (3E) * 3 * near^2 * length / I
+    // = 1e-9 / 3e12 * 3e9 / (pi * 1e-36 / 64) = 2.037e25 mm.
+    let both = tip_deflection_mm(MIN_INPUT, MAX_INPUT, &[tip, holder_end]).unwrap();
+    close(both / 2.037_183_271_576_26e25, 1.0);
+    let alone = tip_deflection_mm(MIN_INPUT, MAX_INPUT, &[tip]).unwrap();
+    close(alone / 6.790_610_905_254_201e-30, 1.0);
+}
+
+#[test]
+fn mean_chip_thickness_is_accurate_at_both_ends_of_engagement() {
+    // Just under full slotting: 2r / acos(1 - 2r) stays at 2 / pi.
+    let near_slot = mean_chip_thickness_mm(1.0, 1.0, 1.0_f64.next_down()).unwrap();
+    assert!((near_slot - 0.636_619_776_637_949_9).abs() < 1e-12);
+    // Tiny engagement: 2r / (2 * sqrt(r)) = sqrt(r) = 1e-9.
+    close(
+        mean_chip_thickness_mm(1.0, MAX_INPUT, MIN_INPUT).unwrap() / 1e-9,
+        1.0,
+    );
+    // The two forms of the angle agree where they meet.
+    let below = mean_chip_thickness_mm(1.0, 4.0, 1.0_f64.next_down()).unwrap();
+    let at = mean_chip_thickness_mm(1.0, 4.0, 1.0).unwrap();
+    assert!((below - at).abs() < 1e-12);
+}
