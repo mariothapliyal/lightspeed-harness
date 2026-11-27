@@ -4,6 +4,7 @@ mod interval;
 mod kinematic;
 mod volume;
 
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use self::interval::{norm, Interval as I, Vector};
@@ -24,7 +25,7 @@ pub enum Material {
     Certain,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct VolumeBounds {
     /// Lower bound on the remaining stock volume (Certain cells only).
     pub certain_mm3: f64,
@@ -33,7 +34,8 @@ pub struct VolumeBounds {
 }
 
 /// The axial interval from a round bar's reference point, and its radius.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CylinderExtent {
     pub min_axial_mm: f64,
     pub max_axial_mm: f64,

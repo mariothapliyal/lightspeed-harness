@@ -68,7 +68,7 @@ The design rests on a review of 18 public code bases read at pinned commits, the
 | camlib's Rust test suite passes (513 passed, 5 ignored) | Any vendor benchmark figure |
 | The quoting engine's test suite passes (340 tests) | Anything on a real machine, controller or live model |
 | Phase 0 behaves as its 21 tests state: hashes, replay from the log, refusals, tenant separation, damage detection | Phase 0 under concurrent writers, power loss or large files |
-| The R&D harness decides verdicts as its tests state: only a clear, evidenced win over the baseline can be promoted | Any experiment on a real machine, simulator or live model |
+| The R&D harness computes verdicts and records simulated stock trials with hub-stored evidence | Any experiment on a real machine, external simulator or live model |
 
 ## What is built
 

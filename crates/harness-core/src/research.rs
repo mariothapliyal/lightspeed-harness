@@ -19,6 +19,8 @@ use crate::ids::{ActorId, Digest, ExperimentId, PracticeId};
 use crate::result::ToolResult;
 use crate::state::ArtifactInfo;
 
+pub mod stock_model;
+
 /// Names the rule used to reach a verdict, so old conclusions stay readable
 /// when the rule changes.
 pub const VERDICT_RULE: &str = "mean-threshold-2se/1";
