@@ -378,6 +378,9 @@ impl Hub {
             }
             Command::AddRequirement { content } => {
                 self.check_source(context, state, &content.source)?;
+                if content.feature.is_some() {
+                    check_measure_stated(&content.requirement)?;
+                }
                 let requirement = content.id()?;
                 let result = ToolResult::success(format!(
                     "Recorded requirement {requirement} on part {}, unconfirmed.",
@@ -396,6 +399,9 @@ impl Hub {
                 requirement,
                 feature,
             } => {
+                if let (Some(_), Some(record)) = (&feature, state.requirements.get(&requirement)) {
+                    check_measure_stated(&record.content.requirement)?;
+                }
                 let result = ToolResult::success(format!(
                     "{} confirmed requirement {requirement}{}.",
                     context.actor,
@@ -838,6 +844,17 @@ impl Hub {
             });
         }
         Ok(plan)
+    }
+}
+
+/// A dimension tied to a feature must say what it measures, or it could never be checked.
+fn check_measure_stated(requirement: &RequirementKind) -> Result<()> {
+    match requirement {
+        RequirementKind::Dimension { measure: None, .. } => Err(Error::invalid(
+            "measure",
+            "a dimension tied to a feature must say whether it is a diameter or a length",
+        )),
+        _ => Ok(()),
     }
 }
 

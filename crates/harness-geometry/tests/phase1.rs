@@ -727,4 +727,36 @@ fn a_depth_is_checked_against_the_hole_length_not_its_diameter() {
         Value::Bool(false),
         "{shallow:#?}"
     );
+    // A size that does not say what it measures cannot be tied to the hole.
+    let unsaid = |feature: Option<String>| {
+        hub.execute(
+            &cx,
+            Command::AddRequirement {
+                content: RequirementContent {
+                    part: part.clone(),
+                    feature,
+                    requirement: RequirementKind::Dimension {
+                        nominal: Length::parse("10 mm").unwrap(),
+                        upper: Length::parse("0.1 mm").unwrap(),
+                        lower: Length::parse("-0.1 mm").unwrap(),
+                        measure: None,
+                    },
+                    source: Source::Stated {
+                        by: cx.actor.clone(),
+                        text: "10 mm ± 0.1 mm".to_owned(),
+                    },
+                },
+            },
+        )
+    };
+    assert!(!unsaid(Some(hole.clone())).ok);
+    let loose = ok(unsaid(None));
+    let tie = hub.execute(
+        &cx,
+        Command::ConfirmRequirement {
+            requirement: digest(&loose, "requirement"),
+            feature: Some(hole.clone()),
+        },
+    );
+    assert!(!tie.ok, "{tie:#?}");
 }
