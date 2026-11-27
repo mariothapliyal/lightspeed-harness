@@ -13,7 +13,7 @@ use serde_json::json;
 
 use crate::artifact::{ArtifactStore, FsArtifactStore};
 use crate::error::{Error, Result};
-use crate::event::{EventKind, FsEventLog};
+use crate::event::{EventKind, FsEventLog, TenantLock};
 use crate::evidence::EvidenceContent;
 use crate::geometry::{GeometryInput, GeometryReport, GeometryWorker};
 use crate::ids::{ActorId, Digest, PartId, TenantId};
@@ -133,16 +133,19 @@ pub enum Command {
 }
 
 impl Command {
+    fn records_shop_bindings(&self) -> bool {
+        matches!(self, Self::CheckDfm { .. } | Self::RequestQuote { .. })
+    }
+
     fn reads_shop(&self) -> bool {
-        matches!(
-            self,
-            Self::CheckDfm { .. }
-                | Self::ProposeOptions { .. }
-                | Self::RequestQuote { .. }
-                | Self::GetQuote { .. }
-                | Self::CompareQuotes { .. }
-                | Self::GetCapabilities
-        )
+        self.records_shop_bindings()
+            || matches!(
+                self,
+                Self::ProposeOptions { .. }
+                    | Self::GetQuote { .. }
+                    | Self::CompareQuotes { .. }
+                    | Self::GetCapabilities
+            )
     }
 }
 
@@ -339,6 +342,11 @@ impl Hub {
     }
 
     fn run(&self, context: &Context, command: Command) -> Result<ToolResult> {
+        if let Some(shop) = &self.shop {
+            if command.records_shop_bindings() && shop != &context.tenant {
+                return self.run_shop_bound(context, shop, command);
+            }
+        }
         let shop = self.shop.as_ref().filter(|_| command.reads_shop());
         let shop_snapshot = shop
             .filter(|shop| *shop != &context.tenant)
@@ -351,11 +359,83 @@ impl Hub {
         let mut cached = Self::lock(&slot)?;
         let state = self.loaded(&mut cached, &context.tenant)?;
         let shop = shop.map(|shop| (shop, shop_snapshot.as_ref().unwrap_or(state)));
-        let base_seq = state.seq;
         let plan = self.plan(context, state, shop, command)?;
         if plan.kinds.is_empty() {
             return Ok(plan.result);
         }
+        self.commit_plan(&mut cached, context, &writer, self.clock.now_ms(), plan)
+    }
+
+    fn run_shop_bound(
+        &self,
+        context: &Context,
+        shop: &TenantId,
+        command: Command,
+    ) -> Result<ToolResult> {
+        let customer_slot = self.slot(&context.tenant)?;
+        let shop_slot = self.slot(shop)?;
+        for _ in 0..2 {
+            let shop_snapshot = self.state(shop)?;
+            let (base_seq, plan) = {
+                let mut cached = Self::lock(&customer_slot)?;
+                let state = self.loaded(&mut cached, &context.tenant)?;
+                let plan = self.plan(context, state, Some((shop, &shop_snapshot)), command.clone())?;
+                (state.seq, plan)
+            };
+            if !plan.result.ok {
+                return Ok(plan.result);
+            }
+            let at_ms = self.clock.now_ms();
+
+            // Take both locks in tenant order; another hub can use these tenants
+            // in the opposite roles. Keep the shop locked through the append.
+            let (writer, _shop_reader) = if context.tenant < *shop {
+                (
+                    self.log.lock_tenant(&context.tenant)?,
+                    self.log.lock_tenant(shop)?,
+                )
+            } else {
+                let shop_reader = self.log.lock_tenant(shop)?;
+                (self.log.lock_tenant(&context.tenant)?, shop_reader)
+            };
+            let shop_changed = {
+                let mut cached = Self::lock(&shop_slot)?;
+                let current = self.loaded(&mut cached, shop)?;
+                current.price_book != shop_snapshot.price_book
+                    || current.machine_profiles != shop_snapshot.machine_profiles
+            };
+            if shop_changed {
+                continue;
+            }
+            let mut cached = Self::lock(&customer_slot)?;
+            if self.loaded(&mut cached, &context.tenant)?.seq != base_seq {
+                return Ok(ToolResult::refusal(
+                    "The tenant changed while this command was being planned.",
+                    "Retry the command against the latest revision and evidence.",
+                ));
+            }
+            if plan.kinds.is_empty() {
+                return Ok(plan.result);
+            }
+            return self.commit_plan(&mut cached, context, &writer, at_ms, plan);
+        }
+        Ok(ToolResult::refusal(
+            "The shop declarations changed again while this command was being planned.",
+            "Retry the command against the current shop declarations.",
+        ))
+    }
+
+    fn commit_plan(
+        &self,
+        cached: &mut Option<TenantState>,
+        context: &Context,
+        writer: &TenantLock,
+        at_ms: u64,
+        plan: Plan,
+    ) -> Result<ToolResult> {
+        let state = cached
+            .as_mut()
+            .ok_or_else(|| Error::not_found("tenant", &context.tenant))?;
         // Every event must pass against the state the earlier ones leave
         // behind, before anything is written.
         let at_ms = self.clock.now_ms();
@@ -385,7 +465,7 @@ impl Hub {
         let mut result = plan.result;
         let appended =
             self.log
-                .append_all_locked(&writer, &context.actor, at_ms, Some(base_seq), plan.kinds);
+                .append_all_locked(writer, &context.actor, at_ms, Some(state.seq), plan.kinds);
         let events = match appended {
             Ok(events) => events,
             Err(error) => {
@@ -394,9 +474,6 @@ impl Hub {
                 return Err(error);
             }
         };
-        let state = states
-            .get_mut(&context.tenant)
-            .ok_or_else(|| Error::not_found("tenant", &context.tenant))?;
         for event in events {
             state.apply(&event)?;
             result = result

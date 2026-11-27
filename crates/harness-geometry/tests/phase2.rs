@@ -2,10 +2,10 @@
 
 #![allow(clippy::unwrap_used)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use harness_core::hub::Clock;
 use harness_core::requirement::{QuestionContent, RequirementContent, RequirementKind, Source};
@@ -30,6 +30,38 @@ impl Clock for ControlledClock {
     fn now_ms(&self) -> u64 {
         self.0.load(Ordering::Relaxed)
     }
+}
+
+struct UpdatingShopClock {
+    writer: Hub,
+    books: Mutex<VecDeque<PriceBook>>,
+}
+
+impl Clock for UpdatingShopClock {
+    fn now_ms(&self) -> u64 {
+        if let Some(book) = self.books.lock().unwrap().pop_front() {
+            declare_book(&self.writer, book);
+        }
+        START
+    }
+}
+
+fn hub_with_price_changes(root: &Path, setup_cents: &[u64]) -> Hub {
+    let books = setup_cents
+        .iter()
+        .map(|&setup_cents| PriceBook {
+            setup_cents,
+            ..book()
+        })
+        .collect();
+    Hub::with_clock(
+        root,
+        Box::new(UpdatingShopClock {
+            writer: hub(root, Arc::new(AtomicU64::new(START))),
+            books: Mutex::new(books),
+        }),
+    )
+    .with_shop(shop().tenant)
 }
 
 fn context(tenant: &str, role: Role) -> Context {
@@ -447,6 +479,60 @@ fn dfm_reports_hole_diameter_blind_depth_and_stock_travel() {
         ok(dfm(&h, &blind)).metadata["capable_profiles"],
         json!(["mill"])
     );
+}
+
+#[test]
+fn quote_replans_if_the_price_book_changes_and_requires_fresh_dfm() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = hub(dir.path(), Arc::new(AtomicU64::new(START)));
+    declare(&h, mill(20.0, 5.0));
+    declare_book(&h, book());
+    let part = part(&h, "plate");
+    let rev = revision(&h, &part, None, PLATE, AL);
+    inspect(&h, &rev);
+    requirements(&h, &part, &rev);
+    ok(dfm(&h, &rev));
+    let before = h.state(&customer().tenant).unwrap().seq;
+
+    let racing = hub_with_price_changes(dir.path(), &[350]);
+    refused(request_quote(&racing, &rev, None), "check_dfm");
+    assert_eq!(h.state(&customer().tenant).unwrap().seq, before);
+    assert!(h.state(&customer().tenant).unwrap().quotes.is_empty());
+
+    ok(dfm(&h, &rev));
+    let quote = ok(request_quote(&h, &rev, None));
+    assert_eq!(
+        quote.metadata["record"]["price"]["setup"]["ex_gst_cents"],
+        350
+    );
+    assert_eq!(quote.metadata["status"], "valid");
+}
+
+#[test]
+fn dfm_replans_once_and_refuses_if_the_shop_changes_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = hub(dir.path(), Arc::new(AtomicU64::new(START)));
+    declare(&h, mill(20.0, 5.0));
+    declare_book(&h, book());
+    let part = part(&h, "plate");
+    let rev = revision(&h, &part, None, PLATE, AL);
+    inspect(&h, &rev);
+
+    let racing = hub_with_price_changes(dir.path(), &[350]);
+    let result = ok(dfm(&racing, &rev));
+    let current = h.state(&shop().tenant).unwrap().price_book.unwrap();
+    assert_eq!(result.metadata["report"]["price_book"], current.as_str());
+
+    let before = h.state(&customer().tenant).unwrap().seq;
+    let racing = hub_with_price_changes(dir.path(), &[450, 550]);
+    refused(
+        dfm(&racing, &rev),
+        "Retry the command against the current shop declarations",
+    );
+    assert_eq!(h.state(&customer().tenant).unwrap().seq, before);
+    let result = ok(dfm(&h, &rev));
+    let current = h.state(&shop().tenant).unwrap().price_book.unwrap();
+    assert_eq!(result.metadata["report"]["price_book"], current.as_str());
 }
 
 #[test]
