@@ -360,7 +360,7 @@ impl Machine {
             singular,
             near_pole: pole_angle_deg
                 .zip(self.profile.pole_cone_deg)
-                .is_some_and(|(angle, cone)| angle <= cone),
+                .is_some_and(|(angle, cone)| angle <= cone + ANGLE_EPS_DEG),
             ..InverseResult::default()
         };
         let outer = factors.first();

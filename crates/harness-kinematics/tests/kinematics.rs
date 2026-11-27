@@ -383,6 +383,24 @@ fn machining_pole_warning_distinguishes_large_swings_from_numeric_singularity() 
 }
 
 #[test]
+fn machining_pole_warning_includes_the_declared_cone_boundary() {
+    let machine = Machine::new(reviewer_ac_profile()).unwrap();
+    let tool = qa_tool();
+    for (tilt, warned) in [(6.0, true), (6.000_001, false)] {
+        let pose = JointPose {
+            linear_mm: [0.0; 3],
+            rotary_deg: vec![tilt, 90.0],
+        };
+        let target = machine.forward(&pose, &tool, &IDENTITY).unwrap();
+        let result = machine
+            .inverse(target, &tool, &IDENTITY, InverseOptions::default())
+            .unwrap();
+        assert_eq!(result.near_pole, warned, "tilt {tilt}: {result:?}");
+        assert!(!result.singular);
+    }
+}
+
+#[test]
 fn nearest_refuses_reviewer_branch_flip_and_checks_linear_motion() {
     let machine = Machine::new(reviewer_ac_profile()).unwrap();
     let tool = qa_tool();
