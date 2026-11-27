@@ -512,6 +512,48 @@ fn quote_prices_matches_hand_math_and_versions_expire_or_void() {
 }
 
 #[test]
+fn switching_profiles_prices_the_named_machine_not_the_cheapest() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = hub(dir.path(), Arc::new(AtomicU64::new(START)));
+    declare(&h, mill(20.0, 5.0));
+    declare(&h, profile("costly", [120.0, 80.0, 50.0], 20.0, 5.0));
+    declare(&h, profile("compact", [90.0, 80.0, 50.0], 20.0, 5.0));
+    declare_book(&h, book());
+    let part = part(&h, "plate");
+    let revision = revision(&h, &part, None, PLATE, AL);
+    inspect(&h, &revision);
+    let propose = || {
+        assert_eq!(ok(dfm(&h, &revision)).metadata["passed"], true);
+        ok(h.execute(
+            &customer(),
+            Command::ProposeOptions {
+                revision: revision.clone(),
+            },
+        ))
+    };
+    let proposed = propose();
+    let option = &proposed.metadata["options"][0];
+    assert_eq!(
+        option["change"],
+        json!({"kind": "profile", "profile": "costly"})
+    );
+    assert_eq!(option["before_profile"], "mill");
+    assert_eq!(option["after_profile"], "costly");
+    // Two parts at 541 cents machining each, not the cheaper mill's 406.
+    assert_eq!(option["after"]["machining"]["ex_gst_cents"], 1082);
+
+    let mut unpriced = book();
+    unpriced.machine_rate_cents_per_hour.remove("costly");
+    declare_book(&h, unpriced);
+    let proposed = propose();
+    let option = &proposed.metadata["options"][0];
+    assert_eq!(option["after"], json!(null));
+    assert!(option["estimate_limits"]
+        .to_string()
+        .contains("hourly rate for profile costly"));
+}
+
+#[test]
 fn unpriced_capable_profiles_do_not_prevent_quotes_or_estimates() {
     let dir = tempfile::tempdir().unwrap();
     let h = hub(dir.path(), Arc::new(AtomicU64::new(START)));

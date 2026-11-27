@@ -899,13 +899,18 @@ impl Options<'_> {
                     allowance,
                     &mut before_excluded,
                 );
-                let after = self.estimate_candidate(
-                    target,
-                    adjusted,
-                    material,
-                    allowance,
-                    &mut after_excluded,
-                );
+                let after = match &change {
+                    Change::Profile { profile } => self
+                        .estimate(profile, adjusted, material)
+                        .map(|price| ((*profile).to_owned(), price)),
+                    _ => self.estimate_candidate(
+                        target,
+                        adjusted,
+                        material,
+                        allowance,
+                        &mut after_excluded,
+                    ),
+                };
                 let mut estimate_limits: Vec<_> = before_excluded
                     .into_iter()
                     .map(|note| format!("Before: {note}"))
