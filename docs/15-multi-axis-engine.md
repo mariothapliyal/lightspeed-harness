@@ -67,7 +67,7 @@ Each of these is a known way multi-axis machining goes wrong. Each needs an expl
 | Holder and head collisions | The cutter clears while the holder or spindle does not. | Full tool assembly and machine bodies in every check. |
 | Fixture reach | The table tilts the fixture into the spindle or the enclosure. | Fixtures and machine bodies are part of the collision model. |
 
-Controller behaviour for each of these must come from the controller's own documentation, not from assumption. What the ToolDance X1 controller supports is unknown and is listed in [Open questions](14-open-questions.md).
+Controller behaviour for each of these must come from the controller's own documentation, not from assumption. The ToolDance X1's G-code behaviour remains unverified; see [Open questions](14-open-questions.md).
 
 ## Verification for five axes
 
@@ -98,7 +98,7 @@ Steps 6 to 8 need a real machine and are subject to the qualification steps in [
 
 ## ToolDance X1 4-axis kit
 
-Mario supplied these figures; they have not been checked against the maker's documentation.
+Mario supplied these figures for the updated kit. They have not been checked against the maker's documentation. Work sizes are diameter x length.
 
 | Item | Reported value |
 |---|---|
@@ -107,11 +107,20 @@ Mario supplied these figures; they have not been checked against the maker's doc
 | Work size without tailstock | Stated as 50 x 250 mm |
 | Maximum load | 12 kg |
 
-The work-size dimensions are assumed to be diameter x length; the order still needs confirmation.
+Public figures for the earlier kit were dia 120 x 160 mm with tailstock and dia 50 x 230 mm without, with no published torque figure. The updated figures above supersede them.
+
 These values belong in the declared machine profile for the step 3 verifier's load, axis-speed and work-size checks; the step 1 solver does not use them.
+
+## ToolDance X1 public claims (development preview, not verified)
+
+- **Work envelope:** Up to 160 x 160 x 105 mm for 3+2 positional work. For simultaneous 5-axis work, 110 x 110 x 105 mm square or dia 140 x 105 mm round. Older listings quote 80 x 114 x 92 mm and 80 x 80 x 80 mm.
+- **5-axis module:** A table-side rotary on a tilt, RTCP (rotary tool-centre-point control), and calibration against an included sphere. No public axis names, trunnion design or angle limits; the profile must declare the actual geometry and limits.
+- **Controller:** ToolDance's own RTOS motion controller with 2 kHz interpolation, 200+ block lookahead, and closed-loop NEMA 23 motors with 14-bit absolute encoders. Both rotary modules plug into it. Programs enter via ToolDance Studio or posts for Fusion 360, NX or Mastercam. No public controller manual or G-code dialect was found.
+
+Public coverage: [GizmoCrowd](https://www.gizmocrowd.com/post/tooldance-x1-review) and [CNCRouterInfo](https://cncrouterinfo.com/routers/tooldance-x1/).
 
 ## What is not known yet
 
-- The ToolDance X1's controller, its 5-axis kit layout, pivot values, and whether it supports tool-centre-point control or tilted work planes.
+- The ToolDance X1's G-code dialect, tool-centre-point behaviour in G-code, and tilted-work-plane support; the 5-axis kit's axis names, trunnion design, pivot values and rotary limits.
 - Which stock representation gives enough accuracy at acceptable speed. This needs a measured comparison.
 - How long each step takes. No estimate is given here.
