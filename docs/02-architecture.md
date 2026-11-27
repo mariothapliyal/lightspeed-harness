@@ -1,0 +1,102 @@
+---
+title: "Harness: architecture"
+status: Current
+last_updated_utc: "2026-11-27"
+---
+
+# Architecture
+
+## Overview
+
+```
+ Callers        Lightspeed engineers | customer agents | Lightspeed OS | UI
+                         |  MCP / HTTP API / (later) A2A
+ ------------------------+---------------------------------------------
+ Gateway        identity, tenant, scopes, quotas, rate limits
+ ------------------------+---------------------------------------------
+ Hub            command router | policy engine | sessions | event log
+                         |
+        +----------------+----------------+-----------------+
+        |                |                |                 |
+ Agent runtime     Engineering       Operations         Device layer
+ (model loop,      workers           (quote, schedule,  (MHS adapters,
+  context, skills,  (geometry, DFM,   cost, inventory)   release queue)
+  subagents)        CAM, verify,
+                    post, drawing)
+        |                |                |                 |
+ ------------------------+---------------------------------------------
+ Stores          artifact store (content-addressed) | revision graph |
+                 evidence ledger | event log | memory
+```
+
+## The parts
+
+| Part | Job | Why it is separate |
+|---|---|---|
+| **Gateway** | Works out who is calling, for which tenant, with which permissions. | Customer agents are untrusted. Trust is decided before any command runs. |
+| **Hub** | Routes every command, applies policy, owns sessions and writes the event log. | One place for rules. Follows Backplane's hub. |
+| **Agent runtime** | Runs the model loop: builds context, calls the model, sends tool calls to the hub. | The model is swappable. The runtime never touches a store or a device directly. |
+| **Engineering workers** | Do the deterministic work: geometry, DFM, CAM, verification, posting, drawings. | Each is a pinned, sandboxed process, so a crash or licence boundary stays contained. |
+| **Operations** | Quoting, scheduling, costing, inventory. | These are separate Lightspeed OS systems. The harness calls them through versioned contracts and never shares their code or database. |
+| **Device layer** | Reads machines and sensors and delivers released programs. | Built on MHS. No other part can reach a device. |
+| **Stores** | Keep artifacts, revisions, evidence, events and memory. | Nothing is overwritten. |
+
+## Rules of the architecture
+
+1. **Every action is a typed command through the hub.** The UI, our agents, customer agents and scripts all use the same commands. There is no private path.
+2. **The agent runtime has no authority.** It can only ask the hub. A model that is tricked can only request things the caller was already allowed.
+3. **Workers are pure.** Given the same inputs and versions, a worker gives the same output. Inputs and outputs are artifacts with hashes.
+4. **Workers run out of process.** This contains crashes, lets us enforce time budgets, and keeps LGPL components replaceable.
+5. **Only the device layer talks to machines**, and only for programs that carry a release record.
+6. **The event log is append-only**, and old events stay readable forever.
+7. **Clients decide nothing.** The UI displays what the hub says.
+
+## One job, end to end
+
+1. A caller sends a request with files and requirements.
+2. Intake stores the files as artifacts and creates revision 1 of a part.
+3. Geometry workers check validity and extract features. Unknowns are recorded as open items, not guessed.
+4. DFM workers check the part against declared machine capabilities and return findings.
+5. The agent proposes changes or options. Each accepted change creates a new revision.
+6. Operations quotes the chosen revision. The quote names the revision hash.
+7. On acceptance, CAM workers plan operations for a declared machine, simulate stock and verify.
+8. The post worker writes the program; an independent decoder checks it against the plan.
+9. The release gate checks that every required piece of evidence exists for these exact hashes, then asks for the approvals policy requires.
+10. The device layer delivers the program. Machine events flow back through MHS.
+11. Inspection results are attached to the same revision. Planned, cut and measured are now linked.
+
+Steps 1 to 6 are open to customer agents. Steps 7 to 11 are Lightspeed-side.
+
+## A standalone product
+
+The harness is its own repository and its own product. It does not live inside the quoting engine or any other Lightspeed OS system.
+
+| Boundary | Rule |
+|---|---|
+| Code | No shared source tree. Shared ideas are re-implemented or published as versioned packages. |
+| Data | The harness owns its stores. Other systems read and write through commands, never through the database. |
+| Contracts | Quoting, scheduling and costing are reached through versioned interfaces. Either side can be replaced. |
+| MHS | The device standard is specified here as a contract with a conformance suite, so any system can implement it. |
+| Releases | The harness has its own versions, tests and release notes. |
+
+The quoting engine is the first system to integrate. It is a client of the harness for geometry understanding and manufacturability, and a provider of prices and lead times.
+
+## Language and runtime
+
+Proposed, not decided:
+
+| Part | Proposal | Reason |
+|---|---|---|
+| Hub, policy engine, stores, release gate | Rust | These are the safety boundary. Strong types, no garbage-collection pauses, one static binary. Backplane's hub and camlib's engine are both Rust. |
+| Engineering workers | Whatever each engine needs: Rust for camlib, Python on OCCT for CadQuery or build123d | Workers are separate processes behind one contract |
+| Agent runtime, skills, evaluation | Python | Fast to change; where model tooling lives |
+| Contracts | One schema source that generates types for every language | No drift between hub, workers and clients |
+| Storage | An embedded database first, behind a store interface that a server database can replace | One site first, many later |
+
+The alternative is Python throughout, which is faster to start and slower to harden. This choice is listed in [Open questions](14-open-questions.md).
+
+## Prior art inside Lightspeed
+
+The quoting engine already proves several ideas in working code: a customer agent surface over MCP and HTTP, records that carry source and uncertainty, a device layer with a permission ladder, swappable model slots and an append-only log. See [existing Lightspeed assets](research/existing-lightspeed-assets.md).
+
+The harness takes those ideas as proven patterns and builds them fresh to its own contracts. The hub, artifact store, revision graph, geometry and CAM workers, release gate and tenant boundary are new.
