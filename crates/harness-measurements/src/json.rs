@@ -156,7 +156,8 @@ pub(crate) fn parse(text: &str) -> Result<Parsed, ReadError> {
         }
         Some(Value::Object(map)) => {
             for (name, item) in map {
-                let location = format!("/metrics/{name}");
+                // RFC 6901: `~` and `/` inside a key are written `~0` and `~1`.
+                let location = format!("/metrics/{}", name.replace('~', "~0").replace('/', "~1"));
                 let object = item
                     .as_object()
                     .ok_or_else(|| error(format!("{location} is not an object")))?;

@@ -59,7 +59,8 @@ pub struct Metric {
     /// Which repeat of the metric this is, when the report holds several.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sample: Option<String>,
-    /// Where in the file the value was read: a CSV line and column, or a JSON path.
+    /// Where in the file the value was read: a CSV line and column, or a JSON
+    /// pointer (RFC 6901).
     pub location: String,
 }
 

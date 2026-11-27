@@ -488,3 +488,16 @@ fn repeated_long_form_columns_are_refused() {
     // Columns the reader ignores may repeat.
     assert!(csv("name,value,unit,note,note\na,1,mm,x,y\n").is_ok());
 }
+
+#[test]
+fn json_locations_are_pointers_that_resolve() {
+    let text = r#"{"metrics":{"feed/rev~max":{"value":0.2,"unit":"mm/rev"},"plain":{"value":1,"unit":"mm"}}}"#;
+    let report = json(text).unwrap();
+    let metric = report.get("feed/rev~max").unwrap();
+    assert_eq!(metric.location, "/metrics/feed~1rev~0max");
+    let document: serde_json::Value = serde_json::from_str(text).unwrap();
+    for metric in &report.metrics {
+        let found = document.pointer(&metric.location).unwrap();
+        assert_eq!(found["value"].as_f64().unwrap(), metric.value);
+    }
+}
