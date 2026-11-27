@@ -4,7 +4,7 @@ The engineering-agent harness for Lightspeed OS, by Lightspeed Metal Limited (Au
 
 It lets AI agents design, check, quote, plan and release machined parts, with every result tied to evidence. It includes its own machining engine for 3-axis, 4-axis, 3+2 and simultaneous 5-axis work. It serves Lightspeed's own component R&D and customers' agents on the same contracts, and it does not depend on any one AI model, CAD or CAM engine, or machine.
 
-**Status: phase 0 of the [roadmap](docs/13-roadmap.md) and step 1 of the [multi-axis engine](docs/15-multi-axis-engine.md) are built.** The foundations and the kinematic model, tool model and machine solver are tested. The solver has not been checked against a real machine or controller.
+**Status: phase 0 of the [roadmap](docs/13-roadmap.md) and steps 1–2 of the [multi-axis engine](docs/15-multi-axis-engine.md) are built.** The foundations, kinematics, tool model, machine solver and stock model are tested. The engine has not been checked against a real machine or controller.
 
 ## Why it exists
 
@@ -82,9 +82,10 @@ The design rests on a review of 18 public code bases read at pinned commits, the
 | `lsh` | Command-line client for the hub, including `lsh research` |
 | R&D runner (Python) | The agent-side piece that drives an experiment from open to a promoted practice, through `lsh` only. See [`python/`](python/README.md) |
 | Measurement readers | Read a measurement or simulation report (CSV or JSON) into named values with units; refuse a missing unit, a non-number or an undeclared kind. Not yet called by the hub |
+| Multi-axis stock model | Tracks definite and possible material in box and round blanks, including undercuts and joint-linear rotary sweeps |
 | Experiment design | Expands a parameter grid (for example stepover x feed) into a bounded, repeatable list of experiment arms. Not yet called by the hub |
 
-The code is Rust, in `crates/harness-core`, `crates/harness-cli`, [`crates/harness-measurements`](crates/harness-measurements/README.md) and `crates/harness-experiment-design`. The agent side is Python, in [`python/`](python/README.md).
+The code is Rust, in `crates/harness-core`, `crates/harness-cli`, `crates/harness-kinematics`, [`crates/harness-measurements`](crates/harness-measurements/README.md) and `crates/harness-experiment-design`. The agent side is Python, in [`python/`](python/README.md).
 
 ```sh
 cargo build
@@ -96,6 +97,8 @@ target/debug/lsh verify
 ```
 
 Known limits of phase 0: one process writes to a data directory at a time, there is no login or permission check yet, and storage is plain files.
+
+Stock bounds depend on the declared blank envelope and cutter radial tolerances. Sweeps model linear interpolation of machine joints, not controller-specific tool-centre-point compensation. Clearance and travel verification are not part of the stock model.
 
 ## Repository checks
 
