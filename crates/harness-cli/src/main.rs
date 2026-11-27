@@ -1,6 +1,7 @@
 //! `lsh`: a command-line client for the harness hub. Prints each result as JSON.
 
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -126,11 +127,11 @@ fn main() -> ExitCode {
             false,
         ),
     };
-    match serde_json::to_string_pretty(&value) {
-        Ok(text) => println!("{text}"),
-        Err(error) => eprintln!("could not print the result: {error}"),
-    }
-    if ok {
+    let printed = serde_json::to_string_pretty(&value)
+        .map_err(std::io::Error::from)
+        .and_then(|text| writeln!(std::io::stdout().lock(), "{text}"));
+    // The reader may have gone away, for example a closed pipe.
+    if ok && printed.is_ok() {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
