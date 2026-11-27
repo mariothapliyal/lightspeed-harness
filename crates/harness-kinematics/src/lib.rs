@@ -5,6 +5,7 @@
 mod machine;
 mod math;
 mod solver;
+pub mod stock;
 mod tool;
 mod work_offset;
 

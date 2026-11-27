@@ -8,7 +8,7 @@ last_updated_utc: "2026-11-27"
 
 The harness includes its own machining engine covering 3-axis, 4-axis, 3+2 (positional 5-axis) and full simultaneous 5-axis. This is in scope from the start, by Mario's decision. It is built in-house.
 
-Step 1 is built in `crates/harness-kinematics`. It has not been checked against a real controller. The remaining steps are design only.
+Steps 1 and 2 are built in `crates/harness-kinematics`. They have not been checked against a real controller. Steps 3 onward are design only.
 
 ## Why build it
 
@@ -39,7 +39,7 @@ All five modes run through the same pipeline in [CAM and verification](06-cam-an
 | Part | Responsibility |
 |---|---|
 | **Kinematic model** | A declared chain of linear and rotary axes per machine: table-table, head-table or head-head, axis directions, pivot offsets, travel limits, rotary limits. Forward and inverse solutions. No built-in machine. |
-| **Tool model** | Cutter, shank, holder and spindle nose as exact revolved shapes. Gauge length is measured from the tip to the holder/spindle-nose junction. All of it is checked for collision, not only the cutter. |
+| **Tool model** | Cutter, shank, holder and spindle nose as revolved meridians. Gauge length is measured from the tip to the holder/spindle-nose junction. The cutter can declare inner and outer radius bounds for non-linear profiles. All of the assembly is in scope for collision, not only the cutter. |
 | **Stock model** | Material that is certainly present and possibly present, updated for a tool at any orientation. A height map is not enough once the tool tilts; the model must hold undercuts. |
 | **Access analysis** | For each face or feature: from which directions a given tool can reach it without collision. This drives setup count and 3+2 orientations. |
 | **Planner** | Toolpath strategies per mode. Outputs tool-tip position and tool-axis direction in part coordinates, independent of any machine. |
@@ -104,6 +104,18 @@ Inverse solving reports near-pole orientations, uses travel margins and supports
 
 Path deviation and tool-centre-point behavior between poses remain for the step 3 verifier and step 8. Cutting-force torque needs a cutting model in steps 4–5. Non-round machine bodies are for step 3 collision checking; controller rollover and posting behavior are for the step 4 post.
 
+### Step 2: stock proof
+
+Stock starts as a rectangular blank or round bar on a 3-D Cartesian grid in part coordinates. Declare an inner shape guaranteed to be filled and an outer envelope guaranteed to contain the blank. Account for dimensional variation (including oversize) and setup-position error in both declarations. A round bar uses two coaxial cylinders around a declared direction. Cells inside only the outer bound are possible, not certain. Cells outside the outer bound are empty.
+
+For a cut, a cell is removed from the upper bound only when the inner cutter covers it at a sampled joint pose. A cell is retained in the lower bound only when the outer cutter can be ruled out across the move. A measured or specified radial error bound is required when using a polyline to represent a curved cutter (for example, an outward tolerance covering the gap between a ball-nose arc and its chords). Zero cutter tolerance declares the polyline as exact. This bounds radius; removal is limited to the declared cutting length. The rest of the tool assembly does not remove stock; collision checking is step 3.
+
+`Stock::cut_at` takes an exact, caller-supplied tool control-point pose in the part frame. For a solver-derived stationary cut, use `Stock::cut_at_joints` with the machine, tool, work offset and joint pose. Do not pass the rounded pose from `Machine::forward` to `cut_at`: it has lost the error bounds needed to place the physical tip conservatively.
+
+Joint-based cuts use the setup's work offset to express the motion in stock coordinates. All cuts subtract the axial control-point offset toward the physical tip before placing the cutter profile. Sweeps linearly interpolate the declared machine's joints (unwrapped rotary angles and linear travel). Outward-rounded interval forward kinematics encloses the stationary pose or each sweep subspan, including motion between samples. This does not model tool-centre-point compensation or establish how a particular controller moves. Finer cells and more subdivisions can tighten bounds at additional cost; boundary cells can remain uncertain.
+
+`cargo test -p harness-kinematics --test stock -- --nocapture` shows volume bounds for a lateral blind bore, a tilted tapered cut and a translated sweep. The tests bracket the hand-calculated volumes with a second method (section integration) and require the stock bounds to contain those results within fixed gap limits. The suite also checks that stock remains above an undercut, that a 30° table move follows the arc rather than its chord, and that round bar and oversize blanks are bounded.
+
 ## ToolDance X1 4-axis kit
 
 Mario shared the updated figures from a screenshot of ToolDance's X1 FAQ Part 7 post, under "The Upgraded 4-Axis Module". The figures have not been independently verified. Work sizes are diameter x length.
@@ -142,5 +154,5 @@ Public coverage: [GizmoCrowd](https://www.gizmocrowd.com/post/tooldance-x1-revie
 ## What is not known yet
 
 - The ToolDance X1's G-code dialect, tool-centre-point behaviour in G-code, and tilted-work-plane support; the 5-axis kit's axis names, trunnion design, pivot values and rotary limits.
-- Which stock representation gives enough accuracy at acceptable speed. This needs a measured comparison.
+- Whether this stock representation gives enough accuracy at acceptable speed on larger jobs. This needs a measured comparison.
 - How long each step takes. No estimate is given here.

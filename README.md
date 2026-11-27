@@ -4,7 +4,7 @@ The engineering-agent harness for Lightspeed OS, by Lightspeed Metal Limited (Au
 
 It lets AI agents design, check, quote, plan and release machined parts, with every result tied to evidence. It includes its own machining engine for 3-axis, 4-axis, 3+2 and simultaneous 5-axis work. It serves Lightspeed's own component R&D and customers' agents on the same contracts, and it does not depend on any one AI model, CAD or CAM engine, or machine.
 
-**Status: phase 0 of the [roadmap](docs/13-roadmap.md) and step 1 of the [multi-axis engine](docs/15-multi-axis-engine.md) are built.** The foundations and the kinematic model, tool model and machine solver are tested. The solver has not been checked against a real machine or controller.
+**Status: phase 0 of the [roadmap](docs/13-roadmap.md) and steps 1–2 of the [multi-axis engine](docs/15-multi-axis-engine.md) are built.** The foundations, kinematics, tool model, machine solver and stock model are tested. The engine has not been checked against a real machine or controller.
 
 ## Why it exists
 
@@ -87,9 +87,10 @@ The design rests on a review of 18 public code bases read at pinned commits, the
 | R&D harness | Experiments with a pass rule fixed up front, trials with evidence, a verdict computed by the hub, and practices promoted from supported results. See [R&D harness](docs/16-rnd-harness.md) |
 | `lsh` | Command-line client for the hub, including `lsh research` |
 | Measurement readers | Read a measurement or simulation report (CSV or JSON) into named values with units; refuse a missing unit, a non-number or an undeclared kind. Not yet called by the hub |
+| Multi-axis stock model | Tracks definite and possible material in box and round blanks, including undercuts and joint-linear rotary sweeps |
 | Experiment design | Expands a parameter grid (for example stepover x feed) into a bounded, repeatable list of experiment arms. Not yet called by the hub |
 
-The code is Rust, in `crates/harness-core`, `crates/harness-geometry`, `crates/harness-cli`, [`crates/harness-measurements`](crates/harness-measurements/README.md) and `crates/harness-experiment-design`.
+The code is Rust, in `crates/harness-core`, `crates/harness-geometry`, `crates/harness-cli`, `crates/harness-kinematics`, [`crates/harness-measurements`](crates/harness-measurements/README.md) and `crates/harness-experiment-design`.
 
 ```sh
 cargo build
@@ -106,7 +107,9 @@ target/debug/lsh verify
 
 `lsh` exits 0 on success, 1 when a command is refused, 2 for bad arguments, and 3 when an inspection or requirement check ran and did not pass.
 
-Exact measurement covers planes and cylinders bounded by lines and circles; other faces are reported, not approximated, and a mesh export measures them. Known limits of phase 0: one process writes to a data directory at a time, there is no login or permission check yet, and storage is plain files.
+Exact measurement covers planes and cylinders bounded by lines and circles; other faces are reported, not approximated, and a mesh export measures them. Processes and threads sharing a data directory take turns per tenant, through a lock on that tenant's event log; other tenants do not wait. Known limits of phase 0: there is no login or permission check yet, and storage is plain files.
+
+Stock bounds depend on the declared blank envelope and cutter radial tolerances. Sweeps model linear interpolation of machine joints, not controller-specific tool-centre-point compensation. Clearance and travel verification are not part of the stock model.
 
 ## Repository checks
 
