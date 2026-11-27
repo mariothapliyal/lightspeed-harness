@@ -39,7 +39,7 @@ All five modes run through the same pipeline in [CAM and verification](06-cam-an
 | Part | Responsibility |
 |---|---|
 | **Kinematic model** | A declared chain of linear and rotary axes per machine: table-table, head-table or head-head, axis directions, pivot offsets, travel limits, rotary limits. Forward and inverse solutions. No built-in machine. |
-| **Tool model** | Cutter, shank, holder and spindle nose as exact revolved shapes. Gauge length is measured from the tip to the holder/spindle-nose junction. All of it is checked for collision, not only the cutter. |
+| **Tool model** | Cutter, shank, holder and spindle nose as revolved meridians. Gauge length is measured from the tip to the holder/spindle-nose junction. The cutter can declare inner and outer radius bounds for non-linear profiles. All of the assembly is in scope for collision, not only the cutter. |
 | **Stock model** | Material that is certainly present and possibly present, updated for a tool at any orientation. A height map is not enough once the tool tilts; the model must hold undercuts. |
 | **Access analysis** | For each face or feature: from which directions a given tool can reach it without collision. This drives setup count and 3+2 orientations. |
 | **Planner** | Toolpath strategies per mode. Outputs tool-tip position and tool-axis direction in part coordinates, independent of any machine. |
@@ -106,11 +106,13 @@ Path deviation and tool-centre-point behavior between poses remain for the step 
 
 ### Step 2: stock proof
 
-The stock starts as a declared rectangular blank on a 3-D Cartesian grid in part coordinates. After subtracting the revolved cutter, cells are certain, possible only, or empty. A cell is removed from the upper bound only when a sampled pose covers it, and is retained in the lower bound only when the cutter can be ruled out across the move. Boundary cells can remain uncertain, even after repeated passes. The shank, holder and spindle nose do not remove stock; collision checking is step 3.
+Stock starts as a rectangular blank or round bar on a 3-D Cartesian grid in part coordinates. Declare an inner shape guaranteed to be filled and an outer envelope guaranteed to contain the blank. Account for dimensional variation (including oversize) and setup-position error in both declarations. A round bar uses two coaxial cylinders around a declared direction. Cells inside only the outer bound are possible, not certain. Cells outside the outer bound are empty.
 
-The model accepts individual tool poses and explicitly modelled sweeps with linear tip and normalized linear axis interpolation. Exactly opposing directions require an intermediate pose because the interpolated axis passes through zero. Near-opposed directions are accepted, but their material bounds can be wider. The model does not infer the controller's motion between joint positions. Finer cells and more sweep subdivisions can tighten bounds at additional cost.
+For a cut, a cell is removed from the upper bound only when the inner cutter covers it at a sampled joint pose. A cell is retained in the lower bound only when the outer cutter can be ruled out across the move. A measured or specified radial error bound is required when using a polyline to represent a curved cutter (for example, an outward tolerance covering the gap between a ball-nose arc and its chords). Zero cutter tolerance declares the polyline as exact. This bounds radius, not axial length. The shank, holder and spindle nose do not remove stock; collision checking is step 3.
 
-`cargo test -p harness-kinematics --test stock -- --nocapture` shows volume bounds for a lateral blind bore, a tilted tapered cut and a translated sweep. The tests bracket the hand-calculated volumes with a second method (section integration) and require the stock bounds to contain those results within fixed gap limits. The blind-bore test also checks that stock remains directly above the removed material.
+Sweeps linearly interpolate the declared machine's joints (unwrapped rotary angles and linear travel), not the part-frame tip and axis. Outward-rounded interval forward kinematics encloses the subspans, including motion between samples. This does not model tool-centre-point compensation or establish how a particular controller moves. Finer cells and more subdivisions can tighten bounds at additional cost; boundary cells can remain uncertain.
+
+`cargo test -p harness-kinematics --test stock -- --nocapture` shows volume bounds for a lateral blind bore, a tilted tapered cut and a translated sweep. The tests bracket the hand-calculated volumes with a second method (section integration) and require the stock bounds to contain those results within fixed gap limits. The suite also checks that stock remains above an undercut, that a 30° table move follows the arc rather than its chord, and that round bar and oversize blanks are bounded.
 
 ## ToolDance X1 4-axis kit
 

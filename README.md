@@ -80,7 +80,7 @@ The design rests on a review of 18 public code bases read at pinned commits, the
 | R&D harness | Experiments with a pass rule fixed up front, trials with evidence, a verdict computed by the hub, and practices promoted from supported results. See [R&D harness](docs/16-rnd-harness.md) |
 | `lsh` | Command-line client for the hub, including `lsh research` |
 | Measurement readers | Read a measurement or simulation report (CSV or JSON) into named values with units; refuse a missing unit, a non-number or an undeclared kind. Not yet called by the hub |
-| Multi-axis stock model | Tracks definite and possible material in 3-D, including undercuts, from declared tool poses |
+| Multi-axis stock model | Tracks definite and possible material in box and round blanks, including undercuts and joint-linear rotary sweeps |
 
 The code is Rust, in `crates/harness-core`, `crates/harness-cli`, `crates/harness-kinematics` and [`crates/harness-measurements`](crates/harness-measurements/README.md).
 
@@ -94,6 +94,8 @@ target/debug/lsh verify
 ```
 
 Known limits of phase 0: one process writes to a data directory at a time, there is no login or permission check yet, and storage is plain files.
+
+Stock bounds depend on the declared blank envelope and cutter radial tolerances. Sweeps model linear interpolation of machine joints, not controller-specific tool-centre-point compensation. Clearance and travel verification are not part of the stock model.
 
 ## Repository checks
 

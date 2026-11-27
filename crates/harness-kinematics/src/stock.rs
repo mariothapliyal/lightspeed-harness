@@ -1,11 +1,13 @@
 //! Conservative material bounds on a Cartesian grid in part coordinates.
 
 mod interval;
+mod kinematic;
 
 use thiserror::Error;
 
 use self::interval::{norm, Interval as I, Vector};
-use crate::{ToolAssembly, ToolError, ToolPose, Vec3};
+use self::kinematic::JointMotion;
+use crate::{JointPose, Machine, SolveError, ToolAssembly, ToolError, ToolPose, Vec3};
 
 const MAX_CELLS: usize = 1 << 22;
 const MAX_SWEEP_STEPS: u32 = 1024;
@@ -27,18 +29,46 @@ pub struct VolumeBounds {
     pub possible_mm3: f64,
 }
 
+/// The axial interval from a round bar's reference point, and its radius.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CylinderExtent {
+    pub min_axial_mm: f64,
+    pub max_axial_mm: f64,
+    pub radius_mm: f64,
+}
+
+impl CylinderExtent {
+    fn is_valid(self) -> bool {
+        self.min_axial_mm.is_finite()
+            && self.max_axial_mm.is_finite()
+            && self.min_axial_mm < self.max_axial_mm
+            && self.radius_mm.is_finite()
+            && self.radius_mm > 0.0
+    }
+
+    fn contains(self, other: Self) -> bool {
+        self.min_axial_mm <= other.min_axial_mm
+            && self.max_axial_mm >= other.max_axial_mm
+            && self.radius_mm >= other.radius_mm
+    }
+}
+
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum StockError {
     #[error("stock requires finite, increasing bounds and a representable cell volume")]
     Bounds,
+    #[error("the certain blank must be nonempty, finite and inside the possible blank")]
+    Envelope,
+    #[error("round stock requires a finite origin and a unit axis")]
+    CylinderAxis,
     #[error("stock requires at least one cell per dimension and at most {MAX_CELLS} total")]
     Resolution,
     #[error(transparent)]
     Placement(#[from] ToolError),
     #[error("sweep requires 1 to {MAX_SWEEP_STEPS} subdivisions")]
     SweepSteps,
-    #[error("opposed tool axes have no unique interpolation; supply an intermediate pose")]
-    OpposedAxes,
+    #[error(transparent)]
+    Kinematics(#[from] SolveError),
 }
 
 #[derive(Debug, Clone)]
@@ -91,6 +121,90 @@ impl Stock {
         })
     }
 
+    /// Bound a rectangular blank by two boxes, each declared as [min, max].
+    /// The inner box is guaranteed material; the actual blank must fit within
+    /// the outer box, including dimensional and setup-position uncertainty.
+    pub fn box_with_bounds(
+        inner: [Vec3; 2],
+        outer: [Vec3; 2],
+        divisions: [u32; 3],
+    ) -> Result<Self, StockError> {
+        let [min, max] = inner.map(components);
+        let [outer_min, outer_max] = outer.map(components);
+        if !(0..3).all(|i| outer_min[i] <= min[i] && min[i] < max[i] && max[i] <= outer_max[i]) {
+            return Err(StockError::Envelope);
+        }
+        let mut stock = Self::new(outer[0], outer[1], divisions)?;
+        if inner != outer {
+            stock.classify_blank(|cell| {
+                if (0..3).all(|i| min[i] <= cell[i].lo && cell[i].hi <= max[i]) {
+                    Material::Certain
+                } else {
+                    Material::Possible
+                }
+            });
+        }
+        Ok(stock)
+    }
+
+    /// Bound a round blank by coaxial inner and outer cylinders. The caller
+    /// must include size and setup-position uncertainty in the two extents.
+    pub fn round_bar(
+        origin_mm: Vec3,
+        axis: Vec3,
+        inner: CylinderExtent,
+        outer: CylinderExtent,
+        divisions: [u32; 3],
+    ) -> Result<Self, StockError> {
+        if !origin_mm.is_finite() || !axis.is_unit() {
+            return Err(StockError::CylinderAxis);
+        }
+        if !inner.is_valid() || !outer.is_valid() || !outer.contains(inner) {
+            return Err(StockError::Envelope);
+        }
+        let placement = Placement {
+            tip: vector(origin_mm),
+            axis: normalize(vector(axis)),
+        };
+        let envelope: Vector = std::array::from_fn(|i| {
+            let axial = I::new(outer.min_axial_mm, outer.max_axial_mm) * placement.axis[i];
+            let radial = I::point(outer.radius_mm)
+                * norm([
+                    placement.axis[(i + 1) % 3],
+                    placement.axis[(i + 2) % 3],
+                    I::point(0.0),
+                ]);
+            placement.tip[i] + axial + I::new(-radial.hi, radial.hi)
+        });
+        let [x, y, z] = envelope;
+        let mut stock = Self::new(Vec3(x.lo, y.lo, z.lo), Vec3(x.hi, y.hi, z.hi), divisions)?;
+        stock.classify_blank(|cell| {
+            let (z, r) = placement.cutter_coordinates(cell);
+            if z.hi < outer.min_axial_mm || z.lo > outer.max_axial_mm || r.lo > outer.radius_mm {
+                Material::Empty
+            } else if z.lo >= inner.min_axial_mm
+                && z.hi <= inner.max_axial_mm
+                && r.hi <= inner.radius_mm
+            {
+                Material::Certain
+            } else {
+                Material::Possible
+            }
+        });
+        Ok(stock)
+    }
+
+    fn classify_blank(&mut self, classify: impl Fn(Vector) -> Material) {
+        let [nx, ny, _] = self.axes.each_ref().map(Vec::len);
+        for (i, cell) in self.cells.iter_mut().enumerate() {
+            *cell = classify([
+                self.axes[0][i % nx],
+                self.axes[1][(i / nx) % ny],
+                self.axes[2][i / (nx * ny)],
+            ]);
+        }
+    }
+
     /// Occupancy by zero-based [x, y, z] cell index. Out-of-grid indices return None.
     pub fn material_at(&self, index: [usize; 3]) -> Option<Material> {
         let [nx, ny, nz] = self.axes.each_ref().map(Vec::len);
@@ -120,41 +234,49 @@ impl Stock {
         tool.place(pose.tip_mm, pose.axis)?;
         let mut next = self.clone();
         let cutter = Cutter::new(tool);
-        let placement = Motion::new(pose, pose).at(I::point(0.0));
+        let placement = Placement {
+            tip: vector(pose.tip_mm),
+            axis: normalize(vector(pose.axis)),
+        };
         next.subtract(&cutter, placement, placement, placement);
         Ok(next)
     }
 
-    /// Subtract a modelled sweep: linear tip motion and normalized linear
-    /// interpolation of the axis, not controller motion. Each subspan encloses
-    /// all possible removals; its endpoints witness definite removals.
+    /// Subtract a sweep with linear interpolation of all machine joints,
+    /// including unwrapped rotary angles. Enclose the declared forward
+    /// kinematics over each subspan and use its endpoint poses to witness
+    /// definite removals.
     ///
-    /// Exactly antiparallel supplied axes make the interpolated vector zero
-    /// somewhere along the sweep and require an intermediate pose. Near-opposed
-    /// axes are accepted, but can produce wider uncertainty bounds.
+    /// This does not model tool-centre-point compensation or verify travel.
     pub fn cut_sweep(
         &self,
+        machine: &Machine,
         tool: &ToolAssembly,
-        start: ToolPose,
-        end: ToolPose,
+        start: &JointPose,
+        end: &JointPose,
         subdivisions: u32,
     ) -> Result<Self, StockError> {
-        tool.place(start.tip_mm, start.axis)?;
-        tool.place(end.tip_mm, end.axis)?;
         if !(1..=MAX_SWEEP_STEPS).contains(&subdivisions) {
             return Err(StockError::SweepSteps);
         }
-        if antiparallel(start.axis, end.axis) {
-            return Err(StockError::OpposedAxes);
-        }
-        let motion = Motion::new(start, end);
+        machine.forward(start, tool)?;
+        machine.forward(end, tool)?;
+        let motion = JointMotion {
+            machine,
+            tool,
+            start,
+            end,
+        };
         let cutter = Cutter::new(tool);
         let mut next = self.clone();
         let mut start_t = I::point(0.0);
         let mut from = motion.at(start_t);
         for i in 1..=subdivisions {
-            let end_t =
-                (I::point(f64::from(i)) / I::point(f64::from(subdivisions))).clamp(0.0, 1.0);
+            let end_t = if i == subdivisions {
+                I::point(1.0)
+            } else {
+                (I::point(f64::from(i)) / I::point(f64::from(subdivisions))).clamp(0.0, 1.0)
+            };
             let to = motion.at(end_t);
             next.subtract(&cutter, motion.at(I::new(start_t.lo, end_t.hi)), from, to);
             start_t = end_t;
@@ -196,74 +318,13 @@ fn components(v: Vec3) -> [f64; 3] {
     [v.0, v.1, v.2]
 }
 
-fn antiparallel(start: Vec3, end: Vec3) -> bool {
-    let a = components(start);
-    let b = components(end);
-    (0..3).any(|i| a[i] != 0.0 && b[i] != 0.0 && a[i].is_sign_negative() != b[i].is_sign_negative())
-        && [(0, 1), (1, 2), (2, 0)]
-            .into_iter()
-            .all(|(i, j)| exact_product(a[i], b[j]) == exact_product(a[j], b[i]))
+fn vector(v: Vec3) -> Vector {
+    components(v).map(I::point)
 }
 
-// A canonical finite binary64 product without rounding the cross-product terms.
-fn exact_product(a: f64, b: f64) -> (bool, i32, u128) {
-    fn parts(x: f64) -> (bool, i32, u128) {
-        let bits = x.to_bits();
-        let exponent = ((bits >> 52) & 0x7ff) as i32;
-        let implicit_bit = u64::from(exponent != 0) << 52;
-        let significand = (bits & ((1 << 52) - 1)) | implicit_bit;
-        let power = exponent.max(1) - 1075;
-        (x.is_sign_negative(), power, u128::from(significand))
-    }
-
-    let (a_negative, a_power, a_significand) = parts(a);
-    let (b_negative, b_power, b_significand) = parts(b);
-    let significand = a_significand * b_significand;
-    if significand == 0 {
-        return (false, 0, 0);
-    }
-    let shift = significand.trailing_zeros();
-    (
-        a_negative != b_negative,
-        a_power + b_power + shift as i32,
-        significand >> shift,
-    )
-}
-
-struct Motion {
-    start: Placement,
-    end: Placement,
-}
-
-impl Motion {
-    fn new(start: ToolPose, end: ToolPose) -> Self {
-        let raw = |pose: ToolPose| Placement {
-            tip: components(pose.tip_mm).map(I::point),
-            axis: components(pose.axis).map(I::point),
-        };
-        Self {
-            start: raw(start),
-            end: raw(end),
-        }
-    }
-
-    fn at(&self, t: I) -> Placement {
-        let lerp = |a: I, b: I| {
-            if a.lo == b.lo || t.hi == 0.0 {
-                a
-            } else if t.lo == 1.0 {
-                b
-            } else {
-                (a + (b - a) * t).clamp(a.lo.min(b.lo), a.hi.max(b.hi))
-            }
-        };
-        let axis = std::array::from_fn(|i| lerp(self.start.axis[i], self.end.axis[i]));
-        let length = norm(axis);
-        Placement {
-            tip: std::array::from_fn(|i| lerp(self.start.tip[i], self.end.tip[i])),
-            axis: axis.map(|a| (a / length).clamp(-1.0, 1.0)),
-        }
-    }
+fn normalize(axis: Vector) -> Vector {
+    let length = norm(axis);
+    axis.map(|a| (a / length).clamp(-1.0, 1.0))
 }
 
 #[derive(Clone, Copy)]
@@ -310,11 +371,14 @@ impl Frustum {
 struct Cutter {
     frusta: Vec<Frustum>,
     reach: f64,
+    inward: I,
+    outward: I,
 }
 
 impl Cutter {
     fn new(tool: &ToolAssembly) -> Self {
         let profile = &tool.segments()[0].profile;
+        let [inward, outward] = tool.cutter_radial_tolerance_mm().map(I::point);
         let frusta = profile
             .windows(2)
             .map(|p| Frustum {
@@ -326,22 +390,32 @@ impl Cutter {
             .collect();
         let reach = profile
             .iter()
-            .map(|p| (I::point(p.z_mm) + I::point(p.radius_mm)).hi)
+            .map(|p| (I::point(p.z_mm) + I::point(p.radius_mm) + outward).hi)
             .fold(0.0, f64::max);
-        Self { frusta, reach }
+        Self {
+            frusta,
+            reach,
+            inward,
+            outward,
+        }
     }
 
     fn covers(&self, cell: Vector, at: Placement) -> bool {
         let (z, r) = at.cutter_coordinates(cell);
-        self.frusta
-            .iter()
-            .any(|f| f.z0 < f.z1 && z.lo >= f.z0 && z.hi <= f.z1 && r.hi <= f.radius_over(z).lo)
+        self.frusta.iter().any(|f| {
+            f.z0 < f.z1
+                && z.lo >= f.z0
+                && z.hi <= f.z1
+                && r.hi <= (f.radius_over(z) - self.inward).lo.max(0.0)
+        })
     }
 
     fn may_touch(&self, cell: Vector, span: Placement) -> bool {
         let (z, r) = span.cutter_coordinates(cell);
-        self.frusta
-            .iter()
-            .any(|f| z.hi >= f.z0 && z.lo <= f.z1 && r.lo <= f.radius_over(z.clamp(f.z0, f.z1)).hi)
+        self.frusta.iter().any(|f| {
+            z.hi >= f.z0
+                && z.lo <= f.z1
+                && r.lo <= (f.radius_over(z.clamp(f.z0, f.z1)) + self.outward).hi
+        })
     }
 }

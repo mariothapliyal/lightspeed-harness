@@ -33,9 +33,12 @@ impl Interval {
         }
     }
 
-    fn square(self) -> Self {
+    pub(super) fn square(self) -> Self {
         if self == Self::ZERO {
             return Self::ZERO;
+        }
+        if self == Self::ONE || self == Self::point(-1.0) {
+            return Self::ONE;
         }
         let min = self.lo.max(0.0).max(-self.hi);
         let max = self.lo.abs().max(self.hi.abs());
@@ -113,6 +116,9 @@ pub(super) fn norm([a, b, c]: Vector) -> Interval {
     let squared = a.square() + b.square() + c.square();
     if squared == Interval::ZERO {
         return Interval::ZERO;
+    }
+    if squared == Interval::ONE {
+        return Interval::ONE;
     }
     Interval::outward(squared.lo.max(0.0).sqrt(), squared.hi.max(0.0).sqrt())
         .clamp(0.0, f64::INFINITY)
