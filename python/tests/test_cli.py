@@ -4,9 +4,11 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
+import unittest
 from pathlib import Path
 
 from lightspeed_agent.cli import main
@@ -148,25 +150,54 @@ class Cli(HubCase):
         self.assertIn("inside the data directory", out["error"])
         self.assertEqual(list(self.root.iterdir()), [])
 
-    def test_a_temporary_folder_named_as_the_data_directory_is_never_written_to(self):
-        # A fresh process, so Python has not yet chosen its temporary folder.
-        self.root.mkdir()
+    def scratch_probe(self, **folders):
+        """Asks for the scratch folder in a fresh process, so Python has not yet
+        chosen its temporary folder. Returns what was said and what was opened."""
         tests = Path(__file__).resolve().parent
+        env = {k: v for k, v in os.environ.items() if k not in ("TMPDIR", "TEMP", "TMP")}
         done = subprocess.run(
             [sys.executable, str(tests / "scratch_probe.py")],
-            env={
-                **os.environ,
-                "TMPDIR": str(self.root),
-                "LSH_ROOT": str(self.root),
-                "PYTHONPATH": str(tests.parent),
-            },
+            env={**env, **folders, "LSH_ROOT": str(self.root), "PYTHONPATH": str(tests.parent)},
             capture_output=True,
             text=True,
             check=True,
         )
-        refusal, opened = done.stdout.strip().splitlines()
-        self.assertIn("inside the data directory", refusal)
+        return done.stdout.strip().splitlines()
+
+    def test_a_temporary_folder_named_as_the_data_directory_is_never_written_to(self):
+        self.root.mkdir()
+        said, opened = self.scratch_probe(TMPDIR=str(self.root))
+        self.assertIn("inside the data directory", said)
         self.assertEqual(opened, "[]")
+
+    @unittest.skipUnless(sys.platform == "linux", "relies on the Linux path length limit")
+    def test_a_first_folder_that_takes_no_files_does_not_lead_to_a_write_in_the_data_directory(
+        self,
+    ):
+        # A folder whose path is so long that no file can be made in it, though it
+        # exists and looks writable.
+        self.root.mkdir()
+        outside = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, outside)
+        full = outside
+        while len(str(full)) < 4089:
+            full = full / ("x" * min(200, 4089 - len(str(full)) - 1))
+            os.mkdir(full)
+        self.assertTrue(os.access(full, os.W_OK | os.X_OK))
+        said, opened = self.scratch_probe(TMPDIR=str(full), TEMP=str(self.root))
+        self.assertIn("inside the data directory", said)
+        self.assertEqual(opened, "[]")
+
+    def test_measurements_that_are_not_an_object_are_refused(self):
+        script = self.folder / "listed.py"
+        script.write_text(
+            'import json\nprint(json.dumps({"truth": "simulated", "failed": "crashed", '
+            '"measurements": []}))\n'
+        )
+        code, out = self.run_plan({}, trial_command=[sys.executable, str(script)])
+        self.assertEqual(code, 1)
+        self.assertIn("measurements must be an object", out["error"])
+        self.assertEqual(self.hub.experiment("e1")["trials"], [])
 
     def test_a_practice_id_that_is_not_text_is_refused_before_the_hub_is_asked(self):
         code, out = self.run_plan({}, promote={"practice": ["p1"], "statement": "Use it."})

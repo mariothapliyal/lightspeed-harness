@@ -149,17 +149,17 @@ class Hub:
                     "set TMPDIR to a folder outside it"
                 )
 
-        if tempfile.tempdir is None:
-            # Python finds its temporary folder by writing a probe file into each
-            # candidate in turn, so the candidates it could reach are checked first.
-            for candidate in _temporary_candidates():
-                folder = Path(candidate).resolve()
-                refuse_inside(folder)
-                if folder.is_dir() and os.access(folder, os.W_OK | os.X_OK):
-                    break
-        folder = Path(tempfile.gettempdir()).resolve()
-        refuse_inside(folder)
-        return str(folder)
+        # Python would find its temporary folder by writing a probe file into each
+        # candidate in turn, so the search is done here instead: a candidate is
+        # checked against the data directory before anything is written into it.
+        chosen = tempfile.tempdir
+        candidates = _temporary_candidates() if chosen is None else [os.fsdecode(chosen)]
+        for candidate in candidates:
+            folder = Path(candidate).resolve()
+            refuse_inside(folder)
+            if _takes_files(folder):
+                return str(folder)
+        raise HubError("no usable temporary folder; set TMPDIR to one outside the data directory")
 
     def _query(self, args: Sequence[str]) -> Any:
         answer = self._ask(args)
@@ -255,3 +255,13 @@ def _temporary_candidates() -> list[str]:
         return list(listed())
     named = [os.environ[name] for name in ("TMPDIR", "TEMP", "TMP") if os.environ.get(name)]
     return [*named, os.getcwd()]
+
+
+def _takes_files(folder: Path) -> bool:
+    try:
+        handle, name = tempfile.mkstemp(prefix="lsh-probe-", dir=folder)
+    except OSError:
+        return False
+    os.close(handle)
+    os.unlink(name)
+    return True
