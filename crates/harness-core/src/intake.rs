@@ -170,20 +170,15 @@ fn dimension(line: &str, bare: &str) -> Reading {
     if before.ends_with(['+', '-']) {
         return question_unread(line);
     }
-    let label = text[..start].to_ascii_lowercase();
-    let measure = if ["depth", "deep", "length", "long"]
-        .iter()
-        .any(|w| label.contains(w))
-    {
-        Some(Measure::Length)
-    } else if ["ø", "⌀", "dia", "bore", "hole"]
-        .iter()
-        .any(|w| label.contains(w))
-        || text[..start].contains('Ø')
-    {
-        Some(Measure::Diameter)
-    } else {
-        None
+    let label = text.to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| label.contains(w));
+    let says_length = has(&["depth", "deep", "length", "long"]);
+    let says_diameter = has(&["ø", "⌀", "dia", "bore"]) || text.contains('Ø');
+    let measure = match (says_length, says_diameter || has(&["hole"])) {
+        (true, _) if says_diameter => None,
+        (true, _) => Some(Measure::Length),
+        (false, true) => Some(Measure::Diameter),
+        (false, false) => None,
     };
     let (nominal, rest) = number_prefix(&text[start..]);
     let Some(nominal) = nominal else {
@@ -236,7 +231,7 @@ fn dimension(line: &str, bare: &str) -> Reading {
             return Reading::Question(format!("{line:?} gives a size with no unit. Which unit?"))
         }
     };
-    if skip_unit(rest).chars().any(|c| c.is_ascii_digit()) {
+    if has_another_size(skip_unit(rest)) {
         return Reading::Question(format!(
             "{line:?} gives more than one size. Which one applies?"
         ));
@@ -278,6 +273,19 @@ fn unit_word(text: &str) -> String {
         .chars()
         .take_while(|c| c.is_alphabetic() || *c == 'µ' || *c == '"')
         .collect()
+}
+
+/// Whether the text holds a number with a length unit, such as "or 25 mm".
+fn has_another_size(text: &str) -> bool {
+    let mut previous = ' ';
+    text.char_indices().any(|(index, c)| {
+        let starts = c.is_ascii_digit() && !(previous.is_ascii_digit() || previous == '.');
+        previous = c;
+        starts && {
+            let (value, rest) = number_prefix(&text[index..]);
+            value.is_some() && unit_prefix(rest.trim_start()).is_some()
+        }
+    })
 }
 
 fn unit_prefix(text: &str) -> Option<LengthUnit> {
@@ -399,14 +407,24 @@ mod tests {
 
     #[test]
     fn depth_is_a_length_not_a_diameter() {
-        let got = kinds("Hole depth 10 mm ±0.1 mm\n");
-        assert!(matches!(
-            got.as_slice(),
-            [Ok(RequirementKind::Dimension {
-                measure: Some(Measure::Length),
-                ..
-            })]
-        ));
+        let measures: Vec<_> = kinds(
+            "Hole depth 10 mm ±0.1 mm\nHole 10 mm ±0.1 mm deep\nBore depth 12 mm ±0.1 mm\nBore 20 mm ±0.1 mm (see Detail 2)\n",
+        )
+        .into_iter()
+        .map(|kind| match kind {
+            Ok(RequirementKind::Dimension { measure, .. }) => measure,
+            other => panic!("{other:?}"),
+        })
+        .collect();
+        assert_eq!(
+            measures,
+            vec![
+                Some(Measure::Length),
+                Some(Measure::Length),
+                None,
+                Some(Measure::Diameter)
+            ]
+        );
     }
 
     #[test]
