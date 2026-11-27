@@ -824,11 +824,14 @@ impl Options<'_> {
                             hole.axis_origin_mm =
                                 hole.axis_origin_mm.map(|coordinate| coordinate * factor);
                         }
-                        shape = Some(PartShape {
-                            bbox_mm,
-                            volume_mm3: self.shape.volume_mm3 * factor.powi(3),
-                            holes,
-                        });
+                        shape = Some(
+                            PartShape {
+                                bbox_mm,
+                                volume_mm3: self.shape.volume_mm3 * factor.powi(3),
+                                holes,
+                            }
+                            .normalize_bores(),
+                        );
                         (Change::Scale { factor, bbox_mm }, format!("Scale the design to {:.2}% to fit the travel with stock; verify all dimensions still meet the requirements.", 100.0 * factor))
                     }
                     DfmIssue::HoleDiameter | DfmIssue::HoleReach => {
@@ -961,8 +964,118 @@ mod option_tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
-    use crate::geometry::{Feature, FeatureKind};
+    use crate::geometry::{Feature, FeatureKind, GeometryReport, Measurements};
     use crate::shop::{CuttingTool, MaterialPrice};
+    use crate::LengthUnit;
+
+    #[test]
+    fn widening_a_pilot_matches_fresh_dfm_and_pricing_of_the_merged_bore() {
+        let pilot = Feature {
+            id: "pilot".to_owned(),
+            kind: FeatureKind::Hole,
+            diameter_mm: 3.0,
+            length_mm: 6.0,
+            through: Some(false),
+            axis_origin_mm: [0.0; 3],
+            axis_direction: [0.0, 0.0, 1.0],
+        };
+        let counterbore = Feature {
+            id: "counterbore".to_owned(),
+            diameter_mm: 8.0,
+            through: Some(true),
+            axis_origin_mm: [0.0, 0.0, 6.0],
+            ..pilot.clone()
+        };
+        let mut geometry = GeometryReport {
+            method: "test".to_owned(),
+            source_unit: LengthUnit::Millimetre,
+            valid: true,
+            findings: Vec::new(),
+            measurements: Some(Measurements {
+                volume_mm3: 4400.0,
+                area_mm2: 1000.0,
+                bbox_min_mm: [0.0; 3],
+                bbox_max_mm: [20.0, 20.0, 12.0],
+            }),
+            features: vec![pilot, counterbore],
+        };
+        let shape = PartShape::from_report(&geometry).unwrap();
+        let profile = MachineProfile {
+            name: "mill".to_owned(),
+            travel_mm: [30.0; 3],
+            materials: BTreeSet::from(["steel".to_owned()]),
+            tools: vec![CuttingTool {
+                diameter_mm: 8.0,
+                reach_mm: 7.0,
+            }],
+        };
+        let findings = profile_check(&shape, Some("steel"), &profile, 0.0);
+        assert_eq!(findings.len(), 1);
+        assert!(matches!(findings[0].issue, DfmIssue::HoleDiameter));
+        let digest = Digest::of(b"test");
+        let report = DfmReport {
+            revision: digest.clone(),
+            inspection: digest.clone(),
+            shop: TenantId::parse("shop").unwrap(),
+            price_book: None,
+            profiles: BTreeMap::from([(
+                "mill".to_owned(),
+                ProfileCheck {
+                    profile: digest,
+                    capable: false,
+                    findings,
+                },
+            )]),
+            assumptions: Vec::new(),
+        };
+        let book = PriceBook {
+            materials: BTreeMap::from([(
+                "steel".to_owned(),
+                MaterialPrice {
+                    density_kg_m3: 7800.0,
+                    price_per_kg_cents: 1000,
+                    removal_rate_mm3_min: 5000.0,
+                },
+            )]),
+            machine_rate_cents_per_hour: BTreeMap::from([("mill".to_owned(), 6000)]),
+            setup_cents: 0,
+            per_hole_minutes: 1.0,
+            stock_allowance_mm_per_side: 0.0,
+            gst_basis_points: 0,
+            validity_days: 1,
+        };
+        let profiles = BTreeMap::from([("mill".to_owned(), profile)]);
+        let options = Options {
+            book: &book,
+            profiles: &profiles,
+            shape: &shape,
+            material: Some("steel"),
+            quantity: Some(1),
+        };
+        let proposed = options.propose(&report);
+        assert_eq!(proposed.len(), 1);
+        let widened = &proposed[0];
+        assert!(matches!(
+            widened.change,
+            Change::Hole {
+                diameter_mm: 8.0,
+                depth_mm: 6.0
+            }
+        ));
+
+        geometry.features[0].diameter_mm = 8.0;
+        geometry.measurements.as_mut().unwrap().volume_mm3 -=
+            std::f64::consts::PI * (16.0 - 2.25) * 6.0;
+        let fresh = PartShape::from_report(&geometry).unwrap();
+        let findings = profile_check(&fresh, Some("steel"), &profiles["mill"], 0.0);
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].reason.contains("needs 12.000 mm of reach"));
+        assert_eq!(widened.remaining_findings, findings);
+        assert_eq!(
+            widened.after,
+            Some(price(&fresh, "steel", "mill", &book, 1).unwrap())
+        );
+    }
 
     #[test]
     fn shortening_a_high_opening_blind_pilot_keeps_the_counterbore_blocked() {

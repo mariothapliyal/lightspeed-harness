@@ -197,8 +197,9 @@ impl PartShape {
         Ok(Self {
             bbox_mm,
             volume_mm3: m.volume_mm3,
-            holes: merge_bores(holes),
-        })
+            holes,
+        }
+        .normalize_bores())
     }
 
     pub fn stock_mm(&self, allowance: f64) -> [f64; 3] {
@@ -224,7 +225,12 @@ impl PartShape {
             hole.diameter_mm = diameter_mm;
             hole.length_mm = length_mm;
         }
-        adjusted
+        adjusted.normalize_bores()
+    }
+
+    pub fn normalize_bores(mut self) -> Self {
+        self.holes = merge_bores(self.holes);
+        self
     }
 }
 
