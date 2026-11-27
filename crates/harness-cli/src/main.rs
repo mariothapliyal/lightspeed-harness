@@ -463,7 +463,10 @@ fn request(action: Action, actor: &ActorId) -> Result<Request, Error> {
             quote: Digest::parse(&quote)?,
         },
         Action::ServeMcp | Action::ServeHttp { .. } => {
-            return Err(Error::invalid("command", "server actions are handled at startup"));
+            return Err(Error::invalid(
+                "command",
+                "server actions are handled at startup",
+            ));
         }
         Action::Research(action) => return research(action),
         Action::State => return Ok(Request::Query(Query::State)),
@@ -526,7 +529,7 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
             } else {
                 0
             };
-            (serde_json::to_value(result)?, code)
+            Ok((serde_json::to_value(result)?, code))
         }
         Request::Query(Query::Verify) => {
             Ok((serde_json::to_value(hub.verify(&context.tenant)?)?, 0))
@@ -543,7 +546,8 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
                 .collect();
             Ok((serde_json::to_value(found)?, 0))
         }
-    }.map(Some)
+    }
+    .map(Some)
 }
 
 /// Nothing has reached the hub while a command is being read, so a file that
@@ -637,7 +641,7 @@ mod tests {
             "lsh", "--root", "r", "--tenant", "t", "--actor", "a", "research",
         ];
         let cli = Cli::try_parse_from(base.iter().chain(args)).unwrap();
-        request(cli.action, "a")
+        request(cli.action, &ActorId::parse("a").unwrap())
     }
 
     #[test]

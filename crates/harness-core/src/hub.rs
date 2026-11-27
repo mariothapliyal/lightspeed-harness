@@ -438,7 +438,6 @@ impl Hub {
             .ok_or_else(|| Error::not_found("tenant", &context.tenant))?;
         // Every event must pass against the state the earlier ones leave
         // behind, before anything is written.
-        let at_ms = self.clock.now_ms();
         let mut trial = state.clone();
         for kind in &plan.kinds {
             TenantState::check_limits(kind)?;
