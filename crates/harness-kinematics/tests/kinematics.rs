@@ -1404,6 +1404,22 @@ fn rotary_workpiece_checks_collect_load_envelope_and_static_torque_violations() 
 }
 
 #[test]
+fn measured_gauge_tolerance_includes_both_decimal_endpoints() {
+    let set_gauge = |measured_gauge_mm| {
+        qa_tool().with_settings(ToolSettings {
+            measured_gauge_mm: Some(measured_gauge_mm),
+            measured_tolerance_mm: Some(0.03),
+            ..ToolSettings::default()
+        })
+    };
+    let endpoints = [19.97, 20.03].map(set_gauge);
+    assert!(endpoints.iter().all(Result::is_ok), "{endpoints:?}");
+    for outside in [19.969, 20.031] {
+        assert_eq!(set_gauge(outside), Err(ToolError::MeasuredGauge));
+    }
+}
+
+#[test]
 fn cutter_length_and_measured_gauge_are_separate_from_nominal_geometry() {
     let machine = Machine::new(qa_profile(&[])).unwrap();
     let settings = ToolSettings {

@@ -162,9 +162,10 @@ impl ToolAssembly {
             let tolerance = settings
                 .measured_tolerance_mm
                 .ok_or(ToolError::MeasuredTolerance)?;
+            let roundoff_mm = 2.0 * f64::EPSILON * self.gauge_length_mm.max(1.0);
             if !gauge.is_finite()
                 || gauge <= 0.0
-                || (gauge - self.gauge_length_mm).abs() > tolerance
+                || (gauge - self.gauge_length_mm).abs() > tolerance + roundoff_mm
             {
                 return Err(ToolError::MeasuredGauge);
             }
