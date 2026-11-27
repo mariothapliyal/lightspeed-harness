@@ -7,11 +7,14 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use harness_core::artifact::MAX_ARTIFACT_BYTES;
+use harness_core::requirement::{Measure, RequirementContent, RequirementKind, Source};
 use harness_core::research::stock_model::{record_stock_trial, StockTrialSpec};
 use harness_core::research::{Number, Outcome, ResearchCommand, Subject, TruthKind};
 use harness_core::{
-    ActorId, Command, Context, Digest, Error, ExperimentId, Hub, PartId, PracticeId, TenantId,
+    ActorId, Command, Context, Digest, Error, ExperimentId, Hub, Length, LengthUnit, PartId,
+    PracticeId, TenantId,
 };
+use harness_geometry::LocalGeometryWorker;
 
 #[derive(Parser)]
 #[command(name = "lsh", version, about = "Lightspeed harness command line")]
@@ -52,7 +55,55 @@ enum Action {
         material: Option<String>,
         #[arg(long)]
         quantity: Option<u32>,
+        /// The length unit of a role whose file has none, as ROLE=UNIT (um, mm, cm, m, in, ft).
+        #[arg(long = "unit")]
+        units: Vec<String>,
     },
+    /// Read a recorded plain-text request into unconfirmed requirements and open questions.
+    ReadIntake { part: String, artifact: String },
+    /// Record a dimension you state, as NOMINAL UPPER LOWER with units, e.g. "20 mm" "0.021 mm" "0 mm".
+    AddDimension {
+        part: String,
+        nominal: String,
+        #[arg(allow_hyphen_values = true)]
+        upper: String,
+        #[arg(allow_hyphen_values = true)]
+        lower: String,
+        /// What the size measures: diameter, or length (a hole's depth).
+        #[arg(long)]
+        measure: Option<String>,
+        /// The feature it applies to, as named by inspect-geometry.
+        #[arg(long)]
+        feature: Option<String>,
+        /// What you were told or read, in your words.
+        #[arg(long)]
+        said: String,
+    },
+    /// Confirm a requirement, optionally tying it to a feature.
+    ConfirmRequirement {
+        requirement: String,
+        #[arg(long)]
+        feature: Option<String>,
+    },
+    /// Answer an open question.
+    AnswerQuestion { question: String, answer: String },
+    /// Check, measure and find features in a revision's file.
+    InspectGeometry {
+        revision: String,
+        #[arg(long, default_value = "geometry")]
+        role: String,
+        /// A second file of the same part to measure by another method and compare.
+        #[arg(long)]
+        cross_check: Option<String>,
+    },
+    /// Draw a revision's file as SVG, for display only.
+    RenderGeometry {
+        revision: String,
+        #[arg(long, default_value = "geometry")]
+        role: String,
+    },
+    /// Check the part's requirements against a revision.
+    CheckRequirements { revision: String },
     /// Run R&D experiments and manage the practices they prove.
     #[command(subcommand)]
     Research(Research),
@@ -267,7 +318,7 @@ fn read_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, Error> {
     Ok(bytes)
 }
 
-fn request(action: Action) -> Result<Request, Error> {
+fn request(action: Action, actor: &str) -> Result<Request, Error> {
     Ok(Request::Command(Box::new(match action {
         Action::CreatePart { part, name } => Command::CreatePart {
             part: PartId::parse(&part)?,
@@ -286,7 +337,23 @@ fn request(action: Action) -> Result<Request, Error> {
             artifacts,
             material,
             quantity,
+            units,
         } => {
+            let mut unit_by_role = BTreeMap::new();
+            for entry in units {
+                let (role, unit) = entry
+                    .split_once('=')
+                    .ok_or_else(|| Error::invalid("unit", "expected ROLE=UNIT"))?;
+                if unit_by_role
+                    .insert(role.to_owned(), LengthUnit::parse(unit)?)
+                    .is_some()
+                {
+                    return Err(Error::invalid(
+                        "unit",
+                        format!("role {role} is given a unit twice"),
+                    ));
+                }
+            }
             let mut by_role = BTreeMap::new();
             for entry in artifacts {
                 let (role, digest) = entry
@@ -308,25 +375,92 @@ fn request(action: Action) -> Result<Request, Error> {
                 artifacts: by_role,
                 material,
                 quantity,
+                units: unit_by_role,
             }
         }
+        Action::ReadIntake { part, artifact } => Command::ReadIntake {
+            part: PartId::parse(&part)?,
+            artifact: Digest::parse(&artifact)?,
+        },
+        Action::AddDimension {
+            part,
+            nominal,
+            upper,
+            lower,
+            measure,
+            feature,
+            said,
+        } => Command::AddRequirement {
+            content: RequirementContent {
+                part: PartId::parse(&part)?,
+                feature,
+                requirement: RequirementKind::Dimension {
+                    nominal: Length::parse(&nominal)?,
+                    upper: Length::parse(&upper)?,
+                    lower: Length::parse(&lower)?,
+                    measure: measure.as_deref().map(Measure::parse).transpose()?,
+                },
+                source: Source::Stated {
+                    by: ActorId::parse(actor)?,
+                    text: said,
+                },
+            },
+        },
+        Action::ConfirmRequirement {
+            requirement,
+            feature,
+        } => Command::ConfirmRequirement {
+            requirement: Digest::parse(&requirement)?,
+            feature,
+        },
+        Action::AnswerQuestion { question, answer } => Command::AnswerQuestion {
+            question: Digest::parse(&question)?,
+            answer,
+        },
+        Action::InspectGeometry {
+            revision,
+            role,
+            cross_check,
+        } => Command::InspectGeometry {
+            revision: Digest::parse(&revision)?,
+            role,
+            cross_check,
+        },
+        Action::RenderGeometry { revision, role } => Command::RenderGeometry {
+            revision: Digest::parse(&revision)?,
+            role,
+        },
+        Action::CheckRequirements { revision } => Command::CheckRequirements {
+            revision: Digest::parse(&revision)?,
+        },
         Action::Research(action) => return research(action),
         Action::State => return Ok(Request::Query(Query::State)),
         Action::Verify => return Ok(Request::Query(Query::Verify)),
     })))
 }
 
-fn run(cli: Cli) -> Result<(serde_json::Value, bool), Error> {
+/// Exit code for a refused command.
+const REFUSED: u8 = 1;
+/// Exit code for a check or inspection that ran and did not pass.
+const NOT_PASSED: u8 = 3;
+
+fn run(cli: Cli) -> Result<(serde_json::Value, u8), Error> {
     let context = Context {
         tenant: TenantId::parse(&cli.tenant)?,
         actor: ActorId::parse(&cli.actor)?,
     };
-    let hub = Hub::open(&cli.root);
-    match request(cli.action).map_err(bad_input)? {
+    let hub = Hub::open(&cli.root).with_geometry(Box::new(LocalGeometryWorker));
+    match request(cli.action, &cli.actor).map_err(bad_input)? {
         Request::Command(command) => {
             let result = hub.execute(&context, *command);
-            let ok = result.ok;
-            Ok((serde_json::to_value(result)?, ok))
+            let code = if !result.ok {
+                REFUSED
+            } else if result.metadata.get("passed") == Some(&serde_json::Value::Bool(false)) {
+                NOT_PASSED
+            } else {
+                0
+            };
+            Ok((serde_json::to_value(result)?, code))
         }
         Request::SimulateStock {
             experiment,
@@ -334,15 +468,13 @@ fn run(cli: Cli) -> Result<(serde_json::Value, bool), Error> {
             input,
         } => {
             let result = record_stock_trial(&hub, &context, experiment, arm, &input)?;
-            let ok = result.ok;
-            Ok((serde_json::to_value(result)?, ok))
+            let code = if result.ok { 0 } else { REFUSED };
+            Ok((serde_json::to_value(result)?, code))
         }
         Request::Query(Query::Verify) => {
-            Ok((serde_json::to_value(hub.verify(&context.tenant)?)?, true))
+            Ok((serde_json::to_value(hub.verify(&context.tenant)?)?, 0))
         }
-        Request::Query(Query::State) => {
-            Ok((serde_json::to_value(hub.state(&context.tenant)?)?, true))
-        }
+        Request::Query(Query::State) => Ok((serde_json::to_value(hub.state(&context.tenant)?)?, 0)),
         Request::Query(Query::Practices {
             subject,
             conditions,
@@ -352,7 +484,7 @@ fn run(cli: Cli) -> Result<(serde_json::Value, bool), Error> {
                 .research
                 .active_practices(subject, &conditions)
                 .collect();
-            Ok((serde_json::to_value(found)?, true))
+            Ok((serde_json::to_value(found)?, 0))
         }
     }
 }
@@ -375,16 +507,16 @@ fn refused(error: &Error) -> serde_json::Value {
 }
 
 fn main() -> ExitCode {
-    let (value, ok) = match run(Cli::parse()) {
+    let (value, code) = match run(Cli::parse()) {
         Ok(output) => output,
-        Err(error) => (refused(&error), false),
+        Err(error) => (refused(&error), REFUSED),
     };
     let printed = serde_json::to_string_pretty(&value)
         .map_err(std::io::Error::from)
         .and_then(|text| writeln!(std::io::stdout().lock(), "{text}"));
     // The reader may have gone away, for example a closed pipe.
-    if ok && printed.is_ok() {
-        ExitCode::SUCCESS
+    if printed.is_ok() {
+        ExitCode::from(code)
     } else {
         ExitCode::FAILURE
     }
@@ -441,7 +573,7 @@ mod tests {
             "lsh", "--root", "r", "--tenant", "t", "--actor", "a", "research",
         ];
         let cli = Cli::try_parse_from(base.iter().chain(args)).unwrap();
-        request(cli.action)
+        request(cli.action, "a")
     }
 
     #[test]

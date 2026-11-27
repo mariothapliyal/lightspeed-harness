@@ -197,6 +197,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "harness-core",
+ "harness-geometry",
  "serde",
  "serde_json",
  "tempfile",
@@ -233,6 +234,15 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "harness-geometry"
+version = "0.1.0"
+dependencies = [
+ "harness-core",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

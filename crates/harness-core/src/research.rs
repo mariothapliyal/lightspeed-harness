@@ -14,7 +14,6 @@ use num_traits::{One, Signed, ToPrimitive, Zero};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
-use crate::event::EventBody;
 use crate::ids::{ActorId, Digest, ExperimentId, PracticeId};
 use crate::result::ToolResult;
 use crate::state::ArtifactInfo;
@@ -1395,15 +1394,15 @@ impl ResearchState {
     }
 
     /// Applies a record that has passed [`Self::check`].
-    pub fn apply(&mut self, record: &ResearchEvent, event: &EventBody) -> Result<()> {
+    pub fn apply(&mut self, record: &ResearchEvent, actor: &ActorId, at_ms: u64) -> Result<()> {
         match record {
             ResearchEvent::ExperimentOpened { experiment, spec } => {
                 self.experiments.insert(
                     experiment.clone(),
                     Experiment {
                         spec: spec.clone(),
-                        opened_by: event.actor.clone(),
-                        opened_at_ms: event.at_ms,
+                        opened_by: actor.clone(),
+                        opened_at_ms: at_ms,
                         trials: Vec::new(),
                         conclusion: None,
                     },
@@ -1432,8 +1431,8 @@ impl ResearchState {
                     measurements: measurements.clone(),
                     evidence: evidence.clone(),
                     note: note.clone(),
-                    actor: event.actor.clone(),
-                    at_ms: event.at_ms,
+                    actor: actor.clone(),
+                    at_ms,
                     stock_model: stock_model.clone(),
                 });
             }
@@ -1471,8 +1470,8 @@ impl ResearchState {
                     evidence: conclusion.evidence,
                     result: result.clone(),
                     baseline: conclusion.baseline.clone(),
-                    promoted_by: event.actor.clone(),
-                    promoted_at_ms: event.at_ms,
+                    promoted_by: actor.clone(),
+                    promoted_at_ms: at_ms,
                     retired: None,
                 };
                 self.practices.insert(practice.clone(), promoted);
@@ -1484,8 +1483,8 @@ impl ResearchState {
                     .ok_or_else(|| Error::not_found("practice", practice))?;
                 found.retired = Some(Retirement {
                     reason: reason.clone(),
-                    by: event.actor.clone(),
-                    at_ms: event.at_ms,
+                    by: actor.clone(),
+                    at_ms,
                 });
             }
         }

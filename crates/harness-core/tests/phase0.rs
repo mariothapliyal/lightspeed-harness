@@ -71,6 +71,7 @@ fn revise(
             artifacts: BTreeMap::from([("geometry".to_owned(), geometry.clone())]),
             material: Some("6061-T6".into()),
             quantity: Some(10),
+            units: BTreeMap::new(),
         },
     )
 }
@@ -136,6 +137,7 @@ fn a_refused_command_explains_itself_and_writes_nothing() {
                 artifacts: BTreeMap::new(),
                 material: None,
                 quantity: Some(0),
+                units: BTreeMap::new(),
             },
         ),
     ];
@@ -314,6 +316,7 @@ fn oversized_metadata_fields_and_artifact_counts_are_refused() {
                 artifacts: BTreeMap::from([(long.clone(), geometry.clone())]),
                 material: None,
                 quantity: None,
+                units: BTreeMap::new(),
             },
         ),
         hub_instance.execute(
@@ -324,6 +327,7 @@ fn oversized_metadata_fields_and_artifact_counts_are_refused() {
                 artifacts: BTreeMap::from([("geometry".to_owned(), geometry)]),
                 material: Some(long),
                 quantity: None,
+                units: BTreeMap::new(),
             },
         ),
         hub_instance.execute(
@@ -334,6 +338,7 @@ fn oversized_metadata_fields_and_artifact_counts_are_refused() {
                 artifacts: too_many,
                 material: None,
                 quantity: None,
+                units: BTreeMap::new(),
             },
         ),
     ];
@@ -365,4 +370,112 @@ fn historical_events_exceeding_new_metadata_limits_still_replay() {
     let state = hub_instance.verify(&ctx.tenant).unwrap();
     assert_eq!(state.parts[&part("legacy")].name, long_name);
     assert!(create_part(&hub_instance, &ctx, "new-part").ok);
+}
+
+#[test]
+fn a_hub_that_has_only_read_rechecks_against_another_hubs_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context("acme");
+    let first = hub(dir.path());
+    let second = hub(dir.path());
+    assert!(create_part(&first, &ctx, "seed").ok);
+    assert_eq!(second.state(&ctx.tenant).unwrap().parts.len(), 1);
+    assert!(create_part(&first, &ctx, "target").ok);
+    let stale = create_part(&second, &ctx, "target");
+    assert!(!stale.ok);
+    assert!(format!("{stale:?}").contains("already exists"), "{stale:?}");
+    assert!(create_part(&second, &ctx, "other").ok);
+    assert_eq!(hub(dir.path()).verify(&ctx.tenant).unwrap().parts.len(), 3);
+}
+
+#[test]
+fn hubs_writing_at_once_keep_every_commit_and_one_creation_per_part() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context("acme");
+    assert!(create_part(&hub(dir.path()), &ctx, "seed").ok);
+    let results: Vec<(bool, bool)> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..8)
+            .map(|index| {
+                let ctx = ctx.clone();
+                let root = dir.path();
+                scope.spawn(move || {
+                    let hub = hub(root);
+                    let same = create_part(&hub, &ctx, "target").ok;
+                    let own = create_part(&hub, &ctx, &format!("own{index}")).ok;
+                    (same, own)
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect()
+    });
+    assert_eq!(results.iter().filter(|(same, _)| *same).count(), 1);
+    assert!(results.iter().all(|(_, own)| *own));
+    let state = hub(dir.path()).verify(&ctx.tenant).unwrap();
+    assert_eq!(state.parts.len(), 10);
+    assert_eq!(state.seq, 10);
+}
+
+#[test]
+fn a_tenant_waiting_on_its_lock_does_not_stall_other_tenants() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let (busy, free) = (context("acme"), context("other"));
+    assert!(create_part(&hub, &busy, "seed").ok);
+    assert!(create_part(&hub, &free, "seed").ok);
+    let held = fs::File::options()
+        .write(true)
+        .open(dir.path().join("acme").join("events.lock"))
+        .unwrap();
+    held.lock().unwrap();
+    std::thread::scope(|scope| {
+        let stalled = scope.spawn(|| create_part(&hub, &busy, "waiting"));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(!stalled.is_finished());
+        let other = scope.spawn(|| {
+            let created = create_part(&hub, &free, "free").ok;
+            let parts = hub.state(&free.tenant).unwrap().parts.len();
+            (created, parts, hub.verify(&free.tenant).unwrap().seq)
+        });
+        let start = std::time::Instant::now();
+        while !other.is_finished() && start.elapsed() < std::time::Duration::from_secs(5) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let finished = other.is_finished();
+        held.unlock().unwrap();
+        assert!(finished, "another tenant waited on acme's lock");
+        assert_eq!(other.join().unwrap(), (true, 2, 2));
+        assert!(stalled.join().unwrap().ok);
+    });
+    assert_eq!(hub.verify(&busy.tenant).unwrap().seq, 2);
+}
+
+#[test]
+fn threads_sharing_one_hub_keep_every_commit_and_one_creation_per_part() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let ctx = context("acme");
+    assert!(create_part(&hub, &ctx, "seed").ok);
+    let results: Vec<(bool, bool)> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..8)
+            .map(|index| {
+                let (hub, ctx) = (&hub, &ctx);
+                scope.spawn(move || {
+                    let same = create_part(hub, ctx, "target").ok;
+                    let own = create_part(hub, ctx, &format!("own{index}")).ok;
+                    (same, own)
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect()
+    });
+    assert_eq!(results.iter().filter(|(same, _)| *same).count(), 1);
+    assert!(results.iter().all(|(_, own)| *own));
+    let state = hub.verify(&ctx.tenant).unwrap();
+    assert_eq!((state.parts.len(), state.seq), (10, 10));
 }

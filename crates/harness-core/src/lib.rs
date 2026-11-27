@@ -6,6 +6,11 @@
 //! - [`state`]: the current view, rebuilt by replaying the log.
 //! - [`research`]: the R&D harness: experiments, trials, verdicts and promoted practices.
 //! - [`hub`]: the only way to change anything, through typed commands.
+//! - [`units`]: lengths that always carry their unit.
+//! - [`requirement`]: requirements and open questions, each with its source.
+//! - [`intake`]: reads plain-text requests into requirements and questions.
+//! - [`evidence`]: the recorded outcome of a check, with what produced it.
+//! - [`geometry`]: the contract with geometry workers and their reports.
 //!
 //! Every record belongs to one tenant. Nothing is edited in place.
 
@@ -13,15 +18,21 @@ pub mod artifact;
 pub mod canonical;
 pub mod error;
 pub mod event;
+pub mod evidence;
+pub mod geometry;
 pub mod hub;
 pub mod ids;
+pub mod intake;
+pub mod requirement;
 pub mod research;
 pub mod result;
 pub mod revision;
 pub mod state;
+pub mod units;
 
 pub use error::{Error, Result};
 pub use hub::{Command, Context, Hub};
 pub use ids::{ActorId, Digest, ExperimentId, PartId, PracticeId, TenantId};
 pub use research::ResearchCommand;
 pub use result::ToolResult;
+pub use units::{Length, LengthUnit};

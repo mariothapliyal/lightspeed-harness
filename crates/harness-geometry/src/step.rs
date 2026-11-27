@@ -1,0 +1,347 @@
+//! A reader for the exchange structure of STEP files (ISO 10303-21).
+//!
+//! It turns the DATA section into entities by number. It does not interpret
+//! them; see [`crate::brep`] for that.
+
+use std::collections::HashMap;
+
+use harness_core::{Error, Result};
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Value {
+    Ref(u64),
+    Str(String),
+    Num(f64),
+    Enum(String),
+    List(Vec<Value>),
+    /// A typed value such as `LENGTH_MEASURE(1.E-07)`.
+    Typed(String, Vec<Value>),
+    Unset,
+    Derived,
+}
+
+/// One entity: usually a single record, or several for a complex entity
+/// such as `( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) )`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Entity {
+    pub records: Vec<(String, Vec<Value>)>,
+}
+
+impl Entity {
+    /// The record of a simple entity, or the named record of a complex one.
+    pub fn record(&self, name: &str) -> Option<&[Value]> {
+        self.records
+            .iter()
+            .find(|(record, _)| record == name)
+            .map(|(_, args)| args.as_slice())
+    }
+
+    pub fn name(&self) -> &str {
+        match self.records.as_slice() {
+            [(name, _)] => name,
+            _ => "",
+        }
+    }
+
+    pub fn is_complex(&self) -> bool {
+        self.records.len() > 1
+    }
+}
+
+pub type Entities = HashMap<u64, Entity>;
+
+pub fn parse(bytes: &[u8]) -> Result<Entities> {
+    let text = std::str::from_utf8(bytes).map_err(|_| invalid("the file is not text"))?;
+    if !text.trim_start().starts_with("ISO-10303-21;") {
+        return Err(invalid("it does not start with ISO-10303-21;"));
+    }
+    let data_at = text
+        .find("DATA;")
+        .ok_or_else(|| invalid("it has no DATA section"))?;
+    let data = &text[data_at + 5..];
+    let mut parser = Parser {
+        chars: data.as_bytes(),
+        at: 0,
+    };
+    let mut entities = HashMap::new();
+    loop {
+        parser.skip_space();
+        if parser.eat_word("ENDSEC") {
+            break;
+        }
+        if !parser.eat(b'#') {
+            return Err(parser.error("expected an entity such as #12 = ..."));
+        }
+        let id = parser.integer()?;
+        parser.skip_space();
+        if !parser.eat(b'=') {
+            return Err(parser.error("expected ="));
+        }
+        parser.skip_space();
+        let records = if parser.eat(b'(') {
+            let mut records = Vec::new();
+            loop {
+                parser.skip_space();
+                if parser.eat(b')') {
+                    break;
+                }
+                records.push(parser.record()?);
+            }
+            records
+        } else {
+            vec![parser.record()?]
+        };
+        parser.skip_space();
+        if !parser.eat(b';') {
+            return Err(parser.error("expected ;"));
+        }
+        if entities.insert(id, Entity { records }).is_some() {
+            return Err(invalid(format!("entity #{id} is defined twice")));
+        }
+    }
+    parser.skip_space();
+    parser.eat(b';');
+    parser.skip_space();
+    if !parser.eat_word("END-ISO-10303-21;") {
+        return Err(invalid(
+            "it has no END-ISO-10303-21; after its data, so it may be cut short",
+        ));
+    }
+    Ok(entities)
+}
+
+fn invalid(reason: impl Into<String>) -> Error {
+    Error::invalid("STEP file", reason)
+}
+
+struct Parser<'a> {
+    chars: &'a [u8],
+    at: usize,
+}
+
+impl Parser<'_> {
+    fn error(&self, reason: &str) -> Error {
+        invalid(format!("{reason} at byte {} of the DATA section", self.at))
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.chars.get(self.at).copied()
+    }
+
+    fn eat(&mut self, c: u8) -> bool {
+        if self.peek() == Some(c) {
+            self.at += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn eat_word(&mut self, word: &str) -> bool {
+        if self.chars[self.at..].starts_with(word.as_bytes()) {
+            self.at += word.len();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn skip_space(&mut self) {
+        loop {
+            while self.peek().is_some_and(|c| c.is_ascii_whitespace()) {
+                self.at += 1;
+            }
+            if self.chars[self.at..].starts_with(b"/*") {
+                match self.chars[self.at..].windows(2).position(|w| w == b"*/") {
+                    Some(end) => self.at += end + 2,
+                    None => self.at = self.chars.len(),
+                }
+            } else {
+                return;
+            }
+        }
+    }
+
+    fn integer(&mut self) -> Result<u64> {
+        let start = self.at;
+        while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+            self.at += 1;
+        }
+        std::str::from_utf8(&self.chars[start..self.at])
+            .ok()
+            .and_then(|digits| digits.parse().ok())
+            .ok_or_else(|| self.error("expected a number"))
+    }
+
+    fn keyword(&mut self) -> Result<String> {
+        let start = self.at;
+        while self
+            .peek()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+        {
+            self.at += 1;
+        }
+        if start == self.at {
+            return Err(self.error("expected a name"));
+        }
+        Ok(String::from_utf8_lossy(&self.chars[start..self.at]).into_owned())
+    }
+
+    fn record(&mut self) -> Result<(String, Vec<Value>)> {
+        self.skip_space();
+        let name = self.keyword()?;
+        self.skip_space();
+        let args = self.list()?;
+        Ok((name, args))
+    }
+
+    fn list(&mut self) -> Result<Vec<Value>> {
+        if !self.eat(b'(') {
+            return Err(self.error("expected ("));
+        }
+        let mut values = Vec::new();
+        loop {
+            self.skip_space();
+            if self.eat(b')') {
+                return Ok(values);
+            }
+            values.push(self.value()?);
+            self.skip_space();
+            if !self.eat(b',') {
+                self.skip_space();
+                if self.eat(b')') {
+                    return Ok(values);
+                }
+                return Err(self.error("expected , or )"));
+            }
+        }
+    }
+
+    fn value(&mut self) -> Result<Value> {
+        match self.peek() {
+            Some(b'#') => {
+                self.at += 1;
+                Ok(Value::Ref(self.integer()?))
+            }
+            Some(b'\'') => {
+                self.at += 1;
+                let mut bytes = Vec::new();
+                loop {
+                    match self.peek() {
+                        None => return Err(self.error("unterminated string")),
+                        Some(b'\'') if self.chars.get(self.at + 1) == Some(&b'\'') => {
+                            bytes.push(b'\'');
+                            self.at += 2;
+                        }
+                        Some(b'\'') => {
+                            self.at += 1;
+                            break;
+                        }
+                        Some(c) => {
+                            bytes.push(c);
+                            self.at += 1;
+                        }
+                    }
+                }
+                Ok(Value::Str(String::from_utf8_lossy(&bytes).into_owned()))
+            }
+            Some(b'.')
+                if self
+                    .chars
+                    .get(self.at + 1)
+                    .is_some_and(u8::is_ascii_alphabetic) =>
+            {
+                self.at += 1;
+                let name = self.keyword()?;
+                if !self.eat(b'.') {
+                    return Err(self.error("unterminated enumeration"));
+                }
+                Ok(Value::Enum(name))
+            }
+            Some(b'(') => Ok(Value::List(self.list()?)),
+            Some(b'$') => {
+                self.at += 1;
+                Ok(Value::Unset)
+            }
+            Some(b'*') => {
+                self.at += 1;
+                Ok(Value::Derived)
+            }
+            Some(b'"') => {
+                // Binary values are not used by the shapes read here.
+                self.at += 1;
+                while self.peek().is_some_and(|c| c != b'"') {
+                    self.at += 1;
+                }
+                self.at += 1;
+                Ok(Value::Unset)
+            }
+            Some(c) if c.is_ascii_digit() || matches!(c, b'-' | b'+' | b'.') => {
+                let start = self.at;
+                self.at += 1;
+                while self.peek().is_some_and(|c| {
+                    c.is_ascii_digit() || matches!(c, b'.' | b'E' | b'e' | b'-' | b'+')
+                }) {
+                    self.at += 1;
+                }
+                std::str::from_utf8(&self.chars[start..self.at])
+                    .ok()
+                    .and_then(|text| text.parse::<f64>().ok())
+                    .filter(|value| value.is_finite())
+                    .map(Value::Num)
+                    .ok_or_else(|| self.error("expected a number"))
+            }
+            Some(c) if c.is_ascii_alphabetic() => {
+                let name = self.keyword()?;
+                self.skip_space();
+                Ok(Value::Typed(name, self.list()?))
+            }
+            _ => Err(self.error("unexpected character")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_simple_and_complex_entities() {
+        let text = "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n#1 = CARTESIAN_POINT('it''s',(0.,-1.5,2.E+01));\n#2 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n/* note */ #3 = UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-07),#2,'a',$);\nENDSEC;\nEND-ISO-10303-21;\n";
+        let entities = parse(text.as_bytes()).unwrap();
+        assert_eq!(
+            entities[&1].record("CARTESIAN_POINT").unwrap(),
+            &[
+                Value::Str("it's".into()),
+                Value::List(vec![Value::Num(0.0), Value::Num(-1.5), Value::Num(20.0)])
+            ]
+        );
+        assert!(entities[&2].is_complex());
+        assert_eq!(
+            entities[&2].record("SI_UNIT").unwrap(),
+            &[Value::Enum("MILLI".into()), Value::Enum("METRE".into())]
+        );
+        assert_eq!(
+            entities[&3]
+                .record("UNCERTAINTY_MEASURE_WITH_UNIT")
+                .unwrap()[0],
+            Value::Typed("LENGTH_MEASURE".into(), vec![Value::Num(1e-7)])
+        );
+    }
+
+    #[test]
+    fn refuses_what_is_not_step() {
+        assert!(parse(b"solid x\nendsolid x\n").is_err());
+        assert!(parse(b"ISO-10303-21;\nDATA;\n#1 = POINT((0.,0.);\nENDSEC;\n").is_err());
+        assert!(parse(b"ISO-10303-21;\nDATA;\n#1 = A();\n#1 = B();\nENDSEC;\n").is_err());
+        let whole =
+            "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n#1 = A();\nENDSEC;\nEND-ISO-10303-21;\n";
+        assert!(parse(whole.as_bytes()).is_ok());
+        let cut = whole.trim_end().strip_suffix("END-ISO-10303-21;").unwrap();
+        assert!(parse(cut.as_bytes()).is_err());
+        let signed = format!("{whole}SIGNATURE;\nabc\nEND-SIGNATURE;\n");
+        assert!(parse(signed.as_bytes()).is_ok());
+        let commented = format!("{cut}/* END-ISO-10303-21; */\n");
+        assert!(parse(commented.as_bytes()).is_err());
+    }
+}

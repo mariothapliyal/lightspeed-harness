@@ -1,0 +1,104 @@
+//! The contract between the hub and a geometry worker.
+//!
+//! A worker reads a model file and reports what it found. The hub never trusts
+//! a worker's numbers alone: it records the report as evidence, together with
+//! the worker's name and version, and can compare it with a second method.
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::Result;
+use crate::units::LengthUnit;
+
+pub struct GeometryInput<'a> {
+    pub media_type: &'a str,
+    pub bytes: &'a [u8],
+    /// The unit the revision declares for this file. Formats that carry their
+    /// own unit, such as STEP, must agree with it; formats that do not, such
+    /// as STL, cannot be read without it.
+    pub declared_unit: Option<LengthUnit>,
+}
+
+pub trait GeometryWorker: Send + Sync {
+    fn name(&self) -> &str;
+    fn version(&self) -> &str;
+    /// Checks validity, measures, and finds features. An unreadable file is an
+    /// error; a readable but invalid one is a report with `valid` false.
+    fn inspect(&self, input: &GeometryInput<'_>) -> Result<GeometryReport>;
+    /// Draws the model as SVG, for display only.
+    fn render(&self, input: &GeometryInput<'_>) -> Result<Vec<u8>>;
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GeometryReport {
+    /// How the numbers were obtained, for example "exact b-rep integration".
+    pub method: String,
+    /// The unit the file is written in. Every number below is in millimetres.
+    pub source_unit: LengthUnit,
+    pub valid: bool,
+    pub findings: Vec<String>,
+    pub measurements: Option<Measurements>,
+    pub features: Vec<Feature>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Measurements {
+    pub volume_mm3: f64,
+    pub area_mm2: f64,
+    pub bbox_min_mm: [f64; 3],
+    pub bbox_max_mm: [f64; 3],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeatureKind {
+    /// A cylindrical face whose material is outside it.
+    Hole,
+    /// A cylindrical face whose material is inside it.
+    Boss,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Feature {
+    /// Derived from the feature's shape and position, so it stays the same
+    /// across revisions that do not move or resize it.
+    pub id: String,
+    pub kind: FeatureKind,
+    pub diameter_mm: f64,
+    /// Length along the axis.
+    pub length_mm: f64,
+    /// For holes: whether it runs right through the part.
+    pub through: Option<bool>,
+    pub axis_origin_mm: [f64; 3],
+    pub axis_direction: [f64; 3],
+}
+
+impl Measurements {
+    /// Differences larger than the tolerances, described for a person.
+    /// `relative` applies to volume and area, `absolute_mm` to the box.
+    pub fn compare(&self, other: &Measurements, relative: f64, absolute_mm: f64) -> Vec<String> {
+        let mut differences = Vec::new();
+        for (what, a, b) in [
+            ("volume (mm3)", self.volume_mm3, other.volume_mm3),
+            ("area (mm2)", self.area_mm2, other.area_mm2),
+        ] {
+            let scale = a.abs().max(b.abs()).max(f64::MIN_POSITIVE);
+            if (a - b).abs() / scale > relative {
+                differences.push(format!("{what} differs: {a:.6} against {b:.6}"));
+            }
+        }
+        for axis in 0..3 {
+            for (end, a, b) in [
+                ("minimum", self.bbox_min_mm[axis], other.bbox_min_mm[axis]),
+                ("maximum", self.bbox_max_mm[axis], other.bbox_max_mm[axis]),
+            ] {
+                if (a - b).abs() > absolute_mm {
+                    let name = ["x", "y", "z"][axis];
+                    differences.push(format!(
+                        "bounding box {end} {name} differs: {a:.6} against {b:.6} mm"
+                    ));
+                }
+            }
+        }
+        differences
+    }
+}
