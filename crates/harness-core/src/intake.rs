@@ -171,10 +171,14 @@ fn dimension(line: &str, bare: &str) -> Reading {
         return question_unread(line);
     }
     let label = text.to_ascii_lowercase();
-    let has = |words: &[&str]| words.iter().any(|w| label.contains(w));
+    let words: Vec<&str> = label
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .filter(|word| !word.is_empty())
+        .collect();
+    let has = |wanted: &[&str]| words.iter().any(|word| wanted.contains(word));
     let says_length = has(&["depth", "deep", "length", "long"]);
-    let says_diameter = has(&["ø", "⌀", "dia", "bore"]) || text.contains('Ø');
-    let measure = match (says_length, says_diameter || has(&["hole"])) {
+    let says_diameter = has(&["dia", "diameter", "bore"]) || text.contains(['Ø', '⌀', 'ø']);
+    let measure = match (says_length, says_diameter || has(&["hole", "holes"])) {
         (true, _) if says_diameter => None,
         (true, _) => Some(Measure::Length),
         (false, true) => Some(Measure::Diameter),
@@ -275,11 +279,23 @@ fn unit_word(text: &str) -> String {
         .collect()
 }
 
-/// Whether the text holds a number with a length unit, such as "or 25 mm".
+/// Whether the text offers another size: "or 25", or a number with a
+/// length unit such as "25 mm".
 fn has_another_size(text: &str) -> bool {
+    let offers_alternative = text
+        .split(|c: char| !c.is_alphabetic())
+        .any(|word| word.eq_ignore_ascii_case("or"));
+    if offers_alternative && text.chars().any(|c| c.is_ascii_digit()) {
+        return true;
+    }
     let mut previous = ' ';
-    text.char_indices().any(|(index, c)| {
-        let starts = c.is_ascii_digit() && !(previous.is_ascii_digit() || previous == '.');
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    chars.iter().enumerate().any(|(at, &(index, c))| {
+        let digit_next = chars
+            .get(at + 1)
+            .is_some_and(|&(_, next)| next.is_ascii_digit());
+        let starts = (c.is_ascii_digit() || (c == '.' && digit_next))
+            && !(previous.is_ascii_digit() || previous == '.');
         previous = c;
         starts && {
             let (value, rest) = number_prefix(&text[index..]);
@@ -390,15 +406,18 @@ mod tests {
     #[test]
     fn unclear_lines_become_questions_not_guesses() {
         let got = kinds(
-            "Thickness 10 ± 0.1\nWidth 60 mm\nRa 0.8\nOverall 12 mm ± 0.1 in\nBore 20 mm ± 1 mil\nBore 20 mm ±0.1 mm or 25 mm ±0.2 mm\n",
+            "Thickness 10 ± 0.1\nWidth 60 mm\nRa 0.8\nOverall 12 mm ± 0.1 in\nBore 20 mm ± 1 mil\nBore 20 mm ±0.1 mm or 25 mm ±0.2 mm\nBore 20 mm ±0.1 mm or 25\nBore 1 mm ±0.1 mm, .5 mm\n",
         );
-        assert_eq!(got.len(), 6);
+        assert_eq!(got.len(), 8);
         for (entry, expected) in got.iter().zip([
             "no unit",
             "no tolerance",
             "no unit",
             "mixes units",
             "\"mil\"",
+            "more than one size",
+            "more than one size",
+            "more than one size",
         ]) {
             let question = entry.as_ref().expect_err("should be a question");
             assert!(question.contains(expected), "{question}");
@@ -408,7 +427,7 @@ mod tests {
     #[test]
     fn depth_is_a_length_not_a_diameter() {
         let measures: Vec<_> = kinds(
-            "Hole depth 10 mm ±0.1 mm\nHole 10 mm ±0.1 mm deep\nBore depth 12 mm ±0.1 mm\nBore 20 mm ±0.1 mm (see Detail 2)\n",
+            "Hole depth 10 mm ±0.1 mm\nHole 10 mm ±0.1 mm deep\nBore depth 12 mm ±0.1 mm\nBore 20 mm ±0.1 mm (see Detail 2)\nØ20 mm ±0.1 mm (see longitudinal section)\nRadial slot 5 mm ±0.1 mm\n",
         )
         .into_iter()
         .map(|kind| match kind {
@@ -422,7 +441,9 @@ mod tests {
                 Some(Measure::Length),
                 Some(Measure::Length),
                 None,
-                Some(Measure::Diameter)
+                Some(Measure::Diameter),
+                Some(Measure::Diameter),
+                None
             ]
         );
     }
