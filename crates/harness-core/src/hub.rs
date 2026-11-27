@@ -8,13 +8,21 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
 use crate::artifact::{ArtifactStore, FsArtifactStore};
 use crate::error::{Error, Result};
 use crate::event::{EventKind, FsEventLog};
+use crate::evidence::EvidenceContent;
+use crate::geometry::{GeometryInput, GeometryReport, GeometryWorker};
 use crate::ids::{ActorId, Digest, PartId, TenantId};
+use crate::intake::{self, Proposal};
+use crate::requirement::{QuestionContent, RequirementContent, RequirementKind, Source};
 use crate::result::ToolResult;
 use crate::revision::RevisionContent;
 use crate::state::TenantState;
+use crate::units::LengthUnit;
 
 /// Who is asking, and for which tenant.
 #[derive(Clone, Debug)]
@@ -40,8 +48,114 @@ pub enum Command {
         artifacts: BTreeMap<String, Digest>,
         material: Option<String>,
         quantity: Option<u32>,
+        units: BTreeMap<String, LengthUnit>,
+    },
+    /// Records a requirement as an unconfirmed claim.
+    AddRequirement {
+        content: RequirementContent,
+    },
+    /// The actor confirms a requirement, optionally tying it to a feature
+    /// that a geometry inspection found.
+    ConfirmRequirement {
+        requirement: Digest,
+        feature: Option<String>,
+    },
+    RaiseQuestion {
+        content: QuestionContent,
+    },
+    AnswerQuestion {
+        question: Digest,
+        answer: String,
+    },
+    /// Reads a recorded plain-text request into requirements and questions.
+    ReadIntake {
+        part: PartId,
+        artifact: Digest,
+    },
+    /// Checks, measures and finds features in the revision's `role` file, and
+    /// compares the measurements with its `cross_check` file when given.
+    InspectGeometry {
+        revision: Digest,
+        role: String,
+        cross_check: Option<String>,
+    },
+    /// Draws the revision's `role` file as SVG, for display only.
+    RenderGeometry {
+        revision: Digest,
+        role: String,
+    },
+    /// Checks the part's requirements against the revision and its latest
+    /// geometry inspection.
+    CheckRequirements {
+        revision: Digest,
     },
 }
+
+/// What a command will write, worked out before anything is written.
+struct Plan {
+    kinds: Vec<EventKind>,
+    /// Artifact bytes to store before the events are appended.
+    store: Vec<Vec<u8>>,
+    result: ToolResult,
+}
+
+impl Plan {
+    fn new(result: ToolResult) -> Self {
+        Self {
+            kinds: Vec::new(),
+            store: Vec::new(),
+            result,
+        }
+    }
+
+    fn event(mut self, kind: EventKind) -> Self {
+        self.kinds.push(kind);
+        self
+    }
+
+    /// Adds an artifact unless the tenant already has it, and returns its digest.
+    fn add_artifact(
+        &mut self,
+        state: &TenantState,
+        bytes: Vec<u8>,
+        media_type: &str,
+        name: &str,
+    ) -> Digest {
+        let digest = Digest::of(&bytes);
+        let planned = self.kinds.iter().any(
+            |kind| matches!(kind, EventKind::ArtifactAdded { artifact, .. } if artifact == &digest),
+        );
+        if !state.artifacts.contains_key(&digest) && !planned {
+            self.kinds.push(EventKind::ArtifactAdded {
+                artifact: digest.clone(),
+                size: bytes.len() as u64,
+                media_type: media_type.to_owned(),
+                name: Some(name.to_owned()),
+            });
+            self.store.push(bytes);
+        }
+        digest
+    }
+}
+
+/// The geometry inspection report stored as an artifact.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct InspectionReport {
+    pub primary: GeometryReport,
+    pub second: Option<GeometryReport>,
+    /// Where the two methods disagree beyond the tolerances below.
+    pub differences: Vec<String>,
+    pub relative_tolerance: f64,
+    pub absolute_tolerance_mm: f64,
+}
+
+/// Volume and area from two methods must agree to this fraction.
+pub const CROSS_CHECK_RELATIVE: f64 = 0.005;
+/// Bounding boxes from two methods must agree to this many millimetres.
+pub const CROSS_CHECK_ABSOLUTE_MM: f64 = 0.05;
+
+pub const INSPECT_CHECK: &str = "geometry.inspect";
+pub const REQUIREMENTS_CHECK: &str = "requirements.check";
 
 pub trait Clock: Send + Sync {
     /// Milliseconds since the Unix epoch, UTC.
@@ -63,6 +177,7 @@ pub struct Hub {
     artifacts: Box<dyn ArtifactStore>,
     log: FsEventLog,
     clock: Box<dyn Clock>,
+    geometry: Option<Box<dyn GeometryWorker>>,
     states: Mutex<HashMap<TenantId, TenantState>>,
 }
 
@@ -77,8 +192,15 @@ impl Hub {
             artifacts: Box::new(FsArtifactStore::new(root)),
             log: FsEventLog::new(root),
             clock,
+            geometry: None,
             states: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Gives the hub a geometry worker for the inspect and render commands.
+    pub fn with_geometry(mut self, worker: Box<dyn GeometryWorker>) -> Self {
+        self.geometry = Some(worker);
+        self
     }
 
     /// Runs one command. Never panics; a failure comes back as a refusal
@@ -145,12 +267,56 @@ impl Hub {
     fn run(&self, context: &Context, command: Command) -> Result<ToolResult> {
         let mut states = self.lock()?;
         let state = self.loaded(&mut states, &context.tenant)?;
-        let (kind, result) = match command {
+        let plan = self.plan(context, state, command)?;
+        if plan.kinds.is_empty() {
+            return Ok(plan.result);
+        }
+        // Every event must pass against the state the earlier ones leave
+        // behind, before anything is written.
+        let mut trial = state.clone();
+        for kind in &plan.kinds {
+            trial.check(kind)?;
+            trial.apply_kind(kind, &context.actor);
+        }
+        for bytes in &plan.store {
+            self.artifacts.put(&context.tenant, bytes)?;
+        }
+        for kind in &plan.kinds {
+            if let EventKind::RevisionCreated { content, .. } = kind {
+                // A revision may only name files that can still be read intact.
+                for artifact in content.artifacts.values() {
+                    self.artifacts.get(&context.tenant, artifact)?;
+                }
+            }
+        }
+        let mut result = plan.result;
+        for kind in plan.kinds {
+            let appended =
+                self.log
+                    .append(&context.tenant, &context.actor, self.clock.now_ms(), kind);
+            let event = match appended {
+                Ok(event) => event,
+                Err(error) => {
+                    // The entry may or may not be on disk, so reload before the next command.
+                    states.remove(&context.tenant);
+                    return Err(error);
+                }
+            };
+            state.apply(&event)?;
+            result = result
+                .meta("event_seq", event.body.seq)
+                .meta("event_digest", event.digest.as_str());
+        }
+        Ok(result)
+    }
+
+    fn plan(&self, context: &Context, state: &TenantState, command: Command) -> Result<Plan> {
+        Ok(match command {
             Command::CreatePart { part, name } => {
                 let result = ToolResult::success(format!("Created part {part}."))
                     .meta("part", part.as_str())
                     .next("Add the part's files with add_artifact.");
-                (EventKind::PartCreated { part, name }, result)
+                Plan::new(result).event(EventKind::PartCreated { part, name })
             }
             Command::AddArtifact {
                 bytes,
@@ -160,26 +326,29 @@ impl Hub {
                 let digest = Digest::of(&bytes);
                 if state.artifacts.contains_key(&digest) {
                     self.artifacts.put(&context.tenant, &bytes)?;
-                    return Ok(ToolResult::success(format!(
-                        "Artifact {digest} was already stored; nothing changed."
-                    ))
-                    .artifact(digest));
+                    return Ok(Plan::new(
+                        ToolResult::success(format!(
+                            "Artifact {digest} was already stored; nothing changed."
+                        ))
+                        .artifact(digest),
+                    ));
                 }
-                let kind = EventKind::ArtifactAdded {
-                    artifact: digest.clone(),
-                    size: bytes.len() as u64,
-                    media_type,
-                    name,
-                };
-                state.check(&kind)?;
-                self.artifacts.put(&context.tenant, &bytes)?;
                 let result = ToolResult::success(format!(
                     "Stored artifact {digest} ({} bytes).",
                     bytes.len()
                 ))
-                .artifact(digest)
+                .artifact(digest.clone())
                 .next("Reference it from a revision with create_revision.");
-                (kind, result)
+                Plan {
+                    kinds: vec![EventKind::ArtifactAdded {
+                        artifact: digest,
+                        size: bytes.len() as u64,
+                        media_type,
+                        name,
+                    }],
+                    store: vec![bytes],
+                    result,
+                }
             }
             Command::CreateRevision {
                 part,
@@ -187,6 +356,7 @@ impl Hub {
                 artifacts,
                 material,
                 quantity,
+                units,
             } => {
                 let content = RevisionContent {
                     part,
@@ -194,6 +364,7 @@ impl Hub {
                     artifacts,
                     material,
                     quantity,
+                    units,
                 };
                 let revision = content.id()?;
                 let mut result = ToolResult::success(format!(
@@ -203,31 +374,547 @@ impl Hub {
                 .meta("revision", revision.as_str())
                 .meta("part", content.part.as_str());
                 result.artifacts = content.artifacts.values().cloned().collect();
-                (EventKind::RevisionCreated { revision, content }, result)
+                Plan::new(result).event(EventKind::RevisionCreated { revision, content })
             }
-        };
-        state.check(&kind)?;
-        if let EventKind::RevisionCreated { content, .. } = &kind {
-            // A revision may only name files that can still be read intact.
-            for artifact in content.artifacts.values() {
-                self.artifacts.get(&context.tenant, artifact)?;
+            Command::AddRequirement { content } => {
+                self.check_source(context, state, &content.source)?;
+                let requirement = content.id()?;
+                let result = ToolResult::success(format!(
+                    "Recorded requirement {requirement} on part {}, unconfirmed.",
+                    content.part
+                ))
+                .meta("requirement", requirement.as_str())
+                .next(
+                    "A person confirms it with confirm_requirement before it is treated as fact.",
+                );
+                Plan::new(result).event(EventKind::RequirementAdded {
+                    requirement,
+                    content,
+                })
+            }
+            Command::ConfirmRequirement {
+                requirement,
+                feature,
+            } => {
+                let result = ToolResult::success(format!(
+                    "{} confirmed requirement {requirement}{}.",
+                    context.actor,
+                    feature
+                        .as_deref()
+                        .map(|feature| format!(" for feature {feature}"))
+                        .unwrap_or_default()
+                ))
+                .meta("requirement", requirement.as_str());
+                Plan::new(result).event(EventKind::RequirementConfirmed {
+                    requirement,
+                    feature,
+                })
+            }
+            Command::RaiseQuestion { content } => {
+                self.check_source(context, state, &content.source)?;
+                let question = content.id()?;
+                let result = ToolResult::success(format!(
+                    "Raised question {question} on part {}.",
+                    content.part
+                ))
+                .meta("question", question.as_str())
+                .next("A person answers it with answer_question.");
+                Plan::new(result).event(EventKind::QuestionRaised { question, content })
+            }
+            Command::AnswerQuestion { question, answer } => {
+                let result = ToolResult::success(format!("Answered question {question}."))
+                    .meta("question", question.as_str())
+                    .next("Record what the answer requires with add_requirement.");
+                Plan::new(result).event(EventKind::QuestionAnswered { question, answer })
+            }
+            Command::ReadIntake { part, artifact } => {
+                self.plan_intake(context, state, part, artifact)?
+            }
+            Command::InspectGeometry {
+                revision,
+                role,
+                cross_check,
+            } => self.plan_inspect(context, state, revision, role, cross_check)?,
+            Command::RenderGeometry { revision, role } => {
+                let worker = self.worker()?;
+                let (input_digest, media_type, unit, bytes) =
+                    self.revision_file(context, state, &revision, &role)?;
+                let svg = worker.render(&GeometryInput {
+                    media_type: &media_type,
+                    bytes: &bytes,
+                    declared_unit: unit,
+                })?;
+                let mut plan = Plan::new(ToolResult::success(""));
+                let digest =
+                    plan.add_artifact(state, svg, "image/svg+xml", &format!("{role}-render.svg"));
+                let mut result = ToolResult::success(format!(
+                    "Rendered the {role} file of revision {revision} as {digest}."
+                ))
+                .artifact(digest.clone())
+                .meta("render", digest.as_str())
+                .meta("input", input_digest.as_str());
+                result.findings.push(
+                    "A render is for looking at only; it is not evidence that the geometry is right."
+                        .to_owned(),
+                );
+                plan.result = result;
+                plan
+            }
+            Command::CheckRequirements { revision } => {
+                self.plan_requirements(context, state, revision)?
+            }
+        })
+    }
+
+    fn worker(&self) -> Result<&dyn GeometryWorker> {
+        self.geometry
+            .as_deref()
+            .ok_or_else(|| Error::invalid("hub", "it has no geometry worker"))
+    }
+
+    /// A source must quote its artifact exactly, and a statement must be the
+    /// actor's own.
+    fn check_source(&self, context: &Context, state: &TenantState, source: &Source) -> Result<()> {
+        match source {
+            Source::Artifact { artifact, .. } => {
+                if !state.artifacts.contains_key(artifact) {
+                    return Err(Error::not_found("artifact", artifact));
+                }
+                source.check_quote(&self.artifacts.get(&context.tenant, artifact)?)
+            }
+            Source::Stated { by, .. } if by != &context.actor => Err(Error::invalid(
+                "source",
+                format!("{} cannot record a statement as {by}", context.actor),
+            )),
+            Source::Stated { .. } => Ok(()),
+        }
+    }
+
+    fn revision_file(
+        &self,
+        context: &Context,
+        state: &TenantState,
+        revision: &Digest,
+        role: &str,
+    ) -> Result<(Digest, String, Option<LengthUnit>, Vec<u8>)> {
+        let content = state
+            .revisions
+            .get(revision)
+            .ok_or_else(|| Error::not_found("revision", revision))?;
+        let digest = content
+            .artifacts
+            .get(role)
+            .ok_or_else(|| Error::not_found("artifact role", format!("{role} of {revision}")))?;
+        let info = state
+            .artifacts
+            .get(digest)
+            .ok_or_else(|| Error::not_found("artifact", digest))?;
+        let bytes = self.artifacts.get(&context.tenant, digest)?;
+        Ok((
+            digest.clone(),
+            info.media_type.clone(),
+            content.units.get(role).copied(),
+            bytes,
+        ))
+    }
+
+    fn plan_intake(
+        &self,
+        context: &Context,
+        state: &TenantState,
+        part: PartId,
+        artifact: Digest,
+    ) -> Result<Plan> {
+        if !state.parts.contains_key(&part) {
+            return Err(Error::not_found("part", &part));
+        }
+        if !state.artifacts.contains_key(&artifact) {
+            return Err(Error::not_found("artifact", &artifact));
+        }
+        let bytes = self.artifacts.get(&context.tenant, &artifact)?;
+        let mut plan = Plan::new(ToolResult::success(""));
+        let mut requirements = Vec::new();
+        let mut questions = Vec::new();
+        for proposal in intake::read(&part, &artifact, &bytes)? {
+            match proposal {
+                Proposal::Requirement(content) => {
+                    let id = content.id()?;
+                    if !state.requirements.contains_key(&id) && !requirements.contains(&id) {
+                        requirements.push(id.clone());
+                        plan.kinds.push(EventKind::RequirementAdded {
+                            requirement: id,
+                            content,
+                        });
+                    }
+                }
+                Proposal::Question(content) => {
+                    let id = content.id()?;
+                    if !state.questions.contains_key(&id) && !questions.contains(&id) {
+                        questions.push(id.clone());
+                        plan.kinds.push(EventKind::QuestionRaised {
+                            question: id,
+                            content,
+                        });
+                    }
+                }
             }
         }
-        let appended = self
-            .log
-            .append(&context.tenant, &context.actor, self.clock.now_ms(), kind);
-        let event = match appended {
-            Ok(event) => event,
-            Err(error) => {
-                // The entry may or may not be on disk, so reload before the next command.
-                states.remove(&context.tenant);
-                return Err(error);
+        let mut result = ToolResult::success(format!(
+            "Read {} new requirements and {} new questions for part {part} from {artifact}.",
+            requirements.len(),
+            questions.len()
+        ))
+        .artifact(artifact)
+        .meta(
+            "requirements",
+            requirements.iter().map(Digest::as_str).collect::<Vec<_>>(),
+        )
+        .meta(
+            "questions",
+            questions.iter().map(Digest::as_str).collect::<Vec<_>>(),
+        );
+        if !requirements.is_empty() {
+            result = result.next(
+                "Each requirement is unconfirmed until a person confirms it with confirm_requirement.",
+            );
+        }
+        if !questions.is_empty() {
+            result.findings.push(format!(
+                "{} lines could not be read with certainty and are open questions.",
+                questions.len()
+            ));
+            result = result.next("Ask a person to answer the open questions with answer_question.");
+        }
+        plan.result = result;
+        Ok(plan)
+    }
+
+    fn plan_inspect(
+        &self,
+        context: &Context,
+        state: &TenantState,
+        revision: Digest,
+        role: String,
+        cross_check: Option<String>,
+    ) -> Result<Plan> {
+        let worker = self.worker()?;
+        let inspect = |role: &str| -> Result<(Digest, GeometryReport)> {
+            let (digest, media_type, unit, bytes) =
+                self.revision_file(context, state, &revision, role)?;
+            let report = worker.inspect(&GeometryInput {
+                media_type: &media_type,
+                bytes: &bytes,
+                declared_unit: unit,
+            })?;
+            Ok((digest, report))
+        };
+        let (primary_input, primary) = inspect(&role)?;
+        let mut inputs = vec![primary_input];
+        let mut findings = primary.findings.clone();
+        let mut differences = Vec::new();
+        let second = match &cross_check {
+            Some(second_role) => {
+                let (second_input, second) = inspect(second_role)?;
+                inputs.push(second_input);
+                findings.extend(
+                    second
+                        .findings
+                        .iter()
+                        .map(|finding| format!("{second_role}: {finding}")),
+                );
+                match (&primary.measurements, &second.measurements) {
+                    (Some(a), Some(b)) => {
+                        differences = a.compare(b, CROSS_CHECK_RELATIVE, CROSS_CHECK_ABSOLUTE_MM);
+                    }
+                    _ => differences.push("one of the two methods gave no measurements".to_owned()),
+                }
+                Some(second)
+            }
+            None => {
+                findings.push(
+                    "Measured by one method only; inspect again with a cross_check file before relying on the numbers."
+                        .to_owned(),
+                );
+                None
             }
         };
-        state.apply(&event)?;
-        Ok(result
-            .meta("event_seq", event.body.seq)
-            .meta("event_digest", event.digest.as_str()))
+        findings.extend(
+            differences
+                .iter()
+                .map(|difference| format!("The two methods disagree: {difference}.")),
+        );
+        let passed = primary.valid
+            && primary.measurements.is_some()
+            && second.as_ref().is_none_or(|second| second.valid)
+            && differences.is_empty();
+        let report = InspectionReport {
+            primary: primary.clone(),
+            second,
+            differences,
+            relative_tolerance: CROSS_CHECK_RELATIVE,
+            absolute_tolerance_mm: CROSS_CHECK_ABSOLUTE_MM,
+        };
+        let mut plan = Plan::new(ToolResult::success(""));
+        let report_digest = plan.add_artifact(
+            state,
+            serde_json::to_vec_pretty(&report)?,
+            "application/json",
+            &format!("{role}-inspection.json"),
+        );
+        let content = EvidenceContent {
+            revision: revision.clone(),
+            check: INSPECT_CHECK.to_owned(),
+            worker: worker.name().to_owned(),
+            worker_version: worker.version().to_owned(),
+            inputs,
+            report: report_digest.clone(),
+            passed,
+            findings: findings.clone(),
+            features: primary.features.iter().map(|f| f.id.clone()).collect(),
+        };
+        let evidence = content.id()?;
+        let summary = match (&primary.measurements, passed) {
+            (Some(m), true) => format!(
+                "The {role} file of revision {revision} is valid: volume {:.3} mm3, area {:.3} mm2, {} features.",
+                m.volume_mm3, m.area_mm2, primary.features.len()
+            ),
+            _ => format!("The {role} file of revision {revision} did not pass inspection."),
+        };
+        let mut result = ToolResult::success(summary)
+            .artifact(report_digest)
+            .meta("evidence", evidence.as_str())
+            .meta("passed", passed)
+            .meta("measurements", serde_json::to_value(&primary.measurements)?)
+            .meta("features", serde_json::to_value(&primary.features)?);
+        result.findings = findings;
+        result = if passed {
+            result.next("Tie requirements to features with confirm_requirement, then run check_requirements.")
+        } else {
+            result.next("Fix the model or the declared units and inspect again.")
+        };
+        plan.result = result;
+        if !state.evidence.contains_key(&evidence) {
+            plan.kinds
+                .push(EventKind::EvidenceRecorded { evidence, content });
+        }
+        Ok(plan)
+    }
+
+    fn plan_requirements(
+        &self,
+        context: &Context,
+        state: &TenantState,
+        revision: Digest,
+    ) -> Result<Plan> {
+        let content = state
+            .revisions
+            .get(&revision)
+            .ok_or_else(|| Error::not_found("revision", &revision))?;
+        let inspection = state
+            .latest_evidence(|e| e.revision == revision && e.check == INSPECT_CHECK && e.passed)
+            .ok_or_else(|| {
+                Error::invalid(
+                    "revision",
+                    format!(
+                        "{revision} has no passing geometry inspection; run inspect_geometry first"
+                    ),
+                )
+            })?;
+        let report: InspectionReport =
+            serde_json::from_slice(&self.artifacts.get(&context.tenant, &inspection.report)?)?;
+        let mut outcomes = Vec::new();
+        let mut all_met = true;
+        for (id, record) in state.requirements_of(&content.part) {
+            let (status, detail) = requirement_outcome(record, content, &report.primary);
+            if status != "met" {
+                all_met = false;
+            }
+            let confirmed = record.confirmed_by.is_some();
+            if !confirmed {
+                all_met = false;
+            }
+            outcomes.push(json!({
+                "requirement": id.as_str(),
+                "confirmed": confirmed,
+                "status": status,
+                "detail": detail,
+            }));
+        }
+        let open: Vec<&str> = state
+            .open_questions(&content.part)
+            .map(|(id, _)| id.as_str())
+            .collect();
+        let passed = all_met && open.is_empty() && !outcomes.is_empty();
+        let mut findings: Vec<String> = outcomes
+            .iter()
+            .filter(|o| o["status"] != "met" || o["confirmed"] == false)
+            .map(|o| {
+                format!(
+                    "Requirement {}{}: {}",
+                    o["requirement"].as_str().unwrap_or_default(),
+                    if o["confirmed"] == true {
+                        ""
+                    } else {
+                        " (unconfirmed)"
+                    },
+                    o["detail"].as_str().unwrap_or_default()
+                )
+            })
+            .collect();
+        if !open.is_empty() {
+            findings.push(format!(
+                "{} questions about the part are still open.",
+                open.len()
+            ));
+        }
+        if outcomes.is_empty() {
+            findings.push("The part has no requirements to check.".to_owned());
+        }
+        let mut plan = Plan::new(ToolResult::success(""));
+        let report_digest = plan.add_artifact(
+            state,
+            serde_json::to_vec_pretty(&json!({
+                "revision": revision.as_str(),
+                "inspection": inspection.report.as_str(),
+                "outcomes": outcomes,
+                "open_questions": open,
+            }))?,
+            "application/json",
+            "requirements-check.json",
+        );
+        let evidence_content = EvidenceContent {
+            revision: revision.clone(),
+            check: REQUIREMENTS_CHECK.to_owned(),
+            worker: "harness-core".to_owned(),
+            worker_version: env!("CARGO_PKG_VERSION").to_owned(),
+            inputs: vec![inspection.report.clone()],
+            report: report_digest.clone(),
+            passed,
+            findings: findings.clone(),
+            features: Vec::new(),
+        };
+        let evidence = evidence_content.id()?;
+        let mut result = ToolResult::success(if passed {
+            format!(
+                "Revision {revision} meets every confirmed requirement of part {}.",
+                content.part
+            )
+        } else {
+            format!(
+                "Revision {revision} does not yet meet the requirements of part {}.",
+                content.part
+            )
+        })
+        .artifact(report_digest)
+        .meta("evidence", evidence.as_str())
+        .meta("passed", passed)
+        .meta("outcomes", outcomes);
+        result.findings = findings;
+        if !passed {
+            result = result.next(
+                "Confirm or correct the requirements, answer the open questions, or change the model, then check again.",
+            );
+        }
+        plan.result = result;
+        if !state.evidence.contains_key(&evidence) {
+            plan.kinds.push(EventKind::EvidenceRecorded {
+                evidence,
+                content: evidence_content,
+            });
+        }
+        Ok(plan)
+    }
+}
+
+/// Whether one requirement is met: "met", "not_met" or "unchecked", and why.
+fn requirement_outcome(
+    record: &crate::state::RequirementRecord,
+    revision: &RevisionContent,
+    geometry: &GeometryReport,
+) -> (&'static str, String) {
+    let feature = match &record.feature {
+        Some(id) => match geometry.features.iter().find(|f| &f.id == id) {
+            Some(feature) => Some(feature),
+            None => {
+                return (
+                    "not_met",
+                    format!("feature {id} is not in this revision's geometry"),
+                )
+            }
+        },
+        None => None,
+    };
+    match (&record.content.requirement, feature) {
+        (
+            RequirementKind::Dimension {
+                nominal,
+                upper,
+                lower,
+            },
+            Some(feature),
+        ) => {
+            let low = nominal.to_mm() + lower.to_mm();
+            let high = nominal.to_mm() + upper.to_mm();
+            // Allow for floating-point rounding in the model, not for machining.
+            let slack = 1e-6 * high.abs().max(1.0);
+            let size = feature.diameter_mm;
+            if size >= low - slack && size <= high + slack {
+                (
+                    "met",
+                    format!(
+                        "feature {} is {size:.6} mm, within {low:.6} to {high:.6} mm",
+                        feature.id
+                    ),
+                )
+            } else {
+                (
+                    "not_met",
+                    format!(
+                        "feature {} is {size:.6} mm, outside {low:.6} to {high:.6} mm",
+                        feature.id
+                    ),
+                )
+            }
+        }
+        (RequirementKind::Dimension { .. }, None) => (
+            "unchecked",
+            "it is not tied to a feature, so it cannot be checked against the geometry".to_owned(),
+        ),
+        (RequirementKind::Material { spec }, _) => match &revision.material {
+            Some(material) if material.trim().eq_ignore_ascii_case(spec.trim()) => {
+                ("met", format!("the revision's material is {material}"))
+            }
+            Some(material) => (
+                "not_met",
+                format!("the revision's material is {material}, not {spec}"),
+            ),
+            None => (
+                "not_met",
+                format!("the revision names no material; {spec} is required"),
+            ),
+        },
+        (RequirementKind::Quantity { count }, _) => match revision.quantity {
+            Some(quantity) if quantity == *count => {
+                ("met", format!("the revision is for {quantity} off"))
+            }
+            Some(quantity) => (
+                "not_met",
+                format!("the revision is for {quantity} off, not {count}"),
+            ),
+            None => (
+                "not_met",
+                format!("the revision names no quantity; {count} is required"),
+            ),
+        },
+        (
+            RequirementKind::SurfaceFinish { .. }
+            | RequirementKind::Thread { .. }
+            | RequirementKind::Note { .. },
+            _,
+        ) => (
+            "unchecked",
+            "the geometry does not carry this; it is checked at planning or inspection".to_owned(),
+        ),
     }
 }
 

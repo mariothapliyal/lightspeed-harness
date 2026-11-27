@@ -1,0 +1,17 @@
+[package]
+name = "harness-geometry"
+description = "Geometry worker for the Lightspeed harness: STEP and STL reading, validity, measurement, features and rendering"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+harness-core = { path = "../harness-core" }
+
+[dev-dependencies]
+serde_json = "1"
+tempfile = "3"
+
+[lints]
+workspace = true

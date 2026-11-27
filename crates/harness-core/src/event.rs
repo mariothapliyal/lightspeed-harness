@@ -13,7 +13,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::canonical;
 use crate::error::{Error, Result};
+use crate::evidence::EvidenceContent;
 use crate::ids::{ActorId, Digest, PartId, TenantId};
+use crate::requirement::{QuestionContent, RequirementContent};
 use crate::revision::RevisionContent;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,6 +34,27 @@ pub enum EventKind {
     RevisionCreated {
         revision: Digest,
         content: RevisionContent,
+    },
+    RequirementAdded {
+        requirement: Digest,
+        content: RequirementContent,
+    },
+    /// The actor confirmed the requirement, optionally tying it to a feature.
+    RequirementConfirmed {
+        requirement: Digest,
+        feature: Option<String>,
+    },
+    QuestionRaised {
+        question: Digest,
+        content: QuestionContent,
+    },
+    QuestionAnswered {
+        question: Digest,
+        answer: String,
+    },
+    EvidenceRecorded {
+        evidence: Digest,
+        content: EvidenceContent,
     },
 }
 

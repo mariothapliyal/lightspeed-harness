@@ -14,7 +14,7 @@ Its place in Lightspeed OS is fixed: **the harness runs first, the job is costed
 
 ## Phases
 
-Phase 0 is built and tested in `crates/harness-core`. The later phases are not started.
+Phases 0 and 1 are built and tested, in `crates/harness-core` and `crates/harness-geometry`. Phase 1 reads STEP (planes and cylinders) and STL in-process rather than through an OCCT worker; drawing and PDF intake are not built. The later phases are not started.
 
 | Phase | Build | Exit proof |
 |---|---|---|

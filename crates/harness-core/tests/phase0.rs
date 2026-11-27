@@ -71,6 +71,7 @@ fn revise(
             artifacts: BTreeMap::from([("geometry".to_owned(), geometry.clone())]),
             material: Some("6061-T6".into()),
             quantity: Some(10),
+            units: BTreeMap::new(),
         },
     )
 }
@@ -136,6 +137,7 @@ fn a_refused_command_explains_itself_and_writes_nothing() {
                 artifacts: BTreeMap::new(),
                 material: None,
                 quantity: Some(0),
+                units: BTreeMap::new(),
             },
         ),
     ];

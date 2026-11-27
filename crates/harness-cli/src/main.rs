@@ -6,7 +6,11 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use harness_core::{ActorId, Command, Context, Digest, Error, Hub, PartId, TenantId};
+use harness_core::requirement::{RequirementContent, RequirementKind, Source};
+use harness_core::{
+    ActorId, Command, Context, Digest, Error, Hub, Length, LengthUnit, PartId, TenantId,
+};
+use harness_geometry::LocalGeometryWorker;
 
 #[derive(Parser)]
 #[command(name = "lsh", version, about = "Lightspeed harness command line")]
@@ -47,14 +51,57 @@ enum Action {
         material: Option<String>,
         #[arg(long)]
         quantity: Option<u32>,
+        /// The length unit of a role whose file has none, as ROLE=UNIT (um, mm, cm, m, in, ft).
+        #[arg(long = "unit")]
+        units: Vec<String>,
     },
+    /// Read a recorded plain-text request into unconfirmed requirements and open questions.
+    ReadIntake { part: String, artifact: String },
+    /// Record a dimension you state, as NOMINAL UPPER LOWER with units, e.g. "20 mm" "0.021 mm" "0 mm".
+    AddDimension {
+        part: String,
+        nominal: String,
+        upper: String,
+        lower: String,
+        /// The feature it applies to, as named by inspect-geometry.
+        #[arg(long)]
+        feature: Option<String>,
+        /// What you were told or read, in your words.
+        #[arg(long)]
+        said: String,
+    },
+    /// Confirm a requirement, optionally tying it to a feature.
+    ConfirmRequirement {
+        requirement: String,
+        #[arg(long)]
+        feature: Option<String>,
+    },
+    /// Answer an open question.
+    AnswerQuestion { question: String, answer: String },
+    /// Check, measure and find features in a revision's file.
+    InspectGeometry {
+        revision: String,
+        #[arg(long, default_value = "geometry")]
+        role: String,
+        /// A second file of the same part to measure by another method and compare.
+        #[arg(long)]
+        cross_check: Option<String>,
+    },
+    /// Draw a revision's file as SVG, for display only.
+    RenderGeometry {
+        revision: String,
+        #[arg(long, default_value = "geometry")]
+        role: String,
+    },
+    /// Check the part's requirements against a revision.
+    CheckRequirements { revision: String },
     /// Show the tenant's current state.
     State,
     /// Rebuild the state from the log and check every stored artifact.
     Verify,
 }
 
-fn command(action: Action) -> Result<Option<Command>, Error> {
+fn command(action: Action, actor: &str) -> Result<Option<Command>, Error> {
     Ok(Some(match action {
         Action::CreatePart { part, name } => Command::CreatePart {
             part: PartId::parse(&part)?,
@@ -73,7 +120,15 @@ fn command(action: Action) -> Result<Option<Command>, Error> {
             artifacts,
             material,
             quantity,
+            units,
         } => {
+            let mut unit_by_role = BTreeMap::new();
+            for entry in units {
+                let (role, unit) = entry
+                    .split_once('=')
+                    .ok_or_else(|| Error::invalid("unit", "expected ROLE=UNIT"))?;
+                unit_by_role.insert(role.to_owned(), LengthUnit::parse(unit)?);
+            }
             let mut by_role = BTreeMap::new();
             for entry in artifacts {
                 let (role, digest) = entry
@@ -95,8 +150,62 @@ fn command(action: Action) -> Result<Option<Command>, Error> {
                 artifacts: by_role,
                 material,
                 quantity,
+                units: unit_by_role,
             }
         }
+        Action::ReadIntake { part, artifact } => Command::ReadIntake {
+            part: PartId::parse(&part)?,
+            artifact: Digest::parse(&artifact)?,
+        },
+        Action::AddDimension {
+            part,
+            nominal,
+            upper,
+            lower,
+            feature,
+            said,
+        } => Command::AddRequirement {
+            content: RequirementContent {
+                part: PartId::parse(&part)?,
+                feature,
+                requirement: RequirementKind::Dimension {
+                    nominal: Length::parse(&nominal)?,
+                    upper: Length::parse(&upper)?,
+                    lower: Length::parse(&lower)?,
+                },
+                source: Source::Stated {
+                    by: ActorId::parse(actor)?,
+                    text: said,
+                },
+            },
+        },
+        Action::ConfirmRequirement {
+            requirement,
+            feature,
+        } => Command::ConfirmRequirement {
+            requirement: Digest::parse(&requirement)?,
+            feature,
+        },
+        Action::AnswerQuestion { question, answer } => Command::AnswerQuestion {
+            question: Digest::parse(&question)?,
+            answer,
+        },
+        Action::InspectGeometry {
+            revision,
+            role,
+            cross_check,
+        } => Command::InspectGeometry {
+            revision: Digest::parse(&revision)?,
+            role,
+            cross_check,
+        },
+        Action::RenderGeometry { revision, role } => Command::RenderGeometry {
+            revision: Digest::parse(&revision)?,
+            role,
+        },
+        Action::CheckRequirements { revision } => Command::CheckRequirements {
+            revision: Digest::parse(&revision)?,
+        },
         Action::State | Action::Verify => return Ok(None),
     }))
 }
@@ -106,9 +215,9 @@ fn run(cli: Cli) -> Result<(serde_json::Value, bool), Error> {
         tenant: TenantId::parse(&cli.tenant)?,
         actor: ActorId::parse(&cli.actor)?,
     };
-    let hub = Hub::open(&cli.root);
+    let hub = Hub::open(&cli.root).with_geometry(Box::new(LocalGeometryWorker));
     let verify = matches!(cli.action, Action::Verify);
-    match command(cli.action)? {
+    match command(cli.action, &cli.actor)? {
         Some(command) => {
             let result = hub.execute(&context, command);
             let ok = result.ok;

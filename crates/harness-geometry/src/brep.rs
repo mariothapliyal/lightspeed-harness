@@ -1,0 +1,806 @@
+//! Exact boundary representation read from STEP, with exact measurement.
+//!
+//! Faces may be planes or cylinders, bounded by lines and circles. That covers
+//! prismatic parts with drilled and bored holes. Other surfaces are reported
+//! as unsupported rather than approximated.
+//!
+//! Volume comes from the divergence theorem, V = 1/3 of the flux of the
+//! position vector through the boundary, and area from the face integrals.
+//! Both are evaluated in closed form from the bounding edges: on a plane by the
+//! vector area of each loop, and on a cylinder by Green's theorem in the
+//! (angle, height) coordinates of the surface.
+
+use std::collections::{BTreeMap, HashMap};
+use std::f64::consts::TAU;
+
+use harness_core::geometry::{Feature, FeatureKind, Measurements};
+use harness_core::{Digest, Error, LengthUnit, Result};
+
+use crate::step::{self, Entities, Entity, Value};
+use crate::vector::{add, cross, distance, dot, include, norm, scale, sub, unit, Vec3};
+
+#[derive(Clone, Debug)]
+pub enum Curve {
+    Line { direction: Vec3 },
+    Circle { frame: Frame, radius: f64 },
+    Other(String),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Frame {
+    pub origin: Vec3,
+    pub axis: Vec3,
+    pub x: Vec3,
+    pub y: Vec3,
+}
+
+impl Frame {
+    fn angle(&self, p: Vec3) -> f64 {
+        let r = sub(p, self.origin);
+        dot(r, self.y).atan2(dot(r, self.x))
+    }
+
+    fn height(&self, p: Vec3) -> f64 {
+        dot(sub(p, self.origin), self.axis)
+    }
+
+    fn at(&self, angle: f64, radius: f64) -> Vec3 {
+        add(
+            self.origin,
+            add(
+                scale(self.x, radius * angle.cos()),
+                scale(self.y, radius * angle.sin()),
+            ),
+        )
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum Surface {
+    Plane { frame: Frame },
+    Cylinder { frame: Frame, radius: f64 },
+    Other(String),
+}
+
+/// An edge as one loop walks it.
+#[derive(Clone, Debug)]
+pub struct Step {
+    pub edge: u64,
+    pub from: Vec3,
+    pub to: Vec3,
+    pub curve: Curve,
+    /// Whether the walk follows the curve's own direction.
+    pub with_curve: bool,
+    /// Whether the walk goes from the edge's first vertex to its second.
+    pub forward: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Face {
+    pub surface: Surface,
+    /// Whether the outward normal is the surface's own normal.
+    pub same_sense: bool,
+    pub loops: Vec<Vec<Step>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Model {
+    pub unit: LengthUnit,
+    /// Faces of each solid, in millimetres.
+    pub solids: Vec<Vec<Face>>,
+}
+
+pub fn read(bytes: &[u8], declared: Option<LengthUnit>) -> Result<Model> {
+    let entities = step::parse(bytes)?;
+    let unit = length_unit(&entities)?;
+    if let Some(declared) = declared {
+        if declared != unit {
+            return Err(Error::invalid(
+                "STEP file",
+                format!("it is written in {unit} but the revision declares {declared}"),
+            ));
+        }
+    }
+    let reader = Reader {
+        entities: &entities,
+        mm: unit.mm_per_unit(),
+    };
+    let mut ids: Vec<u64> = entities
+        .iter()
+        .filter(|(_, entity)| entity.name() == "MANIFOLD_SOLID_BREP")
+        .map(|(id, _)| *id)
+        .collect();
+    ids.sort_unstable();
+    if ids.is_empty() {
+        let other = [
+            "BREP_WITH_VOIDS",
+            "SHELL_BASED_SURFACE_MODEL",
+            "FACETED_BREP",
+        ]
+        .into_iter()
+        .find(|name| entities.values().any(|entity| entity.name() == *name));
+        return Err(Error::invalid(
+            "STEP file",
+            match other {
+                Some(name) => format!("its shape is a {name}, which is not read yet"),
+                None => "it has no solid".to_owned(),
+            },
+        ));
+    }
+    let mut solids = Vec::new();
+    for id in ids {
+        let shell = reader.reference(reader.args(id, "MANIFOLD_SOLID_BREP")?, 1)?;
+        let faces = reader
+            .list(reader.args(shell, "CLOSED_SHELL")?, 1)?
+            .iter()
+            .map(|face| reader.face(as_ref(face)?))
+            .collect::<Result<Vec<_>>>()?;
+        solids.push(faces);
+    }
+    Ok(Model { unit, solids })
+}
+
+fn length_unit(entities: &Entities) -> Result<LengthUnit> {
+    let mut units = Vec::new();
+    for entity in entities.values() {
+        if entity.record("LENGTH_UNIT").is_none() {
+            continue;
+        }
+        let unit = if let Some(args) = entity.record("SI_UNIT") {
+            match args {
+                [prefix, Value::Enum(base)] if base == "METRE" => match prefix {
+                    Value::Unset => Some(LengthUnit::Metre),
+                    Value::Enum(prefix) => match prefix.as_str() {
+                        "MILLI" => Some(LengthUnit::Millimetre),
+                        "CENTI" => Some(LengthUnit::Centimetre),
+                        "MICRO" => Some(LengthUnit::Micrometre),
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                _ => None,
+            }
+        } else if let Some(args) = entity.record("CONVERSION_BASED_UNIT") {
+            match args.first() {
+                Some(Value::Str(name)) => match name.to_ascii_uppercase().as_str() {
+                    "INCH" => Some(LengthUnit::Inch),
+                    "FOOT" => Some(LengthUnit::Foot),
+                    _ => None,
+                },
+                _ => None,
+            }
+        } else {
+            None
+        };
+        match unit {
+            Some(unit) => units.push(unit),
+            None => {
+                return Err(Error::invalid(
+                    "STEP file",
+                    "it uses a length unit that is not um, mm, cm, m, in or ft",
+                ))
+            }
+        }
+    }
+    units.sort();
+    units.dedup();
+    match units.as_slice() {
+        [unit] => Ok(*unit),
+        [] => Err(Error::invalid(
+            "STEP file",
+            "it does not state its length unit",
+        )),
+        _ => Err(Error::invalid(
+            "STEP file",
+            "it states more than one length unit",
+        )),
+    }
+}
+
+fn as_ref(value: &Value) -> Result<u64> {
+    match value {
+        Value::Ref(id) => Ok(*id),
+        _ => Err(Error::invalid(
+            "STEP file",
+            "expected a reference to an entity",
+        )),
+    }
+}
+
+struct Reader<'a> {
+    entities: &'a Entities,
+    mm: f64,
+}
+
+impl Reader<'_> {
+    fn entity(&self, id: u64) -> Result<&Entity> {
+        self.entities
+            .get(&id)
+            .ok_or_else(|| Error::invalid("STEP file", format!("entity #{id} is missing")))
+    }
+
+    fn args(&self, id: u64, name: &str) -> Result<&[Value]> {
+        self.entity(id)?
+            .record(name)
+            .ok_or_else(|| Error::invalid("STEP file", format!("entity #{id} is not a {name}")))
+    }
+
+    fn reference(&self, args: &[Value], index: usize) -> Result<u64> {
+        args.get(index)
+            .ok_or_else(|| Error::invalid("STEP file", "an entity has too few values"))
+            .and_then(as_ref)
+    }
+
+    fn list<'b>(&self, args: &'b [Value], index: usize) -> Result<&'b [Value]> {
+        match args.get(index) {
+            Some(Value::List(items)) => Ok(items),
+            _ => Err(Error::invalid("STEP file", "expected a list")),
+        }
+    }
+
+    fn number(&self, args: &[Value], index: usize) -> Result<f64> {
+        match args.get(index) {
+            Some(Value::Num(value)) => Ok(*value),
+            _ => Err(Error::invalid("STEP file", "expected a number")),
+        }
+    }
+
+    fn flag(&self, args: &[Value], index: usize) -> Result<bool> {
+        match args.get(index) {
+            Some(Value::Enum(value)) if value == "T" => Ok(true),
+            Some(Value::Enum(value)) if value == "F" => Ok(false),
+            _ => Err(Error::invalid("STEP file", "expected .T. or .F.")),
+        }
+    }
+
+    fn triple(&self, id: u64, name: &str) -> Result<Vec3> {
+        let items = self.list(self.args(id, name)?, 1)?;
+        let mut out = [0.0; 3];
+        for (axis, slot) in out.iter_mut().enumerate() {
+            *slot = match items.get(axis) {
+                Some(Value::Num(value)) => *value,
+                None if axis == 2 => 0.0,
+                _ => {
+                    return Err(Error::invalid(
+                        "STEP file",
+                        format!("{name} #{id} is malformed"),
+                    ))
+                }
+            };
+        }
+        Ok(out)
+    }
+
+    fn point(&self, id: u64) -> Result<Vec3> {
+        Ok(scale(self.triple(id, "CARTESIAN_POINT")?, self.mm))
+    }
+
+    fn direction(&self, id: u64) -> Result<Vec3> {
+        unit(self.triple(id, "DIRECTION")?)
+            .ok_or_else(|| Error::invalid("STEP file", format!("direction #{id} has zero length")))
+    }
+
+    fn frame(&self, id: u64) -> Result<Frame> {
+        let args = self.args(id, "AXIS2_PLACEMENT_3D")?;
+        let origin = self.point(self.reference(args, 1)?)?;
+        let axis = match args.get(2) {
+            Some(Value::Ref(axis)) => self.direction(*axis)?,
+            _ => [0.0, 0.0, 1.0],
+        };
+        let reference = match args.get(3) {
+            Some(Value::Ref(x)) => self.direction(*x)?,
+            _ if axis[0].abs() < 0.9 => [1.0, 0.0, 0.0],
+            _ => [0.0, 1.0, 0.0],
+        };
+        let x = unit(sub(reference, scale(axis, dot(reference, axis)))).ok_or_else(|| {
+            Error::invalid("STEP file", format!("placement #{id} has parallel axes"))
+        })?;
+        Ok(Frame {
+            origin,
+            axis,
+            x,
+            y: cross(axis, x),
+        })
+    }
+
+    fn curve(&self, id: u64) -> Result<Curve> {
+        let entity = self.entity(id)?;
+        match entity.name() {
+            "SURFACE_CURVE" | "SEAM_CURVE" => {
+                self.curve(self.reference(self.args(id, entity.name())?, 1)?)
+            }
+            "LINE" => {
+                let vector = self.reference(self.args(id, "LINE")?, 2)?;
+                let direction = self.direction(self.reference(self.args(vector, "VECTOR")?, 1)?)?;
+                Ok(Curve::Line { direction })
+            }
+            "CIRCLE" => {
+                let args = self.args(id, "CIRCLE")?;
+                Ok(Curve::Circle {
+                    frame: self.frame(self.reference(args, 1)?)?,
+                    radius: self.number(args, 2)? * self.mm,
+                })
+            }
+            "" => Ok(Curve::Other("complex curve".to_owned())),
+            other => Ok(Curve::Other(other.to_owned())),
+        }
+    }
+
+    fn surface(&self, id: u64) -> Result<Surface> {
+        let entity = self.entity(id)?;
+        match entity.name() {
+            "PLANE" => Ok(Surface::Plane {
+                frame: self.frame(self.reference(self.args(id, "PLANE")?, 1)?)?,
+            }),
+            "CYLINDRICAL_SURFACE" => {
+                let args = self.args(id, "CYLINDRICAL_SURFACE")?;
+                Ok(Surface::Cylinder {
+                    frame: self.frame(self.reference(args, 1)?)?,
+                    radius: self.number(args, 2)? * self.mm,
+                })
+            }
+            "" => Ok(Surface::Other("complex surface".to_owned())),
+            other => Ok(Surface::Other(other.to_owned())),
+        }
+    }
+
+    fn vertex(&self, id: u64) -> Result<Vec3> {
+        self.point(self.reference(self.args(id, "VERTEX_POINT")?, 1)?)
+    }
+
+    fn face(&self, id: u64) -> Result<Face> {
+        let entity = self.entity(id)?;
+        let name = match entity.name() {
+            "ADVANCED_FACE" | "FACE_SURFACE" => entity.name(),
+            other => {
+                return Err(Error::invalid(
+                    "STEP file",
+                    format!("face #{id} is a {other:?}, not a face"),
+                ))
+            }
+        };
+        let args = self.args(id, name)?;
+        let surface = self.surface(self.reference(args, 2)?)?;
+        let same_sense = self.flag(args, 3)?;
+        let mut loops = Vec::new();
+        for bound in self.list(args, 1)? {
+            let bound = as_ref(bound)?;
+            let bound_entity = self.entity(bound)?;
+            let bound_args = match bound_entity.name() {
+                "FACE_BOUND" | "FACE_OUTER_BOUND" => self.args(bound, bound_entity.name())?,
+                other => {
+                    return Err(Error::invalid(
+                        "STEP file",
+                        format!("bound #{bound} is a {other:?}"),
+                    ))
+                }
+            };
+            let bound_sense = self.flag(bound_args, 2)?;
+            let edge_loop = self.reference(bound_args, 1)?;
+            let mut steps = Vec::new();
+            for oriented in self.list(self.args(edge_loop, "EDGE_LOOP")?, 1)? {
+                let oriented = self.args(as_ref(oriented)?, "ORIENTED_EDGE")?;
+                let edge = self.reference(oriented, 3)?;
+                let orientation = self.flag(oriented, 4)?;
+                let edge_args = self.args(edge, "EDGE_CURVE")?;
+                let start = self.vertex(self.reference(edge_args, 1)?)?;
+                let end = self.vertex(self.reference(edge_args, 2)?)?;
+                let curve = self.curve(self.reference(edge_args, 3)?)?;
+                let edge_sense = self.flag(edge_args, 4)?;
+                let forward = orientation == bound_sense;
+                let (from, to) = if forward { (start, end) } else { (end, start) };
+                steps.push(Step {
+                    edge,
+                    from,
+                    to,
+                    curve,
+                    with_curve: forward == edge_sense,
+                    forward,
+                });
+            }
+            if !bound_sense {
+                steps.reverse();
+            }
+            loops.push(steps);
+        }
+        Ok(Face {
+            surface,
+            same_sense,
+            loops,
+        })
+    }
+}
+
+/// The angle a walk along a circle sweeps, always positive, in the circle's
+/// own sense when `with_curve`, else against it. A closed circle sweeps 2 pi.
+fn sweep(frame: &Frame, from: Vec3, to: Vec3, with_curve: bool) -> f64 {
+    let a = frame.angle(from);
+    let b = frame.angle(to);
+    let delta = if with_curve { b - a } else { a - b }.rem_euclid(TAU);
+    if delta < 1e-9 || TAU - delta < 1e-9 && distance(from, to) < 1e-9 {
+        TAU
+    } else {
+        delta
+    }
+}
+
+/// Area and flux of the position vector through one face, outward.
+fn face_integrals(face: &Face) -> std::result::Result<(f64, f64), String> {
+    let sense = if face.same_sense { 1.0 } else { -1.0 };
+    // (area, flux) of the region inside each loop, flux already outward.
+    let mut regions = Vec::new();
+    match &face.surface {
+        Surface::Plane { frame } => {
+            let normal = scale(frame.axis, sense);
+            for steps in &face.loops {
+                let mut doubled = [0.0; 3];
+                for step in steps {
+                    let term = match &step.curve {
+                        Curve::Line { .. } => cross(step.from, step.to),
+                        Curve::Circle {
+                            frame: circle,
+                            radius,
+                        } => {
+                            let turn = if step.with_curve { 1.0 } else { -1.0 };
+                            let delta = sweep(circle, step.from, step.to, step.with_curve);
+                            add(
+                                cross(circle.origin, sub(step.to, step.from)),
+                                scale(circle.axis, radius * radius * turn * delta),
+                            )
+                        }
+                        Curve::Other(name) => return Err(format!("a {name} edge")),
+                    };
+                    doubled = add(doubled, term);
+                }
+                let area = (dot(normal, doubled) / 2.0).abs();
+                regions.push((area, area * dot(normal, frame.origin)));
+            }
+        }
+        Surface::Cylinder { frame, radius } => {
+            let o = frame.origin;
+            for steps in &face.loops {
+                let (mut g_area, mut g_flux) = (0.0, 0.0);
+                for step in steps {
+                    match &step.curve {
+                        Curve::Line { direction } if dot(*direction, frame.axis).abs() > 1.0 - 1e-9 => {}
+                        Curve::Circle { frame: circle, radius: r }
+                            if dot(circle.axis, frame.axis).abs() > 1.0 - 1e-9
+                                && (r - radius).abs() <= 1e-9 * radius.max(1.0)
+                                && norm(cross(sub(circle.origin, o), frame.axis)) <= 1e-7 * radius.max(1.0) =>
+                        {
+                            let turn = if step.with_curve { 1.0 } else { -1.0 } * dot(circle.axis, frame.axis).signum();
+                            let swept = turn * sweep(circle, step.from, step.to, step.with_curve);
+                            let h = frame.height(circle.origin);
+                            let a0 = frame.angle(step.from);
+                            let a1 = a0 + swept;
+                            g_area += h * swept;
+                            g_flux += h
+                                * (dot(o, frame.x) * (a1.sin() - a0.sin())
+                                    - dot(o, frame.y) * (a1.cos() - a0.cos())
+                                    + radius * swept);
+                        }
+                        Curve::Other(name) => return Err(format!("a {name} edge")),
+                        _ => return Err("an edge on a cylinder that is not a circle around its axis or a line along it".to_owned()),
+                    }
+                }
+                let area = radius * g_area.abs();
+                regions.push((area, sense * radius * g_area.signum() * g_flux));
+            }
+        }
+        Surface::Other(name) => return Err(format!("a {name} face")),
+    }
+    // The largest loop is the outer boundary; the others are holes in it.
+    let outer = regions
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1 .0.total_cmp(&b.1 .0))
+        .map(|(index, _)| index);
+    let mut area = 0.0;
+    let mut flux = 0.0;
+    for (index, (loop_area, loop_flux)) in regions.iter().enumerate() {
+        let sign = if Some(index) == outer { 1.0 } else { -1.0 };
+        area += sign * loop_area;
+        flux += sign * loop_flux;
+    }
+    Ok((area, flux))
+}
+
+pub struct Inspection {
+    pub valid: bool,
+    pub findings: Vec<String>,
+    pub measurements: Option<Measurements>,
+    pub features: Vec<Feature>,
+}
+
+pub fn inspect(model: &Model) -> Inspection {
+    let mut findings = Vec::new();
+    let (mut min, mut max) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    for face in model.solids.iter().flatten() {
+        for step in face.loops.iter().flatten() {
+            include(&mut min, &mut max, step.from);
+            if let Curve::Circle { frame, radius } = &step.curve {
+                circle_extremes(frame, *radius, step, &mut min, &mut max);
+            }
+        }
+    }
+    let size = norm(sub(max, min)).max(1.0);
+    let mut valid = true;
+    for (index, faces) in model.solids.iter().enumerate() {
+        let problems = topology_problems(faces, size);
+        valid &= problems.is_empty();
+        findings.extend(
+            problems
+                .into_iter()
+                .map(|p| format!("Solid {}: {p}", index + 1)),
+        );
+    }
+    let mut volume = 0.0;
+    let mut area = 0.0;
+    let mut unsupported = BTreeMap::new();
+    for face in model.solids.iter().flatten() {
+        match face_integrals(face) {
+            Ok((face_area, face_flux)) => {
+                area += face_area;
+                volume += face_flux / 3.0;
+            }
+            Err(what) => *unsupported.entry(what).or_insert(0) += 1,
+        }
+    }
+    let measurements = if unsupported.is_empty() {
+        if volume <= 0.0 {
+            valid = false;
+            findings.push(format!(
+                "The enclosed volume is {volume:.6} mm3; the faces may point inwards."
+            ));
+        }
+        Some(Measurements {
+            volume_mm3: volume,
+            area_mm2: area,
+            bbox_min_mm: min,
+            bbox_max_mm: max,
+        })
+    } else {
+        for (what, count) in &unsupported {
+            findings.push(format!(
+                "{count} faces have {what}, which exact measurement does not cover yet; measure a mesh export instead."
+            ));
+        }
+        None
+    };
+    let features = features(model);
+    Inspection {
+        valid,
+        findings,
+        measurements,
+        features,
+    }
+}
+
+fn circle_extremes(frame: &Frame, radius: f64, step: &Step, min: &mut Vec3, max: &mut Vec3) {
+    // Walk the arc in the circle's own sense.
+    let (start, end) = if step.with_curve {
+        (step.from, step.to)
+    } else {
+        (step.to, step.from)
+    };
+    let a0 = frame.angle(start);
+    let swept = sweep(frame, start, end, true);
+    for axis in 0..3 {
+        let peak = frame.y[axis].atan2(frame.x[axis]);
+        for angle in [peak, peak + std::f64::consts::PI] {
+            if (angle - a0).rem_euclid(TAU) <= swept {
+                include(min, max, frame.at(angle, radius));
+            }
+        }
+    }
+}
+
+fn topology_problems(faces: &[Face], size: f64) -> Vec<String> {
+    let mut problems = Vec::new();
+    if faces.is_empty() {
+        problems.push("it has no faces".to_owned());
+    }
+    let mut uses: HashMap<u64, (u32, u32)> = HashMap::new();
+    let gap = 1e-6 * size;
+    let mut open_loops = 0;
+    for face in faces {
+        for steps in &face.loops {
+            for (index, step) in steps.iter().enumerate() {
+                let entry = uses.entry(step.edge).or_default();
+                if step.forward {
+                    entry.0 += 1;
+                } else {
+                    entry.1 += 1;
+                }
+                let next = &steps[(index + 1) % steps.len()];
+                if distance(step.to, next.from) > gap {
+                    open_loops += 1;
+                }
+            }
+        }
+    }
+    if open_loops > 0 {
+        problems.push(format!("{open_loops} edge loops do not join up"));
+    }
+    let unpaired = uses
+        .values()
+        .filter(|&&use_count| use_count != (1, 1))
+        .count();
+    if unpaired > 0 {
+        problems.push(format!(
+            "{unpaired} edges are not shared by exactly two faces in opposite directions, so the shell is not closed"
+        ));
+    }
+    problems
+}
+
+struct Cylinder {
+    kind: FeatureKind,
+    radius: f64,
+    point: Vec3,
+    direction: Vec3,
+    low: f64,
+    high: f64,
+    swept: f64,
+}
+
+fn features(model: &Model) -> Vec<Feature> {
+    let mut found: Vec<Cylinder> = Vec::new();
+    for face in model.solids.iter().flatten() {
+        let Surface::Cylinder { frame, radius } = &face.surface else {
+            continue;
+        };
+        let direction = canonical_direction(frame.axis);
+        let point = closest_to_origin(frame.origin, direction);
+        let heights: Vec<f64> = face
+            .loops
+            .iter()
+            .flatten()
+            .flat_map(|step| [step.from, step.to])
+            .map(|p| dot(sub(p, point), direction))
+            .collect();
+        let low = heights.iter().copied().fold(f64::INFINITY, f64::min);
+        let high = heights.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let Ok((area, _)) = face_integrals(face) else {
+            continue;
+        };
+        if high - low <= 0.0 {
+            continue;
+        }
+        let swept = area / (radius * (high - low));
+        let kind = if face.same_sense {
+            FeatureKind::Boss
+        } else {
+            FeatureKind::Hole
+        };
+        let size = radius.max(1.0);
+        let same = found.iter_mut().find(|c| {
+            c.kind == kind
+                && (c.radius - radius).abs() <= 1e-9 * size
+                && distance(c.point, point) <= 1e-7 * size
+                && dot(c.direction, direction) > 1.0 - 1e-12
+                && (c.low - low).abs() <= 1e-7 * size
+                && (c.high - high).abs() <= 1e-7 * size
+        });
+        match same {
+            Some(cylinder) => cylinder.swept += swept,
+            None => found.push(Cylinder {
+                kind,
+                radius: *radius,
+                point,
+                direction,
+                low,
+                high,
+                swept,
+            }),
+        }
+    }
+    let mut features: Vec<Feature> = found
+        .into_iter()
+        .filter(|c| (c.swept - TAU).abs() < 1e-6)
+        .map(|c| {
+            let through = (c.kind == FeatureKind::Hole).then(|| !has_floor(model, &c));
+            let name = match c.kind {
+                FeatureKind::Hole => "hole",
+                FeatureKind::Boss => "boss",
+            };
+            let key = format!(
+                "{name}|{}|{},{},{}|{},{},{}",
+                tidy(2.0 * c.radius),
+                tidy(c.point[0]),
+                tidy(c.point[1]),
+                tidy(c.point[2]),
+                tidy(c.direction[0]),
+                tidy(c.direction[1]),
+                tidy(c.direction[2]),
+            );
+            let digest = Digest::of(key.as_bytes());
+            Feature {
+                id: format!("{name}-{}", &digest.as_str()[..8]),
+                kind: c.kind,
+                diameter_mm: 2.0 * c.radius,
+                length_mm: c.high - c.low,
+                through,
+                axis_origin_mm: add(c.point, scale(c.direction, c.low)),
+                axis_direction: c.direction,
+            }
+        })
+        .collect();
+    features.sort_by(|a, b| a.id.cmp(&b.id));
+    features
+}
+
+/// A hole is blind when a flat face bounded only by its own circle closes it.
+fn has_floor(model: &Model, cylinder: &Cylinder) -> bool {
+    let size = cylinder.radius.max(1.0);
+    model.solids.iter().flatten().any(|face| {
+        matches!(face.surface, Surface::Plane { .. })
+            && face.loops.len() == 1
+            && face.loops.iter().flatten().all(|step| match &step.curve {
+                Curve::Circle { frame, radius } => {
+                    (radius - cylinder.radius).abs() <= 1e-9 * size
+                        && norm(cross(sub(frame.origin, cylinder.point), cylinder.direction))
+                            <= 1e-7 * size
+                }
+                _ => false,
+            })
+    })
+}
+
+/// Rounds to 0.1 um and removes negative zero, so equal positions give equal text.
+fn tidy(value: f64) -> String {
+    let rounded = (value * 1e4).round() / 1e4 + 0.0;
+    format!("{rounded:.4}")
+}
+
+fn canonical_direction(direction: Vec3) -> Vec3 {
+    let first = direction
+        .iter()
+        .copied()
+        .find(|c| c.abs() > 1e-9)
+        .unwrap_or(1.0);
+    if first < 0.0 {
+        scale(direction, -1.0)
+    } else {
+        direction
+    }
+}
+
+fn closest_to_origin(point: Vec3, direction: Vec3) -> Vec3 {
+    sub(point, scale(direction, dot(point, direction)))
+}
+
+/// Every edge once, as a polyline, for drawing.
+pub fn polylines(model: &Model) -> Vec<Vec<Vec3>> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut lines = Vec::new();
+    for step in model
+        .solids
+        .iter()
+        .flatten()
+        .flat_map(|face| face.loops.iter().flatten())
+    {
+        if !seen.insert(step.edge) {
+            continue;
+        }
+        match &step.curve {
+            Curve::Circle { frame, radius } => {
+                let (start, end) = if step.with_curve {
+                    (step.from, step.to)
+                } else {
+                    (step.to, step.from)
+                };
+                let a0 = frame.angle(start);
+                let swept = sweep(frame, start, end, true);
+                let segments = ((swept / TAU) * 72.0).ceil().max(2.0) as usize;
+                lines.push(
+                    (0..=segments)
+                        .map(|i| frame.at(a0 + swept * i as f64 / segments as f64, *radius))
+                        .collect(),
+                );
+            }
+            _ => lines.push(vec![step.from, step.to]),
+        }
+    }
+    lines
+}
