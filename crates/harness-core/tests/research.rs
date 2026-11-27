@@ -13,7 +13,9 @@ use harness_core::research::{
     TruthKind, Verdict,
 };
 use harness_core::ToolResult;
-use harness_core::{ActorId, Command, Context, Digest, ExperimentId, Hub, PracticeId, TenantId};
+use harness_core::{
+    ActorId, Command, Context, Digest, ExperimentId, Hub, PracticeId, Role, TenantId,
+};
 
 struct FixedClock;
 
@@ -31,6 +33,7 @@ fn context(tenant: &str) -> Context {
     Context {
         tenant: TenantId::parse(tenant).unwrap(),
         actor: ActorId::parse("agent-1").unwrap(),
+        role: Role::Staff,
     }
 }
 

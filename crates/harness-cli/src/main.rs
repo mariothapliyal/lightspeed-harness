@@ -1,7 +1,7 @@
 //! `lsh`: a command-line client for the harness hub. Prints each result as JSON.
 
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -12,8 +12,10 @@ use harness_core::research::stock_model::{record_stock_trial, StockTrialSpec};
 use harness_core::research::{Number, Outcome, ResearchCommand, Subject, TruthKind};
 use harness_core::{
     ActorId, Command, Context, Digest, Error, ExperimentId, Hub, Length, LengthUnit, PartId,
-    PracticeId, TenantId,
+    PracticeId, Role, TenantId,
 };
+use harness_gateway::http::{Credentials, HttpServer, DEFAULT_MAX_BODY_BYTES};
+use harness_gateway::{mcp, Identity};
 use harness_geometry::LocalGeometryWorker;
 
 #[derive(Parser)]
@@ -24,10 +26,13 @@ struct Cli {
     root: PathBuf,
     /// Tenant the command runs for.
     #[arg(long, env = "LSH_TENANT")]
-    tenant: String,
+    tenant: Option<String>,
     /// Person or agent issuing the command.
     #[arg(long, env = "LSH_ACTOR")]
-    actor: String,
+    actor: Option<String>,
+    /// Tenant holding the shop's declared machine profiles and price book.
+    #[arg(long, env = "LSH_SHOP", global = true)]
+    shop: Option<String>,
     #[command(subcommand)]
     action: Action,
 }
@@ -107,6 +112,35 @@ enum Action {
     /// Run R&D experiments and manage the practices they prove.
     #[command(subcommand)]
     Research(Research),
+    /// Declare a shop machine profile from its JSON file.
+    DeclareMachineProfile { file: PathBuf },
+    /// Declare the shop price book from its JSON file.
+    DeclarePriceBook { file: PathBuf },
+    /// Check a revision against the declared shop machines.
+    CheckDfm { revision: String },
+    /// Propose changes addressing DFM findings and estimate their cost effects.
+    ProposeOptions { revision: String },
+    /// Request an NZD quote for a checked revision.
+    RequestQuote {
+        revision: String,
+        #[arg(long)]
+        quantity: Option<u32>,
+    },
+    /// Read a quote, including whether it is valid, expired, or void.
+    GetQuote { quote: String },
+    /// Serve customer MCP tools over stdio for the configured tenant and actor.
+    ServeMcp,
+    /// Serve customer tools over HTTP; keep it on loopback or behind a TLS proxy.
+    ServeHttp {
+        #[arg(long, default_value = "127.0.0.1:8080")]
+        bind: String,
+        /// JSON mapping of bearer tokens to tenant and actor.
+        #[arg(long)]
+        credentials: PathBuf,
+        /// Maximum HTTP request body size, in bytes.
+        #[arg(long, default_value_t = DEFAULT_MAX_BODY_BYTES)]
+        max_body_bytes: u64,
+    },
     /// Show the tenant's current state.
     State,
     /// Rebuild the state from the log and check every stored artifact.
@@ -318,7 +352,7 @@ fn read_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, Error> {
     Ok(bytes)
 }
 
-fn request(action: Action, actor: &str) -> Result<Request, Error> {
+fn request(action: Action, actor: &ActorId) -> Result<Request, Error> {
     Ok(Request::Command(Box::new(match action {
         Action::CreatePart { part, name } => Command::CreatePart {
             part: PartId::parse(&part)?,
@@ -401,7 +435,7 @@ fn request(action: Action, actor: &str) -> Result<Request, Error> {
                     measure: measure.as_deref().map(Measure::parse).transpose()?,
                 },
                 source: Source::Stated {
-                    by: ActorId::parse(actor)?,
+                    by: actor.clone(),
                     text: said,
                 },
             },
@@ -433,6 +467,31 @@ fn request(action: Action, actor: &str) -> Result<Request, Error> {
         Action::CheckRequirements { revision } => Command::CheckRequirements {
             revision: Digest::parse(&revision)?,
         },
+        Action::DeclareMachineProfile { file } => Command::DeclareMachineProfile {
+            content: serde_json::from_slice(&std::fs::read(file)?)?,
+        },
+        Action::DeclarePriceBook { file } => Command::DeclarePriceBook {
+            content: serde_json::from_slice(&std::fs::read(file)?)?,
+        },
+        Action::CheckDfm { revision } => Command::CheckDfm {
+            revision: Digest::parse(&revision)?,
+        },
+        Action::ProposeOptions { revision } => Command::ProposeOptions {
+            revision: Digest::parse(&revision)?,
+        },
+        Action::RequestQuote { revision, quantity } => Command::RequestQuote {
+            revision: Digest::parse(&revision)?,
+            quantity,
+        },
+        Action::GetQuote { quote } => Command::GetQuote {
+            quote: Digest::parse(&quote)?,
+        },
+        Action::ServeMcp | Action::ServeHttp { .. } => {
+            return Err(Error::invalid(
+                "command",
+                "server actions are handled at startup",
+            ));
+        }
         Action::Research(action) => return research(action),
         Action::State => return Ok(Request::Query(Query::State)),
         Action::Verify => return Ok(Request::Query(Query::Verify)),
@@ -444,13 +503,47 @@ const REFUSED: u8 = 1;
 /// Exit code for a check or inspection that ran and did not pass.
 const NOT_PASSED: u8 = 3;
 
-fn run(cli: Cli) -> Result<(serde_json::Value, u8), Error> {
-    let context = Context {
-        tenant: TenantId::parse(&cli.tenant)?,
-        actor: ActorId::parse(&cli.actor)?,
-    };
+fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
     let hub = Hub::open(&cli.root).with_geometry(Box::new(LocalGeometryWorker));
-    match request(cli.action, &cli.actor).map_err(bad_input)? {
+    let hub = match cli.shop {
+        Some(shop) => hub.with_shop(TenantId::parse(&shop)?),
+        None => hub,
+    };
+    if let Action::ServeHttp {
+        bind,
+        credentials,
+        max_body_bytes,
+    } = &cli.action
+    {
+        let credentials = Credentials::from_json(&std::fs::read(credentials)?)?;
+        HttpServer::bind_with_body_limit(bind, &hub, credentials, *max_body_bytes)?.serve()?;
+        return Ok(None);
+    }
+    let tenant = TenantId::parse(
+        cli.tenant
+            .as_deref()
+            .ok_or_else(|| Error::invalid("tenant", "set --tenant or LSH_TENANT"))?,
+    )?;
+    let actor = ActorId::parse(
+        cli.actor
+            .as_deref()
+            .ok_or_else(|| Error::invalid("actor", "set --actor or LSH_ACTOR"))?,
+    )?;
+    if matches!(cli.action, Action::ServeMcp) {
+        mcp::serve(
+            &hub,
+            &Identity::new(tenant, actor),
+            io::stdin().lock(),
+            io::stdout().lock(),
+        )?;
+        return Ok(None);
+    }
+    let context = Context {
+        tenant,
+        actor,
+        role: Role::Staff,
+    };
+    match request(cli.action, &context.actor).map_err(bad_input)? {
         Request::Command(command) => {
             let result = hub.execute(&context, *command);
             let code = if !result.ok {
@@ -487,6 +580,7 @@ fn run(cli: Cli) -> Result<(serde_json::Value, u8), Error> {
             Ok((serde_json::to_value(found)?, 0))
         }
     }
+    .map(Some)
 }
 
 /// Nothing has reached the hub while a command is being read, so a file that
@@ -507,8 +601,15 @@ fn refused(error: &Error) -> serde_json::Value {
 }
 
 fn main() -> ExitCode {
-    let (value, code) = match run(Cli::parse()) {
-        Ok(output) => output,
+    let cli = Cli::parse();
+    let serving = matches!(cli.action, Action::ServeMcp | Action::ServeHttp { .. });
+    let (value, code) = match run(cli) {
+        Ok(Some(output)) => output,
+        Ok(None) => return ExitCode::SUCCESS,
+        Err(error) if serving => {
+            let _ = writeln!(io::stderr().lock(), "Refused: {error}.");
+            return ExitCode::FAILURE;
+        }
         Err(error) => (refused(&error), REFUSED),
     };
     let printed = serde_json::to_string_pretty(&value)
@@ -573,7 +674,7 @@ mod tests {
             "lsh", "--root", "r", "--tenant", "t", "--actor", "a", "research",
         ];
         let cli = Cli::try_parse_from(base.iter().chain(args)).unwrap();
-        request(cli.action, "a")
+        request(cli.action, &ActorId::parse("a").unwrap())
     }
 
     #[test]

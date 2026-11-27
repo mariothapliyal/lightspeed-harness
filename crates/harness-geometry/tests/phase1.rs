@@ -10,7 +10,7 @@ use harness_core::requirement::{
     Measure, QuestionContent, RequirementContent, RequirementKind, Source,
 };
 use harness_core::{
-    ActorId, Command, Context, Digest, Hub, Length, LengthUnit, PartId, TenantId, ToolResult,
+    ActorId, Command, Context, Digest, Hub, Length, LengthUnit, PartId, Role, TenantId, ToolResult,
 };
 use harness_geometry::LocalGeometryWorker;
 use serde_json::Value;
@@ -29,6 +29,7 @@ fn context(tenant: &str, actor: &str) -> Context {
     Context {
         tenant: TenantId::parse(tenant).unwrap(),
         actor: ActorId::parse(actor).unwrap(),
+        role: Role::Staff,
     }
 }
 

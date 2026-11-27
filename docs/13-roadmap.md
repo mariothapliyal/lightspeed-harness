@@ -1,7 +1,7 @@
 ---
 title: "Harness: roadmap"
 status: Current
-last_updated_utc: "2026-11-27"
+last_updated_utc: "2026-11-27T08:13:11Z"
 ---
 
 # Roadmap
@@ -14,13 +14,15 @@ Its place in Lightspeed OS is fixed: **the harness runs first, the job is costed
 
 ## Phases
 
-Phases 0 and 1 are built and tested, in `crates/harness-core` and `crates/harness-geometry`. Phase 1 reads STEP (planes and cylinders) and STL in-process rather than through an OCCT worker; drawing and PDF intake are not built. The later phases are not started.
+Phases 0–2 are built and tested. Phase 1 reads STEP (planes and cylinders) and STL in-process rather than through an OCCT worker; drawing and PDF intake are not built. Phase 2 implements [shop declarations, DFM, options and quotes](08-customer-agents.md#phase-2-shop-data-and-quotes) in `crates/harness-core`, serves the customer tools in `crates/harness-gateway`, and adds staff commands and server launchers in `crates/harness-cli`.
+
+The workspace tests were run on the rebased phase 2 implementation at `9245a07`. The [MCP exit proof](../crates/harness-gateway/tests/exit_proof.rs) exercises a blocking finding, quote refusals with callable recovery hints, revised geometry, hand-calculated quotes, and voiding the earlier quote. HTTP tests exercise [bearer authentication and tenant isolation](../crates/harness-gateway/tests/http.rs) and [progress while another tenant waits on a lock](../crates/harness-gateway/src/http.rs). These are software tests, not evidence from a real machine or a live model.
 
 | Phase | Build | Exit proof |
 |---|---|---|
 | **0. Foundations** | Artifact store, revision graph, event log, command router with the standard result shape, tenant field on every record | A file goes in, gets a hash and revision, and every action on it is replayable from the log |
 | **1. Understand a part** | Geometry worker (validity, measure, features), render tool, requirement records, intake reader, stand-in model tests | Fixed set of parts measured correctly against hand maths and a second method |
-| **2. Advise and quote** | DFM checks against declared machine profiles, options with cost effect, quote bound to revision hash, customer MCP and API extended | A scripted outside agent submits a part, gets findings, tries a change and receives a quote that changes correctly |
+| **2. Advise and quote** | DFM against declared machine profiles, options with estimated cost effects, quotes bound to revision hashes, customer MCP and HTTP | A scripted outside agent submits a part, gets findings, tries a change and receives a quote that changes correctly |
 | **3. Edit** | Typed edit commands, scripted CAD in a sandbox, predict-then-measure, checkpoints, subagents | Agent task suite passing on two different models |
 | **4. Plan and verify** | Job manifest, our machining engine with five-axis foundations from the start (kinematics, stock model, verifier) and 3-axis strategies, post and independent decode, export gate | Frozen jobs produce the expected findings; a bad job is refused; no program exports without evidence |
 | **5. First machine** | Machine profile and post for one mill, adapter (file drop first), qualification steps, setup confirmation, run records | A standard test part cut, measured and linked to its manifest |

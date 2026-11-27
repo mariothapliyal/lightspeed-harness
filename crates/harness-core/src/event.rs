@@ -18,6 +18,7 @@ use crate::ids::{ActorId, Digest, PartId, TenantId};
 use crate::requirement::{QuestionContent, RequirementContent};
 use crate::research::ResearchEvent;
 use crate::revision::RevisionContent;
+use crate::shop::QuoteContent;
 
 /// Default maximum size of a single JSONL event line (256 KiB).
 pub const MAX_EVENT_LINE_BYTES: usize = 256 * 1024;
@@ -66,6 +67,17 @@ pub enum EventKind {
     /// A record of the R&D harness.
     Research {
         record: ResearchEvent,
+    },
+    MachineProfileDeclared {
+        name: String,
+        profile: Digest,
+    },
+    PriceBookDeclared {
+        price_book: Digest,
+    },
+    QuoteRecorded {
+        quote: Digest,
+        content: Box<QuoteContent>,
     },
 }
 

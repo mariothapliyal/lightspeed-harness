@@ -13,7 +13,7 @@ use serde_json::json;
 
 use crate::artifact::{ArtifactStore, FsArtifactStore};
 use crate::error::{Error, Result};
-use crate::event::{EventKind, FsEventLog};
+use crate::event::{EventKind, FsEventLog, TenantLock};
 use crate::evidence::EvidenceContent;
 use crate::geometry::{GeometryInput, GeometryReport, GeometryWorker};
 use crate::ids::{ActorId, Digest, PartId, TenantId};
@@ -22,14 +22,24 @@ use crate::requirement::{Measure, QuestionContent, RequirementContent, Requireme
 use crate::research::ResearchCommand;
 use crate::result::ToolResult;
 use crate::revision::RevisionContent;
+use crate::shop::{MachineProfile, PriceBook};
 use crate::state::TenantState;
 use crate::units::LengthUnit;
+
+mod shop_commands;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    Staff,
+    Customer,
+}
 
 /// Who is asking, and for which tenant.
 #[derive(Clone, Debug)]
 pub struct Context {
     pub tenant: TenantId,
     pub actor: ActorId,
+    pub role: Role,
 }
 
 #[derive(Clone, Debug)]
@@ -80,6 +90,10 @@ pub enum Command {
         role: String,
         cross_check: Option<String>,
     },
+    /// Reads a revision's latest recorded geometry inspection.
+    SummarizeGeometry {
+        revision: Digest,
+    },
     /// Draws the revision's `role` file as SVG, for display only.
     RenderGeometry {
         revision: Digest,
@@ -92,6 +106,47 @@ pub enum Command {
     },
     /// A command of the R&D harness.
     Research(ResearchCommand),
+    DeclareMachineProfile {
+        content: MachineProfile,
+    },
+    DeclarePriceBook {
+        content: PriceBook,
+    },
+    CheckDfm {
+        revision: Digest,
+    },
+    ProposeOptions {
+        revision: Digest,
+    },
+    RequestQuote {
+        revision: Digest,
+        quantity: Option<u32>,
+    },
+    GetQuote {
+        quote: Digest,
+    },
+    CompareQuotes {
+        a: Digest,
+        b: Digest,
+    },
+    GetCapabilities,
+}
+
+impl Command {
+    fn records_shop_bindings(&self) -> bool {
+        matches!(self, Self::CheckDfm { .. } | Self::RequestQuote { .. })
+    }
+
+    fn reads_shop(&self) -> bool {
+        self.records_shop_bindings()
+            || matches!(
+                self,
+                Self::ProposeOptions { .. }
+                    | Self::GetQuote { .. }
+                    | Self::CompareQuotes { .. }
+                    | Self::GetCapabilities
+            )
+    }
 }
 
 /// What a command will write, worked out before anything is written.
@@ -159,6 +214,7 @@ pub const CROSS_CHECK_ABSOLUTE_MM: f64 = 0.05;
 
 pub const INSPECT_CHECK: &str = "geometry.inspect";
 pub const REQUIREMENTS_CHECK: &str = "requirements.check";
+pub use crate::shop::DFM_CHECK;
 
 pub trait Clock: Send + Sync {
     /// Milliseconds since the Unix epoch, UTC.
@@ -181,6 +237,7 @@ pub struct Hub {
     log: FsEventLog,
     clock: Box<dyn Clock>,
     geometry: Option<Box<dyn GeometryWorker>>,
+    shop: Option<TenantId>,
     /// Each tenant's cached state behind its own lock, so a stalled tenant holds up no other.
     states: Mutex<HashMap<TenantId, Arc<Mutex<Option<TenantState>>>>>,
 }
@@ -197,6 +254,7 @@ impl Hub {
             log: FsEventLog::new(root),
             clock,
             geometry: None,
+            shop: None,
             states: Mutex::new(HashMap::new()),
         }
     }
@@ -204,6 +262,12 @@ impl Hub {
     /// Gives the hub a geometry worker for the inspect and render commands.
     pub fn with_geometry(mut self, worker: Box<dyn GeometryWorker>) -> Self {
         self.geometry = Some(worker);
+        self
+    }
+
+    /// Selects the tenant whose declared profiles and price book the hub uses.
+    pub fn with_shop(mut self, tenant: TenantId) -> Self {
+        self.shop = Some(tenant);
         self
     }
 
@@ -278,20 +342,110 @@ impl Hub {
     }
 
     fn run(&self, context: &Context, command: Command) -> Result<ToolResult> {
+        if let Some(shop) = &self.shop {
+            if command.records_shop_bindings() && shop != &context.tenant {
+                return self.run_shop_bound(context, shop, command);
+            }
+        }
+        let shop = self.shop.as_ref().filter(|_| command.reads_shop());
+        let shop_snapshot = shop
+            .filter(|shop| *shop != &context.tenant)
+            .map(|shop| self.state(shop))
+            .transpose()?;
         // The tenant's file lock comes first and is held through commit; only this
         // tenant's cache is locked after it, so other tenants never wait on it.
         let writer = self.log.lock_tenant(&context.tenant)?;
         let slot = self.slot(&context.tenant)?;
         let mut cached = Self::lock(&slot)?;
         let state = self.loaded(&mut cached, &context.tenant)?;
-        let base_seq = state.seq;
-        let plan = self.plan(context, state, command)?;
+        let shop = shop.map(|shop| (shop, shop_snapshot.as_ref().unwrap_or(state)));
+        let plan = self.plan(context, state, shop, command)?;
         if plan.kinds.is_empty() {
             return Ok(plan.result);
         }
+        self.commit_plan(&mut cached, context, &writer, self.clock.now_ms(), plan)
+    }
+
+    fn run_shop_bound(
+        &self,
+        context: &Context,
+        shop: &TenantId,
+        command: Command,
+    ) -> Result<ToolResult> {
+        let customer_slot = self.slot(&context.tenant)?;
+        let shop_slot = self.slot(shop)?;
+        for _ in 0..2 {
+            let shop_snapshot = {
+                let mut cached = Self::lock(&shop_slot)?;
+                self.loaded(&mut cached, shop)?.clone()
+            };
+            let (base_seq, plan) = {
+                let mut cached = Self::lock(&customer_slot)?;
+                let state = self.loaded(&mut cached, &context.tenant)?;
+                let plan = self.plan(
+                    context,
+                    state,
+                    Some((shop, &shop_snapshot)),
+                    command.clone(),
+                )?;
+                (state.seq, plan)
+            };
+            if !plan.result.ok {
+                return Ok(plan.result);
+            }
+            let at_ms = self.clock.now_ms();
+
+            // Take both locks in tenant order; another hub can use these tenants
+            // in the opposite roles. Keep the shop locked through the append.
+            let (writer, _shop_reader) = if context.tenant < *shop {
+                (
+                    self.log.lock_tenant(&context.tenant)?,
+                    self.log.lock_tenant(shop)?,
+                )
+            } else {
+                let shop_reader = self.log.lock_tenant(shop)?;
+                (self.log.lock_tenant(&context.tenant)?, shop_reader)
+            };
+            let shop_changed = {
+                let mut cached = Self::lock(&shop_slot)?;
+                let current = self.loaded(&mut cached, shop)?;
+                current.price_book != shop_snapshot.price_book
+                    || current.machine_profiles != shop_snapshot.machine_profiles
+            };
+            if shop_changed {
+                continue;
+            }
+            let mut cached = Self::lock(&customer_slot)?;
+            if self.loaded(&mut cached, &context.tenant)?.seq != base_seq {
+                return Ok(ToolResult::refusal(
+                    "The tenant changed while this command was being planned.",
+                    "Retry the command against the latest revision and evidence.",
+                ));
+            }
+            if plan.kinds.is_empty() {
+                return Ok(plan.result);
+            }
+            return self.commit_plan(&mut cached, context, &writer, at_ms, plan);
+        }
+        Ok(ToolResult::refusal(
+            "The shop declarations changed again while this command was being planned.",
+            "Retry the command against the current shop declarations.",
+        ))
+    }
+
+    fn commit_plan(
+        &self,
+        cached: &mut Option<TenantState>,
+        context: &Context,
+        writer: &TenantLock,
+        at_ms: u64,
+        plan: Plan,
+    ) -> Result<ToolResult> {
+        let state = cached
+            .as_mut()
+            .ok_or_else(|| Error::not_found("tenant", &context.tenant))?;
         // Every event must pass against the state the earlier ones leave
         // behind, before anything is written.
-        let at_ms = self.clock.now_ms();
         let mut trial = state.clone();
         for kind in &plan.kinds {
             TenantState::check_limits(kind)?;
@@ -318,7 +472,7 @@ impl Hub {
         let mut result = plan.result;
         let appended =
             self.log
-                .append_all_locked(&writer, &context.actor, at_ms, Some(base_seq), plan.kinds);
+                .append_all_locked(writer, &context.actor, at_ms, Some(state.seq), plan.kinds);
         let events = match appended {
             Ok(events) => events,
             Err(error) => {
@@ -336,7 +490,13 @@ impl Hub {
         Ok(result)
     }
 
-    fn plan(&self, context: &Context, state: &TenantState, command: Command) -> Result<Plan> {
+    fn plan(
+        &self,
+        context: &Context,
+        state: &TenantState,
+        shop: Option<(&TenantId, &TenantState)>,
+        command: Command,
+    ) -> Result<Plan> {
         Ok(match command {
             Command::CreatePart { part, name } => {
                 let result = ToolResult::success(format!("Created part {part}."))
@@ -467,6 +627,9 @@ impl Hub {
                 role,
                 cross_check,
             } => self.plan_inspect(context, state, revision, role, cross_check)?,
+            Command::SummarizeGeometry { revision } => {
+                self.plan_geometry_summary(context, state, revision)?
+            }
             Command::RenderGeometry { revision, role } => {
                 let worker = self.worker()?;
                 let (input_digest, media_type, unit, bytes) =
@@ -499,6 +662,22 @@ impl Hub {
                 let (record, result) = state.research.plan(command)?;
                 Plan::new(result).event(EventKind::Research { record })
             }
+            Command::DeclareMachineProfile { content } => {
+                self.plan_declare_profile(context, state, content)?
+            }
+            Command::DeclarePriceBook { content } => {
+                self.plan_declare_price_book(context, state, content)?
+            }
+            Command::CheckDfm { revision } => self.plan_dfm(context, state, shop, revision)?,
+            Command::ProposeOptions { revision } => {
+                self.plan_options(context, state, shop, revision)?
+            }
+            Command::RequestQuote { revision, quantity } => {
+                self.plan_quote(context, state, shop, revision, quantity)?
+            }
+            Command::GetQuote { quote } => self.plan_get_quote(state, shop, &quote)?,
+            Command::CompareQuotes { a, b } => self.plan_compare_quotes(state, shop, &a, &b)?,
+            Command::GetCapabilities => self.plan_capabilities(shop)?,
         })
     }
 
@@ -750,6 +929,40 @@ impl Hub {
         Ok(plan)
     }
 
+    fn plan_geometry_summary(
+        &self,
+        context: &Context,
+        state: &TenantState,
+        revision: Digest,
+    ) -> Result<Plan> {
+        if !state.revisions.contains_key(&revision) {
+            return Err(Error::not_found("revision", &revision));
+        }
+        let Some(inspection) = state.latest_check(&revision, INSPECT_CHECK) else {
+            return Ok(Plan::new(ToolResult::refusal(
+                format!("Revision {revision} has no geometry inspection."),
+                "Run geometry.inspect for the revision first.",
+            )));
+        };
+        let report: InspectionReport =
+            serde_json::from_slice(&self.artifacts.get(&context.tenant, &inspection.report)?)?;
+        let mut result = ToolResult::success(format!(
+            "Latest geometry inspection of revision {revision}."
+        ))
+        .artifact(inspection.report.clone())
+        .meta("revision", revision.as_str())
+        .meta("evidence", inspection.id()?.as_str())
+        .meta("passed", inspection.passed)
+        .meta(
+            "measurements",
+            serde_json::to_value(&report.primary.measurements)?,
+        )
+        .meta("features", serde_json::to_value(&report.primary.features)?)
+        .meta("report", serde_json::to_value(report)?);
+        result.findings.clone_from(&inspection.findings);
+        Ok(Plan::new(result))
+    }
+
     fn plan_requirements(
         &self,
         context: &Context,
@@ -761,8 +974,8 @@ impl Hub {
             .get(&revision)
             .ok_or_else(|| Error::not_found("revision", &revision))?;
         let inspection = state
-            .latest_evidence(|e| e.revision == revision && e.check == INSPECT_CHECK)
-            .filter(|e| e.passed)
+            .latest_check(&revision, INSPECT_CHECK)
+            .filter(|inspection| inspection.passed)
             .ok_or_else(|| {
                 Error::invalid(
                     "revision",
@@ -827,6 +1040,7 @@ impl Hub {
             serde_json::to_vec_pretty(&json!({
                 "revision": revision.as_str(),
                 "inspection": inspection.report.as_str(),
+                "inspection_evidence": inspection.id()?,
                 "outcomes": outcomes,
                 "open_questions": open,
             }))?,
@@ -867,12 +1081,10 @@ impl Hub {
             );
         }
         plan.result = result;
-        {
-            plan.kinds.push(EventKind::EvidenceRecorded {
-                evidence,
-                content: evidence_content,
-            });
-        }
+        plan.kinds.push(EventKind::EvidenceRecorded {
+            evidence,
+            content: evidence_content,
+        });
         Ok(plan)
     }
 }

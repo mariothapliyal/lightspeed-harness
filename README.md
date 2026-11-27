@@ -2,13 +2,13 @@
 
 The engineering-agent harness for Lightspeed OS, by Lightspeed Metal Limited (Auckland, New Zealand).
 
-It lets AI agents design, check, quote, plan and release machined parts, with every result tied to evidence. It includes its own machining engine for 3-axis, 4-axis, 3+2 and simultaneous 5-axis work. It serves Lightspeed's own component R&D and customers' agents on the same contracts, and it does not depend on any one AI model, CAD or CAM engine, or machine.
+The harness lets agents submit, inspect, check and quote parts, with results tied to evidence. The roadmap adds design edits, machining plans and release, including a planned machining engine for 3-axis, 4-axis, 3+2 and simultaneous 5-axis work. The same contracts serve Lightspeed's own component R&D and customers' agents.
 
-**Status: phase 0 of the [roadmap](docs/13-roadmap.md) and steps 1–2 of the [multi-axis engine](docs/15-multi-axis-engine.md) are built.** The foundations, kinematics, tool model, machine solver and stock model are tested. The engine has not been checked against a real machine or controller.
+**Status: phases 0–2 of the [roadmap](docs/13-roadmap.md) and steps 1–2 of the [multi-axis engine](docs/15-multi-axis-engine.md) are built and tested.** Phase 2 adds design-for-manufacture (DFM) checks against declared shop capabilities, options with estimated cost effects, and revision-bound quotes over customer MCP and HTTP. No real machine, controller or live model was used in the phase 2 proof. The kinematics, tooling, solver and stock model are tested; the multi-axis engine has not been checked against a real machine or controller.
 
 ## Why it exists
 
-Many products generate 3D geometry. Few prove a result is correct, and fewer connect that proof to a real machine and a measured part. The harness is built around one chain of evidence:
+Many products generate 3D geometry. Few prove a result is correct, and fewer connect that proof to a real machine and a measured part. The roadmap aims for one chain of evidence:
 
 ```
 Requirement -> Revision -> Job manifest -> Program -> Release -> Run -> Inspection
@@ -70,6 +70,7 @@ The design rests on a review of 18 public code bases read at pinned commits, the
 | Phase 0 behaves as its 21 tests state: hashes, replay from the log, refusals, tenant separation, damage detection | Phase 0 under concurrent writers, power loss or large files |
 | Phase 1 measures five fixed STEP parts to within 1e-9 of hand maths, and their STL exports agree by a second method to 0.1% | Geometry beyond planes and cylinders bounded by lines and circles; drawings, PDF or AP242 PMI intake; any real model turn |
 | The R&D harness computes verdicts and records simulated stock trials with hub-stored evidence | Any experiment on a real machine, external simulator or live model |
+| The [phase 2 exit proof](crates/harness-gateway/tests/exit_proof.rs) was run: a scripted MCP client gets a blocking finding and a refusal, submits revised STEP files, compares quotes against hand calculations, and reads the earlier quote as void. An HTTP test verifies bearer-token authentication and tenant isolation. | Quote accuracy against actual machining, automated CAD edits, order tools, or delegated identity |
 
 ## What is built
 
@@ -83,15 +84,18 @@ The design rests on a review of 18 public code bases read at pinned commits, the
 | Requirements and questions | Each requirement quotes its source and stays a claim until a person confirms it; what cannot be read for certain becomes an open question |
 | Intake reader | Reads a plain-text request into requirements and questions, quoting each line exactly |
 | Geometry worker | `crates/harness-geometry`: reads STEP and STL, checks the solid is closed, measures volume, area and box, finds holes and bosses with stable identifiers, draws SVG views |
-| Evidence | Each inspection and requirement check is recorded with its report, inputs, and the worker's name and version |
 | R&D harness | Experiments with a pass rule fixed up front, trials with evidence, a verdict computed by the hub, and practices promoted from supported results. See [R&D harness](docs/16-rnd-harness.md) |
-| `lsh` | Command-line client for the hub, including `lsh research` |
 | R&D runner (Python) | The agent-side piece that drives an experiment from open to a promoted practice, through `lsh` only. See [`python/`](python/README.md) |
 | Measurement readers | Read a measurement or simulation report (CSV or JSON) into named values with units; refuse a missing unit, a non-number or an undeclared kind. Not yet called by the hub |
 | Multi-axis stock model | Tracks definite and possible material in box and round blanks, including undercuts and joint-linear rotary sweeps |
 | Experiment design | Expands a parameter grid (for example stepover x feed) into a bounded, repeatable list of experiment arms. Not yet called by the hub |
+| Evidence | Inspections, requirement checks and DFM checks are recorded with reports and the inputs they depend on |
+| Shop declarations and advice | Staff declare versioned machine profiles and a price book; customers can discover machine limits, run DFM and ask for estimated effects of changes |
+| Quotes | Price the latest checked revision from declared rates, store the quote against evidence and shop declarations, and report its status or compare it with another quote |
+| Customer gateway | One customer-only tool list over MCP stdio and bearer-authenticated HTTP |
+| `lsh` | Command-line client for the hub, including `lsh research`, and launcher for both customer transports |
 
-The code is Rust, in `crates/harness-core`, `crates/harness-geometry`, `crates/harness-cli`, `crates/harness-kinematics`, [`crates/harness-measurements`](crates/harness-measurements/README.md) and `crates/harness-experiment-design`. The agent side is Python, in [`python/`](python/README.md).
+The code is Rust, in `crates/harness-core`, `crates/harness-geometry`, `crates/harness-gateway`, `crates/harness-cli`, `crates/harness-kinematics`, [`crates/harness-measurements`](crates/harness-measurements/README.md) and `crates/harness-experiment-design`. The agent side is Python, in [`python/`](python/README.md).
 
 ```sh
 cargo build
@@ -106,9 +110,13 @@ target/debug/lsh check-requirements <revision>
 target/debug/lsh verify
 ```
 
-`lsh` exits 0 on success, 1 when a command is refused, 2 for bad arguments, and 3 when an inspection or requirement check ran and did not pass.
+`lsh` exits 0 on success, 1 when a command is refused, 2 for bad arguments, and 3 when an inspection or check ran and did not pass.
 
-Exact measurement covers planes and cylinders bounded by lines and circles; other faces are reported, not approximated, and a mesh export measures them. Processes and threads sharing a data directory take turns per tenant, through a lock on that tenant's event log; other tenants do not wait. Known limits of phase 0: there is no login or permission check yet, and storage is plain files.
+Exact measurement covers planes and cylinders bounded by lines and circles; other faces are reported, not approximated, and a mesh export measures them.
+
+For phase 2, set `LSH_SHOP` or `--shop` to the shop tenant. From that tenant, use `lsh declare-machine-profile profile.json` and `lsh declare-price-book prices.json`. Use `lsh serve-mcp` with the caller's tenant and actor, or `lsh serve-http --bind 127.0.0.1:8080 --credentials credentials.json` for HTTP. See [customer surfaces](docs/08-customer-agents.md#surfaces) and [phase 2 shop data and quotes](docs/08-customer-agents.md#phase-2-shop-data-and-quotes).
+
+The hub serializes writes per tenant and reloads state after another process commits. A running server can read shop declarations written by a separate CLI process using the same data directory. Keep HTTP on loopback or behind a TLS proxy.
 
 Stock bounds depend on the declared blank envelope and cutter radial tolerances. Sweeps model linear interpolation of machine joints, not controller-specific tool-centre-point compensation. Clearance and travel verification are not part of the stock model.
 
