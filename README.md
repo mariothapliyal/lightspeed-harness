@@ -76,8 +76,10 @@ The design rests on a review of 18 public code bases read at pinned commits, the
 | Revision graph | A revision's identifier is the hash of its contents; each new revision names its parent |
 | Hub | The only way to change anything: checks a command, logs it, then applies it. A refused command changes nothing and says how to recover |
 | `lsh` | Command-line client for the hub |
+| Measurement readers | Read a measurement or simulation report (CSV or JSON) into named values with units; refuse a missing unit, a non-number or an undeclared kind. Not yet called by the hub |
+| Experiment design | Expands a parameter grid (for example stepover x feed) into a bounded, repeatable list of experiment arms. Not yet called by the hub |
 
-The code is Rust, in `crates/harness-core` and `crates/harness-cli`. `crates/harness-experiment-design` expands a parameter grid into a bounded, repeatable list of experiment arms for R&D experiments; nothing calls it yet.
+The code is Rust, in `crates/harness-core`, `crates/harness-cli`, [`crates/harness-measurements`](crates/harness-measurements/README.md) and `crates/harness-experiment-design`.
 
 ```sh
 cargo build
