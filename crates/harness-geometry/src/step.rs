@@ -58,14 +58,6 @@ pub fn parse(bytes: &[u8]) -> Result<Entities> {
     let data_at = text
         .find("DATA;")
         .ok_or_else(|| invalid("it has no DATA section"))?;
-    if text
-        .rfind("END-ISO-10303-21;")
-        .is_none_or(|end| end < data_at)
-    {
-        return Err(invalid(
-            "it has no END-ISO-10303-21; after its data, so it may be cut short",
-        ));
-    }
     let data = &text[data_at + 5..];
     let mut parser = Parser {
         chars: data.as_bytes(),
@@ -106,6 +98,14 @@ pub fn parse(bytes: &[u8]) -> Result<Entities> {
         if entities.insert(id, Entity { records }).is_some() {
             return Err(invalid(format!("entity #{id} is defined twice")));
         }
+    }
+    parser.skip_space();
+    parser.eat(b';');
+    parser.skip_space();
+    if !parser.eat_word("END-ISO-10303-21;") {
+        return Err(invalid(
+            "it has no END-ISO-10303-21; after its data, so it may be cut short",
+        ));
     }
     Ok(entities)
 }
@@ -341,5 +341,7 @@ mod tests {
         assert!(parse(cut.as_bytes()).is_err());
         let signed = format!("{whole}SIGNATURE;\nabc\nEND-SIGNATURE;\n");
         assert!(parse(signed.as_bytes()).is_ok());
+        let commented = format!("{cut}/* END-ISO-10303-21; */\n");
+        assert!(parse(commented.as_bytes()).is_err());
     }
 }
