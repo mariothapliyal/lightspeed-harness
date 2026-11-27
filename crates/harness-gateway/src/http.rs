@@ -598,6 +598,194 @@ mod tests {
     }
 
     #[test]
+    fn a_held_tenant_log_lock_does_not_stall_another_tenants_http_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::open(dir.path());
+        assert_progress_during_lock_wait(
+            dir.path(),
+            &hub,
+            "buyer-a",
+            "a",
+            "part.create",
+            json!({"part":"first","name":"First"}),
+        );
+    }
+
+    #[test]
+    fn a_quote_waiting_on_the_shop_lock_does_not_stall_another_tenants_http_write() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use harness_core::{Command, Context, Role};
+        use harness_geometry::LocalGeometryWorker;
+
+        let dir = tempfile::tempdir().unwrap();
+        let shop = TenantId::parse("shop").unwrap();
+        let buyer = TenantId::parse("buyer-b").unwrap();
+        let actor = ActorId::parse("agent").unwrap();
+        let hub = Hub::open(dir.path())
+            .with_geometry(Box::new(LocalGeometryWorker))
+            .with_shop(shop.clone());
+        let staff = |tenant| Context {
+            tenant,
+            actor: actor.clone(),
+            role: Role::Staff,
+        };
+        let profile = Command::DeclareMachineProfile {
+            content: serde_json::from_value(json!({
+                "name":"mill", "travel_mm":[120,80,50], "materials":["6061-T6"],
+                "tools":[{"diameter_mm":20,"reach_mm":15}]
+            }))
+            .unwrap(),
+        };
+        let prices = Command::DeclarePriceBook { content: serde_json::from_value(json!({
+            "materials":{"6061-T6":{"density_kg_m3":2700,"price_per_kg_cents":1000,"removal_rate_mm3_min":5000}},
+            "machine_rate_cents_per_hour":{"mill":6000}, "setup_cents":250, "per_hole_minutes":0.25,
+            "stock_allowance_mm_per_side":1, "gst_basis_points":1500, "validity_days":2
+        })).unwrap() };
+        for command in [profile, prices] {
+            let result = hub.execute(&staff(shop.clone()), command);
+            assert!(result.ok, "{result:?}");
+        }
+        let identity = Identity::new(buyer.clone(), actor.clone());
+        let setup = |tool, args| {
+            let result = call(&hub, &identity, tool, &args).unwrap();
+            assert!(result.ok, "{result:?}");
+            result
+        };
+        setup("part.create", json!({"part":"plate","name":"Plate"}));
+        let file = setup(
+            "file.attach",
+            json!({
+                "bytes_base64": STANDARD.encode(include_bytes!("../../harness-geometry/tests/fixtures/plate_with_hole.step")),
+                "media_type":"model/step"
+            }),
+        );
+        let rev = setup("revision.create", json!({
+            "part":"plate","artifacts":{"geometry":file.artifacts[0]},"material":"6061-T6","quantity":2
+        })).metadata["revision"].clone();
+        let claim = setup(
+            "requirement.add",
+            json!({
+                "part":"plate","requirement":{"kind":"material","spec":"6061-T6"},
+                "source":{"from":"stated","text":"Use 6061-T6"}
+            }),
+        );
+        let confirmed = hub.execute(
+            &staff(buyer),
+            Command::ConfirmRequirement {
+                requirement: Digest::parse(claim.metadata["requirement"].as_str().unwrap())
+                    .unwrap(),
+                feature: None,
+            },
+        );
+        assert!(confirmed.ok, "{confirmed:?}");
+        for check in ["geometry.inspect", "requirements.check", "dfm.check"] {
+            assert_eq!(
+                setup(check, json!({"revision":rev})).metadata["passed"],
+                true
+            );
+        }
+        let quote = assert_progress_during_lock_wait(
+            dir.path(),
+            &hub,
+            "shop",
+            "b",
+            "quote.request",
+            json!({"revision":rev}),
+        );
+        assert_eq!(quote["metadata"]["status"], "valid");
+    }
+
+    fn assert_progress_during_lock_wait(
+        root: &std::path::Path,
+        hub: &Hub,
+        locked_tenant: &str,
+        waiting_token: &str,
+        tool: &str,
+        args: Value,
+    ) -> Value {
+        let lock_dir = root.join(locked_tenant);
+        std::fs::create_dir_all(&lock_dir).unwrap();
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(lock_dir.join("events.lock"))
+            .unwrap();
+        lock.lock().unwrap();
+        let credentials = Credentials::from_json(
+            br#"{"a":{"tenant":"buyer-a","actor":"agent"},"b":{"tenant":"buyer-b","actor":"agent"}}"#,
+        )
+        .unwrap();
+        let server = HttpServer::bind("127.0.0.1:0", hub, credentials).unwrap();
+        let address = server.local_addr().unwrap();
+        let send = |token, tool, body: &str| {
+            let mut socket = TcpStream::connect(address).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            write!(socket, "POST /v1/tools/{tool} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\nExpect: 100-continue\r\n\r\n", body.len()).unwrap();
+            let mut reader = BufReader::new(socket);
+            assert_eq!(status(&mut reader), 100);
+            let mut separator = String::new();
+            reader.read_line(&mut separator).unwrap();
+            assert_eq!(separator, "\r\n");
+            reader.get_mut().write_all(body.as_bytes()).unwrap();
+            reader
+        };
+        let response = |reader: &mut BufReader<TcpStream>| {
+            assert_eq!(status(reader), 200);
+            let mut rest = String::new();
+            reader.read_to_string(&mut rest).unwrap();
+            let result: Value =
+                serde_json::from_str(rest.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(result["ok"], true, "{result}");
+            result
+        };
+        let other_token = if waiting_token == "a" { "b" } else { "a" };
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                server
+                    .serve_connections(server.listener.incoming().take(3), MAX_WORKERS)
+                    .unwrap()
+            });
+            let control = r#"{"part":"control","name":"Control"}"#;
+            response(&mut send(other_token, "part.create", control));
+
+            let mut first_response = send(waiting_token, tool, &args.to_string());
+            first_response
+                .get_ref()
+                .set_read_timeout(Some(Duration::from_millis(200)))
+                .unwrap();
+            let blocked = first_response.get_ref().peek(&mut [0]);
+
+            let second = r#"{"part":"second","name":"Second"}"#;
+            let mut second_response = send(other_token, "part.create", second);
+            second_response
+                .get_ref()
+                .set_read_timeout(Some(Duration::from_millis(500)))
+                .unwrap();
+            let progress = second_response.get_ref().peek(&mut [0]);
+            drop(lock);
+
+            first_response
+                .get_ref()
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            second_response
+                .get_ref()
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let first = response(&mut first_response);
+            response(&mut second_response);
+            assert!(
+                matches!(blocked, Err(ref error) if matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock))
+            );
+            assert!(matches!(progress, Ok(1)), "unrelated tenant did not respond within 500 ms while {tool} waited on the {locked_tenant} lock: {progress:?}");
+            first
+        })
+    }
+
+    #[test]
     fn a_buffered_upload_is_handled_even_after_the_read_deadline() {
         let dir = tempfile::tempdir().unwrap();
         let hub = Hub::open(dir.path());
