@@ -232,7 +232,7 @@ impl Hub {
         let mut states = self.lock()?;
         let rebuilt = TenantState::replay(&self.log.read(tenant)?)?;
         for (digest, info) in &rebuilt.artifacts {
-            let size = self.artifacts.get(tenant, digest)?.len() as u64;
+            let size = self.artifacts.verify(tenant, digest)?;
             if size != info.size {
                 return Err(Error::invalid(
                     "artifact",
@@ -275,6 +275,7 @@ impl Hub {
         // behind, before anything is written.
         let mut trial = state.clone();
         for kind in &plan.kinds {
+            TenantState::check_limits(kind)?;
             trial.check(kind)?;
             trial.apply_kind(kind, &context.actor);
         }
@@ -285,7 +286,7 @@ impl Hub {
             if let EventKind::RevisionCreated { content, .. } = kind {
                 // A revision may only name files that can still be read intact.
                 for artifact in content.artifacts.values() {
-                    self.artifacts.get(&context.tenant, artifact)?;
+                    self.artifacts.verify(&context.tenant, artifact)?;
                 }
             }
         }

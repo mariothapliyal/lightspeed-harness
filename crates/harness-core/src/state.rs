@@ -11,6 +11,21 @@ use crate::ids::{ActorId, Digest, PartId};
 use crate::requirement::{QuestionContent, RequirementContent};
 use crate::revision::RevisionContent;
 
+/// Maximum byte length for free-form text metadata fields (part name, media type, material, etc.).
+pub const MAX_FIELD_LEN: usize = 256;
+/// Maximum number of artifact entries attached to a single revision.
+pub const MAX_REVISION_ARTIFACTS: usize = 64;
+
+fn check_field_len(what: &'static str, value: &str) -> Result<()> {
+    if value.len() > MAX_FIELD_LEN {
+        return Err(Error::invalid(
+            what,
+            format!("exceeds maximum length of {MAX_FIELD_LEN} bytes"),
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Part {
     pub name: String,
@@ -67,6 +82,45 @@ impl TenantState {
             state.apply(event)?;
         }
         Ok(state)
+    }
+
+    /// Checks admission size limits for new commands. Kept separate from
+    /// [`Self::check`] so historical events recorded before these limits exist
+    /// still replay cleanly.
+    pub fn check_limits(kind: &EventKind) -> Result<()> {
+        match kind {
+            EventKind::PartCreated { name, .. } => {
+                check_field_len("part name", name)?;
+            }
+            EventKind::ArtifactAdded {
+                media_type, name, ..
+            } => {
+                check_field_len("media type", media_type)?;
+                if let Some(name) = name {
+                    check_field_len("artifact name", name)?;
+                }
+            }
+            EventKind::RevisionCreated { content, .. } => {
+                if content.artifacts.len() > MAX_REVISION_ARTIFACTS {
+                    return Err(Error::invalid(
+                        "revision",
+                        format!("names more than {MAX_REVISION_ARTIFACTS} artifacts"),
+                    ));
+                }
+                for role in content.artifacts.keys().chain(content.units.keys()) {
+                    check_field_len("artifact role", role)?;
+                }
+                if let Some(material) = &content.material {
+                    check_field_len("material", material)?;
+                }
+            }
+            EventKind::RequirementAdded { .. }
+            | EventKind::RequirementConfirmed { .. }
+            | EventKind::QuestionRaised { .. }
+            | EventKind::QuestionAnswered { .. }
+            | EventKind::EvidenceRecorded { .. } => {}
+        }
+        Ok(())
     }
 
     /// Checks that `kind` is allowed in this state. Used before an event is
