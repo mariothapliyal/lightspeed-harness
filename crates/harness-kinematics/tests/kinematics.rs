@@ -576,15 +576,7 @@ fn continuous_rotary_returns_only_the_winding_near_the_reference() {
 
 #[test]
 fn qa_continuous_inner_near_tangent_at_linear_corner() {
-    let mut profile = qa_profile(&[Side::Head, Side::Head]);
-    profile.rotary[0].direction = Z;
-    profile.rotary[0].travel_deg = travel(19.0, 21.0);
-    profile.rotary[1].direction = X;
-    profile.rotary[1].pivot_mm = Vec3(-2.0, 1.0, 7.0);
-    profile.rotary[1].kind = RotaryKind::Continuous;
-    profile.rotary[1].travel_deg = travel(1.5e-6, 2e-6);
-    profile.tool_axis = Vec3(0.6, 0.0, 0.8);
-    let machine = Machine::new(profile).unwrap();
+    let machine = Machine::new(continuous_inner_qa_profile()).unwrap();
     let tool = continuous_qa_tool();
     let start = JointPose {
         linear_mm: [-60.0; 3],
@@ -606,6 +598,51 @@ fn qa_continuous_inner_near_tangent_at_linear_corner() {
                 .iter()
                 .all(|q| (*q + 60.0).abs() < 1e-9)
     }));
+}
+
+fn continuous_inner_qa_profile() -> MachineProfile {
+    let mut profile = qa_profile(&[Side::Head, Side::Head]);
+    profile.rotary[0].direction = Z;
+    profile.rotary[0].travel_deg = travel(19.0, 21.0);
+    profile.rotary[1].direction = X;
+    profile.rotary[1].pivot_mm = Vec3(-2.0, 1.0, 7.0);
+    profile.rotary[1].kind = RotaryKind::Continuous;
+    profile.rotary[1].travel_deg = travel(1.5e-6, 2e-6);
+    profile.tool_axis = Vec3(0.6, 0.0, 0.8);
+    profile
+}
+
+#[test]
+fn continuous_tangent_keeps_one_verified_solution_per_bounded_turn() {
+    let tool = continuous_qa_tool();
+    let start = JointPose {
+        linear_mm: [0.0; 3],
+        rotary_deg: vec![20.0, 1.5e-6],
+    };
+    for (max, turns) in [(21.0, 1), (381.0, 2)] {
+        let mut profile = continuous_inner_qa_profile();
+        profile.rotary[0].travel_deg.max = max;
+        let machine = Machine::new(profile).unwrap();
+        let target = machine.forward(&start, &tool, &IDENTITY).unwrap();
+        let snapped = machine
+            .inverse(target, &tool, &IDENTITY, InverseOptions::default())
+            .unwrap();
+        assert_eq!(snapped.solutions.len(), turns);
+        assert!(snapped
+            .solutions
+            .iter()
+            .all(|solution| solution.pose.rotary_deg[1].abs() < 1e-9));
+        let options = InverseOptions {
+            near: Some(&start),
+            ..InverseOptions::default()
+        };
+        let ik = machine.inverse(target, &tool, &IDENTITY, options).unwrap();
+        assert_eq!(ik.solutions.len(), turns, "{ik:?}");
+        for (turn, solution) in (0..).zip(ik.solutions) {
+            assert_eq!(solution.pose.rotary_deg[1], start.rotary_deg[1]);
+            assert!((solution.pose.rotary_deg[0] - (20.0 + 360.0 * f64::from(turn))).abs() < 1e-9);
+        }
+    }
 }
 
 #[test]

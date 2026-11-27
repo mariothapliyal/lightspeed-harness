@@ -383,6 +383,12 @@ impl Machine {
         } in branches
         {
             let mut accepted_windings = HashMap::new();
+            let mut branch_degrees = [0.0; 2];
+            for (factor, root) in factors.iter().zip([a, b]) {
+                if let Some(root) = root {
+                    branch_degrees[factor.index] = root.to_degrees() * factor.sign;
+                }
+            }
             let mut outer_windings =
                 self.rotary_positions(outer, a, options.near, ANGLE_EPS_DEG)?;
             if factors.len() == 1 {
@@ -431,10 +437,8 @@ impl Machine {
                         angles[factor.index] = winding.degrees;
                         angle_roundoff[factor.index] = roundoff;
                     }
-                    let choice = winding_reference.map(|near| {
-                        let (key, distance) = self.winding_choice(&angles, near);
-                        ((key, inner_winding.adjusted), distance)
-                    });
+                    let choice = winding_reference
+                        .map(|near| self.winding_choice(&angles, &branch_degrees, near));
                     if choice.is_some_and(|(key, distance)| {
                         accepted_windings
                             .get(&key)
@@ -496,12 +500,21 @@ impl Machine {
         Ok(result)
     }
 
-    fn winding_choice(&self, angles: &[f64; 2], near: &JointPose) -> ([u64; 2], [f64; 2]) {
+    fn winding_choice(
+        &self,
+        angles: &[f64; 2],
+        branch_degrees: &[f64; 2],
+        near: &JointPose,
+    ) -> ([i32; 2], [f64; 2]) {
         let mut bounded = [0; 2];
         let mut motion = [0.0; 2];
         for (i, rotary) in self.profile.rotary.iter().enumerate() {
             match rotary.kind {
-                RotaryKind::Bounded => bounded[i] = (angles[i] + 0.0).to_bits(),
+                // Tangency adjustments can shift the bounded angle slightly
+                // without changing which turn of the branch it represents.
+                RotaryKind::Bounded => {
+                    bounded[i] = ((angles[i] - branch_degrees[i]) / 360.0).round() as i32;
+                }
                 RotaryKind::Continuous => motion[i] = (angles[i] - near.rotary_deg[i]).abs(),
             }
         }
