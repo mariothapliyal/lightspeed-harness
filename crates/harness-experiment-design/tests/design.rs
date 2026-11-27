@@ -183,6 +183,89 @@ fn linspace_hits_both_ends_and_can_step_down() {
 }
 
 #[test]
+fn linspace_is_exact_across_the_whole_double_range() {
+    let values = |first: f64, last: f64, count: usize| -> Option<Vec<u64>> {
+        let factor = Factor::linspace("x", first, last, count).ok()?;
+        Some(
+            factor
+                .levels
+                .iter()
+                .map(|level| match level {
+                    Level::Number(value) => value.to_bits(),
+                    Level::Text(_) => panic!("numeric levels expected"),
+                })
+                .collect(),
+        )
+    };
+    let tiny = f64::from_bits(1);
+
+    // The smallest and largest doubles together: neither end is disturbed.
+    assert_eq!(values(tiny, f64::MAX, 2).unwrap(), [1, f64::MAX.to_bits()]);
+    assert_eq!(
+        values(tiny, f64::MAX, 3).unwrap(),
+        [1, 0x7FDF_FFFF_FFFF_FFFF, f64::MAX.to_bits()]
+    );
+    // A level halfway between two doubles rounds to the even one.
+    assert_eq!(values(0.0, 3.0 * tiny, 3).unwrap(), [0, 2, 3]);
+    // The exact thirds of 0..1, correctly rounded.
+    assert_eq!(
+        values(0.0, 1.0, 4).unwrap(),
+        [
+            0,
+            (1.0_f64 / 3.0).to_bits(),
+            (2.0_f64 / 3.0).to_bits(),
+            1.0_f64.to_bits()
+        ]
+    );
+
+    let ends = [
+        0.0,
+        tiny,
+        37.0 * tiny,
+        f64::MIN_POSITIVE,
+        f64::MIN_POSITIVE - tiny,
+        1e-300,
+        0.1,
+        1.0,
+        1e300,
+        f64::MAX / 2.0,
+        f64::MAX,
+    ];
+    let signed = ends
+        .iter()
+        .flat_map(|end| [*end, -*end])
+        .collect::<Vec<_>>();
+    let mut accepted = 0;
+    for &first in &signed {
+        for &last in &signed {
+            for count in [2, 3, 4, 7, 10, 257] {
+                let Some(levels) = values(first, last, count) else {
+                    continue;
+                };
+                accepted += 1;
+                let case = format!("{first:?} to {last:?} in {count}");
+                assert_eq!(levels[0], (first + 0.0).to_bits(), "{case}");
+                assert_eq!(levels[count - 1], (last + 0.0).to_bits(), "{case}");
+                // The same range backwards is the same levels backwards.
+                let mut backwards = values(last, first, count).unwrap();
+                backwards.reverse();
+                assert_eq!(levels, backwards, "{case}");
+                // The mirrored range is the mirrored levels.
+                let mirrored = values(-first, -last, count)
+                    .unwrap()
+                    .into_iter()
+                    .map(|bits| (0.0 - f64::from_bits(bits)).to_bits())
+                    .collect::<Vec<_>>();
+                assert_eq!(levels, mirrored, "{case}");
+            }
+        }
+    }
+    // Only ranges too narrow for the count are refused.
+    assert!(accepted > 2000, "{accepted} ranges accepted");
+    assert_eq!(values(tiny, 3.0 * tiny, 4), None);
+}
+
+#[test]
 fn linspace_survives_extreme_ranges_and_counts() {
     let wide = Factor::linspace("x", -f64::MAX, f64::MAX, 3).unwrap();
     assert_eq!(

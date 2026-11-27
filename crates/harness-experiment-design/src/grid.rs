@@ -46,36 +46,127 @@ impl From<String> for Level {
     }
 }
 
-/// `(first * far + last * near) / (far + near)` for whole, non-negative `far`
-/// and `near` of at most [`HARD_ARM_LIMIT`], rounded once at the end.
-///
-/// The sum is carried in two doubles (value and rounding error), so a level
-/// that is exactly representable comes out exact: both ends, a zero crossing,
-/// and levels one bit apart.
-fn interpolate(first: f64, last: f64, far: f64, near: f64) -> f64 {
-    // Ends near the top of the range are scaled down by a power of two, which
-    // is exact, so that multiplying by a step count cannot overflow.
-    const SHRINK: f64 = 1.0 / 16384.0;
-    let scale = if first.abs().max(last.abs()) > 1e300 {
-        SHRINK
+/// Limbs of the whole-number arithmetic in [`interpolate`]: enough for the
+/// largest double (2^1024) times a step count, in units of 2^-1074.
+const LIMBS: usize = 34;
+type Wide = [u64; LIMBS];
+
+/// The sign of `x` and the magnitude of `x * weight` in units of 2^-1074, the
+/// smallest double. Every finite double is a whole number of those units.
+fn weighted(x: f64, weight: u64) -> (bool, Wide) {
+    let bits = x.to_bits();
+    let exponent = ((bits >> 52) & 0x7ff) as usize;
+    let fraction = bits & ((1 << 52) - 1);
+    let (mantissa, shift) = if exponent == 0 {
+        (fraction, 0)
     } else {
-        1.0
+        (fraction | (1 << 52), exponent - 1)
     };
-    let (first, last) = (first * scale, last * scale);
+    let product = u128::from(mantissa) * u128::from(weight);
+    let (limb, offset) = (shift / 64, shift % 64);
+    let mut wide = [0u64; LIMBS];
+    for (k, part) in [product as u64, (product >> 64) as u64]
+        .into_iter()
+        .enumerate()
+    {
+        if let Some(slot) = wide.get_mut(limb + k) {
+            *slot |= part << offset;
+        }
+        if offset > 0 {
+            if let Some(slot) = wide.get_mut(limb + k + 1) {
+                *slot |= part >> (64 - offset);
+            }
+        }
+    }
+    (bits >> 63 == 1, wide)
+}
 
-    let (a, b) = (first * far, last * near);
-    let (a_err, b_err) = (first.mul_add(far, -a), last.mul_add(near, -b));
-    let sum = a + b;
-    let b_part = sum - a;
-    let sum_err = (a - (sum - b_part)) + (b - b_part);
-    let low = sum_err + a_err + b_err;
-    let high = sum + low;
-    let low = low - (high - sum);
+fn add(a: &Wide, b: &Wide) -> Wide {
+    let mut out = [0u64; LIMBS];
+    let mut carry = false;
+    for ((slot, x), y) in out.iter_mut().zip(a).zip(b) {
+        let (sum, first_carry) = x.overflowing_add(*y);
+        let (sum, second_carry) = sum.overflowing_add(u64::from(carry));
+        *slot = sum;
+        carry = first_carry || second_carry;
+    }
+    out
+}
 
+/// `a - b`, for `a >= b`.
+fn subtract(a: &Wide, b: &Wide) -> Wide {
+    let mut out = [0u64; LIMBS];
+    let mut borrow = false;
+    for ((slot, x), y) in out.iter_mut().zip(a).zip(b) {
+        let (difference, first_borrow) = x.overflowing_sub(*y);
+        let (difference, second_borrow) = difference.overflowing_sub(u64::from(borrow));
+        *slot = difference;
+        borrow = first_borrow || second_borrow;
+    }
+    out
+}
+
+/// `(first * far + last * near) / (far + near)`, correctly rounded: the double
+/// nearest the exact answer, ties to even.
+///
+/// The arithmetic is done in whole numbers, so nothing overflows, underflows
+/// or cancels on the way. Both ends come back unchanged, a level that is
+/// exactly representable comes out exact, the levels never step backwards,
+/// and a zero level is `+0.0`.
+fn interpolate(first: f64, last: f64, far: u64, near: u64) -> f64 {
     let steps = far + near;
-    let quotient = high / steps;
-    let remainder = (-quotient).mul_add(steps, high) + low;
-    (quotient + remainder / steps) / scale + 0.0
+    if steps == 0 {
+        return first + 0.0;
+    }
+    let (first_negative, a) = weighted(first, far);
+    let (last_negative, b) = weighted(last, near);
+    // Most significant limb first.
+    let a_is_larger = a.iter().rev().cmp(b.iter().rev()).is_ge();
+    let (negative, numerator) = if first_negative == last_negative {
+        (first_negative, add(&a, &b))
+    } else if a_is_larger {
+        (first_negative, subtract(&a, &b))
+    } else {
+        (last_negative, subtract(&b, &a))
+    };
+
+    let mut quotient = numerator;
+    let mut remainder: u128 = 0;
+    for limb in quotient.iter_mut().rev() {
+        let part = (remainder << 64) | u128::from(*limb);
+        *limb = (part / u128::from(steps)) as u64;
+        remainder = part % u128::from(steps);
+    }
+
+    let bit = |i: usize| {
+        quotient
+            .get(i / 64)
+            .is_some_and(|limb| (limb >> (i % 64)) & 1 == 1)
+    };
+    let length = quotient
+        .iter()
+        .rposition(|limb| *limb != 0)
+        .map_or(0, |top| {
+            top * 64 + 64 - quotient[top].leading_zeros() as usize
+        });
+    // The top 53 bits are the mantissa and the number of bits dropped is the
+    // exponent, so adding one to the bit pattern rounds up, carrying into the
+    // exponent when the mantissa is full.
+    let dropped = length.saturating_sub(53);
+    let kept = (0..53).fold(0u64, |acc, i| acc | (u64::from(bit(dropped + i)) << i));
+    let round_up = if dropped == 0 {
+        let twice = remainder * 2;
+        twice > u128::from(steps) || (twice == u128::from(steps) && kept & 1 == 1)
+    } else {
+        let below_half = remainder != 0 || (0..dropped - 1).any(bit);
+        bit(dropped - 1) && (below_half || kept & 1 == 1)
+    };
+    let magnitude = ((dropped as u64) << 52) + kept + u64::from(round_up);
+    if magnitude == 0 {
+        0.0
+    } else {
+        f64::from_bits(magnitude | (u64::from(negative) << 63))
+    }
 }
 
 /// A named parameter and the levels to try. The first level is the baseline.
@@ -117,7 +208,7 @@ impl Factor {
             return Err(DesignError::InvalidRange { factor: name });
         }
         let values: Vec<f64> = (0..count)
-            .map(|i| interpolate(first, last, (count - 1 - i) as f64, i as f64))
+            .map(|i| interpolate(first, last, (count - 1 - i) as u64, i as u64))
             .collect();
         let rising = first < last;
         let ordered = values
