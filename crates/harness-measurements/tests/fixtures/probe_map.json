@@ -1,0 +1,6 @@
+{
+  "metrics": {
+    "wall_thickness": {"value": 1.21, "unit": "mm"},
+    "spindle_power": {"value": 3.4, "unit": "kW"}
+  }
+}
