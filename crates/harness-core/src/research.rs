@@ -521,23 +521,32 @@ fn stats(values: &[f64]) -> Option<Stats> {
     })
 }
 
-/// A recorded number as the exact decimal the log shows for it, which is the
-/// shortest decimal that reads back as the same number. Verdicts use this
-/// value, so 0.1 means one tenth and a verdict can be checked by hand from
-/// the log.
+/// A recorded number as the exact decimal the log shows for it. Verdicts use
+/// this value, so 0.1 means one tenth and a verdict can be checked by hand
+/// from the log. The text comes from the log's own encoder: where two
+/// shortest decimals are equally close, another formatter may pick the other.
 fn decimal(value: f64) -> Option<BigRational> {
-    if !value.is_finite() {
-        return None;
-    }
-    let text = format!("{value}");
+    let text = serde_json::to_string(&value).ok()?;
     let (negative, digits) = match text.strip_prefix('-') {
         Some(rest) => (true, rest),
         None => (false, text.as_str()),
     };
-    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+    let (mantissa, exponent) = match digits.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, exponent.parse::<i32>().ok()?),
+        None => (digits, 0),
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
     let numerator: BigInt = format!("{whole}{fraction}").parse().ok()?;
-    let denominator = num_traits::pow(BigInt::from(10), fraction.len());
-    let value = BigRational::new(numerator, denominator);
+    let exponent = i64::from(exponent) - i64::try_from(fraction.len()).ok()?;
+    let power = num_traits::pow(
+        BigInt::from(10),
+        usize::try_from(exponent.unsigned_abs()).ok()?,
+    );
+    let value = if exponent < 0 {
+        BigRational::new(numerator, power)
+    } else {
+        BigRational::from_integer(numerator * power)
+    };
     Some(if negative { -value } else { value })
 }
 

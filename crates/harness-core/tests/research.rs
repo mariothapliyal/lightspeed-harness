@@ -744,6 +744,15 @@ fn the_threshold_is_exact_when_lower_is_better_and_at_any_trial_count() {
     compare_lower(&hub, &ctx, "written", 10.0, &[0.3; 3], &[0.27; 3]);
     assert_eq!(judged(&hub, &ctx, "written"), Verdict::Supported);
 
+    // The candidate sits halfway between two shortest decimals; the log writes
+    // the one ending in 2, which is exactly 20% under the baseline.
+    let tie = 1_076_070_440_661.0_f64 / 256.0;
+    assert_eq!(serde_json::to_string(&tie).unwrap(), "4203400158.8320312");
+    let base = 5_254_250_198.540_039;
+    assert_eq!(serde_json::to_string(&base).unwrap(), "5254250198.540039");
+    compare_lower(&hub, &ctx, "tie", 20.0, &[base; 3], &[tie; 3]);
+    assert_eq!(judged(&hub, &ctx, "tie"), Verdict::Supported);
+
     // Just short of 10%, by an amount a recorded number can express.
     compare_lower(
         &hub,
