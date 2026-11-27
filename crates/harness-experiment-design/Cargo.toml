@@ -1,0 +1,17 @@
+[package]
+name = "harness-experiment-design"
+description = "Expands a parameter grid into a bounded, deterministic list of experiment arms"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+
+[dev-dependencies]
+serde_json = "1"
+
+[lints]
+workspace = true

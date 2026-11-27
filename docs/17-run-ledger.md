@@ -1,0 +1,257 @@
+---
+title: "Harness: run ledger (spec and plan)"
+status: Proposed
+last_updated_utc: "2026-11-27"
+---
+
+# Run ledger: spec and plan
+
+The run ledger records what an agent or person actually did in one run of a workflow: the procedure it followed, each step and each retry, the hub commands that ran, the artifacts that came out and the approvals given. It adds the as-run record that sits beside the plan, the way an as-built BOM sits beside an engineering BOM.
+
+**Status: proposed. Nothing on this page is built.** The spec and the plan are for Mario's review. Code starts only after he approves them, and each [decision below](#decisions-for-mario) has a default that holds until he says otherwise.
+
+## Where the idea comes from
+
+Stoke Space built an internal shop-floor system, first called Fusion and now sold as [Boltline](https://boltline.com/). Its question is *what did we actually build, with which parts, following which procedure, and what happened when we tested it?* The public record, as summarised in a research note Mario supplied on 27 November 2026 (not stored in this repository; its other links were not reopened here), shows four ideas that apply to the harness:
+
+| Boltline idea | What it means here |
+|---|---|
+| Engineering BOM versus as-built BOM | A plan is not proof that a step ran. Keep the intended procedure and the observed run as separate records, linked by hash |
+| Work Plan versus Work Plan Run | A procedure is versioned and reused. Each execution is its own record that pins the procedure version it started with |
+| Stable designator versus installed serial | A step keeps a stable identifier in the procedure. Every retry of it gets a new attempt number |
+| Lot and serial genealogy | Look up runs both ways: from a run to everything it used, and from a bad input or version to every run that used it |
+
+Stoke's own principles, from Brent Bradbury's [January 2025 article](https://www.stokespace.com/news/investing-in-a-new-era-of-engineering-productivity) and his [Hardware FYI interview](https://www.hardwarefyi.com/from-rocket-shop-to-software-startup-inside-boltline/), add two rules this design follows: **traceability must come from the work itself, not from a second documentation step**, and **dependencies should be visible but enforced only where a gate is really needed**.
+
+Boltline is a hardware MES. The harness does not copy it. It borrows the as-planned/as-run split for agent and operator runs, on top of the hub and event log that already exist.
+
+## Design rules
+
+1. **One record, not two.** The ledger is not a second store. Its records are new event kinds in the existing hash-chained, per-tenant event log, written through the hub like every other state change, and its files are artifacts in the existing store. A run's view is a projection replayed from that log.
+2. **Reuse what is recorded already.** A step's evidence is the existing event it caused: an artifact added, a trial recorded, an experiment concluded. The ledger links to those events and digests. It never copies a trial, a measurement or a file.
+3. **Measure with the R&D harness.** The measures of whether the ledger works are run as an R&D experiment, with trials and stored evidence, not as a separate metrics system.
+
+## What exists today
+
+Read at commit `3908f62`:
+
+| Piece | Today | Gap the ledger fills |
+|---|---|---|
+| Event log (`event.rs`) | Every hub command is one hash-chained event with tenant, actor and time | No event says which run, step or retry it belonged to |
+| Hub (`hub.rs`) | Checks, logs, then applies. A refused command writes nothing | Nothing ties a sequence of commands into one run with a planned shape |
+| R&D harness (`research.rs`) | Experiments, trials, verdicts, practices | The procedure an agent followed to run an experiment is not recorded |
+| Skills ([tools and agent loop](04-tools-and-agent-loop.md#skills)) | Designed to be versioned and pinned | No record names the skill version a run used |
+| Observability ([security doc](12-security-tenancy-observability.md#observability)) | "Trace of a session" is designed, not built | This is the first piece of it |
+
+Two open pull requests change what the ledger builds on:
+
+| Pull request | What it changes | Effect on this plan |
+|---|---|---|
+| [#4, phase 1 part understanding](https://github.com/mariothapliyal/lightspeed-harness/pull/4) | Rewrites event-log writing in `event.rs`: a cross-process per-tenant lock file and `append_all` for commands that write several events, checked on a cloned state first. Also large changes to `hub.rs` and `state.rs`, and a new `EvidenceRecorded` event | **No ledger code branches off `event.rs`, `hub.rs` or `state.rs` until #4 merges.** The run link is designed for its `append_all`: every event of one command carries the same link |
+| [#14, R&D Python runner](https://github.com/mariothapliyal/lightspeed-harness/pull/14) | `python/lightspeed_agent`: `ExperimentRunner` drives an experiment through `lsh`, storing evidence with `add-artifact` and recording trials, and counts attempts per arm | The first workflow instruments this runner. Its trials, evidence digests and attempt counts are reused, not re-recorded. Runner changes wait until #14 merges |
+
+## Scope
+
+In scope for the first version:
+
+1. Procedure records: a versioned, hash-identified list of steps.
+2. Run records: start, attempts per step, deviations from the procedure, finish.
+3. A run link on hub events, so a command run inside a run is recorded as part of it by the hub itself.
+4. Approvals bound to an exact action and the state the approver saw.
+5. A run receipt computed by the hub, and reverse lookups.
+6. `lsh run` commands.
+7. One workflow dogfooded end to end, and four measures with baselines.
+
+Out of scope: model-call capture and worker executions (they need the Python agent runtime and workers, which are not built), a dashboard or UI, cross-tenant views, hardware runs (phase 5 run records stay separate, see [devices and MHS](07-devices-and-mhs.md)).
+
+## Records
+
+| Record | What it is | Key rule |
+|---|---|---|
+| **Procedure** | A named, versioned list of steps. Each step has a stable step id, a title, the command kinds it expects and whether it is required | Identified by the hash of its contents, like a revision. A new version names its parent. Never edited |
+| **Run** | One execution of one procedure version | Pins the procedure digest at start. Carries the run's environment (below) and its named inputs as digests |
+| **Attempt** | One try at one step of a run | Numbered by the hub, 1, 2, 3 per step. A retry is a new attempt; an old one is never reopened |
+| **Linked event** | Any existing hub event (create part, add artifact, record trial and so on) written while an attempt is open | The hub writes the link; the caller cannot attach a link to an event after the fact |
+| **Deviation** | An intentional departure from the procedure: an extra step, a skipped step or a changed input | Records the step, what changed and a reason. Without one, the hub refuses a command for a step not in the procedure |
+| **Approval** | A person's decision on one exact proposed action | Names the digest of the proposed command and the run's last event seq the approver saw. Stale if the run has moved on |
+| **Receipt** | What the run did compared with its procedure | Computed by the hub from the log. The caller supplies nothing |
+
+### Run environment
+
+Recorded once at run start, so the run says what it ran on. Every entry is an identifier or a digest, never a secret or a raw payload.
+
+| Field | Example | Source |
+|---|---|---|
+| `harness_version` | crate version and git commit | The hub binary |
+| `procedure` | digest | Pinned at start |
+| `skills` | `{"run-experiment": "3"}` | Caller, checked against registered skill digests once skills are records |
+| `models` | `{"planner": "provider/model@date"}` | Caller; labelled `reported` |
+| `tools` | `{"lsh": "0.1.0"}` | Caller; labelled `reported` |
+| `inputs` | `{"spec": <digest>}` | Caller; every digest must be a stored artifact |
+
+### Observed versus reported
+
+Following principle 2 (a tool reporting success is not evidence) and the truth kinds of the [data model](03-data-model.md#rules), every ledger entry is labelled:
+
+- **observed**: written by the hub as a side effect of running a command. Linked events, attempt numbers, the receipt.
+- **reported**: stated by the caller. Model names, tool versions, a step finished outside the hub, a reason.
+
+The receipt counts a required step as done only when it has an observed linked event. A reported "done" is shown, never counted.
+
+## How events are linked
+
+`EventBody` gains one optional field:
+
+```rust
+#[serde(default, skip_serializing_if = "Option::is_none")]
+pub run: Option<RunLink>, // { run: RunId, step: StepId, attempt: u32 }
+```
+
+Because the field is left out when empty, every event already on disk keeps exactly the bytes, and so the digest, it was written with. Old logs replay unchanged; a test will prove it on a log written by the current code. This is the same rule #4 uses for its new optional revision `units`.
+
+When one command writes several events (`append_all` in #4), every event of that command carries the same link, and all of them are checked before any is written.
+
+`Context` gains `run: Option<RunLink>`. When it is set, the hub checks, before writing, that the run is open, the attempt is the open attempt of that step, and the command kind is one the step expects or a recorded deviation allows. The link is then part of the hashed event. One command still makes one event, so a run adds no second write and cannot be half-recorded.
+
+Refused commands keep today's rule and write nothing. The refusal comes back to the caller, which records it with `finish_attempt` as outcome `refused` and the refusal's digest, labelled reported. See [decision 3](#decisions-for-mario).
+
+## Lifecycle
+
+```
+register_procedure
+start_run -> start_attempt(step) -> linked hub commands -> finish_attempt -> ... -> finish_run
+                     |                                                              |
+               record_deviation                                    receipt computed by the hub
+               decide_approval
+```
+
+A finished run takes no more attempts. To continue, start a new run; it may name the old run as its `resumes` parent.
+
+## Commands
+
+All go through the hub and return the standard result shape.
+
+| Command | `lsh` form | Refused when |
+|---|---|---|
+| `register_procedure` | `lsh run procedure <file.json>` | Duplicate step ids, no steps, unknown command kind, parent not found |
+| `start_run` | `lsh run start <run> --procedure <digest> --env <file.json>` | Run id taken, procedure unknown, an input digest not stored |
+| `start_attempt` | `lsh run attempt <run> <step>` | Run finished, step not in procedure and no deviation, another attempt of that step still open |
+| `finish_attempt` | `lsh run done <run> <step> --outcome completed\|failed\|refused [--reason <text>] [--result <digest>]` | No open attempt; `completed` with no observed linked event |
+| `record_deviation` | `lsh run deviate <run> <step> --kind added\|skipped\|changed --reason <text>` | Run finished, empty reason |
+| `decide_approval` | `lsh run approve <run> --action <digest> --seen <seq> --decision approve\|reject --reason <text>` | `seen` older than the run's last event (stale) |
+| `finish_run` | `lsh run finish <run>` | An attempt still open |
+
+`finish_run` takes no outcome from the caller. The hub sets it: **completed** if every required step has a completed attempt with an observed linked event and every required approval is current; otherwise **incomplete**, with the reasons listed.
+
+Read-only queries, from replayed state:
+
+| Query | `lsh` form | Answers |
+|---|---|---|
+| Receipt | `lsh run show <run>` | Planned steps against attempts; deviations; what blocked; which approvals; what was produced |
+| Runs by procedure | `lsh run find --procedure <digest>` | Every run of one procedure version |
+| Runs by skill | `lsh run find --skill <name>@<version>` | "All runs using skill X at version Y" |
+| Runs by input or output | `lsh run find --artifact <digest>` | Every run that read or produced a file: the genealogy lookup |
+| Runs by model or tool | `lsh run find --model <id>` / `--tool <id>` | Reported values, labelled as such |
+
+## The receipt
+
+The receipt answers four questions, from the log alone:
+
+1. **What was planned?** The procedure version and its steps.
+2. **What actually ran?** Per step, every attempt with its outcome and the linked events.
+3. **What differed or blocked?** Deviations, refused and failed attempts, missing required steps, stale approvals.
+4. **Why was the result accepted?** The run outcome rule and the observed events behind each required step.
+
+It is stored as an artifact in canonical JSON when the run finishes, so its digest can be cited as evidence by later records, such as a release.
+
+## Limits and data handling
+
+| Rule | Value |
+|---|---|
+| Steps per procedure | 64 |
+| Attempts per step | 100 |
+| Environment entries | 32, each 256 bytes |
+| Reason text | 2,000 bytes |
+| Payloads | Never in the log. Large or private content goes in the artifact store and the ledger keeps its digest |
+| Secrets | Never accepted. Environment values are checked against a short deny-list of credential patterns and refused on a match |
+| Tenant | Every record is in its tenant's log. No query crosses tenants |
+| Retention | The log is append-only; tenant export and deletion follow [security, tenancy and observability](12-security-tenancy-observability.md#tenancy). See [decision 5](#decisions-for-mario) |
+
+## First workflow: running an R&D experiment
+
+The ledger is proven on one frequent workflow before it is generalised. The default is running an [R&D experiment](16-rnd-harness.md): it is the busiest built workflow, it already has a fixed shape, and its trials already carry evidence.
+
+Procedure `run-experiment`, version 1:
+
+| Step id | Expects | Required |
+|---|---|---|
+| `store-spec` | `add_artifact` | Yes |
+| `open` | `research.open_experiment` | Yes |
+| `trial` | `add_artifact`, `research.record_trial` (repeats) | Yes |
+| `conclude` | `research.conclude_experiment` | Yes |
+| `approve-promotion` | `decide_approval` on the promote command | Only if promoting |
+| `promote` | `research.promote_practice` | No |
+
+This reuses the R&D records end to end:
+
+| Run piece | Existing record it reuses |
+|---|---|
+| Run inputs | The experiment spec, stored as an artifact |
+| `trial` attempt | One call of the trial source by #14's `ExperimentRunner`; its attempt counter per arm maps to ledger attempts |
+| Attempt evidence | The `add_artifact` events for the trial's evidence files and the `record_trial` event, linked; the runner already checks the hub's digest against its own SHA-256 |
+| Run outcome evidence | The hub's conclusion from `conclude_experiment` |
+
+The runner in #14 gains one change: when given a run, it calls `start_attempt` and `finish_attempt` around each trial and passes the run link to `lsh`. It computes nothing new. Dogfooding uses the runner's plan-file command on internal experiments. The alternative first workflow is assembling a release-evidence packet, which the research note recommends; it has to wait for the release gate of phase 4.
+
+## Measures
+
+Taken from the research note's "measure whether it works". They are measured as an R&D experiment (`ledger-value`), so they use the same records as everything else: arm `baseline` answers each question from the raw log and shell history, arm `ledger` answers it with `lsh run`. Each timed attempt is a trial with `measured` truth and its notes stored as evidence; the hub's verdict decides, against a criterion fixed when the experiment is opened:
+
+| Measure | How | Baseline |
+|---|---|---|
+| Time to reconstruct a failed run | A person answers "what ran, with what, and why did it fail" for a seeded failure; timed | Same task from the raw event log and shell history |
+| Runs with evidence for every required step | Share of finished runs that come out `completed` | First 20 dogfood runs |
+| Time to find runs affected by a bad version | Timed `lsh run find` for a named skill or input | Same question answered by hand from the log |
+| Approval wait | Time from a proposed action to its decision, from ledger timestamps | First 20 approvals |
+
+The criterion's threshold is set by Mario when the experiment is opened, not in this spec. Stoke's business figures are not used as targets.
+
+## Plan
+
+Each step lands as its own pull request, ends in a proof, and comes with tests that fail without it. Every step runs the four repository checks.
+
+**Order constraint:** steps 1 to 6 touch `event.rs`, `hub.rs` and `state.rs`, which [#4](https://github.com/mariothapliyal/lightspeed-harness/pull/4) is changing. Step 1 starts only after #4 merges, from the merged main. Step 7 changes the Python runner and starts only after [#14](https://github.com/mariothapliyal/lightspeed-harness/pull/14) merges.
+
+| # | Build | Proof |
+|---|---|---|
+| 0 | This spec, approved by Mario | Approval on the pull request |
+| 1 | After #4 merges: `RunLink` on `EventBody` and `Context`; ids `ProcedureId`, `RunId`, `StepId` | A log written before the change replays with identical digests; an event with a link is chained and verified; a multi-event command's events all carry the link |
+| 2 | `ledger.rs`: procedure records and `register_procedure` | Same content gives the same digest; a new version names its parent; bad procedures are refused and write nothing |
+| 3 | `start_run`, `start_attempt`, `finish_attempt`, `record_deviation`; the hub check on linked commands | A command for an unknown step, a closed attempt or a finished run is refused; a retry gets attempt 2; a deviation allows an extra step |
+| 4 | `finish_run` and the receipt | A run missing a required step is `incomplete` with the step named; a reported-only step is not counted; the receipt artifact's digest is stable on replay |
+| 5 | Reverse lookups and `lsh run` | Every `find` form returns exactly the runs seeded for it, and none from another tenant |
+| 6 | `decide_approval` and staleness | An approval seen before a later event is refused as stale; a rejected action cannot be linked |
+| 7 | After #14 merges: `run-experiment` procedure; #14's runner opens a run and wraps each trial in an attempt | The runner's tests re-run inside a run give a `completed` receipt; a seeded failed trial gives an `incomplete` one naming the failed step; no trial or evidence is recorded twice |
+| 8 | The `ledger-value` experiment | The four measures recorded as trials, concluded by the hub against the criterion Mario sets |
+
+Steps 1 to 6 change only `harness-core` and `harness-cli`; step 7 changes only `python/lightspeed_agent`. Step 1 changes `Context`, so every caller that builds a `Context` gains `run: None`; that is mechanical and is the only breaking change.
+
+## Decisions for Mario
+
+| # | Decision | Default until decided |
+|---|---|---|
+| 1 | Is running an R&D experiment the right first workflow, or should it be a different one? | R&D experiment |
+| 2 | Must a run's procedure be registered first, or may a run start without one (ad-hoc runs)? | Registered first; an ad-hoc run uses a one-step procedure |
+| 3 | Should a refused command inside a run be written to the log by the hub (observed), which changes today's "a refused command writes nothing" rule? | No; the caller reports it |
+| 4 | Who may approve an action in a run: any actor, or only a person other than the run's actor? | Any actor, recorded by name, until identity and permissions exist |
+| 5 | How long are run records kept, given the log is append-only? | Kept with the tenant's log; removed only with tenant deletion |
+| 6 | Should `finish_run` refuse to close a run that would be `incomplete`, instead of recording it as incomplete? | Record it as incomplete; never refuse to close |
+
+## What is and is not proven
+
+| Proven | Not proven |
+|---|---|
+| The current code has no run, step, attempt or approval record (read at `3908f62`) | Anything on this page, since none of it is built |
+| #4 adds a per-tenant lock file and `append_all` in `event.rs`; #14's runner counts attempts per arm and checks evidence digests (both read, not run, at `66b09b7` and `e620a73`) | How the run link fits #4 and #14 after any further review changes to them |
+| Leaving an empty optional field out of serialisation keeps old event bytes unchanged (follows from `canonical.rs`; test planned in step 1) | That the four measures improve |
+| | Any behaviour of Boltline beyond its public pages |

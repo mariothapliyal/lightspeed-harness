@@ -1,3 +1,4 @@
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::math::Vec3;
@@ -16,8 +17,37 @@ pub struct ToolSegment {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct Cutter {
+    pub segment: ToolSegment,
+    pub cutting_length_mm: f64,
+}
+
+/// Control point on the tool axis, measured from the physical tip toward the spindle.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlPoint {
+    #[default]
+    Tip,
+    OnAxis {
+        z_mm: f64,
+    },
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ToolSettings {
+    #[serde(default)]
+    pub control_point: ControlPoint,
+    #[serde(default)]
+    pub measured_gauge_mm: Option<f64>,
+    #[serde(default)]
+    pub measured_tolerance_mm: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct ToolAssembly {
     gauge_length_mm: f64,
+    cutting_length_mm: f64,
+    settings: ToolSettings,
     segments: [ToolSegment; 4],
 }
 
@@ -34,18 +64,28 @@ impl PlacedTool<'_> {
     }
 }
 
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Debug, Error, PartialEq)]
 pub enum ToolError {
     #[error("gauge length must be finite and positive")]
     GaugeLength,
     #[error("gauge length must match the holder/spindle-nose junction within 1e-9 mm")]
     GaugeGeometry,
+    #[error("cutting length must be finite, positive and no longer than the cutter segment")]
+    CuttingLength,
+    #[error("control point must be a finite distance at or above the tip")]
+    ControlPoint,
+    #[error("measured gauge length requires a finite nonnegative tolerance")]
+    MeasuredTolerance,
+    #[error("measured gauge length must be finite, positive and within the declared tolerance of nominal")]
+    MeasuredGauge,
     #[error("invalid revolved profile for {0}")]
     Profile(&'static str),
     #[error("tool profiles must start at the tip and meet in order: {0}")]
     Discontinuous(&'static str),
-    #[error("tool placement requires a finite tip and unit axis")]
+    #[error("tool placement requires a finite tip")]
     Placement,
+    #[error("tool placement requires a unit axis within 1e-6 (norm {norm})")]
+    AxisNorm { norm: f64 },
 }
 
 impl ToolAssembly {
@@ -53,7 +93,7 @@ impl ToolAssembly {
     /// junction and must match the profiles there within 1e-9 mm.
     pub fn new(
         gauge_length_mm: f64,
-        cutter: ToolSegment,
+        cutter: Cutter,
         shank: ToolSegment,
         holder: ToolSegment,
         spindle_nose: ToolSegment,
@@ -61,7 +101,11 @@ impl ToolAssembly {
         if !gauge_length_mm.is_finite() || gauge_length_mm <= 0.0 {
             return Err(ToolError::GaugeLength);
         }
-        let segments = [cutter, shank, holder, spindle_nose];
+        let Cutter {
+            segment,
+            cutting_length_mm,
+        } = cutter;
+        let segments = [segment, shank, holder, spindle_nose];
         let mut end = 0.0;
         for (segment, name) in segments
             .iter()
@@ -82,6 +126,13 @@ impl ToolAssembly {
             if first.z_mm != end {
                 return Err(ToolError::Discontinuous(name));
             }
+            if name == "cutter"
+                && (!cutting_length_mm.is_finite()
+                    || cutting_length_mm <= 0.0
+                    || cutting_length_mm > last.z_mm - first.z_mm)
+            {
+                return Err(ToolError::CuttingLength);
+            }
             if name == "spindle nose" && (gauge_length_mm - first.z_mm).abs() > 1e-9 {
                 return Err(ToolError::GaugeGeometry);
             }
@@ -89,13 +140,62 @@ impl ToolAssembly {
         }
         Ok(Self {
             gauge_length_mm,
+            cutting_length_mm,
+            settings: ToolSettings::default(),
             segments,
         })
     }
 
-    /// Distance along the tool axis from the tip to the holder/spindle-nose junction.
+    pub fn with_settings(mut self, settings: ToolSettings) -> Result<Self, ToolError> {
+        if let ControlPoint::OnAxis { z_mm } = settings.control_point {
+            if !z_mm.is_finite() || z_mm < 0.0 {
+                return Err(ToolError::ControlPoint);
+            }
+        }
+        if settings
+            .measured_tolerance_mm
+            .is_some_and(|tolerance| !tolerance.is_finite() || tolerance < 0.0)
+        {
+            return Err(ToolError::MeasuredTolerance);
+        }
+        if let Some(gauge) = settings.measured_gauge_mm {
+            let tolerance = settings
+                .measured_tolerance_mm
+                .ok_or(ToolError::MeasuredTolerance)?;
+            let roundoff_mm = 2.0 * f64::EPSILON * self.gauge_length_mm.max(1.0);
+            if !gauge.is_finite()
+                || gauge <= 0.0
+                || (gauge - self.gauge_length_mm).abs() > tolerance + roundoff_mm
+            {
+                return Err(ToolError::MeasuredGauge);
+            }
+        }
+        self.settings = settings;
+        Ok(self)
+    }
+
+    /// Nominal distance from the physical tip to the holder/spindle-nose junction.
     pub fn gauge_length_mm(&self) -> f64 {
         self.gauge_length_mm
+    }
+
+    pub fn cutting_length_mm(&self) -> f64 {
+        self.cutting_length_mm
+    }
+
+    pub fn settings(&self) -> ToolSettings {
+        self.settings
+    }
+
+    pub(crate) fn control_gauge_mm(&self) -> f64 {
+        let z = match self.settings.control_point {
+            ControlPoint::Tip => 0.0,
+            ControlPoint::OnAxis { z_mm } => z_mm,
+        };
+        self.settings
+            .measured_gauge_mm
+            .unwrap_or(self.gauge_length_mm)
+            - z
     }
 
     /// Cutter, shank, holder and spindle nose, in that order.
@@ -104,9 +204,12 @@ impl ToolAssembly {
     }
 
     pub fn place(&self, tip_mm: Vec3, axis: Vec3) -> Result<PlacedTool<'_>, ToolError> {
-        if !tip_mm.is_finite() || !axis.is_unit() {
+        if !tip_mm.is_finite() {
             return Err(ToolError::Placement);
         }
+        let axis = axis
+            .unit_from_input()
+            .map_err(|norm| ToolError::AxisNorm { norm })?;
         Ok(PlacedTool {
             assembly: self,
             tip_mm,

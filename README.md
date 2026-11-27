@@ -49,6 +49,7 @@ Start with the [documentation index](docs/README.md).
 | Open questions | [docs/14-open-questions.md](docs/14-open-questions.md) |
 | Multi-axis machining engine | [docs/15-multi-axis-engine.md](docs/15-multi-axis-engine.md) |
 | R&D harness | [docs/16-rnd-harness.md](docs/16-rnd-harness.md) |
+| Run ledger (proposed) | [docs/17-run-ledger.md](docs/17-run-ledger.md) |
 
 ## Research
 
@@ -86,8 +87,9 @@ The design rests on a review of 18 public code bases read at pinned commits, the
 | R&D harness | Experiments with a pass rule fixed up front, trials with evidence, a verdict computed by the hub, and practices promoted from supported results. See [R&D harness](docs/16-rnd-harness.md) |
 | `lsh` | Command-line client for the hub, including `lsh research` |
 | Measurement readers | Read a measurement or simulation report (CSV or JSON) into named values with units; refuse a missing unit, a non-number or an undeclared kind. Not yet called by the hub |
+| Experiment design | Expands a parameter grid (for example stepover x feed) into a bounded, repeatable list of experiment arms. Not yet called by the hub |
 
-The code is Rust, in `crates/harness-core`, `crates/harness-geometry`, `crates/harness-cli` and [`crates/harness-measurements`](crates/harness-measurements/README.md).
+The code is Rust, in `crates/harness-core`, `crates/harness-geometry`, `crates/harness-cli`, [`crates/harness-measurements`](crates/harness-measurements/README.md) and `crates/harness-experiment-design`.
 
 ```sh
 cargo build

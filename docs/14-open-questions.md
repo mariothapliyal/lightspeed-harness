@@ -29,6 +29,7 @@ Items that need Mario's decision, outside advice or more evidence. Nothing here 
 | 3a | Who may promote or retire an [R&D practice](16-rnd-harness.md): any actor, or only a person other than the one who ran the trials? | Today any actor may; there is no permission check yet |
 | 3b | May a practice proven only by simulated trials be used by planners, or must it be measured first? | Today it may be promoted and stays labelled simulated |
 | 3c | Is the R&D verdict rule acceptable: at least 3 trials per arm, the declared improvement, and a difference above two standard errors? | Sets how easily a new strategy, tool, material or setting is accepted |
+| 3d | The six [run ledger decisions](17-run-ledger.md#decisions-for-mario): first workflow, ad-hoc runs, logging refusals, who approves, retention, closing incomplete runs | Each has a default; none is built until the spec is approved |
 
 ## Needs evidence
 
@@ -36,6 +37,7 @@ Items that need Mario's decision, outside advice or more evidence. Nothing here 
 |---|---|---|
 | 4 | The ToolDance X1's G-code dialect, tool-centre-point behaviour in G-code, tilted-work-plane support, network access, probing and status output. See [public controller claims](15-multi-axis-engine.md#tooldance-x1-public-claims-development-preview-not-verified). | Maker's documentation, then the machine itself |
 | 5 | The X1's 5-axis kit axis names, trunnion design, pivot values and rotary limits. The [updated 4-axis kit](15-multi-axis-engine.md#tooldance-x1-4-axis-kit) has stated torque, work sizes and maximum load. | Maker's documentation, then measurement on the machine |
+| 5a | The X1's rotary sign convention, linear and rotary rates and accelerations, pole warning cone, travel margins and rotary centre height; whether the updated 4-axis kit's 6 N·m is holding or drive torque. | Maker's documentation, then qualification on the machine |
 | 6 | Which stock representation is accurate and fast enough for tilted tools | A measured comparison on fixed jobs |
 | 7 | Whether CadQuery or build123d reads AP242 PMI well enough | Run both on NIST test files |
 | 8 | How stable feature references are across edits in OCCT | A fixture set of edits |

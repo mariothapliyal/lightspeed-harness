@@ -1,16 +1,24 @@
-//! Controller-independent machine kinematics. At home the part and machine
-//! frames coincide. Linear travel translates the head chain in the machine
-//! frame. Rotary axes and pivots are specified in that same frame at home.
+//! Controller-independent machine kinematics. Linear travel translates the
+//! head chain in the machine frame. Rotary axes and pivots are specified in
+//! that frame at home; a per-setup work offset locates the part frame.
 
 mod machine;
 mod math;
 mod solver;
 mod tool;
+mod work_offset;
 
-pub use machine::{Layout, LinearAxis, MachineProfile, ProfileError, RotaryAxis, Side, Travel};
+pub use machine::{
+    Layout, LinearAxis, MachineProfile, ProfileError, RotaryAxis, RotaryEnvelope, RotaryKind,
+    RotaryLoad, Side, Travel, Workpiece, WorkpieceError, WorkpieceViolation,
+};
 pub use math::Vec3;
 pub use solver::{
-    choose_nearest, Branch, InverseOptions, InverseResult, JointPose, LimitViolation, Machine,
-    PoseMismatch, RejectedSolution, Solution, SolveError, ToolPose,
+    Branch, InverseOptions, InverseResult, JointDelta, JointPose, LimitViolation, Machine,
+    NearestError, PoseMismatch, RejectedSolution, Solution, SolveError, StepLimits, ToolPose,
 };
-pub use tool::{PlacedTool, ProfilePoint, ToolAssembly, ToolError, ToolSegment};
+pub use tool::{
+    ControlPoint, Cutter, PlacedTool, ProfilePoint, ToolAssembly, ToolError, ToolSegment,
+    ToolSettings,
+};
+pub use work_offset::{WorkOffset, WorkOffsetError};
