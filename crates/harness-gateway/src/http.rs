@@ -198,9 +198,6 @@ impl<'a> HttpServer<'a> {
                 Err(_) => return bad_request(),
             }
         }
-        if reader.get_mut().remaining().is_err() {
-            return bad_request();
-        }
         let mut headers = [httparse::EMPTY_HEADER; 64];
         let mut request = httparse::Request::new(&mut headers);
         if !matches!(request.parse(&head), Ok(httparse::Status::Complete(_))) {
@@ -308,9 +305,6 @@ impl<'a> HttpServer<'a> {
                 "Send a JSON object of tool arguments.",
             );
         };
-        if reader.get_mut().remaining().is_err() {
-            return bad_request();
-        }
         match call(self.hub, identity, name, &arguments) {
             Ok(result) => (200, json!(result)),
             Err(CallError::UnknownTool) => refusal(
@@ -601,6 +595,46 @@ mod tests {
                 200
             );
         });
+    }
+
+    #[test]
+    fn a_buffered_upload_is_handled_even_after_the_read_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::open(dir.path());
+        let mut server = server(&hub);
+        server.max_body_bytes = 256;
+        let address = server.local_addr().unwrap();
+        let mut client = TcpStream::connect(address).unwrap();
+        let body = br#"{"part":"plate","name":"Plate"}"#;
+        client.write_all(body).unwrap();
+        let stream = server.listener.accept().unwrap().0;
+        let mut reader = BufReader::new(RequestReader {
+            stream,
+            deadline: Instant::now() + Duration::from_secs(2),
+            expired: false,
+        });
+        assert_eq!(reader.fill_buf().unwrap(), body);
+        reader.get_mut().deadline = Instant::now();
+
+        let length = body.len().to_string();
+        let headers = [
+            httparse::Header {
+                name: "Authorization",
+                value: b"Bearer token",
+            },
+            httparse::Header {
+                name: "Content-Length",
+                value: length.as_bytes(),
+            },
+        ];
+        let (status, result) = server.route(&mut reader, "POST", "/v1/tools/part.create", &headers);
+        assert_eq!(status, 200);
+        assert_eq!(result["ok"], true);
+        assert!(!reader.get_ref().expired);
+        assert_eq!(
+            hub.state(&TenantId::parse("buyer").unwrap()).unwrap().seq,
+            1
+        );
     }
 
     #[test]
