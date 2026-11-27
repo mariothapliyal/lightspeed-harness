@@ -371,3 +371,21 @@ fn historical_events_exceeding_new_metadata_limits_still_replay() {
     assert_eq!(state.parts[&part("legacy")].name, long_name);
     assert!(create_part(&hub_instance, &ctx, "new-part").ok);
 }
+
+#[test]
+fn a_hub_with_stale_state_cannot_commit_over_another_hubs_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context("acme");
+    let first = hub(dir.path());
+    let second = hub(dir.path());
+    assert!(create_part(&first, &ctx, "x").ok);
+    assert!(create_part(&second, &ctx, "y").ok);
+    assert!(!create_part(&first, &ctx, "a").ok);
+    assert!(create_part(&first, &ctx, "a").ok);
+    assert!(!create_part(&second, &ctx, "a").ok);
+    let retry = create_part(&second, &ctx, "a");
+    assert!(!retry.ok);
+    assert!(format!("{retry:?}").contains("exist"), "{retry:?}");
+    let fresh = hub(dir.path());
+    assert!(create_part(&fresh, &ctx, "z").ok);
+}

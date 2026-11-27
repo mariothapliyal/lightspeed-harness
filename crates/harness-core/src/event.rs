@@ -303,15 +303,10 @@ impl FsEventLog {
             .lock()
             .map_err(|_| Error::invalid("event log", "an earlier write failed part-way"))?;
         let on_disk = fs::metadata(self.path(tenant)).map_or(0, |meta| meta.len());
-        let cached = heads
-            .get(tenant)
-            .filter(|(_, len)| *len == on_disk)
-            .cloned();
-        // A log whose length is not what this writer left may hold another writer's
-        // commits, so it is read again rather than trusted.
+        let cached = heads.get(tenant).cloned();
         let (mut head, committed_len) = match cached {
-            Some(cached) => cached,
-            None => {
+            Some((head, len)) if len == on_disk => (head, len),
+            _ => {
                 let (events, len) = self.read_committed(tenant)?;
                 let head = match events.last() {
                     Some(last) => Head {
@@ -323,6 +318,15 @@ impl FsEventLog {
                         digest: Digest::zero(),
                     },
                 };
+                // The events were checked against what this writer last saw, so
+                // another writer's commits since then make them unsafe to add.
+                if cached.is_some_and(|(seen, _)| seen.digest != head.digest) {
+                    heads.remove(tenant);
+                    return Err(Error::invalid(
+                        "event log",
+                        "another writer changed it since it was last read; read it again and retry",
+                    ));
+                }
                 (head, len)
             }
         };
@@ -554,6 +558,11 @@ mod tests {
         second
             .append(&tenant(), &actor, 9, part_created("d"))
             .unwrap();
+        assert!(matches!(
+            first.append(&tenant(), &actor, 10, part_created("e")),
+            Err(Error::Invalid { .. })
+        ));
+        assert_eq!(first.read(&tenant()).unwrap().len(), 4);
         let fifth = first
             .append(&tenant(), &actor, 10, part_created("e"))
             .unwrap();
