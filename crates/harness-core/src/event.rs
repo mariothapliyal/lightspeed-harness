@@ -100,7 +100,7 @@ pub struct FsEventLog {
     root: PathBuf,
     max_line_bytes: usize,
     max_log_bytes: u64,
-    heads: Mutex<HashMap<TenantId, Head>>,
+    heads: Mutex<HashMap<TenantId, (Head, u64)>>,
 }
 
 impl FsEventLog {
@@ -176,6 +176,7 @@ impl FsEventLog {
             .checked_sub(1)
             .and_then(|index| events.get(index as usize));
         match found {
+            None if head.seq == 0 && events.is_empty() => Ok(()),
             Some(event) if event.digest == head.digest => Ok(()),
             Some(_) => Err(damaged(format!(
                 "entry {} is not the one that was recorded",
@@ -188,23 +189,40 @@ impl FsEventLog {
         }
     }
 
+    /// The sequence number the head record commits, if there is a readable one.
+    fn committed_seq(&self, tenant: &TenantId) -> Option<u64> {
+        let file = fs::File::open(self.head_path(tenant)).ok()?;
+        let mut bytes = Vec::new();
+        file.take(MAX_HEAD_BYTES).read_to_end(&mut bytes).ok()?;
+        serde_json::from_slice::<Head>(&bytes)
+            .ok()
+            .map(|head| head.seq)
+    }
+
     /// Reads and verifies the whole log for a tenant.
     pub fn read(&self, tenant: &TenantId) -> Result<Vec<Event>> {
+        Ok(self.read_committed(tenant)?.0)
+    }
+
+    /// Reads the entries the head record commits, and the log's length up to them.
+    /// Anything after them was being written when the writer stopped, so it never happened.
+    fn read_committed(&self, tenant: &TenantId) -> Result<(Vec<Event>, u64)> {
         let file = match fs::File::open(self.path(tenant)) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 self.check_head(tenant, &[])?;
-                return Ok(Vec::new());
+                return Ok((Vec::new(), 0));
             }
             Err(error) => return Err(error.into()),
         };
+        let committed = self.committed_seq(tenant).unwrap_or(u64::MAX);
         let mut reader = BufReader::new(file);
         let mut events = Vec::new();
         let mut prev = Digest::zero();
         let mut total_bytes: u64 = 0;
         let mut buf = Vec::new();
         let line_cap = (self.max_line_bytes as u64).saturating_add(1);
-        loop {
+        while (events.len() as u64) < committed {
             buf.clear();
             let read = (&mut reader).take(line_cap).read_until(b'\n', &mut buf)?;
             if read == 0 {
@@ -251,7 +269,7 @@ impl FsEventLog {
             events.push(event);
         }
         self.check_head(tenant, &events)?;
-        Ok(events)
+        Ok((events, total_bytes))
     }
 
     /// Appends one event and returns it once it is on disk.
@@ -279,19 +297,24 @@ impl FsEventLog {
             .heads
             .lock()
             .map_err(|_| Error::invalid("event log", "an earlier write failed part-way"))?;
-        let mut head = match heads.get(tenant) {
-            Some(head) => head.clone(),
-            None => match self.read(tenant)?.last() {
-                Some(last) => Head {
-                    seq: last.body.seq,
-                    digest: last.digest.clone(),
-                },
-                None => Head {
-                    seq: 0,
-                    digest: Digest::zero(),
-                },
-            },
+        let (mut head, committed_len) = match heads.get(tenant) {
+            Some(cached) => cached.clone(),
+            None => {
+                let (events, len) = self.read_committed(tenant)?;
+                let head = match events.last() {
+                    Some(last) => Head {
+                        seq: last.body.seq,
+                        digest: last.digest.clone(),
+                    },
+                    None => Head {
+                        seq: 0,
+                        digest: Digest::zero(),
+                    },
+                };
+                (head, len)
+            }
         };
+        let head_seq_before = head.seq;
         let mut events = Vec::with_capacity(kinds.len());
         let mut lines = Vec::new();
         for kind in kinds {
@@ -332,8 +355,22 @@ impl FsEventLog {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
+        if head_seq_before == 0 && !self.head_path(tenant).exists() {
+            // An empty head first, so entries a crash leaves behind are never taken as committed.
+            self.write_head(
+                tenant,
+                &Head {
+                    seq: 0,
+                    digest: Digest::zero(),
+                },
+            )?;
+        }
         let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-        let length_before = file.metadata()?.len();
+        let length_before = committed_len;
+        if file.metadata()?.len() > length_before {
+            // Drop what a writer that stopped part-way left after the committed entries.
+            file.set_len(length_before)?;
+        }
         if length_before.saturating_add(lines.len() as u64) > self.max_log_bytes {
             return Err(Error::invalid(
                 "event log",
@@ -352,7 +389,8 @@ impl FsEventLog {
             heads.remove(tenant);
             return Err(error);
         }
-        heads.insert(tenant.clone(), head);
+        let committed_len = length_before + lines.len() as u64;
+        heads.insert(tenant.clone(), (head, committed_len));
         Ok(events)
     }
 }
@@ -466,6 +504,57 @@ mod tests {
         let fourth = log.append(&tenant(), &actor, 9, part_created("d")).unwrap();
         assert_eq!(fourth.body.seq, 4);
         assert_eq!(log.read(&tenant()).unwrap().len(), 4);
+    }
+
+    #[test]
+    fn entries_a_stopped_writer_left_after_the_head_are_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = log_with_three(dir.path());
+        let head_after_three = fs::read(log.head_path(&tenant())).unwrap();
+        let actor = ActorId::parse("mario").unwrap();
+        log.append(&tenant(), &actor, 9, part_created("d")).unwrap();
+        // As if the writer died after the log write but before the head record.
+        fs::write(log.head_path(&tenant()), &head_after_three).unwrap();
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(log.path(&tenant()))
+            .unwrap();
+        file.write_all(b"{\"digest\":\"torn").unwrap();
+
+        let fresh = FsEventLog::new(dir.path());
+        assert_eq!(fresh.read(&tenant()).unwrap().len(), 3);
+        let fourth = fresh
+            .append(&tenant(), &actor, 10, part_created("e"))
+            .unwrap();
+        assert_eq!(fourth.body.seq, 4);
+        assert_eq!(fresh.read(&tenant()).unwrap().len(), 4);
+        let text = fs::read_to_string(fresh.path(&tenant())).unwrap();
+        assert_eq!(text.lines().count(), 4);
+        assert!(!text.contains("torn"));
+    }
+
+    #[test]
+    fn a_first_write_that_stopped_part_way_leaves_an_empty_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = FsEventLog::new(dir.path());
+        let actor = ActorId::parse("mario").unwrap();
+        log.append(&tenant(), &actor, 1, part_created("a")).unwrap();
+        log.write_head(
+            &tenant(),
+            &Head {
+                seq: 0,
+                digest: Digest::zero(),
+            },
+        )
+        .unwrap();
+
+        let fresh = FsEventLog::new(dir.path());
+        assert!(fresh.read(&tenant()).unwrap().is_empty());
+        let first = fresh
+            .append(&tenant(), &actor, 2, part_created("b"))
+            .unwrap();
+        assert_eq!(first.body.seq, 1);
+        assert_eq!(fresh.read(&tenant()).unwrap().len(), 1);
     }
 
     #[test]
