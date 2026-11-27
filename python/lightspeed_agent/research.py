@@ -1,0 +1,284 @@
+"""Drives one R&D experiment through the hub: open, trials with evidence, verdict, practice.
+
+The runner proposes and the hub decides. The runner never computes a verdict,
+never invents a measurement and never touches the harness data directory. The
+numbers and the evidence files come from a trial source the caller supplies,
+which must say whether they were measured or simulated.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Mapping, Sequence
+
+from .hub import Hub, ToolResult
+
+TRUTH_KINDS = ("measured", "simulated")
+
+
+class RunnerError(Exception):
+    """The runner stopped instead of guessing. Whatever the hub recorded stays recorded."""
+
+
+@dataclass(frozen=True)
+class Evidence:
+    """A file that proves a trial, such as a measurement report or a simulation log."""
+
+    path: str | os.PathLike[str]
+    media_type: str
+
+
+@dataclass(frozen=True)
+class TrialRequest:
+    """What a trial source is asked to run."""
+
+    experiment: str
+    arm: str
+    parameters: Mapping[str, str]
+    conditions: Mapping[str, str]
+    metrics: Mapping[str, Any]
+    #: The kind of trial the experiment counts: measured or simulated.
+    truth: str
+    #: 1 for the arm's first trial, counting every trial already recorded for it.
+    attempt: int
+
+
+@dataclass(frozen=True)
+class TrialOutput:
+    """What a trial source reports. `truth` has no default: the source must say."""
+
+    truth: str
+    measurements: Mapping[str, Any] = field(default_factory=dict)
+    evidence: Sequence[Evidence] = ()
+    #: Set when the trial could not finish, for example a broken tool.
+    failed: str | None = None
+    note: str | None = None
+
+
+TrialSource = Callable[[TrialRequest], TrialOutput]
+
+
+@dataclass(frozen=True)
+class ArmProgress:
+    counted: int = 0
+    failed: int = 0
+    attempts: int = 0
+
+
+@dataclass(frozen=True)
+class RunReport:
+    experiment: str
+    #: Trials this call recorded, as the hub's results.
+    recorded: tuple[ToolResult, ...]
+    #: The hub's conclusion, or None if the experiment was left open.
+    conclusion: Mapping[str, Any] | None
+    #: Why the experiment was left open, if it was.
+    left_open: str | None = None
+
+    def verdict(self, arm: str) -> str | None:
+        for summary in (self.conclusion or {}).get("candidates", ()):
+            if summary["arm"] == arm:
+                return summary["verdict"]
+        return None
+
+    def supported(self) -> list[str]:
+        return [
+            summary["arm"]
+            for summary in (self.conclusion or {}).get("candidates", ())
+            if summary["verdict"] == "supported"
+        ]
+
+
+def _with_defaults(spec: Mapping[str, Any]) -> dict[str, Any]:
+    """The specification as the hub stores it, with the optional fields filled in."""
+    filled = dict(spec)
+    criterion = dict(filled.get("criterion", {}))
+    criterion.setdefault("max_failed_trials", 0)
+    criterion["limits"] = [
+        {"min": None, "max": None, **limit} for limit in criterion.get("limits", [])
+    ]
+    filled["criterion"] = criterion
+    return filled
+
+
+def file_digest(path: str | os.PathLike[str]) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as file:
+        for block in iter(lambda: file.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+class ExperimentRunner:
+    """Takes one experiment from open to a promoted practice, through the hub only."""
+
+    def __init__(self, hub: Hub, experiment: str, spec: Mapping[str, Any]):
+        self.hub = hub
+        self.experiment = experiment
+        self.spec = _with_defaults(spec)
+
+    # Steps. Each is one or more hub commands and raises `Refused` on a refusal.
+
+    def open(self) -> ToolResult | None:
+        """Opens the experiment, or picks it up if it is already open with this exact
+        specification. Returns None when it was picked up."""
+        found = self.hub.experiment(self.experiment)
+        if found is None:
+            return self.hub.open_experiment(self.experiment, self.spec).require()
+        if found["spec"] != self.spec:
+            raise RunnerError(
+                f"experiment {self.experiment} already exists with a different "
+                "specification; a pass rule cannot be changed, so open a new experiment"
+            )
+        return None
+
+    def store_evidence(self, evidence: Evidence) -> str:
+        """Stores one evidence file and returns its digest, checked against our own hash."""
+        expected = file_digest(evidence.path)
+        result = self.hub.add_artifact(evidence.path, evidence.media_type).require()
+        if result.artifacts != (expected,):
+            raise RunnerError(
+                f"the hub stored {evidence.path} as {result.artifacts}, "
+                f"but its SHA-256 is {expected}"
+            )
+        return expected
+
+    def record(self, arm: str, output: TrialOutput) -> ToolResult:
+        """Stores a trial's evidence, then records the trial."""
+        if output.truth not in TRUTH_KINDS:
+            raise RunnerError(
+                f"a trial must say whether it is measured or simulated, not {output.truth!r}"
+            )
+        if output.failed is None and not output.evidence:
+            raise RunnerError("a completed trial needs at least one evidence file")
+        digests = [self.store_evidence(item) for item in output.evidence]
+        return self.hub.record_trial(
+            self.experiment,
+            arm=arm,
+            truth=output.truth,
+            measurements=output.measurements,
+            evidence=digests,
+            failed=output.failed,
+            note=output.note,
+        ).require()
+
+    def conclude(self) -> Mapping[str, Any]:
+        """Closes the experiment and returns the verdicts the hub computed."""
+        found = self._found()
+        if found["conclusion"] is not None:
+            return found["conclusion"]
+        return self.hub.conclude_experiment(self.experiment).require().metadata["conclusion"]
+
+    def promote(self, practice: str, statement: str, arm: str | None = None) -> ToolResult:
+        """Asks the hub to promote an arm. With no arm named, the one supported arm."""
+        if arm is None:
+            conclusion = self._found()["conclusion"]
+            if conclusion is None:
+                raise RunnerError(f"experiment {self.experiment} is not concluded")
+            supported = [
+                summary["arm"]
+                for summary in conclusion["candidates"]
+                if summary["verdict"] == "supported"
+            ]
+            if len(supported) != 1:
+                raise RunnerError(
+                    f"{len(supported)} arms are supported ({', '.join(supported) or 'none'}); "
+                    "name the arm to promote"
+                    if supported
+                    else "no arm is supported, so nothing can be promoted"
+                )
+            arm = supported[0]
+        return self.hub.promote_practice(
+            self.experiment, arm=arm, practice=practice, statement=statement
+        ).require()
+
+    # The loop.
+
+    def progress(self) -> dict[str, ArmProgress]:
+        """Each arm's trials so far, read from the hub."""
+        counts = {arm: [0, 0, 0] for arm in self.spec["arms"]}
+        kind = self.spec["criterion"]["evidence"]
+        for trial in self._found()["trials"]:
+            tally = counts[trial["arm"]]
+            tally[2] += 1
+            if trial["truth"] == kind:
+                tally[0 if trial["outcome"]["status"] == "completed" else 1] += 1
+        return {arm: ArmProgress(*tally) for arm, tally in counts.items()}
+
+    def run(self, source: TrialSource, *, max_attempts_per_arm: int | None = None) -> RunReport:
+        """Opens or picks up the experiment, runs trials until every arm has what the
+        pass rule asks for, and has the hub conclude.
+
+        Arms take turns, baseline first, so drift over a session does not favour one
+        arm. A candidate with more failed trials than the experiment tolerates gets no
+        more trials, because the hub will not support it. If an arm is still short when
+        its attempts run out, the experiment is left open: a concluded experiment takes
+        no more trials, so the runner does not close one early.
+        """
+        self.open()
+        found = self._found()
+        if found["conclusion"] is not None:
+            return RunReport(self.experiment, (), found["conclusion"])
+        criterion = self.spec["criterion"]
+        need = criterion["min_trials"]
+        tolerated = criterion["max_failed_trials"]
+        budget = 2 * need if max_attempts_per_arm is None else max_attempts_per_arm
+        baseline = self.spec["baseline"]
+        order = [baseline] + sorted(arm for arm in self.spec["arms"] if arm != baseline)
+        recorded: list[ToolResult] = []
+
+        def rejected(arm: str, seen: ArmProgress) -> bool:
+            return arm != baseline and seen.failed > tolerated
+
+        while True:
+            progress = self.progress()
+            due = [
+                arm
+                for arm in order
+                if progress[arm].counted < need
+                and progress[arm].attempts < budget
+                and not rejected(arm, progress[arm])
+            ]
+            if not due:
+                break
+            # An arm behind the others, after a run that stopped mid-round, catches up first.
+            fewest = min(progress[arm].attempts for arm in due)
+            due = [arm for arm in due if progress[arm].attempts == fewest]
+            for arm in due:
+                request = TrialRequest(
+                    experiment=self.experiment,
+                    arm=arm,
+                    parameters=self.spec["arms"][arm],
+                    conditions=self.spec["conditions"],
+                    metrics=self.spec["metrics"],
+                    truth=criterion["evidence"],
+                    attempt=progress[arm].attempts + 1,
+                )
+                recorded.append(self.record(arm, source(request)))
+
+        short = [
+            arm
+            for arm in order
+            if progress[arm].counted < need and not rejected(arm, progress[arm])
+        ]
+        if short:
+            return RunReport(
+                self.experiment,
+                tuple(recorded),
+                None,
+                left_open=(
+                    f"after {budget} attempts per arm, {', '.join(short)} still "
+                    f"lack {need} counted {criterion['evidence']} trials"
+                ),
+            )
+        return RunReport(self.experiment, tuple(recorded), self.conclude())
+
+    def _found(self) -> dict[str, Any]:
+        found = self.hub.experiment(self.experiment)
+        if found is None:
+            raise RunnerError(f"experiment {self.experiment} is not open")
+        return found
+

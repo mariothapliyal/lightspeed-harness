@@ -86,11 +86,12 @@ The design rests on a review of 18 public code bases read at pinned commits, the
 | Evidence | Each inspection and requirement check is recorded with its report, inputs, and the worker's name and version |
 | R&D harness | Experiments with a pass rule fixed up front, trials with evidence, a verdict computed by the hub, and practices promoted from supported results. See [R&D harness](docs/16-rnd-harness.md) |
 | `lsh` | Command-line client for the hub, including `lsh research` |
+| R&D runner (Python) | The agent-side piece that drives an experiment from open to a promoted practice, through `lsh` only. See [`python/`](python/README.md) |
 | Measurement readers | Read a measurement or simulation report (CSV or JSON) into named values with units; refuse a missing unit, a non-number or an undeclared kind. Not yet called by the hub |
 | Multi-axis stock model | Tracks definite and possible material in box and round blanks, including undercuts and joint-linear rotary sweeps |
 | Experiment design | Expands a parameter grid (for example stepover x feed) into a bounded, repeatable list of experiment arms. Not yet called by the hub |
 
-The code is Rust, in `crates/harness-core`, `crates/harness-geometry`, `crates/harness-cli`, `crates/harness-kinematics`, [`crates/harness-measurements`](crates/harness-measurements/README.md) and `crates/harness-experiment-design`.
+The code is Rust, in `crates/harness-core`, `crates/harness-geometry`, `crates/harness-cli`, `crates/harness-kinematics`, [`crates/harness-measurements`](crates/harness-measurements/README.md) and `crates/harness-experiment-design`. The agent side is Python, in [`python/`](python/README.md).
 
 ```sh
 cargo build
@@ -118,9 +119,10 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 python3 scripts/check_docs.py
+cargo build -p harness-cli && (cd python && python3 -m unittest discover -t . -s tests)
 ```
 
-All four run on each pull request. The docs check confirms that every document has frontmatter and that every relative link resolves.
+All five run on each pull request. The docs check confirms that every document has frontmatter and that every relative link resolves.
 
 ## Licence
 

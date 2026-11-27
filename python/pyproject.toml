@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lightspeed-agent"
+version = "0.1.0"
+description = "Agent side of the Lightspeed harness. It can only ask the hub."
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+lsh-research-run = "lightspeed_agent.cli:main"
+
+[tool.setuptools]
+packages = ["lightspeed_agent"]
