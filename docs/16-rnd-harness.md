@@ -10,7 +10,7 @@ The R&D harness is where agents and people run machining experiments on new stra
 
 It is a module of this repository, not a separate product: `crates/harness-core/src/research.rs`. It uses the same hub, event log, artifact store and tenant boundary as everything else, so an experiment is traced by the same hashes as a production job.
 
-**Status: the records, the hub commands, the verdict rule and the `lsh research` commands are built and tested. No experiment has been run on a real machine, simulator or live model.** The design below is proposed and is not final until Mario approves it.
+**Status: the records, verdict rule, research commands and built-in stock-model trials are tested. No experiment has been run on a real machine, external simulator or live model.** The design below is proposed and is not final until Mario approves it.
 
 ## Why it is part of the harness
 
@@ -43,7 +43,7 @@ A concluded experiment takes no more trials. To continue the work, open a new ex
 
 ## The verdict rule
 
-The rule is named `mean-threshold-2se/1` and its name is stored in every conclusion, so older conclusions stay readable when the rule changes. For each candidate arm, in this order:
+The default rule is named `mean-threshold-2se/1`. Every conclusion stores its rule name. Built-in stock trials use the [separated-bounds rule](#stock-model-trials) instead. Under the default rule, for each candidate arm, in this order:
 
 | Check | Verdict if it fails |
 |---|---|
@@ -83,6 +83,7 @@ Every command goes through the hub and returns the standard result shape. A comm
 |---|---|---|
 | `open_experiment` | `lsh research open <id> <spec.json>` | No baseline, fewer than two arms, undeclared metric, fewer than 3 trials per arm, no conditions |
 | `record_trial` | `lsh research trial <id> --arm <arm> --truth measured\|simulated --measure <metric>=<value> --evidence <digest>` | Unknown arm or metric, missing required metric, no evidence, evidence not stored or damaged, experiment concluded |
+| Stock-model trial | `lsh research simulate-stock <id> --arm <arm> <stock.json>` | Unknown arm, incompatible metric or unit, invalid or incompatible stock input, same input already recorded on this arm, experiment concluded |
 | `conclude_experiment` | `lsh research conclude <id>` | Already concluded |
 | `promote_practice` | `lsh research promote <id> --arm <arm> --practice <id> --statement <text>` | Not concluded, arm not supported, result already in force |
 | `retire_practice` | `lsh research retire <practice> --reason <text>` | Unknown or already retired |
@@ -117,6 +118,29 @@ An experiment specification:
 }
 ```
 
+## Stock-model trials
+
+The command runs an ordered list of joint-space cuts on a fresh blank and records a **simulated** trial. It accepts no truth, measurement or evidence override. The experiment must declare the primary and any limit metrics using the following names and unit `mm3`:
+
+| Metric | Value |
+|---|---|
+| `remaining_certain_mm3` | Lower bound on final remaining stock volume |
+| `remaining_possible_mm3` | Upper bound on final remaining stock volume |
+
+The trial records whichever of these metrics the experiment declares and keeps both endpoints as stock-trial data. An experiment counting measured evidence can retain the trial, but the verdict excludes it.
+
+A simulated experiment with stock trials uses `stock-separated-mean-bounds/1`. For each arm, the rule averages the lower endpoints and the upper endpoints separately to bound the mean remaining volume. The primary metric sets the direction, not which endpoint can win. For lower-is-better, the candidate's mean upper bound must be strictly below the baseline's mean lower bound; for higher-is-better, the candidate's mean lower bound must be strictly above the baseline's mean upper bound. Overlapping or touching ranges are inconclusive. Separation in the wrong direction does not support the candidate. The gap in the right direction, as a percentage of the compared baseline endpoint, must meet the declared threshold. A zero baseline endpoint cannot form a percentage.
+
+The same minimum trial count, failed-trial rule and limits on declared metrics still apply. The verdict compares exact binary endpoint values against the exact decimal threshold. Published mean bounds round outward. This rule does not test trial-to-trial noise: different deterministic inputs need not be independent. A supported candidate can still promote a practice labelled simulated.
+
+Start from this [synthetic stock input](../crates/harness-cli/tests/fixtures/stock-trial.json). Declare the machine, tool (including inward and outward cutter radial tolerances), work offset and grid divisions. A `box` blank uses inner and outer `[min, max]` pairs. A `round_bar` uses `origin_mm`, `axis`, and inner and outer objects with `min_axial_mm`, `max_axial_mm` and `radius_mm`. For a `stationary` cut provide `joints`; for a `sweep` provide `start`, `end` and `subdivisions`. Each joint pose has `linear_mm` in machine linear-axis order and `rotary_deg` in rotary profile order. The input file is bounded to 128 KiB and 256 cuts; grid cells × summed passes × cutter profile segments cannot exceed 16,777,216. One stationary cut or one sweep subdivision is one pass. The [stock model's own limits](15-multi-axis-engine.md#step-2-stock-proof) also apply.
+
+The first recorded stock trial fixes the blank, grid, machine profile, work offset, and radial and measured-gauge tolerances for every stock trial in the experiment. All sweeps must use the same subdivision count, including sweeps within one trial. Paths and physical tool definitions can vary. An identical parsed input on the same arm is refused before any write, even after reopening the hub. A simulated verdict cannot mix completed built-in stock trials and externally supplied simulated trials.
+
+The hub stores a versioned JSON report with the inputs, experiment and arm, initial and final volume bounds, and the trial measurements. The trial links to the report by hash and records the setup and input hashes. Evidence storage and trial recording are separate hub commands. If storage is interrupted, run `lsh verify` first: an evidence artifact without a trial can be reused on retry, but an already recorded input does not append another trial. Use one writer per tenant until tenant locking is available.
+
+These bounds depend on the supplied envelopes, tool and discretisation. The command does not verify the declared arm or conditions against the input, check travel or collisions, model controller interpolation or establish that a cut is safe. A separated range is evidence within the stock model, not proof of actual stock volume or performance on a machine.
+
 ## What is and is not proven
 
 | Proven by tests | Not proven |
@@ -126,13 +150,14 @@ An experiment specification:
 | Simulated trials do not count towards a measured experiment | That the condition keys people choose will match between experiments and planners |
 | Bad experiments and trials are refused and change nothing | Behaviour under concurrent writers |
 | The whole record replays from the log, stays inside its tenant, and an edited measurement is detected | |
+| Synthetic joint cuts give the expected bounds; the hub stores and replays their simulated evidence | Controller behavior, clearance, and agreement with measured cuts |
 
 ## Not built yet
 
 | Piece | Depends on |
 |---|---|
 | An agent-side runner that designs and drives experiments | The Python agent runtime |
-| Trials produced by the stock model and verifier | Multi-axis engine steps 2 and later |
+| Trials produced by the collision and limit verifier | Multi-axis engine step 3 |
 | Research commands over MCP and HTTP | The customer agent surface of phase 2 |
 | Measured trials from machine and inspection records | Phases 5 and 7 |
 | Planners that consult practices | Phase 4 |

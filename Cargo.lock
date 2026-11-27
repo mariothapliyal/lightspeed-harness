@@ -206,6 +206,7 @@ dependencies = [
 name = "harness-core"
 version = "0.1.0"
 dependencies = [
+ "harness-kinematics",
  "num-bigint",
  "num-rational",
  "num-traits",

@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::machine::{
@@ -15,7 +16,8 @@ const ANGLE_EPS_DEG: f64 = 1e-9;
 const MAX_CANDIDATES: usize = 100_000;
 const ROUNDOFF: f64 = 8.0 * f64::EPSILON;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct JointPose {
     pub linear_mm: [f64; 3],
     /// Angles in machine profile order, including complete turns.
