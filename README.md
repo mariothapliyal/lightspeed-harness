@@ -82,8 +82,9 @@ The design rests on a review of 18 public code bases read at pinned commits, the
 | `lsh` | Command-line client for the hub, including `lsh research` |
 | Measurement readers | Read a measurement or simulation report (CSV or JSON) into named values with units; refuse a missing unit, a non-number or an undeclared kind. Not yet called by the hub |
 | Multi-axis stock model | Tracks definite and possible material in box and round blanks, including undercuts and joint-linear rotary sweeps |
+| Experiment design | Expands a parameter grid (for example stepover x feed) into a bounded, repeatable list of experiment arms. Not yet called by the hub |
 
-The code is Rust, in `crates/harness-core`, `crates/harness-cli`, `crates/harness-kinematics` and [`crates/harness-measurements`](crates/harness-measurements/README.md).
+The code is Rust, in `crates/harness-core`, `crates/harness-cli`, `crates/harness-kinematics`, [`crates/harness-measurements`](crates/harness-measurements/README.md) and `crates/harness-experiment-design`.
 
 ```sh
 cargo build
