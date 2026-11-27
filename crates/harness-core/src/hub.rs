@@ -90,6 +90,10 @@ pub enum Command {
         role: String,
         cross_check: Option<String>,
     },
+    /// Reads a revision's latest recorded geometry inspection.
+    SummarizeGeometry {
+        revision: Digest,
+    },
     /// Draws the revision's `role` file as SVG, for display only.
     RenderGeometry {
         revision: Digest,
@@ -539,6 +543,9 @@ impl Hub {
                 role,
                 cross_check,
             } => self.plan_inspect(context, state, revision, role, cross_check)?,
+            Command::SummarizeGeometry { revision } => {
+                self.plan_geometry_summary(context, state, revision)?
+            }
             Command::RenderGeometry { revision, role } => {
                 let worker = self.worker()?;
                 let (input_digest, media_type, unit, bytes) =
@@ -836,6 +843,40 @@ impl Hub {
         plan.kinds
             .push(EventKind::EvidenceRecorded { evidence, content });
         Ok(plan)
+    }
+
+    fn plan_geometry_summary(
+        &self,
+        context: &Context,
+        state: &TenantState,
+        revision: Digest,
+    ) -> Result<Plan> {
+        if !state.revisions.contains_key(&revision) {
+            return Err(Error::not_found("revision", &revision));
+        }
+        let Some(inspection) = state.latest_check(&revision, INSPECT_CHECK) else {
+            return Ok(Plan::new(ToolResult::refusal(
+                format!("Revision {revision} has no geometry inspection."),
+                "Run geometry.inspect for the revision first.",
+            )));
+        };
+        let report: InspectionReport =
+            serde_json::from_slice(&self.artifacts.get(&context.tenant, &inspection.report)?)?;
+        let mut result = ToolResult::success(format!(
+            "Latest geometry inspection of revision {revision}."
+        ))
+        .artifact(inspection.report.clone())
+        .meta("revision", revision.as_str())
+        .meta("evidence", inspection.id()?.as_str())
+        .meta("passed", inspection.passed)
+        .meta(
+            "measurements",
+            serde_json::to_value(&report.primary.measurements)?,
+        )
+        .meta("features", serde_json::to_value(&report.primary.features)?)
+        .meta("report", serde_json::to_value(report)?);
+        result.findings.clone_from(&inspection.findings);
+        Ok(Plan::new(result))
     }
 
     fn plan_requirements(
