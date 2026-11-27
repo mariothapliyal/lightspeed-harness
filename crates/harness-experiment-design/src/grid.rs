@@ -46,6 +46,38 @@ impl From<String> for Level {
     }
 }
 
+/// `(first * far + last * near) / (far + near)` for whole, non-negative `far`
+/// and `near` of at most [`HARD_ARM_LIMIT`], rounded once at the end.
+///
+/// The sum is carried in two doubles (value and rounding error), so a level
+/// that is exactly representable comes out exact: both ends, a zero crossing,
+/// and levels one bit apart.
+fn interpolate(first: f64, last: f64, far: f64, near: f64) -> f64 {
+    // Ends near the top of the range are scaled down by a power of two, which
+    // is exact, so that multiplying by a step count cannot overflow.
+    const SHRINK: f64 = 1.0 / 16384.0;
+    let scale = if first.abs().max(last.abs()) > 1e300 {
+        SHRINK
+    } else {
+        1.0
+    };
+    let (first, last) = (first * scale, last * scale);
+
+    let (a, b) = (first * far, last * near);
+    let (a_err, b_err) = (first.mul_add(far, -a), last.mul_add(near, -b));
+    let sum = a + b;
+    let b_part = sum - a;
+    let sum_err = (a - (sum - b_part)) + (b - b_part);
+    let low = sum_err + a_err + b_err;
+    let high = sum + low;
+    let low = low - (high - sum);
+
+    let steps = far + near;
+    let quotient = high / steps;
+    let remainder = (-quotient).mul_add(steps, high) + low;
+    (quotient + remainder / steps) / scale + 0.0
+}
+
 /// A named parameter and the levels to try. The first level is the baseline.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Factor {
@@ -84,36 +116,8 @@ impl Factor {
         if !valid {
             return Err(DesignError::InvalidRange { factor: name });
         }
-        let steps = (count - 1) as f64;
-        let span = last - first;
-        // Each level is measured from its nearer end and the middle one is the
-        // mean of the ends, so exactly spaced levels stay exact and a sweep
-        // that is symmetric about zero contains zero.
-        let from_end = |end: f64, sign: f64, k: f64| {
-            // Multiplying before dividing keeps whole steps exact.
-            let offset = span * k / steps;
-            if offset.is_finite() {
-                end + sign * offset
-            } else {
-                end + sign * (span * (k / steps))
-            }
-        };
         let values: Vec<f64> = (0..count)
-            .map(|i| {
-                let (near, far) = (i as f64, (count - 1 - i) as f64);
-                if !span.is_finite() {
-                    // The span of two finite ends overflowed: weigh the ends instead.
-                    first * (far / steps) + last * (near / steps)
-                } else if near < far {
-                    from_end(first, 1.0, near)
-                } else if near > far {
-                    from_end(last, -1.0, far)
-                } else if (first + last).is_finite() {
-                    (first + last) / 2.0
-                } else {
-                    first / 2.0 + last / 2.0
-                }
-            })
+            .map(|i| interpolate(first, last, (count - 1 - i) as f64, i as f64))
             .collect();
         let rising = first < last;
         let ordered = values

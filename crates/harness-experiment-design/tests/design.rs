@@ -238,6 +238,20 @@ fn linspace_keeps_exactly_spaced_levels_exact() {
     assert_eq!(tenths.levels[3], Level::Number(0.3));
     assert_eq!(tenths.levels[7], Level::Number(0.7));
 
+    // Zero is a level whenever the ends put it exactly on a step.
+    let through_zero = Factor::linspace("x", -1.08, 0.81, 8).unwrap();
+    assert_eq!(through_zero.levels[4], Level::Number(0.0));
+    let quarters = Factor::linspace("x", -0.75, 0.5, 6).unwrap();
+    assert_eq!(
+        bits(quarters)
+            .into_iter()
+            .map(f64::from_bits)
+            .collect::<Vec<_>>(),
+        [-0.75, -0.5, -0.25, 0.0, 0.25, 0.5]
+    );
+    let top = Factor::linspace("x", f64::MAX / 2.0, f64::MAX, 3).unwrap();
+    assert_eq!(top.levels[1], Level::Number(f64::MAX * 0.75));
+
     // A sweep symmetric about zero contains zero and mirrors itself.
     for count in [3, 5, 7, 9, 101] {
         let sweep = Factor::linspace("x", -1.9, 1.9, count).unwrap();
