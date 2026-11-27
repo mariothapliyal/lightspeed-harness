@@ -171,6 +171,7 @@ impl Hub {
                     media_type,
                     name,
                 };
+                TenantState::check_limits(&kind)?;
                 state.check(&kind)?;
                 self.artifacts.put(&context.tenant, &bytes)?;
                 let result = ToolResult::success(format!(
@@ -206,6 +207,7 @@ impl Hub {
                 (EventKind::RevisionCreated { revision, content }, result)
             }
         };
+        TenantState::check_limits(&kind)?;
         state.check(&kind)?;
         if let EventKind::RevisionCreated { content, .. } = &kind {
             // A revision may only name files that can still be read intact.

@@ -56,6 +56,40 @@ impl TenantState {
         Ok(state)
     }
 
+    /// Checks admission size limits for new commands. Kept separate from
+    /// [`Self::check`] so historical events recorded before these limits exist
+    /// still replay cleanly.
+    pub fn check_limits(kind: &EventKind) -> Result<()> {
+        match kind {
+            EventKind::PartCreated { name, .. } => {
+                check_field_len("part name", name)?;
+            }
+            EventKind::ArtifactAdded {
+                media_type, name, ..
+            } => {
+                check_field_len("media type", media_type)?;
+                if let Some(name) = name {
+                    check_field_len("artifact name", name)?;
+                }
+            }
+            EventKind::RevisionCreated { content, .. } => {
+                if content.artifacts.len() > MAX_REVISION_ARTIFACTS {
+                    return Err(Error::invalid(
+                        "revision",
+                        format!("names more than {MAX_REVISION_ARTIFACTS} artifacts"),
+                    ));
+                }
+                for role in content.artifacts.keys() {
+                    check_field_len("artifact role", role)?;
+                }
+                if let Some(material) = &content.material {
+                    check_field_len("material", material)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Checks that `kind` is allowed in this state. Used before an event is
     /// written and again when it is replayed, so both follow the same rules.
     pub fn check(&self, kind: &EventKind) -> Result<()> {
@@ -64,7 +98,6 @@ impl TenantState {
                 if name.trim().is_empty() {
                     return Err(Error::invalid("part name", "it is empty"));
                 }
-                check_field_len("part name", name)?;
                 if self.parts.contains_key(part) {
                     return Err(Error::invalid(
                         "part id",
@@ -75,15 +108,10 @@ impl TenantState {
             EventKind::ArtifactAdded {
                 artifact,
                 media_type,
-                name,
                 ..
             } => {
                 if media_type.trim().is_empty() {
                     return Err(Error::invalid("media type", "it is empty"));
-                }
-                check_field_len("media type", media_type)?;
-                if let Some(name) = name {
-                    check_field_len("artifact name", name)?;
                 }
                 if self.artifacts.contains_key(artifact) {
                     return Err(Error::invalid(
@@ -119,17 +147,10 @@ impl TenantState {
         if content.artifacts.is_empty() {
             return Err(Error::invalid("revision", "it names no artifacts"));
         }
-        if content.artifacts.len() > MAX_REVISION_ARTIFACTS {
-            return Err(Error::invalid(
-                "revision",
-                format!("names more than {MAX_REVISION_ARTIFACTS} artifacts"),
-            ));
-        }
         for (role, artifact) in &content.artifacts {
             if role.trim().is_empty() {
                 return Err(Error::invalid("revision", "an artifact role is empty"));
             }
-            check_field_len("artifact role", role)?;
             if !self.artifacts.contains_key(artifact) {
                 return Err(Error::not_found("artifact", artifact));
             }
@@ -141,7 +162,6 @@ impl TenantState {
             if material.trim().is_empty() {
                 return Err(Error::invalid("material", "it is empty"));
             }
-            check_field_len("material", material)?;
         }
         match (&content.parent, part.revisions.is_empty()) {
             (None, true) => Ok(()),

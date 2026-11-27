@@ -343,3 +343,26 @@ fn oversized_metadata_fields_and_artifact_counts_are_refused() {
     }
     assert_eq!(hub_instance.state(&ctx.tenant).unwrap(), before);
 }
+
+#[test]
+fn historical_events_exceeding_new_metadata_limits_still_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context("acme");
+    let log = harness_core::event::FsEventLog::new(dir.path());
+    let long_name = "x".repeat(harness_core::state::MAX_FIELD_LEN + 32);
+    log.append(
+        &ctx.tenant,
+        &ctx.actor,
+        1,
+        harness_core::event::EventKind::PartCreated {
+            part: part("legacy"),
+            name: long_name.clone(),
+        },
+    )
+    .unwrap();
+
+    let hub_instance = hub(dir.path());
+    let state = hub_instance.verify(&ctx.tenant).unwrap();
+    assert_eq!(state.parts[&part("legacy")].name, long_name);
+    assert!(create_part(&hub_instance, &ctx, "new-part").ok);
+}
