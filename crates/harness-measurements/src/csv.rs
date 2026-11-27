@@ -14,8 +14,10 @@ fn error(line: usize, reason: impl Into<String>) -> ReadError {
     }
 }
 
-/// Splits RFC 4180 text into records. Blank lines are skipped. A line that
-/// starts with `#` is a comment; `# kind: simulated` declares the kind.
+/// Splits RFC 4180 text into records. Blank lines are skipped. Before the
+/// header row a line that starts with `#` is a comment; `# kind: simulated`
+/// declares the kind. After the header such a line is refused, because
+/// skipping it could drop a reading whose name starts with `#`.
 fn records(text: &str) -> Result<(Vec<Record>, Option<MetricKind>), ReadError> {
     let mut records = Vec::new();
     let mut kind = None;
@@ -24,6 +26,13 @@ fn records(text: &str) -> Result<(Vec<Record>, Option<MetricKind>), ReadError> {
     while chars.peek().is_some() {
         let start = line;
         if chars.peek() == Some(&'#') {
+            if !records.is_empty() {
+                return Err(error(
+                    line,
+                    "line starts with `#` after the header row: comments go above the header, \
+                     and a name that starts with `#` must be quoted",
+                ));
+            }
             let mut comment = String::new();
             for c in chars.by_ref() {
                 if c == '\n' {
