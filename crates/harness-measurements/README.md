@@ -49,6 +49,8 @@ A reader returns an error, never a guessed value, when:
 - the same metric and sample appear twice;
 - neither the file nor the caller says whether it is measured or simulated, or they disagree, or one file holds both;
 - a CSV row has a different number of fields from the header, or its quoting is broken;
+- a long-form CSV has two `name`/`metric`, `value`, `unit`, `sample` or `kind` columns, or a JSON object repeats a key;
+- a CSV line ends in a carriage return without a line feed;
 - the file has no metrics, or the extension is not `.csv` or `.json`.
 
 ## Units
