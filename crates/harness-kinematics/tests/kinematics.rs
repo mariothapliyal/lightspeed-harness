@@ -776,6 +776,49 @@ fn qa_continuous_winding_precision_near_a_large_reference() {
     }
 }
 
+#[test]
+fn qa_continuous_rounded_winding_falls_back_at_linear_limit() {
+    let mut profile = qa_profile(&[Side::Head]);
+    profile.rotary[0].direction = X;
+    profile.rotary[0].kind = RotaryKind::Continuous;
+    profile.rotary[0].travel_deg = travel(-437.0, 443.0);
+    profile.spindle_nose_mm = Vec3(4.0, 5.0, 233.0);
+    let tool = continuous_qa_tool();
+    let start = JointPose {
+        linear_mm: [0.0, -60.0, 0.0],
+        rotary_deg: vec![0.37],
+    };
+    let near = JointPose {
+        rotary_deg: vec![11_520_000.3],
+        ..start.clone()
+    };
+    let machine = Machine::new(profile.clone()).unwrap();
+    let target = machine.forward(&start, &tool, &IDENTITY).unwrap();
+    let principal = machine
+        .inverse(target, &tool, &IDENTITY, InverseOptions::default())
+        .unwrap();
+    assert_eq!(principal.solutions[0].pose, start);
+    let options = InverseOptions {
+        near: Some(&near),
+        ..InverseOptions::default()
+    };
+    profile.linear[1].travel_mm.min = -60.01;
+    let wider = Machine::new(profile).unwrap();
+    let rounded = wider.inverse(target, &tool, &IDENTITY, options).unwrap();
+    assert_eq!(rounded.solutions[0].pose.rotary_deg, [11_520_000.37]);
+    assert!(rounded.solutions[0].pose.linear_mm[1] < -60.0);
+
+    let ik = machine.inverse(target, &tool, &IDENTITY, options).unwrap();
+    assert!(!ik.solutions.is_empty(), "{ik:?}");
+    assert_eq!(ik.solutions.len(), 1);
+    let pose = &ik.solutions[0].pose;
+    assert!(pose.linear_mm[1] >= -60.0);
+    assert!(pose.rotary_deg[0] < 11_520_000.37);
+    let actual = machine.forward(pose, &tool, &IDENTITY).unwrap();
+    assert!((actual.tip_mm - target.tip_mm).norm() <= options.tip_tolerance_mm);
+    assert!((actual.axis - target.axis).norm() <= options.axis_tolerance);
+}
+
 fn continuous_qa_tool() -> ToolAssembly {
     ToolAssembly::new(
         20.0,
@@ -814,7 +857,10 @@ fn continuous_rotary_round_trips_across_layouts_and_linear_boundaries() {
             let machine = Machine::new(profile).unwrap();
             let angles = |i: usize| match machine.profile().rotary.get(i) {
                 Some(rotary) if rotary.kind == RotaryKind::Continuous => vec![
+                    -36_000_000_000.37,
                     -1_800_030.0,
+                    -1_000_000.37,
+                    -1_000.37,
                     -720.5,
                     -180.0,
                     -73.0,
@@ -822,7 +868,10 @@ fn continuous_rotary_round_trips_across_layouts_and_linear_boundaries() {
                     137.0,
                     180.0,
                     720.5,
+                    1_000.37,
+                    1_000_000.37,
                     1_800_030.0,
+                    36_000_000_000.37,
                 ],
                 Some(_) => vec![-123.0, -19.0, 20.0, 132.0],
                 None => vec![0.0],
@@ -870,7 +919,15 @@ fn continuous_rotary_round_trips_across_layouts_and_linear_boundaries() {
             };
             for a in angles(0) {
                 for b in angles(1) {
-                    for linear_mm in [[-60.0; 3], [60.0; 3], [2.0, -3.0, 5.0]] {
+                    let center = [2.0, -3.0, 5.0];
+                    let faces = (0..3).flat_map(|axis| {
+                        [-60.0, 60.0].map(move |limit| {
+                            let mut point = center;
+                            point[axis] = limit;
+                            point
+                        })
+                    });
+                    for linear_mm in [[-60.0; 3], [60.0; 3], center].into_iter().chain(faces) {
                         verify(
                             &JointPose {
                                 linear_mm,

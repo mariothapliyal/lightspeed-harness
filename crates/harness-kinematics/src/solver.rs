@@ -784,9 +784,11 @@ fn no_larger_step(a: &Solution, b: &Solution, near: &JointPose) -> bool {
 }
 
 fn principal_angle(degrees: f64) -> f64 {
-    let wrapped = degrees.rem_euclid(360.0);
+    let wrapped = degrees % 360.0;
     if wrapped > 180.0 {
         wrapped - 360.0
+    } else if wrapped <= -180.0 {
+        wrapped + 360.0
     } else {
         wrapped
     }
@@ -805,7 +807,9 @@ fn continuous_windings(root: f64, reference: f64) -> Vec<Winding> {
     let mut best_error = phase_error(wound);
     let exponent = |angle: f64| angle.to_bits() & f64::INFINITY.to_bits();
     let mut band_start = f64::from_bits(exponent(wound));
-    while best_error > ANGLE_EPS_DEG {
+    // A nonzero phase error can move the control point past a linear
+    // limit even when the orientation is within tolerance.
+    while best_error > 0.0 && band_start > 360.0 {
         let magnitude = wound.abs();
         if magnitude.next_up() - magnitude >= 8.0 {
             // At coarse spacings (powers of two >= 8°), 45 adjacent
@@ -828,11 +832,7 @@ fn continuous_windings(root: f64, reference: f64) -> Vec<Winding> {
                 }
             }
         }
-        if best_error <= ANGLE_EPS_DEG {
-            break;
-        }
-        if band_start <= 360.0 {
-            positions.push(Winding::fixed(root));
+        if best_error == 0.0 {
             break;
         }
         // Finer float grids can represent phases lost to rounding in the
@@ -850,6 +850,9 @@ fn continuous_windings(root: f64, reference: f64) -> Vec<Winding> {
             positions.push(Winding::fixed(wound));
             best_error = error;
         }
+    }
+    if !positions.iter().any(|winding| winding.degrees == root) {
+        positions.push(Winding::fixed(root));
     }
     positions.sort_by(|a, b| distance(a.degrees).total_cmp(&distance(b.degrees)));
     positions
