@@ -375,11 +375,19 @@ impl Hub {
         let customer_slot = self.slot(&context.tenant)?;
         let shop_slot = self.slot(shop)?;
         for _ in 0..2 {
-            let shop_snapshot = self.state(shop)?;
+            let shop_snapshot = {
+                let mut cached = Self::lock(&shop_slot)?;
+                self.loaded(&mut cached, shop)?.clone()
+            };
             let (base_seq, plan) = {
                 let mut cached = Self::lock(&customer_slot)?;
                 let state = self.loaded(&mut cached, &context.tenant)?;
-                let plan = self.plan(context, state, Some((shop, &shop_snapshot)), command.clone())?;
+                let plan = self.plan(
+                    context,
+                    state,
+                    Some((shop, &shop_snapshot)),
+                    command.clone(),
+                )?;
                 (state.seq, plan)
             };
             if !plan.result.ok {
