@@ -1,7 +1,7 @@
 ---
 title: "Harness: customer agents"
 status: Current
-last_updated_utc: "2026-11-27T05:16:09Z"
+last_updated_utc: "2026-11-27T05:24:34Z"
 ---
 
 # Customer agents
@@ -42,7 +42,7 @@ The quoting engine has a customer-facing surface in `panacea/portal/`: an MCP se
 | A2A | Agent-to-agent negotiation | Not built |
 | Web UI | People | Not built |
 
-The two built transports share a customer-only tool registry. Both were run in the workspace tests ([MCP](../crates/harness-gateway/tests/exit_proof.rs) and [HTTP](../crates/harness-gateway/tests/http.rs)). HTTP takes a startup credentials file mapping each token to an identity, for example `{"<token>":{"tenant":"buyer","actor":"agent"}}`. A missing or unknown token returns HTTP 401; the token, not tool arguments, selects the tenant and actor. HTTP defaults to loopback and has no built-in TLS. Do not run concurrent writer processes against the same data directory.
+The two built transports share a customer-only tool registry. Both were run in the workspace tests ([MCP](../crates/harness-gateway/tests/exit_proof.rs) and [HTTP](../crates/harness-gateway/tests/http.rs)). HTTP takes a startup credentials file mapping each token to an identity, for example `{"<token>":{"tenant":"buyer","actor":"agent"}}`. A missing or unknown token returns HTTP 401; the token, not tool arguments, selects the tenant and actor. Tool request bodies larger than the `--max-body-bytes` startup limit (16 MiB by default) return HTTP 413. HTTP defaults to loopback and has no built-in TLS. Do not run concurrent writer processes against the same data directory.
 
 ## What a customer agent can do
 
@@ -78,7 +78,7 @@ Staff in the shop tenant declare JSON with `lsh declare-machine-profile` and `ls
 
 DFM requires a passing inspection of the feature-bearing model, not just an STL mesh. It checks the inspected X/Y/Z bounding box plus twice the stock allowance on each axis against travel, the revision material against the profile, and each detected hole against tool diameter and reach. Blind holes and stepped coaxial bores need full reach; other through holes assume access from both ends and use half their depth. Without a price book, travel is checked against the bare bounding box. The report identifies blocking features and the profiles that pass; it does not verify workholding or toolpaths. The evidence is tied to the inspection and shop declaration hashes. Options can estimate cost and time from hypothetical changes, but do not edit CAD or guarantee feasibility.
 
-A quote requires the part's latest revision, current passing requirements and DFM checks, no open questions, and a positive quantity consistent with any confirmed quantity requirement. The hub compares capable profiles and uses the lowest total ex GST. Pricing uses integer NZD cents:
+A quote requires the part's latest revision, current passing requirements and DFM checks, no open questions, and a positive quantity consistent with any confirmed quantity requirement. The hub excludes capable profiles without hourly rates and uses the lowest total ex GST among the rest. A machine-switch option estimates the price on the named profile, if it has a rate. Pricing uses integer NZD cents:
 
 - **Stock volume** is the product of the three bounding-box dimensions with twice the declared allowance added to each. **Material per part** is stock volume in m³ × density in kg/m³ × cents/kg.
 - **Machining minutes per part** = (stock volume − measured part volume) in mm³ ÷ removal rate + hole count × per-hole minutes. **Machining per part** is those minutes × cents/hour ÷ 60.
