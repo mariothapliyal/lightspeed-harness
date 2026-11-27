@@ -8,7 +8,7 @@ last_updated_utc: "2026-11-27"
 
 The harness includes its own machining engine covering 3-axis, 4-axis, 3+2 (positional 5-axis) and full simultaneous 5-axis. This is in scope from the start, by Mario's decision. It is built in-house.
 
-Step 1 is built in `crates/harness-kinematics`. It has not been checked against a real controller. The remaining steps are design only.
+Steps 1 and 2 are built in `crates/harness-kinematics`. They have not been checked against a real controller. Steps 3 onward are design only.
 
 ## Why build it
 
@@ -104,6 +104,14 @@ Inverse solving reports near-pole orientations, uses travel margins and supports
 
 Path deviation and tool-centre-point behavior between poses remain for the step 3 verifier and step 8. Cutting-force torque needs a cutting model in steps 4–5. Non-round machine bodies are for step 3 collision checking; controller rollover and posting behavior are for the step 4 post.
 
+### Step 2: stock proof
+
+The stock starts as a declared rectangular blank on a 3-D Cartesian grid in part coordinates. After subtracting the revolved cutter, cells are certain, possible only, or empty. A cell is removed from the upper bound only when a sampled pose covers it, and is retained in the lower bound only when the cutter can be ruled out across the move. Boundary cells can remain uncertain, even after repeated passes. The shank, holder and spindle nose do not remove stock; collision checking is step 3.
+
+The model accepts individual tool poses and explicitly modelled sweeps with linear tip and normalized linear axis interpolation. It does not infer the controller's motion between joint positions. Finer cells and more sweep subdivisions can tighten bounds at additional cost.
+
+`cargo test -p harness-kinematics --test stock -- --nocapture` shows volume bounds for a lateral blind bore, a tilted tapered cut and a translated sweep. The tests bracket the hand-calculated volumes with a second method (section integration) and require the stock bounds to contain those results within fixed gap limits. The blind-bore test also checks that stock remains directly above the removed material.
+
 ## ToolDance X1 4-axis kit
 
 Mario shared the updated figures from a screenshot of ToolDance's X1 FAQ Part 7 post, under "The Upgraded 4-Axis Module". The figures have not been independently verified. Work sizes are diameter x length.
@@ -142,5 +150,5 @@ Public coverage: [GizmoCrowd](https://www.gizmocrowd.com/post/tooldance-x1-revie
 ## What is not known yet
 
 - The ToolDance X1's G-code dialect, tool-centre-point behaviour in G-code, and tilted-work-plane support; the 5-axis kit's axis names, trunnion design, pivot values and rotary limits.
-- Which stock representation gives enough accuracy at acceptable speed. This needs a measured comparison.
+- Whether this stock representation gives enough accuracy at acceptable speed on larger jobs. This needs a measured comparison.
 - How long each step takes. No estimate is given here.
