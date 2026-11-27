@@ -267,8 +267,11 @@ impl Stock {
         }
     }
 
-    /// Subtract only the cutter, at a single part-frame tool control-point pose.
-    /// The input stock is unchanged.
+    /// Subtract only the cutter at an exact, caller-supplied tool control-point
+    /// pose in the part frame. The input stock is unchanged.
+    ///
+    /// For a solver-derived pose, use [`Self::cut_at_joints`] instead.
+    /// [`Machine::forward`] returns a rounded pose without its error bounds.
     pub fn cut_at(&self, tool: &ToolAssembly, pose: ToolPose) -> Result<Self, StockError> {
         tool.place(pose.tip_mm, pose.axis)?;
         let mut next = self.clone();
@@ -276,6 +279,19 @@ impl Stock {
         let placement = Placement::from_control_point(vector(pose.tip_mm), vector(pose.axis), tool);
         next.subtract(&cutter, placement, placement, placement);
         Ok(next)
+    }
+
+    /// Subtract only the cutter at one machine joint pose, in the work offset's
+    /// part frame. Uses the same outward-rounded kinematics as [`Self::cut_sweep`]
+    /// to enclose the physical tip and tool axis. The input stock is unchanged.
+    pub fn cut_at_joints(
+        &self,
+        machine: &Machine,
+        tool: &ToolAssembly,
+        work_offset: &WorkOffset,
+        joints: &JointPose,
+    ) -> Result<Self, StockError> {
+        self.cut_sweep(machine, tool, work_offset, joints, joints, 1)
     }
 
     /// Subtract a sweep with linear interpolation of all machine joints,

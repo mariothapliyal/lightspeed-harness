@@ -325,7 +325,10 @@ fn ball_tool_stock_cuts_use_the_physical_tip_not_the_control_point() {
     assert_eq!(control.axis, Vec3(0.0, 1.0, 0.0));
     let stock = Stock::new(Vec3(-0.03, 0.1, -0.03), Vec3(0.03, 0.15, 0.03), [1; 3]).unwrap();
     assert_eq!(
-        stock.cut_at(&tool, control).unwrap().material_at([0; 3]),
+        stock
+            .cut_at_joints(&machine, &tool, &offset, &joint(0.0))
+            .unwrap()
+            .material_at([0; 3]),
         Some(Material::Empty),
         "single cut at the true tip"
     );
@@ -366,6 +369,55 @@ fn sweep_does_not_erase_stock_below_the_tip_when_control_gauge_rounds() {
         .cut_sweep(&machine, &tool, &IDENTITY, &joint(-0.1), &joint(0.1), 1)
         .unwrap();
     assert_ne!(result.material_at([0; 3]), Some(Material::Empty));
+}
+
+#[test]
+fn solver_derived_single_cut_must_not_remove_stock_below_exact_physical_tip() {
+    let d = f64::EPSILON / 4.0;
+    let tip_tool = tool(1.0, 0.5, 0.5);
+    let tool = tip_tool
+        .clone()
+        .with_settings(ToolSettings {
+            control_point: ControlPoint::OnAxis { z_mm: d },
+            ..ToolSettings::default()
+        })
+        .unwrap();
+    let zero = Vec3(0.0, 0.0, 0.0);
+    let machine = machine_at(zero, &tool, vec![]);
+    let joint = JointPose {
+        linear_mm: [0.0; 3],
+        rotary_deg: vec![],
+    };
+    let stock = Stock::new(
+        Vec3(-0.05, -0.05, -0.75 * d),
+        Vec3(0.05, 0.05, -0.25 * d),
+        [1; 3],
+    )
+    .unwrap();
+    let physical = pose(zero, Vec3(0.0, 0.0, 1.0));
+    let tcp = machine.forward(&joint, &tool, &IDENTITY).unwrap();
+    assert_eq!(tcp, physical);
+    assert_eq!(
+        stock
+            .cut_at(&tip_tool, physical)
+            .unwrap()
+            .material_at([0; 3]),
+        Some(Material::Certain)
+    );
+    assert_eq!(
+        stock
+            .cut_sweep(&machine, &tool, &IDENTITY, &joint, &joint, 1)
+            .unwrap()
+            .material_at([0; 3]),
+        Some(Material::Possible)
+    );
+    assert_ne!(
+        stock
+            .cut_at_joints(&machine, &tool, &IDENTITY, &joint)
+            .unwrap()
+            .material_at([0; 3]),
+        Some(Material::Empty)
+    );
 }
 
 #[test]
@@ -420,17 +472,13 @@ fn tilted_taper_matches_frustum_volume_without_subtracting_the_shank() {
         pole_cone_deg: None,
     })
     .unwrap();
-    let solved = machine
-        .forward(
-            &JointPose {
-                linear_mm: [0.0; 3],
-                rotary_deg: vec![45.0],
-            },
-            &tool,
-            &IDENTITY,
-        )
+    let joints = JointPose {
+        linear_mm: [0.0; 3],
+        rotary_deg: vec![45.0],
+    };
+    let stock = blank(96)
+        .cut_at_joints(&machine, &tool, &IDENTITY, &joints)
         .unwrap();
-    let stock = blank(96).cut_at(&tool, solved).unwrap();
     assert_eq!(stock.material_at([39, 48, 39]), Some(Material::Empty));
     assert_eq!(stock.material_at([56, 48, 56]), Some(Material::Certain));
     prove_volume(
@@ -510,12 +558,10 @@ fn rotating_cutter_cannot_miss_the_material_between_endpoints() {
         rotary_deg: vec![90.0],
     };
     let cell = [38, 16, 38];
-    let start_pose = machine.forward(&start, &tool, &IDENTITY).unwrap();
-    let end_pose = machine.forward(&end, &tool, &IDENTITY).unwrap();
     let endpoints = initial
-        .cut_at(&tool, start_pose)
+        .cut_at_joints(&machine, &tool, &IDENTITY, &start)
         .unwrap()
-        .cut_at(&tool, end_pose)
+        .cut_at_joints(&machine, &tool, &IDENTITY, &end)
         .unwrap();
     let coarse = initial
         .cut_sweep(&machine, &tool, &IDENTITY, &start, &end, 1)
@@ -527,7 +573,9 @@ fn rotating_cutter_cannot_miss_the_material_between_endpoints() {
     assert_eq!(coarse.material_at(cell), Some(Material::Possible));
     assert_eq!(fine.material_at(cell), Some(Material::Empty));
     assert_eq!(
-        fine.cut_at(&tool, start_pose).unwrap().material_at(cell),
+        fine.cut_at_joints(&machine, &tool, &IDENTITY, &start)
+            .unwrap()
+            .material_at(cell),
         Some(Material::Empty)
     );
 }
@@ -627,7 +675,7 @@ fn opposed_tool_axes_have_a_unique_joint_sweep() {
         rotary_deg: vec![180.0],
     };
     assert!(stock
-        .cut_at(&tool, machine.forward(&end, &tool, &IDENTITY).unwrap())
+        .cut_at_joints(&machine, &tool, &IDENTITY, &end)
         .is_ok());
     assert!(stock
         .cut_sweep(&machine, &tool, &IDENTITY, &start, &end, 2)
@@ -693,6 +741,10 @@ fn refuses_invalid_stock_and_motion() {
     };
     assert!(matches!(
         stock.cut_sweep(&machine, &tool, &IDENTITY, &start, &malformed, 4),
+        Err(StockError::Kinematics(_))
+    ));
+    assert!(matches!(
+        stock.cut_at_joints(&machine, &tool, &IDENTITY, &malformed),
         Err(StockError::Kinematics(_))
     ));
 }
