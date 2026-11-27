@@ -46,7 +46,7 @@ What `run` does in the cases that are not a clean pass:
 | The experiment is already concluded | The stored conclusion is returned and no trial is run |
 | The experiment exists with a different specification | The runner stops. A pass rule cannot be changed |
 | A candidate has more failed trials than the experiment tolerates | It gets no more trials. The hub will not support it |
-| An arm is still short when its attempts run out (default: twice the minimum) | The experiment is left open and the report says why. The runner does not close an experiment early, because a concluded experiment takes no more trials |
+| An arm is still short when its attempts run out (default: twice the minimum) | The experiment is left open and the report says why. Running again gives it no new attempts unless `max_attempts_per_arm` is raised. The runner does not close an experiment early, because a concluded experiment takes no more trials |
 | The trial source raises | The error passes through. Nothing is recorded for that trial |
 | The hub refuses a command | `Refused` is raised with the hub's summary and recovery hint |
 

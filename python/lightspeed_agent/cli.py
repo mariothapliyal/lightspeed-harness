@@ -66,7 +66,7 @@ def command_source(command: Sequence[str], work: Path, timeout_s: float):
         for key in ("failed", "note"):
             if told.get(key) is not None and not isinstance(told[key], str):
                 raise RunnerError(f"the trial command's {key} must be text or left out")
-        if not isinstance(told.get("measurements") or {}, dict):
+        if not isinstance(told.get("measurements", {}), dict):
             raise RunnerError("the trial command's measurements must be an object")
         try:
             evidence = [
