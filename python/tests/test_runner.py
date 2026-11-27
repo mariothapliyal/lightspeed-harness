@@ -106,6 +106,31 @@ class Runner(HubCase):
         self.assertEqual(len(self.trials()), 6)
         self.assertEqual(report.verdict("adaptive"), "supported")
 
+    def test_a_run_stopped_mid_round_finishes_that_round_first(self):
+        source = self.source(WIN)
+
+        def breaks_on_second(request):
+            if len(source.calls) == 1:
+                raise RuntimeError("simulator crashed")
+            return source(request)
+
+        with self.assertRaises(RuntimeError):
+            self.runner().run(breaks_on_second)
+        self.assertEqual([t["arm"] for t in self.trials()], ["offset"])
+
+        again = self.source(WIN)
+        self.runner().run(again)
+        self.assertEqual(
+            [c.arm for c in again.calls],
+            ["adaptive", "offset", "adaptive", "offset", "adaptive"],
+        )
+
+    def test_a_misspelled_bound_is_refused_by_the_hub_not_dropped(self):
+        limits = [{"metric": "roughness_ra_um", "min": 0.1, "maximum": 1.6}]
+        with self.assertRaises(Refused):
+            self.runner(limits=limits).open()
+        self.assertIsNone(self.hub.experiment("e1"))
+
     def test_a_concluded_experiment_is_reported_and_takes_no_more_trials(self):
         first = self.runner().run(self.source(WIN))
         source = self.source(WIN)

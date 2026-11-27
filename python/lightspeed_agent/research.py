@@ -98,8 +98,7 @@ def _with_defaults(spec: Mapping[str, Any]) -> dict[str, Any]:
     criterion = dict(filled.get("criterion", {}))
     criterion.setdefault("max_failed_trials", 0)
     criterion["limits"] = [
-        {"metric": limit.get("metric"), "min": limit.get("min"), "max": limit.get("max")}
-        for limit in criterion.get("limits", [])
+        {"min": None, "max": None, **limit} for limit in criterion.get("limits", [])
     ]
     filled["criterion"] = criterion
     return filled
@@ -245,6 +244,9 @@ class ExperimentRunner:
             ]
             if not due:
                 break
+            # An arm behind the others, after a run that stopped mid-round, catches up first.
+            fewest = min(progress[arm].attempts for arm in due)
+            due = [arm for arm in due if progress[arm].attempts == fewest]
             for arm in due:
                 request = TrialRequest(
                     experiment=self.experiment,
