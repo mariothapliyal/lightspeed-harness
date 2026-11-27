@@ -57,13 +57,16 @@ pub struct Event {
     pub digest: Digest,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Head {
     seq: u64,
     digest: Digest,
 }
 
 /// Stores each tenant's log as one JSON object per line in `<root>/<tenant>/events.jsonl`.
+///
+/// `<root>/<tenant>/events.head` records the newest entry, so a log that has
+/// lost entries from its end is detected too.
 pub struct FsEventLog {
     root: PathBuf,
     heads: Mutex<HashMap<TenantId, Head>>,
@@ -79,6 +82,53 @@ impl FsEventLog {
 
     fn path(&self, tenant: &TenantId) -> PathBuf {
         self.root.join(tenant.as_str()).join("events.jsonl")
+    }
+
+    fn head_path(&self, tenant: &TenantId) -> PathBuf {
+        self.root.join(tenant.as_str()).join("events.head")
+    }
+
+    fn write_head(&self, tenant: &TenantId, head: &Head) -> Result<()> {
+        let path = self.head_path(tenant);
+        let temp = path.with_extension("head.tmp");
+        let mut file = fs::File::create(&temp)?;
+        file.write_all(&serde_json::to_vec(head)?)?;
+        file.sync_all()?;
+        fs::rename(&temp, &path)?;
+        Ok(())
+    }
+
+    /// Checks that the log still reaches the newest entry that was recorded.
+    fn check_head(&self, tenant: &TenantId, events: &[Event]) -> Result<()> {
+        let text = match fs::read_to_string(self.head_path(tenant)) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        let damaged = |reason: String| Error::DamagedLog {
+            seq: events.len() as u64 + 1,
+            reason,
+        };
+        let head: Head = serde_json::from_str(&text).map_err(|error| {
+            damaged(format!(
+                "the record of the newest entry is unreadable: {error}"
+            ))
+        })?;
+        let found = head
+            .seq
+            .checked_sub(1)
+            .and_then(|index| events.get(index as usize));
+        match found {
+            Some(event) if event.digest == head.digest => Ok(()),
+            Some(_) => Err(damaged(format!(
+                "entry {} is not the one that was recorded",
+                head.seq
+            ))),
+            None => Err(damaged(format!(
+                "entries up to {} were recorded but are missing",
+                head.seq
+            ))),
+        }
     }
 
     /// Reads and verifies the whole log for a tenant.
@@ -119,6 +169,7 @@ impl FsEventLog {
             prev = event.digest.clone();
             events.push(event);
         }
+        self.check_head(tenant, &events)?;
         Ok(events)
     }
 
@@ -173,13 +224,12 @@ impl FsEventLog {
             heads.remove(tenant);
             return Err(error.into());
         }
-        heads.insert(
-            tenant.clone(),
-            Head {
-                seq: event.body.seq,
-                digest: event.digest.clone(),
-            },
-        );
+        let head = Head {
+            seq: event.body.seq,
+            digest: event.digest.clone(),
+        };
+        heads.insert(tenant.clone(), head.clone());
+        self.write_head(tenant, &head)?;
         Ok(event)
     }
 }
@@ -272,6 +322,20 @@ mod tests {
         let path = log.path(&tenant());
         let text = fs::read_to_string(&path).unwrap();
         fs::write(&path, text.trim_end()).unwrap();
+        assert!(matches!(
+            log.read(&tenant()),
+            Err(Error::DamagedLog { seq: 3, .. })
+        ));
+    }
+
+    #[test]
+    fn entries_lost_from_the_end_are_detected() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = log_with_three(dir.path());
+        rewrite(&log, |mut lines| {
+            lines.pop();
+            lines
+        });
         assert!(matches!(
             log.read(&tenant()),
             Err(Error::DamagedLog { seq: 3, .. })

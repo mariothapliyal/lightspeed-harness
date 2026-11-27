@@ -207,9 +207,17 @@ impl Hub {
             }
         };
         state.check(&kind)?;
-        let event = self
+        let appended = self
             .log
-            .append(&context.tenant, &context.actor, self.clock.now_ms(), kind)?;
+            .append(&context.tenant, &context.actor, self.clock.now_ms(), kind);
+        let event = match appended {
+            Ok(event) => event,
+            Err(error) => {
+                // The entry may or may not be on disk, so reload before the next command.
+                states.remove(&context.tenant);
+                return Err(error);
+            }
+        };
         state.apply(&event)?;
         Ok(result
             .meta("event_seq", event.body.seq)
