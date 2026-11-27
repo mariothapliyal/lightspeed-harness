@@ -208,6 +208,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness-cutting"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "harness-geometry"
 version = "0.1.0"
 dependencies = [
@@ -222,6 +231,16 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "harness-measurements"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
  "thiserror",
 ]
 

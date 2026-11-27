@@ -82,8 +82,9 @@ The design rests on a review of 18 public code bases read at pinned commits, the
 | Geometry worker | `crates/harness-geometry`: reads STEP and STL, checks the solid is closed, measures volume, area and box, finds holes and bosses with stable identifiers, draws SVG views |
 | Evidence | Each inspection and requirement check is recorded with its report, inputs, and the worker's name and version |
 | `lsh` | Command-line client for the hub |
+| Measurement readers | Read a measurement or simulation report (CSV or JSON) into named values with units; refuse a missing unit, a non-number or an undeclared kind. Not yet called by the hub |
 
-The code is Rust, in `crates/harness-core`, `crates/harness-geometry` and `crates/harness-cli`.
+The code is Rust, in `crates/harness-core`, `crates/harness-geometry`, `crates/harness-cli` and [`crates/harness-measurements`](crates/harness-measurements/README.md).
 
 ```sh
 cargo build

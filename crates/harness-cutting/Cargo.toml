@@ -1,0 +1,17 @@
+[package]
+name = "harness-cutting"
+description = "Feeds and speeds maths: surface speed, chip load, material removal rate and tool deflection"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+
+[dev-dependencies]
+serde_json = "1"
+
+[lints]
+workspace = true

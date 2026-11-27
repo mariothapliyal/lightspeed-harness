@@ -5,6 +5,8 @@ members = [
     "crates/harness-geometry",
     "crates/harness-cli",
     "crates/harness-kinematics",
+    "crates/harness-measurements",
+    "crates/harness-cutting",
 ]
 
 [workspace.package]
