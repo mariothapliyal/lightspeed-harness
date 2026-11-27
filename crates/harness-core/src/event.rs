@@ -262,11 +262,24 @@ impl FsEventLog {
         at_ms: u64,
         kind: EventKind,
     ) -> Result<Event> {
+        self.append_all(tenant, actor, at_ms, vec![kind])?
+            .pop()
+            .ok_or_else(|| Error::invalid("event", "nothing was appended"))
+    }
+
+    /// Appends events together: all of them reach the disk, or none do.
+    pub fn append_all(
+        &self,
+        tenant: &TenantId,
+        actor: &ActorId,
+        at_ms: u64,
+        kinds: Vec<EventKind>,
+    ) -> Result<Vec<Event>> {
         let mut heads = self
             .heads
             .lock()
             .map_err(|_| Error::invalid("event log", "an earlier write failed part-way"))?;
-        let head = match heads.get(tenant) {
+        let mut head = match heads.get(tenant) {
             Some(head) => head.clone(),
             None => match self.read(tenant)?.last() {
                 Some(last) => Head {
@@ -279,28 +292,41 @@ impl FsEventLog {
                 },
             },
         };
-        let body = EventBody {
-            seq: head.seq + 1,
-            at_ms,
-            tenant: tenant.clone(),
-            actor: actor.clone(),
-            kind,
-            prev: head.digest,
-        };
-        let event = Event {
-            digest: canonical::digest(&body)?,
-            body,
-        };
-        let mut line = serde_json::to_vec(&event)?;
-        line.push(b'\n');
-        if line.len() > self.max_line_bytes {
-            return Err(Error::invalid(
-                "event",
-                format!(
-                    "entry exceeds maximum line size of {} bytes",
-                    self.max_line_bytes
-                ),
-            ));
+        let mut events = Vec::with_capacity(kinds.len());
+        let mut lines = Vec::new();
+        for kind in kinds {
+            let body = EventBody {
+                seq: head.seq + 1,
+                at_ms,
+                tenant: tenant.clone(),
+                actor: actor.clone(),
+                kind,
+                prev: head.digest,
+            };
+            let event = Event {
+                digest: canonical::digest(&body)?,
+                body,
+            };
+            let mut line = serde_json::to_vec(&event)?;
+            line.push(b'\n');
+            if line.len() > self.max_line_bytes {
+                return Err(Error::invalid(
+                    "event",
+                    format!(
+                        "entry exceeds maximum line size of {} bytes",
+                        self.max_line_bytes
+                    ),
+                ));
+            }
+            lines.extend_from_slice(&line);
+            head = Head {
+                seq: event.body.seq,
+                digest: event.digest.clone(),
+            };
+            events.push(event);
+        }
+        if events.is_empty() {
+            return Ok(events);
         }
         let path = self.path(tenant);
         if let Some(parent) = path.parent() {
@@ -308,30 +334,26 @@ impl FsEventLog {
         }
         let mut file = OpenOptions::new().create(true).append(true).open(path)?;
         let length_before = file.metadata()?.len();
-        if length_before.saturating_add(line.len() as u64) > self.max_log_bytes {
+        if length_before.saturating_add(lines.len() as u64) > self.max_log_bytes {
             return Err(Error::invalid(
                 "event log",
                 format!("exceeds maximum size of {} bytes", self.max_log_bytes),
             ));
         }
-        if let Err(error) = file.write_all(&line).and_then(|()| file.sync_all()) {
+        if let Err(error) = file.write_all(&lines).and_then(|()| file.sync_all()) {
             // Remove any partial entry so the earlier history stays readable.
             let _ = file.set_len(length_before);
             heads.remove(tenant);
             return Err(error.into());
         }
-        let head = Head {
-            seq: event.body.seq,
-            digest: event.digest.clone(),
-        };
         if let Err(error) = self.write_head(tenant, &head) {
-            // The entry must not outlive a refused command, so take it back out.
+            // The entries must not outlive a refused command, so take them back out.
             let _ = file.set_len(length_before).and_then(|()| file.sync_all());
             heads.remove(tenant);
             return Err(error);
         }
         heads.insert(tenant.clone(), head);
-        Ok(event)
+        Ok(events)
     }
 }
 
@@ -538,5 +560,30 @@ mod tests {
             Err(Error::Invalid { .. })
         ));
         assert_eq!(capped.read(&tenant()).unwrap().len(), 3);
+
+        let one_line = fs::metadata(log.path(&tenant())).unwrap().len() / 3;
+        let fits_one = FsEventLog::with_limits(
+            dir.path(),
+            MAX_EVENT_LINE_BYTES,
+            len_after_three + one_line + one_line / 2,
+        );
+        assert!(fits_one
+            .append(&tenant(), &actor, 4, part_created("d"))
+            .is_ok());
+        let fits_one_more = FsEventLog::with_limits(
+            dir.path(),
+            MAX_EVENT_LINE_BYTES,
+            fs::metadata(log.path(&tenant())).unwrap().len() + one_line + one_line / 2,
+        );
+        assert!(matches!(
+            fits_one_more.append_all(
+                &tenant(),
+                &actor,
+                5,
+                vec![part_created("e"), part_created("f")]
+            ),
+            Err(Error::Invalid { .. })
+        ));
+        assert_eq!(fits_one_more.read(&tenant()).unwrap().len(), 4);
     }
 }

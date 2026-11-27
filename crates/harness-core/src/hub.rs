@@ -291,18 +291,21 @@ impl Hub {
             }
         }
         let mut result = plan.result;
-        for kind in plan.kinds {
-            let appended =
-                self.log
-                    .append(&context.tenant, &context.actor, self.clock.now_ms(), kind);
-            let event = match appended {
-                Ok(event) => event,
-                Err(error) => {
-                    // The entry may or may not be on disk, so reload before the next command.
-                    states.remove(&context.tenant);
-                    return Err(error);
-                }
-            };
+        let appended = self.log.append_all(
+            &context.tenant,
+            &context.actor,
+            self.clock.now_ms(),
+            plan.kinds,
+        );
+        let events = match appended {
+            Ok(events) => events,
+            Err(error) => {
+                // The entries may or may not be on disk, so reload before the next command.
+                states.remove(&context.tenant);
+                return Err(error);
+            }
+        };
+        for event in events {
             state.apply(&event)?;
             result = result
                 .meta("event_seq", event.body.seq)
