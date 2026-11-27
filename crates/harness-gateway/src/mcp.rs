@@ -98,6 +98,7 @@ fn handle(hub: &Hub, identity: &Identity, request: &Value) -> io::Result<Option<
             json!({"protocolVersion": PROTOCOL_VERSION, "capabilities": {"tools": {}},
                 "serverInfo": {"name": "lightspeed-harness", "version": env!("CARGO_PKG_VERSION")}})
         }
+        "ping" => json!({}),
         "tools/list" => json!({"tools": tools()}),
         "tools/call" => {
             let Some(name) = params.get("name").and_then(Value::as_str) else {

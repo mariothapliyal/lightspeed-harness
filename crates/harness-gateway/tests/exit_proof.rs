@@ -294,6 +294,30 @@ fn outside_agent_finds_a_blocker_revises_the_part_and_receives_a_changed_quote()
 }
 
 #[test]
+fn mcp_ping_returns_an_empty_result_and_notifications_have_no_reply() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let identity = Identity::new(tenant("buyer"), actor("agent"));
+    let requests = concat!(
+        "{\"jsonrpc\":\"2.0\",\"id\":\"alive\",\"method\":\"ping\"}\n",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"ping\"}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\",\"params\":[]}\n",
+    );
+    let mut out = Vec::new();
+    mcp::serve(&hub, &identity, requests.as_bytes(), &mut out).unwrap();
+    let responses: Vec<Value> = out
+        .lines()
+        .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
+        .collect();
+    assert_eq!(responses.len(), 2);
+    assert_eq!(
+        responses[0],
+        json!({"jsonrpc": "2.0", "id": "alive", "result": {}})
+    );
+    assert_eq!(responses[1]["error"]["code"], -32602);
+}
+
+#[test]
 fn mcp_returns_json_rpc_errors_and_never_executes_bad_arguments() {
     let dir = tempfile::tempdir().unwrap();
     let hub = hub(dir.path());
