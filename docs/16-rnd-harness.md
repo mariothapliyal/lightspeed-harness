@@ -58,7 +58,7 @@ A candidate that passes every check is **supported**.
 
 Limits say what a candidate must achieve to be promoted. The baseline is only the comparison: baseline trials outside a limit are listed in the conclusion and do not change the verdict.
 
-The threshold and noise checks are computed in exact fractions from the recorded numbers, so rounding never decides a verdict, whether there are 3 trials or 1,000 and whatever the size of the numbers. The mean, spread and improvement shown in a conclusion are rounded for reading.
+The threshold and noise checks are computed in exact fractions from the numbers as the log shows them in decimal, so rounding never decides a verdict, whether there are 3 trials or 1,000 and whatever the size of the numbers. A threshold of 0.1 means exactly one tenth of a percent, 0.3 to 0.27 is exactly 10%, and a verdict can be checked by hand from the log. The mean, spread and improvement shown in a conclusion are rounded for reading.
 
 Only trials of the kind the experiment declared (measured or simulated) are counted. Trials of the other kind are kept and reported as excluded. A simulated result and a measured result are never averaged, following rule 3 of the [data model](03-data-model.md#rules).
 

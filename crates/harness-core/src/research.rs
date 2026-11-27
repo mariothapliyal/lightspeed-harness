@@ -521,10 +521,29 @@ fn stats(values: &[f64]) -> Option<Stats> {
     })
 }
 
-/// The mean and sample variance of an arm as exact fractions. Every recorded
-/// number is an exact binary fraction, so the verdict can be decided without
-/// rounding: no accumulated error at many trials and no underflow at tiny
-/// magnitudes.
+/// A recorded number as the exact decimal the log shows for it, which is the
+/// shortest decimal that reads back as the same number. Verdicts use this
+/// value, so 0.1 means one tenth and a verdict can be checked by hand from
+/// the log.
+fn decimal(value: f64) -> Option<BigRational> {
+    if !value.is_finite() {
+        return None;
+    }
+    let text = format!("{value}");
+    let (negative, digits) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text.as_str()),
+    };
+    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+    let numerator: BigInt = format!("{whole}{fraction}").parse().ok()?;
+    let denominator = num_traits::pow(BigInt::from(10), fraction.len());
+    let value = BigRational::new(numerator, denominator);
+    Some(if negative { -value } else { value })
+}
+
+/// The mean and sample variance of an arm as exact fractions of the recorded
+/// decimals, so the verdict is decided without rounding: no accumulated error
+/// at many trials and no underflow at tiny magnitudes.
 struct Exact {
     mean: BigRational,
     variance: BigRational,
@@ -538,7 +557,7 @@ fn exact(values: &[f64]) -> Option<Exact> {
     let mut sum = BigRational::zero();
     let mut squares = BigRational::zero();
     for value in values {
-        let value = BigRational::from_float(*value)?;
+        let value = decimal(*value)?;
         squares += &value * &value;
         sum += value;
     }
@@ -737,7 +756,7 @@ fn judge(
     }
     let required = criterion.min_improvement_percent.get();
     let shown = percent.map_or_else(|| "too large to show".to_owned(), |p| format!("about {p}%"));
-    let threshold = BigRational::from_float(required)
+    let threshold = decimal(required)
         .ok_or_else(|| Error::invalid("criterion", "the required improvement is not finite"))?;
     if &gain * &hundred < threshold * &scale {
         let reason = format!("improvement is {shown}, below the {required}% required");

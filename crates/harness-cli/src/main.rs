@@ -144,17 +144,7 @@ fn research(action: Research) -> Result<Request, Error> {
     let command = match action {
         Research::Open { experiment, spec } => ResearchCommand::OpenExperiment {
             experiment: ExperimentId::parse(&experiment)?,
-            spec: {
-                // An unreadable specification is bad input, not failed storage.
-                let bytes = read_bounded(&spec, MAX_SPEC_BYTES).map_err(|error| match error {
-                    Error::Io(error) => Error::invalid(
-                        "specification",
-                        format!("cannot read {}: {error}", spec.display()),
-                    ),
-                    other => other,
-                })?;
-                serde_json::from_slice(&bytes)?
-            },
+            spec: serde_json::from_slice(&read_bounded(&spec, MAX_SPEC_BYTES)?)?,
         },
         Research::Trial {
             experiment,
@@ -308,7 +298,7 @@ fn run(cli: Cli) -> Result<(serde_json::Value, bool), Error> {
         actor: ActorId::parse(&cli.actor)?,
     };
     let hub = Hub::open(&cli.root);
-    match request(cli.action)? {
+    match request(cli.action).map_err(bad_input)? {
         Request::Command(command) => {
             let result = hub.execute(&context, *command);
             let ok = result.ok;
@@ -331,6 +321,16 @@ fn run(cli: Cli) -> Result<(serde_json::Value, bool), Error> {
                 .collect();
             Ok((serde_json::to_value(found)?, true))
         }
+    }
+}
+
+/// Nothing has reached the hub while a command is being read, so a file that
+/// cannot be read or parsed is bad input, not failed storage.
+fn bad_input(error: Error) -> Error {
+    match error {
+        Error::Io(error) => Error::invalid("input file", format!("cannot be read: {error}")),
+        Error::Json(error) => Error::invalid("input file", format!("cannot be parsed: {error}")),
+        other => other,
     }
 }
 
@@ -375,7 +375,12 @@ mod tests {
         let Err(error) = parse(&["open", "e1", "no-such-spec.json"]) else {
             panic!("expected a refusal");
         };
+        let error = bad_input(error);
         assert!(matches!(error, Error::Invalid { .. }));
+        assert!(matches!(
+            bad_input(serde_json::from_str::<u8>("{").unwrap_err().into()),
+            Error::Invalid { .. }
+        ));
         let value = refused(&error);
         let keys: Vec<&str> = value
             .as_object()

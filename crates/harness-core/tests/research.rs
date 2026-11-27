@@ -690,8 +690,12 @@ fn an_improvement_exactly_at_the_threshold_passes() {
     let dir = tempfile::tempdir().unwrap();
     let hub = hub(dir.path());
     let ctx = context("acme");
-    // 10 to 11 and 2.5 to 2.75 are exactly 10% apart in binary.
-    for (id, base, cand) in [("exact-a", 10.0, 11.0), ("exact-b", 2.5, 2.75)] {
+    // Exactly 10% apart as written, whether or not binary can hold them.
+    for (id, base, cand) in [
+        ("exact-a", 10.0, 11.0),
+        ("exact-b", 2.7, 2.97),
+        ("exact-c", 0.3, 0.33),
+    ] {
         compare(&hub, &ctx, id, 10.0, &[base; 3], &[cand; 3]);
         assert_eq!(judged(&hub, &ctx, id), Verdict::Supported, "{id}");
     }
@@ -704,6 +708,9 @@ fn an_improvement_exactly_at_the_threshold_passes() {
     let under = f64::from_bits(110.0_f64.to_bits() - 1);
     compare(&hub, &ctx, "ulp", 10.0, &[100.0; 3], &[under; 3]);
     assert_eq!(judged(&hub, &ctx, "ulp"), Verdict::NotSupported);
+    // A threshold written as a decimal means that decimal: 1000 to 1001 is 0.1%.
+    compare(&hub, &ctx, "tenth", 0.1, &[1000.0; 3], &[1001.0; 3]);
+    assert_eq!(judged(&hub, &ctx, "tenth"), Verdict::Supported);
 }
 
 /// The lower-is-better form of `compare`, as in the default specification.
@@ -721,17 +728,21 @@ fn the_threshold_is_exact_when_lower_is_better_and_at_any_trial_count() {
     let dir = tempfile::tempdir().unwrap();
     let hub = hub(dir.path());
     let ctx = context("acme");
-    // In the exact ratio 10 to 9: exactly a 10% gain, 300 trials per arm.
+    // Exactly a 10% gain as written, 300 trials per arm.
     compare_lower(
         &hub,
         &ctx,
         "many",
         10.0,
-        &[1.000_000_000_002_112_5; 300],
-        &[0.900_000_000_001_901_3; 300],
+        &[1.000_000_000_002_113; 300],
+        &[0.900_000_000_001_901_7; 300],
     );
     assert_eq!(judged(&hub, &ctx, "many"), Verdict::Supported);
     assert!(promote(&hub, &ctx, "many", "adaptive", "many").ok);
+
+    // 0.3 to 0.27 is 10% as written, though not in binary.
+    compare_lower(&hub, &ctx, "written", 10.0, &[0.3; 3], &[0.27; 3]);
+    assert_eq!(judged(&hub, &ctx, "written"), Verdict::Supported);
 
     // Just short of 10%, by an amount a recorded number can express.
     compare_lower(
@@ -744,6 +755,16 @@ fn the_threshold_is_exact_when_lower_is_better_and_at_any_trial_count() {
     );
     assert_eq!(judged(&hub, &ctx, "short"), Verdict::NotSupported);
     assert!(!promote(&hub, &ctx, "short", "adaptive", "short").ok);
+    // Short by 5 parts in 10^17 as written: 90% of the baseline would end in ...190125.
+    compare_lower(
+        &hub,
+        &ctx,
+        "last-digit",
+        10.0,
+        &[1.000_000_000_002_112_5; 3],
+        &[0.900_000_000_001_901_3; 3],
+    );
+    assert_eq!(judged(&hub, &ctx, "last-digit"), Verdict::NotSupported);
 }
 
 #[test]
