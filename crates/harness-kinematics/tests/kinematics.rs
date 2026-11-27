@@ -283,6 +283,141 @@ fn singularity_resolves_free_angle_and_flags_nearby_targets() {
 }
 
 #[test]
+fn qa_narrow_inner_travel_near_tangency() {
+    let mut profile = qa_profile(&[Side::Head, Side::Head]);
+    profile.rotary[0].direction = Z;
+    profile.rotary[0].travel_deg = Travel {
+        min: -437.0,
+        max: 443.0,
+    };
+    profile.rotary[1].direction = X;
+    profile.rotary[1].pivot_mm = Vec3(-2.0, 1.0, 7.0);
+    profile.rotary[1].travel_deg = Travel {
+        min: 1e-6,
+        max: 2e-6,
+    };
+    profile.tool_axis = Vec3(0.6, 0.0, 0.8);
+    let machine = Machine::new(profile).unwrap();
+    let tool = qa_tool();
+    let near = JointPose {
+        linear_mm: [0.0; 3],
+        rotary_deg: vec![20.0, 1.5e-6],
+    };
+    let target = machine.forward(&near, &tool).unwrap();
+    let options = InverseOptions {
+        near: Some(&near),
+        ..InverseOptions::default()
+    };
+    let inverse = machine.inverse(target, &tool, options).unwrap();
+    assert!(inverse.singular);
+    assert!(!inverse.solutions.is_empty(), "{inverse:?}");
+    for solution in inverse.solutions {
+        assert!((1e-6..=2e-6).contains(&solution.pose.rotary_deg[1]));
+        let actual = machine.forward(&solution.pose, &tool).unwrap();
+        assert_vec(actual.tip_mm, target.tip_mm);
+        assert_vec(actual.axis, target.axis);
+    }
+}
+
+#[test]
+fn qa_skewed_linear_basis_at_limits() {
+    let mut profile = qa_profile(&[]);
+    profile.linear[1].direction = Vec3(1.0, 2e-9, 0.0);
+    let machine = Machine::new(profile).unwrap();
+    let tool = qa_tool();
+    let start = JointPose {
+        linear_mm: [60.0, -60.0, 60.0],
+        rotary_deg: vec![],
+    };
+    let target = machine.forward(&start, &tool).unwrap();
+    let inverse = machine
+        .inverse(target, &tool, InverseOptions::default())
+        .unwrap();
+    assert_eq!(inverse.solutions.len(), 1, "{inverse:?}");
+    assert_eq!(inverse.solutions[0].pose, start);
+}
+
+#[test]
+fn qa_extreme_winding_is_rejected_before_solving() {
+    let mut profile = qa_profile(&[Side::Head]);
+    profile.rotary[0].direction = X;
+    profile.rotary[0].travel_deg = Travel {
+        min: 1_000_000_000_000_000_000.0,
+        max: 1_000_000_000_000_001_024.0,
+    };
+    assert!(matches!(
+        Machine::new(profile),
+        Err(ProfileError::RotaryTravelPrecision(axis)) if axis == "A"
+    ));
+}
+
+#[test]
+fn inverse_exposes_tip_and_axis_verification_failures() {
+    let machine = Machine::new(qa_profile(&[])).unwrap();
+    let tool = qa_tool();
+    let target = ToolPose {
+        tip_mm: Vec3(64.0 + 5e-14, 5.0, 13.0),
+        axis: Vec3(5e-11, 0.0, 1.0),
+    };
+    let default = machine
+        .inverse(target, &tool, InverseOptions::default())
+        .unwrap();
+    assert_eq!(default.solutions.len(), 1);
+    assert_eq!(default.solutions[0].pose.linear_mm[0], 60.0);
+
+    let options = InverseOptions {
+        tip_tolerance_mm: 0.0,
+        axis_tolerance: 0.0,
+        ..InverseOptions::default()
+    };
+    let strict = machine.inverse(target, &tool, options).unwrap();
+    assert!(strict.solutions.is_empty());
+    assert_eq!(strict.rejected.len(), 1);
+    let rejected = &strict.rejected[0];
+    assert!(rejected.violations.is_empty());
+    let mismatch = rejected.pose_mismatch.unwrap();
+    assert!(mismatch.tip_error_mm > 0.0);
+    assert_eq!(mismatch.axis_error, 5e-11);
+
+    let invalid = InverseOptions {
+        axis_tolerance: f64::NAN,
+        ..InverseOptions::default()
+    };
+    assert_eq!(
+        machine.inverse(target, &tool, invalid),
+        Err(SolveError::PoseTolerance)
+    );
+}
+
+fn qa_profile(sides: &[Side]) -> MachineProfile {
+    let mut profile = profile(sides);
+    for (axis, direction) in profile.linear.iter_mut().zip([X, Y, Z]) {
+        axis.direction = direction;
+        axis.travel_mm = Travel {
+            min: -60.0,
+            max: 60.0,
+        };
+    }
+    if let Some(first) = profile.rotary.first_mut() {
+        first.pivot_mm = Vec3(3.0, -4.0, 2.0);
+    }
+    profile.spindle_nose_mm = Vec3(4.0, 5.0, 33.0);
+    profile.tool_axis = Z;
+    profile
+}
+
+fn qa_tool() -> ToolAssembly {
+    ToolAssembly::new(
+        20.0,
+        segment(0.0, 5.0, 1.0),
+        segment(5.0, 10.0, 2.0),
+        segment(10.0, 20.0, 3.0),
+        segment(20.0, 25.0, 4.0),
+    )
+    .unwrap()
+}
+
+#[test]
 fn tangent_orientation_at_rotary_limits_has_one_solution() {
     let mut profile = profile(&[Side::Head, Side::Head]);
     profile.rotary[0].direction = Z;
@@ -456,6 +591,17 @@ fn machine_profile_json_round_trip() {
     let restored: MachineProfile = serde_json::from_str(&json).unwrap();
     assert_eq!(restored, original);
     assert_eq!(Machine::new(restored).unwrap().layout(), Layout::HeadTable);
+}
+
+#[test]
+fn gauge_length_must_match_the_holder_spindle_nose_junction() {
+    let build = |gauge_length| {
+        let [cutter, shank, holder, nose] = segments();
+        ToolAssembly::new(gauge_length, cutter, shank, holder, nose)
+    };
+    assert_eq!(build(64.0), Err(ToolError::GaugeGeometry));
+    assert_eq!(build(66.0), Err(ToolError::GaugeGeometry));
+    assert!(build(65.0 + 5e-10).is_ok());
 }
 
 #[test]

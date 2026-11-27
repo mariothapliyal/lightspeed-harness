@@ -38,6 +38,8 @@ impl PlacedTool<'_> {
 pub enum ToolError {
     #[error("gauge length must be finite and positive")]
     GaugeLength,
+    #[error("gauge length must match the holder/spindle-nose junction within 1e-9 mm")]
+    GaugeGeometry,
     #[error("invalid revolved profile for {0}")]
     Profile(&'static str),
     #[error("tool profiles must start at the tip and meet in order: {0}")]
@@ -47,6 +49,8 @@ pub enum ToolError {
 }
 
 impl ToolAssembly {
+    /// The gauge length is measured from the tip to the holder/spindle-nose
+    /// junction and must match the profiles there within 1e-9 mm.
     pub fn new(
         gauge_length_mm: f64,
         cutter: ToolSegment,
@@ -78,6 +82,9 @@ impl ToolAssembly {
             if first.z_mm != end {
                 return Err(ToolError::Discontinuous(name));
             }
+            if name == "spindle nose" && (gauge_length_mm - first.z_mm).abs() > 1e-9 {
+                return Err(ToolError::GaugeGeometry);
+            }
             end = last.z_mm;
         }
         Ok(Self {
@@ -86,6 +93,7 @@ impl ToolAssembly {
         })
     }
 
+    /// Distance along the tool axis from the tip to the holder/spindle-nose junction.
     pub fn gauge_length_mm(&self) -> f64 {
         self.gauge_length_mm
     }

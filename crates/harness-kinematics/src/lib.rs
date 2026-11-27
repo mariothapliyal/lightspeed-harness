@@ -11,6 +11,6 @@ pub use machine::{Layout, LinearAxis, MachineProfile, ProfileError, RotaryAxis, 
 pub use math::Vec3;
 pub use solver::{
     choose_nearest, Branch, InverseOptions, InverseResult, JointPose, LimitViolation, Machine,
-    RejectedSolution, Solution, SolveError, ToolPose,
+    PoseMismatch, RejectedSolution, Solution, SolveError, ToolPose,
 };
 pub use tool::{PlacedTool, ProfilePoint, ToolAssembly, ToolError, ToolSegment};

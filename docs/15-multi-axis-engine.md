@@ -39,7 +39,7 @@ All five modes run through the same pipeline in [CAM and verification](06-cam-an
 | Part | Responsibility |
 |---|---|
 | **Kinematic model** | A declared chain of linear and rotary axes per machine: table-table, head-table or head-head, axis directions, pivot offsets, travel limits, rotary limits. Forward and inverse solutions. No built-in machine. |
-| **Tool model** | Cutter, shank, holder and spindle nose as exact revolved shapes with gauge length. All of it is checked for collision, not only the cutter. |
+| **Tool model** | Cutter, shank, holder and spindle nose as exact revolved shapes. Gauge length is measured from the tip to the holder/spindle-nose junction. All of it is checked for collision, not only the cutter. |
 | **Stock model** | Material that is certainly present and possibly present, updated for a tool at any orientation. A height map is not enough once the tool tilts; the model must hold undercuts. |
 | **Access analysis** | For each face or feature: from which directions a given tool can reach it without collision. This drives setup count and 3+2 orientations. |
 | **Planner** | Toolpath strategies per mode. Outputs tool-tip position and tool-axis direction in part coordinates, independent of any machine. |

@@ -5,6 +5,7 @@ use crate::math::{Vec3, EPS};
 use crate::tool::ToolAssembly;
 
 const ORIENTATION_EPS: f64 = 1e-10;
+const ANGLE_EPS_DEG: f64 = 1e-9;
 const MAX_CANDIDATES: usize = 100_000;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -27,6 +28,10 @@ pub struct InverseOptions<'a> {
     pub near: Option<&'a JointPose>,
     /// Threshold on the sine of the angle to an orientation axis.
     pub singularity_tolerance: f64,
+    /// Maximum Euclidean forward tip error, in mm (default 1e-9).
+    pub tip_tolerance_mm: f64,
+    /// Maximum Euclidean difference between forward and target unit axes (default 1e-9).
+    pub axis_tolerance: f64,
 }
 
 impl Default for InverseOptions<'_> {
@@ -34,6 +39,8 @@ impl Default for InverseOptions<'_> {
         Self {
             near: None,
             singularity_tolerance: 1e-8,
+            tip_tolerance_mm: 1e-9,
+            axis_tolerance: 1e-9,
         }
     }
 }
@@ -63,6 +70,14 @@ pub struct LimitViolation {
 pub struct RejectedSolution {
     pub solution: Solution,
     pub violations: Vec<LimitViolation>,
+    /// Forward error for a candidate within travel that failed pose verification.
+    pub pose_mismatch: Option<PoseMismatch>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PoseMismatch {
+    pub tip_error_mm: f64,
+    pub axis_error: f64,
 }
 
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -85,6 +100,8 @@ pub enum SolveError {
     ToolPose,
     #[error("singularity tolerance must be between zero and one")]
     SingularityTolerance,
+    #[error("forward pose tolerances must be finite and nonnegative")]
+    PoseTolerance,
     #[error("the declared axes cannot reach the requested tool orientation")]
     UnreachableOrientation,
     #[error("rotary travel requires too many or unrepresentable windings")]
@@ -154,6 +171,12 @@ impl Machine {
         if !(0.0..=1.0).contains(&options.singularity_tolerance) {
             return Err(SolveError::SingularityTolerance);
         }
+        if ![options.tip_tolerance_mm, options.axis_tolerance]
+            .into_iter()
+            .all(|tolerance| tolerance.is_finite() && tolerance >= 0.0)
+        {
+            return Err(SolveError::PoseTolerance);
+        }
         if let Some(near) = options.near {
             self.validate_joint_pose(near)?;
         }
@@ -168,43 +191,97 @@ impl Machine {
             singular,
             ..InverseResult::default()
         };
-        let mut count = 0;
-        for (branch, roots) in branches {
-            let mut angles = [vec![0.0], vec![0.0]];
-            for (factor, root) in factors.iter().zip(roots) {
-                let travel = self.profile.rotary[factor.index].travel_deg;
-                let reference = options
-                    .near
-                    .map_or(0.0, |near| near.rotary_deg[factor.index]);
-                angles[factor.index] = if let Some(root) = root {
-                    windings(root.to_degrees() * factor.sign, travel)?
-                } else {
-                    vec![reference.clamp(travel.min, travel.max)]
+        let outer = factors.first();
+        let inner = factors.get(1);
+        for (branch, [a, b], inner_uncertainty) in branches {
+            let outer_windings = self.rotary_positions(outer, a, options.near, ANGLE_EPS_DEG)?;
+            let inner_windings = self.rotary_positions(
+                inner,
+                b,
+                options.near,
+                ANGLE_EPS_DEG.max(inner_uncertainty.to_degrees()),
+            )?;
+            for inner_winding in inner_windings {
+                let adjusted_outer = match (inner_winding.clamped, outer, inner) {
+                    (true, Some(outer), Some(inner)) => {
+                        let middle = self
+                            .profile
+                            .tool_axis
+                            .rotate(inner.direction, inner_winding.degrees * inner.sign);
+                        let direction = outer.direction;
+                        let root = projected_angle(
+                            direction,
+                            direction.cross(middle),
+                            direction.cross(target.axis),
+                        );
+                        Some(self.rotary_positions(
+                            Some(outer),
+                            root,
+                            options.near,
+                            ANGLE_EPS_DEG,
+                        )?)
+                    }
+                    _ => None,
                 };
-            }
-            let [first, second] = angles;
-            count += first.len() * second.len();
-            if count > MAX_CANDIDATES {
-                return Err(SolveError::Windings);
-            }
-            for &a in &first {
-                for &b in &second {
-                    let rotary_deg = [a, b].into_iter().take(factors.len()).collect();
+                for outer_winding in adjusted_outer.as_ref().unwrap_or(&outer_windings) {
+                    if result.solutions.len() + result.rejected.len() >= MAX_CANDIDATES {
+                        return Err(SolveError::Windings);
+                    }
+                    let mut angles = [0.0; 2];
+                    for (factor, winding) in factors.iter().zip([outer_winding, &inner_winding]) {
+                        angles[factor.index] = winding.degrees;
+                    }
+                    let rotary_deg = angles[..factors.len()].to_vec();
                     let pose = self.solve_linear(target.tip_mm, tool, rotary_deg)?;
                     let violations = self.limit_violations(&pose);
+                    let pose_mismatch = if violations.is_empty() {
+                        let actual = self.forward(&pose, tool)?;
+                        let tip_error_mm = (actual.tip_mm - target.tip_mm).norm();
+                        let axis_error = (actual.axis - target.axis).norm();
+                        (!(tip_error_mm <= options.tip_tolerance_mm
+                            && axis_error <= options.axis_tolerance))
+                            .then_some(PoseMismatch {
+                                tip_error_mm,
+                                axis_error,
+                            })
+                    } else {
+                        None
+                    };
                     let solution = Solution { pose, branch };
-                    if violations.is_empty() {
+                    if violations.is_empty() && pose_mismatch.is_none() {
                         result.solutions.push(solution);
                     } else {
                         result.rejected.push(RejectedSolution {
                             solution,
                             violations,
+                            pose_mismatch,
                         });
                     }
                 }
             }
         }
         Ok(result)
+    }
+
+    fn rotary_positions(
+        &self,
+        factor: Option<&Factor>,
+        root: Option<f64>,
+        near: Option<&JointPose>,
+        tolerance_deg: f64,
+    ) -> Result<Vec<Winding>, SolveError> {
+        let Some(factor) = factor else {
+            return Ok(vec![Winding::fixed(0.0)]);
+        };
+        let travel = self.profile.rotary[factor.index].travel_deg;
+        if let Some(root) = root {
+            windings(root.to_degrees() * factor.sign, travel, tolerance_deg)
+        } else {
+            let reference = near.map_or(0.0, |pose| pose.rotary_deg[factor.index]);
+            Ok(vec![Winding::fixed(
+                reference.clamp(travel.min, travel.max),
+            )])
+        }
     }
 
     fn validate_joint_pose(&self, pose: &JointPose) -> Result<(), SolveError> {
@@ -258,15 +335,24 @@ impl Machine {
         }
         let delta = target - tip;
         let [a, b, c] = self.profile.linear.each_ref().map(|axis| axis.direction);
-        let det = a.dot(b.cross(c));
-        let mut linear_mm =
-            [b.cross(c), c.cross(a), a.cross(b)].map(|normal| delta.dot(normal) / det);
+        let normals = [b.cross(c), c.cross(a), a.cross(b)];
+        let det = a.dot(normals[0]);
+        let mut linear_mm = normals.map(|normal| delta.dot(normal) / det);
         if !linear_mm.iter().all(|p| p.is_finite()) {
             return Err(SolveError::NumericRange);
         }
-        for (position, axis) in linear_mm.iter_mut().zip(&self.profile.linear) {
+        let scale = linear_mm
+            .iter()
+            .fold(target.norm().max(tip.norm()), |scale, position| {
+                scale.max(position.abs())
+            });
+        // Each inverse-basis row amplifies roundoff in the Cartesian tip.
+        let cartesian_roundoff = 8.0 * f64::EPSILON * scale;
+        for ((position, axis), normal) in
+            linear_mm.iter_mut().zip(&self.profile.linear).zip(normals)
+        {
             let clamped = position.clamp(axis.travel_mm.min, axis.travel_mm.max);
-            if (*position - clamped).abs() <= ORIENTATION_EPS {
+            if (*position - clamped).abs() <= cartesian_roundoff * (normal.norm() / det.abs()) {
                 *position = clamped;
             }
         }
@@ -330,7 +416,8 @@ struct Factor {
     sign: f64,
 }
 
-type OrientationBranch = (Branch, [Option<f64>; 2]);
+// The final field is the inner angle uncertainty (radians) at a snapped tangency.
+type OrientationBranch = (Branch, [Option<f64>; 2], f64);
 
 fn solve_orientation(
     factors: &[Factor],
@@ -340,12 +427,12 @@ fn solve_orientation(
 ) -> Result<(Vec<OrientationBranch>, bool), SolveError> {
     match factors {
         [] if (target - home).norm() <= ORIENTATION_EPS => {
-            Ok((vec![(Branch::Single, [None; 2])], false))
+            Ok((vec![(Branch::Single, [None; 2], 0.0)], false))
         }
         [outer] => {
             let angle = rotation_angle(outer.direction, home, target)?;
             Ok((
-                vec![(Branch::Single, [angle, None])],
+                vec![(Branch::Single, [angle, None], 0.0)],
                 outer.direction.cross(target).norm() <= tolerance || angle.is_none(),
             ))
         }
@@ -362,10 +449,15 @@ fn rotation_angle(axis: Vec3, from: Vec3, to: Vec3) -> Result<Option<f64>, Solve
     {
         return Err(SolveError::UnreachableOrientation);
     }
-    if radius <= EPS && b.norm() <= EPS {
-        return Ok(None);
+    Ok(projected_angle(axis, a, b))
+}
+
+fn projected_angle(axis: Vec3, a: Vec3, b: Vec3) -> Option<f64> {
+    if a.norm() <= EPS && b.norm() <= EPS {
+        None
+    } else {
+        Some(axis.dot(a.cross(b)).atan2(a.dot(b)))
     }
-    Ok(Some(axis.dot(a.cross(b)).atan2(a.dot(b))))
 }
 
 fn solve_two(
@@ -377,12 +469,12 @@ fn solve_two(
 ) -> Result<(Vec<OrientationBranch>, bool), SolveError> {
     if inner.cross(home).norm() <= EPS {
         let angle = rotation_angle(outer, home, target)?;
-        return Ok((vec![(Branch::Single, [angle, None])], true));
+        return Ok((vec![(Branch::Single, [angle, None], 0.0)], true));
     }
     let target_radius = outer.cross(target).norm();
     if target_radius <= EPS {
         let angle = rotation_angle(inner, home, target)?;
-        return Ok((vec![(Branch::Single, [None, angle])], true));
+        return Ok((vec![(Branch::Single, [None, angle], 0.0)], true));
     }
 
     // Paden–Kahan subproblem 2: intersect the two rotation circles to find
@@ -414,10 +506,12 @@ fn solve_two(
     let x = x.clamp(-radius, radius);
     // Snap projection roundoff before the square root amplifies it.
     let tangent_eps = (8.0 * f64::EPSILON / sine).min(ORIENTATION_EPS);
-    let (x, y) = if radius - x.abs() <= tangent_eps {
-        (radius.copysign(x), 0.0)
+    let (x, y, inner_uncertainty) = if radius - x.abs() <= tangent_eps {
+        let chord = (2.0 * radius * tangent_eps).sqrt();
+        let angle = 2.0 * (chord / (2.0 * home_radius)).min(1.0).asin();
+        (radius.copysign(x), 0.0, angle)
     } else {
-        (x, ((radius - x.abs()) * (radius + x.abs())).sqrt())
+        (x, ((radius - x.abs()) * (radius + x.abs())).sqrt(), 0.0)
     };
     let mut branches = Vec::new();
     for (branch, height) in [(Branch::Positive, y), (Branch::Negative, -y)] {
@@ -431,7 +525,7 @@ fn solve_two(
         ) else {
             continue;
         };
-        branches.push((branch, [a, b]));
+        branches.push((branch, [a, b], inner_uncertainty));
     }
     if branches.is_empty() {
         return Err(SolveError::UnreachableOrientation);
@@ -439,26 +533,44 @@ fn solve_two(
     Ok((branches, target_radius <= tolerance || y <= tolerance))
 }
 
-fn windings(root: f64, travel: Travel) -> Result<Vec<f64>, SolveError> {
-    const ANGLE_EPS: f64 = 1e-9;
-    let first = ((travel.min - ANGLE_EPS - root) / 360.0).ceil();
-    let last = ((travel.max + ANGLE_EPS - root) / 360.0).floor();
-    if first.abs().max(last.abs()) >= (1_u64 << 53) as f64 || last - first >= MAX_CANDIDATES as f64
-    {
-        return Err(SolveError::Windings);
+struct Winding {
+    degrees: f64,
+    clamped: bool,
+}
+
+impl Winding {
+    fn fixed(degrees: f64) -> Self {
+        Self {
+            degrees,
+            clamped: false,
+        }
     }
+}
+
+fn windings(root: f64, travel: Travel, tolerance_deg: f64) -> Result<Vec<Winding>, SolveError> {
+    let first = ((travel.min - tolerance_deg - root) / 360.0).ceil();
+    let last = ((travel.max + tolerance_deg - root) / 360.0).floor();
     if first > last {
         let below = root + 360.0 * last;
         let above = root + 360.0 * first;
-        return Ok(vec![if travel.min - below <= above - travel.max {
-            below
-        } else {
-            above
-        }]);
+        return Ok(vec![Winding::fixed(
+            if travel.min - below <= above - travel.max {
+                below
+            } else {
+                above
+            },
+        )]);
     }
     let mut values: Vec<_> = (first as i64..=last as i64)
-        .map(|turn| (root + 360.0 * turn as f64).clamp(travel.min, travel.max))
+        .map(|turn| {
+            let angle = root + 360.0 * turn as f64;
+            let degrees = angle.clamp(travel.min, travel.max);
+            Winding {
+                degrees,
+                clamped: degrees != angle,
+            }
+        })
         .collect();
-    values.dedup();
+    values.dedup_by_key(|winding| winding.degrees);
     Ok(values)
 }

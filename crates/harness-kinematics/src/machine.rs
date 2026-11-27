@@ -5,6 +5,8 @@ use thiserror::Error;
 
 use crate::math::{Vec3, EPS};
 
+const MAX_ROTARY_DEG: f64 = 1e6;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Side {
@@ -51,6 +53,7 @@ pub struct RotaryAxis {
     pub side: Side,
     pub direction: Vec3,
     pub pivot_mm: Vec3,
+    /// Absolute limits must not exceed 1,000,000 degrees, to preserve angle precision.
     pub travel_deg: Travel,
 }
 
@@ -79,6 +82,8 @@ pub enum ProfileError {
     LinearBasis,
     #[error("rotary axes must not be parallel")]
     ParallelRotaries,
+    #[error("rotary axis {0} exceeds the precision bound of {MAX_ROTARY_DEG} degrees")]
+    RotaryTravelPrecision(String),
     #[error("axis {0} requires a finite pivot")]
     Pivot(String),
     #[error("the home spindle nose must be finite and the home tool axis must be a unit vector")]
@@ -124,6 +129,9 @@ impl MachineProfile {
             }
         }
         for axis in &self.rotary {
+            if axis.travel_deg.min.abs().max(axis.travel_deg.max.abs()) > MAX_ROTARY_DEG {
+                return Err(ProfileError::RotaryTravelPrecision(axis.name.clone()));
+            }
             if !axis.pivot_mm.is_finite() {
                 return Err(ProfileError::Pivot(axis.name.clone()));
             }
