@@ -26,6 +26,9 @@ Items that need Mario's decision, outside advice or more evidence. Nothing here 
 | 1 | What default mandates and limits apply to a new account? | Sets how much an agent may commit without a person confirming |
 | 2 | Is a product name wanted for the harness? | The documents use a plain description |
 | 3 | Which jobs, if any, may ever be released without a person's review? | Sets the top autonomy level |
+| 3a | Who may promote or retire an [R&D practice](16-rnd-harness.md): any actor, or only a person other than the one who ran the trials? | Today any actor may; there is no permission check yet |
+| 3b | May a practice proven only by simulated trials be used by planners, or must it be measured first? | Today it may be promoted and stays labelled simulated |
+| 3c | Is the R&D verdict rule acceptable: at least 3 trials per arm, the declared improvement, and a difference above two standard errors? | Sets how easily a new strategy, tool, material or setting is accepted |
 
 ## Needs evidence
 

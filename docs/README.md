@@ -8,7 +8,7 @@ last_updated_utc: "2026-11-27"
 
 These documents plan the engineering-agent harness for Lightspeed OS: the software that lets AI agents design, check, quote, plan and release machined parts, for our own R&D and for customers' agents.
 
-**Status: phase 0 and multi-axis engine step 1 are built.** No design decision here is final until Mario approves it.
+**Status: phase 0, multi-axis engine step 1 and the R&D harness records are built.** No design decision here is final until Mario approves it.
 
 ## What a harness is
 
@@ -33,6 +33,7 @@ A model on its own only produces text. A harness is everything around it that tu
 | 13 | [Roadmap](13-roadmap.md) | What do we build first, and what do we adopt? |
 | 14 | [Open questions](14-open-questions.md) | What needs Mario's decision or more evidence? |
 | 15 | [Multi-axis machining engine](15-multi-axis-engine.md) | How are 4-axis, 3+2 and 5-axis planned and verified? |
+| 16 | [R&D harness](16-rnd-harness.md) | How are machining experiments run, judged and turned into practices? |
 
 ## Research behind the design
 

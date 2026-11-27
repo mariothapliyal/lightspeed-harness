@@ -19,6 +19,7 @@ use crate::geometry::{GeometryInput, GeometryReport, GeometryWorker};
 use crate::ids::{ActorId, Digest, PartId, TenantId};
 use crate::intake::{self, Proposal};
 use crate::requirement::{Measure, QuestionContent, RequirementContent, RequirementKind, Source};
+use crate::research::ResearchCommand;
 use crate::result::ToolResult;
 use crate::revision::RevisionContent;
 use crate::state::TenantState;
@@ -89,6 +90,8 @@ pub enum Command {
     CheckRequirements {
         revision: Digest,
     },
+    /// A command of the R&D harness.
+    Research(ResearchCommand),
 }
 
 /// What a command will write, worked out before anything is written.
@@ -280,11 +283,12 @@ impl Hub {
         }
         // Every event must pass against the state the earlier ones leave
         // behind, before anything is written.
+        let at_ms = self.clock.now_ms();
         let mut trial = state.clone();
         for kind in &plan.kinds {
             TenantState::check_limits(kind)?;
             trial.check(kind)?;
-            trial.apply_kind(kind, &context.actor);
+            trial.apply_kind(kind, &context.actor, at_ms)?;
         }
         for bytes in &plan.store {
             self.artifacts.put(&context.tenant, bytes)?;
@@ -296,15 +300,17 @@ impl Hub {
                     self.artifacts.verify(&context.tenant, artifact)?;
                 }
             }
+            if let EventKind::Research { record } = kind {
+                // Evidence must still be readable intact when a trial relies on it.
+                for artifact in record.evidence() {
+                    self.artifacts.verify(&context.tenant, artifact)?;
+                }
+            }
         }
         let mut result = plan.result;
-        let appended = self.log.append_all_locked(
-            &writer,
-            &context.actor,
-            self.clock.now_ms(),
-            Some(base_seq),
-            plan.kinds,
-        );
+        let appended =
+            self.log
+                .append_all_locked(&writer, &context.actor, at_ms, Some(base_seq), plan.kinds);
         let events = match appended {
             Ok(events) => events,
             Err(error) => {
@@ -480,6 +486,10 @@ impl Hub {
             }
             Command::CheckRequirements { revision } => {
                 self.plan_requirements(context, state, revision)?
+            }
+            Command::Research(command) => {
+                let (record, result) = state.research.plan(command)?;
+                Plan::new(result).event(EventKind::Research { record })
             }
         })
     }
@@ -972,7 +982,8 @@ fn requirement_outcome(
     }
 }
 
-fn refusal(error: &Error) -> ToolResult {
+/// The standard result for a command that was refused.
+pub fn refusal(error: &Error) -> ToolResult {
     let hint = match error {
         Error::Invalid { .. } => "Correct the input and send the command again. Nothing was changed.",
         Error::NotFound { .. } => {

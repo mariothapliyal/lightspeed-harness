@@ -9,6 +9,7 @@ use crate::event::{Event, EventKind};
 use crate::evidence::EvidenceContent;
 use crate::ids::{ActorId, Digest, PartId};
 use crate::requirement::{QuestionContent, RequirementContent};
+use crate::research::ResearchState;
 use crate::revision::RevisionContent;
 
 /// Maximum byte length for free-form text metadata fields (part name, media type, material, etc.).
@@ -71,6 +72,9 @@ pub struct TenantState {
     pub evidence: BTreeMap<Digest, EvidenceContent>,
     /// Evidence identifiers in the order they were recorded.
     pub evidence_order: Vec<Digest>,
+    /// Experiments and promoted practices of the R&D harness.
+    #[serde(default)]
+    pub research: ResearchState,
     /// Number of events applied.
     pub seq: u64,
 }
@@ -119,6 +123,7 @@ impl TenantState {
             | EventKind::QuestionRaised { .. }
             | EventKind::QuestionAnswered { .. }
             | EventKind::EvidenceRecorded { .. } => {}
+            EventKind::Research { record } => ResearchState::check_limits(record)?,
         }
         Ok(())
     }
@@ -265,6 +270,7 @@ impl TenantState {
                     }
                 }
             }
+            EventKind::Research { record } => self.research.check(record, &self.artifacts)?,
         }
         Ok(())
     }
@@ -384,13 +390,13 @@ impl TenantState {
 
     pub fn apply(&mut self, event: &Event) -> Result<()> {
         self.check(&event.body.kind)?;
-        self.apply_kind(&event.body.kind, &event.body.actor);
+        self.apply_kind(&event.body.kind, &event.body.actor, event.body.at_ms)?;
         self.seq = event.body.seq;
         Ok(())
     }
 
     /// Applies an event that has already passed [`TenantState::check`].
-    pub fn apply_kind(&mut self, kind: &EventKind, actor: &ActorId) {
+    pub fn apply_kind(&mut self, kind: &EventKind, actor: &ActorId, at_ms: u64) -> Result<()> {
         match kind {
             EventKind::PartCreated { part, name } => {
                 self.parts.insert(
@@ -468,6 +474,8 @@ impl TenantState {
                 self.evidence_order.retain(|id| id != evidence);
                 self.evidence_order.push(evidence.clone());
             }
+            EventKind::Research { record } => self.research.apply(record, actor, at_ms)?,
         }
+        Ok(())
     }
 }

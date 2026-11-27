@@ -48,6 +48,7 @@ Start with the [documentation index](docs/README.md).
 | Roadmap | [docs/13-roadmap.md](docs/13-roadmap.md) |
 | Open questions | [docs/14-open-questions.md](docs/14-open-questions.md) |
 | Multi-axis machining engine | [docs/15-multi-axis-engine.md](docs/15-multi-axis-engine.md) |
+| R&D harness | [docs/16-rnd-harness.md](docs/16-rnd-harness.md) |
 
 ## Research
 
@@ -67,6 +68,7 @@ The design rests on a review of 18 public code bases read at pinned commits, the
 | The quoting engine's test suite passes (340 tests) | Anything on a real machine, controller or live model |
 | Phase 0 behaves as its 21 tests state: hashes, replay from the log, refusals, tenant separation, damage detection | Phase 0 under concurrent writers, power loss or large files |
 | Phase 1 measures five fixed STEP parts to within 1e-9 of hand maths, and their STL exports agree by a second method to 0.1% | Geometry beyond planes and cylinders bounded by lines and circles; drawings, PDF or AP242 PMI intake; any real model turn |
+| The R&D harness decides verdicts as its tests state: only a clear, evidenced win over the baseline can be promoted | Any experiment on a real machine, simulator or live model |
 
 ## What is built
 
@@ -81,7 +83,8 @@ The design rests on a review of 18 public code bases read at pinned commits, the
 | Intake reader | Reads a plain-text request into requirements and questions, quoting each line exactly |
 | Geometry worker | `crates/harness-geometry`: reads STEP and STL, checks the solid is closed, measures volume, area and box, finds holes and bosses with stable identifiers, draws SVG views |
 | Evidence | Each inspection and requirement check is recorded with its report, inputs, and the worker's name and version |
-| `lsh` | Command-line client for the hub |
+| R&D harness | Experiments with a pass rule fixed up front, trials with evidence, a verdict computed by the hub, and practices promoted from supported results. See [R&D harness](docs/16-rnd-harness.md) |
+| `lsh` | Command-line client for the hub, including `lsh research` |
 | Measurement readers | Read a measurement or simulation report (CSV or JSON) into named values with units; refuse a missing unit, a non-number or an undeclared kind. Not yet called by the hub |
 
 The code is Rust, in `crates/harness-core`, `crates/harness-geometry`, `crates/harness-cli` and [`crates/harness-measurements`](crates/harness-measurements/README.md).

@@ -31,6 +31,8 @@ Phases 0 and 1 are built and tested, in `crates/harness-core` and `crates/harnes
 
 Evaluation, security controls and the ratchet run through every phase.
 
+The [R&D harness](16-rnd-harness.md) runs alongside the phases. Its records and verdict rule are built on phase 0. It gains simulated trials with the machining engine, measured trials from phase 5, and planners that read its practices from phase 4.
+
 ## Build, adopt or learn
 
 | Area | Decision | Reason |

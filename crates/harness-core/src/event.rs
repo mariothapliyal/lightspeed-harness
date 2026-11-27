@@ -16,6 +16,7 @@ use crate::error::{Error, Result};
 use crate::evidence::EvidenceContent;
 use crate::ids::{ActorId, Digest, PartId, TenantId};
 use crate::requirement::{QuestionContent, RequirementContent};
+use crate::research::ResearchEvent;
 use crate::revision::RevisionContent;
 
 /// Default maximum size of a single JSONL event line (256 KiB).
@@ -61,6 +62,10 @@ pub enum EventKind {
     EvidenceRecorded {
         evidence: Digest,
         content: EvidenceContent,
+    },
+    /// A record of the R&D harness.
+    Research {
+        record: ResearchEvent,
     },
 }
 
