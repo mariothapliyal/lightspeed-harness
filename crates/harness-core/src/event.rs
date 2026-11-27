@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::canonical;
 use crate::error::{Error, Result};
 use crate::ids::{ActorId, Digest, PartId, TenantId};
+use crate::research::ResearchEvent;
 use crate::revision::RevisionContent;
 
 /// Default maximum size of a single JSONL event line (256 KiB).
@@ -38,6 +39,10 @@ pub enum EventKind {
     RevisionCreated {
         revision: Digest,
         content: RevisionContent,
+    },
+    /// A record of the R&D harness.
+    Research {
+        record: ResearchEvent,
     },
 }
 
