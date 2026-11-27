@@ -20,6 +20,7 @@ use crate::result::ToolResult;
 use crate::state::ArtifactInfo;
 
 pub mod stock_model;
+use stock_model::{StockRun, StockTrial};
 
 /// Names the rule used to reach a verdict, so old conclusions stay readable
 /// when the rule changes.
@@ -234,6 +235,8 @@ pub struct Trial {
     pub note: Option<String>,
     pub actor: ActorId,
     pub at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stock_model: Option<StockRun>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -288,6 +291,8 @@ pub enum ResearchEvent {
         measurements: BTreeMap<String, Number>,
         evidence: Vec<Digest>,
         note: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stock_model: Option<StockRun>,
     },
     ExperimentConcluded {
         experiment: ExperimentId,
@@ -330,8 +335,11 @@ pub enum ResearchCommand {
         evidence: Vec<Digest>,
         note: Option<String>,
     },
+    RecordStockTrial(StockTrial),
     /// Closes the experiment. The hub computes the verdict.
-    ConcludeExperiment { experiment: ExperimentId },
+    ConcludeExperiment {
+        experiment: ExperimentId,
+    },
     PromotePractice {
         practice: PracticeId,
         experiment: ExperimentId,
@@ -591,6 +599,15 @@ struct ArmData {
     limit_breaches: Vec<String>,
 }
 
+struct TrialInput {
+    truth: TruthKind,
+    outcome: Outcome,
+    measurements: BTreeMap<String, Number>,
+    evidence: Vec<Digest>,
+    note: Option<String>,
+    stock_model: Option<StockRun>,
+}
+
 impl ArmData {
     /// The limit breaches to report: the first few, then a count of the rest.
     fn breaches(&self) -> Vec<String> {
@@ -609,6 +626,44 @@ impl ArmData {
 }
 
 impl Experiment {
+    fn check_stock_trial(&self, arm: &str, run: &StockRun) -> Result<()> {
+        for trial in &self.trials {
+            if let Some(previous) = &trial.stock_model {
+                if previous.setup != run.setup {
+                    return Err(Error::invalid(
+                        "stock trial setup",
+                        "use the same blank, grid, machine, work offset and tool tolerances across all arms",
+                    ));
+                }
+                if let (Some(current), Some(previous)) =
+                    (run.sweep_subdivisions, previous.sweep_subdivisions)
+                {
+                    if current != previous {
+                        return Err(Error::invalid(
+                            "stock trial sweep",
+                            "all sweeps in an experiment must use the same subdivision count",
+                        ));
+                    }
+                }
+                if trial.arm == arm && previous.input == run.input {
+                    return Err(Error::invalid(
+                        "stock trial input",
+                        format!("already recorded as trial {} on arm {arm}", trial.n),
+                    ));
+                }
+            } else if self.spec.criterion.evidence == TruthKind::Simulated
+                && trial.truth == TruthKind::Simulated
+                && trial.outcome == Outcome::Completed
+            {
+                return Err(Error::invalid(
+                    "stock trial evidence",
+                    "cannot mix completed stock-model and externally supplied trials in a simulated verdict",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn arm_data(&self, arm: &str) -> Result<ArmData> {
         let criterion = &self.spec.criterion;
         let mut values = Vec::new();
@@ -828,6 +883,45 @@ impl ResearchState {
         })
     }
 
+    fn plan_trial(
+        &self,
+        experiment: ExperimentId,
+        arm: String,
+        input: TrialInput,
+    ) -> Result<(ResearchEvent, ToolResult)> {
+        let found = self.open_experiment(&experiment)?;
+        let n = found.trials.len() as u32 + 1;
+        let summary = if input.stock_model.is_some() {
+            format!("Recorded simulated stock trial {n} of {experiment} on arm {arm}.")
+        } else {
+            format!("Recorded trial {n} of {experiment} on arm {arm}.")
+        };
+        let mut result = ToolResult::success(summary)
+            .meta("experiment", experiment.as_str())
+            .meta("trial", n)
+            .next("Record further trials, or close the experiment with conclude_experiment.");
+        if input.truth != found.spec.criterion.evidence {
+            result.findings.push(format!(
+                "This trial is {} and the experiment counts only {} trials, so it is kept but not counted.",
+                truth_name(input.truth),
+                truth_name(found.spec.criterion.evidence)
+            ));
+        }
+        result.artifacts = input.evidence.clone();
+        let record = ResearchEvent::TrialRecorded {
+            experiment,
+            n,
+            arm,
+            truth: input.truth,
+            outcome: input.outcome,
+            measurements: input.measurements,
+            evidence: input.evidence,
+            note: input.note,
+            stock_model: input.stock_model,
+        };
+        Ok((record, result))
+    }
+
     /// Turns a command into the record to append and the reply to give.
     /// Changes nothing.
     pub fn plan(&self, command: ResearchCommand) -> Result<(ResearchEvent, ToolResult)> {
@@ -851,35 +945,30 @@ impl ResearchState {
                 measurements,
                 evidence,
                 note,
-            } => {
-                let found = self.open_experiment(&experiment)?;
-                let n = found.trials.len() as u32 + 1;
-                let mut result = ToolResult::success(format!(
-                    "Recorded trial {n} of {experiment} on arm {arm}."
-                ))
-                .meta("experiment", experiment.as_str())
-                .meta("trial", n)
-                .next("Record further trials, or close the experiment with conclude_experiment.");
-                if truth != found.spec.criterion.evidence {
-                    result.findings.push(format!(
-                        "This trial is {} and the experiment counts only {} trials, so it is kept but not counted.",
-                        truth_name(truth),
-                        truth_name(found.spec.criterion.evidence)
-                    ));
-                }
-                result.artifacts = evidence.clone();
-                let record = ResearchEvent::TrialRecorded {
-                    experiment,
-                    n,
-                    arm,
+            } => self.plan_trial(
+                experiment,
+                arm,
+                TrialInput {
                     truth,
                     outcome,
                     measurements,
                     evidence,
                     note,
-                };
-                (record, result)
-            }
+                    stock_model: None,
+                },
+            )?,
+            ResearchCommand::RecordStockTrial(stock) => self.plan_trial(
+                stock.experiment,
+                stock.arm,
+                TrialInput {
+                    truth: TruthKind::Simulated,
+                    outcome: Outcome::Completed,
+                    measurements: stock.measurements,
+                    evidence: vec![stock.evidence],
+                    note: None,
+                    stock_model: Some(stock.run),
+                },
+            )?,
             ResearchCommand::ConcludeExperiment { experiment } => {
                 let conclusion = self.open_experiment(&experiment)?.conclude()?;
                 let verdicts: Vec<String> = conclusion
@@ -1008,6 +1097,8 @@ impl ResearchState {
                 outcome,
                 measurements,
                 evidence,
+                stock_model,
+                truth,
                 ..
             } => {
                 let found = self.open_experiment(experiment)?;
@@ -1024,6 +1115,24 @@ impl ResearchState {
                     return Err(Error::invalid(
                         "arm",
                         format!("{arm} is not an arm of experiment {experiment}"),
+                    ));
+                }
+                if let Some(run) = stock_model {
+                    if *truth != TruthKind::Simulated || *outcome != Outcome::Completed {
+                        return Err(Error::invalid(
+                            "stock trial",
+                            "a stock-model trial must be completed and simulated",
+                        ));
+                    }
+                    found.check_stock_trial(arm, run)?;
+                } else if *truth == TruthKind::Simulated
+                    && *outcome == Outcome::Completed
+                    && found.spec.criterion.evidence == TruthKind::Simulated
+                    && found.trials.iter().any(|trial| trial.stock_model.is_some())
+                {
+                    return Err(Error::invalid(
+                        "stock trial evidence",
+                        "cannot mix completed stock-model and externally supplied trials in a simulated verdict",
                     ));
                 }
                 for metric in measurements.keys() {
@@ -1176,6 +1285,7 @@ impl ResearchState {
                 measurements,
                 evidence,
                 note,
+                stock_model,
             } => {
                 let found = self
                     .experiments
@@ -1191,6 +1301,7 @@ impl ResearchState {
                     note: note.clone(),
                     actor: event.actor.clone(),
                     at_ms: event.at_ms,
+                    stock_model: stock_model.clone(),
                 });
             }
             ResearchEvent::ExperimentConcluded {

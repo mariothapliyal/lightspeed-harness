@@ -9,7 +9,8 @@ use harness_kinematics::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::{Number, Outcome, ResearchCommand, ResearchState, TruthKind, MAX_TRIALS};
+use super::{Number, ResearchCommand, ResearchState, TruthKind, MAX_TRIALS};
+use crate::canonical;
 use crate::state::ArtifactInfo;
 use crate::{Command, Context, Digest, Error, ExperimentId, Hub, Result, ToolResult};
 
@@ -30,6 +31,25 @@ pub struct StockTrialSpec {
     tool: Tool,
     work_offset: WorkOffset,
     cuts: Vec<Cut>,
+}
+
+/// Identities of the fixed setup and the full input, kept in the trial event
+/// so comparison and repeat checks also work after a log replay.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StockRun {
+    pub(super) setup: Digest,
+    pub(super) input: Digest,
+    pub(super) sweep_subdivisions: Option<u32>,
+}
+
+/// A computed trial prepared by this module, not a caller-provided result.
+#[derive(Clone, Debug)]
+pub struct StockTrial {
+    pub(super) experiment: ExperimentId,
+    pub(super) arm: String,
+    pub(super) measurements: BTreeMap<String, Number>,
+    pub(super) evidence: Digest,
+    pub(super) run: StockRun,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -84,10 +104,30 @@ struct Evidence<'a> {
     initial: VolumeBounds,
     remaining: VolumeBounds,
     measurements: &'a BTreeMap<String, Number>,
+    stock_model: &'a StockRun,
+}
+
+fn input_digest<T: Serialize>(value: &T) -> Result<Digest> {
+    fn canonicalize_zero(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Object(fields) => fields.values_mut().for_each(canonicalize_zero),
+            serde_json::Value::Array(items) => items.iter_mut().for_each(canonicalize_zero),
+            serde_json::Value::Number(number)
+                if number.is_f64() && number.as_f64() == Some(0.0) =>
+            {
+                *value = serde_json::Value::from(0.0);
+            }
+            _ => {}
+        }
+    }
+
+    let mut value = serde_json::to_value(value)?;
+    canonicalize_zero(&mut value);
+    canonical::digest(&value)
 }
 
 impl StockTrialSpec {
-    fn simulate(&self) -> Result<(VolumeBounds, VolumeBounds)> {
+    fn check_budget(&self) -> Result<()> {
         if !(1..=MAX_CUTS).contains(&self.cuts.len()) {
             return Err(Error::invalid(
                 "stock trial cuts",
@@ -115,6 +155,40 @@ impl StockTrialSpec {
                 format!("grid cells times cut passes times cutter segments exceeds {MAX_WORK}"),
             ));
         }
+        Ok(())
+    }
+
+    fn run_identity(&self) -> Result<StockRun> {
+        let mut sweep_subdivisions = None;
+        for cut in &self.cuts {
+            if let Cut::Sweep { subdivisions, .. } = *cut {
+                if sweep_subdivisions.is_some_and(|previous| previous != subdivisions) {
+                    return Err(Error::invalid(
+                        "stock trial sweep",
+                        "all sweeps in an experiment must use the same subdivision count",
+                    ));
+                }
+                sweep_subdivisions = Some(subdivisions);
+            }
+        }
+        let setup = input_digest(&(
+            MODEL,
+            &self.blank,
+            self.divisions,
+            &self.machine,
+            self.work_offset,
+            self.tool.cutter_radial_tolerance_mm,
+            self.tool.settings.measured_tolerance_mm,
+        ))?;
+        let input = input_digest(self)?;
+        Ok(StockRun {
+            setup,
+            input,
+            sweep_subdivisions,
+        })
+    }
+
+    fn simulate(&self) -> Result<(VolumeBounds, VolumeBounds)> {
         let machine = Machine::new(self.machine.clone())
             .map_err(|e| Error::invalid("machine profile", e.to_string()))?;
         let [inward, outward] = self.tool.cutter_radial_tolerance_mm;
@@ -208,6 +282,9 @@ pub fn record_stock_trial(
         }
     }
 
+    input.check_budget()?;
+    let run = input.run_identity()?;
+    found.check_stock_trial(&arm, &run)?;
     let (initial, remaining) = input.simulate()?;
     let measurements = [
         (CERTAIN, remaining.certain_mm3),
@@ -226,17 +303,16 @@ pub fn record_stock_trial(
         initial,
         remaining,
         measurements: &measurements,
+        stock_model: &run,
     })?;
     let digest = Digest::of(&bytes);
-    let command = ResearchCommand::RecordTrial {
+    let command = ResearchCommand::RecordStockTrial(StockTrial {
         experiment,
         arm,
-        truth: TruthKind::Simulated,
-        outcome: Outcome::Completed,
         measurements,
-        evidence: vec![digest.clone()],
-        note: None,
-    };
+        evidence: digest.clone(),
+        run,
+    });
     // Check the exact trial against the state it would see after AddArtifact.
     // The hub still validates the real record and verifies the evidence bytes.
     state

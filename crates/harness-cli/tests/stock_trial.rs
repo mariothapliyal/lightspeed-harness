@@ -149,13 +149,178 @@ fn records_computed_bounds_with_replayable_evidence() {
             json!({"certain_mm3": lower, "possible_mm3": upper})
         );
         assert_eq!(evidence["measurements"], trial["measurements"]);
+        assert_eq!(evidence["stock_model"], trial["stock_model"]);
     }
 
-    let repeated = h.simulate("base", &stationary, true);
-    assert_eq!(repeated["artifacts"], base["artifacts"]);
-    assert_eq!(h.verify()["artifacts"].as_object().unwrap().len(), 2);
+    let repeated = h.simulate("base", &stationary, false);
+    assert!(repeated["summary"]
+        .as_str()
+        .unwrap()
+        .contains("already recorded as trial 1"));
+    let mut equivalent = stock();
+    equivalent["cuts"][0]["joints"]["linear_mm"][2] = json!(-0.0);
+    let equivalent = h.file("equivalent.json", &equivalent);
+    h.simulate("base", &equivalent, false);
+    assert_eq!(h.verify(), state);
     let done = h.run(&["research", "conclude", "e1"], true);
-    assert_eq!(done["metadata"]["conclusion"]["baseline"]["counted"], 2);
+    assert_eq!(done["metadata"]["conclusion"]["baseline"]["counted"], 1);
+}
+
+#[test]
+fn retry_reuses_evidence_when_only_the_artifact_was_stored() {
+    let source = Harness::new();
+    source.open(&spec("simulated"));
+    let input = source.file("stock.json", &stock());
+    let reply = source.simulate("base", &input, true);
+    let digest = Digest::parse(reply["artifacts"][0].as_str().unwrap()).unwrap();
+    let bytes = Hub::open(source.0.path())
+        .artifact(&TenantId::parse("shop").unwrap(), &digest)
+        .unwrap();
+
+    let h = Harness::new();
+    h.open(&spec("simulated"));
+    let cached = h.0.path().join("cached-report.json");
+    std::fs::write(&cached, bytes).unwrap();
+    h.run(
+        &[
+            "add-artifact",
+            cached.to_str().unwrap(),
+            "--media-type",
+            "application/json",
+        ],
+        true,
+    );
+    assert_eq!(h.verify()["seq"], 2);
+    assert_eq!(
+        h.simulate("base", &input, true)["artifacts"],
+        reply["artifacts"]
+    );
+    let recorded = h.verify();
+    assert_eq!(recorded["seq"], 3);
+    h.simulate("base", &input, false);
+    assert_eq!(h.verify(), recorded);
+}
+
+#[test]
+fn refuses_a_changed_setup_or_sweep_resolution_across_arms() {
+    let h = Harness::new();
+    h.open(&spec("simulated"));
+    let mut input = stock();
+    input["cuts"] = json!([{
+        "kind": "sweep",
+        "start": {"linear_mm": [0.5, 0, 0], "rotary_deg": []},
+        "end": {"linear_mm": [2.5, 0, 0], "rotary_deg": []},
+        "subdivisions": 4
+    }]);
+    let path = h.file("base.json", &input);
+    h.simulate("base", &path, true);
+    let before = h.verify();
+    let mut coarse = input.clone();
+    coarse["divisions"] = json!([1, 1, 1]);
+    let mut looser = input.clone();
+    looser["tool"]["cutter_radial_tolerance_mm"] = json!([0, 1]);
+    let mut wider = input.clone();
+    wider["blank"]["outer"][1][0] = json!(4);
+    let mut fewer_subdivisions = input.clone();
+    fewer_subdivisions["cuts"][0]["subdivisions"] = json!(2);
+    let mut mixed_subdivisions = input.clone();
+    mixed_subdivisions["cuts"] = json!([input["cuts"][0], fewer_subdivisions["cuts"][0]]);
+    for (changed, reason) in [
+        (coarse, "same blank, grid"),
+        (looser, "same blank, grid"),
+        (wider, "same blank, grid"),
+        (fewer_subdivisions, "same subdivision count"),
+        (mixed_subdivisions, "same subdivision count"),
+    ] {
+        let path = h.file("candidate.json", &changed);
+        let reply = h.simulate("candidate", &path, false);
+        assert!(reply["summary"].as_str().unwrap().contains(reason));
+        assert_eq!(h.verify(), before);
+    }
+}
+
+#[test]
+fn comparable_distinct_runs_can_promote_a_simulated_practice() {
+    let h = Harness::new();
+    h.open(&spec("simulated"));
+    for x in [0.48, 0.5, 0.52] {
+        let mut input = stock();
+        input["cuts"][0]["joints"]["linear_mm"][0] = json!(x);
+        let path = h.file("base.json", &input);
+        h.simulate("base", &path, true);
+        input["cuts"] = json!([{
+            "kind": "sweep",
+            "start": {"linear_mm": [x, 0, 0], "rotary_deg": []},
+            "end": {"linear_mm": [2.5, 0, 0], "rotary_deg": []},
+            "subdivisions": 4
+        }]);
+        let path = h.file("candidate.json", &input);
+        h.simulate("candidate", &path, true);
+    }
+    let done = h.run(&["research", "conclude", "e1"], true);
+    let conclusion = &done["metadata"]["conclusion"];
+    assert_eq!(conclusion["baseline"]["counted"], 3);
+    assert_eq!(conclusion["candidates"][0]["counted"], 3);
+    assert_eq!(conclusion["candidates"][0]["verdict"], "supported");
+    h.run(
+        &[
+            "research",
+            "promote",
+            "e1",
+            "--arm",
+            "candidate",
+            "--practice",
+            "use-sweep",
+            "--statement",
+            "Use the sweep when comparing simulated remaining-volume bounds.",
+        ],
+        true,
+    );
+    assert_eq!(
+        h.verify()["research"]["practices"]["use-sweep"]["evidence"],
+        "simulated"
+    );
+}
+
+#[test]
+fn cannot_mix_completed_stock_and_external_simulated_trials_in_either_order() {
+    for stock_first in [true, false] {
+        let h = Harness::new();
+        h.open(&spec("simulated"));
+        let input = h.file("stock.json", &stock());
+        let external = h.file("report.json", &json!({"source": "external simulation"}));
+        let report = h.run(
+            &[
+                "add-artifact",
+                external.to_str().unwrap(),
+                "--media-type",
+                "application/json",
+            ],
+            true,
+        );
+        let manual = [
+            "research",
+            "trial",
+            "e1",
+            "--arm",
+            "candidate",
+            "--truth",
+            "simulated",
+            "--measure",
+            "remaining_possible_mm3=1",
+            "--evidence",
+            report["artifacts"][0].as_str().unwrap(),
+        ];
+        let (before, refusal) = if stock_first {
+            h.simulate("base", &input, true);
+            (h.verify(), h.run(&manual, false))
+        } else {
+            h.run(&manual, true);
+            (h.verify(), h.simulate("base", &input, false))
+        };
+        assert!(refusal["summary"].as_str().unwrap().contains("cannot mix"));
+        assert_eq!(h.verify(), before);
+    }
 }
 
 #[test]

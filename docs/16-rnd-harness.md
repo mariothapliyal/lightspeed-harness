@@ -83,7 +83,7 @@ Every command goes through the hub and returns the standard result shape. A comm
 |---|---|---|
 | `open_experiment` | `lsh research open <id> <spec.json>` | No baseline, fewer than two arms, undeclared metric, fewer than 3 trials per arm, no conditions |
 | `record_trial` | `lsh research trial <id> --arm <arm> --truth measured\|simulated --measure <metric>=<value> --evidence <digest>` | Unknown arm or metric, missing required metric, no evidence, evidence not stored or damaged, experiment concluded |
-| Stock-model trial | `lsh research simulate-stock <id> --arm <arm> <stock.json>` | Unknown arm, incompatible metric or unit, invalid stock input, experiment concluded |
+| Stock-model trial | `lsh research simulate-stock <id> --arm <arm> <stock.json>` | Unknown arm, incompatible metric or unit, invalid or incompatible stock input, same input already recorded on this arm, experiment concluded |
 | `conclude_experiment` | `lsh research conclude <id>` | Already concluded |
 | `promote_practice` | `lsh research promote <id> --arm <arm> --practice <id> --statement <text>` | Not concluded, arm not supported, result already in force |
 | `retire_practice` | `lsh research retire <practice> --reason <text>` | Unknown or already retired |
@@ -131,9 +131,11 @@ The trial records whichever of these metrics the experiment declares. An experim
 
 Start from this [synthetic stock input](../crates/harness-cli/tests/fixtures/stock-trial.json). Declare the machine, tool (including inward and outward cutter radial tolerances), work offset and grid divisions. A `box` blank uses inner and outer `[min, max]` pairs. A `round_bar` uses `origin_mm`, `axis`, and inner and outer objects with `min_axial_mm`, `max_axial_mm` and `radius_mm`. For a `stationary` cut provide `joints`; for a `sweep` provide `start`, `end` and `subdivisions`. Each joint pose has `linear_mm` in machine linear-axis order and `rotary_deg` in rotary profile order. The input file is bounded to 128 KiB and 256 cuts; grid cells × summed passes × cutter profile segments cannot exceed 16,777,216. One stationary cut or one sweep subdivision is one pass. The [stock model's own limits](15-multi-axis-engine.md#step-2-stock-proof) also apply.
 
-The hub stores a versioned JSON report with the inputs, experiment and arm, initial and final volume bounds, and the trial measurements. The trial references that report by hash. Bad inputs are refused before either write. Evidence storage and trial recording are separate hub commands; if storage is interrupted, run `lsh verify` before retrying. An evidence artifact can exist without a recorded trial.
+The first recorded stock trial fixes the blank, grid, machine profile, work offset, and radial and measured-gauge tolerances for every stock trial in the experiment. All sweeps must use the same subdivision count, including sweeps within one trial. Paths and physical tool definitions can vary. An identical parsed input on the same arm is refused before any write, even after reopening the hub. A simulated verdict cannot mix completed built-in stock trials and externally supplied simulated trials.
 
-These bounds depend on the supplied envelopes, tool and discretisation. The command does not verify the declared arm or conditions against the input, check travel or collisions, model controller interpolation or establish that a cut is safe. Repeating the same deterministic input does not produce independent trials; a verdict on a bound is not proof of actual stock volume or of performance on a machine.
+The hub stores a versioned JSON report with the inputs, experiment and arm, initial and final volume bounds, and the trial measurements. The trial links to the report by hash and records the setup and input hashes. Evidence storage and trial recording are separate hub commands. If storage is interrupted, run `lsh verify` first: an evidence artifact without a trial can be reused on retry, but an already recorded input does not append another trial. Use one writer per tenant until tenant locking is available.
+
+These bounds depend on the supplied envelopes, tool and discretisation. The command does not verify the declared arm or conditions against the input, check travel or collisions, model controller interpolation or establish that a cut is safe. Distinct inputs are not necessarily independent samples. The verdict compares the chosen bound, not the interval as a whole, and is not proof of actual stock volume or of performance on a machine.
 
 ## What is and is not proven
 
