@@ -955,3 +955,104 @@ impl Options<'_> {
         options
     }
 }
+
+#[cfg(test)]
+mod option_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use crate::geometry::{Feature, FeatureKind};
+    use crate::shop::{CuttingTool, MaterialPrice};
+
+    #[test]
+    fn shortening_a_high_opening_blind_pilot_keeps_the_counterbore_blocked() {
+        let pilot = Feature {
+            id: "pilot".to_owned(),
+            kind: FeatureKind::Hole,
+            diameter_mm: 3.0,
+            length_mm: 6.0,
+            through: Some(false),
+            axis_origin_mm: [0.0; 3],
+            axis_direction: [0.0, 0.0, 1.0],
+        };
+        let counterbore = Feature {
+            id: "counterbore".to_owned(),
+            diameter_mm: 8.0,
+            through: Some(true),
+            axis_origin_mm: [0.0, 0.0, 6.0],
+            ..pilot.clone()
+        };
+        let shape = PartShape {
+            bbox_mm: [20.0, 20.0, 12.0],
+            volume_mm3: 4400.0,
+            holes: vec![pilot, counterbore],
+        };
+        let material = "steel";
+        let name = "mill";
+        let profile = MachineProfile {
+            name: name.to_owned(),
+            travel_mm: [30.0; 3],
+            materials: BTreeSet::from([material.to_owned()]),
+            tools: vec![CuttingTool {
+                diameter_mm: 3.0,
+                reach_mm: 4.0,
+            }],
+        };
+        let digest = Digest::of(b"test");
+        let findings = profile_check(&shape, Some(material), &profile, 0.0);
+        assert_eq!(findings.len(), 2);
+        let report = DfmReport {
+            revision: digest.clone(),
+            inspection: digest.clone(),
+            shop: TenantId::parse("shop").unwrap(),
+            price_book: None,
+            profiles: BTreeMap::from([(
+                name.to_owned(),
+                ProfileCheck {
+                    profile: digest,
+                    capable: false,
+                    findings,
+                },
+            )]),
+            assumptions: Vec::new(),
+        };
+        let book = PriceBook {
+            materials: BTreeMap::from([(
+                material.to_owned(),
+                MaterialPrice {
+                    density_kg_m3: 7800.0,
+                    price_per_kg_cents: 1000,
+                    removal_rate_mm3_min: 5000.0,
+                },
+            )]),
+            machine_rate_cents_per_hour: BTreeMap::from([(name.to_owned(), 6000)]),
+            setup_cents: 0,
+            per_hole_minutes: 0.0,
+            stock_allowance_mm_per_side: 0.0,
+            gst_basis_points: 0,
+            validity_days: 1,
+        };
+        let profiles = BTreeMap::from([(name.to_owned(), profile)]);
+        let options = Options {
+            book: &book,
+            profiles: &profiles,
+            shape: &shape,
+            material: Some(material),
+            quantity: Some(1),
+        };
+        let proposed = options.propose(&report);
+        let shortened = proposed
+            .iter()
+            .find(|option| option.finding.location == "pilot")
+            .unwrap();
+        assert!(matches!(
+            shortened.change,
+            Change::Hole { depth_mm: 4.0, .. }
+        ));
+        assert_eq!(shortened.remaining_findings.len(), 1);
+        let remaining = &shortened.remaining_findings[0];
+        assert_eq!(remaining.location, "counterbore");
+        assert!(matches!(remaining.issue, DfmIssue::HoleReach));
+        assert!(remaining.reason.contains("needs 6.000 mm of reach"));
+    }
+}

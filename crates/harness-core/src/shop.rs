@@ -215,6 +215,12 @@ impl PartShape {
             let volume = |d: f64, l: f64| PI * (d / 2.0).powi(2) * l;
             adjusted.volume_mm3 +=
                 volume(hole.diameter_mm, hole.length_mm) - volume(diameter_mm, length_mm);
+            if hole.through == Some(false) && opens_into_high_shoulder(hole, &self.holes) {
+                let shift = hole.length_mm - length_mm;
+                for (origin, direction) in hole.axis_origin_mm.iter_mut().zip(hole.axis_direction) {
+                    *origin += shift * direction;
+                }
+            }
             hole.diameter_mm = diameter_mm;
             hole.length_mm = length_mm;
         }
@@ -240,6 +246,14 @@ pub(crate) fn required_reach(hole: &Feature, holes: &[Feature]) -> f64 {
 
 fn shares_bore(hole: &Feature, other: &Feature) -> bool {
     joined_extent(hole, other).is_some()
+}
+
+fn opens_into_high_shoulder(pilot: &Feature, holes: &[Feature]) -> bool {
+    holes.iter().any(|shoulder| {
+        shoulder.diameter_mm > pilot.diameter_mm
+            && joined_extent(pilot, shoulder)
+                .is_some_and(|(low, high)| low > 0.0 && high >= pilot.length_mm)
+    })
 }
 
 fn joined_extent(hole: &Feature, other: &Feature) -> Option<(f64, f64)> {
