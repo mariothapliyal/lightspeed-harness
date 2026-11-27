@@ -166,8 +166,13 @@ impl FsEventLog {
             fs::create_dir_all(parent)?;
         }
         let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-        file.write_all(&line)?;
-        file.sync_all()?;
+        let length_before = file.metadata()?.len();
+        if let Err(error) = file.write_all(&line).and_then(|()| file.sync_all()) {
+            // Remove any partial entry so the earlier history stays readable.
+            let _ = file.set_len(length_before);
+            heads.remove(tenant);
+            return Err(error.into());
+        }
         heads.insert(
             tenant.clone(),
             Head {
