@@ -98,8 +98,10 @@ struct Head {
 }
 
 /// A tenant's cross-process write lock, released when dropped.
-pub struct TenantLock {
+pub(crate) struct TenantLock {
     tenant: TenantId,
+    /// The tenant folder the lock was taken in, so it cannot stand in for another log's lock.
+    dir: PathBuf,
     _file: fs::File,
 }
 
@@ -153,7 +155,7 @@ impl FsEventLog {
     /// Takes the tenant's cross-process write lock, held until the returned guard is dropped.
     /// Commands hold it from reading the state they are checked against until their
     /// entries are committed, so two processes never plan against the same history.
-    pub fn lock_tenant(&self, tenant: &TenantId) -> Result<TenantLock> {
+    pub(crate) fn lock_tenant(&self, tenant: &TenantId) -> Result<TenantLock> {
         let dir = self.root.join(tenant.as_str());
         fs::create_dir_all(&dir)?;
         let file = OpenOptions::new()
@@ -164,6 +166,7 @@ impl FsEventLog {
         file.lock()?;
         Ok(TenantLock {
             tenant: tenant.clone(),
+            dir,
             _file: file,
         })
     }
@@ -275,6 +278,11 @@ impl FsEventLog {
     fn read_committed(&self, tenant: &TenantId) -> Result<(Vec<Event>, u64)> {
         // The head is read once, before the log: the log only grows past what it commits.
         let head = self.head_bytes(tenant)?;
+        self.read_against(tenant, head)
+    }
+
+    /// Reads the log against a head record read before it.
+    fn read_against(&self, tenant: &TenantId, head: Option<Vec<u8>>) -> Result<(Vec<Event>, u64)> {
         let file = match fs::File::open(self.path(tenant)) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -283,6 +291,11 @@ impl FsEventLog {
             }
             Err(error) => return Err(error.into()),
         };
+        if head.is_none() && self.head_bytes(tenant)?.is_some() {
+            // The first writer records an empty head before it opens the log, so this
+            // log was begun after the head was read: nothing was committed then.
+            return Ok((Vec::new(), 0));
+        }
         let committed = head.as_deref().and_then(parse_seq).unwrap_or(u64::MAX);
         let mut reader = BufReader::new(file);
         let mut events = Vec::new();
@@ -369,7 +382,7 @@ impl FsEventLog {
     }
 
     /// `append_all` for a caller that already holds the tenant's lock.
-    pub fn append_all_locked(
+    pub(crate) fn append_all_locked(
         &self,
         lock: &TenantLock,
         actor: &ActorId,
@@ -378,6 +391,12 @@ impl FsEventLog {
         kinds: Vec<EventKind>,
     ) -> Result<Vec<Event>> {
         let tenant = &lock.tenant;
+        if lock.dir != self.root.join(tenant.as_str()) {
+            return Err(Error::invalid(
+                "event log",
+                "the lock held was taken on a different log",
+            ));
+        }
         let mut heads = self
             .heads
             .lock()
@@ -674,6 +693,36 @@ mod tests {
         assert_eq!(log.read(&tenant()).unwrap().len(), 3);
         drop(held);
         assert_eq!(writer.join().unwrap().unwrap().body.seq, 4);
+    }
+
+    #[test]
+    fn a_read_that_found_no_head_ignores_a_first_commit_made_since() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = log_with_three(dir.path());
+        let (events, len) = log.read_against(&tenant(), None).unwrap();
+        assert!(events.is_empty());
+        assert_eq!(len, 0);
+        fs::remove_file(log.head_path(&tenant())).unwrap();
+        assert!(log.read(&tenant()).is_err());
+    }
+
+    #[test]
+    fn a_lock_from_another_log_does_not_allow_an_append() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let log = log_with_three(dir.path());
+        let wrong = FsEventLog::new(other.path())
+            .lock_tenant(&tenant())
+            .unwrap();
+        let actor = ActorId::parse("library").unwrap();
+        let refused = log.append_all_locked(&wrong, &actor, 9, None, vec![part_created("d")]);
+        assert!(matches!(refused, Err(Error::Invalid { .. })), "{refused:?}");
+        assert_eq!(log.read(&tenant()).unwrap().len(), 3);
+        let right = log.lock_tenant(&tenant()).unwrap();
+        let appended = log
+            .append_all_locked(&right, &actor, 9, None, vec![part_created("d")])
+            .unwrap();
+        assert_eq!(appended[0].body.seq, 4);
     }
 
     #[test]
