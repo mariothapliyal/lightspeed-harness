@@ -1,18 +1,21 @@
 //! Authenticated HTTP access to the customer tool registry.
 
 use std::collections::BTreeMap;
-use std::io::{self, Read};
-use std::net::SocketAddr;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use harness_core::{ActorId, Digest, Error, Hub, TenantId, ToolResult};
 use serde_json::{json, Value};
-use tiny_http::{Header, Method, Request, Response, Server};
 
 use crate::{call, tools, CallError, Identity, MAX_REQUEST_BYTES};
 
 pub const DEFAULT_MAX_BODY_BYTES: u64 = MAX_REQUEST_BYTES;
+const MAX_WORKERS: usize = 16;
+const MAX_HEAD_BYTES: u64 = 16 * 1024;
+const IO_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct Credentials(BTreeMap<Digest, Identity>);
 
@@ -64,16 +67,8 @@ impl Credentials {
         Ok(Self(entries))
     }
 
-    fn identify(&self, request: &Request) -> Option<&Identity> {
-        let mut headers = request
-            .headers()
-            .iter()
-            .filter(|header| header.field.equiv("Authorization"));
-        let header = headers.next()?;
-        if headers.next().is_some() {
-            return None;
-        }
-        let (scheme, token) = header.value.as_str().split_once(' ')?;
+    fn identify(&self, headers: &[httparse::Header<'_>]) -> Option<&Identity> {
+        let (scheme, token) = header(headers, "Authorization").ok()??.split_once(' ')?;
         if !scheme.eq_ignore_ascii_case("Bearer") {
             return None;
         }
@@ -82,7 +77,7 @@ impl Credentials {
 }
 
 pub struct HttpServer<'a> {
-    server: Server,
+    listener: TcpListener,
     hub: &'a Hub,
     credentials: Credentials,
     max_body_bytes: u64,
@@ -105,9 +100,9 @@ impl<'a> HttpServer<'a> {
                 "invalid HTTP body limit",
             ));
         }
-        let server = Server::http(address).map_err(io::Error::other)?;
+        let listener = TcpListener::bind(address)?;
         Ok(Self {
-            server,
+            listener,
             hub,
             credentials,
             max_body_bytes,
@@ -115,64 +110,112 @@ impl<'a> HttpServer<'a> {
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.server
-            .server_addr()
-            .to_ip()
-            .ok_or_else(|| io::Error::other("expected a TCP listener"))
+        self.listener.local_addr()
     }
 
     pub fn serve(&self) -> io::Result<()> {
-        self.serve_requests(std::iter::repeat_with(|| self.server.recv()))
+        self.serve_connections(self.listener.incoming(), MAX_WORKERS)
     }
 
-    fn serve_requests(
+    fn serve_connections(
         &self,
-        requests: impl IntoIterator<Item = io::Result<Request>>,
+        connections: impl IntoIterator<Item = io::Result<TcpStream>>,
+        limit: usize,
     ) -> io::Result<()> {
+        let active = AtomicUsize::new(0);
         thread::scope(|scope| {
-            for request in requests {
-                let request = request?;
-                thread::Builder::new().spawn_scoped(scope, move || self.respond(request))?;
+            for connection in connections {
+                let stream = connection?;
+                dispatch(stream, &active, limit, |stream, slot| {
+                    thread::Builder::new().spawn_scoped(scope, move || {
+                        let _slot = slot;
+                        self.respond(stream);
+                    })?;
+                    Ok(())
+                });
             }
             Ok(())
         })
     }
 
-    /// Handles at most one request; returns false if no request arrived in time.
+    /// Handles at most one connection; do not call concurrently with `serve`.
     pub fn serve_next(&self, timeout: Duration) -> io::Result<bool> {
-        if let Some(request) = self.server.recv_timeout(timeout)? {
-            self.respond(request);
+        let start = Instant::now();
+        self.listener.set_nonblocking(true)?;
+        let accepted = loop {
+            match self.listener.accept() {
+                Ok((stream, _)) => break Ok(Some(stream)),
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    let remaining = timeout.saturating_sub(start.elapsed());
+                    if remaining.is_zero() {
+                        break Ok(None);
+                    }
+                    thread::sleep(remaining.min(Duration::from_millis(2)));
+                }
+                Err(err) => break Err(err),
+            }
+        };
+        self.listener.set_nonblocking(false)?;
+        if let Some(stream) = accepted? {
+            stream.set_nonblocking(false)?;
+            self.respond(stream);
             Ok(true)
         } else {
             Ok(false)
         }
     }
 
-    fn respond(&self, mut request: Request) {
-        let (status, body) = self.route(&mut request);
-        let mut response = Response::from_string(body.to_string()).with_status_code(status);
-        if let Ok(header) = Header::from_bytes("Content-Type", "application/json") {
-            response.add_header(header);
+    fn respond(&self, stream: TcpStream) {
+        if stream.set_read_timeout(Some(IO_TIMEOUT)).is_err()
+            || stream.set_write_timeout(Some(IO_TIMEOUT)).is_err()
+        {
+            return;
         }
-        if status == 401 {
-            if let Ok(header) = Header::from_bytes("WWW-Authenticate", "Bearer") {
-                response.add_header(header);
-            }
-        }
-        // A client disconnect must not stop the listener.
-        let _ = request.respond(response);
+        let mut reader = BufReader::new(stream);
+        let (status, body) = self.read_request(&mut reader);
+        let _ = write_response(reader.get_mut(), status, &body);
     }
 
-    fn route(&self, request: &mut Request) -> (u16, Value) {
-        let Some(identity) = self.credentials.identify(request) else {
+    fn read_request(&self, reader: &mut BufReader<TcpStream>) -> (u16, Value) {
+        let mut head = Vec::new();
+        loop {
+            let start = head.len();
+            match read_line(
+                reader,
+                &mut head,
+                MAX_HEAD_BYTES.saturating_sub(start as u64),
+            ) {
+                Ok(()) if &head[start..] == b"\r\n" => break,
+                Ok(()) => {}
+                Err(_) => return bad_request(),
+            }
+        }
+        let mut headers = [httparse::EMPTY_HEADER; 64];
+        let mut request = httparse::Request::new(&mut headers);
+        if !matches!(request.parse(&head), Ok(httparse::Status::Complete(_))) {
+            return bad_request();
+        }
+        let (Some(method), Some(path)) = (request.method, request.path) else {
+            return bad_request();
+        };
+        self.route(reader, method, path, request.headers)
+    }
+
+    fn route(
+        &self,
+        reader: &mut BufReader<TcpStream>,
+        method: &str,
+        path: &str,
+        headers: &[httparse::Header<'_>],
+    ) -> (u16, Value) {
+        let Some(identity) = self.credentials.identify(headers) else {
             return refusal(
                 401,
                 "Authentication required.",
                 "Supply a valid bearer token.",
             );
         };
-        let path = request.url();
-        if request.method() == &Method::Get && path == "/v1/tools" {
+        if method == "GET" && path == "/v1/tools" {
             return (200, json!({"tools": tools()}));
         }
         let Some(name) = path
@@ -185,14 +228,13 @@ impl<'a> HttpServer<'a> {
                 "Use GET /v1/tools or POST /v1/tools/{name}.",
             );
         };
-        if request.method() != &Method::Post {
+        if method != "POST" {
             return refusal(
                 405,
                 "Tool calls require POST.",
                 "Send a POST request with a JSON object.",
             );
         }
-        let name = name.to_owned();
         let too_large = || {
             refusal(
                 413,
@@ -200,27 +242,52 @@ impl<'a> HttpServer<'a> {
                 &format!("Send no more than {} bytes of JSON.", self.max_body_bytes),
             )
         };
-        if request
-            .body_length()
-            .is_some_and(|len| len as u64 > self.max_body_bytes)
-        {
-            return too_large();
+        let Ok(length) = header(headers, "Content-Length") else {
+            return bad_request();
+        };
+        let Ok(transfer) = header(headers, "Transfer-Encoding") else {
+            return bad_request();
+        };
+        let (length, chunked) = match (length, transfer) {
+            (None, None) => (0, false),
+            (Some(len), None) if !len.is_empty() && len.bytes().all(|b| b.is_ascii_digit()) => {
+                match len.parse::<u64>() {
+                    Ok(len) if len <= self.max_body_bytes => (len, false),
+                    _ => return too_large(),
+                }
+            }
+            (None, Some(encoding)) if encoding.eq_ignore_ascii_case("chunked") => (0, true),
+            _ => return bad_request(),
+        };
+        match header(headers, "Expect") {
+            Ok(None) => {}
+            Ok(Some(value)) if value.eq_ignore_ascii_case("100-continue") => {
+                if reader
+                    .get_mut()
+                    .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+                    .is_err()
+                {
+                    return bad_request();
+                }
+            }
+            _ => {
+                return refusal(
+                    417,
+                    "Unsupported expectation.",
+                    "Use Expect: 100-continue or omit the header.",
+                )
+            }
         }
         let mut body = Vec::new();
-        if request
-            .as_reader()
-            .take(self.max_body_bytes + 1)
-            .read_to_end(&mut body)
-            .is_err()
-        {
-            return refusal(
-                400,
-                "Could not read the request body.",
-                "Send a complete JSON object.",
-            );
-        }
-        if body.len() as u64 > self.max_body_bytes {
-            return too_large();
+        let read = if chunked {
+            read_chunks(reader, &mut body, self.max_body_bytes)
+        } else {
+            read_bytes(reader, &mut body, length)
+        };
+        match read {
+            Ok(()) => {}
+            Err(BodyError::TooLarge) => return too_large(),
+            Err(BodyError::Invalid) => return bad_request(),
         }
         let Ok(arguments) = serde_json::from_slice(&body) else {
             return refusal(
@@ -229,7 +296,7 @@ impl<'a> HttpServer<'a> {
                 "Send a JSON object of tool arguments.",
             );
         };
-        match call(self.hub, identity, &name, &arguments) {
+        match call(self.hub, identity, name, &arguments) {
             Ok(result) => (200, json!(result)),
             Err(CallError::UnknownTool) => refusal(
                 404,
@@ -241,6 +308,158 @@ impl<'a> HttpServer<'a> {
             }
         }
     }
+}
+
+struct Slot<'a>(&'a AtomicUsize);
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+fn dispatch<'a>(
+    mut stream: TcpStream,
+    active: &'a AtomicUsize,
+    limit: usize,
+    launch: impl FnOnce(TcpStream, Slot<'a>) -> io::Result<()>,
+) {
+    if active
+        .fetch_update(Ordering::Acquire, Ordering::Relaxed, |n| {
+            (n < limit).then(|| n + 1)
+        })
+        .is_ok()
+    {
+        let slot = Slot(active);
+        if stream
+            .try_clone()
+            .and_then(|worker_stream| launch(worker_stream, slot))
+            .is_ok()
+        {
+            return;
+        }
+    }
+    let (status, body) = refusal(503, "HTTP service is busy.", "Retry the request later.");
+    if stream
+        .set_write_timeout(Some(Duration::from_millis(100)))
+        .is_ok()
+    {
+        let _ = write_response(&mut stream, status, &body);
+    }
+}
+
+fn header<'a>(headers: &[httparse::Header<'a>], name: &str) -> Result<Option<&'a str>, ()> {
+    let mut found = headers.iter().filter(|h| h.name.eq_ignore_ascii_case(name));
+    let Some(head) = found.next() else {
+        return Ok(None);
+    };
+    if found.next().is_some() {
+        return Err(());
+    }
+    Ok(Some(
+        std::str::from_utf8(head.value)
+            .map_err(|_| ())?
+            .trim_matches([' ', '\t']),
+    ))
+}
+
+fn read_line(reader: &mut impl BufRead, bytes: &mut Vec<u8>, limit: u64) -> io::Result<()> {
+    let start = bytes.len();
+    reader.take(limit).read_until(b'\n', bytes)?;
+    if bytes[start..].ends_with(b"\r\n") {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unterminated HTTP line",
+        ))
+    }
+}
+
+enum BodyError {
+    Invalid,
+    TooLarge,
+}
+
+fn read_bytes(reader: &mut impl Read, body: &mut Vec<u8>, length: u64) -> Result<(), BodyError> {
+    let count = reader
+        .take(length)
+        .read_to_end(body)
+        .map_err(|_| BodyError::Invalid)?;
+    if count as u64 == length {
+        Ok(())
+    } else {
+        Err(BodyError::Invalid)
+    }
+}
+
+fn read_chunks(reader: &mut impl BufRead, body: &mut Vec<u8>, limit: u64) -> Result<(), BodyError> {
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        read_line(reader, &mut line, MAX_HEAD_BYTES).map_err(|_| BodyError::Invalid)?;
+        let size = line[..line.len() - 2]
+            .split(|&b| b == b';')
+            .next()
+            .unwrap_or_default();
+        if size.is_empty() || !size.iter().all(u8::is_ascii_hexdigit) {
+            return Err(BodyError::Invalid);
+        }
+        let size = std::str::from_utf8(size).map_err(|_| BodyError::Invalid)?;
+        let length = u64::from_str_radix(size, 16).map_err(|_| BodyError::TooLarge)?;
+        if length > limit - body.len() as u64 {
+            return Err(BodyError::TooLarge);
+        }
+        if length == 0 {
+            let mut remaining = MAX_HEAD_BYTES;
+            loop {
+                line.clear();
+                read_line(reader, &mut line, remaining).map_err(|_| BodyError::Invalid)?;
+                if line == b"\r\n" {
+                    return Ok(());
+                }
+                remaining -= line.len() as u64;
+            }
+        }
+        read_bytes(reader, body, length)?;
+        let mut ending = [0; 2];
+        reader
+            .read_exact(&mut ending)
+            .map_err(|_| BodyError::Invalid)?;
+        if ending != *b"\r\n" {
+            return Err(BodyError::Invalid);
+        }
+    }
+}
+
+fn write_response(stream: &mut TcpStream, status: u16, body: &Value) -> io::Result<()> {
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        413 => "Content Too Large",
+        417 => "Expectation Failed",
+        503 => "Service Unavailable",
+        _ => "Error",
+    };
+    let auth = if status == 401 {
+        "WWW-Authenticate: Bearer\r\n"
+    } else {
+        ""
+    };
+    let body = body.to_string();
+    let response = format!("HTTP/1.1 {status} {reason}\r\n{auth}Connection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+    stream.write_all(response.as_bytes())
+}
+
+fn bad_request() -> (u16, Value) {
+    refusal(
+        400,
+        "Could not read the request.",
+        "Send a complete HTTP request with a JSON object for tool arguments.",
+    )
 }
 
 fn refusal(status: u16, summary: &str, hint: &str) -> (u16, Value) {
@@ -255,40 +474,42 @@ mod tests {
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpStream;
 
+    fn server(hub: &Hub) -> HttpServer<'_> {
+        let credentials =
+            Credentials::from_json(br#"{"token":{"tenant":"buyer","actor":"agent"}}"#).unwrap();
+        HttpServer::bind_with_body_limit("127.0.0.1:0", hub, credentials, 4).unwrap()
+    }
+
+    fn send(address: SocketAddr, method_path: &str, headers: &str) -> BufReader<TcpStream> {
+        let mut socket = TcpStream::connect(address).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        write!(socket, "{method_path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\nAuthorization: Bearer token\r\n{headers}").unwrap();
+        BufReader::new(socket)
+    }
+
+    fn status(reader: &mut BufReader<TcpStream>) -> u16 {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        line.split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse::<u16>()
+            .unwrap()
+    }
+
     #[test]
     fn stalled_body_does_not_delay_other_responses_and_body_limits_apply() {
         let dir = tempfile::tempdir().unwrap();
         let hub = Hub::open(dir.path());
-        let credentials =
-            Credentials::from_json(br#"{"token":{"tenant":"buyer","actor":"agent"}}"#).unwrap();
-        let server = HttpServer::bind_with_body_limit("127.0.0.1:0", &hub, credentials, 4).unwrap();
+        let server = server(&hub);
         let address = server.local_addr().unwrap();
-        let send = |method_path: &str, headers: &str| {
-            let mut socket = TcpStream::connect(address).unwrap();
-            socket
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
-            write!(socket, "{method_path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\nAuthorization: Bearer token\r\n{headers}").unwrap();
-            BufReader::new(socket)
-        };
-        let status = |reader: &mut BufReader<TcpStream>| {
-            let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
-            line.split_whitespace()
-                .nth(1)
-                .unwrap()
-                .parse::<u16>()
-                .unwrap()
-        };
+        let send = |path, headers| send(address, path, headers);
         thread::scope(|scope| {
             scope.spawn(|| {
                 server
-                    .serve_requests((0..5).map(|_| {
-                        server
-                            .server
-                            .recv_timeout(Duration::from_secs(3))?
-                            .ok_or_else(|| io::Error::other("no request"))
-                    }))
+                    .serve_connections(server.listener.incoming().take(5), MAX_WORKERS)
                     .unwrap()
             });
             let post = "POST /v1/tools/capabilities.get";
@@ -314,5 +535,63 @@ mod tests {
                 200
             );
         });
+    }
+
+    #[test]
+    fn excess_connections_get_503_without_reading_their_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::open(dir.path());
+        let server = server(&hub);
+        let address = server.local_addr().unwrap();
+        let post = "POST /v1/tools/capabilities.get";
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                server
+                    .serve_connections(server.listener.incoming().take(3), 1)
+                    .unwrap()
+            });
+            let mut stalled = send(
+                address,
+                post,
+                "Content-Length: 2\r\nExpect: 100-continue\r\n\r\n",
+            );
+            assert_eq!(status(&mut stalled), 100);
+            let mut rejected = send(
+                address,
+                post,
+                "Content-Length: 2\r\nExpect: 100-continue\r\n\r\n",
+            );
+            assert_eq!(status(&mut rejected), 503);
+            assert_eq!(status(&mut send(address, "GET /v1/tools", "\r\n")), 503);
+            stalled.get_mut().write_all(b"{}").unwrap();
+            let mut rest = String::new();
+            stalled.read_to_string(&mut rest).unwrap();
+            assert!(rest.starts_with("\r\nHTTP/1.1 200 OK\r\n"));
+        });
+    }
+
+    #[test]
+    fn a_spawn_failure_rejects_one_connection_and_releases_its_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::open(dir.path());
+        let server = server(&hub);
+        let address = server.local_addr().unwrap();
+        let active = AtomicUsize::new(0);
+        let mut failed = send(address, "GET /v1/tools", "\r\n");
+        dispatch(server.listener.accept().unwrap().0, &active, 1, |_, _| {
+            Err(io::Error::other("spawn failed"))
+        });
+        assert_eq!(status(&mut failed), 503);
+        let mut next = send(address, "GET /v1/tools", "\r\n");
+        dispatch(
+            server.listener.accept().unwrap().0,
+            &active,
+            1,
+            |stream, _slot| {
+                server.respond(stream);
+                Ok(())
+            },
+        );
+        assert_eq!(status(&mut next), 200);
     }
 }
