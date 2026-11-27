@@ -312,6 +312,24 @@ impl<'a> HttpServer<'a> {
 
 struct Slot<'a>(&'a AtomicUsize);
 
+impl<'a> Slot<'a> {
+    fn acquire(active: &'a AtomicUsize, limit: usize) -> Option<Self> {
+        let mut count = active.load(Ordering::Relaxed);
+        while count < limit {
+            match active.compare_exchange_weak(
+                count,
+                count + 1,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(Self(active)),
+                Err(actual) => count = actual,
+            }
+        }
+        None
+    }
+}
+
 impl Drop for Slot<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Release);
@@ -324,13 +342,7 @@ fn dispatch<'a>(
     limit: usize,
     launch: impl FnOnce(TcpStream, Slot<'a>) -> io::Result<()>,
 ) {
-    if active
-        .fetch_update(Ordering::Acquire, Ordering::Relaxed, |n| {
-            (n < limit).then(|| n + 1)
-        })
-        .is_ok()
-    {
-        let slot = Slot(active);
+    if let Some(slot) = Slot::acquire(active, limit) {
         if stream
             .try_clone()
             .and_then(|worker_stream| launch(worker_stream, slot))
