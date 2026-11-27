@@ -152,6 +152,14 @@ class Cli(HubCase):
         self.assertIn("each as text", out["error"])
         self.assertIsNone(self.hub.experiment("e1"))
 
+    def test_a_null_arm_means_the_one_supported_arm(self):
+        code, out = self.run_plan(
+            {"offset": [100, 101, 99], "adaptive": [80, 81, 79]},
+            promote={"practice": "p1", "statement": "Use it.", "arm": None},
+        )
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["promoted"], {"practice": "p1", "arm": "adaptive"})
+
     def test_a_plan_with_unknown_keys_is_refused_before_the_hub_is_asked(self):
         code, out = self.run_plan({}, conclude=False)
         self.assertEqual(code, 1)

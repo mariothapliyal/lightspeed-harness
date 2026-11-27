@@ -112,7 +112,9 @@ def run_plan(hub: Hub, plan: Any, timeout_s: float = 3600.0) -> tuple[dict[str, 
     if wanted is not None and (
         not isinstance(wanted, dict)
         or not {"practice", "statement"} <= set(wanted) <= {"practice", "statement", "arm"}
-        or not all(isinstance(value, str) for value in wanted.values())
+        or not isinstance(wanted["practice"], str)
+        or not isinstance(wanted["statement"], str)
+        or not isinstance(wanted.get("arm"), (str, type(None)))
     ):
         raise RunnerError("promote holds practice, statement and optionally arm, each as text")
 
