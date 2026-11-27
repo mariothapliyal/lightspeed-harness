@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Error, Result};
 use crate::event::{Event, EventKind};
 use crate::ids::{Digest, PartId};
+use crate::research::ResearchState;
 use crate::revision::RevisionContent;
 
 /// Maximum byte length for free-form text metadata fields (part name, media type, material, etc.).
@@ -43,6 +44,9 @@ pub struct TenantState {
     pub parts: BTreeMap<PartId, Part>,
     pub artifacts: BTreeMap<Digest, ArtifactInfo>,
     pub revisions: BTreeMap<Digest, RevisionContent>,
+    /// Experiments and promoted practices of the R&D harness.
+    #[serde(default)]
+    pub research: ResearchState,
     /// Number of events applied.
     pub seq: u64,
 }
@@ -86,6 +90,7 @@ impl TenantState {
                     check_field_len("material", material)?;
                 }
             }
+            EventKind::Research { record } => ResearchState::check_limits(record)?,
         }
         Ok(())
     }
@@ -123,6 +128,7 @@ impl TenantState {
             EventKind::RevisionCreated { revision, content } => {
                 self.check_revision(revision, content)?;
             }
+            EventKind::Research { record } => self.research.check(record, &self.artifacts)?,
         }
         Ok(())
     }
@@ -210,6 +216,7 @@ impl TenantState {
                 }
                 self.revisions.insert(revision.clone(), content.clone());
             }
+            EventKind::Research { record } => self.research.apply(record, &event.body)?,
         }
         self.seq = event.body.seq;
         Ok(())

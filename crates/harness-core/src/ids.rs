@@ -158,3 +158,13 @@ name_id!(
     "The person or agent that issued a command."
 );
 name_id!(PartId, "part id", "A part, unique within its tenant.");
+name_id!(
+    ExperimentId,
+    "experiment id",
+    "An R&D experiment, unique within its tenant."
+);
+name_id!(
+    PracticeId,
+    "practice id",
+    "A promoted R&D result, unique within its tenant."
+);

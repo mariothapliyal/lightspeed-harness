@@ -1,0 +1,570 @@
+//! R&D harness proof: an experiment is opened with its pass rule, trials go in
+//! with evidence, the hub decides the verdict, and only a supported result
+//! becomes a practice. Everything replays from the log.
+
+#![allow(clippy::unwrap_used, clippy::panic)]
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use harness_core::hub::Clock;
+use harness_core::research::{
+    Better, Criterion, ExperimentSpec, Limit, Metric, Number, Outcome, ResearchCommand, Subject,
+    TruthKind, Verdict,
+};
+use harness_core::ToolResult;
+use harness_core::{ActorId, Command, Context, Digest, ExperimentId, Hub, PracticeId, TenantId};
+
+struct FixedClock;
+
+impl Clock for FixedClock {
+    fn now_ms(&self) -> u64 {
+        1_795_000_000_000
+    }
+}
+
+fn hub(root: &Path) -> Hub {
+    Hub::with_clock(root, Box::new(FixedClock))
+}
+
+fn context(tenant: &str) -> Context {
+    Context {
+        tenant: TenantId::parse(tenant).unwrap(),
+        actor: ActorId::parse("agent-1").unwrap(),
+    }
+}
+
+fn pairs(entries: &[(&str, &str)]) -> BTreeMap<String, String> {
+    entries
+        .iter()
+        .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+        .collect()
+}
+
+fn num(value: f64) -> Number {
+    Number::new(value).unwrap()
+}
+
+/// Does adaptive clearing cut cycle time by 10% without spoiling the finish?
+fn spec() -> ExperimentSpec {
+    ExperimentSpec {
+        title: "Adaptive clearing on pockets".into(),
+        hypothesis: "Adaptive clearing cuts pocket cycle time by at least 10% at the same finish."
+            .into(),
+        subject: Subject::Strategy,
+        conditions: pairs(&[("material", "6061-T6"), ("tool", "6mm-3-flute-carbide")]),
+        metrics: BTreeMap::from([
+            (
+                "cycle_time_s".to_owned(),
+                Metric {
+                    unit: "s".into(),
+                    better: Better::Lower,
+                },
+            ),
+            (
+                "roughness_ra_um".to_owned(),
+                Metric {
+                    unit: "um".into(),
+                    better: Better::Lower,
+                },
+            ),
+        ]),
+        arms: BTreeMap::from([
+            ("offset".to_owned(), pairs(&[("strategy", "offset")])),
+            (
+                "adaptive".to_owned(),
+                pairs(&[("strategy", "adaptive"), ("stepover", "0.25")]),
+            ),
+        ]),
+        baseline: "offset".into(),
+        criterion: Criterion {
+            primary: "cycle_time_s".into(),
+            min_improvement_percent: num(10.0),
+            min_trials: 3,
+            max_failed_trials: 0,
+            limits: vec![Limit {
+                metric: "roughness_ra_um".into(),
+                min: None,
+                max: Some(num(1.6)),
+            }],
+            evidence: TruthKind::Measured,
+        },
+    }
+}
+
+fn exp(id: &str) -> ExperimentId {
+    ExperimentId::parse(id).unwrap()
+}
+
+fn open(hub: &Hub, ctx: &Context, id: &str, spec: ExperimentSpec) -> ToolResult {
+    hub.execute(
+        ctx,
+        Command::Research(ResearchCommand::OpenExperiment {
+            experiment: exp(id),
+            spec,
+        }),
+    )
+}
+
+fn evidence(hub: &Hub, ctx: &Context, text: &str) -> Digest {
+    let result = hub.execute(
+        ctx,
+        Command::AddArtifact {
+            bytes: text.as_bytes().to_vec(),
+            media_type: "text/plain".into(),
+            name: Some("report.txt".into()),
+        },
+    );
+    assert!(result.ok, "{}", result.summary);
+    result.artifacts[0].clone()
+}
+
+struct TrialInput<'a> {
+    arm: &'a str,
+    truth: TruthKind,
+    time: f64,
+    roughness: f64,
+}
+
+fn trial(hub: &Hub, ctx: &Context, id: &str, input: TrialInput) -> ToolResult {
+    let report = evidence(
+        hub,
+        ctx,
+        &format!("{id} {} {} {}", input.arm, input.time, input.roughness),
+    );
+    hub.execute(
+        ctx,
+        Command::Research(ResearchCommand::RecordTrial {
+            experiment: exp(id),
+            arm: input.arm.into(),
+            truth: input.truth,
+            outcome: Outcome::Completed,
+            measurements: BTreeMap::from([
+                ("cycle_time_s".to_owned(), num(input.time)),
+                ("roughness_ra_um".to_owned(), num(input.roughness)),
+            ]),
+            evidence: vec![report],
+            note: None,
+        }),
+    )
+}
+
+fn measured(hub: &Hub, ctx: &Context, id: &str, arm: &str, times: &[f64], roughness: f64) {
+    for time in times {
+        let input = TrialInput {
+            arm,
+            truth: TruthKind::Measured,
+            time: *time,
+            roughness,
+        };
+        let result = trial(hub, ctx, id, input);
+        assert!(result.ok, "{}", result.summary);
+    }
+}
+
+fn failed(hub: &Hub, ctx: &Context, id: &str, arm: &str) -> ToolResult {
+    hub.execute(
+        ctx,
+        Command::Research(ResearchCommand::RecordTrial {
+            experiment: exp(id),
+            arm: arm.into(),
+            truth: TruthKind::Measured,
+            outcome: Outcome::Failed {
+                reason: "tool broke at 40% depth".into(),
+            },
+            measurements: BTreeMap::new(),
+            evidence: Vec::new(),
+            note: None,
+        }),
+    )
+}
+
+fn conclude(hub: &Hub, ctx: &Context, id: &str) -> ToolResult {
+    hub.execute(
+        ctx,
+        Command::Research(ResearchCommand::ConcludeExperiment {
+            experiment: exp(id),
+        }),
+    )
+}
+
+fn promote(hub: &Hub, ctx: &Context, id: &str, arm: &str, practice: &str) -> ToolResult {
+    hub.execute(
+        ctx,
+        Command::Research(ResearchCommand::PromotePractice {
+            practice: PracticeId::parse(practice).unwrap(),
+            experiment: exp(id),
+            arm: arm.into(),
+            statement: "Use adaptive clearing at 25% stepover for 6061 pockets.".into(),
+        }),
+    )
+}
+
+fn verdict(hub: &Hub, ctx: &Context, id: &str) -> Verdict {
+    let state = hub.state(&ctx.tenant).unwrap();
+    let conclusion = state.research.experiments[&exp(id)]
+        .conclusion
+        .clone()
+        .unwrap();
+    conclusion.candidates[0].verdict.unwrap()
+}
+
+fn refused(result: &ToolResult, needle: &str) {
+    assert!(!result.ok, "expected a refusal: {}", result.summary);
+    assert!(
+        result.summary.contains(needle),
+        "{:?} does not mention {needle:?}",
+        result.summary
+    );
+    assert!(result.recovery_hint.is_some());
+}
+
+/// Baseline about 100 s, candidate about 80 s, both with a good finish.
+fn run_clear_win(hub: &Hub, ctx: &Context, id: &str) {
+    assert!(open(hub, ctx, id, spec()).ok);
+    measured(hub, ctx, id, "offset", &[100.0, 101.0, 99.0], 1.2);
+    measured(hub, ctx, id, "adaptive", &[80.0, 81.0, 79.0], 1.3);
+    assert!(conclude(hub, ctx, id).ok);
+}
+
+#[test]
+fn a_clear_win_is_supported_promoted_and_found_by_lookup() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let ctx = context("acme");
+    run_clear_win(&hub, &ctx, "adaptive-pockets");
+    assert_eq!(verdict(&hub, &ctx, "adaptive-pockets"), Verdict::Supported);
+
+    let result = promote(&hub, &ctx, "adaptive-pockets", "adaptive", "adaptive-6061");
+    assert!(result.ok, "{}", result.summary);
+
+    let state = hub.state(&ctx.tenant).unwrap();
+    let wanted = pairs(&[("material", "6061-T6")]);
+    let found: Vec<_> = state
+        .research
+        .active_practices(Some(Subject::Strategy), &wanted)
+        .collect();
+    assert_eq!(found.len(), 1);
+    let practice = found[0].1;
+    assert_eq!(
+        practice.parameters,
+        pairs(&[("strategy", "adaptive"), ("stepover", "0.25")])
+    );
+    assert_eq!(practice.evidence, TruthKind::Measured);
+    assert_eq!(practice.result.mean, Some(num(80.0)));
+    assert_eq!(practice.baseline.mean, Some(num(100.0)));
+    assert_eq!(practice.result.improvement_percent, Some(num(20.0)));
+
+    let other_material = pairs(&[("material", "7075-T6")]);
+    assert_eq!(
+        state
+            .research
+            .active_practices(None, &other_material)
+            .count(),
+        0
+    );
+    assert_eq!(
+        state
+            .research
+            .active_practices(Some(Subject::Tool), &wanted)
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn the_caller_cannot_choose_the_verdict_and_weak_results_are_not_promoted() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let ctx = context("acme");
+
+    // 5% faster: real, but below the 10% that was promised up front.
+    assert!(open(&hub, &ctx, "small-gain", spec()).ok);
+    measured(
+        &hub,
+        &ctx,
+        "small-gain",
+        "offset",
+        &[100.0, 100.0, 100.0],
+        1.2,
+    );
+    measured(
+        &hub,
+        &ctx,
+        "small-gain",
+        "adaptive",
+        &[95.0, 95.0, 95.0],
+        1.2,
+    );
+    let result = conclude(&hub, &ctx, "small-gain");
+    assert!(result.ok);
+    assert!(result.findings.iter().any(|f| f.contains("below")));
+    assert_eq!(verdict(&hub, &ctx, "small-gain"), Verdict::NotSupported);
+    refused(
+        &promote(&hub, &ctx, "small-gain", "adaptive", "p1"),
+        "only a supported result",
+    );
+
+    // Faster on average, but the trials scatter more than the gain.
+    assert!(open(&hub, &ctx, "noisy", spec()).ok);
+    measured(&hub, &ctx, "noisy", "offset", &[100.0, 140.0, 60.0], 1.2);
+    measured(&hub, &ctx, "noisy", "adaptive", &[80.0, 120.0, 40.0], 1.2);
+    assert!(conclude(&hub, &ctx, "noisy").ok);
+    assert_eq!(verdict(&hub, &ctx, "noisy"), Verdict::Inconclusive);
+
+    // Much faster, but one part came out too rough.
+    assert!(open(&hub, &ctx, "rough", spec()).ok);
+    measured(&hub, &ctx, "rough", "offset", &[100.0, 100.0, 100.0], 1.2);
+    measured(&hub, &ctx, "rough", "adaptive", &[70.0, 70.0], 1.2);
+    measured(&hub, &ctx, "rough", "adaptive", &[70.0], 2.4);
+    assert!(conclude(&hub, &ctx, "rough").ok);
+    assert_eq!(verdict(&hub, &ctx, "rough"), Verdict::NotSupported);
+
+    // Much faster, but a tool broke.
+    assert!(open(&hub, &ctx, "broke", spec()).ok);
+    measured(&hub, &ctx, "broke", "offset", &[100.0, 100.0, 100.0], 1.2);
+    measured(&hub, &ctx, "broke", "adaptive", &[70.0, 70.0, 70.0], 1.2);
+    assert!(failed(&hub, &ctx, "broke", "adaptive").ok);
+    assert!(conclude(&hub, &ctx, "broke").ok);
+    assert_eq!(verdict(&hub, &ctx, "broke"), Verdict::NotSupported);
+
+    // Too few trials.
+    assert!(open(&hub, &ctx, "thin", spec()).ok);
+    measured(&hub, &ctx, "thin", "offset", &[100.0, 100.0, 100.0], 1.2);
+    measured(&hub, &ctx, "thin", "adaptive", &[70.0, 70.0], 1.2);
+    assert!(conclude(&hub, &ctx, "thin").ok);
+    assert_eq!(verdict(&hub, &ctx, "thin"), Verdict::Inconclusive);
+
+    assert!(hub
+        .state(&ctx.tenant)
+        .unwrap()
+        .research
+        .practices
+        .is_empty());
+}
+
+#[test]
+fn simulated_trials_do_not_count_towards_a_measured_experiment() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let ctx = context("acme");
+    assert!(open(&hub, &ctx, "sim", spec()).ok);
+    measured(&hub, &ctx, "sim", "offset", &[100.0, 100.0, 100.0], 1.2);
+    for _ in 0..3 {
+        let input = TrialInput {
+            arm: "adaptive",
+            truth: TruthKind::Simulated,
+            time: 60.0,
+            roughness: 1.0,
+        };
+        let result = trial(&hub, &ctx, "sim", input);
+        assert!(result.ok);
+        assert!(result.findings.iter().any(|f| f.contains("not counted")));
+    }
+    assert!(conclude(&hub, &ctx, "sim").ok);
+    assert_eq!(verdict(&hub, &ctx, "sim"), Verdict::Inconclusive);
+    let state = hub.state(&ctx.tenant).unwrap();
+    let conclusion = state.research.experiments[&exp("sim")]
+        .conclusion
+        .clone()
+        .unwrap();
+    assert_eq!(conclusion.candidates[0].counted, 0);
+    assert_eq!(conclusion.candidates[0].excluded, 3);
+}
+
+#[test]
+fn bad_experiments_and_trials_are_refused_and_change_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let ctx = context("acme");
+
+    let mut no_baseline = spec();
+    no_baseline.baseline = "missing".into();
+    refused(&open(&hub, &ctx, "e1", no_baseline), "not a declared arm");
+    let mut few_trials = spec();
+    few_trials.criterion.min_trials = 1;
+    refused(&open(&hub, &ctx, "e1", few_trials), "at least 3 trials");
+    let mut unknown_metric = spec();
+    unknown_metric.criterion.primary = "speed".into();
+    refused(
+        &open(&hub, &ctx, "e1", unknown_metric),
+        "not a declared metric",
+    );
+    let mut no_conditions = spec();
+    no_conditions.conditions.clear();
+    refused(&open(&hub, &ctx, "e1", no_conditions), "held fixed");
+    let mut same_arms = spec();
+    same_arms
+        .arms
+        .insert("adaptive".into(), pairs(&[("strategy", "offset")]));
+    refused(&open(&hub, &ctx, "e1", same_arms), "same parameters");
+    assert_eq!(hub.state(&ctx.tenant).unwrap().seq, 0);
+
+    assert!(open(&hub, &ctx, "e1", spec()).ok);
+    refused(&open(&hub, &ctx, "e1", spec()), "already exists");
+    let before = hub.state(&ctx.tenant).unwrap();
+
+    let record = |arm: &str, measurements: &[(&str, f64)], evidence: Vec<Digest>| {
+        hub.execute(
+            &ctx,
+            Command::Research(ResearchCommand::RecordTrial {
+                experiment: exp("e1"),
+                arm: arm.into(),
+                truth: TruthKind::Measured,
+                outcome: Outcome::Completed,
+                measurements: measurements
+                    .iter()
+                    .map(|(name, value)| ((*name).to_owned(), num(*value)))
+                    .collect(),
+                evidence,
+                note: None,
+            }),
+        )
+    };
+    let full = [("cycle_time_s", 90.0), ("roughness_ra_um", 1.0)];
+    refused(
+        &record("adaptive", &full, Vec::new()),
+        "at least one stored artifact",
+    );
+    refused(
+        &record("adaptive", &full, vec![Digest::of(b"never stored")]),
+        "was not found",
+    );
+    assert_eq!(hub.state(&ctx.tenant).unwrap(), before);
+
+    let report = evidence(&hub, &ctx, "report");
+    refused(
+        &record("trochoidal", &full, vec![report.clone()]),
+        "not an arm",
+    );
+    refused(
+        &record("adaptive", &[("cycle_time_s", 90.0)], vec![report.clone()]),
+        "must report roughness_ra_um",
+    );
+    refused(
+        &record(
+            "adaptive",
+            &[
+                ("cycle_time_s", 90.0),
+                ("roughness_ra_um", 1.0),
+                ("load", 1.0),
+            ],
+            vec![report.clone()],
+        ),
+        "not a metric",
+    );
+    refused(
+        &promote(&hub, &ctx, "e1", "adaptive", "p1"),
+        "not concluded",
+    );
+    assert!(
+        hub.state(&ctx.tenant).unwrap().research.experiments[&exp("e1")]
+            .trials
+            .is_empty()
+    );
+
+    assert!(conclude(&hub, &ctx, "e1").ok);
+    refused(&record("adaptive", &full, vec![report]), "is concluded");
+    refused(&conclude(&hub, &ctx, "e1"), "is concluded");
+    refused(&conclude(&hub, &ctx, "nope"), "was not found");
+}
+
+#[test]
+fn a_practice_is_promoted_once_and_retiring_it_removes_it_from_lookup() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let ctx = context("acme");
+    run_clear_win(&hub, &ctx, "win");
+    refused(
+        &promote(&hub, &ctx, "win", "offset", "p1"),
+        "not a candidate arm",
+    );
+    assert!(promote(&hub, &ctx, "win", "adaptive", "p1").ok);
+    refused(
+        &promote(&hub, &ctx, "win", "adaptive", "p1"),
+        "already exists",
+    );
+    refused(
+        &promote(&hub, &ctx, "win", "adaptive", "p2"),
+        "already in force",
+    );
+
+    let retire = |reason: &str| {
+        hub.execute(
+            &ctx,
+            Command::Research(ResearchCommand::RetirePractice {
+                practice: PracticeId::parse("p1").unwrap(),
+                reason: reason.into(),
+            }),
+        )
+    };
+    refused(&retire(" "), "empty");
+    assert!(retire("Chatter on thin walls in production.").ok);
+    refused(&retire("again"), "already retired");
+
+    let state = hub.state(&ctx.tenant).unwrap();
+    assert_eq!(
+        state
+            .research
+            .active_practices(None, &BTreeMap::new())
+            .count(),
+        0
+    );
+    // The record stays, with who retired it and why.
+    let kept = &state.research.practices[&PracticeId::parse("p1").unwrap()];
+    assert_eq!(
+        kept.retired.clone().unwrap().reason,
+        "Chatter on thin walls in production."
+    );
+}
+
+#[test]
+fn research_replays_from_the_log_and_stays_inside_its_tenant() {
+    let dir = tempfile::tempdir().unwrap();
+    let live = {
+        let hub = hub(dir.path());
+        let ctx = context("acme");
+        run_clear_win(&hub, &ctx, "win");
+        assert!(failed(&hub, &ctx, "win", "adaptive")
+            .summary
+            .contains("concluded"));
+        assert!(promote(&hub, &ctx, "win", "adaptive", "p1").ok);
+        hub.state(&ctx.tenant).unwrap()
+    };
+    let reopened = hub(dir.path());
+    let acme = TenantId::parse("acme").unwrap();
+    assert_eq!(reopened.verify(&acme).unwrap(), live);
+    assert_eq!(live.research.practices.len(), 1);
+
+    let other = context("globex");
+    assert!(reopened
+        .state(&other.tenant)
+        .unwrap()
+        .research
+        .experiments
+        .is_empty());
+    refused(&conclude(&reopened, &other, "win"), "was not found");
+    refused(
+        &promote(&reopened, &other, "win", "adaptive", "p1"),
+        "was not found",
+    );
+}
+
+#[test]
+fn an_edited_measurement_in_the_log_is_detected() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let hub = hub(dir.path());
+        run_clear_win(&hub, &context("acme"), "win");
+    }
+    let path = dir.path().join("acme").join("events.jsonl");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("\"cycle_time_s\":80.0"));
+    std::fs::write(
+        &path,
+        text.replace("\"cycle_time_s\":80.0", "\"cycle_time_s\":50.0"),
+    )
+    .unwrap();
+    let acme = TenantId::parse("acme").unwrap();
+    assert!(hub(dir.path()).verify(&acme).is_err());
+}

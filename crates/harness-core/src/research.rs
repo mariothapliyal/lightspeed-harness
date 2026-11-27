@@ -1,0 +1,1171 @@
+//! The R&D harness: machining experiments whose outcome is decided by code.
+//!
+//! An experiment states its question, its arms and its pass rule before any
+//! trial is run. Trials are appended with their evidence. The verdict is then
+//! computed from the recorded trials, never chosen by the caller, and only a
+//! supported result can be promoted to a practice that the rest of the harness
+//! may look up.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{Error, Result};
+use crate::event::EventBody;
+use crate::ids::{ActorId, Digest, ExperimentId, PracticeId};
+use crate::result::ToolResult;
+use crate::state::ArtifactInfo;
+
+/// Names the rule used to reach a verdict, so old conclusions stay readable
+/// when the rule changes.
+pub const VERDICT_RULE: &str = "mean-threshold-2se/1";
+/// Fewest trials per arm an experiment may ask for.
+pub const MIN_TRIALS_FLOOR: u32 = 3;
+pub const MAX_ARMS: usize = 8;
+pub const MAX_METRICS: usize = 16;
+pub const MAX_ENTRIES: usize = 32;
+pub const MAX_TRIALS: usize = 1000;
+pub const MAX_TRIAL_EVIDENCE: usize = 16;
+pub const MAX_NAME_LEN: usize = 64;
+pub const MAX_VALUE_LEN: usize = 256;
+pub const MAX_TEXT_LEN: usize = 2000;
+/// Largest magnitude a recorded number may have.
+pub const MAX_MAGNITUDE: f64 = 1.0e12;
+
+/// A finite number. Refuses NaN and infinities, so equality is total.
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(try_from = "f64", into = "f64")]
+pub struct Number(f64);
+
+impl Eq for Number {}
+
+impl Number {
+    pub fn new(value: f64) -> Result<Self> {
+        if value.is_finite() && value.abs() <= MAX_MAGNITUDE {
+            // Negative zero would hash differently from zero.
+            Ok(Self(if value == 0.0 { 0.0 } else { value }))
+        } else {
+            Err(Error::invalid(
+                "number",
+                format!("expected a finite value within +/-{MAX_MAGNITUDE:e}"),
+            ))
+        }
+    }
+
+    pub fn get(self) -> f64 {
+        self.0
+    }
+}
+
+impl TryFrom<f64> for Number {
+    type Error = Error;
+    fn try_from(value: f64) -> Result<Self> {
+        Self::new(value)
+    }
+}
+
+impl From<Number> for f64 {
+    fn from(value: Number) -> Self {
+        value.0
+    }
+}
+
+/// What an experiment varies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Subject {
+    Strategy,
+    Tool,
+    Material,
+    Setting,
+}
+
+/// How a trial's numbers were obtained. The two kinds are never mixed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TruthKind {
+    /// Read from a real cut or a real instrument.
+    Measured,
+    /// Produced by a simulator or a calculation.
+    Simulated,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Better {
+    Lower,
+    Higher,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Metric {
+    pub unit: String,
+    pub better: Better,
+}
+
+/// A bound every counted candidate trial must stay within.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Limit {
+    pub metric: String,
+    pub min: Option<Number>,
+    pub max: Option<Number>,
+}
+
+/// The pass rule, fixed when the experiment is opened.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Criterion {
+    /// The metric the arms are compared on.
+    pub primary: String,
+    /// Least improvement of a candidate's mean over the baseline's, in percent.
+    pub min_improvement_percent: Number,
+    /// Completed trials each arm needs before a verdict is given.
+    pub min_trials: u32,
+    /// Failed candidate trials tolerated before the candidate is rejected.
+    #[serde(default)]
+    pub max_failed_trials: u32,
+    #[serde(default)]
+    pub limits: Vec<Limit>,
+    /// The only kind of trial that counts towards the verdict.
+    pub evidence: TruthKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExperimentSpec {
+    pub title: String,
+    /// The question, stated so that the trials can answer it.
+    pub hypothesis: String,
+    pub subject: Subject,
+    /// What was held fixed, for example material, machine profile and tool.
+    /// A result is valid only for these conditions.
+    pub conditions: BTreeMap<String, String>,
+    pub metrics: BTreeMap<String, Metric>,
+    /// Each arm's parameters by arm name.
+    pub arms: BTreeMap<String, BTreeMap<String, String>>,
+    /// The arm every other arm is compared against.
+    pub baseline: String,
+    pub criterion: Criterion,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum Outcome {
+    Completed,
+    /// The trial could not finish, for example a broken tool or a stalled spindle.
+    Failed {
+        reason: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    Supported,
+    NotSupported,
+    Inconclusive,
+}
+
+impl Verdict {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Supported => "supported",
+            Self::NotSupported => "not supported",
+            Self::Inconclusive => "inconclusive",
+        }
+    }
+}
+
+/// One arm's trials reduced to numbers on the primary metric.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArmSummary {
+    pub arm: String,
+    /// Completed trials of the counted kind.
+    pub counted: u32,
+    /// Failed trials of the counted kind.
+    pub failed: u32,
+    /// Trials of the other kind, recorded but not counted.
+    pub excluded: u32,
+    pub mean: Option<Number>,
+    pub min: Option<Number>,
+    pub max: Option<Number>,
+    /// Sample standard deviation.
+    pub std_dev: Option<Number>,
+    /// Improvement of the mean over the baseline's. `None` for the baseline.
+    pub improvement_percent: Option<Number>,
+    /// `None` for the baseline.
+    pub verdict: Option<Verdict>,
+    pub reasons: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Conclusion {
+    pub rule: String,
+    pub evidence: TruthKind,
+    pub baseline: ArmSummary,
+    /// Every other arm, in name order.
+    pub candidates: Vec<ArmSummary>,
+}
+
+impl Conclusion {
+    pub fn candidate(&self, arm: &str) -> Option<&ArmSummary> {
+        self.candidates.iter().find(|summary| summary.arm == arm)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Trial {
+    /// Position in the experiment, starting at 1.
+    pub n: u32,
+    pub arm: String,
+    pub truth: TruthKind,
+    pub outcome: Outcome,
+    pub measurements: BTreeMap<String, Number>,
+    pub evidence: Vec<Digest>,
+    pub note: Option<String>,
+    pub actor: ActorId,
+    pub at_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Experiment {
+    pub spec: ExperimentSpec,
+    pub opened_by: ActorId,
+    pub opened_at_ms: u64,
+    pub trials: Vec<Trial>,
+    pub conclusion: Option<Conclusion>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Retirement {
+    pub reason: String,
+    pub by: ActorId,
+    pub at_ms: u64,
+}
+
+/// A result that passed its experiment and that planners may look up.
+/// It is advice with evidence: it never replaces a check or a gate.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Practice {
+    pub experiment: ExperimentId,
+    pub arm: String,
+    /// What to do, in one or two sentences.
+    pub statement: String,
+    pub subject: Subject,
+    pub conditions: BTreeMap<String, String>,
+    pub parameters: BTreeMap<String, String>,
+    /// Whether the supporting trials were measured or simulated.
+    pub evidence: TruthKind,
+    pub result: ArmSummary,
+    pub baseline: ArmSummary,
+    pub promoted_by: ActorId,
+    pub promoted_at_ms: u64,
+    pub retired: Option<Retirement>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ResearchEvent {
+    ExperimentOpened {
+        experiment: ExperimentId,
+        spec: ExperimentSpec,
+    },
+    TrialRecorded {
+        experiment: ExperimentId,
+        n: u32,
+        arm: String,
+        truth: TruthKind,
+        outcome: Outcome,
+        measurements: BTreeMap<String, Number>,
+        evidence: Vec<Digest>,
+        note: Option<String>,
+    },
+    ExperimentConcluded {
+        experiment: ExperimentId,
+        conclusion: Conclusion,
+    },
+    PracticePromoted {
+        practice: PracticeId,
+        experiment: ExperimentId,
+        arm: String,
+        statement: String,
+    },
+    PracticeRetired {
+        practice: PracticeId,
+        reason: String,
+    },
+}
+
+impl ResearchEvent {
+    /// Artifacts this record relies on, which must be readable when it is written.
+    pub fn evidence(&self) -> &[Digest] {
+        match self {
+            Self::TrialRecorded { evidence, .. } => evidence,
+            _ => &[],
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum ResearchCommand {
+    OpenExperiment {
+        experiment: ExperimentId,
+        spec: ExperimentSpec,
+    },
+    RecordTrial {
+        experiment: ExperimentId,
+        arm: String,
+        truth: TruthKind,
+        outcome: Outcome,
+        measurements: BTreeMap<String, Number>,
+        evidence: Vec<Digest>,
+        note: Option<String>,
+    },
+    /// Closes the experiment. The hub computes the verdict.
+    ConcludeExperiment { experiment: ExperimentId },
+    PromotePractice {
+        practice: PracticeId,
+        experiment: ExperimentId,
+        arm: String,
+        statement: String,
+    },
+    RetirePractice {
+        practice: PracticeId,
+        reason: String,
+    },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResearchState {
+    pub experiments: BTreeMap<ExperimentId, Experiment>,
+    pub practices: BTreeMap<PracticeId, Practice>,
+}
+
+fn check_name(what: &'static str, text: &str) -> Result<()> {
+    let valid = !text.is_empty()
+        && text.len() <= MAX_NAME_LEN
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
+    if valid {
+        Ok(())
+    } else {
+        Err(Error::invalid(
+            what,
+            format!("use 1 to {MAX_NAME_LEN} characters from a-z, 0-9, '-' and '_'"),
+        ))
+    }
+}
+
+fn check_text(what: &'static str, text: &str, max: usize) -> Result<()> {
+    if text.trim().is_empty() {
+        return Err(Error::invalid(what, "it is empty"));
+    }
+    if text.len() > max {
+        return Err(Error::invalid(
+            what,
+            format!("exceeds maximum length of {max} bytes"),
+        ));
+    }
+    Ok(())
+}
+
+fn check_entries(what: &'static str, entries: &BTreeMap<String, String>) -> Result<()> {
+    if entries.len() > MAX_ENTRIES {
+        return Err(Error::invalid(
+            what,
+            format!("has more than {MAX_ENTRIES} entries"),
+        ));
+    }
+    for (key, value) in entries {
+        check_name(what, key)?;
+        check_text(what, value, MAX_VALUE_LEN)?;
+    }
+    Ok(())
+}
+
+impl ExperimentSpec {
+    /// Checks that the experiment can be decided: a baseline, at least one
+    /// other arm, and a pass rule that names declared metrics.
+    pub fn validate(&self) -> Result<()> {
+        check_text("experiment title", &self.title, MAX_VALUE_LEN)?;
+        check_text("hypothesis", &self.hypothesis, MAX_TEXT_LEN)?;
+        if self.conditions.is_empty() {
+            return Err(Error::invalid(
+                "conditions",
+                "state what was held fixed, for example material and machine",
+            ));
+        }
+        check_entries("condition", &self.conditions)?;
+        if self.metrics.is_empty() || self.metrics.len() > MAX_METRICS {
+            return Err(Error::invalid(
+                "metrics",
+                format!("declare 1 to {MAX_METRICS} metrics"),
+            ));
+        }
+        for (name, metric) in &self.metrics {
+            check_name("metric name", name)?;
+            check_text("metric unit", &metric.unit, MAX_NAME_LEN)?;
+        }
+        if self.arms.len() < 2 || self.arms.len() > MAX_ARMS {
+            return Err(Error::invalid(
+                "arms",
+                format!("declare a baseline and 1 to {} other arms", MAX_ARMS - 1),
+            ));
+        }
+        for (name, parameters) in &self.arms {
+            check_name("arm name", name)?;
+            check_entries("arm parameter", parameters)?;
+        }
+        if !self.arms.contains_key(&self.baseline) {
+            return Err(Error::invalid(
+                "baseline",
+                format!("{} is not a declared arm", self.baseline),
+            ));
+        }
+        let mut seen = BTreeMap::new();
+        for (name, parameters) in &self.arms {
+            if let Some(other) = seen.insert(parameters, name) {
+                return Err(Error::invalid(
+                    "arms",
+                    format!("{other} and {name} have the same parameters"),
+                ));
+            }
+        }
+        let criterion = &self.criterion;
+        if !self.metrics.contains_key(&criterion.primary) {
+            return Err(Error::invalid(
+                "primary metric",
+                format!("{} is not a declared metric", criterion.primary),
+            ));
+        }
+        if criterion.min_improvement_percent.get() < 0.0 {
+            return Err(Error::invalid("minimum improvement", "it is negative"));
+        }
+        if criterion.min_trials < MIN_TRIALS_FLOOR {
+            return Err(Error::invalid(
+                "minimum trials",
+                format!("at least {MIN_TRIALS_FLOOR} trials per arm are needed to see noise"),
+            ));
+        }
+        if criterion.min_trials as usize * self.arms.len() > MAX_TRIALS {
+            return Err(Error::invalid(
+                "minimum trials",
+                format!("an experiment holds at most {MAX_TRIALS} trials"),
+            ));
+        }
+        if criterion.limits.len() > MAX_METRICS {
+            return Err(Error::invalid("limits", "there are too many"));
+        }
+        for limit in &criterion.limits {
+            if !self.metrics.contains_key(&limit.metric) {
+                return Err(Error::invalid(
+                    "limit",
+                    format!("{} is not a declared metric", limit.metric),
+                ));
+            }
+            match (limit.min, limit.max) {
+                (None, None) => {
+                    return Err(Error::invalid("limit", "it has neither a min nor a max"))
+                }
+                (Some(min), Some(max)) if min > max => {
+                    return Err(Error::invalid("limit", "its min is above its max"))
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Metrics every completed trial must report.
+    fn required_metrics(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.criterion.primary.as_str()).chain(
+            self.criterion
+                .limits
+                .iter()
+                .map(|limit| limit.metric.as_str()),
+        )
+    }
+}
+
+struct Stats {
+    mean: f64,
+    min: f64,
+    max: f64,
+    variance: f64,
+}
+
+fn stats(values: &[f64]) -> Option<Stats> {
+    let count = values.len() as f64;
+    if values.is_empty() {
+        return None;
+    }
+    let mean = values.iter().sum::<f64>() / count;
+    let variance = if values.len() > 1 {
+        values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (count - 1.0)
+    } else {
+        0.0
+    };
+    Some(Stats {
+        mean,
+        min: values.iter().copied().fold(f64::INFINITY, f64::min),
+        max: values.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+        variance,
+    })
+}
+
+struct ArmData {
+    summary: ArmSummary,
+    stats: Option<Stats>,
+    limit_breaches: Vec<String>,
+}
+
+impl Experiment {
+    fn arm_data(&self, arm: &str) -> Result<ArmData> {
+        let criterion = &self.spec.criterion;
+        let mut values = Vec::new();
+        let mut failed = 0;
+        let mut excluded = 0;
+        let mut limit_breaches = Vec::new();
+        for trial in self.trials.iter().filter(|trial| trial.arm == arm) {
+            if trial.truth != criterion.evidence {
+                excluded += 1;
+                continue;
+            }
+            if matches!(trial.outcome, Outcome::Failed { .. }) {
+                failed += 1;
+                continue;
+            }
+            if let Some(value) = trial.measurements.get(&criterion.primary) {
+                values.push(value.get());
+            }
+            for limit in &criterion.limits {
+                let Some(value) = trial.measurements.get(&limit.metric) else {
+                    continue;
+                };
+                let below = limit.min.is_some_and(|min| *value < min);
+                let above = limit.max.is_some_and(|max| *value > max);
+                if below || above {
+                    limit_breaches.push(format!(
+                        "trial {} has {} = {}, outside its limit",
+                        trial.n,
+                        limit.metric,
+                        value.get()
+                    ));
+                }
+            }
+        }
+        let stats = stats(&values);
+        let number =
+            |pick: fn(&Stats) -> f64| stats.as_ref().map(pick).map(Number::new).transpose();
+        Ok(ArmData {
+            summary: ArmSummary {
+                arm: arm.to_owned(),
+                counted: values.len() as u32,
+                failed,
+                excluded,
+                mean: number(|s| s.mean)?,
+                min: number(|s| s.min)?,
+                max: number(|s| s.max)?,
+                std_dev: number(|s| s.variance.sqrt())?,
+                improvement_percent: None,
+                verdict: None,
+                reasons: Vec::new(),
+            },
+            stats,
+            limit_breaches,
+        })
+    }
+
+    /// Reduces the recorded trials to a verdict for each candidate arm,
+    /// using only the rule fixed when the experiment was opened.
+    pub fn conclude(&self) -> Result<Conclusion> {
+        let criterion = &self.spec.criterion;
+        let better = self
+            .spec
+            .metrics
+            .get(&criterion.primary)
+            .map(|metric| metric.better)
+            .ok_or_else(|| Error::not_found("metric", &criterion.primary))?;
+        let baseline = self.arm_data(&self.spec.baseline)?;
+        let mut candidates = Vec::new();
+        for arm in self
+            .spec
+            .arms
+            .keys()
+            .filter(|arm| **arm != self.spec.baseline)
+        {
+            let mut data = self.arm_data(arm)?;
+            let (verdict, reasons, improvement) = judge(criterion, better, &baseline, &data)?;
+            data.summary.verdict = Some(verdict);
+            data.summary.reasons = reasons;
+            data.summary.improvement_percent = improvement;
+            candidates.push(data.summary);
+        }
+        Ok(Conclusion {
+            rule: VERDICT_RULE.to_owned(),
+            evidence: criterion.evidence,
+            baseline: baseline.summary,
+            candidates,
+        })
+    }
+}
+
+fn judge(
+    criterion: &Criterion,
+    better: Better,
+    baseline: &ArmData,
+    candidate: &ArmData,
+) -> Result<(Verdict, Vec<String>, Option<Number>)> {
+    let mut improvement = None;
+    let mut gain_and_error = None;
+    if let (Some(base), Some(cand)) = (&baseline.stats, &candidate.stats) {
+        let gain = match better {
+            Better::Lower => base.mean - cand.mean,
+            Better::Higher => cand.mean - base.mean,
+        };
+        let error = (base.variance / f64::from(baseline.summary.counted)
+            + cand.variance / f64::from(candidate.summary.counted))
+        .sqrt();
+        gain_and_error = Some((gain, error));
+        if base.mean != 0.0 {
+            improvement = Some(Number::new(gain / base.mean.abs() * 100.0)?);
+        }
+    }
+
+    if candidate.summary.failed > criterion.max_failed_trials {
+        let reason = format!(
+            "{} trial(s) failed; the experiment tolerates {}",
+            candidate.summary.failed, criterion.max_failed_trials
+        );
+        return Ok((Verdict::NotSupported, vec![reason], improvement));
+    }
+    if !candidate.limit_breaches.is_empty() {
+        return Ok((
+            Verdict::NotSupported,
+            candidate.limit_breaches.clone(),
+            improvement,
+        ));
+    }
+    let mut missing = Vec::new();
+    for (name, data) in [("baseline", baseline), ("candidate", candidate)] {
+        if data.summary.counted < criterion.min_trials {
+            missing.push(format!(
+                "the {name} has {} counted trial(s) of the {} needed",
+                data.summary.counted, criterion.min_trials
+            ));
+        }
+    }
+    if !missing.is_empty() {
+        return Ok((Verdict::Inconclusive, missing, improvement));
+    }
+    let Some((gain, error)) = gain_and_error else {
+        return Ok((
+            Verdict::Inconclusive,
+            vec!["there are no counted trials".to_owned()],
+            improvement,
+        ));
+    };
+    let Some(percent) = improvement else {
+        let reason = "the baseline mean is zero, so a percentage cannot be formed";
+        return Ok((Verdict::Inconclusive, vec![reason.to_owned()], None));
+    };
+    if percent.get() < criterion.min_improvement_percent.get() {
+        let reason = format!(
+            "improvement is {:.2}%, below the {:.2}% required",
+            percent.get(),
+            criterion.min_improvement_percent.get()
+        );
+        return Ok((Verdict::NotSupported, vec![reason], improvement));
+    }
+    if gain <= 2.0 * error {
+        let reason = format!(
+            "the difference of {gain:.4} is within trial-to-trial noise (2 standard errors = {:.4}); run more trials",
+            2.0 * error
+        );
+        return Ok((Verdict::Inconclusive, vec![reason], improvement));
+    }
+    let reason = format!(
+        "improvement is {:.2}%, at least the {:.2}% required, and clear of noise",
+        percent.get(),
+        criterion.min_improvement_percent.get()
+    );
+    Ok((Verdict::Supported, vec![reason], improvement))
+}
+
+impl ResearchState {
+    fn experiment(&self, id: &ExperimentId) -> Result<&Experiment> {
+        self.experiments
+            .get(id)
+            .ok_or_else(|| Error::not_found("experiment", id))
+    }
+
+    fn open_experiment(&self, id: &ExperimentId) -> Result<&Experiment> {
+        let experiment = self.experiment(id)?;
+        if experiment.conclusion.is_some() {
+            return Err(Error::invalid(
+                "experiment",
+                format!("{id} is concluded; open a new experiment to continue the work"),
+            ));
+        }
+        Ok(experiment)
+    }
+
+    /// Practices in force for a subject whose conditions include every given pair.
+    pub fn active_practices<'a>(
+        &'a self,
+        subject: Option<Subject>,
+        conditions: &'a BTreeMap<String, String>,
+    ) -> impl Iterator<Item = (&'a PracticeId, &'a Practice)> {
+        self.practices.iter().filter(move |(_, practice)| {
+            practice.retired.is_none()
+                && subject.is_none_or(|subject| practice.subject == subject)
+                && conditions
+                    .iter()
+                    .all(|(key, value)| practice.conditions.get(key) == Some(value))
+        })
+    }
+
+    /// Turns a command into the record to append and the reply to give.
+    /// Changes nothing.
+    pub fn plan(&self, command: ResearchCommand) -> Result<(ResearchEvent, ToolResult)> {
+        Ok(match command {
+            ResearchCommand::OpenExperiment { experiment, spec } => {
+                let result = ToolResult::success(format!(
+                    "Opened experiment {experiment} with {} arms; each needs {} {} trials.",
+                    spec.arms.len(),
+                    spec.criterion.min_trials,
+                    truth_name(spec.criterion.evidence)
+                ))
+                .meta("experiment", experiment.as_str())
+                .next("Store each trial's evidence with add_artifact, then record it with record_trial.");
+                (ResearchEvent::ExperimentOpened { experiment, spec }, result)
+            }
+            ResearchCommand::RecordTrial {
+                experiment,
+                arm,
+                truth,
+                outcome,
+                measurements,
+                evidence,
+                note,
+            } => {
+                let found = self.open_experiment(&experiment)?;
+                let n = found.trials.len() as u32 + 1;
+                let mut result = ToolResult::success(format!(
+                    "Recorded trial {n} of {experiment} on arm {arm}."
+                ))
+                .meta("experiment", experiment.as_str())
+                .meta("trial", n)
+                .next("Record further trials, or close the experiment with conclude_experiment.");
+                if truth != found.spec.criterion.evidence {
+                    result.findings.push(format!(
+                        "This trial is {} and the experiment counts only {} trials, so it is kept but not counted.",
+                        truth_name(truth),
+                        truth_name(found.spec.criterion.evidence)
+                    ));
+                }
+                result.artifacts = evidence.clone();
+                let record = ResearchEvent::TrialRecorded {
+                    experiment,
+                    n,
+                    arm,
+                    truth,
+                    outcome,
+                    measurements,
+                    evidence,
+                    note,
+                };
+                (record, result)
+            }
+            ResearchCommand::ConcludeExperiment { experiment } => {
+                let conclusion = self.open_experiment(&experiment)?.conclude()?;
+                let verdicts: Vec<String> = conclusion
+                    .candidates
+                    .iter()
+                    .map(|summary| {
+                        let verdict = summary.verdict.map_or("unjudged", Verdict::as_str);
+                        format!("{} is {verdict}", summary.arm)
+                    })
+                    .collect();
+                let mut result = ToolResult::success(format!(
+                    "Concluded experiment {experiment}: {}.",
+                    verdicts.join(", ")
+                ))
+                .meta("experiment", experiment.as_str())
+                .meta("conclusion", serde_json::to_value(&conclusion)?);
+                for summary in &conclusion.candidates {
+                    for reason in &summary.reasons {
+                        result.findings.push(format!("{}: {reason}", summary.arm));
+                    }
+                    if summary.verdict == Some(Verdict::Supported) {
+                        result = result.next(format!(
+                            "Promote arm {} with promote_practice so planners can find it.",
+                            summary.arm
+                        ));
+                    }
+                }
+                if result.next_actions.is_empty() {
+                    result = result.next(
+                        "Nothing can be promoted. Open a new experiment to test a changed idea or gather more trials.",
+                    );
+                }
+                let record = ResearchEvent::ExperimentConcluded {
+                    experiment,
+                    conclusion,
+                };
+                (record, result)
+            }
+            ResearchCommand::PromotePractice {
+                practice,
+                experiment,
+                arm,
+                statement,
+            } => {
+                let result = ToolResult::success(format!(
+                    "Promoted arm {arm} of experiment {experiment} to practice {practice}."
+                ))
+                .meta("practice", practice.as_str())
+                .meta("experiment", experiment.as_str());
+                let record = ResearchEvent::PracticePromoted {
+                    practice,
+                    experiment,
+                    arm,
+                    statement,
+                };
+                (record, result)
+            }
+            ResearchCommand::RetirePractice { practice, reason } => {
+                let result = ToolResult::success(format!("Retired practice {practice}."))
+                    .meta("practice", practice.as_str());
+                (ResearchEvent::PracticeRetired { practice, reason }, result)
+            }
+        })
+    }
+
+    /// Size limits for new records. Kept apart from [`Self::check`] so older
+    /// records still replay if a limit is tightened.
+    pub fn check_limits(record: &ResearchEvent) -> Result<()> {
+        match record {
+            ResearchEvent::ExperimentOpened { .. } | ResearchEvent::ExperimentConcluded { .. } => {}
+            ResearchEvent::TrialRecorded {
+                outcome,
+                evidence,
+                note,
+                ..
+            } => {
+                if evidence.len() > MAX_TRIAL_EVIDENCE {
+                    return Err(Error::invalid(
+                        "trial evidence",
+                        format!("names more than {MAX_TRIAL_EVIDENCE} artifacts"),
+                    ));
+                }
+                if let Outcome::Failed { reason } = outcome {
+                    check_text("failure reason", reason, MAX_TEXT_LEN)?;
+                }
+                if let Some(note) = note {
+                    check_text("trial note", note, MAX_TEXT_LEN)?;
+                }
+            }
+            ResearchEvent::PracticePromoted { statement, .. } => {
+                check_text("practice statement", statement, MAX_TEXT_LEN)?;
+            }
+            ResearchEvent::PracticeRetired { reason, .. } => {
+                check_text("retirement reason", reason, MAX_TEXT_LEN)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks that `record` is allowed in this state. Used before a record is
+    /// written and again when it is replayed.
+    pub fn check(
+        &self,
+        record: &ResearchEvent,
+        artifacts: &BTreeMap<Digest, ArtifactInfo>,
+    ) -> Result<()> {
+        match record {
+            ResearchEvent::ExperimentOpened { experiment, spec } => {
+                if self.experiments.contains_key(experiment) {
+                    return Err(Error::invalid(
+                        "experiment id",
+                        format!("experiment {experiment} already exists"),
+                    ));
+                }
+                spec.validate()
+            }
+            ResearchEvent::TrialRecorded {
+                experiment,
+                n,
+                arm,
+                outcome,
+                measurements,
+                evidence,
+                ..
+            } => {
+                let found = self.open_experiment(experiment)?;
+                if found.trials.len() >= MAX_TRIALS {
+                    return Err(Error::invalid(
+                        "trial",
+                        format!("the experiment already holds {MAX_TRIALS} trials"),
+                    ));
+                }
+                if *n as usize != found.trials.len() + 1 {
+                    return Err(Error::invalid("trial", "its number is out of order"));
+                }
+                if !found.spec.arms.contains_key(arm) {
+                    return Err(Error::invalid(
+                        "arm",
+                        format!("{arm} is not an arm of experiment {experiment}"),
+                    ));
+                }
+                for metric in measurements.keys() {
+                    if !found.spec.metrics.contains_key(metric) {
+                        return Err(Error::invalid(
+                            "measurement",
+                            format!("{metric} is not a metric of experiment {experiment}"),
+                        ));
+                    }
+                }
+                match outcome {
+                    Outcome::Completed => {
+                        for metric in found.spec.required_metrics() {
+                            if !measurements.contains_key(metric) {
+                                return Err(Error::invalid(
+                                    "measurement",
+                                    format!("a completed trial must report {metric}"),
+                                ));
+                            }
+                        }
+                        if evidence.is_empty() {
+                            return Err(Error::invalid(
+                                "trial evidence",
+                                "a completed trial must name at least one stored artifact, such as a measurement report or a simulation log",
+                            ));
+                        }
+                    }
+                    Outcome::Failed { reason } => {
+                        if reason.trim().is_empty() {
+                            return Err(Error::invalid("failure reason", "it is empty"));
+                        }
+                    }
+                }
+                for artifact in evidence {
+                    if !artifacts.contains_key(artifact) {
+                        return Err(Error::not_found("artifact", artifact));
+                    }
+                }
+                Ok(())
+            }
+            ResearchEvent::ExperimentConcluded {
+                experiment,
+                conclusion,
+            } => {
+                let found = self.open_experiment(experiment)?;
+                let arms_match = conclusion.baseline.arm == found.spec.baseline
+                    && conclusion.candidates.len() + 1 == found.spec.arms.len()
+                    && conclusion
+                        .candidates
+                        .iter()
+                        .all(|summary| found.spec.arms.contains_key(&summary.arm));
+                if !arms_match || conclusion.evidence != found.spec.criterion.evidence {
+                    return Err(Error::invalid(
+                        "conclusion",
+                        "it does not match the experiment's arms and pass rule",
+                    ));
+                }
+                Ok(())
+            }
+            ResearchEvent::PracticePromoted {
+                practice,
+                experiment,
+                arm,
+                statement,
+            } => {
+                if self.practices.contains_key(practice) {
+                    return Err(Error::invalid(
+                        "practice id",
+                        format!("practice {practice} already exists"),
+                    ));
+                }
+                if statement.trim().is_empty() {
+                    return Err(Error::invalid("practice statement", "it is empty"));
+                }
+                let found = self.experiment(experiment)?;
+                let Some(conclusion) = &found.conclusion else {
+                    return Err(Error::invalid(
+                        "experiment",
+                        format!("{experiment} is not concluded; run conclude_experiment first"),
+                    ));
+                };
+                let summary = conclusion.candidate(arm).ok_or_else(|| {
+                    Error::invalid(
+                        "arm",
+                        format!("{arm} is not a candidate arm of experiment {experiment}"),
+                    )
+                })?;
+                if summary.verdict != Some(Verdict::Supported) {
+                    return Err(Error::invalid(
+                        "arm",
+                        format!(
+                            "{arm} was {}; only a supported result can be promoted",
+                            summary.verdict.map_or("unjudged", Verdict::as_str)
+                        ),
+                    ));
+                }
+                let already = self.practices.iter().find(|(_, existing)| {
+                    existing.experiment == *experiment
+                        && existing.arm == *arm
+                        && existing.retired.is_none()
+                });
+                if let Some((existing, _)) = already {
+                    return Err(Error::invalid(
+                        "practice",
+                        format!("this result is already in force as practice {existing}"),
+                    ));
+                }
+                Ok(())
+            }
+            ResearchEvent::PracticeRetired { practice, reason } => {
+                let found = self
+                    .practices
+                    .get(practice)
+                    .ok_or_else(|| Error::not_found("practice", practice))?;
+                if found.retired.is_some() {
+                    return Err(Error::invalid(
+                        "practice",
+                        format!("{practice} is already retired"),
+                    ));
+                }
+                if reason.trim().is_empty() {
+                    return Err(Error::invalid("retirement reason", "it is empty"));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Applies a record that has passed [`Self::check`].
+    pub fn apply(&mut self, record: &ResearchEvent, event: &EventBody) -> Result<()> {
+        match record {
+            ResearchEvent::ExperimentOpened { experiment, spec } => {
+                self.experiments.insert(
+                    experiment.clone(),
+                    Experiment {
+                        spec: spec.clone(),
+                        opened_by: event.actor.clone(),
+                        opened_at_ms: event.at_ms,
+                        trials: Vec::new(),
+                        conclusion: None,
+                    },
+                );
+            }
+            ResearchEvent::TrialRecorded {
+                experiment,
+                n,
+                arm,
+                truth,
+                outcome,
+                measurements,
+                evidence,
+                note,
+            } => {
+                let found = self
+                    .experiments
+                    .get_mut(experiment)
+                    .ok_or_else(|| Error::not_found("experiment", experiment))?;
+                found.trials.push(Trial {
+                    n: *n,
+                    arm: arm.clone(),
+                    truth: *truth,
+                    outcome: outcome.clone(),
+                    measurements: measurements.clone(),
+                    evidence: evidence.clone(),
+                    note: note.clone(),
+                    actor: event.actor.clone(),
+                    at_ms: event.at_ms,
+                });
+            }
+            ResearchEvent::ExperimentConcluded {
+                experiment,
+                conclusion,
+            } => {
+                let found = self
+                    .experiments
+                    .get_mut(experiment)
+                    .ok_or_else(|| Error::not_found("experiment", experiment))?;
+                found.conclusion = Some(conclusion.clone());
+            }
+            ResearchEvent::PracticePromoted {
+                practice,
+                experiment,
+                arm,
+                statement,
+            } => {
+                let found = self.experiment(experiment)?;
+                let conclusion = found
+                    .conclusion
+                    .as_ref()
+                    .ok_or_else(|| Error::not_found("conclusion", experiment))?;
+                let result = conclusion
+                    .candidate(arm)
+                    .ok_or_else(|| Error::not_found("arm", arm))?;
+                let promoted = Practice {
+                    experiment: experiment.clone(),
+                    arm: arm.clone(),
+                    statement: statement.clone(),
+                    subject: found.spec.subject,
+                    conditions: found.spec.conditions.clone(),
+                    parameters: found.spec.arms.get(arm).cloned().unwrap_or_default(),
+                    evidence: conclusion.evidence,
+                    result: result.clone(),
+                    baseline: conclusion.baseline.clone(),
+                    promoted_by: event.actor.clone(),
+                    promoted_at_ms: event.at_ms,
+                    retired: None,
+                };
+                self.practices.insert(practice.clone(), promoted);
+            }
+            ResearchEvent::PracticeRetired { practice, reason } => {
+                let found = self
+                    .practices
+                    .get_mut(practice)
+                    .ok_or_else(|| Error::not_found("practice", practice))?;
+                found.retired = Some(Retirement {
+                    reason: reason.clone(),
+                    by: event.actor.clone(),
+                    at_ms: event.at_ms,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+fn truth_name(truth: TruthKind) -> &'static str {
+    match truth {
+        TruthKind::Measured => "measured",
+        TruthKind::Simulated => "simulated",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbers_refuse_nan_and_infinity_and_fold_negative_zero() {
+        assert!(Number::new(f64::NAN).is_err());
+        assert!(Number::new(f64::INFINITY).is_err());
+        assert!(serde_json::from_str::<Number>("1e400").is_err());
+        let zero = Number::new(-0.0).unwrap();
+        assert_eq!(serde_json::to_string(&zero).unwrap(), "0.0");
+    }
+
+    #[test]
+    fn stats_use_the_sample_variance() {
+        let found = stats(&[2.0, 4.0, 6.0]).unwrap();
+        assert_eq!(found.mean, 4.0);
+        assert_eq!(found.variance, 4.0);
+        assert_eq!((found.min, found.max), (2.0, 6.0));
+        assert!(stats(&[]).is_none());
+    }
+}

@@ -48,6 +48,7 @@ Start with the [documentation index](docs/README.md).
 | Roadmap | [docs/13-roadmap.md](docs/13-roadmap.md) |
 | Open questions | [docs/14-open-questions.md](docs/14-open-questions.md) |
 | Multi-axis machining engine | [docs/15-multi-axis-engine.md](docs/15-multi-axis-engine.md) |
+| R&D harness | [docs/16-rnd-harness.md](docs/16-rnd-harness.md) |
 
 ## Research
 
@@ -66,6 +67,7 @@ The design rests on a review of 18 public code bases read at pinned commits, the
 | camlib's Rust test suite passes (513 passed, 5 ignored) | Any vendor benchmark figure |
 | The quoting engine's test suite passes (340 tests) | Anything on a real machine, controller or live model |
 | Phase 0 behaves as its 21 tests state: hashes, replay from the log, refusals, tenant separation, damage detection | Phase 0 under concurrent writers, power loss or large files |
+| The R&D harness decides verdicts as its tests state: only a clear, evidenced win over the baseline can be promoted | Any experiment on a real machine, simulator or live model |
 
 ## What is built
 
@@ -75,7 +77,8 @@ The design rests on a review of 18 public code bases read at pinned commits, the
 | Event log | Append-only log per tenant; each entry names the hash of the one before, so edits, removals and a shortened log are detected |
 | Revision graph | A revision's identifier is the hash of its contents; each new revision names its parent |
 | Hub | The only way to change anything: checks a command, logs it, then applies it. A refused command changes nothing and says how to recover |
-| `lsh` | Command-line client for the hub |
+| R&D harness | Experiments with a pass rule fixed up front, trials with evidence, a verdict computed by the hub, and practices promoted from supported results. See [R&D harness](docs/16-rnd-harness.md) |
+| `lsh` | Command-line client for the hub, including `lsh research` |
 
 The code is Rust, in `crates/harness-core` and `crates/harness-cli`.
 

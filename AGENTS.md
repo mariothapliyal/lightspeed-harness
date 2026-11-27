@@ -1,6 +1,6 @@
 # Guide for AI agents
 
-This repository is the Lightspeed engineering-agent harness: a standalone product of Lightspeed Metal Limited. Phase 0 (foundations) and step 1 of the multi-axis engine (kinematics, tool model and machine solver) are built in `crates/`.
+This repository is the Lightspeed engineering-agent harness: a standalone product of Lightspeed Metal Limited. Phase 0 (foundations) and step 1 of the multi-axis engine (kinematics, tool model and machine solver) and the R&D harness records (`crates/harness-core/src/research.rs`, [docs/16-rnd-harness.md](docs/16-rnd-harness.md)) are built in `crates/`.
 
 ## Rules
 
