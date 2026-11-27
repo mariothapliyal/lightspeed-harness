@@ -389,7 +389,7 @@ impl Machine {
                 ANGLE_EPS_DEG.max(inner_snap_rad.to_degrees()),
             )?;
             for inner_winding in inner_windings {
-                let adjusted_outer = match (inner_winding.clamped, outer, inner) {
+                let adjusted_outer = match (inner_winding.adjusted, outer, inner) {
                     (true, Some(outer), Some(inner)) => {
                         let middle = self
                             .profile
@@ -479,17 +479,29 @@ impl Machine {
         let rotary = &self.profile.rotary[factor.index];
         let reference = near.map(|pose| pose.rotary_deg[factor.index]);
         if rotary.kind == RotaryKind::Continuous {
-            let degrees = match root {
-                Some(root) => {
-                    let root = root.to_degrees() * factor.sign;
-                    reference.map_or_else(
-                        || principal_angle(root),
-                        |reference| reference + principal_angle(root - reference % 360.0),
-                    )
-                }
-                None => reference.unwrap_or(0.0),
+            let Some(root) = root else {
+                return Ok(vec![Winding::fixed(reference.unwrap_or(0.0))]);
             };
-            return Ok(vec![Winding::fixed(degrees)]);
+            let root = principal_angle(root.to_degrees() * factor.sign);
+            let Some(reference) = reference else {
+                return Ok(vec![Winding::fixed(root)]);
+            };
+            let wound = continuous_winding(root, reference);
+            // A snapped tangent root has a range of possible inner angles.
+            // Try the reference in that range as well as the snapped root.
+            if tolerance_deg > ANGLE_EPS_DEG
+                && reference != wound
+                && phase_delta(root, reference).abs() <= tolerance_deg
+            {
+                return Ok(vec![
+                    Winding {
+                        degrees: reference,
+                        adjusted: true,
+                    },
+                    Winding::fixed(wound),
+                ]);
+            }
+            return Ok(vec![Winding::fixed(wound)]);
         }
         let travel = rotary.travel_deg.effective();
         if let Some(root) = root {
@@ -681,6 +693,53 @@ fn principal_angle(degrees: f64) -> f64 {
         wrapped - 360.0
     } else {
         wrapped
+    }
+}
+
+fn phase_delta(root: f64, angle: f64) -> f64 {
+    principal_angle(root - angle % 360.0)
+}
+
+fn continuous_winding(root: f64, reference: f64) -> f64 {
+    let wind_near = |near| near + phase_delta(root, near);
+    let same_phase = |angle: f64| phase_delta(root, angle).abs() <= ANGLE_EPS_DEG;
+    let mut wound = wind_near(reference);
+    let exponent = |angle: f64| angle.to_bits() & f64::INFINITY.to_bits();
+    let mut band_start = f64::from_bits(exponent(wound));
+    loop {
+        if same_phase(wound) {
+            return wound;
+        }
+        let magnitude = wound.abs();
+        if magnitude.next_up() - magnitude >= 8.0 {
+            // At coarse spacings (powers of two >= 8°), 45 adjacent
+            // floats cover the phase cycle because 360 = 8 × 45.
+            let nearby = std::iter::successors(Some(wound), |angle| Some(angle.next_down()))
+                .take(46)
+                .chain(
+                    std::iter::successors(Some(wound.next_up()), |angle| Some(angle.next_up()))
+                        .take(45),
+                );
+            if let Some(best) = nearby
+                .filter(|&angle| same_phase(angle))
+                .min_by(|&a, &b| (a - reference).abs().total_cmp(&(b - reference).abs()))
+            {
+                return best;
+            }
+        }
+        if band_start <= 360.0 {
+            return root;
+        }
+        // Finer float grids can represent phases lost to rounding in the
+        // current grid. Probe the closest turn just inside the next grid.
+        let inward = band_start.next_down();
+        let probe = if band_start - inward >= 8.0 {
+            inward
+        } else {
+            band_start - 180.0
+        };
+        wound = wind_near(probe.copysign(reference));
+        band_start = f64::from_bits(exponent(inward));
     }
 }
 
@@ -902,14 +961,14 @@ fn solve_two(
 
 struct Winding {
     degrees: f64,
-    clamped: bool,
+    adjusted: bool,
 }
 
 impl Winding {
     fn fixed(degrees: f64) -> Self {
         Self {
             degrees,
-            clamped: false,
+            adjusted: false,
         }
     }
 }
@@ -934,7 +993,7 @@ fn windings(root: f64, travel: Travel, tolerance_deg: f64) -> Result<Vec<Winding
             let degrees = angle.clamp(travel.min, travel.max);
             Winding {
                 degrees,
-                clamped: degrees != angle,
+                adjusted: degrees != angle,
             }
         })
         .collect();

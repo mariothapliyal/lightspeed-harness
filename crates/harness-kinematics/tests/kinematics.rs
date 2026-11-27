@@ -575,6 +575,197 @@ fn continuous_rotary_returns_only_the_winding_near_the_reference() {
 }
 
 #[test]
+fn qa_continuous_inner_near_tangent_at_linear_corner() {
+    let mut profile = qa_profile(&[Side::Head, Side::Head]);
+    profile.rotary[0].direction = Z;
+    profile.rotary[0].travel_deg = travel(19.0, 21.0);
+    profile.rotary[1].direction = X;
+    profile.rotary[1].pivot_mm = Vec3(-2.0, 1.0, 7.0);
+    profile.rotary[1].kind = RotaryKind::Continuous;
+    profile.rotary[1].travel_deg = travel(1.5e-6, 2e-6);
+    profile.tool_axis = Vec3(0.6, 0.0, 0.8);
+    let machine = Machine::new(profile).unwrap();
+    let tool = continuous_qa_tool();
+    let start = JointPose {
+        linear_mm: [-60.0; 3],
+        rotary_deg: vec![20.0, 1.5e-6],
+    };
+    let target = machine.forward(&start, &tool, &IDENTITY).unwrap();
+    let options = InverseOptions {
+        near: Some(&start),
+        ..InverseOptions::default()
+    };
+    let ik = machine.inverse(target, &tool, &IDENTITY, options).unwrap();
+    assert!(!ik.solutions.is_empty(), "{ik:?}");
+    assert!(ik.solutions.iter().any(|solution| {
+        (solution.pose.rotary_deg[0] - 20.0).abs() < 1e-9
+            && solution.pose.rotary_deg[1] == 1.5e-6
+            && solution
+                .pose
+                .linear_mm
+                .iter()
+                .all(|q| (*q + 60.0).abs() < 1e-9)
+    }));
+}
+
+#[test]
+fn qa_continuous_winding_precision_near_a_large_reference() {
+    let mut profile = qa_profile(&[Side::Head]);
+    profile.rotary[0].direction = X;
+    profile.rotary[0].kind = RotaryKind::Continuous;
+    profile.rotary[0].travel_deg = travel(-437.0, 443.0);
+    let machine = Machine::new(profile).unwrap();
+    let tool = continuous_qa_tool();
+    for (wound, reference) in [
+        (536_870_792.000_000_06, 536_871_152.0),
+        (1e18 + 128.0, 1e18 + 512.0),
+    ] {
+        let start = JointPose {
+            linear_mm: [0.0; 3],
+            rotary_deg: vec![wound],
+        };
+        let near = JointPose {
+            rotary_deg: vec![reference],
+            ..start.clone()
+        };
+        let target = machine.forward(&start, &tool, &IDENTITY).unwrap();
+        let options = InverseOptions {
+            near: Some(&near),
+            ..InverseOptions::default()
+        };
+        let ik = machine.inverse(target, &tool, &IDENTITY, options).unwrap();
+        assert!(!ik.solutions.is_empty(), "{ik:?}");
+        assert_eq!(ik.solutions.len(), 1);
+        assert_eq!(ik.solutions[0].pose.rotary_deg, [wound]);
+        let actual = machine
+            .forward(&ik.solutions[0].pose, &tool, &IDENTITY)
+            .unwrap();
+        assert_vec(actual.tip_mm, target.tip_mm);
+        assert_vec(actual.axis, target.axis);
+    }
+}
+
+fn continuous_qa_tool() -> ToolAssembly {
+    ToolAssembly::new(
+        20.0,
+        cutter_with_length(segment(0.0, 5.0, 1.0), 3.0),
+        segment(5.0, 10.0, 2.0),
+        segment(10.0, 20.0, 3.0),
+        segment(20.0, 25.0, 4.0),
+    )
+    .unwrap()
+}
+
+#[test]
+fn continuous_rotary_round_trips_across_layouts_and_linear_boundaries() {
+    let tool = continuous_qa_tool();
+    for sides in [
+        &[Side::Head][..],
+        &[Side::Table],
+        &[Side::Head, Side::Head],
+        &[Side::Head, Side::Table],
+        &[Side::Table, Side::Head],
+        &[Side::Table, Side::Table],
+    ] {
+        for mask in 1..(1 << sides.len()) {
+            let mut profile = qa_profile(sides);
+            profile.rotary[0].direction = Z;
+            profile.tool_axis = Vec3(0.6, 0.0, 0.8);
+            if let Some(second) = profile.rotary.get_mut(1) {
+                second.direction = X;
+                second.pivot_mm = Vec3(-2.0, 1.0, 7.0);
+            }
+            for (i, rotary) in profile.rotary.iter_mut().enumerate() {
+                if mask & (1 << i) != 0 {
+                    rotary.kind = RotaryKind::Continuous;
+                }
+            }
+            let machine = Machine::new(profile).unwrap();
+            let angles = |i: usize| match machine.profile().rotary.get(i) {
+                Some(rotary) if rotary.kind == RotaryKind::Continuous => vec![
+                    -1_800_030.0,
+                    -720.5,
+                    -180.0,
+                    -73.0,
+                    20.0,
+                    137.0,
+                    180.0,
+                    720.5,
+                    1_800_030.0,
+                ],
+                Some(_) => vec![-123.0, -19.0, 20.0, 132.0],
+                None => vec![0.0],
+            };
+            let verify = |start: &JointPose, with_principal: bool| {
+                let target = machine.forward(start, &tool, &IDENTITY).unwrap();
+                for near in [None, Some(start)]
+                    .into_iter()
+                    .filter(|near| with_principal || near.is_some())
+                {
+                    let options = InverseOptions {
+                        near,
+                        ..InverseOptions::default()
+                    };
+                    let ik = machine.inverse(target, &tool, &IDENTITY, options).unwrap();
+                    assert!(
+                        !ik.solutions.is_empty(),
+                        "{sides:?}, {mask}, {start:?}, {ik:?}"
+                    );
+                    if near.is_some() {
+                        assert!(
+                            ik.solutions.iter().any(|solution| {
+                                solution
+                                    .pose
+                                    .rotary_deg
+                                    .iter()
+                                    .zip(&start.rotary_deg)
+                                    .all(|(a, b)| (a - b).abs() < 1e-8)
+                                    && solution
+                                        .pose
+                                        .linear_mm
+                                        .iter()
+                                        .zip(start.linear_mm)
+                                        .all(|(a, b)| (a - b).abs() < 1e-9)
+                            }),
+                            "{sides:?}, {mask}, {start:?}, {ik:?}"
+                        );
+                    }
+                    for solution in ik.solutions {
+                        let actual = machine.forward(&solution.pose, &tool, &IDENTITY).unwrap();
+                        assert_vec(actual.tip_mm, target.tip_mm);
+                        assert_vec(actual.axis, target.axis);
+                    }
+                }
+            };
+            for a in angles(0) {
+                for b in angles(1) {
+                    for linear_mm in [[-60.0; 3], [60.0; 3], [2.0, -3.0, 5.0]] {
+                        verify(
+                            &JointPose {
+                                linear_mm,
+                                rotary_deg: [a, b][..sides.len()].to_vec(),
+                            },
+                            true,
+                        );
+                    }
+                }
+            }
+            if sides == [Side::Head, Side::Head] && mask & 2 != 0 {
+                for inner in [1.5e-6, -1.5e-6, 720.0 + 1.5e-6] {
+                    verify(
+                        &JointPose {
+                            linear_mm: [-60.0; 3],
+                            rotary_deg: vec![20.0, inner],
+                        },
+                        false,
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn travel_margins_reject_raw_endpoints_and_report_effective_bounds() {
     let mut profile = qa_profile(&[Side::Head]);
     profile.linear[0].travel_mm.margin = 0.05;
