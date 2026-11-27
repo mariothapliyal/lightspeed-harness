@@ -449,3 +449,19 @@ fn report_round_trips_through_json() {
     let back: Report = serde_json::from_str(&text).unwrap();
     assert_eq!(back, report);
 }
+
+#[test]
+fn repeated_json_keys_are_refused() {
+    for text in [
+        r#"{"metrics":{"bore":{"value":1,"unit":"mm"},"bore":{"value":2,"unit":"mm"}}}"#,
+        r#"{"kind":"simulated","kind":"measured","metrics":{"bore":{"value":1,"unit":"mm"}}}"#,
+        r#"{"metrics":[{"name":"bore","value":1,"value":2,"unit":"mm"}]}"#,
+        r#"{"metrics":[{"name":"bore","value":1,"unit":"mm","unit":"in"}]}"#,
+        r#"{"metrics":[],"metrics":[{"name":"bore","value":1,"unit":"mm"}]}"#,
+    ] {
+        match json(text) {
+            Err(ReadError::Json(reason)) => assert!(reason.contains("more than once"), "{reason}"),
+            other => panic!("{text} gave {other:?}"),
+        }
+    }
+}

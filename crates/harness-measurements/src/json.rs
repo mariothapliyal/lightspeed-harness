@@ -1,10 +1,83 @@
-use serde_json::{Map, Value};
+use std::fmt;
+
+use serde::de::{Deserialize, Deserializer, Error as _, MapAccess, SeqAccess, Visitor};
+use serde_json::{Map, Number, Value};
 
 use crate::error::ReadError;
 use crate::report::{finite, unit, Metric, MetricKind, Parsed};
 
 fn error(reason: impl Into<String>) -> ReadError {
     ReadError::Json(reason.into())
+}
+
+/// A JSON value read with repeated object keys refused. `serde_json::Value`
+/// on its own keeps the last of a repeated key and drops the others.
+struct Strict(Value);
+
+impl<'de> Deserialize<'de> for Strict {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(StrictVisitor).map(Strict)
+    }
+}
+
+struct StrictVisitor;
+
+impl<'de> Visitor<'de> for StrictVisitor {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<Value, E> {
+        Ok(Value::Bool(value))
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Value, E> {
+        Ok(Value::Number(value.into()))
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<Value, E> {
+        Ok(Value::Number(value.into()))
+    }
+
+    fn visit_f64<E>(self, value: f64) -> Result<Value, E> {
+        Ok(Number::from_f64(value).map_or(Value::Null, Value::Number))
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Value, E> {
+        Ok(Value::String(value.to_string()))
+    }
+
+    fn visit_string<E>(self, value: String) -> Result<Value, E> {
+        Ok(Value::String(value))
+    }
+
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let mut items = Vec::new();
+        while let Some(Strict(item)) = seq.next_element()? {
+            items.push(item);
+        }
+        Ok(Value::Array(items))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Value, A::Error> {
+        let mut map = Map::new();
+        while let Some(key) = access.next_key::<String>()? {
+            let Strict(value) = access.next_value()?;
+            if map.contains_key(&key) {
+                return Err(A::Error::custom(format!(
+                    "key `{key}` appears more than once"
+                )));
+            }
+            map.insert(key, value);
+        }
+        Ok(Value::Object(map))
+    }
 }
 
 /// Reads `{"value": number, "unit": "symbol"}` plus an optional `sample`.
@@ -53,7 +126,7 @@ fn metric(name: &str, location: &str, object: &Map<String, Value>) -> Result<Met
 /// of `{"name", "value", "unit", "sample"?}` or a map from name to
 /// `{"value", "unit"}`. `kind` may be left out when the caller states it.
 pub(crate) fn parse(text: &str) -> Result<Parsed, ReadError> {
-    let root: Value = serde_json::from_str(text).map_err(|source| error(source.to_string()))?;
+    let Strict(root) = serde_json::from_str(text).map_err(|source| error(source.to_string()))?;
     let root = root
         .as_object()
         .ok_or_else(|| error("top level is not an object"))?;
