@@ -165,6 +165,31 @@ fn round_bar_volume_excludes_square_corners() {
 }
 
 #[test]
+fn translated_round_bar_keeps_certain_material_with_one_axial_layer() {
+    let extent = CylinderExtent {
+        min_axial_mm: -1.0,
+        max_axial_mm: 179.0,
+        radius_mm: 60.0,
+    };
+    let exact = PI * 60.0_f64.powi(2) * 180.0;
+    for direction in [-1.0, 1.0] {
+        let stock = Stock::round_bar(
+            Vec3(15.0, -42.0, 8.0),
+            Vec3(direction, 0.0, 0.0),
+            extent,
+            extent,
+            [1, 96, 96],
+        )
+        .unwrap();
+        assert_eq!(stock.material_at([0, 48, 48]), Some(Material::Certain));
+        assert_eq!(stock.material_at([0, 0, 0]), Some(Material::Empty));
+        let bounds = stock.volume_bounds();
+        assert!(bounds.certain_mm3 <= exact && exact <= bounds.possible_mm3);
+        assert!((bounds.possible_mm3 - bounds.certain_mm3) / exact < 0.07);
+    }
+}
+
+#[test]
 fn ball_nose_chord_does_not_rule_out_true_arc_cut() {
     let stock = Stock::new(Vec3(1.6, -0.05, 0.95), Vec3(1.7, 0.05, 1.05), [1; 3]).unwrap();
     let tip = pose(Vec3(0.0, 0.0, 0.0), Vec3(0.0, 0.0, 1.0));

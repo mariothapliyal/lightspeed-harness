@@ -21,6 +21,23 @@ impl Interval {
         Self::new(x, x)
     }
 
+    pub(super) fn sum_points(a: f64, b: f64) -> Self {
+        let (a, b) = if a.abs() >= b.abs() { (a, b) } else { (b, a) };
+        let sum = a + b;
+        if !sum.is_finite() {
+            return Self::outward(sum, sum);
+        }
+        // FastTwoSum gives the exact residual when |a| >= |b|.
+        let residual = b - (sum - a);
+        if residual < 0.0 {
+            Self::new(sum.next_down(), sum)
+        } else if residual > 0.0 {
+            Self::new(sum, sum.next_up())
+        } else {
+            Self::point(sum)
+        }
+    }
+
     pub(super) fn clamp(self, lo: f64, hi: f64) -> Self {
         Self::new(self.lo.max(lo).min(hi), self.hi.max(lo).min(hi))
     }

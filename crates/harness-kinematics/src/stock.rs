@@ -53,6 +53,15 @@ impl CylinderExtent {
             && self.max_axial_mm >= other.max_axial_mm
             && self.radius_mm >= other.radius_mm
     }
+
+    fn aligned_caps(self, origin: f64, direction: f64) -> [I; 2] {
+        let [lo, hi] = if direction > 0.0 {
+            [self.min_axial_mm, self.max_axial_mm]
+        } else {
+            [-self.max_axial_mm, -self.min_axial_mm]
+        };
+        [I::sum_points(origin, lo), I::sum_points(origin, hi)]
+    }
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -163,11 +172,28 @@ impl Stock {
         if !inner.is_valid() || !outer.is_valid() || !outer.contains(inner) {
             return Err(StockError::Envelope);
         }
+        let axis_components = components(axis);
+        let aligned = (0..3)
+            .find(|&i| axis_components[(i + 1) % 3] == 0.0 && axis_components[(i + 2) % 3] == 0.0)
+            .map(|i| {
+                let origin = components(origin_mm)[i];
+                let direction = axis_components[i];
+                (
+                    i,
+                    inner.aligned_caps(origin, direction),
+                    outer.aligned_caps(origin, direction),
+                )
+            });
         let placement = Placement {
             tip: vector(origin_mm),
             axis: normalize(vector(axis)),
         };
         let envelope: Vector = std::array::from_fn(|i| {
+            if let Some((j, _, [lo, hi])) = aligned {
+                if i == j {
+                    return I::new(lo.lo, hi.hi);
+                }
+            }
             let axial = I::new(outer.min_axial_mm, outer.max_axial_mm) * placement.axis[i];
             let radial = I::point(outer.radius_mm)
                 * norm([
@@ -181,12 +207,22 @@ impl Stock {
         let mut stock = Self::new(Vec3(x.lo, y.lo, z.lo), Vec3(x.hi, y.hi, z.hi), divisions)?;
         stock.classify_blank(|cell| {
             let (z, r) = placement.cutter_coordinates(cell);
-            if z.hi < outer.min_axial_mm || z.lo > outer.max_axial_mm || r.lo > outer.radius_mm {
+            let (outside_caps, inside_caps) =
+                if let Some((i, [inner_lo, inner_hi], [outer_lo, outer_hi])) = aligned {
+                    let axial = cell[i];
+                    (
+                        axial.hi < outer_lo.lo || axial.lo > outer_hi.hi,
+                        axial.lo >= inner_lo.hi && axial.hi <= inner_hi.lo,
+                    )
+                } else {
+                    (
+                        z.hi < outer.min_axial_mm || z.lo > outer.max_axial_mm,
+                        z.lo >= inner.min_axial_mm && z.hi <= inner.max_axial_mm,
+                    )
+                };
+            if outside_caps || r.lo > outer.radius_mm {
                 Material::Empty
-            } else if z.lo >= inner.min_axial_mm
-                && z.hi <= inner.max_axial_mm
-                && r.hi <= inner.radius_mm
-            {
+            } else if inside_caps && r.hi <= inner.radius_mm {
                 Material::Certain
             } else {
                 Material::Possible
