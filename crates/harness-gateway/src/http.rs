@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -410,6 +410,7 @@ fn dispatch<'a>(
         .is_ok()
     {
         let _ = write_response(&mut stream, status, &body);
+        let _ = stream.shutdown(Shutdown::Write);
     }
 }
 
@@ -645,9 +646,24 @@ mod tests {
         let address = server.local_addr().unwrap();
         let post = "POST /v1/tools/capabilities.get";
         thread::scope(|scope| {
-            scope.spawn(|| {
+            let (advance, wait) = std::sync::mpsc::channel();
+            let server = &server;
+            scope.spawn(move || {
                 server
-                    .serve_connections(server.listener.incoming().take(3), 1)
+                    .serve_connections(
+                        server
+                            .listener
+                            .incoming()
+                            .take(3)
+                            .enumerate()
+                            .map(|(i, connection)| {
+                                if i == 1 {
+                                    wait.recv().unwrap();
+                                }
+                                connection
+                            }),
+                        1,
+                    )
                     .unwrap()
             });
             let mut stalled = send(
@@ -661,8 +677,10 @@ mod tests {
                 post,
                 "Content-Length: 2\r\nExpect: 100-continue\r\n\r\n",
             );
+            let mut also_rejected = send(address, "GET /v1/tools", "\r\n");
+            advance.send(()).unwrap();
             assert_eq!(status(&mut rejected), 503);
-            assert_eq!(status(&mut send(address, "GET /v1/tools", "\r\n")), 503);
+            assert_eq!(status(&mut also_rejected), 503);
             stalled.get_mut().write_all(b"{}").unwrap();
             let mut rest = String::new();
             stalled.read_to_string(&mut rest).unwrap();
