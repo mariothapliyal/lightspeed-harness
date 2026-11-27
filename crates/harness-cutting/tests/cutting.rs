@@ -390,3 +390,62 @@ fn every_corner_of_the_input_range_gives_a_usable_result() {
         usable(second_moment_of_area_mm4(a));
     }
 }
+
+#[test]
+fn a_cut_with_every_field_in_range_is_not_refused_for_its_derived_chip_load() {
+    let cut = MillingCut {
+        tool_diameter_mm: 10.0,
+        flutes: 1,
+        spindle_rpm: 10.0,
+        feed_mm_min: MIN_INPUT,
+        radial_engagement_mm: 1.0,
+        axial_depth_mm: 1.0,
+    };
+    // 1e-9 / 10 = 1e-10 mm, below the input range.
+    let metrics = cut.metrics().unwrap();
+    close(metrics.chip_load_mm / 1e-10, 1.0);
+    close(metrics.max_chip_thickness_mm / 6e-11, 1.0);
+    close(metrics.mean_chip_thickness_mm / 1e-10, 0.2 / 0.8_f64.acos());
+
+    let fast = MillingCut {
+        feed_mm_min: MAX_INPUT,
+        spindle_rpm: MIN_INPUT,
+        ..cut
+    };
+    // 1e9 / 1e-9 = 1e18 mm, above the input range.
+    close(fast.metrics().unwrap().max_chip_thickness_mm / 6e17, 1.0);
+}
+
+#[test]
+fn a_short_thin_section_behind_a_long_stiff_one_still_bends() {
+    let tip = ToolSection {
+        length_mm: MAX_INPUT,
+        diameter_mm: MAX_INPUT,
+    };
+    let holder_end = ToolSection {
+        length_mm: MIN_INPUT,
+        diameter_mm: MIN_INPUT,
+    };
+    // The thin section adds F / (3E) * 3 * near^2 * length / I
+    // = 1e-9 / 3e12 * 3e9 / (pi * 1e-36 / 64) = 2.037e25 mm.
+    let both = tip_deflection_mm(MIN_INPUT, MAX_INPUT, &[tip, holder_end]).unwrap();
+    close(both / 2.037_183_271_576_26e25, 1.0);
+    let alone = tip_deflection_mm(MIN_INPUT, MAX_INPUT, &[tip]).unwrap();
+    close(alone / 6.790_610_905_254_201e-30, 1.0);
+}
+
+#[test]
+fn mean_chip_thickness_is_accurate_at_both_ends_of_engagement() {
+    // Just under full slotting: 2r / acos(1 - 2r) stays at 2 / pi.
+    let near_slot = mean_chip_thickness_mm(1.0, 1.0, 1.0_f64.next_down()).unwrap();
+    assert!((near_slot - 0.636_619_776_637_949_9).abs() < 1e-12);
+    // Tiny engagement: 2r / (2 * sqrt(r)) = sqrt(r) = 1e-9.
+    close(
+        mean_chip_thickness_mm(1.0, MAX_INPUT, MIN_INPUT).unwrap() / 1e-9,
+        1.0,
+    );
+    // The two forms of the angle agree where they meet.
+    let below = mean_chip_thickness_mm(1.0, 4.0, 1.0_f64.next_down()).unwrap();
+    let at = mean_chip_thickness_mm(1.0, 4.0, 1.0).unwrap();
+    assert!((below - at).abs() < 1e-12);
+}

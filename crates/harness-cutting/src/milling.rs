@@ -92,18 +92,25 @@ pub fn mean_chip_thickness_mm(
     radial_engagement_mm: f64,
 ) -> Result<f64, CuttingError> {
     let chip_load = positive("chip load", chip_load_mm)?;
+    let factor = mean_factor(tool_diameter_mm, radial_engagement_mm)?;
+    finite("mean chip thickness", chip_load * factor)
+}
+
+fn mean_factor(tool_diameter_mm: f64, radial_engagement_mm: f64) -> Result<f64, CuttingError> {
     let diameter = positive("tool diameter", tool_diameter_mm)?;
     let radial = positive("radial engagement", radial_engagement_mm)?;
     if radial > diameter {
         return Err(CuttingError::RadialExceedsDiameter);
     }
     let ratio = radial / diameter;
-    // acos(1 - 2r) written so that a very small r does not round to zero.
-    let engagement_angle = 2.0 * ratio.sqrt().asin();
-    finite(
-        "mean chip thickness",
-        chip_load * 2.0 * ratio / engagement_angle,
-    )
+    // Two forms of the same angle: acos loses a small ratio to rounding, and
+    // asin loses precision as the ratio nears 1.
+    let engagement_angle = if ratio < 0.25 {
+        2.0 * ratio.sqrt().asin()
+    } else {
+        (1.0 - 2.0 * ratio).acos()
+    };
+    Ok(2.0 * ratio / engagement_angle)
 }
 
 fn thinning_factor(tool_diameter_mm: f64, radial_engagement_mm: f64) -> Result<f64, CuttingError> {
@@ -266,21 +273,18 @@ pub struct CutMetrics {
 }
 
 impl MillingCut {
+    /// Only the declared fields are held to the input range. The chip load
+    /// derived from them is used as it comes, so a cut whose fields are all
+    /// in range is never refused for it.
     pub fn metrics(&self) -> Result<CutMetrics, CuttingError> {
         let chip_load_mm = chip_load_mm(self.feed_mm_min, self.flutes, self.spindle_rpm)?;
         Ok(CutMetrics {
             surface_speed_m_min: surface_speed_m_min(self.tool_diameter_mm, self.spindle_rpm)?,
             chip_load_mm,
-            max_chip_thickness_mm: max_chip_thickness_mm(
-                chip_load_mm,
-                self.tool_diameter_mm,
-                self.radial_engagement_mm,
-            )?,
-            mean_chip_thickness_mm: mean_chip_thickness_mm(
-                chip_load_mm,
-                self.tool_diameter_mm,
-                self.radial_engagement_mm,
-            )?,
+            max_chip_thickness_mm: chip_load_mm
+                * thinning_factor(self.tool_diameter_mm, self.radial_engagement_mm)?,
+            mean_chip_thickness_mm: chip_load_mm
+                * mean_factor(self.tool_diameter_mm, self.radial_engagement_mm)?,
             material_removal_rate_cm3_min: material_removal_rate_cm3_min(
                 self.radial_engagement_mm,
                 self.axial_depth_mm,

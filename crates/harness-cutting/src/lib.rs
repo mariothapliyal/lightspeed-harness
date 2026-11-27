@@ -11,7 +11,9 @@
 //!
 //! Every input must be finite and between [`MIN_INPUT`] and [`MAX_INPUT`] in
 //! its own unit. That is far wider than any real cut, and inside it no
-//! result is lost to floating-point overflow or rounded to zero.
+//! result is lost to floating-point overflow or rounded to zero. A result can
+//! itself fall outside the range (a chip thickness of 1e-18 mm, say), and is
+//! then refused as the input to another function.
 //!
 //! Two inputs are easy to get wrong, so the API keeps them apart. Force comes
 //! as a revolution average ([`mean_tangential_force_n`], for power and

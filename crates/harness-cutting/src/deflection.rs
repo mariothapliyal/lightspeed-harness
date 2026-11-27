@@ -51,10 +51,13 @@ pub fn tip_deflection_mm(
     let mut near = 0.0_f64;
     let mut sum = 0.0;
     for section in sections_from_tip {
-        let far = near + positive("section length", section.length_mm)?;
+        let length = positive("section length", section.length_mm)?;
         let inertia = second_moment_of_area_mm4(section.diameter_mm)?;
-        sum += (far.powi(3) - near.powi(3)) / inertia;
-        near = far;
+        // far^3 - near^3 with far = near + length, expanded so a short
+        // section far from the tip is not lost to rounding.
+        let cubes = length * (3.0 * near * near + 3.0 * near * length + length * length);
+        sum += cubes / inertia;
+        near += length;
     }
     finite("tip deflection", force * sum / (3.0 * modulus_n_mm2))
 }
