@@ -411,6 +411,46 @@ fn extreme_volume_bounds_do_not_depend_on_axis_order() {
 }
 
 #[test]
+fn long_span_with_finite_total_and_representable_cells() {
+    let max = f64::MAX;
+    let stock = Stock::new(Vec3(-max, 0.0, 0.0), Vec3(max, 0.25, 1.0), [2, 1, 1]).unwrap();
+    let bounds = stock.volume_bounds();
+    assert_eq!(bounds.certain_mm3, max / 2.0);
+    assert_eq!(bounds.possible_mm3, max / 2.0);
+    let empty_left = stock
+        .cut_at(
+            &tool(1.0, 1.0, 1.0),
+            pose(Vec3(-max, 0.125, 0.5), Vec3(0.0, 0.0, 1.0)),
+        )
+        .unwrap();
+    assert_eq!(empty_left.material_at([0, 0, 0]), Some(Material::Possible));
+    assert_eq!(empty_left.material_at([1, 0, 0]), Some(Material::Certain));
+    assert_eq!(empty_left.volume_bounds().certain_mm3, max / 4.0);
+}
+
+#[test]
+fn exact_smallest_positive_volume() {
+    let zero = Vec3(0.0, 0.0, 0.0);
+    let tiny = f64::from_bits(1);
+    let stock = Stock::new(zero, Vec3(tiny, 2.0, 0.5), [1; 3]).unwrap();
+    let bounds = stock.volume_bounds();
+    assert_eq!(bounds.certain_mm3, tiny);
+    assert_eq!(bounds.possible_mm3, tiny);
+
+    let max = f64::MAX;
+    let stock = Stock::new(zero, Vec3(max, 2.0, 0.5), [1; 3]).unwrap();
+    assert_eq!(stock.volume_bounds().possible_mm3, max);
+    assert_eq!(
+        Stock::new(zero, Vec3(max, 2.0, 1.0), [1; 3]).unwrap_err(),
+        StockError::Bounds
+    );
+    assert_eq!(
+        Stock::new(zero, Vec3(tiny, 0.25, 2.0), [1; 3]).unwrap_err(),
+        StockError::Bounds
+    );
+}
+
+#[test]
 fn opposed_tool_axes_have_a_unique_joint_sweep() {
     let tip = Vec3(0.0, 0.0, 0.0);
     let stock = Stock::new(tip, Vec3(1.0, 1.0, 1.0), [1; 3]).unwrap();

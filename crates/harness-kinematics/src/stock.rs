@@ -2,11 +2,13 @@
 
 mod interval;
 mod kinematic;
+mod volume;
 
 use thiserror::Error;
 
 use self::interval::{norm, Interval as I, Vector};
 use self::kinematic::JointMotion;
+use self::volume::GridVolume;
 use crate::{JointPose, Machine, SolveError, ToolAssembly, ToolError, ToolPose, Vec3};
 
 const MAX_CELLS: usize = 1 << 22;
@@ -75,11 +77,13 @@ pub enum StockError {
 pub struct Stock {
     axes: [Vec<I>; 3],
     cells: Vec<Material>,
-    cell_volume: I,
+    volume: GridVolume,
 }
 
 impl Stock {
-    /// An initially solid rectangular blank, split into equal cells along each axis.
+    /// An initially solid rectangular blank, split into equal cells along each
+    /// axis. The cell and total volumes must be within the positive finite
+    /// binary64 range.
     pub fn new(min_mm: Vec3, max_mm: Vec3, divisions: [u32; 3]) -> Result<Self, StockError> {
         let min = components(min_mm);
         let max = components(max_mm);
@@ -91,23 +95,20 @@ impl Stock {
             .try_fold(1usize, |count, n| count.checked_mul(n as usize))
             .filter(|&count| (1..=MAX_CELLS).contains(&count))
             .ok_or(StockError::Resolution)?;
-        let widths: Vector = std::array::from_fn(|i| I::point(max[i]) - I::point(min[i]));
-        let mut sides: Vector =
-            std::array::from_fn(|i| widths[i] / I::point(f64::from(divisions[i])));
-        sides.sort_unstable_by(|a, b| a.lo.total_cmp(&b.lo).then_with(|| a.hi.total_cmp(&b.hi)));
-        let [smallest, middle, largest] = sides;
-        // Balance the extreme sides before multiplying by the middle side.
-        let cell_volume = (smallest * largest) * middle;
-        if cell_volume.lo <= 0.0 || !(cell_volume * I::point(count as f64)).hi.is_finite() {
-            return Err(StockError::Bounds);
-        }
+        let volume = GridVolume::new(min, max, count).ok_or(StockError::Bounds)?;
         let axes = std::array::from_fn(|i| {
             let edge = |j| match j {
                 0 => I::point(min[i]),
                 j if j == divisions[i] => I::point(max[i]),
                 _ => {
                     let fraction = I::point(f64::from(j)) / I::point(f64::from(divisions[i]));
-                    (I::point(min[i]) + widths[i] * fraction).clamp(min[i], max[i])
+                    let a = I::point(min[i]);
+                    let b = I::point(max[i]);
+                    if min[i] < 0.0 && max[i] > 0.0 {
+                        (a * (I::point(1.0) - fraction) + b * fraction).clamp(min[i], max[i])
+                    } else {
+                        (a + (b - a) * fraction).clamp(min[i], max[i])
+                    }
                 }
             };
             (0..divisions[i])
@@ -117,7 +118,7 @@ impl Stock {
         Ok(Self {
             axes,
             cells: vec![Material::Certain; count],
-            cell_volume,
+            volume,
         })
     }
 
@@ -224,8 +225,8 @@ impl Stock {
             possible += usize::from(*cell != Material::Empty);
         }
         VolumeBounds {
-            certain_mm3: (self.cell_volume * I::point(certain as f64)).lo,
-            possible_mm3: (self.cell_volume * I::point(possible as f64)).hi,
+            certain_mm3: self.volume.bounds(certain).lo,
+            possible_mm3: self.volume.bounds(possible).hi,
         }
     }
 

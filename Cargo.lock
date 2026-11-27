@@ -229,6 +229,7 @@ dependencies = [
 name = "harness-kinematics"
 version = "0.1.0"
 dependencies = [
+ "num-bigint",
  "serde",
  "serde_json",
  "thiserror",
