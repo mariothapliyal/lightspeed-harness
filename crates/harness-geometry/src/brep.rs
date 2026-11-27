@@ -177,7 +177,9 @@ fn length_unit(entities: &Entities) -> Result<LengthUnit> {
     let assigned: std::collections::HashSet<u64> = entities
         .values()
         .filter_map(|entity| entity.record("GLOBAL_UNIT_ASSIGNED_CONTEXT"))
-        .filter_map(|args| match args.first() {
+        // The complex form carries only the unit list; the simple form
+        // writes the inherited identifier and type first.
+        .filter_map(|args| match args.last() {
             Some(Value::List(units)) => Some(units),
             _ => None,
         })

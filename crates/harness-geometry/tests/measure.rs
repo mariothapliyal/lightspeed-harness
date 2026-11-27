@@ -264,13 +264,20 @@ fn units_are_explicit_at_the_boundary() {
         "#902=( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#901)) REPRESENTATION_CONTEXT('','') );\nENDSEC;\nEND-ISO",
         1,
     );
-    assert!(LocalGeometryWorker
-        .inspect(&GeometryInput {
-            media_type: "model/step",
-            bytes: mixed.as_bytes(),
-            declared_unit: Some(LengthUnit::Inch),
-        })
-        .is_err());
+    let simple = text.replacen(
+        "ENDSEC;\nEND-ISO",
+        "#902=GLOBAL_UNIT_ASSIGNED_CONTEXT('','',(#901));\nENDSEC;\nEND-ISO",
+        1,
+    );
+    for mixed in [mixed, simple] {
+        assert!(LocalGeometryWorker
+            .inspect(&GeometryInput {
+                media_type: "model/step",
+                bytes: mixed.as_bytes(),
+                declared_unit: Some(LengthUnit::Inch),
+            })
+            .is_err());
+    }
     // A STEP file that does not state its unit is refused.
     let text = String::from_utf8(fixture("block.step")).unwrap().replace(
         "( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) )",
