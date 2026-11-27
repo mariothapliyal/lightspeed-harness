@@ -1,7 +1,7 @@
 ---
 title: "Harness: customer agents"
 status: Current
-last_updated_utc: "2026-11-27T05:31:06Z"
+last_updated_utc: "2026-11-27T05:36:29Z"
 ---
 
 # Customer agents
@@ -42,7 +42,7 @@ The quoting engine has a customer-facing surface in `panacea/portal/`: an MCP se
 | A2A | Agent-to-agent negotiation | Not built |
 | Web UI | People | Not built |
 
-The two built transports share a customer-only tool registry. Both were run in the workspace tests ([MCP](../crates/harness-gateway/tests/exit_proof.rs) and [HTTP](../crates/harness-gateway/tests/http.rs)). HTTP takes a startup credentials file mapping each token to an identity, for example `{"<token>":{"tenant":"buyer","actor":"agent"}}`. A missing or unknown token returns HTTP 401; the token, not tool arguments, selects the tenant and actor. Tool request bodies larger than the `--max-body-bytes` startup limit (16 MiB by default) return HTTP 413. HTTP closes each connection after one request and returns HTTP 503 when all 16 worker slots are occupied. HTTP defaults to loopback and has no built-in TLS. Do not run concurrent writer processes against the same data directory.
+The two built transports share a customer-only tool registry. Both were run in the workspace tests ([MCP](../crates/harness-gateway/tests/exit_proof.rs) and [HTTP](../crates/harness-gateway/tests/http.rs)). HTTP takes a startup credentials file mapping each token to an identity, for example `{"<token>":{"tenant":"buyer","actor":"agent"}}`. A missing or unknown token returns HTTP 401; the token, not tool arguments, selects the tenant and actor. Tool request bodies larger than the `--max-body-bytes` startup limit (16 MiB by default) return HTTP 413. HTTP closes each connection after one request, drops requests that take more than 10 seconds to read, and returns HTTP 503 when all 16 worker slots are occupied. HTTP defaults to loopback and has no built-in TLS. Do not run concurrent writer processes against the same data directory.
 
 ## What a customer agent can do
 
