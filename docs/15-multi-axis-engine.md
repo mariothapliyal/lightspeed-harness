@@ -96,6 +96,20 @@ Each step ends with a proof, and nothing later starts without it.
 
 Steps 6 to 8 need a real machine and are subject to the qualification steps in [CAM and verification](06-cam-and-verification.md) and the release rules in [Safety and release](09-safety-and-release.md).
 
+## ToolDance X1 4-axis kit
+
+Mario supplied these figures; they have not been checked against the maker's documentation.
+
+| Item | Reported value |
+|---|---|
+| Rotary torque | 6 N·m |
+| Work size with tailstock | Stated as 120 x 180 mm |
+| Work size without tailstock | Stated as 50 x 250 mm |
+| Maximum load | 12 kg |
+
+The work-size dimensions are assumed to be diameter x length; the order still needs confirmation.
+These values belong in the declared machine profile for the step 3 verifier's load, axis-speed and work-size checks; the step 1 solver does not use them.
+
 ## What is not known yet
 
 - The ToolDance X1's controller, its 5-axis kit layout, pivot values, and whether it supports tool-centre-point control or tilted work planes.

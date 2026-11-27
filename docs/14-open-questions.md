@@ -32,7 +32,7 @@ Items that need Mario's decision, outside advice or more evidence. Nothing here 
 | # | Unknown | How to find out |
 |---|---|---|
 | 4 | The ToolDance X1's controller and interfaces: program format, network access, probing, status output | Maker's documentation, then the machine itself |
-| 5 | The X1's 5-axis kit: axis layout, pivot values, tool-centre-point and tilted-plane support | Maker's documentation, then measurement on the machine |
+| 5 | The X1's 5-axis kit axis layout, pivot values, tool-centre-point and tilted-plane support remain open. The 4-axis kit's torque, work sizes and maximum load have been stated; see [multi-axis engine](15-multi-axis-engine.md#tooldance-x1-4-axis-kit). | Maker's documentation, then measurement on the machine |
 | 6 | Which stock representation is accurate and fast enough for tilted tools | A measured comparison on fixed jobs |
 | 7 | Whether CadQuery or build123d reads AP242 PMI well enough | Run both on NIST test files |
 | 8 | How stable feature references are across edits in OCCT | A fixture set of edits |
