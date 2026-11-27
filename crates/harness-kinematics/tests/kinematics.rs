@@ -680,6 +680,33 @@ fn continuous_tangent_preserves_a_pose_that_fits_every_step_limit() {
 }
 
 #[test]
+fn continuous_tangent_corrects_the_outer_angle_when_winding_rounds_to_near() {
+    let mut profile = continuous_inner_qa_profile();
+    let tilt = 1.5e-6_f64.to_radians();
+    profile.tool_axis = Vec3(0.6, 0.8 * tilt.sin(), 0.8 * tilt.cos());
+    profile.rotary[0].travel_deg.max = 20.0;
+    let machine = Machine::new(profile).unwrap();
+    let tool = continuous_qa_tool();
+    let start = JointPose {
+        linear_mm: [0.0; 3],
+        rotary_deg: vec![20.0, 36_000_000_000.0],
+    };
+    let target = machine.forward(&start, &tool, &IDENTITY).unwrap();
+    let options = InverseOptions {
+        near: Some(&start),
+        ..InverseOptions::default()
+    };
+    let ik = machine.inverse(target, &tool, &IDENTITY, options).unwrap();
+    assert!(
+        ik.solutions.iter().any(|solution| {
+            (solution.pose.rotary_deg[0] - 20.0).abs() < 1e-9
+                && solution.pose.rotary_deg[1] == start.rotary_deg[1]
+        }),
+        "{ik:?}"
+    );
+}
+
+#[test]
 fn continuous_winding_preserves_a_short_move_when_the_nearest_pose_verifies() {
     let mut profile = qa_profile(&[Side::Head]);
     profile.rotary[0].direction = X;

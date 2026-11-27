@@ -574,11 +574,10 @@ impl Machine {
             };
             let mut positions = continuous_windings(root, reference);
             // A snapped tangent root has a range of possible inner angles.
-            // Try the reference in that range as well as the snapped root.
-            if tolerance_deg > ANGLE_EPS_DEG
-                && !positions.iter().any(|winding| winding.degrees == reference)
-                && phase_delta(root, reference).abs() <= tolerance_deg
-            {
+            // Even if winding rounds to the reference, its phase can differ
+            // from the snapped root and require a different outer angle.
+            let phase_error = phase_delta(root, reference).abs();
+            if tolerance_deg > ANGLE_EPS_DEG && phase_error > 0.0 && phase_error <= tolerance_deg {
                 positions.insert(
                     0,
                     Winding {
