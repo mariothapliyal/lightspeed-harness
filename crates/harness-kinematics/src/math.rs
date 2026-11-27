@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::ops::{Add, Mul, Sub};
 
 pub(crate) const EPS: f64 = 1e-12;
-const UNIT_INPUT_TOLERANCE: f64 = 1e-6;
+pub(crate) const UNIT_INPUT_TOLERANCE: f64 = 1e-6;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct Vec3(pub f64, pub f64, pub f64);

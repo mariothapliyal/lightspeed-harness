@@ -1,14 +1,17 @@
 #![allow(clippy::unwrap_used)]
 
 use harness_kinematics::{
-    Branch, InverseOptions, InverseResult, JointPose, Layout, LinearAxis, Machine, MachineProfile,
-    NearestError, ProfileError, ProfilePoint, RotaryAxis, RotaryKind, Side, SolveError, StepLimits,
-    ToolAssembly, ToolError, ToolPose, ToolSegment, Travel, Vec3,
+    Branch, ControlPoint, Cutter, InverseOptions, InverseResult, JointDelta, JointPose, Layout,
+    LinearAxis, Machine, MachineProfile, NearestError, ProfileError, ProfilePoint, RotaryAxis,
+    RotaryEnvelope, RotaryKind, RotaryLoad, Side, SolveError, StepLimits, ToolAssembly, ToolError,
+    ToolPose, ToolSegment, ToolSettings, Travel, Vec3, WorkOffset, WorkOffsetError, Workpiece,
+    WorkpieceError, WorkpieceViolation,
 };
 
 const X: Vec3 = Vec3(1.0, 0.0, 0.0);
 const Y: Vec3 = Vec3(0.0, 1.0, 0.0);
 const Z: Vec3 = Vec3(0.0, 0.0, 1.0);
+const IDENTITY: WorkOffset = WorkOffset::identity();
 
 fn segment(start: f64, end: f64, radius: f64) -> ToolSegment {
     ToolSegment {
@@ -36,7 +39,14 @@ fn segments() -> [ToolSegment; 4] {
 
 fn tool() -> ToolAssembly {
     let [cutter, shank, holder, nose] = segments();
-    ToolAssembly::new(65.0, cutter, shank, holder, nose).unwrap()
+    ToolAssembly::new(65.0, cutter_with_length(cutter, 8.0), shank, holder, nose).unwrap()
+}
+
+fn cutter_with_length(segment: ToolSegment, cutting_length_mm: f64) -> Cutter {
+    Cutter {
+        segment,
+        cutting_length_mm,
+    }
 }
 
 fn travel(min: f64, max: f64) -> Travel {
@@ -61,16 +71,22 @@ fn profile(sides: &[Side]) -> MachineProfile {
                 name: "X".into(),
                 direction: X,
                 travel_mm: travel(-42.0, 55.0),
+                max_rate: None,
+                max_accel: None,
             },
             LinearAxis {
                 name: "Y".into(),
                 direction: Vec3(0.6, 0.8, 0.0),
                 travel_mm: travel(-31.0, 46.0),
+                max_rate: None,
+                max_accel: None,
             },
             LinearAxis {
                 name: "Z".into(),
                 direction: Vec3(0.0, 0.6, 0.8),
                 travel_mm: travel(-18.0, 93.0),
+                max_rate: None,
+                max_accel: None,
             },
         ],
         rotary: [
@@ -81,6 +97,9 @@ fn profile(sides: &[Side]) -> MachineProfile {
                 direction: Vec3(0.6, 0.0, 0.8),
                 pivot_mm: Vec3(17.0, -14.0, 23.0),
                 travel_deg: travel(-450.0, 450.0),
+                max_rate: None,
+                max_accel: None,
+                load: None,
             },
             RotaryAxis {
                 name: "B".into(),
@@ -89,6 +108,9 @@ fn profile(sides: &[Side]) -> MachineProfile {
                 direction: Vec3(0.0, 0.8, 0.6),
                 pivot_mm: Vec3(-25.0, 15.0, 11.0),
                 travel_deg: travel(-215.0, 375.0),
+                max_rate: None,
+                max_accel: None,
+                load: None,
             },
         ]
         .into_iter()
@@ -112,6 +134,17 @@ fn assert_vec(actual: Vec3, expected: Vec3) {
 }
 
 fn sweep(sides: &[Side], layout: Layout) {
+    let offset = WorkOffset {
+        origin_mm: Vec3(0.5, -24.0, 11.0),
+        x_axis: Vec3(0.6, 0.8, 0.0),
+        z_axis: Vec3(-0.48, 0.36, 0.8),
+    };
+    for offset in [IDENTITY, offset] {
+        sweep_in_offset(sides, layout, &offset);
+    }
+}
+
+fn sweep_in_offset(sides: &[Side], layout: Layout, offset: &WorkOffset) {
     let tool = tool();
     let machine = Machine::new(profile(sides)).unwrap();
     assert_eq!(machine.layout(), layout);
@@ -142,9 +175,9 @@ fn sweep(sides: &[Side], layout: Layout) {
                             linear_mm: [x, y, z],
                             rotary_deg: [a, b].into_iter().take(sides.len()).collect(),
                         };
-                        let target = machine.forward(&start, &tool).unwrap();
+                        let target = machine.forward(&start, &tool, offset).unwrap();
                         let inverse = machine
-                            .inverse(target, &tool, InverseOptions::default())
+                            .inverse(target, &tool, offset, InverseOptions::default())
                             .unwrap();
                         assert!(
                             inverse.solutions.iter().any(|solution| {
@@ -164,7 +197,7 @@ fn sweep(sides: &[Side], layout: Layout) {
                             "{layout:?} at {start:?}: {inverse:?}",
                         );
                         for solution in inverse.solutions {
-                            let actual = machine.forward(&solution.pose, &tool).unwrap();
+                            let actual = machine.forward(&solution.pose, &tool, offset).unwrap();
                             assert_vec(actual.tip_mm, target.tip_mm);
                             assert_vec(actual.axis, target.axis);
                         }
@@ -225,7 +258,7 @@ fn forward_respects_pivots_chain_order_and_table_sign() {
             linear_mm: [1.0, 2.0, 3.0],
             rotary_deg: vec![90.0, 90.0],
         };
-        let target = machine.forward(&pose, &tool).unwrap();
+        let target = machine.forward(&pose, &tool, &IDENTITY).unwrap();
         assert_vec(target.tip_mm, expected_tip);
         assert_vec(target.axis, expected_axis);
     }
@@ -243,19 +276,22 @@ fn singularity_resolves_free_angle_and_flags_nearby_targets() {
         linear_mm: [1.0, 2.0, 3.0],
         rotary_deg: vec![388.0, 0.0],
     };
-    let target = machine.forward(&pose, &tool).unwrap();
+    let target = machine.forward(&pose, &tool, &IDENTITY).unwrap();
     let options = InverseOptions {
         near: Some(&pose),
         ..InverseOptions::default()
     };
-    let inverse = machine.inverse(target, &tool, options).unwrap();
+    let inverse = machine.inverse(target, &tool, &IDENTITY, options).unwrap();
     assert!(inverse.singular);
     let solution = machine
         .choose_nearest(&inverse, &pose, &wide_steps(&pose))
         .unwrap();
     assert_eq!(solution.pose.rotary_deg[0], 388.0);
     assert_vec(
-        machine.forward(&solution.pose, &tool).unwrap().tip_mm,
+        machine
+            .forward(&solution.pose, &tool, &IDENTITY)
+            .unwrap()
+            .tip_mm,
         target.tip_mm,
     );
 
@@ -266,10 +302,11 @@ fn singularity_resolves_free_angle_and_flags_nearby_targets() {
                 ..pose.clone()
             },
             &tool,
+            &IDENTITY,
         )
         .unwrap();
     let default = machine
-        .inverse(home_target, &tool, InverseOptions::default())
+        .inverse(home_target, &tool, &IDENTITY, InverseOptions::default())
         .unwrap();
     assert!(default
         .solutions
@@ -280,11 +317,12 @@ fn singularity_resolves_free_angle_and_flags_nearby_targets() {
         rotary_deg: vec![388.0, 0.000_01],
         ..pose.clone()
     };
-    let target = machine.forward(&nearby, &tool).unwrap();
+    let target = machine.forward(&nearby, &tool, &IDENTITY).unwrap();
     let inverse = machine
         .inverse(
             target,
             &tool,
+            &IDENTITY,
             InverseOptions {
                 singularity_tolerance: 1e-6,
                 ..options
@@ -295,7 +333,10 @@ fn singularity_resolves_free_angle_and_flags_nearby_targets() {
     assert!(!inverse.solutions.is_empty());
     for solution in inverse.solutions {
         assert_vec(
-            machine.forward(&solution.pose, &tool).unwrap().axis,
+            machine
+                .forward(&solution.pose, &tool, &IDENTITY)
+                .unwrap()
+                .axis,
             target.axis,
         );
     }
@@ -312,13 +353,13 @@ fn machining_pole_warning_distinguishes_large_swings_from_numeric_singularity() 
                 linear_mm: [0.0; 3],
                 rotary_deg: vec![tilt, c],
             };
-            let rounded = machine.forward(&reference, &tool).unwrap();
+            let rounded = machine.forward(&reference, &tool, &IDENTITY).unwrap();
             let target = ToolPose {
                 tip_mm: Vec3(50.0, y, 0.0),
                 ..rounded
             };
             let result = machine
-                .inverse(target, &tool, InverseOptions::default())
+                .inverse(target, &tool, &IDENTITY, InverseOptions::default())
                 .unwrap();
             assert_eq!(result.near_pole, tilt <= 6.0, "tilt {tilt}");
             assert!(!result.singular, "tilt {tilt}");
@@ -357,6 +398,7 @@ fn nearest_refuses_reviewer_branch_flip_and_checks_linear_motion() {
                     ..first.clone()
                 },
                 &tool,
+                &IDENTITY,
             )
             .unwrap()
             .axis
@@ -368,6 +410,7 @@ fn nearest_refuses_reviewer_branch_flip_and_checks_linear_motion() {
                 axis: axis_at(179.0),
             },
             &tool,
+            &IDENTITY,
             InverseOptions::default(),
         )
         .unwrap();
@@ -387,7 +430,7 @@ fn nearest_refuses_reviewer_branch_flip_and_checks_linear_motion() {
             axis: axis_at(c),
         };
         let next = machine
-            .inverse(target, &tool, InverseOptions::default())
+            .inverse(target, &tool, &IDENTITY, InverseOptions::default())
             .unwrap();
         let flipped = next
             .solutions
@@ -411,9 +454,9 @@ fn nearest_refuses_reviewer_branch_flip_and_checks_linear_motion() {
         linear_mm: [5.0, 0.0, 0.0],
         rotary_deg: vec![],
     };
-    let target = straight.forward(&moved, &tool).unwrap();
+    let target = straight.forward(&moved, &tool, &IDENTITY).unwrap();
     let next = straight
-        .inverse(target, &tool, InverseOptions::default())
+        .inverse(target, &tool, &IDENTITY, InverseOptions::default())
         .unwrap();
     let limits = StepLimits {
         linear_mm: [1.0; 3],
@@ -480,9 +523,9 @@ fn continuous_rotary_returns_only_the_winding_near_the_reference() {
         linear_mm: [0.0; 3],
         rotary_deg: vec![1_800_030.0],
     };
-    let target = machine.forward(&start, &tool).unwrap();
+    let target = machine.forward(&start, &tool, &IDENTITY).unwrap();
     let canonical = machine
-        .inverse(target, &tool, InverseOptions::default())
+        .inverse(target, &tool, &IDENTITY, InverseOptions::default())
         .unwrap();
     assert_eq!(canonical.solutions.len(), 1);
     assert!((canonical.solutions[0].pose.rotary_deg[0] - 30.0).abs() < 1e-9);
@@ -497,7 +540,7 @@ fn continuous_rotary_returns_only_the_winding_near_the_reference() {
         near: Some(&near),
         ..InverseOptions::default()
     };
-    let wound = machine.inverse(target, &tool, options).unwrap();
+    let wound = machine.inverse(target, &tool, &IDENTITY, options).unwrap();
     assert_eq!(wound.solutions.len(), 1);
     assert_eq!(wound.solutions[0].pose.rotary_deg, start.rotary_deg);
     assert!(wound.rejected.is_empty());
@@ -506,9 +549,9 @@ fn continuous_rotary_returns_only_the_winding_near_the_reference() {
         rotary_deg: vec![-180.0],
         ..start
     };
-    let target = machine.forward(&half_turn, &tool).unwrap();
+    let target = machine.forward(&half_turn, &tool, &IDENTITY).unwrap();
     let result = machine
-        .inverse(target, &tool, InverseOptions::default())
+        .inverse(target, &tool, &IDENTITY, InverseOptions::default())
         .unwrap();
     assert_eq!(result.solutions[0].pose.rotary_deg, [180.0]);
 }
@@ -535,9 +578,9 @@ fn travel_margins_reject_raw_endpoints_and_report_effective_bounds() {
         linear_mm: [60.0, 0.0, 0.0],
         rotary_deg: vec![20.0],
     };
-    let target = machine.forward(&raw, &tool).unwrap();
+    let target = machine.forward(&raw, &tool, &IDENTITY).unwrap();
     let result = machine
-        .inverse(target, &tool, InverseOptions::default())
+        .inverse(target, &tool, &IDENTITY, InverseOptions::default())
         .unwrap();
     assert!(result.solutions.is_empty());
     let violations = &result.rejected[0].violations;
@@ -571,12 +614,12 @@ fn rounded_axes_are_normalized_and_four_axis_reachability_uses_the_requested_tol
     };
     let normalized = rounded * rounded.norm().recip();
     let inverse = machine
-        .inverse(target, &tool, InverseOptions::default())
+        .inverse(target, &tool, &IDENTITY, InverseOptions::default())
         .unwrap();
     assert!(!inverse.solutions.is_empty());
     assert_vec(
         machine
-            .forward(&inverse.solutions[0].pose, &tool)
+            .forward(&inverse.solutions[0].pose, &tool, &IDENTITY)
             .unwrap()
             .axis,
         normalized,
@@ -588,7 +631,7 @@ fn rounded_axes_are_normalized_and_four_axis_reachability_uses_the_requested_tol
         ..target
     };
     assert!(
-        matches!(machine.inverse(off_plane, &tool, InverseOptions::default()),
+        matches!(machine.inverse(off_plane, &tool, &IDENTITY, InverseOptions::default()),
             Err(SolveError::UnreachableOrientation { miss_deg }) if (miss_deg - 1e-7_f64.to_degrees()).abs() < 1e-9
         )
     );
@@ -597,7 +640,7 @@ fn rounded_axes_are_normalized_and_four_axis_reachability_uses_the_requested_tol
         ..InverseOptions::default()
     };
     assert!(!machine
-        .inverse(off_plane, &tool, options)
+        .inverse(off_plane, &tool, &IDENTITY, options)
         .unwrap()
         .solutions
         .is_empty());
@@ -608,6 +651,7 @@ fn rounded_axes_are_normalized_and_four_axis_reachability_uses_the_requested_tol
                 ..target
             },
             &tool,
+            &IDENTITY,
             options
         ),
         Err(SolveError::TargetAxis { norm: 1.01 })
@@ -629,17 +673,17 @@ fn qa_narrow_inner_travel_near_tangency() {
         linear_mm: [0.0; 3],
         rotary_deg: vec![20.0, 1.5e-6],
     };
-    let target = machine.forward(&near, &tool).unwrap();
+    let target = machine.forward(&near, &tool, &IDENTITY).unwrap();
     let options = InverseOptions {
         near: Some(&near),
         ..InverseOptions::default()
     };
-    let inverse = machine.inverse(target, &tool, options).unwrap();
+    let inverse = machine.inverse(target, &tool, &IDENTITY, options).unwrap();
     assert!(inverse.singular);
     assert!(!inverse.solutions.is_empty(), "{inverse:?}");
     for solution in inverse.solutions {
         assert!((1e-6..=2e-6).contains(&solution.pose.rotary_deg[1]));
-        let actual = machine.forward(&solution.pose, &tool).unwrap();
+        let actual = machine.forward(&solution.pose, &tool, &IDENTITY).unwrap();
         assert_vec(actual.tip_mm, target.tip_mm);
         assert_vec(actual.axis, target.axis);
     }
@@ -655,9 +699,9 @@ fn qa_skewed_linear_basis_at_limits() {
         linear_mm: [60.0, -60.0, 60.0],
         rotary_deg: vec![],
     };
-    let target = machine.forward(&start, &tool).unwrap();
+    let target = machine.forward(&start, &tool, &IDENTITY).unwrap();
     let inverse = machine
-        .inverse(target, &tool, InverseOptions::default())
+        .inverse(target, &tool, &IDENTITY, InverseOptions::default())
         .unwrap();
     assert_eq!(inverse.solutions.len(), 1, "{inverse:?}");
     assert_eq!(inverse.solutions[0].pose, start);
@@ -741,9 +785,9 @@ fn qa_boundary_profile(sides: &[Side]) -> MachineProfile {
 }
 
 fn assert_boundary_round_trip(machine: &Machine, tool: &ToolAssembly, start: &JointPose) {
-    let target = machine.forward(start, tool).unwrap();
+    let target = machine.forward(start, tool, &IDENTITY).unwrap();
     let inverse = machine
-        .inverse(target, tool, InverseOptions::default())
+        .inverse(target, tool, &IDENTITY, InverseOptions::default())
         .unwrap();
     assert!(
         inverse.solutions.iter().any(|solution| {
@@ -764,7 +808,7 @@ fn assert_boundary_round_trip(machine: &Machine, tool: &ToolAssembly, start: &Jo
         machine.layout(),
     );
     for solution in inverse.solutions {
-        let actual = machine.forward(&solution.pose, tool).unwrap();
+        let actual = machine.forward(&solution.pose, tool, &IDENTITY).unwrap();
         assert_vec(actual.tip_mm, target.tip_mm);
         assert_vec(actual.axis, target.axis);
     }
@@ -785,9 +829,9 @@ fn offset_table_rotation_keeps_a_linear_endpoint_at_the_origin() {
         linear_mm: [0.0; 3],
         rotary_deg: vec![16.0],
     };
-    let target = machine.forward(&start, &tool).unwrap();
+    let target = machine.forward(&start, &tool, &IDENTITY).unwrap();
     let inverse = machine
-        .inverse(target, &tool, InverseOptions::default())
+        .inverse(target, &tool, &IDENTITY, InverseOptions::default())
         .unwrap();
     assert!(!inverse.solutions.is_empty(), "{inverse:?}");
     let solution = machine
@@ -798,7 +842,7 @@ fn offset_table_rotation_keeps_a_linear_endpoint_at_the_origin() {
         .linear_mm
         .iter()
         .all(|position| position.abs() <= 1e-9));
-    let actual = machine.forward(&solution.pose, &tool).unwrap();
+    let actual = machine.forward(&solution.pose, &tool, &IDENTITY).unwrap();
     assert_vec(actual.tip_mm, target.tip_mm);
     assert_vec(actual.axis, target.axis);
 }
@@ -823,7 +867,7 @@ fn inverse_exposes_tip_and_axis_verification_failures() {
         axis: Vec3(5e-11, 0.0, 1.0),
     };
     let default = machine
-        .inverse(target, &tool, InverseOptions::default())
+        .inverse(target, &tool, &IDENTITY, InverseOptions::default())
         .unwrap();
     assert_eq!(default.solutions.len(), 1);
     assert_eq!(default.solutions[0].pose.linear_mm[0], 60.0);
@@ -833,7 +877,7 @@ fn inverse_exposes_tip_and_axis_verification_failures() {
         axis_tolerance: 0.0,
         ..InverseOptions::default()
     };
-    let strict = machine.inverse(target, &tool, options).unwrap();
+    let strict = machine.inverse(target, &tool, &IDENTITY, options).unwrap();
     assert!(strict.solutions.is_empty());
     assert_eq!(strict.rejected.len(), 1);
     let rejected = &strict.rejected[0];
@@ -847,7 +891,7 @@ fn inverse_exposes_tip_and_axis_verification_failures() {
         ..InverseOptions::default()
     };
     assert_eq!(
-        machine.inverse(target, &tool, invalid),
+        machine.inverse(target, &tool, &IDENTITY, invalid),
         Err(SolveError::PoseTolerance)
     );
 }
@@ -869,7 +913,7 @@ fn qa_profile(sides: &[Side]) -> MachineProfile {
 fn qa_tool() -> ToolAssembly {
     ToolAssembly::new(
         20.0,
-        segment(0.0, 5.0, 1.0),
+        cutter_with_length(segment(0.0, 5.0, 1.0), 5.0),
         segment(5.0, 10.0, 2.0),
         segment(10.0, 20.0, 3.0),
         segment(20.0, 25.0, 4.0),
@@ -891,9 +935,9 @@ fn tangent_orientation_at_rotary_limits_has_one_solution() {
         linear_mm: [1.0, 2.0, 3.0],
         rotary_deg: vec![8.0, 0.0],
     };
-    let target = machine.forward(&start, &tool).unwrap();
+    let target = machine.forward(&start, &tool, &IDENTITY).unwrap();
     let inverse = machine
-        .inverse(target, &tool, InverseOptions::default())
+        .inverse(target, &tool, &IDENTITY, InverseOptions::default())
         .unwrap();
     assert_eq!(inverse.solutions.len(), 1, "{inverse:?}");
     assert!(inverse.rejected.is_empty());
@@ -902,7 +946,7 @@ fn tangent_orientation_at_rotary_limits_has_one_solution() {
     for (actual, expected) in pose.rotary_deg.iter().zip(start.rotary_deg) {
         assert!((actual - expected).abs() < 1e-9);
     }
-    let actual = machine.forward(pose, &tool).unwrap();
+    let actual = machine.forward(pose, &tool, &IDENTITY).unwrap();
     assert_vec(actual.tip_mm, target.tip_mm);
     assert_vec(actual.axis, target.axis);
 }
@@ -915,9 +959,9 @@ fn inverse_keeps_windings_and_distinguishes_branches() {
         linear_mm: [9.0, 7.0, 25.0],
         rotary_deg: vec![405.0, 15.0],
     };
-    let target = machine.forward(&reference, &tool).unwrap();
+    let target = machine.forward(&reference, &tool, &IDENTITY).unwrap();
     let inverse = machine
-        .inverse(target, &tool, InverseOptions::default())
+        .inverse(target, &tool, &IDENTITY, InverseOptions::default())
         .unwrap();
     let best = machine
         .choose_nearest(&inverse, &reference, &wide_steps(&reference))
@@ -946,9 +990,9 @@ fn inverse_explains_linear_and_rotary_travel_rejections() {
         linear_mm: [70.0, 0.0, 0.0],
         rotary_deg: vec![45.0],
     };
-    let target = machine.forward(&pose, &tool).unwrap();
+    let target = machine.forward(&pose, &tool, &IDENTITY).unwrap();
     let inverse = machine
-        .inverse(target, &tool, InverseOptions::default())
+        .inverse(target, &tool, &IDENTITY, InverseOptions::default())
         .unwrap();
     assert!(inverse.solutions.is_empty());
     assert_eq!(inverse.rejected.len(), 1);
@@ -976,9 +1020,12 @@ fn malformed_poses_and_unreachable_orientations_are_typed_errors() {
         tip_mm: Vec3::default(),
         axis: X,
     };
-    assert_eq!(machine.forward(&pose, &tool), Err(SolveError::JointPose));
     assert_eq!(
-        machine.inverse(target, &tool, InverseOptions::default()),
+        machine.forward(&pose, &tool, &IDENTITY),
+        Err(SolveError::JointPose)
+    );
+    assert_eq!(
+        machine.inverse(target, &tool, &IDENTITY, InverseOptions::default()),
         Err(SolveError::UnreachableOrientation { miss_deg: 90.0 })
     );
     assert_eq!(
@@ -988,6 +1035,7 @@ fn malformed_poses_and_unreachable_orientations_are_typed_errors() {
                 ..target
             },
             &tool,
+            &IDENTITY,
             InverseOptions::default()
         ),
         Err(SolveError::TargetAxis { norm: 0.0 })
@@ -1002,6 +1050,7 @@ fn malformed_poses_and_unreachable_orientations_are_typed_errors() {
         machine.inverse(
             ToolPose { axis: Z, ..target },
             &tool,
+            &IDENTITY,
             InverseOptions::default()
         ),
         Err(SolveError::UnreachableOrientation { miss_deg }) if (miss_deg - 0.8_f64.asin().to_degrees()).abs() < 1e-9
@@ -1059,7 +1108,13 @@ fn machine_profile_json_round_trip() {
 fn gauge_length_must_match_the_holder_spindle_nose_junction() {
     let build = |gauge_length| {
         let [cutter, shank, holder, nose] = segments();
-        ToolAssembly::new(gauge_length, cutter, shank, holder, nose)
+        ToolAssembly::new(
+            gauge_length,
+            cutter_with_length(cutter, 8.0),
+            shank,
+            holder,
+            nose,
+        )
     };
     assert_eq!(build(64.0), Err(ToolError::GaugeGeometry));
     assert_eq!(build(66.0), Err(ToolError::GaugeGeometry));
@@ -1084,7 +1139,7 @@ fn tool_assembly_placement_and_validation() {
     let build = |gauge_length, cutter: ToolSegment| {
         ToolAssembly::new(
             gauge_length,
-            cutter,
+            cutter_with_length(cutter, 8.0),
             shank.clone(),
             holder.clone(),
             nose.clone(),
@@ -1107,4 +1162,282 @@ fn tool_assembly_placement_and_validation() {
         build(65.0, segment(0.0, 10.0, 1.0)),
         Err(ToolError::Discontinuous("shank"))
     );
+}
+
+#[test]
+fn work_offset_rotates_with_the_table_and_table_sign_is_body_relative() {
+    let mut profile = qa_profile(&[Side::Table]);
+    profile.rotary[0].direction = X;
+    profile.rotary[0].pivot_mm = Vec3::default();
+    profile.spindle_nose_mm = Z * 20.0;
+    let machine = Machine::new(profile).unwrap();
+    let tool = qa_tool();
+    let offset = WorkOffset {
+        origin_mm: Y * 0.5,
+        ..IDENTITY
+    };
+    let joint = |y, z, a| JointPose {
+        linear_mm: [0.0, y, z],
+        rotary_deg: vec![a],
+    };
+
+    let home = machine
+        .forward(&joint(0.5, 0.0, 0.0), &tool, &offset)
+        .unwrap();
+    let indexed = machine
+        .forward(&joint(-0.5, 0.0, 180.0), &tool, &offset)
+        .unwrap();
+    assert_vec(home.tip_mm, Vec3::default());
+    assert_vec(indexed.tip_mm, Vec3::default());
+    assert_vec(indexed.axis, Z * -1.0);
+    let at_old_position = machine
+        .forward(&joint(0.5, 0.0, 180.0), &tool, &offset)
+        .unwrap();
+    assert_vec(at_old_position.tip_mm, Y * -1.0);
+
+    let positive = machine
+        .forward(&joint(0.0, 1.0, 90.0), &tool, &IDENTITY)
+        .unwrap();
+    assert_vec(positive.tip_mm, Y);
+    assert_vec(positive.axis, Y);
+}
+
+#[test]
+fn work_offset_input_validation_accepts_rounded_axes_but_not_invalid_frames() {
+    let machine = Machine::new(qa_profile(&[])).unwrap();
+    let tool = qa_tool();
+    let joint = JointPose {
+        linear_mm: [0.0; 3],
+        rotary_deg: vec![],
+    };
+    let rounded = WorkOffset {
+        x_axis: X * (1.0 - 5e-7),
+        z_axis: Z + X * 5e-7,
+        ..IDENTITY
+    };
+    let pose = machine.forward(&joint, &tool, &rounded).unwrap();
+    assert_vec(pose.tip_mm, Vec3(4.0, 5.0, 13.0));
+    let skewed = WorkOffset {
+        z_axis: Z + X * 2e-6,
+        ..IDENTITY
+    };
+    assert!(matches!(
+        machine.inverse(pose, &tool, &skewed, InverseOptions::default()),
+        Err(SolveError::WorkOffset(
+            WorkOffsetError::Perpendicular { .. }
+        ))
+    ));
+    let zero = WorkOffset {
+        x_axis: Vec3::default(),
+        ..IDENTITY
+    };
+    assert_eq!(
+        zero.validate(),
+        Err(WorkOffsetError::AxisNorm {
+            axis: "X",
+            norm: 0.0
+        })
+    );
+    let bad_origin = WorkOffset {
+        origin_mm: Vec3(f64::INFINITY, 0.0, 0.0),
+        ..IDENTITY
+    };
+    assert_eq!(bad_origin.validate(), Err(WorkOffsetError::Origin));
+}
+
+#[test]
+fn minimum_joint_time_uses_the_slowest_axis_and_acceleration() {
+    let mut profile = qa_profile(&[Side::Table]);
+    profile.linear[0].max_rate = Some(600.0);
+    profile.linear[0].max_accel = Some(5.0);
+    profile.linear[1].max_rate = Some(120.0);
+    profile.rotary[0].max_rate = Some(1_800.0);
+    profile.rotary[0].max_accel = Some(10.0);
+    let mut invalid = profile.clone();
+    invalid.linear[0].max_rate = Some(0.0);
+    assert_eq!(
+        invalid.validate(),
+        Err(ProfileError::AxisMotion("X".into()))
+    );
+    let mut invalid = profile.clone();
+    invalid.rotary[0].max_accel = Some(f64::INFINITY);
+    assert_eq!(
+        invalid.validate(),
+        Err(ProfileError::AxisMotion("A".into()))
+    );
+
+    let machine = Machine::new(profile).unwrap();
+    let duration = |linear_mm, a| {
+        machine.minimum_move_time_s(&JointDelta {
+            linear_mm,
+            rotary_deg: vec![a],
+        })
+    };
+    assert_eq!(duration([0.0; 3], 0.0), Some(0.0));
+    assert_eq!(duration([-60.0, 0.0, 0.0], 30.0), Some(8.0));
+    assert_eq!(duration([5.0, 0.0, 0.0], 30.0), Some(2.0 * 3.0_f64.sqrt()));
+    assert_eq!(duration([0.0, 5.0, 0.0], 0.0), Some(2.5));
+    assert_eq!(duration([0.0, 0.0, 1.0], 0.0), None);
+    assert_eq!(duration([f64::NAN, 0.0, 0.0], 0.0), None);
+}
+
+#[test]
+fn rotary_workpiece_checks_collect_load_envelope_and_static_torque_violations() {
+    let mut profile = qa_profile(&[Side::Table]);
+    let unchecked = Machine::new(profile.clone()).unwrap();
+    profile.rotary[0].load = Some(RotaryLoad {
+        max_torque_nm: 6.0,
+        max_load_kg: 12.0,
+        centre_height_mm: None,
+        envelopes: vec![
+            RotaryEnvelope {
+                tailstock: true,
+                max_diameter_mm: 120.0,
+                max_length_mm: 180.0,
+            },
+            RotaryEnvelope {
+                tailstock: false,
+                max_diameter_mm: 50.0,
+                max_length_mm: 250.0,
+            },
+        ],
+    });
+    let machine = Machine::new(profile).unwrap();
+    let volume_m3 = std::f64::consts::PI * 0.06_f64.powi(2) * 0.18;
+    let steel = Workpiece {
+        mass_kg: volume_m3 * 7_850.0,
+        diameter_mm: 120.0,
+        length_mm: 180.0,
+        com_offset_mm: 0.0,
+        tailstock: true,
+    };
+    let aluminium = Workpiece {
+        mass_kg: volume_m3 * 2_700.0,
+        ..steel
+    };
+    let off_centre = Workpiece {
+        mass_kg: 12.0,
+        com_offset_mm: 51.0,
+        ..steel
+    };
+    let wide = Workpiece {
+        diameter_mm: 60.0,
+        length_mm: 250.0,
+        tailstock: false,
+        ..aluminium
+    };
+    assert_eq!(
+        machine.check_workpiece(0, &steel).unwrap(),
+        vec![WorkpieceViolation::Mass {
+            mass_kg: steel.mass_kg,
+            max_load_kg: 12.0
+        }]
+    );
+    assert!(machine.check_workpiece(0, &aluminium).unwrap().is_empty());
+    assert!(
+        matches!(machine.check_workpiece(0, &off_centre).unwrap().as_slice(),
+        [WorkpieceViolation::StaticTorque { torque_nm, max_torque_nm: 6.0 }] if *torque_nm > 6.0)
+    );
+    assert_eq!(
+        machine.check_workpiece(0, &wide).unwrap(),
+        vec![WorkpieceViolation::Envelope {
+            tailstock: false,
+            diameter_mm: 60.0,
+            length_mm: 250.0
+        }]
+    );
+    let combined = Workpiece {
+        mass_kg: steel.mass_kg,
+        com_offset_mm: 51.0,
+        ..wide
+    };
+    assert_eq!(machine.check_workpiece(0, &combined).unwrap().len(), 3);
+    assert_eq!(
+        machine.check_workpiece(1, &steel),
+        Err(WorkpieceError::AxisIndex(1))
+    );
+    assert_eq!(
+        unchecked.check_workpiece(0, &steel),
+        Err(WorkpieceError::MissingLoad("A".into()))
+    );
+    let invalid = Workpiece {
+        com_offset_mm: -1.0,
+        ..steel
+    };
+    assert_eq!(
+        machine.check_workpiece(0, &invalid),
+        Err(WorkpieceError::InvalidWorkpiece)
+    );
+}
+
+#[test]
+fn cutter_length_and_measured_gauge_are_separate_from_nominal_geometry() {
+    let machine = Machine::new(qa_profile(&[])).unwrap();
+    let settings = ToolSettings {
+        control_point: ControlPoint::OnAxis { z_mm: 2.0 },
+        measured_gauge_mm: Some(20.02),
+        measured_tolerance_mm: Some(0.03),
+    };
+    assert_eq!(
+        serde_json::from_str::<ToolSettings>("{}").unwrap(),
+        ToolSettings::default()
+    );
+    let tool = qa_tool().with_settings(settings).unwrap();
+    assert_eq!(tool.cutting_length_mm(), 5.0);
+    assert_eq!(tool.gauge_length_mm(), 20.0);
+    let joint = JointPose {
+        linear_mm: [0.0; 3],
+        rotary_deg: vec![],
+    };
+    let measured = machine.forward(&joint, &tool, &IDENTITY).unwrap();
+    assert_vec(measured.tip_mm, Vec3(4.0, 5.0, 14.98));
+    let nominal = qa_tool()
+        .with_settings(ToolSettings {
+            measured_gauge_mm: None,
+            ..settings
+        })
+        .unwrap();
+    assert_vec(
+        machine.forward(&joint, &nominal, &IDENTITY).unwrap().tip_mm,
+        Vec3(4.0, 5.0, 15.0),
+    );
+    let result = machine
+        .inverse(measured, &tool, &IDENTITY, InverseOptions::default())
+        .unwrap();
+    assert_eq!(result.solutions[0].pose, joint);
+
+    assert_eq!(
+        qa_tool().with_settings(ToolSettings {
+            measured_tolerance_mm: None,
+            ..settings
+        }),
+        Err(ToolError::MeasuredTolerance)
+    );
+    assert_eq!(
+        qa_tool().with_settings(ToolSettings {
+            measured_gauge_mm: Some(20.04),
+            ..settings
+        }),
+        Err(ToolError::MeasuredGauge)
+    );
+    assert_eq!(
+        qa_tool().with_settings(ToolSettings {
+            control_point: ControlPoint::OnAxis { z_mm: f64::NAN },
+            ..settings
+        }),
+        Err(ToolError::ControlPoint)
+    );
+    for length in [0.0, 12.01] {
+        let [cutter, shank, holder, nose] = segments();
+        assert_eq!(
+            ToolAssembly::new(
+                65.0,
+                cutter_with_length(cutter, length),
+                shank,
+                holder,
+                nose
+            ),
+            Err(ToolError::CuttingLength)
+        );
+    }
 }

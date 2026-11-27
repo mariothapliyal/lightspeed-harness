@@ -1,8 +1,12 @@
 use thiserror::Error;
 
-use crate::machine::{Layout, MachineProfile, ProfileError, RotaryAxis, RotaryKind, Side, Travel};
+use crate::machine::{
+    Layout, MachineProfile, ProfileError, RotaryAxis, RotaryKind, Side, Travel, Workpiece,
+    WorkpieceError, WorkpieceViolation,
+};
 use crate::math::{Vec3, EPS};
 use crate::tool::ToolAssembly;
+use crate::work_offset::{PartFrame, WorkOffset, WorkOffsetError};
 
 const ORIENTATION_EPS: f64 = 1e-10;
 const ANGLE_EPS_DEG: f64 = 1e-9;
@@ -18,6 +22,8 @@ pub struct JointPose {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ToolPose {
+    /// Position of the configured tool control point in part coordinates
+    /// (the physical tip when the tool uses the default control point).
     pub tip_mm: Vec3,
     /// Unit vector pointing from the tool tip toward the spindle.
     pub axis: Vec3,
@@ -29,7 +35,7 @@ pub struct InverseOptions<'a> {
     pub near: Option<&'a JointPose>,
     /// Threshold on the sine of the angle to an orientation axis.
     pub singularity_tolerance: f64,
-    /// Maximum Euclidean forward tip error, in mm (default 1e-9).
+    /// Maximum Euclidean forward control-point error, in mm (default 1e-9).
     pub tip_tolerance_mm: f64,
     /// Maximum Euclidean difference between forward and target unit axes (default 1e-9).
     pub axis_tolerance: f64,
@@ -146,6 +152,8 @@ pub struct InverseResult {
 pub enum SolveError {
     #[error("joint pose must contain finite positions and match the machine axis count")]
     JointPose,
+    #[error(transparent)]
+    WorkOffset(#[from] WorkOffsetError),
     #[error("tool pose must contain a finite tip")]
     ToolPose,
     #[error("target tool axis must be unit length within 1e-6 (norm {norm})")]
@@ -182,12 +190,92 @@ impl Machine {
         self.profile.layout()
     }
 
+    /// Slowest-axis rest-to-rest time in seconds. With a speed but no
+    /// acceleration limit, the axis contributes its constant-speed lower bound.
+    /// Returns `None` for missing speeds on moving axes or an invalid delta.
+    pub fn minimum_move_time_s(&self, delta: &JointDelta) -> Option<f64> {
+        if delta.rotary_deg.len() != self.profile.rotary.len() {
+            return None;
+        }
+        delta
+            .linear_mm
+            .iter()
+            .copied()
+            .zip(
+                self.profile
+                    .linear
+                    .iter()
+                    .map(|axis| (axis.max_rate, axis.max_accel)),
+            )
+            .chain(
+                delta.rotary_deg.iter().copied().zip(
+                    self.profile
+                        .rotary
+                        .iter()
+                        .map(|axis| (axis.max_rate, axis.max_accel)),
+                ),
+            )
+            .try_fold(0.0_f64, |slowest, (delta, (rate, accel))| {
+                if !delta.is_finite() {
+                    return None;
+                }
+                if delta == 0.0 {
+                    return Some(slowest);
+                }
+                let distance = delta.abs();
+                let speed = rate? / 60.0;
+                let at_speed = distance / speed;
+                let seconds = accel.map_or(at_speed, |accel| {
+                    let ramp = speed / accel;
+                    if at_speed <= ramp {
+                        2.0 * (distance / accel).sqrt()
+                    } else {
+                        at_speed + ramp
+                    }
+                });
+                seconds.is_finite().then_some(slowest.max(seconds))
+            })
+    }
+
+    /// Checks the workpiece against the declared limits for a rotary axis
+    /// in profile order. Torque is worst-case static gravity torque only.
+    pub fn check_workpiece(
+        &self,
+        axis_index: usize,
+        workpiece: &Workpiece,
+    ) -> Result<Vec<WorkpieceViolation>, WorkpieceError> {
+        let axis = self
+            .profile
+            .rotary
+            .get(axis_index)
+            .ok_or(WorkpieceError::AxisIndex(axis_index))?;
+        let load = axis
+            .load
+            .as_ref()
+            .ok_or_else(|| WorkpieceError::MissingLoad(axis.name.clone()))?;
+        load.check_workpiece(workpiece)
+    }
+
     /// Evaluates the declared geometry even outside travel, for diagnostics.
     /// Use inverse solutions to select positions within travel.
-    pub fn forward(&self, pose: &JointPose, tool: &ToolAssembly) -> Result<ToolPose, SolveError> {
+    pub fn forward(
+        &self,
+        pose: &JointPose,
+        tool: &ToolAssembly,
+        work_offset: &WorkOffset,
+    ) -> Result<ToolPose, SolveError> {
         self.validate_joint_pose(pose)?;
+        self.forward_in_frame(pose, tool, &work_offset.frame()?)
+    }
+
+    fn forward_in_frame(
+        &self,
+        pose: &JointPose,
+        tool: &ToolAssembly,
+        frame: &PartFrame,
+    ) -> Result<ToolPose, SolveError> {
         let mut axis = self.profile.tool_axis;
-        let mut tip = self.profile.spindle_nose_mm - axis * tool.gauge_length_mm();
+        let mut tip = self.profile.spindle_nose_mm - axis * tool.control_gauge_mm();
         for (rotary, &angle) in self.profile.rotary.iter().zip(&pose.rotary_deg).rev() {
             if rotary.side == Side::Head {
                 tip = rotate_point(tip, rotary, angle);
@@ -203,9 +291,11 @@ impl Machine {
                 axis = axis.rotate(rotary.direction, -angle);
             }
         }
+        let tip = frame.to_part(tip - frame.origin_mm);
         if !tip.is_finite() {
             return Err(SolveError::NumericRange);
         }
+        let axis = frame.to_part(axis);
         Ok(ToolPose {
             tip_mm: tip,
             axis: axis * axis.norm().recip(),
@@ -216,6 +306,7 @@ impl Machine {
         &self,
         mut target: ToolPose,
         tool: &ToolAssembly,
+        work_offset: &WorkOffset,
         options: InverseOptions<'_>,
     ) -> Result<InverseResult, SolveError> {
         if !target.tip_mm.is_finite() {
@@ -237,6 +328,14 @@ impl Machine {
         if let Some(near) = options.near {
             self.validate_joint_pose(near)?;
         }
+        let frame = work_offset.frame()?;
+        let part_target = target;
+        target.tip_mm = frame.origin_mm + frame.to_table(part_target.tip_mm);
+        target.axis = frame.to_table(part_target.axis);
+        if !target.tip_mm.is_finite() {
+            return Err(SolveError::NumericRange);
+        }
+        let frame_roundoff = ROUNDOFF * (frame.origin_mm.norm() + part_target.tip_mm.norm());
         let factors = self.orientation_factors();
         let (branches, singular) = solve_orientation(
             &factors,
@@ -317,13 +416,18 @@ impl Machine {
                         angle_roundoff[factor.index] = roundoff;
                     }
                     let rotary_deg = angles[..factors.len()].to_vec();
-                    let pose =
-                        self.solve_linear(target.tip_mm, tool, rotary_deg, angle_roundoff)?;
+                    let pose = self.solve_linear(
+                        target.tip_mm,
+                        tool,
+                        rotary_deg,
+                        angle_roundoff,
+                        frame_roundoff,
+                    )?;
                     let violations = self.limit_violations(&pose);
                     let pose_mismatch = if violations.is_empty() {
-                        let actual = self.forward(&pose, tool)?;
-                        let tip_error_mm = (actual.tip_mm - target.tip_mm).norm();
-                        let axis_error = (actual.axis - target.axis).norm();
+                        let actual = self.forward_in_frame(&pose, tool, &frame)?;
+                        let tip_error_mm = (actual.tip_mm - part_target.tip_mm).norm();
+                        let axis_error = (actual.axis - part_target.axis).norm();
                         (!(tip_error_mm <= options.tip_tolerance_mm
                             && axis_error <= options.axis_tolerance))
                             .then_some(PoseMismatch {
@@ -428,6 +532,7 @@ impl Machine {
         tool: &ToolAssembly,
         rotary_deg: Vec<f64>,
         angle_roundoff: [f64; 2],
+        frame_roundoff: f64,
     ) -> Result<JointPose, SolveError> {
         let rotations = self
             .profile
@@ -437,9 +542,10 @@ impl Machine {
             .zip(angle_roundoff)
             .rev();
         let nose = self.profile.spindle_nose_mm;
-        let gauge = tool.gauge_length_mm();
+        let gauge = tool.control_gauge_mm();
         let mut tip = nose - self.profile.tool_axis * gauge;
-        let mut cartesian_roundoff = ROUNDOFF * (nose.norm() + gauge + target.norm());
+        let mut cartesian_roundoff =
+            frame_roundoff + ROUNDOFF * (nose.norm() + gauge.abs() + target.norm());
         for ((rotary, &angle), solve_roundoff) in rotations {
             let point = match rotary.side {
                 Side::Table => &mut target,
