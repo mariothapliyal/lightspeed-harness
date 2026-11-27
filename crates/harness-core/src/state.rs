@@ -125,11 +125,18 @@ impl TenantState {
                     check_field_len("material", material)?;
                 }
             }
+            EventKind::MachineProfileDeclared { name, .. } => {
+                check_field_len("machine profile name", name)?;
+            }
+            EventKind::QuoteRecorded { content, .. } => {
+                check_field_len("machine profile name", &content.profile_name)?;
+            }
             EventKind::RequirementAdded { .. }
             | EventKind::RequirementConfirmed { .. }
             | EventKind::QuestionRaised { .. }
             | EventKind::QuestionAnswered { .. }
-            | EventKind::EvidenceRecorded { .. } => {}
+            | EventKind::EvidenceRecorded { .. }
+            | EventKind::PriceBookDeclared { .. } => {}
             EventKind::Research { record } => ResearchState::check_limits(record)?,
         }
         Ok(())

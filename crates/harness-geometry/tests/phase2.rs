@@ -320,6 +320,17 @@ fn declarations_are_validated_staff_only_and_isolated_in_shop() {
         )
         .ok
     );
+    let oversized = h.execute(
+        &shop(),
+        Command::DeclareMachineProfile {
+            content: MachineProfile {
+                name: "m".repeat(harness_core::state::MAX_FIELD_LEN + 1),
+                ..mill(20.0, 5.0)
+            },
+        },
+    );
+    assert!(!oversized.ok);
+    assert!(oversized.summary.contains("machine profile name"));
     assert_eq!(h.state(&shop().tenant).unwrap().seq, 0);
     let hash = declare(&h, mill(20.0, 5.0));
     let prices = declare_book(&h, book());
