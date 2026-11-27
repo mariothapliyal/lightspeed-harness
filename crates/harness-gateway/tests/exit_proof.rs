@@ -101,6 +101,24 @@ impl Agent {
         assert_eq!(text["type"], "text", "{response}");
         let parsed: ToolResult = serde_json::from_str(text["text"].as_str().unwrap()).unwrap();
         assert_eq!(result["isError"], !parsed.ok);
+        let listed = harness_gateway::tools();
+        for guidance in parsed.recovery_hint.iter().chain(&parsed.next_actions) {
+            for word in
+                guidance.split(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '_'))
+            {
+                let tool_name = word.trim_matches('.');
+                if tool_name.contains('.') || tool_name.contains('_') {
+                    assert!(
+                        listed
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|tool| tool["name"] == tool_name),
+                        "unregistered tool {tool_name} in {guidance:?}",
+                    );
+                }
+            }
+        }
         parsed
     }
 
@@ -242,8 +260,15 @@ fn outside_agent_finds_a_blocker_revises_the_part_and_receives_a_changed_quote()
             .contains("smallest tool on mill is 20.000 mm"));
         let refusal = client.result("quote.request", json!({"revision": original}));
         assert!(!refusal.ok);
-        assert!(refusal.recovery_hint.unwrap().contains("propose_options"));
-        let options = client.tool("option.propose", json!({"revision": original}));
+        let hint = refusal.recovery_hint.unwrap();
+        let suggested_tool = hint
+            .strip_prefix("Run ")
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap();
+        assert_eq!(suggested_tool, "option.propose");
+        let options = client.tool(suggested_tool, json!({"revision": original}));
         assert_eq!(
             options.metadata["options"][0]["change"]["diameter_mm"],
             20.0
@@ -251,7 +276,17 @@ fn outside_agent_finds_a_blocker_revises_the_part_and_receives_a_changed_quote()
         assert!(options.metadata["options"][0]["deltas"]["total"]["ex_gst_cents"].is_number());
 
         let fixed = client.submit("plate-with-larger-hole.step", PLATE, Some(&original));
-        let pass = client.tool("dfm.check", json!({"revision": fixed}));
+        let refusal = client.result("quote.request", json!({"revision": fixed}));
+        assert!(!refusal.ok);
+        let hint = refusal.recovery_hint.unwrap();
+        let suggested_tool = hint
+            .strip_prefix("Run ")
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap();
+        assert_eq!(suggested_tool, "dfm.check");
+        let pass = client.tool(suggested_tool, json!({"revision": fixed}));
         assert_eq!(pass.metadata["capable_profiles"], json!(["mill"]));
         let quote = client.tool("quote.request", json!({"revision": fixed}));
         let first_quote = &quote.metadata["quote"];

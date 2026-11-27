@@ -51,14 +51,51 @@ pub fn call(
         .ok_or(CallError::UnknownTool)?;
     let args = Args::new(arguments, &tool.schema)?;
     let command = (tool.command)(&args, &identity.actor)?;
-    Ok(hub.execute(
+    let mut result = hub.execute(
         &Context {
             tenant: identity.tenant.clone(),
             actor: identity.actor.clone(),
             role: Role::Customer,
         },
         command,
-    ))
+    );
+    for text in result
+        .recovery_hint
+        .iter_mut()
+        .chain(&mut result.next_actions)
+    {
+        *text = customer_guidance(text);
+    }
+    Ok(result)
+}
+
+fn customer_guidance(text: &str) -> String {
+    let text = text
+        .replace(
+            "Tie requirements to features with confirm_requirement",
+            "Ask a person to tie requirements to features",
+        )
+        .replace(" with confirm_requirement", "")
+        .replace("run declare_machine_profile", "declare a machine profile")
+        .replace("run declare_price_book", "declare a price book")
+        .replace(
+            "Run verify to see what was recorded",
+            "Ask staff to check what was recorded",
+        );
+    let tool_char = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    text.split_inclusive(|c| !tool_char(c)).fold(
+        String::with_capacity(text.len()),
+        |mut guidance, segment| {
+            let word = segment.trim_end_matches(|c| !tool_char(c));
+            let name = registry()
+                .iter()
+                .find(|tool| tool.hub_name == word)
+                .map_or(word, |tool| tool.name);
+            guidance.push_str(name);
+            guidance.push_str(&segment[word.len()..]);
+            guidance
+        },
+    )
 }
 
 type ArgsResult<T> = Result<T, CallError>;
@@ -66,6 +103,7 @@ type BuildCommand = fn(&Args<'_>, &ActorId) -> ArgsResult<Command>;
 
 struct Tool {
     name: &'static str,
+    hub_name: &'static str,
     description: &'static str,
     schema: Value,
     command: BuildCommand,
@@ -222,8 +260,9 @@ fn add_requirement(args: &Args<'_>, actor: &ActorId) -> ArgsResult<Command> {
 fn registry() -> &'static [Tool] {
     static TOOLS: OnceLock<Vec<Tool>> = OnceLock::new();
     TOOLS.get_or_init(|| {
-        let tool = |name, description, fields: &[(&str, Value, bool)], command| Tool {
+        let tool = |name, hub_name, description, fields: &[(&str, Value, bool)], command| Tool {
             name,
+            hub_name,
             description,
             schema: schema(fields),
             command,
@@ -236,12 +275,14 @@ fn registry() -> &'static [Tool] {
         vec![
             tool(
                 "capabilities.get",
+                "get_capabilities",
                 "List declared shop machine profiles and materials.",
                 &[],
                 |_, _| Ok(Command::GetCapabilities),
             ),
             tool(
                 "part.create",
+                "create_part",
                 "Create a part in the caller's tenant.",
                 &[("part", name(), true), ("name", text(), true)],
                 |a, _| {
@@ -253,6 +294,7 @@ fn registry() -> &'static [Tool] {
             ),
             tool(
                 "file.attach",
+                "add_artifact",
                 "Attach a file as standard padded base64.",
                 &[
                     (
@@ -275,6 +317,7 @@ fn registry() -> &'static [Tool] {
             ),
             tool(
                 "revision.create",
+                "create_revision",
                 "Create an immutable part revision using attached files.",
                 &[
                     ("part", name(), true),
@@ -316,6 +359,7 @@ fn registry() -> &'static [Tool] {
             ),
             tool(
                 "requirement.add",
+                "add_requirement",
                 "Record a sourced requirement as an unconfirmed claim.",
                 &[
                     ("part", name(), true),
@@ -327,6 +371,7 @@ fn registry() -> &'static [Tool] {
             ),
             tool(
                 "question.answer",
+                "answer_question",
                 "Record an answer to an open question.",
                 &[("question", digest(), true), ("answer", text(), true)],
                 |a, _| {
@@ -338,6 +383,7 @@ fn registry() -> &'static [Tool] {
             ),
             tool(
                 "geometry.inspect",
+                "inspect_geometry",
                 "Inspect and measure a revision; primary role defaults to geometry.",
                 &[
                     ("revision", digest(), true),
@@ -354,6 +400,7 @@ fn registry() -> &'static [Tool] {
             ),
             tool(
                 "geometry.summary",
+                "summarize_geometry",
                 "Read the revision's latest geometry inspection.",
                 &rev(),
                 |a, _| {
@@ -364,6 +411,7 @@ fn registry() -> &'static [Tool] {
             ),
             tool(
                 "requirements.check",
+                "check_requirements",
                 "Check a revision against the part's requirements.",
                 &rev(),
                 |a, _| {
@@ -374,6 +422,7 @@ fn registry() -> &'static [Tool] {
             ),
             tool(
                 "dfm.check",
+                "check_dfm",
                 "Check a revision against declared shop machine profiles.",
                 &rev(),
                 |a, _| {
@@ -384,6 +433,7 @@ fn registry() -> &'static [Tool] {
             ),
             tool(
                 "option.propose",
+                "propose_options",
                 "Propose changes for DFM findings with estimated cost effects.",
                 &rev(),
                 |a, _| {
@@ -394,6 +444,7 @@ fn registry() -> &'static [Tool] {
             ),
             tool(
                 "quote.request",
+                "request_quote",
                 "Request a quote for a checked revision.",
                 &[("revision", digest(), true), ("quantity", count(), false)],
                 |a, _| {
@@ -405,6 +456,7 @@ fn registry() -> &'static [Tool] {
             ),
             tool(
                 "quote.get",
+                "get_quote",
                 "Read a quote and its current validity status.",
                 &[("quote", digest(), true)],
                 |a, _| {
@@ -415,6 +467,7 @@ fn registry() -> &'static [Tool] {
             ),
             tool(
                 "quote.compare",
+                "compare_quotes",
                 "Compare two quotes line by line (B minus A).",
                 &[("a", digest(), true), ("b", digest(), true)],
                 |a, _| {
