@@ -34,6 +34,7 @@ pub enum Layout {
 
 /// An inclusive range in mm (linear) or degrees (rotary), inset by the margin.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Travel {
     pub min: f64,
     pub max: f64,
@@ -68,6 +69,7 @@ impl Travel {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LinearAxis {
     pub name: String,
     pub direction: Vec3,
@@ -81,6 +83,7 @@ pub struct LinearAxis {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RotaryAxis {
     pub name: String,
     pub side: Side,
@@ -105,6 +108,7 @@ pub struct RotaryAxis {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RotaryLoad {
     pub max_torque_nm: f64,
     pub max_load_kg: f64,
@@ -114,6 +118,7 @@ pub struct RotaryLoad {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RotaryEnvelope {
     pub tailstock: bool,
     pub max_diameter_mm: f64,
@@ -223,6 +228,7 @@ fn positive(value: f64) -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MachineProfile {
     pub linear: [LinearAxis; 3],
     /// Within each side, enter the carrying axis before the carried axis.

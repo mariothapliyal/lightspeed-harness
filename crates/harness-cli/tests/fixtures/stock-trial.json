@@ -1,0 +1,33 @@
+{
+  "blank": {
+    "kind": "box",
+    "inner": [[0, -0.5, 1], [3, 0.5, 2]],
+    "outer": [[0, -0.5, 1], [3, 0.5, 2]]
+  },
+  "divisions": [3, 1, 1],
+  "machine": {
+    "linear": [
+      { "name": "X", "direction": [1, 0, 0], "travel_mm": { "min": -20, "max": 20 } },
+      { "name": "Y", "direction": [0, 1, 0], "travel_mm": { "min": -20, "max": 20 } },
+      { "name": "Z", "direction": [0, 0, 1], "travel_mm": { "min": -20, "max": 20 } }
+    ],
+    "spindle_nose_mm": [10, 0, 4.5],
+    "tool_axis": [0, 0, 1],
+    "rotary": []
+  },
+  "tool": {
+    "gauge_length_mm": 4.5,
+    "cutter": {
+      "segment": { "profile": [{ "z_mm": 0, "radius_mm": 0.75 }, { "z_mm": 2.5, "radius_mm": 0.75 }] },
+      "cutting_length_mm": 2.5
+    },
+    "shank": { "profile": [{ "z_mm": 2.5, "radius_mm": 1 }, { "z_mm": 3.5, "radius_mm": 1 }] },
+    "holder": { "profile": [{ "z_mm": 3.5, "radius_mm": 1 }, { "z_mm": 4.5, "radius_mm": 1 }] },
+    "spindle_nose": { "profile": [{ "z_mm": 4.5, "radius_mm": 1 }, { "z_mm": 5.5, "radius_mm": 1 }] },
+    "cutter_radial_tolerance_mm": [0, 0]
+  },
+  "work_offset": { "origin_mm": [10, 0, 0], "x_axis": [1, 0, 0], "z_axis": [0, 0, 1] },
+  "cuts": [
+    { "kind": "stationary", "joints": { "linear_mm": [0.5, 0, 0], "rotary_deg": [] } }
+  ]
+}
