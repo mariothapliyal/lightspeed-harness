@@ -8,6 +8,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use harness_core::artifact::MAX_ARTIFACT_BYTES;
 use harness_core::requirement::{Measure, RequirementContent, RequirementKind, Source};
+use harness_core::research::stock_model::{record_stock_trial, StockTrialSpec};
 use harness_core::research::{Number, Outcome, ResearchCommand, Subject, TruthKind};
 use harness_core::{
     ActorId, Command, Context, Digest, Error, ExperimentId, Hub, Length, LengthUnit, PartId,
@@ -136,6 +137,13 @@ enum Research {
         #[arg(long)]
         note: Option<String>,
     },
+    /// Run a stock-model JSON specification and record a simulated trial.
+    SimulateStock {
+        experiment: String,
+        #[arg(long)]
+        arm: String,
+        spec: PathBuf,
+    },
     /// Close an experiment. The hub computes the verdict from the recorded trials.
     Conclude { experiment: String },
     /// Promote a supported arm to a practice.
@@ -178,6 +186,11 @@ enum Query {
 enum Request {
     Command(Box<Command>),
     Query(Query),
+    SimulateStock {
+        experiment: ExperimentId,
+        arm: String,
+        input: Box<StockTrialSpec>,
+    },
 }
 
 fn key_value<'a>(what: &'static str, entry: &'a str) -> Result<(&'a str, &'a str), Error> {
@@ -238,6 +251,17 @@ fn research(action: Research) -> Result<Request, Error> {
                 note,
             }
         }
+        Research::SimulateStock {
+            experiment,
+            arm,
+            spec,
+        } => {
+            return Ok(Request::SimulateStock {
+                experiment: ExperimentId::parse(&experiment)?,
+                arm,
+                input: serde_json::from_slice(&read_bounded(&spec, MAX_SPEC_BYTES)?)?,
+            });
+        }
         Research::Conclude { experiment } => ResearchCommand::ConcludeExperiment {
             experiment: ExperimentId::parse(&experiment)?,
         },
@@ -277,7 +301,7 @@ fn research(action: Research) -> Result<Request, Error> {
     Ok(Request::Command(Box::new(Command::Research(command))))
 }
 
-/// Largest experiment specification file accepted.
+/// Largest research specification file accepted.
 const MAX_SPEC_BYTES: u64 = 128 * 1024;
 
 fn read_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, Error> {
@@ -436,6 +460,15 @@ fn run(cli: Cli) -> Result<(serde_json::Value, u8), Error> {
             } else {
                 0
             };
+            Ok((serde_json::to_value(result)?, code))
+        }
+        Request::SimulateStock {
+            experiment,
+            arm,
+            input,
+        } => {
+            let result = record_stock_trial(&hub, &context, experiment, arm, &input)?;
+            let code = if result.ok { 0 } else { REFUSED };
             Ok((serde_json::to_value(result)?, code))
         }
         Request::Query(Query::Verify) => {
