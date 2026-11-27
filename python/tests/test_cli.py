@@ -3,6 +3,7 @@
 import contextlib
 import io
 import json
+import os
 import sys
 
 from lightspeed_agent.cli import main
@@ -10,15 +11,16 @@ from lightspeed_agent.cli import main
 from .support import HubCase, spec
 
 TRIAL = """
-import json, sys
+import json, os, sys
 request = json.load(sys.stdin)
 times = json.loads(sys.argv[1])[request["arm"]]
-with open("sim.log", "w") as log:
+with open(os.path.join(os.environ["LSH_TRIAL_DIR"], "sim.log"), "w") as log:
     log.write("made-up test log for %s attempt %d\\n" % (request["arm"], request["attempt"]))
 print(json.dumps({
+    "failed": False if len(sys.argv) > 2 and sys.argv[2] == "failed-false" else None,
     "truth": request["truth"],
     "measurements": {"cycle_time_s": times[request["attempt"] - 1], "roughness_ra_um": 0.8},
-    "evidence": [{"path": sys.argv[2] if len(sys.argv) > 2 else "sim.log", "media_type": "text/plain"}],
+    "evidence": [{"path": sys.argv[2] if len(sys.argv) > 2 and sys.argv[2] != "failed-false" else "sim.log", "media_type": "text/plain"}],
 }))
 """
 
@@ -84,6 +86,26 @@ class Cli(HubCase):
         self.assertEqual(code, 1)
         self.assertIn("outside the trial's folder", out["error"])
         self.assertEqual(self.hub.state()["artifacts"], {})
+
+    def test_a_trial_command_given_by_relative_path_is_found(self):
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.folder)
+        (self.folder / "trial.py").write_text(TRIAL)
+        times = json.dumps({"offset": [100, 101, 99], "adaptive": [80, 81, 79]})
+        code, out = self.run_plan({}, trial_command=[sys.executable, "trial.py", times])
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["trials_recorded"], [1, 2, 3, 4, 5, 6])
+
+    def test_a_failed_flag_that_is_not_a_reason_records_no_failed_trial(self):
+        times = json.dumps({"offset": [100, 101, 99], "adaptive": [80, 81, 79]})
+        script = self.folder / "trial.py"
+        script.write_text(TRIAL)
+        code, out = self.run_plan(
+            {}, trial_command=[sys.executable, str(script), times, "failed-false"]
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("failed must be text", out["error"])
+        self.assertEqual(self.hub.experiment("e1")["trials"], [])
 
     def test_a_plan_with_unknown_keys_is_refused_before_the_hub_is_asked(self):
         code, out = self.run_plan({}, conclude=False)

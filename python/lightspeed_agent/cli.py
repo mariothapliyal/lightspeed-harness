@@ -1,14 +1,15 @@
 """Runs one experiment from a plan file: `python -m lightspeed_agent plan.json`.
 
 The plan names the experiment, its specification and a trial command. The
-command is run once per trial in an empty folder, reads the request as JSON on
-standard input and prints the trial as JSON:
+command is run once per trial, in the folder the runner was started in, with
+`LSH_TRIAL_DIR` naming an empty folder for that trial's evidence. It reads the
+request as JSON on standard input and prints the trial as JSON:
 
     {"truth": "simulated", "measurements": {"cycle_time_s": 81.2},
      "evidence": [{"path": "sim.log", "media_type": "text/plain"}]}
 
 or `{"truth": "measured", "failed": "tool broke"}`. Evidence paths are relative
-to that folder. The runner prints one JSON report and exits 0 only if the hub
+to the trial's folder. The runner prints one JSON report and exits 0 only if the hub
 concluded the experiment and any promotion asked for was made.
 """
 
@@ -32,7 +33,8 @@ TRIAL_KEYS = {"truth", "measurements", "evidence", "failed", "note"}
 
 
 def command_source(command: Sequence[str], work: Path, timeout_s: float):
-    """A trial source that runs `command` once per trial, each in its own folder under `work`."""
+    """A trial source that runs `command` once per trial, each with its own evidence
+    folder under `work`, named to the command in `LSH_TRIAL_DIR`."""
 
     def run(request: TrialRequest) -> TrialOutput:
         folder = Path(tempfile.mkdtemp(prefix=f"{request.arm}-{request.attempt}-", dir=work))
@@ -41,7 +43,7 @@ def command_source(command: Sequence[str], work: Path, timeout_s: float):
                 list(command),
                 input=json.dumps(dataclasses.asdict(request)).encode(),
                 capture_output=True,
-                cwd=folder,
+                env={**os.environ, "LSH_TRIAL_DIR": str(folder)},
                 timeout=timeout_s,
                 check=False,
             )
@@ -59,6 +61,13 @@ def command_source(command: Sequence[str], work: Path, timeout_s: float):
                 "the trial command must print an object with truth and any of "
                 "measurements, evidence, failed, note"
             )
+        if not isinstance(told["truth"], str):
+            raise RunnerError("the trial command's truth must be text")
+        for key in ("failed", "note"):
+            if told.get(key) is not None and not isinstance(told[key], str):
+                raise RunnerError(f"the trial command's {key} must be text or left out")
+        if not isinstance(told.get("measurements") or {}, dict):
+            raise RunnerError("the trial command's measurements must be an object")
         try:
             evidence = [
                 Evidence(folder / item["path"], item["media_type"])
