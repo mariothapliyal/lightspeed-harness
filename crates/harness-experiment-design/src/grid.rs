@@ -86,22 +86,32 @@ impl Factor {
         }
         let steps = (count - 1) as f64;
         let span = last - first;
+        // Each level is measured from its nearer end and the middle one is the
+        // mean of the ends, so exactly spaced levels stay exact and a sweep
+        // that is symmetric about zero contains zero.
+        let from_end = |end: f64, sign: f64, k: f64| {
+            // Multiplying before dividing keeps whole steps exact.
+            let offset = span * k / steps;
+            if offset.is_finite() {
+                end + sign * offset
+            } else {
+                end + sign * (span * (k / steps))
+            }
+        };
         let values: Vec<f64> = (0..count)
             .map(|i| {
-                let i = i as f64;
-                if i == steps {
-                    return last;
-                }
-                // Multiplying before dividing keeps exactly spaced levels exact.
-                let offset = span * i / steps;
-                if offset.is_finite() {
-                    first + offset
-                } else if span.is_finite() {
-                    first + span * (i / steps)
-                } else {
+                let (near, far) = (i as f64, (count - 1 - i) as f64);
+                if !span.is_finite() {
                     // The span of two finite ends overflowed: weigh the ends instead.
-                    let t = i / steps;
-                    first * (1.0 - t) + last * t
+                    first * (far / steps) + last * (near / steps)
+                } else if near < far {
+                    from_end(first, 1.0, near)
+                } else if near > far {
+                    from_end(last, -1.0, far)
+                } else if (first + last).is_finite() {
+                    (first + last) / 2.0
+                } else {
+                    first / 2.0 + last / 2.0
                 }
             })
             .collect();

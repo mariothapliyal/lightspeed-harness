@@ -236,6 +236,24 @@ fn linspace_keeps_exactly_spaced_levels_exact() {
     assert_eq!(huge.levels[2], Level::Number(f64::MAX / 2.0));
     let tenths = Factor::linspace("x", 0.0, 1.0, 11).unwrap();
     assert_eq!(tenths.levels[3], Level::Number(0.3));
+    assert_eq!(tenths.levels[7], Level::Number(0.7));
+
+    // A sweep symmetric about zero contains zero and mirrors itself.
+    for count in [3, 5, 7, 9, 101] {
+        let sweep = Factor::linspace("x", -1.9, 1.9, count).unwrap();
+        assert_eq!(
+            sweep.levels[count / 2],
+            Level::Number(0.0),
+            "{count} levels"
+        );
+        let values = bits(sweep)
+            .into_iter()
+            .map(f64::from_bits)
+            .collect::<Vec<_>>();
+        for (low, high) in values.iter().zip(values.iter().rev()) {
+            assert_eq!(*low, -*high, "{count} levels");
+        }
+    }
 }
 
 #[test]
