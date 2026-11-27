@@ -90,6 +90,12 @@ impl FsEventLog {
         };
         let mut events = Vec::new();
         let mut prev = Digest::zero();
+        if !text.is_empty() && !text.ends_with('\n') {
+            return Err(Error::DamagedLog {
+                seq: text.lines().count() as u64,
+                reason: "the last entry is not complete".into(),
+            });
+        }
         for (index, line) in text.lines().enumerate() {
             let seq = index as u64 + 1;
             let damaged = |reason: String| Error::DamagedLog { seq, reason };
@@ -251,6 +257,19 @@ mod tests {
         assert!(matches!(
             log.read(&tenant()),
             Err(Error::DamagedLog { seq: 2, .. })
+        ));
+    }
+
+    #[test]
+    fn a_last_entry_without_its_line_ending_is_detected() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = log_with_three(dir.path());
+        let path = log.path(&tenant());
+        let text = fs::read_to_string(&path).unwrap();
+        fs::write(&path, text.trim_end()).unwrap();
+        assert!(matches!(
+            log.read(&tenant()),
+            Err(Error::DamagedLog { seq: 3, .. })
         ));
     }
 
