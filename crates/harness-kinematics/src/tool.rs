@@ -223,11 +223,14 @@ impl ToolAssembly {
         }
     }
 
-    pub(crate) fn control_gauge_mm(&self) -> f64 {
+    pub(crate) fn physical_gauge_mm(&self) -> f64 {
         self.settings
             .measured_gauge_mm
             .unwrap_or(self.gauge_length_mm)
-            - self.control_point_offset_mm()
+    }
+
+    pub(crate) fn control_gauge_mm(&self) -> f64 {
+        self.physical_gauge_mm() - self.control_point_offset_mm()
     }
 
     /// Cutter, shank, holder and spindle nose, in that order.

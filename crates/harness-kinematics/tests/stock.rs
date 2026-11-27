@@ -341,6 +341,34 @@ fn ball_tool_stock_cuts_use_the_physical_tip_not_the_control_point() {
 }
 
 #[test]
+fn sweep_does_not_erase_stock_below_the_tip_when_control_gauge_rounds() {
+    let offset = f64::EPSILON / 4.0;
+    let tool = tool(1.0, 0.5, 0.5)
+        .with_settings(ToolSettings {
+            control_point: ControlPoint::OnAxis { z_mm: offset },
+            ..ToolSettings::default()
+        })
+        .unwrap();
+    let machine = machine_at(Vec3(0.0, 0.0, 0.0), &tool, vec![]);
+    let joint = |x| JointPose {
+        linear_mm: [x, 0.0, 0.0],
+        rotary_deg: vec![],
+    };
+    let tcp = machine.forward(&joint(0.0), &tool, &IDENTITY).unwrap();
+    assert_eq!(tcp.tip_mm.2, 0.0);
+    let stock = Stock::new(
+        Vec3(-0.05, -0.05, -0.75 * offset),
+        Vec3(0.05, 0.05, -0.25 * offset),
+        [1; 3],
+    )
+    .unwrap();
+    let result = stock
+        .cut_sweep(&machine, &tool, &IDENTITY, &joint(-0.1), &joint(0.1), 1)
+        .unwrap();
+    assert_ne!(result.material_at([0; 3]), Some(Material::Empty));
+}
+
+#[test]
 fn only_the_declared_cutting_length_removes_stock() {
     let tool = tool_with_cutting_length(2.0, 0.5, 0.5, 1.0);
     let initial = Stock::new(Vec3(-0.1, -0.1, 0.25), Vec3(0.1, 0.1, 1.75), [1, 1, 3]).unwrap();

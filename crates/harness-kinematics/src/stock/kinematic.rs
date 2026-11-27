@@ -18,10 +18,11 @@ impl JointMotion<'_> {
     pub fn at(&self, t: I) -> Placement {
         let profile = self.machine.profile();
         let mut axis = vector(profile.tool_axis);
-        let mut control_point = sub(
-            vector(profile.spindle_nose_mm),
-            scale(axis, I::point(self.tool.control_gauge_mm())),
+        let control_gauge = I::sum_points(
+            self.tool.physical_gauge_mm(),
+            -self.tool.control_point_offset_mm(),
         );
+        let mut control_point = sub(vector(profile.spindle_nose_mm), scale(axis, control_gauge));
         let rotary = profile
             .rotary
             .iter()
