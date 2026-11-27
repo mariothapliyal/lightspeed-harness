@@ -228,8 +228,13 @@ impl FsEventLog {
             seq: event.body.seq,
             digest: event.digest.clone(),
         };
-        heads.insert(tenant.clone(), head.clone());
-        self.write_head(tenant, &head)?;
+        if let Err(error) = self.write_head(tenant, &head) {
+            // The entry must not outlive a refused command, so take it back out.
+            let _ = file.set_len(length_before).and_then(|()| file.sync_all());
+            heads.remove(tenant);
+            return Err(error);
+        }
+        heads.insert(tenant.clone(), head);
         Ok(event)
     }
 }
@@ -326,6 +331,23 @@ mod tests {
             log.read(&tenant()),
             Err(Error::DamagedLog { seq: 3, .. })
         ));
+    }
+
+    #[test]
+    fn an_append_that_cannot_record_the_newest_entry_leaves_the_log_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = log_with_three(dir.path());
+        let before = log.read(&tenant()).unwrap();
+        // A directory in the way makes writing the head record fail.
+        fs::create_dir(log.head_path(&tenant()).with_extension("head.tmp")).unwrap();
+        let actor = ActorId::parse("mario").unwrap();
+        assert!(log.append(&tenant(), &actor, 9, part_created("d")).is_err());
+        assert_eq!(log.read(&tenant()).unwrap(), before);
+
+        fs::remove_dir(log.head_path(&tenant()).with_extension("head.tmp")).unwrap();
+        let fourth = log.append(&tenant(), &actor, 9, part_created("d")).unwrap();
+        assert_eq!(fourth.body.seq, 4);
+        assert_eq!(log.read(&tenant()).unwrap().len(), 4);
     }
 
     #[test]
