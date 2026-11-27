@@ -7,10 +7,12 @@ mod math;
 mod solver;
 mod tool;
 
-pub use machine::{Layout, LinearAxis, MachineProfile, ProfileError, RotaryAxis, Side, Travel};
+pub use machine::{
+    Layout, LinearAxis, MachineProfile, ProfileError, RotaryAxis, RotaryKind, Side, Travel,
+};
 pub use math::Vec3;
 pub use solver::{
-    choose_nearest, Branch, InverseOptions, InverseResult, JointPose, LimitViolation, Machine,
-    PoseMismatch, RejectedSolution, Solution, SolveError, ToolPose,
+    Branch, InverseOptions, InverseResult, JointDelta, JointPose, LimitViolation, Machine,
+    NearestError, PoseMismatch, RejectedSolution, Solution, SolveError, StepLimits, ToolPose,
 };
 pub use tool::{PlacedTool, ProfilePoint, ToolAssembly, ToolError, ToolSegment};

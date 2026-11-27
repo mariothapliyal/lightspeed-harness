@@ -1,6 +1,6 @@
 use thiserror::Error;
 
-use crate::machine::{Layout, MachineProfile, ProfileError, RotaryAxis, Side, Travel};
+use crate::machine::{Layout, MachineProfile, ProfileError, RotaryAxis, RotaryKind, Side, Travel};
 use crate::math::{Vec3, EPS};
 use crate::tool::ToolAssembly;
 
@@ -57,6 +57,53 @@ pub enum Branch {
 pub struct Solution {
     pub pose: JointPose,
     pub branch: Branch,
+    /// Angle from the nearer outer orientation pole, present on two-rotary machines.
+    pub pole_angle_deg: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct JointDelta {
+    pub linear_mm: [f64; 3],
+    /// Signed changes in profile order, with no modulo reduction.
+    pub rotary_deg: Vec<f64>,
+}
+
+impl Solution {
+    /// Signed joint motion from a compatible previous pose.
+    pub fn delta(&self, previous: &JointPose) -> Option<JointDelta> {
+        (previous.rotary_deg.len() == self.pose.rotary_deg.len()).then(|| JointDelta {
+            linear_mm: std::array::from_fn(|i| self.pose.linear_mm[i] - previous.linear_mm[i]),
+            rotary_deg: self
+                .pose
+                .rotary_deg
+                .iter()
+                .zip(&previous.rotary_deg)
+                .map(|(next, previous)| next - previous)
+                .collect(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StepLimits {
+    pub linear_mm: [f64; 3],
+    pub rotary_deg: Vec<f64>,
+}
+
+#[derive(Debug, Error, PartialEq)]
+pub enum NearestError {
+    #[error("no valid inverse solution")]
+    NoSolution,
+    #[error("joint poses must be finite and match the machine axis count")]
+    JointPose,
+    #[error("step limits must be finite, positive and match the machine axis count")]
+    StepLimits,
+    #[error("axis {axis} moves {delta}, exceeding its step limit of {limit}")]
+    StepExceeded {
+        axis: String,
+        delta: f64,
+        limit: f64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -91,20 +138,24 @@ pub struct InverseResult {
     /// resolved from `near`, or from zero if no reference pose is supplied,
     /// clamped to travel.
     pub singular: bool,
+    /// The target lies within the machine's declared outer-pole warning cone.
+    pub near_pole: bool,
 }
 
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Debug, Error, PartialEq)]
 pub enum SolveError {
     #[error("joint pose must contain finite positions and match the machine axis count")]
     JointPose,
-    #[error("tool pose must contain a finite tip and a unit axis")]
+    #[error("tool pose must contain a finite tip")]
     ToolPose,
+    #[error("target tool axis must be unit length within 1e-6 (norm {norm})")]
+    TargetAxis { norm: f64 },
     #[error("singularity tolerance must be between zero and one")]
     SingularityTolerance,
     #[error("forward pose tolerances must be finite and nonnegative")]
     PoseTolerance,
-    #[error("the declared axes cannot reach the requested tool orientation")]
-    UnreachableOrientation,
+    #[error("the declared axes cannot reach the requested tool orientation (angular miss {miss_deg} degrees)")]
+    UnreachableOrientation { miss_deg: f64 },
     #[error("rotary travel requires too many or unrepresentable windings")]
     Windings,
     #[error("the kinematic result exceeds the representable coordinate range")]
@@ -118,8 +169,9 @@ pub struct Machine {
 
 impl Machine {
     pub fn new(profile: MachineProfile) -> Result<Self, ProfileError> {
-        profile.validate()?;
-        Ok(Self { profile })
+        Ok(Self {
+            profile: profile.into_validated()?,
+        })
     }
 
     pub fn profile(&self) -> &MachineProfile {
@@ -162,13 +214,17 @@ impl Machine {
 
     pub fn inverse(
         &self,
-        target: ToolPose,
+        mut target: ToolPose,
         tool: &ToolAssembly,
         options: InverseOptions<'_>,
     ) -> Result<InverseResult, SolveError> {
-        if !target.tip_mm.is_finite() || !target.axis.is_unit() {
+        if !target.tip_mm.is_finite() {
             return Err(SolveError::ToolPose);
         }
+        target.axis = target
+            .axis
+            .unit_from_input()
+            .map_err(|norm| SolveError::TargetAxis { norm })?;
         if !(0.0..=1.0).contains(&options.singularity_tolerance) {
             return Err(SolveError::SingularityTolerance);
         }
@@ -187,9 +243,25 @@ impl Machine {
             self.profile.tool_axis,
             target.axis,
             options.singularity_tolerance,
+            options.axis_tolerance,
         )?;
+        let pole_angle_deg = self
+            .profile
+            .pole_cone_deg
+            .zip(factors.first())
+            .map(|(_, outer)| {
+                outer
+                    .direction
+                    .cross(target.axis)
+                    .norm()
+                    .atan2(outer.direction.dot(target.axis).abs())
+                    .to_degrees()
+            });
         let mut result = InverseResult {
             singular,
+            near_pole: pole_angle_deg
+                .zip(self.profile.pole_cone_deg)
+                .is_some_and(|(angle, cone)| angle <= cone),
             ..InverseResult::default()
         };
         let outer = factors.first();
@@ -261,7 +333,11 @@ impl Machine {
                     } else {
                         None
                     };
-                    let solution = Solution { pose, branch };
+                    let solution = Solution {
+                        pose,
+                        branch,
+                        pole_angle_deg,
+                    };
                     if violations.is_empty() && pose_mismatch.is_none() {
                         result.solutions.push(solution);
                     } else {
@@ -287,13 +363,27 @@ impl Machine {
         let Some(factor) = factor else {
             return Ok(vec![Winding::fixed(0.0)]);
         };
-        let travel = self.profile.rotary[factor.index].travel_deg;
+        let rotary = &self.profile.rotary[factor.index];
+        let reference = near.map(|pose| pose.rotary_deg[factor.index]);
+        if rotary.kind == RotaryKind::Continuous {
+            let degrees = match root {
+                Some(root) => {
+                    let root = root.to_degrees() * factor.sign;
+                    reference.map_or_else(
+                        || principal_angle(root),
+                        |reference| reference + principal_angle(root - reference % 360.0),
+                    )
+                }
+                None => reference.unwrap_or(0.0),
+            };
+            return Ok(vec![Winding::fixed(degrees)]);
+        }
+        let travel = rotary.travel_deg.effective();
         if let Some(root) = root {
             windings(root.to_degrees() * factor.sign, travel, tolerance_deg)
         } else {
-            let reference = near.map_or(0.0, |pose| pose.rotary_deg[factor.index]);
             Ok(vec![Winding::fixed(
-                reference.clamp(travel.min, travel.max),
+                reference.unwrap_or(0.0).clamp(travel.min, travel.max),
             )])
         }
     }
@@ -379,7 +469,8 @@ impl Machine {
         for ((position, axis), normal) in
             linear_mm.iter_mut().zip(&self.profile.linear).zip(normals)
         {
-            let clamped = position.clamp(axis.travel_mm.min, axis.travel_mm.max);
+            let travel = axis.travel_mm.effective();
+            let clamped = position.clamp(travel.min, travel.max);
             if (*position - clamped).abs() <= cartesian_roundoff * (normal.norm() / det.abs()) {
                 *position = clamped;
             }
@@ -395,13 +486,14 @@ impl Machine {
             .linear
             .iter()
             .zip(pose.linear_mm)
-            .map(|(axis, position)| (&axis.name, axis.travel_mm, position))
+            .map(|(axis, position)| (&axis.name, axis.travel_mm.effective(), position))
             .chain(
                 self.profile
                     .rotary
                     .iter()
                     .zip(&pose.rotary_deg)
-                    .map(|(axis, &position)| (&axis.name, axis.travel_deg, position)),
+                    .filter(|(axis, _)| axis.kind == RotaryKind::Bounded)
+                    .map(|(axis, &position)| (&axis.name, axis.travel_deg.effective(), position)),
             )
             .filter(|(_, travel, position)| !travel.contains(*position))
             .map(|(axis, travel, position)| LimitViolation {
@@ -411,27 +503,70 @@ impl Machine {
             })
             .collect()
     }
+
+    /// Minimises the largest fraction of any joint's allowed step, with no rotary wrapping.
+    /// Refuses the best candidate if any axis exceeds its limit. This is not a path check.
+    pub fn choose_nearest<'a>(
+        &self,
+        result: &'a InverseResult,
+        previous: &JointPose,
+        limits: &StepLimits,
+    ) -> Result<&'a Solution, NearestError> {
+        self.validate_joint_pose(previous)
+            .map_err(|_| NearestError::JointPose)?;
+        if limits.rotary_deg.len() != self.profile.rotary.len()
+            || !limits
+                .linear_mm
+                .iter()
+                .chain(&limits.rotary_deg)
+                .all(|limit| limit.is_finite() && *limit > 0.0)
+        {
+            return Err(NearestError::StepLimits);
+        }
+        let axes = self
+            .profile
+            .linear
+            .iter()
+            .map(|axis| &axis.name)
+            .chain(self.profile.rotary.iter().map(|axis| &axis.name));
+        let limits = limits.linear_mm.iter().chain(&limits.rotary_deg).copied();
+        let mut best = None;
+        let mut best_ratio = f64::INFINITY;
+        for solution in &result.solutions {
+            self.validate_joint_pose(&solution.pose)
+                .map_err(|_| NearestError::JointPose)?;
+            let delta = solution.delta(previous).ok_or(NearestError::JointPose)?;
+            let worst = axes
+                .clone()
+                .zip(limits.clone())
+                .zip(delta.linear_mm.into_iter().chain(delta.rotary_deg))
+                .map(|((axis, limit), delta)| (delta.abs() / limit, axis, delta, limit))
+                .max_by(|a, b| a.0.total_cmp(&b.0))
+                .ok_or(NearestError::NoSolution)?;
+            if best.is_none() || worst.0 < best_ratio {
+                best_ratio = worst.0;
+                best = Some((solution, worst.1, worst.2, worst.3));
+            }
+        }
+        let (best, axis, delta, limit) = best.ok_or(NearestError::NoSolution)?;
+        if best_ratio > 1.0 {
+            return Err(NearestError::StepExceeded {
+                axis: axis.clone(),
+                delta,
+                limit,
+            });
+        }
+        Ok(best)
+    }
 }
 
-/// Chooses the valid solution with least Euclidean rotary travel, without
-/// wrapping angles. An incompatible previous rotary pose yields no choice.
-pub fn choose_nearest<'a>(result: &'a InverseResult, previous: &JointPose) -> Option<&'a Solution> {
-    if !previous.rotary_deg.iter().all(|p| p.is_finite()) {
-        return None;
+fn principal_angle(degrees: f64) -> f64 {
+    let wrapped = degrees.rem_euclid(360.0);
+    if wrapped > 180.0 {
+        wrapped - 360.0
+    } else {
+        wrapped
     }
-    let distance = |solution: &Solution| {
-        solution
-            .pose
-            .rotary_deg
-            .iter()
-            .zip(&previous.rotary_deg)
-            .fold(0.0_f64, |distance, (a, b)| distance.hypot(a - b))
-    };
-    result
-        .solutions
-        .iter()
-        .filter(|s| s.pose.rotary_deg.len() == previous.rotary_deg.len())
-        .min_by(|a, b| distance(a).total_cmp(&distance(b)))
 }
 
 fn rotate_point(point: Vec3, axis: &RotaryAxis, angle: f64) -> Vec3 {
@@ -473,13 +608,19 @@ fn solve_orientation(
     home: Vec3,
     target: Vec3,
     tolerance: f64,
+    axis_tolerance: f64,
 ) -> Result<(Vec<OrientationBranch>, bool), SolveError> {
     match factors {
         [] if (target - home).norm() <= ORIENTATION_EPS => {
             Ok((vec![OrientationBranch::single([None; 2], [0.0; 2])], false))
         }
         [outer] => {
-            let angle = rotation_angle(outer.direction, home, target)?;
+            let direction = outer.direction;
+            let angle = projected_angle(direction, direction.cross(home), direction.cross(target));
+            let actual = angle.map_or(home, |angle| home.rotate(direction, angle.to_degrees()));
+            if (actual - target).norm() > axis_tolerance {
+                return Err(unreachable(actual, target));
+            }
             Ok((
                 vec![OrientationBranch::single(
                     [angle, None],
@@ -489,7 +630,13 @@ fn solve_orientation(
             ))
         }
         [outer, inner] => solve_two(outer.direction, inner.direction, home, target, tolerance),
-        _ => Err(SolveError::UnreachableOrientation),
+        _ => Err(unreachable(home, target)),
+    }
+}
+
+fn unreachable(actual: Vec3, target: Vec3) -> SolveError {
+    SolveError::UnreachableOrientation {
+        miss_deg: actual.angle_deg(target),
     }
 }
 
@@ -497,11 +644,13 @@ fn rotation_angle(axis: Vec3, from: Vec3, to: Vec3) -> Result<Option<f64>, Solve
     let a = axis.cross(from);
     let b = axis.cross(to);
     let radius = a.norm();
+    let angle = projected_angle(axis, a, b);
     if (axis.dot(from - to)).abs() > ORIENTATION_EPS || (radius - b.norm()).abs() > ORIENTATION_EPS
     {
-        return Err(SolveError::UnreachableOrientation);
+        let actual = angle.map_or(from, |angle| from.rotate(axis, angle.to_degrees()));
+        return Err(unreachable(actual, to));
     }
-    Ok(projected_angle(axis, a, b))
+    Ok(angle)
 }
 
 fn projected_angle(axis: Vec3, a: Vec3, b: Vec3) -> Option<f64> {
@@ -537,6 +686,17 @@ fn solve_two(
     let sine = normal.norm();
     let n = normal * sine.recip();
     let home_radius = inner.cross(home).norm();
+    let unreachable_orientation = || {
+        let center = outer.dot(inner) * inner.dot(home);
+        let span = sine * home_radius;
+        let projection = outer.dot(target).clamp(-1.0, 1.0);
+        let nearest = projection
+            .clamp(center - span, center + span)
+            .clamp(-1.0, 1.0);
+        SolveError::UnreachableOrientation {
+            miss_deg: (projection.acos() - nearest.acos()).abs().to_degrees(),
+        }
+    };
     let (center, e, radius, x) = if home_radius <= target_radius {
         let center = inner * inner.dot(home);
         (
@@ -555,7 +715,7 @@ fn solve_two(
         )
     };
     if x.abs() > radius + ORIENTATION_EPS {
-        return Err(SolveError::UnreachableOrientation);
+        return Err(unreachable_orientation());
     }
     let x = x.clamp(-radius, radius);
     // Snap projection roundoff before the square root amplifies it.
@@ -598,7 +758,7 @@ fn solve_two(
         });
     }
     if branches.is_empty() {
-        return Err(SolveError::UnreachableOrientation);
+        return Err(unreachable_orientation());
     }
     Ok((branches, target_radius <= tolerance || y <= tolerance))
 }

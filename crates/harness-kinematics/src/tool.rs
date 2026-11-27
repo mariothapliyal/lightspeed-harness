@@ -34,7 +34,7 @@ impl PlacedTool<'_> {
     }
 }
 
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Debug, Error, PartialEq)]
 pub enum ToolError {
     #[error("gauge length must be finite and positive")]
     GaugeLength,
@@ -44,8 +44,10 @@ pub enum ToolError {
     Profile(&'static str),
     #[error("tool profiles must start at the tip and meet in order: {0}")]
     Discontinuous(&'static str),
-    #[error("tool placement requires a finite tip and unit axis")]
+    #[error("tool placement requires a finite tip")]
     Placement,
+    #[error("tool placement requires a unit axis within 1e-6 (norm {norm})")]
+    AxisNorm { norm: f64 },
 }
 
 impl ToolAssembly {
@@ -104,9 +106,12 @@ impl ToolAssembly {
     }
 
     pub fn place(&self, tip_mm: Vec3, axis: Vec3) -> Result<PlacedTool<'_>, ToolError> {
-        if !tip_mm.is_finite() || !axis.is_unit() {
+        if !tip_mm.is_finite() {
             return Err(ToolError::Placement);
         }
+        let axis = axis
+            .unit_from_input()
+            .map_err(|norm| ToolError::AxisNorm { norm })?;
         Ok(PlacedTool {
             assembly: self,
             tip_mm,
