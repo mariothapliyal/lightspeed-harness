@@ -632,8 +632,12 @@ fn continuous_tangent_keeps_one_verified_solution_per_bounded_turn() {
             .solutions
             .iter()
             .all(|solution| solution.pose.rotary_deg[1].abs() < 1e-9));
+        let near = JointPose {
+            rotary_deg: vec![max - 1.0, start.rotary_deg[1]],
+            ..start.clone()
+        };
         let options = InverseOptions {
-            near: Some(&start),
+            near: Some(&near),
             ..InverseOptions::default()
         };
         let ik = machine.inverse(target, &tool, &IDENTITY, options).unwrap();
@@ -643,6 +647,36 @@ fn continuous_tangent_keeps_one_verified_solution_per_bounded_turn() {
             assert!((solution.pose.rotary_deg[0] - (20.0 + 360.0 * f64::from(turn))).abs() < 1e-9);
         }
     }
+}
+
+#[test]
+fn continuous_tangent_preserves_a_pose_that_fits_every_step_limit() {
+    let machine = Machine::new(continuous_inner_qa_profile()).unwrap();
+    let tool = continuous_qa_tool();
+    let start = JointPose {
+        linear_mm: [0.0; 3],
+        rotary_deg: vec![20.0, 1.5e-6],
+    };
+    let previous = JointPose {
+        rotary_deg: vec![19.999_998, 1.5e-6],
+        ..start.clone()
+    };
+    let target = machine.forward(&start, &tool, &IDENTITY).unwrap();
+    let options = InverseOptions {
+        near: Some(&previous),
+        ..InverseOptions::default()
+    };
+    let ik = machine.inverse(target, &tool, &IDENTITY, options).unwrap();
+    let limits = StepLimits {
+        linear_mm: [1.0; 3],
+        rotary_deg: vec![1e-7, 2e-6],
+    };
+    let selected = machine.choose_nearest(&ik, &previous, &limits).unwrap();
+    assert!((selected.pose.rotary_deg[0] - previous.rotary_deg[0]).abs() < 1e-9);
+    assert!(selected.pose.rotary_deg[1].abs() < 1e-9);
+    let actual = machine.forward(&selected.pose, &tool, &IDENTITY).unwrap();
+    assert_vec(actual.tip_mm, target.tip_mm);
+    assert_vec(actual.axis, target.axis);
 }
 
 #[test]

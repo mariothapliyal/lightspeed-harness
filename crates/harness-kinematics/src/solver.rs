@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use thiserror::Error;
 
@@ -437,8 +437,10 @@ impl Machine {
                         angles[factor.index] = winding.degrees;
                         angle_roundoff[factor.index] = roundoff;
                     }
-                    let choice = winding_reference
-                        .map(|near| self.winding_choice(&angles, &branch_degrees, near));
+                    let choice = winding_reference.map(|near| {
+                        let (turns, distance) = self.winding_choice(&angles, &branch_degrees, near);
+                        ((turns, inner_winding.adjusted), distance)
+                    });
                     if choice.is_some_and(|(key, distance)| {
                         accepted_windings
                             .get(&key)
@@ -494,6 +496,32 @@ impl Machine {
                             pose_mismatch,
                         });
                     }
+                }
+            }
+            if let Some(near) = winding_reference {
+                let mut dominated = HashSet::new();
+                for (&(turns, adjusted), &(index, _)) in &accepted_windings {
+                    if !adjusted {
+                        continue;
+                    }
+                    let Some(&(snapped, _)) = accepted_windings.get(&(turns, false)) else {
+                        continue;
+                    };
+                    let adjusted_pose = &result.solutions[index];
+                    let snapped_pose = &result.solutions[snapped];
+                    if no_larger_step(adjusted_pose, snapped_pose, near) {
+                        dominated.insert(snapped);
+                    } else if no_larger_step(snapped_pose, adjusted_pose, near) {
+                        dominated.insert(index);
+                    }
+                }
+                if !dominated.is_empty() {
+                    let mut index = 0;
+                    result.solutions.retain(|_| {
+                        let keep = !dominated.contains(&index);
+                        index += 1;
+                        keep
+                    });
                 }
             }
         }
@@ -743,6 +771,17 @@ impl Machine {
         }
         Ok(best)
     }
+}
+
+fn no_larger_step(a: &Solution, b: &Solution, near: &JointPose) -> bool {
+    let (Some(a), Some(b)) = (a.delta(near), b.delta(near)) else {
+        return false;
+    };
+    a.linear_mm
+        .into_iter()
+        .chain(a.rotary_deg)
+        .zip(b.linear_mm.into_iter().chain(b.rotary_deg))
+        .all(|(a, b)| a.abs() <= b.abs())
 }
 
 fn principal_angle(degrees: f64) -> f64 {
