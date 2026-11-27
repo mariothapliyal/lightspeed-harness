@@ -463,7 +463,14 @@ impl Hub {
         let shape = self.inspected_shape(context, inspection)?;
         let book = self.price_book(tenant, price_book)?;
         let mut best = None;
+        let mut excluded = Vec::new();
         for (name, check) in report.profiles.iter().filter(|(_, check)| check.capable) {
+            if !book.machine_rate_cents_per_hour.contains_key(name) {
+                excluded.push(format!(
+                    "Excluded capable profile {name}: no hourly rate is declared."
+                ));
+                continue;
+            }
             let priced = price(&shape, material, name, &book, qty)?;
             if best
                 .as_ref()
@@ -474,13 +481,20 @@ impl Hub {
                 best = Some((name, &check.profile, priced));
             }
         }
-        let (profile_name, profile, price) =
-            best.ok_or_else(|| Error::invalid("DFM evidence", "no capable profile was recorded"))?;
+        let Some((profile_name, profile, price)) = best else {
+            let mut result = ToolResult::refusal(
+                "No capable machine profile has a declared hourly rate.",
+                "Ask shop staff to declare an hourly rate for a capable profile in the price book.",
+            );
+            result.findings = excluded;
+            return Ok(Plan::new(result));
+        };
         let created_at_ms = self.clock.now_ms();
         let expires_at_ms = created_at_ms
             .checked_add(u64::from(book.validity_days) * DAY_MS)
             .ok_or_else(|| Error::invalid("quote", "expiry time is out of range"))?;
         let mut assumptions = report.assumptions;
+        assumptions.extend(excluded);
         assumptions.extend([
             format!("Material: {material}. Uses the declared density, removal rate and time per hole; no toolpath has been generated."),
             "Material and machining are rounded to cents per part. Setup, material and machining are the only charged lines; GST is rounded on the job total.".to_owned(),
@@ -705,6 +719,7 @@ impl Options<'_> {
         shape: &PartShape,
         material: Option<&str>,
         allowance: f64,
+        excluded: &mut Vec<String>,
     ) -> Result<(String, PriceBreakdown)> {
         let mut best: Option<(String, PriceBreakdown)> = None;
         for candidate in
@@ -713,6 +728,17 @@ impl Options<'_> {
                 .map(|p| if p.name == profile.name { profile } else { p })
         {
             if profile_check(shape, material, candidate, allowance).is_empty() {
+                if !self
+                    .book
+                    .machine_rate_cents_per_hour
+                    .contains_key(&candidate.name)
+                {
+                    excluded.push(format!(
+                        "Excluded capable profile {}: no hourly rate is declared.",
+                        candidate.name
+                    ));
+                    continue;
+                }
                 let price = self.estimate(&candidate.name, shape, material)?;
                 if best
                     .as_ref()
@@ -724,6 +750,10 @@ impl Options<'_> {
         }
         match best {
             Some(best) => Ok(best),
+            None if !excluded.is_empty() => Err(Error::invalid(
+                "estimate",
+                "no capable machine profile has a declared hourly rate",
+            )),
             None => Ok((
                 profile.name.clone(),
                 self.estimate(&profile.name, shape, material)?,
@@ -860,9 +890,31 @@ impl Options<'_> {
                     }
                 };
                 let adjusted = shape.as_ref().unwrap_or(self.shape);
-                let before = self.estimate_candidate(profile, self.shape, self.material, allowance);
-                let after = self.estimate_candidate(target, adjusted, material, allowance);
-                let mut estimate_limits = Vec::new();
+                let mut before_excluded = Vec::new();
+                let mut after_excluded = Vec::new();
+                let before = self.estimate_candidate(
+                    profile,
+                    self.shape,
+                    self.material,
+                    allowance,
+                    &mut before_excluded,
+                );
+                let after = self.estimate_candidate(
+                    target,
+                    adjusted,
+                    material,
+                    allowance,
+                    &mut after_excluded,
+                );
+                let mut estimate_limits: Vec<_> = before_excluded
+                    .into_iter()
+                    .map(|note| format!("Before: {note}"))
+                    .chain(
+                        after_excluded
+                            .into_iter()
+                            .map(|note| format!("After: {note}")),
+                    )
+                    .collect();
                 let (before_profile, before) = before
                     .map(|(p, b)| (Some(p), Some(b)))
                     .unwrap_or_else(|err| {

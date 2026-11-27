@@ -512,6 +512,55 @@ fn quote_prices_matches_hand_math_and_versions_expire_or_void() {
 }
 
 #[test]
+fn unpriced_capable_profiles_do_not_prevent_quotes_or_estimates() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = hub(dir.path(), Arc::new(AtomicU64::new(START)));
+    declare(&h, mill(20.0, 5.0));
+    declare(&h, profile("aaa-unpriced", [120.0, 80.0, 50.0], 20.0, 5.0));
+    declare_book(&h, book());
+    let part = part(&h, "plate");
+    let original = revision(&h, &part, None, PLATE, STEEL);
+    inspect(&h, &original);
+    assert_eq!(ok(dfm(&h, &original)).metadata["passed"], false);
+    let proposed = ok(h.execute(
+        &customer(),
+        Command::ProposeOptions {
+            revision: original.clone(),
+        },
+    ));
+    let option = proposed.metadata["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|option| option["profile"] == "mill")
+        .unwrap();
+    assert_eq!(option["after_profile"], "mill");
+    assert!(option["estimate_limits"]
+        .to_string()
+        .contains("aaa-unpriced"));
+
+    let fixed = revision(&h, &part, Some(original), PLATE, AL);
+    inspect(&h, &fixed);
+    requirements(&h, &part, &fixed);
+    assert_eq!(ok(dfm(&h, &fixed)).metadata["passed"], true);
+    let quote = ok(request_quote(&h, &fixed, None));
+    assert_eq!(quote.metadata["record"]["profile_name"], "mill");
+    assert!(quote.metadata["record"]["assumptions"]
+        .to_string()
+        .contains("aaa-unpriced"));
+    let mut unpriced = book();
+    unpriced.machine_rate_cents_per_hour.remove("mill");
+    declare_book(&h, unpriced);
+    assert_eq!(ok(dfm(&h, &fixed)).metadata["passed"], true);
+    let result = request_quote(&h, &fixed, None);
+    assert!(result
+        .findings
+        .iter()
+        .any(|finding| finding.contains("aaa-unpriced")));
+    refused(result, "declare an hourly rate");
+}
+
+#[test]
 fn options_estimate_matches_quote_after_revising_the_material() {
     let dir = tempfile::tempdir().unwrap();
     let h = hub(dir.path(), Arc::new(AtomicU64::new(START)));
