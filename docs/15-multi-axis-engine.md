@@ -98,7 +98,7 @@ Steps 6 to 8 need a real machine and are subject to the qualification steps in [
 
 ## ToolDance X1 4-axis kit
 
-Mario supplied these figures for the updated kit. They have not been checked against the maker's documentation. Work sizes are diameter x length.
+Mario shared the updated figures from a screenshot of ToolDance's X1 FAQ Part 7 post, under "The Upgraded 4-Axis Module". The figures have not been independently verified. Work sizes are diameter x length.
 
 | Item | Reported value |
 |---|---|
@@ -110,6 +110,18 @@ Mario supplied these figures for the updated kit. They have not been checked aga
 Public figures for the earlier kit were dia 120 x 160 mm with tailstock and dia 50 x 230 mm without, with no published torque figure. The updated figures above supersede them.
 
 These values belong in the declared machine profile for the step 3 verifier's load, axis-speed and work-size checks; the step 1 solver does not use them.
+
+## ToolDance X1 workholding
+
+ToolDance's X1 FAQ Part 7 post, from a screenshot Mario shared, describes up to four low-profile vise sets, giving eight clamping positions.
+
+| Fixture setup | Maximum workpiece size (length x width) |
+|---|---|
+| Single workpiece | 300 x 240 mm |
+| Dual station | 350 x 70 mm |
+| Eight stations | 110 x 30 mm per station |
+
+Vise counts and workpiece sizes depend on the fixture arrangement. Fixtures are declared per job against the machine profile and included in the step 3 collision model.
 
 ## ToolDance X1 public claims (development preview, not verified)
 
