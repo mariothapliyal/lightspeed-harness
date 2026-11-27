@@ -49,6 +49,7 @@ Start with the [documentation index](docs/README.md).
 | Open questions | [docs/14-open-questions.md](docs/14-open-questions.md) |
 | Multi-axis machining engine | [docs/15-multi-axis-engine.md](docs/15-multi-axis-engine.md) |
 | R&D harness | [docs/16-rnd-harness.md](docs/16-rnd-harness.md) |
+| Run ledger (proposed) | [docs/17-run-ledger.md](docs/17-run-ledger.md) |
 
 ## Research
 
