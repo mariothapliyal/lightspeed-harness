@@ -1,13 +1,15 @@
-use crate::{JointPose, Machine, Side, ToolAssembly};
+use crate::work_offset::PartFrame;
+use crate::{JointPose, Machine, Side, ToolAssembly, Vec3};
 
 use super::{
     interval::{Interval as I, Vector},
-    normalize, vector, Placement,
+    vector, Placement,
 };
 
 pub(super) struct JointMotion<'a> {
     pub machine: &'a Machine,
     pub tool: &'a ToolAssembly,
+    pub frame: &'a PartFrame,
     pub start: &'a JointPose,
     pub end: &'a JointPose,
 }
@@ -16,9 +18,9 @@ impl JointMotion<'_> {
     pub fn at(&self, t: I) -> Placement {
         let profile = self.machine.profile();
         let mut axis = vector(profile.tool_axis);
-        let mut tip = sub(
+        let mut control_point = sub(
             vector(profile.spindle_nose_mm),
-            scale(axis, I::point(self.tool.gauge_length_mm())),
+            scale(axis, I::point(self.tool.control_gauge_mm())),
         );
         let rotary = profile
             .rotary
@@ -27,23 +29,36 @@ impl JointMotion<'_> {
         for (joint, (&start, &end)) in rotary.clone().rev().filter(|(j, _)| j.side == Side::Head) {
             let rotation = Rotation::new(vector(joint.direction), interpolate(start, end, t));
             let pivot = vector(joint.pivot_mm);
-            tip = add(pivot, rotation.apply(sub(tip, pivot)));
+            control_point = add(pivot, rotation.apply(sub(control_point, pivot)));
             axis = rotation.apply(axis);
         }
         for (i, joint) in profile.linear.iter().enumerate() {
             let position = interpolate(self.start.linear_mm[i], self.end.linear_mm[i], t);
-            tip = add(tip, scale(vector(joint.direction), position));
+            control_point = add(control_point, scale(vector(joint.direction), position));
         }
         for (joint, (&start, &end)) in rotary.filter(|(j, _)| j.side == Side::Table) {
             let rotation = Rotation::new(vector(joint.direction), interpolate(-start, -end, t));
             let pivot = vector(joint.pivot_mm);
-            tip = add(pivot, rotation.apply(sub(tip, pivot)));
+            control_point = add(pivot, rotation.apply(sub(control_point, pivot)));
             axis = rotation.apply(axis);
         }
-        Placement {
-            tip,
-            axis: normalize(axis),
-        }
+        Placement::from_control_point(
+            self.to_part(sub(control_point, vector(self.frame.origin_mm))),
+            self.to_part(axis),
+            self.tool,
+        )
+    }
+
+    fn to_part(&self, table: Vector) -> Vector {
+        [
+            Vec3(1.0, 0.0, 0.0),
+            Vec3(0.0, 1.0, 0.0),
+            Vec3(0.0, 0.0, 1.0),
+        ]
+        .map(|part_axis| {
+            let [x, y, z] = vector(self.frame.to_table(part_axis));
+            table[0] * x + table[1] * y + table[2] * z
+        })
     }
 }
 

@@ -4,11 +4,12 @@ use std::f64::consts::PI;
 
 use harness_kinematics::{
     stock::{CylinderExtent, Material, Stock, StockError},
-    JointPose, LinearAxis, Machine, MachineProfile, ProfilePoint, RotaryAxis, Side, ToolAssembly,
-    ToolPose, ToolSegment, Travel, Vec3,
+    ControlPoint, Cutter, JointPose, LinearAxis, Machine, MachineProfile, ProfilePoint, RotaryAxis,
+    RotaryKind, Side, ToolAssembly, ToolPose, ToolSegment, ToolSettings, Travel, Vec3, WorkOffset,
 };
 
 const BLANK_VOLUME: f64 = 64.0;
+const IDENTITY: WorkOffset = WorkOffset::identity();
 
 fn blank(n: u32) -> Stock {
     Stock::new(Vec3(0.0, 0.0, 0.0), Vec3(4.0, 4.0, 4.0), [n; 3]).unwrap()
@@ -30,9 +31,16 @@ fn segment(z0: f64, r0: f64, z1: f64, r1: f64) -> ToolSegment {
 }
 
 fn tool(length: f64, r0: f64, r1: f64) -> ToolAssembly {
+    tool_with_cutting_length(length, r0, r1, length)
+}
+
+fn tool_with_cutting_length(length: f64, r0: f64, r1: f64, cutting_length_mm: f64) -> ToolAssembly {
     ToolAssembly::new(
         length + 2.0,
-        segment(0.0, r0, length, r1),
+        Cutter {
+            segment: segment(0.0, r0, length, r1),
+            cutting_length_mm,
+        },
         segment(length, 1.0, length + 1.0, 1.0),
         segment(length + 1.0, 1.0, length + 2.0, 1.0),
         segment(length + 2.0, 1.0, length + 3.0, 1.0),
@@ -55,11 +63,15 @@ fn machine_at(tip: Vec3, tool: &ToolAssembly, rotary: Vec<RotaryAxis>) -> Machin
             travel_mm: Travel {
                 min: -200.0,
                 max: 200.0,
+                margin: 0.0,
             },
+            max_rate: None,
+            max_accel: None,
         }),
         rotary,
         spindle_nose_mm: tip + z * tool.gauge_length_mm(),
         tool_axis: z,
+        pole_cone_deg: None,
     })
     .unwrap()
 }
@@ -75,19 +87,24 @@ fn rotary_sweep_does_not_clear_the_chord_of_a_120_mm_circle() {
             side: Side::Table,
             direction: Vec3(0.0, 0.0, 1.0),
             pivot_mm: Vec3(0.0, 0.0, 0.0),
+            kind: RotaryKind::Bounded,
             travel_deg: Travel {
                 min: -360.0,
                 max: 360.0,
+                margin: 0.0,
             },
+            max_rate: None,
+            max_accel: None,
+            load: None,
         }],
     );
     let joint = |a| JointPose {
         linear_mm: [0.0; 3],
         rotary_deg: vec![a],
     };
-    let from = machine.forward(&joint(-15.0), &tool).unwrap();
-    let to = machine.forward(&joint(15.0), &tool).unwrap();
-    let middle = machine.forward(&joint(0.0), &tool).unwrap();
+    let from = machine.forward(&joint(-15.0), &tool, &IDENTITY).unwrap();
+    let to = machine.forward(&joint(15.0), &tool, &IDENTITY).unwrap();
+    let middle = machine.forward(&joint(0.0), &tool, &IDENTITY).unwrap();
     let x = ((from.tip_mm + to.tip_mm) * 0.5).0;
     assert!((middle.tip_mm.0 - x - 2.04445).abs() < 1e-5);
     let chord = Stock::new(
@@ -98,20 +115,20 @@ fn rotary_sweep_does_not_clear_the_chord_of_a_120_mm_circle() {
     .unwrap();
     assert_eq!(
         chord
-            .cut_sweep(&machine, &tool, &joint(-15.0), &joint(15.0), 32)
+            .cut_sweep(&machine, &tool, &IDENTITY, &joint(-15.0), &joint(15.0), 32)
             .unwrap()
             .material_at([0; 3]),
         Some(Material::Certain)
     );
     let arc = Stock::new(Vec3(59.95, -0.05, 0.1), Vec3(60.05, 0.05, 0.2), [1; 3]).unwrap();
     assert_eq!(
-        arc.cut_sweep(&machine, &tool, &joint(-15.0), &joint(15.0), 1)
+        arc.cut_sweep(&machine, &tool, &IDENTITY, &joint(-15.0), &joint(15.0), 1)
             .unwrap()
             .material_at([0; 3]),
         Some(Material::Possible)
     );
     assert_eq!(
-        arc.cut_sweep(&machine, &tool, &joint(-15.0), &joint(15.0), 32)
+        arc.cut_sweep(&machine, &tool, &IDENTITY, &joint(-15.0), &joint(15.0), 32)
             .unwrap()
             .material_at([0; 3]),
         Some(Material::Empty)
@@ -283,13 +300,66 @@ fn blind_lateral_bore_preserves_material_above_the_undercut() {
 }
 
 #[test]
+fn ball_tool_stock_cuts_use_the_physical_tip_not_the_control_point() {
+    let tool = tool(3.0, 0.0, 3.0)
+        .with_cutter_radial_tolerance(0.0, 1.25)
+        .unwrap()
+        .with_settings(ToolSettings {
+            control_point: ControlPoint::OnAxis { z_mm: 3.0 },
+            measured_gauge_mm: Some(5.25),
+            measured_tolerance_mm: Some(0.25),
+        })
+        .unwrap();
+    let machine = machine_at(Vec3(10.0, 20.0, 30.0), &tool, vec![]);
+    let offset = WorkOffset {
+        origin_mm: Vec3(10.0, 20.0, 29.75),
+        x_axis: Vec3(0.0, 1.0, 0.0),
+        z_axis: Vec3(1.0, 0.0, 0.0),
+    };
+    let joint = |y| JointPose {
+        linear_mm: [0.0, y, 0.0],
+        rotary_deg: vec![],
+    };
+    let control = machine.forward(&joint(0.0), &tool, &offset).unwrap();
+    assert_eq!(control.tip_mm, Vec3(0.0, 3.0, 0.0));
+    assert_eq!(control.axis, Vec3(0.0, 1.0, 0.0));
+    let stock = Stock::new(Vec3(-0.03, 0.1, -0.03), Vec3(0.03, 0.15, 0.03), [1; 3]).unwrap();
+    assert_eq!(
+        stock.cut_at(&tool, control).unwrap().material_at([0; 3]),
+        Some(Material::Empty),
+        "single cut at the true tip"
+    );
+    assert_eq!(
+        stock
+            .cut_sweep(&machine, &tool, &offset, &joint(-0.2), &joint(0.2), 2)
+            .unwrap()
+            .material_at([0; 3]),
+        Some(Material::Empty),
+        "joint sweep at the true tip"
+    );
+    println!("ball TCP = (0, 3, 0) mm; both cuts remove stock at 0.10–0.15 mm along the tool axis");
+}
+
+#[test]
+fn only_the_declared_cutting_length_removes_stock() {
+    let tool = tool_with_cutting_length(2.0, 0.5, 0.5, 1.0);
+    let initial = Stock::new(Vec3(-0.1, -0.1, 0.25), Vec3(0.1, 0.1, 1.75), [1, 1, 3]).unwrap();
+    let result = initial
+        .cut_at(&tool, pose(Vec3(0.0, 0.0, 0.0), Vec3(0.0, 0.0, 1.0)))
+        .unwrap();
+    assert_eq!(result.material_at([0, 0, 0]), Some(Material::Empty));
+    assert_eq!(result.material_at([0, 0, 1]), Some(Material::Possible));
+    assert_eq!(result.material_at([0, 0, 2]), Some(Material::Certain));
+}
+
+#[test]
 fn tilted_taper_matches_frustum_volume_without_subtracting_the_shank() {
     let (radius0, radius1, length) = (0.3, 0.7, 1.5);
     let tool = tool(length, radius0, radius1);
+    let pivot = Vec3(1.0, 2.0, 1.0);
     let x = Vec3(1.0, 0.0, 0.0);
     let y = Vec3(0.0, 1.0, 0.0);
     let z = Vec3(0.0, 0.0, 1.0);
-    let pivot = Vec3(1.0, 2.0, 1.0);
     let machine = Machine::new(MachineProfile {
         linear: [("X", x), ("Y", y), ("Z", z)].map(|(name, direction)| LinearAxis {
             name: name.into(),
@@ -297,20 +367,29 @@ fn tilted_taper_matches_frustum_volume_without_subtracting_the_shank() {
             travel_mm: Travel {
                 min: -5.0,
                 max: 5.0,
+                margin: 0.0,
             },
+            max_rate: None,
+            max_accel: None,
         }),
         rotary: vec![RotaryAxis {
             name: "B".into(),
             side: Side::Head,
             direction: y,
             pivot_mm: pivot,
+            kind: RotaryKind::Bounded,
             travel_deg: Travel {
                 min: -90.0,
                 max: 90.0,
+                margin: 0.0,
             },
+            max_rate: None,
+            max_accel: None,
+            load: None,
         }],
         spindle_nose_mm: pivot + z * tool.gauge_length_mm(),
         tool_axis: z,
+        pole_cone_deg: None,
     })
     .unwrap();
     let solved = machine
@@ -320,6 +399,7 @@ fn tilted_taper_matches_frustum_volume_without_subtracting_the_shank() {
                 rotary_deg: vec![45.0],
             },
             &tool,
+            &IDENTITY,
         )
         .unwrap();
     let stock = blank(96).cut_at(&tool, solved).unwrap();
@@ -350,9 +430,11 @@ fn translated_sweep_matches_capsule_volume() {
         rotary_deg: vec![],
     };
     let initial = blank(64);
-    let coarse = initial.cut_sweep(&machine, &tool, &start, &end, 1).unwrap();
+    let coarse = initial
+        .cut_sweep(&machine, &tool, &IDENTITY, &start, &end, 1)
+        .unwrap();
     let stock = initial
-        .cut_sweep(&machine, &tool, &start, &end, 16)
+        .cut_sweep(&machine, &tool, &IDENTITY, &start, &end, 16)
         .unwrap();
     assert_eq!(coarse.material_at([32, 32, 16]), Some(Material::Possible));
     assert_eq!(stock.material_at([32, 32, 16]), Some(Material::Empty));
@@ -380,10 +462,15 @@ fn rotating_cutter_cannot_miss_the_material_between_endpoints() {
             side: Side::Head,
             direction: Vec3(0.0, 1.0, 0.0),
             pivot_mm: tip,
+            kind: RotaryKind::Bounded,
             travel_deg: Travel {
                 min: -360.0,
                 max: 360.0,
+                margin: 0.0,
             },
+            max_rate: None,
+            max_accel: None,
+            load: None,
         }],
     );
     let start = JointPose {
@@ -395,15 +482,19 @@ fn rotating_cutter_cannot_miss_the_material_between_endpoints() {
         rotary_deg: vec![90.0],
     };
     let cell = [38, 16, 38];
-    let start_pose = machine.forward(&start, &tool).unwrap();
-    let end_pose = machine.forward(&end, &tool).unwrap();
+    let start_pose = machine.forward(&start, &tool, &IDENTITY).unwrap();
+    let end_pose = machine.forward(&end, &tool, &IDENTITY).unwrap();
     let endpoints = initial
         .cut_at(&tool, start_pose)
         .unwrap()
         .cut_at(&tool, end_pose)
         .unwrap();
-    let coarse = initial.cut_sweep(&machine, &tool, &start, &end, 1).unwrap();
-    let fine = initial.cut_sweep(&machine, &tool, &start, &end, 8).unwrap();
+    let coarse = initial
+        .cut_sweep(&machine, &tool, &IDENTITY, &start, &end, 1)
+        .unwrap();
+    let fine = initial
+        .cut_sweep(&machine, &tool, &IDENTITY, &start, &end, 8)
+        .unwrap();
     assert_eq!(endpoints.material_at(cell), Some(Material::Certain));
     assert_eq!(coarse.material_at(cell), Some(Material::Possible));
     assert_eq!(fine.material_at(cell), Some(Material::Empty));
@@ -488,10 +579,15 @@ fn opposed_tool_axes_have_a_unique_joint_sweep() {
             side: Side::Head,
             direction: Vec3(0.0, 1.0, 0.0),
             pivot_mm: tip,
+            kind: RotaryKind::Bounded,
             travel_deg: Travel {
                 min: -360.0,
                 max: 360.0,
+                margin: 0.0,
             },
+            max_rate: None,
+            max_accel: None,
+            load: None,
         }],
     );
     let start = JointPose {
@@ -503,14 +599,16 @@ fn opposed_tool_axes_have_a_unique_joint_sweep() {
         rotary_deg: vec![180.0],
     };
     assert!(stock
-        .cut_at(&tool, machine.forward(&end, &tool).unwrap())
+        .cut_at(&tool, machine.forward(&end, &tool, &IDENTITY).unwrap())
         .is_ok());
-    assert!(stock.cut_sweep(&machine, &tool, &start, &end, 2).is_ok());
+    assert!(stock
+        .cut_sweep(&machine, &tool, &IDENTITY, &start, &end, 2)
+        .is_ok());
 
     let midpoint_blank = Stock::new(Vec3(0.4, 0.0, 0.0), Vec3(0.6, 0.1, 0.1), [1; 3]).unwrap();
     assert_eq!(
         midpoint_blank
-            .cut_sweep(&machine, &tool, &start, &end, 2)
+            .cut_sweep(&machine, &tool, &IDENTITY, &start, &end, 2)
             .unwrap()
             .material_at([0; 3]),
         Some(Material::Empty)
@@ -521,7 +619,7 @@ fn opposed_tool_axes_have_a_unique_joint_sweep() {
     };
     assert_eq!(
         midpoint_blank
-            .cut_sweep(&machine, &tool, &start, &full_turn, 4)
+            .cut_sweep(&machine, &tool, &IDENTITY, &start, &full_turn, 4)
             .unwrap()
             .material_at([0; 3]),
         Some(Material::Empty)
@@ -557,7 +655,7 @@ fn refuses_invalid_stock_and_motion() {
     ));
     assert_eq!(
         stock
-            .cut_sweep(&machine, &tool, &start, &start, 0)
+            .cut_sweep(&machine, &tool, &IDENTITY, &start, &start, 0)
             .unwrap_err(),
         StockError::SweepSteps
     );
@@ -566,7 +664,7 @@ fn refuses_invalid_stock_and_motion() {
         rotary_deg: vec![1.0],
     };
     assert!(matches!(
-        stock.cut_sweep(&machine, &tool, &start, &malformed, 4),
+        stock.cut_sweep(&machine, &tool, &IDENTITY, &start, &malformed, 4),
         Err(StockError::Kinematics(_))
     ));
 }

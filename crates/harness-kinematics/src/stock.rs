@@ -9,7 +9,8 @@ use thiserror::Error;
 use self::interval::{norm, Interval as I, Vector};
 use self::kinematic::JointMotion;
 use self::volume::GridVolume;
-use crate::{JointPose, Machine, SolveError, ToolAssembly, ToolError, ToolPose, Vec3};
+use crate::math::EPS;
+use crate::{JointPose, Machine, SolveError, ToolAssembly, ToolError, ToolPose, Vec3, WorkOffset};
 
 const MAX_CELLS: usize = 1 << 22;
 const MAX_SWEEP_STEPS: u32 = 1024;
@@ -64,7 +65,7 @@ impl CylinderExtent {
     }
 }
 
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Debug, Error, PartialEq)]
 pub enum StockError {
     #[error("stock requires finite, increasing bounds and a representable cell volume")]
     Bounds,
@@ -166,7 +167,7 @@ impl Stock {
         outer: CylinderExtent,
         divisions: [u32; 3],
     ) -> Result<Self, StockError> {
-        if !origin_mm.is_finite() || !axis.is_unit() {
+        if !origin_mm.is_finite() || !axis.is_finite() || (axis.norm() - 1.0).abs() > EPS {
             return Err(StockError::CylinderAxis);
         }
         if !inner.is_valid() || !outer.is_valid() || !outer.contains(inner) {
@@ -266,15 +267,13 @@ impl Stock {
         }
     }
 
-    /// Subtract only the cutter, at a single pose. The input stock is unchanged.
+    /// Subtract only the cutter, at a single part-frame tool control-point pose.
+    /// The input stock is unchanged.
     pub fn cut_at(&self, tool: &ToolAssembly, pose: ToolPose) -> Result<Self, StockError> {
         tool.place(pose.tip_mm, pose.axis)?;
         let mut next = self.clone();
         let cutter = Cutter::new(tool);
-        let placement = Placement {
-            tip: vector(pose.tip_mm),
-            axis: normalize(vector(pose.axis)),
-        };
+        let placement = Placement::from_control_point(vector(pose.tip_mm), vector(pose.axis), tool);
         next.subtract(&cutter, placement, placement, placement);
         Ok(next)
     }
@@ -282,13 +281,14 @@ impl Stock {
     /// Subtract a sweep with linear interpolation of all machine joints,
     /// including unwrapped rotary angles. Enclose the declared forward
     /// kinematics over each subspan and use its endpoint poses to witness
-    /// definite removals.
+    /// definite removals. The work offset locates the stock's part frame.
     ///
     /// This does not model tool-centre-point compensation or verify travel.
     pub fn cut_sweep(
         &self,
         machine: &Machine,
         tool: &ToolAssembly,
+        work_offset: &WorkOffset,
         start: &JointPose,
         end: &JointPose,
         subdivisions: u32,
@@ -296,11 +296,13 @@ impl Stock {
         if !(1..=MAX_SWEEP_STEPS).contains(&subdivisions) {
             return Err(StockError::SweepSteps);
         }
-        machine.forward(start, tool)?;
-        machine.forward(end, tool)?;
+        machine.forward(start, tool, work_offset)?;
+        machine.forward(end, tool, work_offset)?;
+        let frame = work_offset.frame().map_err(SolveError::from)?;
         let motion = JointMotion {
             machine,
             tool,
+            frame: &frame,
             start,
             end,
         };
@@ -371,6 +373,13 @@ struct Placement {
 }
 
 impl Placement {
+    fn from_control_point(control_point: Vector, axis: Vector, tool: &ToolAssembly) -> Self {
+        let axis = normalize(axis);
+        let offset = I::point(tool.control_point_offset_mm());
+        let tip = std::array::from_fn(|i| control_point[i] - axis[i] * offset);
+        Self { tip, axis }
+    }
+
     fn cutter_coordinates(self, cell: Vector) -> (I, I) {
         let d: Vector = std::array::from_fn(|i| cell[i] - self.tip[i]);
         let [a, b, c] = self.axis;
@@ -407,6 +416,7 @@ impl Frustum {
 
 struct Cutter {
     frusta: Vec<Frustum>,
+    cutting_length: f64,
     reach: f64,
     inward: I,
     outward: I,
@@ -431,6 +441,7 @@ impl Cutter {
             .fold(0.0, f64::max);
         Self {
             frusta,
+            cutting_length: tool.cutting_length_mm(),
             reach,
             inward,
             outward,
@@ -442,7 +453,7 @@ impl Cutter {
         self.frusta.iter().any(|f| {
             f.z0 < f.z1
                 && z.lo >= f.z0
-                && z.hi <= f.z1
+                && z.hi <= f.z1.min(self.cutting_length)
                 && r.hi <= (f.radius_over(z) - self.inward).lo.max(0.0)
         })
     }
@@ -450,9 +461,11 @@ impl Cutter {
     fn may_touch(&self, cell: Vector, span: Placement) -> bool {
         let (z, r) = span.cutter_coordinates(cell);
         self.frusta.iter().any(|f| {
-            z.hi >= f.z0
-                && z.lo <= f.z1
-                && r.lo <= (f.radius_over(z.clamp(f.z0, f.z1)) + self.outward).hi
+            let end = f.z1.min(self.cutting_length);
+            f.z0 <= end
+                && z.hi >= f.z0
+                && z.lo <= end
+                && r.lo <= (f.radius_over(z.clamp(f.z0, end)) + self.outward).hi
         })
     }
 }

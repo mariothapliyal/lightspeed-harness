@@ -216,15 +216,18 @@ impl ToolAssembly {
         self.settings
     }
 
-    pub(crate) fn control_gauge_mm(&self) -> f64 {
-        let z = match self.settings.control_point {
+    pub(crate) fn control_point_offset_mm(&self) -> f64 {
+        match self.settings.control_point {
             ControlPoint::Tip => 0.0,
             ControlPoint::OnAxis { z_mm } => z_mm,
-        };
+        }
+    }
+
+    pub(crate) fn control_gauge_mm(&self) -> f64 {
         self.settings
             .measured_gauge_mm
             .unwrap_or(self.gauge_length_mm)
-            - z
+            - self.control_point_offset_mm()
     }
 
     /// Cutter, shank, holder and spindle nose, in that order.
