@@ -448,3 +448,182 @@ fn tenants_cannot_see_each_others_requests() {
     assert!(!result.ok);
     assert!(hub.state(&other.tenant).unwrap().requirements.is_empty());
 }
+
+#[test]
+fn a_later_failed_cross_check_withdraws_an_earlier_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let cx = context("acme", "agent");
+    let part = PartId::parse("plate").unwrap();
+    ok(hub.execute(
+        &cx,
+        Command::CreatePart {
+            part: part.clone(),
+            name: "Plate".to_owned(),
+        },
+    ));
+    let step = add(&hub, &cx, fixture("plate_with_hole.step"), "model/step");
+    let stl = add(&hub, &cx, fixture("plate_with_hole.stl"), "model/stl");
+    // The mesh is declared in the wrong unit, so the methods disagree.
+    let revision = digest(
+        &ok(hub.execute(
+            &cx,
+            Command::CreateRevision {
+                part,
+                parent: None,
+                artifacts: BTreeMap::from([
+                    ("geometry".to_owned(), step),
+                    ("mesh".to_owned(), stl),
+                ]),
+                material: None,
+                quantity: None,
+                units: BTreeMap::from([("mesh".to_owned(), LengthUnit::Inch)]),
+            },
+        )),
+        "revision",
+    );
+    let inspect = |cross_check: Option<&str>| {
+        ok(hub.execute(
+            &cx,
+            Command::InspectGeometry {
+                revision: revision.clone(),
+                role: "geometry".to_owned(),
+                cross_check: cross_check.map(str::to_owned),
+            },
+        ))
+    };
+    assert_eq!(inspect(None).metadata["passed"], Value::Bool(true));
+    ok(hub.execute(
+        &cx,
+        Command::CheckRequirements {
+            revision: revision.clone(),
+        },
+    ));
+    assert_eq!(inspect(Some("mesh")).metadata["passed"], Value::Bool(false));
+    assert!(
+        !hub.execute(
+            &cx,
+            Command::CheckRequirements {
+                revision: revision.clone()
+            }
+        )
+        .ok
+    );
+    // A file is not a cross-check of itself.
+    let itself = hub.execute(
+        &cx,
+        Command::InspectGeometry {
+            revision,
+            role: "geometry".to_owned(),
+            cross_check: Some("geometry".to_owned()),
+        },
+    );
+    assert!(!itself.ok);
+    assert!(itself.summary.contains("same file"), "{}", itself.summary);
+}
+
+#[test]
+fn two_files_read_by_one_method_are_not_a_cross_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let cx = context("acme", "agent");
+    let part = PartId::parse("plate").unwrap();
+    ok(hub.execute(
+        &cx,
+        Command::CreatePart {
+            part: part.clone(),
+            name: "Plate".to_owned(),
+        },
+    ));
+    let step = fixture("plate_with_hole.step");
+    let mut copy = step.clone();
+    copy.extend_from_slice(b"\n");
+    let first = add(&hub, &cx, step, "model/step");
+    let second = add(&hub, &cx, copy, "model/step");
+    let revision = digest(
+        &ok(hub.execute(
+            &cx,
+            Command::CreateRevision {
+                part,
+                parent: None,
+                artifacts: BTreeMap::from([
+                    ("geometry".to_owned(), first),
+                    ("copy".to_owned(), second),
+                ]),
+                material: None,
+                quantity: None,
+                units: BTreeMap::new(),
+            },
+        )),
+        "revision",
+    );
+    let result = ok(hub.execute(
+        &cx,
+        Command::InspectGeometry {
+            revision,
+            role: "geometry".to_owned(),
+            cross_check: Some("copy".to_owned()),
+        },
+    ));
+    assert_eq!(result.metadata["passed"], Value::Bool(false));
+    assert!(
+        result
+            .findings
+            .iter()
+            .any(|f| f.contains("not independent")),
+        "{:?}",
+        result.findings
+    );
+}
+
+#[test]
+fn a_confirmed_requirement_can_later_be_tied_to_a_feature_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let cx = context("acme", "mario");
+    let (part, revision, request) = setup(&hub, &cx);
+    ok(hub.execute(
+        &cx,
+        Command::ReadIntake {
+            part,
+            artifact: request,
+        },
+    ));
+    let inspected = ok(hub.execute(
+        &cx,
+        Command::InspectGeometry {
+            revision,
+            role: "geometry".to_owned(),
+            cross_check: Some("mesh".to_owned()),
+        },
+    ));
+    let hole = inspected.metadata["features"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let state = hub.state(&cx.tenant).unwrap();
+    let (bore, _) = state
+        .requirements
+        .iter()
+        .find(|(_, r)| matches!(r.content.requirement, RequirementKind::Dimension { .. }))
+        .unwrap();
+    let confirm = |feature: Option<&str>| {
+        hub.execute(
+            &cx,
+            Command::ConfirmRequirement {
+                requirement: bore.clone(),
+                feature: feature.map(str::to_owned),
+            },
+        )
+    };
+    ok(confirm(None));
+    assert!(!confirm(None).ok);
+    ok(confirm(Some(&hole)));
+    assert!(!confirm(Some(&hole)).ok);
+    assert_eq!(
+        hub.state(&cx.tenant).unwrap().requirements[bore]
+            .feature
+            .as_deref(),
+        Some(hole.as_str())
+    );
+}

@@ -29,6 +29,14 @@ PARTS = {
     .faces(">Z")
     .workplane()
     .hole(10, 15),
+    "two_blind_holes": cq.Workplane("XY")
+    .box(50, 50, 30)
+    .faces(">Z")
+    .workplane()
+    .hole(10, 10)
+    .faces("<Z")
+    .workplane()
+    .hole(10, 10),
 }
 
 

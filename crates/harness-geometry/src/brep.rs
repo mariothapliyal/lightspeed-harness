@@ -111,6 +111,23 @@ pub fn read(bytes: &[u8], declared: Option<LengthUnit>) -> Result<Model> {
         .map(|(id, _)| *id)
         .collect();
     ids.sort_unstable();
+    let unread = [
+        "BREP_WITH_VOIDS",
+        "SHELL_BASED_SURFACE_MODEL",
+        "FACETED_BREP",
+    ]
+    .into_iter()
+    .find(|name| {
+        entities
+            .values()
+            .any(|entity| entity.record(name).is_some())
+    });
+    if let (Some(name), false) = (unread, ids.is_empty()) {
+        return Err(Error::invalid(
+            "STEP file",
+            format!("it also holds a {name}, which is not read yet, so measuring the rest would leave part of the model out"),
+        ));
+    }
     if ids.is_empty() {
         let other = [
             "BREP_WITH_VOIDS",
@@ -141,9 +158,23 @@ pub fn read(bytes: &[u8], declared: Option<LengthUnit>) -> Result<Model> {
 }
 
 fn length_unit(entities: &Entities) -> Result<LengthUnit> {
+    // A unit defined by conversion names its basis unit; that basis is not
+    // a unit of the model.
+    let bases: std::collections::HashSet<u64> = entities
+        .values()
+        .filter_map(|entity| match entity.record("CONVERSION_BASED_UNIT")? {
+            [_, Value::Ref(measure), ..] => {
+                match entities.get(measure)?.records.first()?.1.as_slice() {
+                    [_, Value::Ref(basis), ..] => Some(*basis),
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+        .collect();
     let mut units = Vec::new();
-    for entity in entities.values() {
-        if entity.record("LENGTH_UNIT").is_none() {
+    for (id, entity) in entities {
+        if bases.contains(id) || entity.record("LENGTH_UNIT").is_none() {
             continue;
         }
         let unit = if let Some(args) = entity.record("SI_UNIT") {
@@ -705,7 +736,7 @@ fn features(model: &Model) -> Vec<Feature> {
                 FeatureKind::Boss => "boss",
             };
             let key = format!(
-                "{name}|{}|{},{},{}|{},{},{}",
+                "{name}|{}|{},{},{}|{},{},{}|{},{}",
                 tidy(2.0 * c.radius),
                 tidy(c.point[0]),
                 tidy(c.point[1]),
@@ -713,6 +744,8 @@ fn features(model: &Model) -> Vec<Feature> {
                 tidy(c.direction[0]),
                 tidy(c.direction[1]),
                 tidy(c.direction[2]),
+                tidy(c.low),
+                tidy(c.high),
             );
             let digest = Digest::of(key.as_bytes());
             Feature {

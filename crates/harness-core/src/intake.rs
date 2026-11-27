@@ -62,7 +62,8 @@ enum Reading {
 
 fn read_line(line: &str) -> Reading {
     let bare = line.trim_start_matches(['-', '*', '•']).trim();
-    let lower = bare.to_lowercase();
+    // ASCII lowercasing keeps byte offsets the same as in `bare`.
+    let lower = bare.to_ascii_lowercase();
     if let Some(spec) = after_keyword(bare, &lower, &["material"]) {
         return if spec.is_empty() {
             Reading::Question(format!(
@@ -205,6 +206,12 @@ fn dimension(line: &str, bare: &str) -> Reading {
         });
     };
     let tolerance_unit = unit_prefix(rest.trim_start());
+    if tolerance_unit.is_none() && !unit_word(rest).is_empty() {
+        return Reading::Question(format!(
+            "{line:?} gives its tolerance in {:?}, which is not um, mm, cm, m, in or ft. Which unit is meant?",
+            unit_word(rest)
+        ));
+    }
     let unit = match (nominal_unit, tolerance_unit) {
         (Some(a), Some(b)) if a != b => {
             return Reading::Question(format!("{line:?} mixes units {a} and {b}. Which is meant?"))
@@ -245,13 +252,15 @@ fn number_prefix(text: &str) -> (Option<f64>, &str) {
     )
 }
 
-fn unit_prefix(text: &str) -> Option<LengthUnit> {
-    let word: String = text
-        .trim_start()
+fn unit_word(text: &str) -> String {
+    text.trim_start()
         .chars()
         .take_while(|c| c.is_alphabetic() || *c == 'µ' || *c == '"')
-        .collect();
-    LengthUnit::parse(&word).ok()
+        .collect()
+}
+
+fn unit_prefix(text: &str) -> Option<LengthUnit> {
+    LengthUnit::parse(&unit_word(text)).ok()
 }
 
 fn skip_unit(text: &str) -> &str {
@@ -347,14 +356,30 @@ mod tests {
 
     #[test]
     fn unclear_lines_become_questions_not_guesses() {
-        let got = kinds("Thickness 10 ± 0.1\nWidth 60 mm\nRa 0.8\nOverall 12 mm ± 0.1 in\n");
-        assert_eq!(got.len(), 4);
-        for (entry, expected) in
-            got.iter()
-                .zip(["no unit", "no tolerance", "no unit", "mixes units"])
-        {
+        let got = kinds(
+            "Thickness 10 ± 0.1\nWidth 60 mm\nRa 0.8\nOverall 12 mm ± 0.1 in\nBore 20 mm ± 1 mil\n",
+        );
+        assert_eq!(got.len(), 5);
+        for (entry, expected) in got.iter().zip([
+            "no unit",
+            "no tolerance",
+            "no unit",
+            "mixes units",
+            "\"mil\"",
+        ]) {
             let question = entry.as_ref().expect_err("should be a question");
             assert!(question.contains(expected), "{question}");
         }
+    }
+
+    #[test]
+    fn non_ascii_text_keeps_its_byte_offsets() {
+        let got = kinds("Ä°TEM İ Ra\u{a0}1.6 um\n");
+        assert_eq!(
+            got,
+            vec![Ok(RequirementKind::SurfaceFinish {
+                ra_max: mm("1.6 um")
+            })]
+        );
     }
 }

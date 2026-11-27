@@ -66,6 +66,18 @@ fn parts() -> Vec<Expected> {
             max: [25.0, 25.0, 15.0],
             features: &[(FeatureKind::Hole, 10.0, 15.0, Some(false))],
         },
+        Expected {
+            name: "two_blind_holes",
+            // Two holes on one axis, drilled 10 deep from each face.
+            volume: 50.0 * 50.0 * 30.0 - 2.0 * PI * 5.0 * 5.0 * 10.0,
+            area: 2.0 * 50.0 * 50.0 + 4.0 * 50.0 * 30.0 + 2.0 * (2.0 * PI * 5.0 * 10.0),
+            min: [-25.0, -25.0, -15.0],
+            max: [25.0, 25.0, 15.0],
+            features: &[
+                (FeatureKind::Hole, 10.0, 10.0, Some(false)),
+                (FeatureKind::Hole, 10.0, 10.0, Some(false)),
+            ],
+        },
     ]
 }
 
@@ -192,6 +204,8 @@ fn feature_identifiers_are_stable_and_distinct() {
     assert!(first[0].id.starts_with("hole-"));
     let other = inspect("blind_hole.step", "model/step", None).features;
     assert_ne!(first[0].id, other[0].id);
+    let coaxial = inspect("two_blind_holes.step", "model/step", None).features;
+    assert_ne!(coaxial[0].id, coaxial[1].id);
 }
 
 #[test]
@@ -217,10 +231,19 @@ fn units_are_explicit_at_the_boundary() {
         .unwrap();
     assert!(close(inches.volume_mm3, 24000.0 * 25.4f64.powi(3), 1e-6));
     // A STEP file whose unit is inches is scaled to millimetres.
-    let text = String::from_utf8(step).unwrap().replace(
-        "( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) )",
-        "( CONVERSION_BASED_UNIT('INCH',#900) LENGTH_UNIT() NAMED_UNIT(*) )",
-    );
+    // As exporters write it: the inch is defined as 25.4 of an SI millimetre.
+    let text = String::from_utf8(step)
+        .unwrap()
+        .replace(
+            "( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) )",
+            "( CONVERSION_BASED_UNIT('INCH',#900) LENGTH_UNIT() NAMED_UNIT(*) )",
+        )
+        .replacen(
+            "ENDSEC;\nEND-ISO",
+            "#900=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#901);\n#901=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\nENDSEC;\nEND-ISO",
+            1,
+        );
+    assert!(text.contains("#901="));
     let report = LocalGeometryWorker
         .inspect(&GeometryInput {
             media_type: "model/step",
@@ -235,8 +258,8 @@ fn units_are_explicit_at_the_boundary() {
         1e-9
     ));
     // A STEP file that does not state its unit is refused.
-    let text = text.replace(
-        "CONVERSION_BASED_UNIT('INCH',#900) LENGTH_UNIT()",
+    let text = String::from_utf8(fixture("block.step")).unwrap().replace(
+        "( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) )",
         "NAMED_UNIT2()",
     );
     assert!(LocalGeometryWorker
@@ -270,6 +293,21 @@ fn a_shell_with_a_missing_face_is_invalid() {
         "{:?}",
         report.findings
     );
+}
+
+#[test]
+fn a_body_that_is_not_read_is_refused_not_left_out() {
+    let text = String::from_utf8(fixture("block.step")).unwrap().replacen(
+        "ENDSEC;\nEND-ISO",
+        "#990=BREP_WITH_VOIDS('',#991,());\nENDSEC;\nEND-ISO",
+        1,
+    );
+    let refused = LocalGeometryWorker.inspect(&GeometryInput {
+        media_type: "model/step",
+        bytes: text.as_bytes(),
+        declared_unit: None,
+    });
+    assert!(refused.is_err());
 }
 
 #[test]

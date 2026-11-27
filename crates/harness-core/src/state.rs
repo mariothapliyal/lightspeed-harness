@@ -129,7 +129,8 @@ impl TenantState {
                     .requirements
                     .get(requirement)
                     .ok_or_else(|| Error::not_found("requirement", requirement))?;
-                if record.confirmed_by.is_some() {
+                if record.confirmed_by.is_some() && (record.feature.is_some() || feature.is_none())
+                {
                     return Err(Error::invalid(
                         "requirement",
                         format!("{requirement} is already confirmed"),

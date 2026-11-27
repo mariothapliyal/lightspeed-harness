@@ -615,7 +615,19 @@ impl Hub {
         let second = match &cross_check {
             Some(second_role) => {
                 let (second_input, second) = inspect(second_role)?;
+                if inputs.contains(&second_input) {
+                    return Err(Error::invalid(
+                        "cross_check",
+                        format!("{second_role} is the same file as {role}; name a different file of the same part"),
+                    ));
+                }
                 inputs.push(second_input);
+                if second.method == primary.method {
+                    differences.push(format!(
+                        "both files were measured by {}, so the check is not independent",
+                        primary.method
+                    ));
+                }
                 findings.extend(
                     second
                         .findings
@@ -624,7 +636,11 @@ impl Hub {
                 );
                 match (&primary.measurements, &second.measurements) {
                     (Some(a), Some(b)) => {
-                        differences = a.compare(b, CROSS_CHECK_RELATIVE, CROSS_CHECK_ABSOLUTE_MM);
+                        differences.extend(a.compare(
+                            b,
+                            CROSS_CHECK_RELATIVE,
+                            CROSS_CHECK_ABSOLUTE_MM,
+                        ));
                     }
                     _ => differences.push("one of the two methods gave no measurements".to_owned()),
                 }
@@ -711,12 +727,13 @@ impl Hub {
             .get(&revision)
             .ok_or_else(|| Error::not_found("revision", &revision))?;
         let inspection = state
-            .latest_evidence(|e| e.revision == revision && e.check == INSPECT_CHECK && e.passed)
+            .latest_evidence(|e| e.revision == revision && e.check == INSPECT_CHECK)
+            .filter(|e| e.passed)
             .ok_or_else(|| {
                 Error::invalid(
                     "revision",
                     format!(
-                        "{revision} has no passing geometry inspection; run inspect_geometry first"
+                        "the latest geometry inspection of {revision} did not pass, or there is none; run inspect_geometry first"
                     ),
                 )
             })?;
