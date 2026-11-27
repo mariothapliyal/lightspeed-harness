@@ -4,21 +4,32 @@ use thiserror::Error;
 pub enum CuttingError {
     #[error("{0} must be finite and greater than zero")]
     NotPositive(&'static str),
+    #[error("{0} must be between 1e-9 and 1e9")]
+    OutOfRange(&'static str),
     #[error("flute count must be at least 1")]
     NoFlutes,
     #[error("radial engagement cannot exceed the tool diameter")]
     RadialExceedsDiameter,
+    #[error("Kienzle exponent must be at least 0 and below 1")]
+    KienzleExponent,
     #[error("a tool needs at least one section")]
     NoSections,
     #[error("{0} is too large to represent")]
     Overflow(&'static str),
 }
 
+/// Every input must lie in this range, in its own unit. Inside it no
+/// intermediate product can overflow to infinity or underflow to zero.
+pub const MIN_INPUT: f64 = 1e-9;
+pub const MAX_INPUT: f64 = 1e9;
+
 pub(crate) fn positive(name: &'static str, value: f64) -> Result<f64, CuttingError> {
-    if value.is_finite() && value > 0.0 {
-        Ok(value)
-    } else {
+    if !value.is_finite() || value <= 0.0 {
         Err(CuttingError::NotPositive(name))
+    } else if !(MIN_INPUT..=MAX_INPUT).contains(&value) {
+        Err(CuttingError::OutOfRange(name))
+    } else {
+        Ok(value)
     }
 }
 
@@ -30,6 +41,8 @@ pub(crate) fn flute_count(flutes: u32) -> Result<f64, CuttingError> {
     }
 }
 
+/// Guards a result. With inputs held to the input range this only trips on
+/// a very long section list.
 pub(crate) fn finite(name: &'static str, value: f64) -> Result<f64, CuttingError> {
     if value.is_finite() {
         Ok(value)
