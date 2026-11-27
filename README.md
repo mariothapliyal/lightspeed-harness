@@ -4,7 +4,7 @@ The engineering-agent harness for Lightspeed OS, by Lightspeed Metal Limited (Au
 
 It lets AI agents design, check, quote, plan and release machined parts, with every result tied to evidence. It includes its own machining engine for 3-axis, 4-axis, 3+2 and simultaneous 5-axis work. It serves Lightspeed's own component R&D and customers' agents on the same contracts, and it does not depend on any one AI model, CAD or CAM engine, or machine.
 
-**Status: design phase.** This repository currently holds the research and the design. No harness code exists yet, and nothing here has run on a real machine.
+**Status: phase 0 of the [roadmap](docs/13-roadmap.md) is built.** The foundations exist and are tested: the artifact store, revision graph, event log and command router. Everything after that (geometry, CAM, machines, agents) is design only, and nothing here has run on a real machine.
 
 ## Why it exists
 
@@ -65,14 +65,41 @@ The design rests on a review of 18 public code bases read at pinned commits, the
 | The reviewed sources say what the reviews report, at the stated commits | Any behaviour of a closed product |
 | camlib's Rust test suite passes (513 passed, 5 ignored) | Any vendor benchmark figure |
 | The quoting engine's test suite passes (340 tests) | Anything on a real machine, controller or live model |
+| Phase 0 behaves as its 21 tests state: hashes, replay from the log, refusals, tenant separation, damage detection | Phase 0 under concurrent writers, power loss or large files |
+
+## What is built
+
+| Piece | What it does |
+|---|---|
+| Artifact store | Keeps each file once, under the SHA-256 of its bytes, and re-checks the hash on every read |
+| Event log | Append-only log per tenant; each entry names the hash of the one before, so edits, removals and a shortened log are detected |
+| Revision graph | A revision's identifier is the hash of its contents; each new revision names its parent |
+| Hub | The only way to change anything: checks a command, logs it, then applies it. A refused command changes nothing and says how to recover |
+| `lsh` | Command-line client for the hub |
+
+The code is Rust, in `crates/harness-core` and `crates/harness-cli`.
+
+```sh
+cargo build
+export LSH_ROOT=./data LSH_TENANT=acme LSH_ACTOR=mario
+target/debug/lsh create-part bracket "Bracket"
+target/debug/lsh add-artifact bracket.step --media-type model/step
+target/debug/lsh create-revision bracket --artifact geometry=<digest> --quantity 10
+target/debug/lsh verify
+```
+
+Known limits of phase 0: one process writes to a data directory at a time, there is no login or permission check yet, and storage is plain files.
 
 ## Repository checks
 
 ```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
 python3 scripts/check_docs.py
 ```
 
-Checks that every document has frontmatter and that every relative link resolves. It runs on each pull request.
+All four run on each pull request. The docs check confirms that every document has frontmatter and that every relative link resolves.
 
 ## Licence
 

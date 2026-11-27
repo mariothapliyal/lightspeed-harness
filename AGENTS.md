@@ -1,6 +1,6 @@
 # Guide for AI agents
 
-This repository is the Lightspeed engineering-agent harness: a standalone product of Lightspeed Metal Limited. It is in the design phase.
+This repository is the Lightspeed engineering-agent harness: a standalone product of Lightspeed Metal Limited. Phase 0 (foundations) is built in `crates/`; later phases are design only.
 
 ## Rules
 
@@ -10,4 +10,7 @@ This repository is the Lightspeed engineering-agent harness: a standalone produc
 - The harness is customer-agnostic, from hobbyists to industry professionals. Do not design for, or name, a guessed customer segment.
 - Any costing shows all costs, ex GST first with incl GST alongside.
 - Every document under `docs/` starts with YAML frontmatter: `title`, `status`, `last_updated_utc`.
-- Changes land through pull requests. Run `python3 scripts/check_docs.py` before pushing.
+- Production Rust code never panics: no `unwrap`, `expect`, `panic` or `unsafe` outside tests. Clippy enforces this.
+- Nothing is edited in place and every record has a tenant. State changes only by appending an event through the hub.
+- Tests come with the change and fail without it.
+- Changes land through pull requests. Before pushing, run `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` and `python3 scripts/check_docs.py`.

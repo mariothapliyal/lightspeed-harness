@@ -14,6 +14,8 @@ Its place in Lightspeed OS is fixed: **the harness runs first, the job is costed
 
 ## Phases
 
+Phase 0 is built and tested in `crates/harness-core`. The later phases are not started.
+
 | Phase | Build | Exit proof |
 |---|---|---|
 | **0. Foundations** | Artifact store, revision graph, event log, command router with the standard result shape, tenant field on every record | A file goes in, gets a hash and revision, and every action on it is replayable from the log |
