@@ -417,3 +417,65 @@ fn hubs_writing_at_once_keep_every_commit_and_one_creation_per_part() {
     assert_eq!(state.parts.len(), 10);
     assert_eq!(state.seq, 10);
 }
+
+#[test]
+fn a_tenant_waiting_on_its_lock_does_not_stall_other_tenants() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let (busy, free) = (context("acme"), context("other"));
+    assert!(create_part(&hub, &busy, "seed").ok);
+    assert!(create_part(&hub, &free, "seed").ok);
+    let held = fs::File::options()
+        .write(true)
+        .open(dir.path().join("acme").join("events.lock"))
+        .unwrap();
+    held.lock().unwrap();
+    std::thread::scope(|scope| {
+        let stalled = scope.spawn(|| create_part(&hub, &busy, "waiting"));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(!stalled.is_finished());
+        let other = scope.spawn(|| {
+            let created = create_part(&hub, &free, "free").ok;
+            let parts = hub.state(&free.tenant).unwrap().parts.len();
+            (created, parts, hub.verify(&free.tenant).unwrap().seq)
+        });
+        let start = std::time::Instant::now();
+        while !other.is_finished() && start.elapsed() < std::time::Duration::from_secs(5) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let finished = other.is_finished();
+        held.unlock().unwrap();
+        assert!(finished, "another tenant waited on acme's lock");
+        assert_eq!(other.join().unwrap(), (true, 2, 2));
+        assert!(stalled.join().unwrap().ok);
+    });
+    assert_eq!(hub.verify(&busy.tenant).unwrap().seq, 2);
+}
+
+#[test]
+fn threads_sharing_one_hub_keep_every_commit_and_one_creation_per_part() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let ctx = context("acme");
+    assert!(create_part(&hub, &ctx, "seed").ok);
+    let results: Vec<(bool, bool)> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..8)
+            .map(|index| {
+                let (hub, ctx) = (&hub, &ctx);
+                scope.spawn(move || {
+                    let same = create_part(hub, ctx, "target").ok;
+                    let own = create_part(hub, ctx, &format!("own{index}")).ok;
+                    (same, own)
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect()
+    });
+    assert_eq!(results.iter().filter(|(same, _)| *same).count(), 1);
+    assert!(results.iter().all(|(_, own)| *own));
+    let state = hub.verify(&ctx.tenant).unwrap();
+    assert_eq!((state.parts.len(), state.seq), (10, 10));
+}

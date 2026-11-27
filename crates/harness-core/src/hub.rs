@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -181,7 +181,8 @@ pub struct Hub {
     log: FsEventLog,
     clock: Box<dyn Clock>,
     geometry: Option<Box<dyn GeometryWorker>>,
-    states: Mutex<HashMap<TenantId, TenantState>>,
+    /// Each tenant's cached state behind its own lock, so a stalled tenant holds up no other.
+    states: Mutex<HashMap<TenantId, Arc<Mutex<Option<TenantState>>>>>,
 }
 
 impl Hub {
@@ -217,8 +218,9 @@ impl Hub {
 
     /// The tenant's current state.
     pub fn state(&self, tenant: &TenantId) -> Result<TenantState> {
-        let mut states = self.lock()?;
-        Ok(self.loaded(&mut states, tenant)?.clone())
+        let slot = self.slot(tenant)?;
+        let mut cached = Self::lock(&slot)?;
+        Ok(self.loaded(&mut cached, tenant)?.clone())
     }
 
     /// Reads a stored artifact that this tenant has recorded.
@@ -232,7 +234,8 @@ impl Hub {
     /// Rebuilds the tenant's state from the log on disk and checks that every
     /// recorded artifact is present and undamaged. Returns the rebuilt state.
     pub fn verify(&self, tenant: &TenantId) -> Result<TenantState> {
-        let mut states = self.lock()?;
+        let slot = self.slot(tenant)?;
+        let mut cached = Self::lock(&slot)?;
         let rebuilt = TenantState::replay(&self.log.read(tenant)?)?;
         for (digest, info) in &rebuilt.artifacts {
             let size = self.artifacts.verify(tenant, digest)?;
@@ -243,39 +246,44 @@ impl Hub {
                 ));
             }
         }
-        states.insert(tenant.clone(), rebuilt.clone());
+        *cached = Some(rebuilt.clone());
         Ok(rebuilt)
     }
 
-    fn lock(&self) -> Result<std::sync::MutexGuard<'_, HashMap<TenantId, TenantState>>> {
-        self.states
+    fn lock<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>> {
+        mutex
             .lock()
             .map_err(|_| Error::invalid("hub", "an earlier command failed part-way; reopen it"))
     }
 
+    /// The tenant's cache slot. The hub-wide map is held only to find it.
+    fn slot(&self, tenant: &TenantId) -> Result<Arc<Mutex<Option<TenantState>>>> {
+        let mut states = Self::lock(&self.states)?;
+        Ok(Arc::clone(states.entry(tenant.clone()).or_default()))
+    }
+
     fn loaded<'a>(
         &self,
-        states: &'a mut HashMap<TenantId, TenantState>,
+        cached: &'a mut Option<TenantState>,
         tenant: &TenantId,
     ) -> Result<&'a mut TenantState> {
         // Another process may have committed since this state was read.
         let committed = self.log.committed_seq(tenant).unwrap_or(0);
-        if states
-            .get(tenant)
-            .is_none_or(|state| state.seq != committed)
-        {
-            let state = TenantState::replay(&self.log.read(tenant)?)?;
-            states.insert(tenant.clone(), state);
+        if cached.as_ref().is_none_or(|state| state.seq != committed) {
+            *cached = Some(TenantState::replay(&self.log.read(tenant)?)?);
         }
-        states
-            .get_mut(tenant)
+        cached
+            .as_mut()
             .ok_or_else(|| Error::not_found("tenant", tenant))
     }
 
     fn run(&self, context: &Context, command: Command) -> Result<ToolResult> {
-        let mut states = self.lock()?;
+        // The tenant's file lock comes first and is held through commit; only this
+        // tenant's cache is locked after it, so other tenants never wait on it.
         let writer = self.log.lock_tenant(&context.tenant)?;
-        let state = self.loaded(&mut states, &context.tenant)?;
+        let slot = self.slot(&context.tenant)?;
+        let mut cached = Self::lock(&slot)?;
+        let state = self.loaded(&mut cached, &context.tenant)?;
         let base_seq = state.seq;
         let plan = self.plan(context, state, command)?;
         if plan.kinds.is_empty() {
@@ -315,7 +323,7 @@ impl Hub {
             Ok(events) => events,
             Err(error) => {
                 // The entries may or may not be on disk, so reload before the next command.
-                states.remove(&context.tenant);
+                *cached = None;
                 return Err(error);
             }
         };
