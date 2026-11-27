@@ -132,6 +132,26 @@ fn long(
     kind: &mut Option<MetricKind>,
 ) -> Result<Vec<Metric>, ReadError> {
     let (name_at, value_at, unit_at) = columns;
+    for names in [
+        &["name", "metric"][..],
+        &["value"],
+        &["unit"],
+        &["sample"],
+        &["kind"],
+    ] {
+        let matching: Vec<&str> = header
+            .fields
+            .iter()
+            .filter(|field| names.iter().any(|name| field.eq_ignore_ascii_case(name)))
+            .map(String::as_str)
+            .collect();
+        if matching.len() > 1 {
+            return Err(error(
+                header.line,
+                format!("more than one {} column: {}", names[0], matching.join(", ")),
+            ));
+        }
+    }
     let sample_at = column(&header.fields, &["sample"]);
     let kind_at = column(&header.fields, &["kind"]);
     let mut metrics = Vec::new();

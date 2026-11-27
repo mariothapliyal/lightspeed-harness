@@ -465,3 +465,26 @@ fn repeated_json_keys_are_refused() {
         }
     }
 }
+
+#[test]
+fn repeated_long_form_columns_are_refused() {
+    for header in [
+        "name,value,value,unit",
+        "name,value,unit,Unit",
+        "name,metric,value,unit",
+        "name,value,unit,kind,kind",
+        "name,value,unit,sample,sample",
+    ] {
+        let width = header.split(',').count();
+        let row = ["a", "1", "mm", "mm", "mm"][..width].join(",");
+        assert!(
+            matches!(
+                csv(&format!("{header}\n{row}\n")),
+                Err(ReadError::Csv { line: 1, .. })
+            ),
+            "{header} was accepted"
+        );
+    }
+    // Columns the reader ignores may repeat.
+    assert!(csv("name,value,unit,note,note\na,1,mm,x,y\n").is_ok());
+}
