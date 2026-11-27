@@ -255,7 +255,12 @@ impl Hub {
         states: &'a mut HashMap<TenantId, TenantState>,
         tenant: &TenantId,
     ) -> Result<&'a mut TenantState> {
-        if !states.contains_key(tenant) {
+        // Another process may have committed since this state was read.
+        let committed = self.log.committed_seq(tenant).unwrap_or(0);
+        if states
+            .get(tenant)
+            .is_none_or(|state| state.seq != committed)
+        {
             let state = TenantState::replay(&self.log.read(tenant)?)?;
             states.insert(tenant.clone(), state);
         }
@@ -266,7 +271,9 @@ impl Hub {
 
     fn run(&self, context: &Context, command: Command) -> Result<ToolResult> {
         let mut states = self.lock()?;
+        let _writer = self.log.lock_tenant(&context.tenant)?;
         let state = self.loaded(&mut states, &context.tenant)?;
+        let base_seq = state.seq;
         let plan = self.plan(context, state, command)?;
         if plan.kinds.is_empty() {
             return Ok(plan.result);
@@ -295,6 +302,7 @@ impl Hub {
             &context.tenant,
             &context.actor,
             self.clock.now_ms(),
+            Some(base_seq),
             plan.kinds,
         );
         let events = match appended {

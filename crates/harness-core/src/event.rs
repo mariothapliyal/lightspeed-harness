@@ -101,6 +101,8 @@ pub struct FsEventLog {
     max_line_bytes: usize,
     max_log_bytes: u64,
     heads: Mutex<HashMap<TenantId, (Head, u64)>>,
+    #[cfg(test)]
+    fail_dir_sync: std::sync::atomic::AtomicBool,
 }
 
 impl FsEventLog {
@@ -118,6 +120,8 @@ impl FsEventLog {
             max_line_bytes,
             max_log_bytes,
             heads: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            fail_dir_sync: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -129,18 +133,51 @@ impl FsEventLog {
         self.root.join(tenant.as_str()).join("events.head")
     }
 
+    /// Takes the tenant's cross-process write lock, held until the returned file is dropped.
+    /// Commands hold it from reading the state they are checked against until their
+    /// entries are committed, so two processes never plan against the same history.
+    pub fn lock_tenant(&self, tenant: &TenantId) -> Result<fs::File> {
+        let dir = self.root.join(tenant.as_str());
+        fs::create_dir_all(&dir)?;
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join("events.lock"))?;
+        file.lock()?;
+        Ok(file)
+    }
+
     fn write_head(&self, tenant: &TenantId, head: &Head) -> Result<()> {
+        self.publish_head(tenant, head)?;
+        self.sync_dir(tenant)?;
+        Ok(())
+    }
+
+    /// Replaces the head record. Once this returns, the entries it names are committed.
+    fn publish_head(&self, tenant: &TenantId, head: &Head) -> Result<()> {
         let path = self.head_path(tenant);
         let temp = path.with_extension("head.tmp");
         let mut file = fs::File::create(&temp)?;
         file.write_all(&serde_json::to_vec(head)?)?;
         file.sync_all()?;
         fs::rename(&temp, &path)?;
-        // The rename is only durable once the directory that holds it is synced.
-        #[cfg(unix)]
-        if let Some(parent) = path.parent() {
-            fs::File::open(parent)?.sync_all()?;
+        Ok(())
+    }
+
+    /// Makes the head's rename durable by syncing the directory that holds it.
+    fn sync_dir(&self, tenant: &TenantId) -> std::io::Result<()> {
+        #[cfg(test)]
+        if self
+            .fail_dir_sync
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(std::io::Error::other("injected directory sync failure"));
         }
+        #[cfg(unix)]
+        fs::File::open(self.root.join(tenant.as_str()))?.sync_all()?;
+        #[cfg(not(unix))]
+        let _ = tenant;
         Ok(())
     }
 
@@ -195,7 +232,8 @@ impl FsEventLog {
     }
 
     /// The sequence number the head record commits, if there is a readable one.
-    fn committed_seq(&self, tenant: &TenantId) -> Option<u64> {
+    /// The newest committed entry's number, if the head record can be read.
+    pub fn committed_seq(&self, tenant: &TenantId) -> Option<u64> {
         let file = fs::File::open(self.head_path(tenant)).ok()?;
         let mut bytes = Vec::new();
         file.take(MAX_HEAD_BYTES).read_to_end(&mut bytes).ok()?;
@@ -285,17 +323,20 @@ impl FsEventLog {
         at_ms: u64,
         kind: EventKind,
     ) -> Result<Event> {
-        self.append_all(tenant, actor, at_ms, vec![kind])?
+        self.append_all(tenant, actor, at_ms, None, vec![kind])?
             .pop()
             .ok_or_else(|| Error::invalid("event", "nothing was appended"))
     }
 
     /// Appends events together: all of them reach the disk, or none do.
+    /// With `base_seq`, refuses unless the newest committed entry is still that one,
+    /// since the events were checked against the history up to it.
     pub fn append_all(
         &self,
         tenant: &TenantId,
         actor: &ActorId,
         at_ms: u64,
+        base_seq: Option<u64>,
         kinds: Vec<EventKind>,
     ) -> Result<Vec<Event>> {
         let mut heads = self
@@ -318,18 +359,16 @@ impl FsEventLog {
                         digest: Digest::zero(),
                     },
                 };
-                // The events were checked against what this writer last saw, so
-                // another writer's commits since then make them unsafe to add.
-                if cached.is_some_and(|(seen, _)| seen.digest != head.digest) {
-                    heads.remove(tenant);
-                    return Err(Error::invalid(
-                        "event log",
-                        "another writer changed it since it was last read; read it again and retry",
-                    ));
-                }
                 (head, len)
             }
         };
+        if base_seq.is_some_and(|base| base != head.seq) {
+            heads.remove(tenant);
+            return Err(Error::invalid(
+                "event log",
+                "another writer changed it since it was last read; read it again and retry",
+            ));
+        }
         let head_seq_before = head.seq;
         let mut events = Vec::with_capacity(kinds.len());
         let mut lines = Vec::new();
@@ -399,11 +438,19 @@ impl FsEventLog {
             heads.remove(tenant);
             return Err(error.into());
         }
-        if let Err(error) = self.write_head(tenant, &head) {
+        if let Err(error) = self.publish_head(tenant, &head) {
             // The entries must not outlive a refused command, so take them back out.
             let _ = file.set_len(length_before).and_then(|()| file.sync_all());
             heads.remove(tenant);
             return Err(error);
+        }
+        if let Err(error) = self.sync_dir(tenant) {
+            // The head already commits the entries, so they stay; only their durability is unknown.
+            heads.remove(tenant);
+            return Err(Error::Io(std::io::Error::new(
+                error.kind(),
+                format!("the entries were recorded, but syncing the folder that holds them failed ({error})"),
+            )));
         }
         let committed_len = length_before + lines.len() as u64;
         heads.insert(tenant.clone(), (head, committed_len));
@@ -550,7 +597,7 @@ mod tests {
     }
 
     #[test]
-    fn a_second_writer_on_the_same_log_keeps_the_first_writers_entries() {
+    fn a_writer_refuses_events_planned_before_another_writers_commit() {
         let dir = tempfile::tempdir().unwrap();
         let first = log_with_three(dir.path());
         let second = FsEventLog::new(dir.path());
@@ -559,11 +606,35 @@ mod tests {
             .append(&tenant(), &actor, 9, part_created("d"))
             .unwrap();
         assert!(matches!(
-            first.append(&tenant(), &actor, 10, part_created("e")),
+            first.append_all(&tenant(), &actor, 10, Some(3), vec![part_created("e")]),
             Err(Error::Invalid { .. })
         ));
         assert_eq!(first.read(&tenant()).unwrap().len(), 4);
         let fifth = first
+            .append_all(&tenant(), &actor, 10, Some(4), vec![part_created("e")])
+            .unwrap();
+        assert_eq!(fifth[0].body.seq, 5);
+        assert_eq!(
+            FsEventLog::new(dir.path()).read(&tenant()).unwrap().len(),
+            5
+        );
+    }
+
+    #[test]
+    fn a_failed_directory_sync_keeps_the_committed_entries_readable() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = log_with_three(dir.path());
+        let actor = ActorId::parse("mario").unwrap();
+        log.fail_dir_sync
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(log.append(&tenant(), &actor, 9, part_created("d")).is_err());
+        log.fail_dir_sync
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            FsEventLog::new(dir.path()).read(&tenant()).unwrap().len(),
+            4
+        );
+        let fifth = log
             .append(&tenant(), &actor, 10, part_created("e"))
             .unwrap();
         assert_eq!(fifth.body.seq, 5);
@@ -709,6 +780,7 @@ mod tests {
                 &tenant(),
                 &actor,
                 5,
+                None,
                 vec![part_created("e"), part_created("f")]
             ),
             Err(Error::Invalid { .. })

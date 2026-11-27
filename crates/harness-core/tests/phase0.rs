@@ -373,19 +373,47 @@ fn historical_events_exceeding_new_metadata_limits_still_replay() {
 }
 
 #[test]
-fn a_hub_with_stale_state_cannot_commit_over_another_hubs_change() {
+fn a_hub_that_has_only_read_rechecks_against_another_hubs_commit() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = context("acme");
     let first = hub(dir.path());
     let second = hub(dir.path());
-    assert!(create_part(&first, &ctx, "x").ok);
-    assert!(create_part(&second, &ctx, "y").ok);
-    assert!(!create_part(&first, &ctx, "a").ok);
-    assert!(create_part(&first, &ctx, "a").ok);
-    assert!(!create_part(&second, &ctx, "a").ok);
-    let retry = create_part(&second, &ctx, "a");
-    assert!(!retry.ok);
-    assert!(format!("{retry:?}").contains("exist"), "{retry:?}");
-    let fresh = hub(dir.path());
-    assert!(create_part(&fresh, &ctx, "z").ok);
+    assert!(create_part(&first, &ctx, "seed").ok);
+    assert_eq!(second.state(&ctx.tenant).unwrap().parts.len(), 1);
+    assert!(create_part(&first, &ctx, "target").ok);
+    let stale = create_part(&second, &ctx, "target");
+    assert!(!stale.ok);
+    assert!(format!("{stale:?}").contains("already exists"), "{stale:?}");
+    assert!(create_part(&second, &ctx, "other").ok);
+    assert_eq!(hub(dir.path()).verify(&ctx.tenant).unwrap().parts.len(), 3);
+}
+
+#[test]
+fn hubs_writing_at_once_keep_every_commit_and_one_creation_per_part() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context("acme");
+    assert!(create_part(&hub(dir.path()), &ctx, "seed").ok);
+    let results: Vec<(bool, bool)> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..8)
+            .map(|index| {
+                let ctx = ctx.clone();
+                let root = dir.path();
+                scope.spawn(move || {
+                    let hub = hub(root);
+                    let same = create_part(&hub, &ctx, "target").ok;
+                    let own = create_part(&hub, &ctx, &format!("own{index}")).ok;
+                    (same, own)
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect()
+    });
+    assert_eq!(results.iter().filter(|(same, _)| *same).count(), 1);
+    assert!(results.iter().all(|(_, own)| *own));
+    let state = hub(dir.path()).verify(&ctx.tenant).unwrap();
+    assert_eq!(state.parts.len(), 10);
+    assert_eq!(state.seq, 10);
 }
