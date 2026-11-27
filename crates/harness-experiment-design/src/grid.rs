@@ -85,12 +85,24 @@ impl Factor {
             return Err(DesignError::InvalidRange { factor: name });
         }
         let steps = (count - 1) as f64;
+        let span = last - first;
         let values: Vec<f64> = (0..count)
             .map(|i| {
-                // Weighted sum, not `first + (last - first) * t`: the difference
-                // of two finite ends can overflow.
-                let t = i as f64 / steps;
-                first * (1.0 - t) + last * t
+                let i = i as f64;
+                if i == steps {
+                    return last;
+                }
+                // Multiplying before dividing keeps exactly spaced levels exact.
+                let offset = span * i / steps;
+                if offset.is_finite() {
+                    first + offset
+                } else if span.is_finite() {
+                    first + span * (i / steps)
+                } else {
+                    // The span of two finite ends overflowed: weigh the ends instead.
+                    let t = i / steps;
+                    first * (1.0 - t) + last * t
+                }
             })
             .collect();
         let rising = first < last;

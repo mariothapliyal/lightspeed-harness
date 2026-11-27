@@ -211,6 +211,34 @@ fn linspace_survives_extreme_ranges_and_counts() {
 }
 
 #[test]
+fn linspace_keeps_exactly_spaced_levels_exact() {
+    let bits = |factor: Factor| -> Vec<u64> {
+        factor
+            .levels
+            .iter()
+            .map(|level| match level {
+                Level::Number(value) => value.to_bits(),
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    };
+    let start = 1.25_f64.to_bits();
+    let adjacent =
+        Factor::linspace("x", f64::from_bits(start), f64::from_bits(start + 3), 4).unwrap();
+    assert_eq!(bits(adjacent), [start, start + 1, start + 2, start + 3]);
+    let down = Factor::linspace("x", f64::from_bits(start + 3), f64::from_bits(start), 4).unwrap();
+    assert_eq!(bits(down), [start + 3, start + 2, start + 1, start]);
+    let subnormal = Factor::linspace("x", f64::from_bits(1), f64::from_bits(5), 5).unwrap();
+    assert_eq!(bits(subnormal), [1, 2, 3, 4, 5]);
+
+    // A span that is finite but overflows when multiplied by the step number.
+    let huge = Factor::linspace("x", 0.0, f64::MAX, 5).unwrap();
+    assert_eq!(huge.levels[2], Level::Number(f64::MAX / 2.0));
+    let tenths = Factor::linspace("x", 0.0, 1.0, 11).unwrap();
+    assert_eq!(tenths.levels[3], Level::Number(0.3));
+}
+
+#[test]
 fn bad_grids_and_limits_are_refused() {
     let plan = |grid: Grid| grid.plan(Strategy::FullFactorial, 10);
     let none: [f64; 0] = [];
