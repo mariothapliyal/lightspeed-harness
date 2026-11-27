@@ -27,11 +27,12 @@ pub mod requirement;
 pub mod research;
 pub mod result;
 pub mod revision;
+pub mod shop;
 pub mod state;
 pub mod units;
 
 pub use error::{Error, Result};
-pub use hub::{Command, Context, Hub};
+pub use hub::{Command, Context, Hub, Role};
 pub use ids::{ActorId, Digest, ExperimentId, PartId, PracticeId, TenantId};
 pub use research::ResearchCommand;
 pub use result::ToolResult;

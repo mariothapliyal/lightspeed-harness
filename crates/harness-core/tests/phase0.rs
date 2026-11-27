@@ -8,7 +8,7 @@ use std::fs;
 use std::path::Path;
 
 use harness_core::hub::Clock;
-use harness_core::{ActorId, Command, Context, Digest, Hub, PartId, TenantId, ToolResult};
+use harness_core::{ActorId, Command, Context, Digest, Hub, PartId, Role, TenantId, ToolResult};
 
 struct FixedClock;
 
@@ -26,6 +26,7 @@ fn context(tenant: &str) -> Context {
     Context {
         tenant: TenantId::parse(tenant).unwrap(),
         actor: ActorId::parse("mario").unwrap(),
+        role: Role::Staff,
     }
 }
 

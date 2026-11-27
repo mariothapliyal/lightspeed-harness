@@ -1,0 +1,604 @@
+//! Phase 2 through the hub with the real geometry worker and a controlled clock.
+
+#![allow(clippy::unwrap_used)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use harness_core::hub::Clock;
+use harness_core::requirement::{QuestionContent, RequirementContent, RequirementKind, Source};
+use harness_core::shop::{CuttingTool, MachineProfile, MaterialPrice, PriceBook};
+use harness_core::{
+    ActorId, Command, Context, Digest, Hub, LengthUnit, PartId, Role, TenantId, ToolResult,
+};
+use harness_geometry::LocalGeometryWorker;
+use serde_json::json;
+
+const START: u64 = 1_795_000_000_000;
+const DAY_MS: u64 = 86_400_000;
+const AL: &str = "6061-T6";
+const STEEL: &str = "Steel";
+const PLATE: &[u8] = include_bytes!("fixtures/plate_with_hole.step");
+const MESH: &[u8] = include_bytes!("fixtures/plate_with_hole.stl");
+const BLIND: &[u8] = include_bytes!("fixtures/blind_hole.step");
+
+struct ControlledClock(Arc<AtomicU64>);
+
+impl Clock for ControlledClock {
+    fn now_ms(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+fn context(tenant: &str, role: Role) -> Context {
+    Context {
+        tenant: TenantId::parse(tenant).unwrap(),
+        actor: ActorId::parse("tester").unwrap(),
+        role,
+    }
+}
+
+fn shop() -> Context {
+    context("shop", Role::Staff)
+}
+
+fn customer() -> Context {
+    context("buyer", Role::Customer)
+}
+
+fn hub(root: &Path, clock: Arc<AtomicU64>) -> Hub {
+    Hub::with_clock(root, Box::new(ControlledClock(clock)))
+        .with_geometry(Box::new(LocalGeometryWorker))
+        .with_shop(shop().tenant)
+}
+
+fn profile(name: &str, travel_mm: [f64; 3], diameter_mm: f64, reach_mm: f64) -> MachineProfile {
+    MachineProfile {
+        name: name.to_owned(),
+        travel_mm,
+        materials: BTreeSet::from([AL.to_owned()]),
+        tools: vec![CuttingTool {
+            diameter_mm,
+            reach_mm,
+        }],
+    }
+}
+
+fn mill(diameter_mm: f64, reach_mm: f64) -> MachineProfile {
+    profile("mill", [120.0, 80.0, 50.0], diameter_mm, reach_mm)
+}
+
+fn book() -> PriceBook {
+    PriceBook {
+        materials: BTreeMap::from([
+            (
+                AL.to_owned(),
+                MaterialPrice {
+                    density_kg_m3: 2700.0,
+                    price_per_kg_cents: 1000,
+                    removal_rate_mm3_min: 5000.0,
+                },
+            ),
+            (
+                STEEL.to_owned(),
+                MaterialPrice {
+                    density_kg_m3: 7800.0,
+                    price_per_kg_cents: 2000,
+                    removal_rate_mm3_min: 5000.0,
+                },
+            ),
+        ]),
+        machine_rate_cents_per_hour: BTreeMap::from([
+            ("mill".to_owned(), 6000),
+            ("compact".to_owned(), 5000),
+            ("costly".to_owned(), 8000),
+        ]),
+        setup_cents: 250,
+        per_hole_minutes: 0.25,
+        stock_allowance_mm_per_side: 1.0,
+        gst_basis_points: 1500,
+        validity_days: 2,
+    }
+}
+
+fn ok(result: ToolResult) -> ToolResult {
+    assert!(result.ok, "{result:#?}");
+    result
+}
+
+fn refused(result: ToolResult, hint: &str) {
+    assert!(!result.ok, "{result:#?}");
+    assert!(
+        result.recovery_hint.as_deref().unwrap().contains(hint),
+        "{result:#?}"
+    );
+}
+
+fn id(result: &ToolResult, key: &str) -> Digest {
+    Digest::parse(result.metadata[key].as_str().unwrap()).unwrap()
+}
+
+fn declare(hub: &Hub, content: MachineProfile) -> Digest {
+    id(
+        &ok(hub.execute(&shop(), Command::DeclareMachineProfile { content })),
+        "profile",
+    )
+}
+
+fn declare_book(hub: &Hub, content: PriceBook) -> Digest {
+    id(
+        &ok(hub.execute(&shop(), Command::DeclarePriceBook { content })),
+        "price_book",
+    )
+}
+
+fn part(hub: &Hub, name: &str) -> PartId {
+    let part = PartId::parse(name).unwrap();
+    ok(hub.execute(
+        &customer(),
+        Command::CreatePart {
+            part: part.clone(),
+            name: name.to_owned(),
+        },
+    ));
+    part
+}
+
+fn attach(hub: &Hub, bytes: &[u8], media_type: &str) -> Digest {
+    ok(hub.execute(
+        &customer(),
+        Command::AddArtifact {
+            bytes: bytes.to_vec(),
+            media_type: media_type.to_owned(),
+            name: None,
+        },
+    ))
+    .artifacts[0]
+        .clone()
+}
+
+fn revision(
+    hub: &Hub,
+    part: &PartId,
+    parent: Option<Digest>,
+    bytes: &[u8],
+    material: &str,
+) -> Digest {
+    let step = attach(hub, bytes, "model/step");
+    let mesh = attach(hub, MESH, "model/stl");
+    id(
+        &ok(hub.execute(
+            &customer(),
+            Command::CreateRevision {
+                part: part.clone(),
+                parent,
+                artifacts: BTreeMap::from([
+                    ("geometry".to_owned(), step),
+                    ("mesh".to_owned(), mesh),
+                ]),
+                material: Some(material.to_owned()),
+                quantity: Some(2),
+                units: BTreeMap::from([("mesh".to_owned(), LengthUnit::Millimetre)]),
+            },
+        )),
+        "revision",
+    )
+}
+
+fn inspect(hub: &Hub, revision: &Digest) -> Digest {
+    let result = ok(hub.execute(
+        &customer(),
+        Command::InspectGeometry {
+            revision: revision.clone(),
+            role: "geometry".to_owned(),
+            cross_check: None,
+        },
+    ));
+    assert_eq!(result.metadata["passed"], true);
+    id(&result, "evidence")
+}
+
+fn dfm(hub: &Hub, revision: &Digest) -> ToolResult {
+    hub.execute(
+        &customer(),
+        Command::CheckDfm {
+            revision: revision.clone(),
+        },
+    )
+}
+
+fn source(text: &str) -> Source {
+    Source::Stated {
+        by: customer().actor,
+        text: text.to_owned(),
+    }
+}
+
+fn material_requirement(hub: &Hub, part: &PartId, spec: &str) -> Digest {
+    id(
+        &ok(hub.execute(
+            &customer(),
+            Command::AddRequirement {
+                content: RequirementContent {
+                    part: part.clone(),
+                    feature: None,
+                    requirement: RequirementKind::Material {
+                        spec: spec.to_owned(),
+                    },
+                    source: source(spec),
+                },
+            },
+        )),
+        "requirement",
+    )
+}
+
+fn requirements(hub: &Hub, part: &PartId, revision: &Digest) {
+    let requirement = material_requirement(hub, part, AL);
+    ok(hub.execute(
+        &customer(),
+        Command::ConfirmRequirement {
+            requirement,
+            feature: None,
+        },
+    ));
+    let result = ok(hub.execute(
+        &customer(),
+        Command::CheckRequirements {
+            revision: revision.clone(),
+        },
+    ));
+    assert_eq!(result.metadata["passed"], true, "{result:#?}");
+}
+
+fn request_quote(hub: &Hub, revision: &Digest, quantity: Option<u32>) -> ToolResult {
+    hub.execute(
+        &customer(),
+        Command::RequestQuote {
+            revision: revision.clone(),
+            quantity,
+        },
+    )
+}
+
+fn get_quote(hub: &Hub, quote: &Digest) -> ToolResult {
+    hub.execute(
+        &customer(),
+        Command::GetQuote {
+            quote: quote.clone(),
+        },
+    )
+}
+
+#[test]
+fn declarations_are_validated_staff_only_and_isolated_in_shop() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = hub(dir.path(), Arc::new(AtomicU64::new(START)));
+    let empty = ok(h.execute(&customer(), Command::GetCapabilities));
+    assert_eq!(empty.metadata["profiles"], json!([]));
+    assert_eq!(empty.metadata["materials"], json!([]));
+    refused(
+        h.execute(
+            &context("shop", Role::Customer),
+            Command::DeclareMachineProfile {
+                content: mill(20.0, 5.0),
+            },
+        ),
+        "authorised shop staff",
+    );
+    refused(
+        h.execute(&customer(), Command::DeclarePriceBook { content: book() }),
+        "authorised shop staff",
+    );
+    refused(
+        h.execute(
+            &context("buyer", Role::Staff),
+            Command::DeclarePriceBook { content: book() },
+        ),
+        "shop tenant",
+    );
+    assert!(
+        !h.execute(
+            &shop(),
+            Command::DeclareMachineProfile {
+                content: mill(0.0, 5.0)
+            }
+        )
+        .ok
+    );
+    assert!(
+        !h.execute(
+            &shop(),
+            Command::DeclarePriceBook {
+                content: PriceBook {
+                    gst_basis_points: 10_001,
+                    ..book()
+                }
+            }
+        )
+        .ok
+    );
+    assert_eq!(h.state(&shop().tenant).unwrap().seq, 0);
+    let hash = declare(&h, mill(20.0, 5.0));
+    let prices = declare_book(&h, book());
+    let capabilities = ok(h.execute(&customer(), Command::GetCapabilities));
+    assert_eq!(capabilities.metadata["materials"], json!([AL]));
+    assert_eq!(
+        capabilities.metadata["profiles"][0]["tools"][0]["diameter_mm"],
+        20.0
+    );
+    assert_eq!(
+        h.state(&shop().tenant).unwrap().machine_profiles["mill"],
+        hash
+    );
+    assert_eq!(
+        h.state(&shop().tenant).unwrap().price_book,
+        Some(prices.clone())
+    );
+    assert!(h.artifact(&customer().tenant, &hash).is_err());
+    assert!(h.artifact(&customer().tenant, &prices).is_err());
+    assert_eq!(h.state(&customer().tenant).unwrap().seq, 0);
+}
+
+#[test]
+fn dfm_reports_hole_diameter_blind_depth_and_stock_travel() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = hub(dir.path(), Arc::new(AtomicU64::new(START)));
+    let plate = revision(&h, &part(&h, "plate"), None, PLATE, AL);
+    refused(
+        dfm(&Hub::open(dir.path()), &plate),
+        "configure the shop tenant",
+    );
+    refused(dfm(&h, &plate), "declare_machine_profile");
+    let old = declare(&h, mill(21.0, 5.0));
+    let compact = declare(&h, profile("compact", [101.0, 80.0, 50.0], 20.0, 5.0));
+    declare_book(&h, book());
+    refused(dfm(&h, &plate), "inspect_geometry");
+    let inspection = inspect(&h, &plate);
+    let blocked = ok(dfm(&h, &plate));
+    assert_eq!(blocked.metadata["passed"], false);
+    let report = &blocked.metadata["report"];
+    assert_eq!(report["inspection"], inspection.as_str());
+    let hole = &report["profiles"]["mill"]["findings"][0];
+    assert_eq!(hole["issue"]["kind"], "hole_diameter");
+    assert_eq!(hole["severity"], "blocking");
+    assert!(hole["location"].as_str().unwrap().starts_with("hole"));
+    assert!(hole["reason"].as_str().unwrap().contains("21.000 mm"));
+    let travel = &report["profiles"]["compact"]["findings"][0];
+    assert_eq!(travel["issue"]["kind"], "travel");
+    assert!(travel["reason"].as_str().unwrap().contains("102.000 mm"));
+    let options = ok(h.execute(
+        &customer(),
+        Command::ProposeOptions {
+            revision: plate.clone(),
+        },
+    ));
+    let hole_option = &options.metadata["options"][1];
+    assert_eq!(
+        hole_option["change"],
+        json!({"kind": "hole", "diameter_mm": 21.0, "depth_mm": 10.0})
+    );
+    assert_eq!(hole_option["remaining_findings"], json!([]));
+    let updated = declare(&h, mill(20.0, 5.0));
+    assert_ne!(old, updated);
+    let pass = ok(dfm(&h, &plate));
+    assert_eq!(pass.metadata["capable_profiles"], json!(["mill"]));
+    assert_eq!(
+        pass.metadata["report"]["profiles"]["mill"]["profile"],
+        updated.as_str()
+    );
+    assert_eq!(
+        pass.metadata["report"]["profiles"]["compact"]["profile"],
+        compact.as_str()
+    );
+    assert_ne!(blocked.metadata["evidence"], pass.metadata["evidence"]);
+    assert!(h.artifact(&shop().tenant, &old).is_ok());
+
+    let blind = revision(&h, &part(&h, "blind"), None, BLIND, AL);
+    inspect(&h, &blind);
+    declare(&h, mill(10.0, 10.0));
+    let depth = ok(dfm(&h, &blind));
+    assert_eq!(depth.metadata["passed"], false);
+    let hole = &depth.metadata["report"]["profiles"]["mill"]["findings"][0];
+    assert_eq!(hole["issue"]["kind"], "hole_reach");
+    assert!(hole["reason"]
+        .as_str()
+        .unwrap()
+        .contains("15.000 mm of reach"));
+    declare(&h, mill(10.0, 15.0));
+    assert_eq!(
+        ok(dfm(&h, &blind)).metadata["capable_profiles"],
+        json!(["mill"])
+    );
+}
+
+#[test]
+fn quote_prices_matches_hand_math_and_versions_expire_or_void() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START));
+    let h = hub(dir.path(), Arc::clone(&clock));
+    let machine = declare(&h, mill(20.0, 5.0));
+    declare(&h, profile("costly", [120.0, 80.0, 50.0], 20.0, 5.0));
+    let price_book = declare_book(&h, book());
+    let part = part(&h, "plate");
+    let original = revision(&h, &part, None, PLATE, AL);
+    inspect(&h, &original);
+    refused(request_quote(&h, &original, None), "check_requirements");
+    requirements(&h, &part, &original);
+    refused(request_quote(&h, &original, None), "check_dfm");
+    let dfm = id(&ok(dfm(&h, &original)), "evidence");
+    refused(request_quote(&h, &original, Some(0)), "positive quantity");
+    let priced = ok(request_quote(&h, &original, None));
+    let quote = id(&priced, "quote");
+    let record = &priced.metadata["record"];
+    assert_eq!(record["revision"], original.as_str());
+    assert_eq!(record["profile"], machine.as_str());
+    assert_eq!(record["price_book"], price_book.as_str());
+    assert_eq!(record["dfm_evidence"], dfm.as_str());
+    assert_eq!(record["created_at_ms"], START);
+    assert_eq!(record["expires_at_ms"], START + 2 * DAY_MS);
+    assert_eq!(record["open_questions"], json!([]));
+    // 75,888 mm³ stock; 2700 kg/m³ at 1000 cents/kg = 204.8976 cents.
+    // 60,000 - 1000π mm³ part; (15,888 + 1000π)/5000 + .25 minutes,
+    // at 6000 cents/hour = 405.592 cents. 250 + 2*(205 + 406) = 1472.
+    let price = &record["price"];
+    assert_eq!(price["currency"], "NZD");
+    assert_eq!(price["setup"]["ex_gst_cents"], 250);
+    assert_eq!(price["material"]["ex_gst_cents"], 410);
+    assert_eq!(price["machining"]["ex_gst_cents"], 812);
+    assert_eq!(price["per_part"]["ex_gst_cents"], 611);
+    assert_eq!(
+        price["total"],
+        json!({"ex_gst_cents": 1472, "gst_cents": 221, "incl_gst_cents": 1693})
+    );
+    for field in ["ex_gst_cents", "gst_cents", "incl_gst_cents"] {
+        let sum = ["setup", "material", "machining"]
+            .iter()
+            .map(|line| price[line][field].as_i64().unwrap())
+            .sum::<i64>();
+        assert_eq!(price["total"][field], sum);
+    }
+    let larger = id(&ok(request_quote(&h, &original, Some(3))), "quote");
+    let compared = ok(h.execute(
+        &customer(),
+        Command::CompareQuotes {
+            a: quote.clone(),
+            b: larger,
+        },
+    ));
+    assert_eq!(compared.metadata["deltas"]["setup"]["ex_gst_cents"], 0);
+    assert_eq!(compared.metadata["deltas"]["total"]["ex_gst_cents"], 611);
+    assert!(
+        !h.execute(
+            &context("another-buyer", Role::Customer),
+            Command::GetQuote {
+                quote: quote.clone()
+            }
+        )
+        .ok
+    );
+    assert_eq!(
+        h.verify(&customer().tenant).unwrap(),
+        h.state(&customer().tenant).unwrap()
+    );
+    assert_eq!(
+        h.verify(&shop().tenant).unwrap(),
+        h.state(&shop().tenant).unwrap()
+    );
+    let h = hub(dir.path(), Arc::clone(&clock));
+    assert_eq!(ok(get_quote(&h, &quote)).metadata["status"], "valid");
+    clock.store(START + 2 * DAY_MS, Ordering::Relaxed);
+    assert_eq!(ok(get_quote(&h, &quote)).metadata["status"], "expired");
+    clock.store(START, Ordering::Relaxed);
+    declare(&h, mill(19.0, 5.0));
+    assert_eq!(ok(get_quote(&h, &quote)).metadata["status"], "void");
+    refused(request_quote(&h, &original, None), "check_dfm");
+    declare(&h, mill(20.0, 5.0));
+    declare_book(
+        &h,
+        PriceBook {
+            setup_cents: 251,
+            ..book()
+        },
+    );
+    assert_eq!(ok(get_quote(&h, &quote)).metadata["status"], "void");
+    declare_book(&h, book());
+    assert_eq!(ok(get_quote(&h, &quote)).metadata["status"], "valid");
+    revision(&h, &part, Some(original.clone()), PLATE, AL);
+    assert_eq!(ok(get_quote(&h, &quote)).metadata["status"], "void");
+    refused(request_quote(&h, &original, None), "latest revision");
+}
+
+#[test]
+fn options_estimate_matches_quote_after_revising_the_material() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = hub(dir.path(), Arc::new(AtomicU64::new(START)));
+    declare(&h, mill(20.0, 5.0));
+    declare_book(&h, book());
+    let part = part(&h, "plate");
+    let original = revision(&h, &part, None, PLATE, STEEL);
+    inspect(&h, &original);
+    let options = |revision: &Digest| {
+        h.execute(
+            &customer(),
+            Command::ProposeOptions {
+                revision: revision.clone(),
+            },
+        )
+    };
+    refused(options(&original), "check_dfm");
+    assert_eq!(ok(dfm(&h, &original)).metadata["passed"], false);
+    let before = h.state(&customer().tenant).unwrap();
+    let proposal = ok(options(&original));
+    assert_eq!(h.state(&customer().tenant).unwrap(), before);
+    let proposals = proposal.metadata["options"].as_array().unwrap();
+    assert_eq!(proposals.len(), 1);
+    let option = &proposals[0];
+    assert_eq!(
+        option["change"],
+        json!({ "kind": "material", "material": AL })
+    );
+    assert_eq!(option["remaining_findings"], json!([]));
+    assert_eq!(option["before"]["total"]["ex_gst_cents"], 3430); // 250 + 2*(1184 + 406)
+    assert_eq!(option["deltas"]["total"]["ex_gst_cents"], -1958);
+    let fixed = revision(&h, &part, Some(original), PLATE, AL);
+    inspect(&h, &fixed);
+    requirements(&h, &part, &fixed);
+    assert_eq!(ok(dfm(&h, &fixed)).metadata["passed"], true);
+    let quote = ok(request_quote(&h, &fixed, None));
+    assert_eq!(option["after"], quote.metadata["record"]["price"]);
+    assert_eq!(ok(options(&fixed)).metadata["options"], json!([]));
+}
+
+#[test]
+fn quote_refuses_new_requirements_questions_and_stale_inspections() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = hub(dir.path(), Arc::new(AtomicU64::new(START)));
+    declare(&h, mill(20.0, 5.0));
+    declare_book(&h, book());
+    let part = part(&h, "plate");
+    let original = revision(&h, &part, None, PLATE, AL);
+    let first = inspect(&h, &original);
+    requirements(&h, &part, &original);
+    ok(dfm(&h, &original));
+    let question = id(
+        &ok(h.execute(
+            &customer(),
+            Command::RaiseQuestion {
+                content: QuestionContent {
+                    part: part.clone(),
+                    text: "Confirm use?".to_owned(),
+                    source: source("Confirm use?"),
+                },
+            },
+        )),
+        "question",
+    );
+    refused(
+        request_quote(&h, &original, None),
+        "Answer the open questions",
+    );
+    ok(h.execute(
+        &customer(),
+        Command::AnswerQuestion {
+            question,
+            answer: "Confirmed.".to_owned(),
+        },
+    ));
+    let mesh_inspection = ok(h.execute(
+        &customer(),
+        Command::InspectGeometry {
+            revision: original.clone(),
+            role: "mesh".to_owned(),
+            cross_check: None,
+        },
+    ));
+    assert_eq!(mesh_inspection.metadata["passed"], true);
+    refused(request_quote(&h, &original, None), "inspect_geometry");
+    assert_eq!(inspect(&h, &original), first);
+    ok(request_quote(&h, &original, None));
+    material_requirement(&h, &part, STEEL);
+    refused(request_quote(&h, &original, None), "check_requirements");
+}

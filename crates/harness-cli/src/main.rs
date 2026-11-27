@@ -11,7 +11,7 @@ use harness_core::requirement::{Measure, RequirementContent, RequirementKind, So
 use harness_core::research::{Number, Outcome, ResearchCommand, Subject, TruthKind};
 use harness_core::{
     ActorId, Command, Context, Digest, Error, ExperimentId, Hub, Length, LengthUnit, PartId,
-    PracticeId, TenantId,
+    PracticeId, Role, TenantId,
 };
 use harness_geometry::LocalGeometryWorker;
 
@@ -424,6 +424,7 @@ fn run(cli: Cli) -> Result<(serde_json::Value, u8), Error> {
     let context = Context {
         tenant: TenantId::parse(&cli.tenant)?,
         actor: ActorId::parse(&cli.actor)?,
+        role: Role::Staff,
     };
     let hub = Hub::open(&cli.root).with_geometry(Box::new(LocalGeometryWorker));
     match request(cli.action, &cli.actor).map_err(bad_input)? {

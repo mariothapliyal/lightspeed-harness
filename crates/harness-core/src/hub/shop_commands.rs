@@ -1,0 +1,898 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use serde_json::json;
+
+use super::{Context, Hub, InspectionReport, Plan, Role, INSPECT_CHECK, REQUIREMENTS_CHECK};
+use crate::canonical;
+use crate::error::{Error, Result};
+use crate::event::EventKind;
+use crate::evidence::EvidenceContent;
+use crate::ids::{Digest, TenantId};
+use crate::requirement::RequirementKind;
+use crate::result::ToolResult;
+use crate::revision::RevisionContent;
+use crate::shop::{
+    price, profile_check, required_reach, DfmFinding, DfmIssue, DfmReport, MachineProfile,
+    PartShape, PriceBook, PriceBreakdown, PriceDelta, ProfileCheck, QuoteContent, DAY_MS,
+    DFM_CHECK,
+};
+use crate::state::TenantState;
+
+type ShopRef<'a> = Option<(&'a TenantId, &'a TenantState)>;
+type Profiles = BTreeMap<String, MachineProfile>;
+const WORKER_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn refused(summary: impl Into<String>, hint: &str) -> Plan {
+    Plan::new(ToolResult::refusal(summary, hint))
+}
+
+fn shop_required() -> Plan {
+    refused(
+        "No shop is configured.",
+        "Ask staff to configure the shop tenant on the hub.",
+    )
+}
+
+fn profile_required() -> Plan {
+    refused(
+        "The shop has no declared machine profiles.",
+        "Ask shop staff to run declare_machine_profile.",
+    )
+}
+
+fn price_book_required() -> Plan {
+    refused(
+        "The shop has no declared price book.",
+        "Ask shop staff to run declare_price_book.",
+    )
+}
+
+fn inspection_required() -> Plan {
+    refused(
+        "The revision needs a current, passing inspection of the feature-bearing model.",
+        "Run inspect_geometry with the exact model as the primary file, and fix any inspection failures.",
+    )
+}
+
+fn dfm_required() -> Plan {
+    refused(
+        "No current DFM evidence was found for the revision and shop declarations.",
+        "Run check_dfm again for this revision.",
+    )
+}
+
+fn requested_revision<'a>(
+    state: &'a TenantState,
+    revision: &Digest,
+) -> Result<&'a RevisionContent> {
+    state
+        .revisions
+        .get(revision)
+        .ok_or_else(|| Error::not_found("revision", revision))
+}
+
+fn current_revision(state: &TenantState, revision: &Digest, content: &RevisionContent) -> bool {
+    state
+        .parts
+        .get(&content.part)
+        .and_then(|part| part.revisions.last())
+        == Some(revision)
+}
+
+impl Hub {
+    fn shop_write_refusal(&self, context: &Context) -> Option<Plan> {
+        if context.role != Role::Staff {
+            Some(refused(
+                "This declaration is staff-only.",
+                "Ask an authorised shop staff member to submit it.",
+            ))
+        } else if let Some(shop) = &self.shop {
+            (shop != &context.tenant).then(|| {
+                refused(
+                    "Declarations can only be made in the shop tenant.",
+                    "Switch to the configured shop tenant using an authorised staff identity.",
+                )
+            })
+        } else {
+            Some(shop_required())
+        }
+    }
+
+    pub(super) fn plan_declare_profile(
+        &self,
+        context: &Context,
+        state: &TenantState,
+        content: MachineProfile,
+    ) -> Result<Plan> {
+        if let Some(refusal) = self.shop_write_refusal(context) {
+            return Ok(refusal);
+        }
+        content.validate()?;
+        let mut plan = Plan::new(ToolResult::success(format!(
+            "Declared machine profile {}.",
+            content.name
+        )));
+        let profile = plan.add_artifact(
+            state,
+            canonical::to_bytes(&content)?,
+            "application/json",
+            "machine-profile.json",
+        );
+        plan.result = plan
+            .result
+            .artifact(profile.clone())
+            .meta("profile", profile.as_str());
+        if state.machine_profiles.get(&content.name) != Some(&profile) {
+            plan.kinds.push(EventKind::MachineProfileDeclared {
+                name: content.name,
+                profile,
+            });
+        }
+        Ok(plan)
+    }
+
+    pub(super) fn plan_declare_price_book(
+        &self,
+        context: &Context,
+        state: &TenantState,
+        content: PriceBook,
+    ) -> Result<Plan> {
+        if let Some(refusal) = self.shop_write_refusal(context) {
+            return Ok(refusal);
+        }
+        content.validate()?;
+        let mut plan = Plan::new(ToolResult::success("Declared the shop price book."));
+        let price_book = plan.add_artifact(
+            state,
+            canonical::to_bytes(&content)?,
+            "application/json",
+            "price-book.json",
+        );
+        plan.result = plan
+            .result
+            .artifact(price_book.clone())
+            .meta("price_book", price_book.as_str());
+        if state.price_book.as_ref() != Some(&price_book) {
+            plan.kinds.push(EventKind::PriceBookDeclared { price_book });
+        }
+        Ok(plan)
+    }
+
+    fn read_record<T: DeserializeOwned>(&self, tenant: &TenantId, digest: &Digest) -> Result<T> {
+        Ok(serde_json::from_slice(
+            &self.artifacts.get(tenant, digest)?,
+        )?)
+    }
+
+    fn profiles(&self, tenant: &TenantId, state: &TenantState) -> Result<Profiles> {
+        state
+            .machine_profiles
+            .iter()
+            .map(|(name, digest)| {
+                let profile: MachineProfile = self.read_record(tenant, digest)?;
+                profile.validate()?;
+                if &profile.name != name {
+                    return Err(Error::invalid(
+                        "machine profile",
+                        format!("declaration for {name} does not match its artifact"),
+                    ));
+                }
+                Ok((name.clone(), profile))
+            })
+            .collect()
+    }
+
+    fn price_book(&self, tenant: &TenantId, digest: &Digest) -> Result<PriceBook> {
+        let book: PriceBook = self.read_record(tenant, digest)?;
+        book.validate()?;
+        Ok(book)
+    }
+
+    pub(super) fn plan_capabilities(&self, shop: ShopRef<'_>) -> Result<Plan> {
+        let Some((tenant, state)) = shop else {
+            return Ok(shop_required());
+        };
+        let profiles = self.profiles(tenant, state)?;
+        let materials: BTreeSet<_> = profiles.values().flat_map(|p| &p.materials).collect();
+        Ok(Plan::new(
+            ToolResult::success(format!(
+                "The shop has {} declared machine profiles.",
+                profiles.len()
+            ))
+            .meta(
+                "profiles",
+                serde_json::to_value(profiles.values().collect::<Vec<_>>())?,
+            )
+            .meta("materials", serde_json::to_value(materials)?),
+        ))
+    }
+
+    fn inspection<'a>(
+        &self,
+        state: &'a TenantState,
+        revision: &Digest,
+    ) -> Option<&'a EvidenceContent> {
+        let evidence = state.latest_check(revision, INSPECT_CHECK)?;
+        let primary = state.artifacts.get(evidence.inputs.first()?)?;
+        // Mesh inspections deliberately omit holes, so an empty mesh feature list is not proof.
+        let mesh = matches!(
+            primary.media_type.as_str(),
+            "model/stl" | "application/sla" | "model/x.stl-binary"
+        );
+        (evidence.passed
+            && !mesh
+            && self.geometry.as_ref().is_none_or(|worker| {
+                evidence.worker == worker.name() && evidence.worker_version == worker.version()
+            }))
+        .then_some(evidence)
+    }
+
+    fn inspected_shape(
+        &self,
+        context: &Context,
+        inspection: &EvidenceContent,
+    ) -> Result<PartShape> {
+        let report: InspectionReport = self.read_record(&context.tenant, &inspection.report)?;
+        PartShape::from_report(&report.primary)
+    }
+
+    pub(super) fn plan_dfm(
+        &self,
+        context: &Context,
+        state: &TenantState,
+        shop: ShopRef<'_>,
+        revision: Digest,
+    ) -> Result<Plan> {
+        let Some((tenant, shop)) = shop else {
+            return Ok(shop_required());
+        };
+        if shop.machine_profiles.is_empty() {
+            return Ok(profile_required());
+        }
+        let content = requested_revision(state, &revision)?;
+        let Some(inspection) = self.inspection(state, &revision) else {
+            return Ok(inspection_required());
+        };
+        let shape = self.inspected_shape(context, inspection)?;
+        let profiles = self.profiles(tenant, shop)?;
+        let allowance = shop
+            .price_book
+            .as_ref()
+            .map(|digest| self.price_book(tenant, digest))
+            .transpose()?
+            .map(|book| book.stock_allowance_mm_per_side);
+        let assumptions = vec![
+            "Uses the inspected X/Y/Z orientation; workholding, setup access and toolpaths are not verified.".to_owned(),
+            "Through holes assume access from both faces; blind holes require full reach.".to_owned(),
+            match allowance {
+                Some(mm) => format!("The price book specifies {mm} mm of stock allowance per side."),
+                None => "No price book is declared; travel was checked against the bare bounding box, not stock.".to_owned(),
+            },
+        ];
+        let mut report = DfmReport {
+            revision: revision.clone(),
+            inspection: inspection.id()?,
+            shop: tenant.clone(),
+            price_book: shop.price_book.clone(),
+            profiles: BTreeMap::new(),
+            assumptions,
+        };
+        for (name, profile) in &profiles {
+            let findings = profile_check(
+                &shape,
+                content.material.as_deref(),
+                profile,
+                allowance.unwrap_or(0.0),
+            );
+            let digest = shop
+                .machine_profiles
+                .get(name)
+                .ok_or_else(|| Error::not_found("machine profile", name))?;
+            report.profiles.insert(
+                name.clone(),
+                ProfileCheck {
+                    profile: digest.clone(),
+                    capable: findings.is_empty(),
+                    findings,
+                },
+            );
+        }
+        let capable: Vec<_> = report
+            .profiles
+            .iter()
+            .filter(|(_, p)| p.capable)
+            .map(|(name, _)| name)
+            .collect();
+        let passed = !capable.is_empty();
+        let findings: Vec<_> = report
+            .profiles
+            .iter()
+            .flat_map(|(name, check)| {
+                check
+                    .findings
+                    .iter()
+                    .map(move |f| format!("{name}: {}", f.reason))
+            })
+            .collect();
+        let mut plan = Plan::new(ToolResult::success(""));
+        let digest = plan.add_artifact(
+            state,
+            canonical::to_bytes(&report)?,
+            "application/json",
+            "dfm-check.json",
+        );
+        let evidence = EvidenceContent {
+            revision: revision.clone(),
+            check: DFM_CHECK.to_owned(),
+            worker: "harness-core".to_owned(),
+            worker_version: WORKER_VERSION.to_owned(),
+            inputs: vec![inspection.report.clone()],
+            report: digest.clone(),
+            passed,
+            findings: findings.clone(),
+            features: shape.holes.into_iter().map(|f| f.id).collect(),
+        };
+        let id = evidence.id()?;
+        let mut result = ToolResult::success(if passed {
+            format!(
+                "{} machine profile(s) can make revision {revision} under the stated assumptions.",
+                capable.len()
+            )
+        } else {
+            format!("None of the declared machine profiles can make revision {revision}.")
+        })
+        .artifact(digest)
+        .meta("evidence", id.as_str())
+        .meta("passed", passed)
+        .meta("capable_profiles", serde_json::to_value(capable)?)
+        .meta("report", serde_json::to_value(report)?);
+        result.findings = findings;
+        if !passed {
+            result = result
+                .next("Run propose_options to evaluate changes before creating a new revision.");
+        }
+        plan.result = result;
+        if state.latest_check(&revision, DFM_CHECK) != Some(&evidence) {
+            plan.kinds.push(EventKind::EvidenceRecorded {
+                evidence: id,
+                content: evidence,
+            });
+        }
+        Ok(plan)
+    }
+
+    fn current_dfm<'a>(
+        &self,
+        context: &Context,
+        state: &'a TenantState,
+        tenant: &TenantId,
+        shop: &TenantState,
+        inspection: &EvidenceContent,
+    ) -> Result<Option<(&'a EvidenceContent, DfmReport)>> {
+        let Some(evidence) = state.latest_check(&inspection.revision, DFM_CHECK) else {
+            return Ok(None);
+        };
+        let report: DfmReport = self.read_record(&context.tenant, &evidence.report)?;
+        let current = report.revision == inspection.revision
+            && report.inspection == inspection.id()?
+            && &report.shop == tenant
+            && report.price_book == shop.price_book
+            && evidence.worker_version == WORKER_VERSION
+            && shop.machine_profiles.len() == report.profiles.len()
+            && report
+                .profiles
+                .iter()
+                .all(|(name, check)| shop.machine_profiles.get(name) == Some(&check.profile));
+        if !current {
+            return Ok(None);
+        }
+        Ok(Some((evidence, report)))
+    }
+
+    pub(super) fn plan_quote(
+        &self,
+        context: &Context,
+        state: &TenantState,
+        shop: ShopRef<'_>,
+        revision: Digest,
+        quantity: Option<u32>,
+    ) -> Result<Plan> {
+        let Some((tenant, shop)) = shop else {
+            return Ok(shop_required());
+        };
+        if shop.machine_profiles.is_empty() {
+            return Ok(profile_required());
+        }
+        let content = requested_revision(state, &revision)?;
+        if !current_revision(state, &revision, content) {
+            return Ok(refused(
+                "This revision has been superseded.",
+                "Request a quote for the part's latest revision.",
+            ));
+        }
+        if state.open_questions(&content.part).next().is_some() {
+            return Ok(refused(
+                "The part still has open questions.",
+                "Answer the open questions and run check_requirements.",
+            ));
+        }
+        let Some(inspection) = self.inspection(state, &revision) else {
+            return Ok(inspection_required());
+        };
+        let current_requirements = state
+            .latest_check(&revision, REQUIREMENTS_CHECK)
+            .filter(|evidence| evidence.passed)
+            .map(EvidenceContent::id)
+            .transpose()?;
+        let requirements = self.plan_requirements(context, state, revision.clone())?;
+        if current_requirements.is_none_or(|id| {
+            requirements.result.metadata.get("evidence") != Some(&json!(id))
+        }) {
+            return Ok(refused(
+                "The revision has no current passing requirements check.",
+                "Confirm the requirements and run check_requirements for the current revision.",
+            ));
+        }
+        let Some(price_book) = &shop.price_book else {
+            return Ok(price_book_required());
+        };
+        let Some((dfm, report)) = self.current_dfm(context, state, tenant, shop, inspection)?
+        else {
+            return Ok(dfm_required());
+        };
+        if !dfm.passed {
+            return Ok(refused("No declared machine profile can make this revision.", "Run propose_options and revise the part, or ask staff to review the machine profiles."));
+        }
+        let Some(qty) = quantity.or(content.quantity).filter(|qty| *qty > 0) else {
+            return Ok(refused(
+                "The quote needs a positive quantity.",
+                "Supply a positive quantity or declare it on the revision.",
+            ));
+        };
+        if state.requirements_of(&content.part).any(|(_, record)| {
+            matches!(record.content.requirement, RequirementKind::Quantity { count } if count != qty)
+        }) {
+            return Ok(refused("The quote quantity conflicts with a confirmed requirement.", "Use the required quantity or revise the requirement before requesting another quote."));
+        }
+        let material = content
+            .material
+            .as_deref()
+            .ok_or_else(|| Error::invalid("revision", "it does not declare a material"))?;
+        let shape = self.inspected_shape(context, inspection)?;
+        let book = self.price_book(tenant, price_book)?;
+        let mut best = None;
+        for (name, check) in report.profiles.iter().filter(|(_, check)| check.capable) {
+            let priced = price(&shape, material, name, &book, qty)?;
+            if best
+                .as_ref()
+                .is_none_or(|(_, _, old): &(_, _, PriceBreakdown)| {
+                    priced.total.ex_gst_cents < old.total.ex_gst_cents
+                })
+            {
+                best = Some((name, &check.profile, priced));
+            }
+        }
+        let (profile_name, profile, price) =
+            best.ok_or_else(|| Error::invalid("DFM evidence", "no capable profile was recorded"))?;
+        let created_at_ms = self.clock.now_ms();
+        let expires_at_ms = created_at_ms
+            .checked_add(u64::from(book.validity_days) * DAY_MS)
+            .ok_or_else(|| Error::invalid("quote", "expiry time is out of range"))?;
+        let mut assumptions = report.assumptions;
+        assumptions.extend([
+            format!("Material: {material}. Uses the declared density, removal rate and time per hole; no toolpath has been generated."),
+            "Material and machining are rounded to cents per part. Setup, material and machining are the only charged lines; GST is rounded on the job total.".to_owned(),
+        ]);
+        let content = QuoteContent {
+            revision,
+            shop: tenant.clone(),
+            profile_name: profile_name.clone(),
+            profile: profile.clone(),
+            price_book: price_book.clone(),
+            dfm_evidence: dfm.id()?,
+            created_at_ms,
+            expires_at_ms,
+            assumptions,
+            open_questions: Vec::new(),
+            price,
+        };
+        let quote = content.id()?;
+        let result = quote_result(&quote, &content, "valid")?;
+        let plan = Plan::new(result);
+        Ok(if state.quotes.contains_key(&quote) {
+            plan
+        } else {
+            plan.event(EventKind::QuoteRecorded {
+                quote,
+                content: Box::new(content),
+            })
+        })
+    }
+
+    pub(super) fn plan_get_quote(
+        &self,
+        state: &TenantState,
+        shop: ShopRef<'_>,
+        quote: &Digest,
+    ) -> Result<Plan> {
+        let content = find_quote(state, quote)?;
+        let status = quote_status(state, shop, content, self.clock.now_ms())?;
+        Ok(Plan::new(quote_result(quote, content, status)?))
+    }
+
+    pub(super) fn plan_compare_quotes(
+        &self,
+        state: &TenantState,
+        shop: ShopRef<'_>,
+        a: &Digest,
+        b: &Digest,
+    ) -> Result<Plan> {
+        let from = find_quote(state, a)?;
+        let to = find_quote(state, b)?;
+        let now = self.clock.now_ms();
+        Ok(Plan::new(ToolResult::success("Compared both quotes: the deltas show B minus A.")
+            .meta("currency", "NZD")
+            .meta("a", json!({ "quote": a, "status": quote_status(state, shop, from, now)?, "price": from.price }))
+            .meta("b", json!({ "quote": b, "status": quote_status(state, shop, to, now)?, "price": to.price }))
+            .meta("deltas", serde_json::to_value(from.price.compare(&to.price)?)?)
+            .meta("quantity_delta", i64::from(to.price.quantity) - i64::from(from.price.quantity))))
+    }
+
+    pub(super) fn plan_options(
+        &self,
+        context: &Context,
+        state: &TenantState,
+        shop: ShopRef<'_>,
+        revision: Digest,
+    ) -> Result<Plan> {
+        let Some((tenant, shop)) = shop else {
+            return Ok(shop_required());
+        };
+        if shop.machine_profiles.is_empty() {
+            return Ok(profile_required());
+        }
+        let content = requested_revision(state, &revision)?;
+        let Some(inspection) = self.inspection(state, &revision) else {
+            return Ok(inspection_required());
+        };
+        let Some((dfm, report)) = self.current_dfm(context, state, tenant, shop, inspection)?
+        else {
+            return Ok(dfm_required());
+        };
+        let evidence = dfm.id()?;
+        if report.profiles.values().all(|p| p.findings.is_empty()) {
+            return Ok(Plan::new(
+                ToolResult::success("No blocking DFM findings to address.")
+                    .meta("evidence", evidence.as_str())
+                    .meta("options", json!([])),
+            ));
+        }
+        let Some(book) = &shop.price_book else {
+            return Ok(price_book_required());
+        };
+        let profiles = self.profiles(tenant, shop)?;
+        let book = self.price_book(tenant, book)?;
+        let shape = self.inspected_shape(context, inspection)?;
+        let options = Options {
+            book: &book,
+            profiles: &profiles,
+            shape: &shape,
+            material: content.material.as_deref(),
+            quantity: content.quantity,
+        };
+        let proposed = options.propose(&report);
+        Ok(Plan::new(ToolResult::success(format!("Proposed {} change(s) for the DFM findings; no revision was changed.", proposed.len()))
+            .meta("evidence", evidence.as_str())
+            .meta("options", serde_json::to_value(proposed)?)
+            .meta("assumptions", json!([
+                "Estimates use the revision quantity. Where no profile passes, pricing is hypothetical, not a quote.",
+                "Hole changes adjust only cylindrical volume, not the bounding box. Re-inspect the revised design.",
+            ]))
+            .next("Check that the changes meet the requirements, create a new revision, and run the checks before requesting a quote.")))
+    }
+}
+
+fn find_quote<'a>(state: &'a TenantState, quote: &Digest) -> Result<&'a QuoteContent> {
+    state
+        .quotes
+        .get(quote)
+        .ok_or_else(|| Error::not_found("quote", quote))
+}
+
+fn quote_status(
+    state: &TenantState,
+    shop: ShopRef<'_>,
+    quote: &QuoteContent,
+    now: u64,
+) -> Result<&'static str> {
+    let revision = requested_revision(state, &quote.revision)?;
+    let shop_current = shop.is_some_and(|(tenant, shop)| {
+        tenant == &quote.shop
+            && shop.price_book.as_ref() == Some(&quote.price_book)
+            && shop.machine_profiles.get(&quote.profile_name) == Some(&quote.profile)
+    });
+    Ok(
+        if !current_revision(state, &quote.revision, revision) || !shop_current {
+            "void"
+        } else if now >= quote.expires_at_ms {
+            "expired"
+        } else {
+            "valid"
+        },
+    )
+}
+
+fn quote_result(quote: &Digest, content: &QuoteContent, status: &str) -> Result<ToolResult> {
+    let total = content.price.total;
+    Ok(ToolResult::success(format!(
+        "Quote {quote} is {status}: {} NZD cents ex GST, {} cents GST, {} cents incl GST.",
+        total.ex_gst_cents, total.gst_cents, total.incl_gst_cents,
+    ))
+    .meta("quote", quote.as_str())
+    .meta("status", status)
+    .meta("record", serde_json::to_value(content)?))
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum Change<'a> {
+    Hole {
+        diameter_mm: f64,
+        depth_mm: f64,
+    },
+    Material {
+        material: &'a str,
+    },
+    Profile {
+        profile: &'a str,
+    },
+    MoreTravel {
+        min_travel_mm: [f64; 3],
+    },
+    Scale {
+        factor: f64,
+        bbox_mm: [f64; 3],
+    },
+    Tool {
+        max_diameter_mm: f64,
+        min_reach_mm: f64,
+    },
+}
+
+#[derive(Serialize)]
+struct OptionEstimate<'a> {
+    profile: &'a str,
+    finding: &'a DfmFinding,
+    change: Change<'a>,
+    reason: String,
+    remaining_findings: Vec<DfmFinding>,
+    before: Option<PriceBreakdown>,
+    after: Option<PriceBreakdown>,
+    before_profile: Option<String>,
+    after_profile: Option<String>,
+    deltas: Option<PriceDelta>,
+    estimate_limits: Vec<String>,
+}
+
+struct Options<'a> {
+    book: &'a PriceBook,
+    profiles: &'a Profiles,
+    shape: &'a PartShape,
+    material: Option<&'a str>,
+    quantity: Option<u32>,
+}
+
+impl Options<'_> {
+    fn estimate(
+        &self,
+        profile: &str,
+        shape: &PartShape,
+        material: Option<&str>,
+    ) -> Result<PriceBreakdown> {
+        let qty = self
+            .quantity
+            .ok_or_else(|| Error::invalid("estimate", "declare a quantity on the revision"))?;
+        let material = material
+            .ok_or_else(|| Error::invalid("estimate", "declare a material on the revision"))?;
+        price(shape, material, profile, self.book, qty)
+    }
+
+    fn estimate_candidate(
+        &self,
+        profile: &MachineProfile,
+        shape: &PartShape,
+        material: Option<&str>,
+        allowance: f64,
+    ) -> Result<(String, PriceBreakdown)> {
+        let mut best: Option<(String, PriceBreakdown)> = None;
+        for candidate in
+            self.profiles
+                .values()
+                .map(|p| if p.name == profile.name { profile } else { p })
+        {
+            if profile_check(shape, material, candidate, allowance).is_empty() {
+                let price = self.estimate(&candidate.name, shape, material)?;
+                if best
+                    .as_ref()
+                    .is_none_or(|(_, old)| price.total.ex_gst_cents < old.total.ex_gst_cents)
+                {
+                    best = Some((candidate.name.clone(), price));
+                }
+            }
+        }
+        match best {
+            Some(best) => Ok(best),
+            None => Ok((
+                profile.name.clone(),
+                self.estimate(&profile.name, shape, material)?,
+            )),
+        }
+    }
+
+    fn propose<'a>(&'a self, report: &'a DfmReport) -> Vec<OptionEstimate<'a>> {
+        let mut options = Vec::new();
+        let allowance = self.book.stock_allowance_mm_per_side;
+        for (name, check) in &report.profiles {
+            let Some(profile) = self.profiles.get(name) else {
+                continue;
+            };
+            for finding in &check.findings {
+                let mut shape = None;
+                let mut material = self.material;
+                let mut target = profile;
+                let mut proposed_tool = None;
+                let alternative = self.profiles.values().find(|candidate| {
+                    candidate.name != *name
+                        && profile_check(self.shape, material, candidate, allowance).is_empty()
+                });
+                let (change, reason) = match finding.issue {
+                    DfmIssue::Material => {
+                        let selected = profile
+                            .materials
+                            .iter()
+                            .find(|m| self.book.materials.contains_key(*m))
+                            .or_else(|| profile.materials.first());
+                        let Some(selected) = selected else { continue };
+                        material = Some(selected);
+                        (
+                            Change::Material { material: selected },
+                            format!("Use {selected}, which this profile is declared to cut."),
+                        )
+                    }
+                    DfmIssue::Travel { .. } if alternative.is_some() => {
+                        let Some(alt) = alternative else { continue };
+                        target = alt;
+                        (
+                            Change::Profile { profile: &alt.name },
+                            format!("The original geometry fits {} as declared.", alt.name),
+                        )
+                    }
+                    DfmIssue::Travel { .. } => {
+                        let factor = profile
+                            .travel_mm
+                            .into_iter()
+                            .zip(self.shape.bbox_mm)
+                            .map(|(travel, size)| (travel - 2.0 * allowance) / size)
+                            .fold(1.0, f64::min);
+                        if factor <= 0.0 {
+                            options.push(OptionEstimate {
+                                profile: name, finding, change: Change::MoreTravel { min_travel_mm: self.shape.stock_mm(allowance) },
+                                reason: "Select a profile with travel larger than the stock allowances before resizing the part.".to_owned(),
+                                remaining_findings: check.findings.clone(), before: self.estimate(name, self.shape, material).ok(),
+                                after: None, before_profile: None, after_profile: None, deltas: None,
+                                estimate_limits: vec!["No declared replacement profile fits the stock.".to_owned()],
+                            });
+                            continue;
+                        }
+                        let bbox_mm = self.shape.bbox_mm.map(|size| size * factor);
+                        let mut holes = self.shape.holes.clone();
+                        for hole in &mut holes {
+                            hole.length_mm *= factor;
+                            hole.diameter_mm *= factor;
+                        }
+                        shape = Some(PartShape {
+                            bbox_mm,
+                            volume_mm3: self.shape.volume_mm3 * factor.powi(3),
+                            holes,
+                        });
+                        (Change::Scale { factor, bbox_mm }, format!("Scale the design to {:.2}% to fit the travel with stock; verify all dimensions still meet the requirements.", 100.0 * factor))
+                    }
+                    DfmIssue::HoleDiameter | DfmIssue::HoleReach => {
+                        let Some(hole) = self
+                            .shape
+                            .holes
+                            .iter()
+                            .find(|hole| hole.id == finding.location)
+                        else {
+                            continue;
+                        };
+                        let reach = required_reach(hole);
+                        let reachable = profile
+                            .tools
+                            .iter()
+                            .filter(|t| t.reach_mm >= reach)
+                            .min_by(|a, b| a.diameter_mm.total_cmp(&b.diameter_mm));
+                        let (diameter, depth) = if let Some(tool) = reachable {
+                            (hole.diameter_mm.max(tool.diameter_mm), hole.length_mm)
+                        } else if hole.through != Some(true) {
+                            let Some(tool) = profile.tools.iter().min_by(|a, b| {
+                                a.diameter_mm
+                                    .total_cmp(&b.diameter_mm)
+                                    .then_with(|| b.reach_mm.total_cmp(&a.reach_mm))
+                            }) else {
+                                continue;
+                            };
+                            (hole.diameter_mm.max(tool.diameter_mm), tool.reach_mm)
+                        } else {
+                            if let Some(alt) = alternative {
+                                target = alt;
+                            } else {
+                                let mut adjusted = profile.clone();
+                                adjusted.tools.push(crate::shop::CuttingTool {
+                                    diameter_mm: hole.diameter_mm,
+                                    reach_mm: reach,
+                                });
+                                proposed_tool = Some(adjusted);
+                            }
+                            (hole.diameter_mm, hole.length_mm)
+                        };
+                        if let Some(adjusted) = &proposed_tool {
+                            target = adjusted;
+                            (Change::Tool { max_diameter_mm: diameter, min_reach_mm: reach },
+                             format!("Ask shop staff to validate a tool at most {diameter:.3} mm wide with at least {reach:.3} mm of reach. The estimate holds declared rates and times fixed."))
+                        } else if let Some(alt) = alternative.filter(|_| target.name != *name) {
+                            (
+                                Change::Profile { profile: &alt.name },
+                                format!(
+                                    "{} can make this hole without changing the geometry.",
+                                    alt.name
+                                ),
+                            )
+                        } else {
+                            shape = Some(self.shape.with_hole(&hole.id, diameter, depth));
+                            (Change::Hole { diameter_mm: diameter, depth_mm: depth },
+                             format!("Change {} to {diameter:.3} mm diameter and {depth:.3} mm depth; verify wall thickness and clearances.", hole.id))
+                        }
+                    }
+                };
+                let adjusted = shape.as_ref().unwrap_or(self.shape);
+                let before = self.estimate_candidate(profile, self.shape, self.material, allowance);
+                let after = self.estimate_candidate(target, adjusted, material, allowance);
+                let mut estimate_limits = Vec::new();
+                let (before_profile, before) = before
+                    .map(|(p, b)| (Some(p), Some(b)))
+                    .unwrap_or_else(|err| {
+                        estimate_limits.push(format!("Before: {err}"));
+                        (None, None)
+                    });
+                let (after_profile, after) =
+                    after
+                        .map(|(p, b)| (Some(p), Some(b)))
+                        .unwrap_or_else(|err| {
+                            estimate_limits.push(format!("After: {err}"));
+                            (None, None)
+                        });
+                let deltas = before
+                    .as_ref()
+                    .zip(after.as_ref())
+                    .and_then(|(a, b)| a.compare(b).ok());
+                options.push(OptionEstimate {
+                    profile: name,
+                    finding,
+                    change,
+                    reason,
+                    remaining_findings: profile_check(adjusted, material, target, allowance),
+                    before,
+                    after,
+                    before_profile,
+                    after_profile,
+                    deltas,
+                    estimate_limits,
+                });
+            }
+        }
+        options
+    }
+}

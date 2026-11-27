@@ -22,14 +22,24 @@ use crate::requirement::{Measure, QuestionContent, RequirementContent, Requireme
 use crate::research::ResearchCommand;
 use crate::result::ToolResult;
 use crate::revision::RevisionContent;
+use crate::shop::{MachineProfile, PriceBook};
 use crate::state::TenantState;
 use crate::units::LengthUnit;
+
+mod shop_commands;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    Staff,
+    Customer,
+}
 
 /// Who is asking, and for which tenant.
 #[derive(Clone, Debug)]
 pub struct Context {
     pub tenant: TenantId,
     pub actor: ActorId,
+    pub role: Role,
 }
 
 #[derive(Clone, Debug)]
@@ -92,6 +102,44 @@ pub enum Command {
     },
     /// A command of the R&D harness.
     Research(ResearchCommand),
+    DeclareMachineProfile {
+        content: MachineProfile,
+    },
+    DeclarePriceBook {
+        content: PriceBook,
+    },
+    CheckDfm {
+        revision: Digest,
+    },
+    ProposeOptions {
+        revision: Digest,
+    },
+    RequestQuote {
+        revision: Digest,
+        quantity: Option<u32>,
+    },
+    GetQuote {
+        quote: Digest,
+    },
+    CompareQuotes {
+        a: Digest,
+        b: Digest,
+    },
+    GetCapabilities,
+}
+
+impl Command {
+    fn reads_shop(&self) -> bool {
+        matches!(
+            self,
+            Self::CheckDfm { .. }
+                | Self::ProposeOptions { .. }
+                | Self::RequestQuote { .. }
+                | Self::GetQuote { .. }
+                | Self::CompareQuotes { .. }
+                | Self::GetCapabilities
+        )
+    }
 }
 
 /// What a command will write, worked out before anything is written.
@@ -159,6 +207,7 @@ pub const CROSS_CHECK_ABSOLUTE_MM: f64 = 0.05;
 
 pub const INSPECT_CHECK: &str = "geometry.inspect";
 pub const REQUIREMENTS_CHECK: &str = "requirements.check";
+pub use crate::shop::DFM_CHECK;
 
 pub trait Clock: Send + Sync {
     /// Milliseconds since the Unix epoch, UTC.
@@ -181,6 +230,7 @@ pub struct Hub {
     log: FsEventLog,
     clock: Box<dyn Clock>,
     geometry: Option<Box<dyn GeometryWorker>>,
+    shop: Option<TenantId>,
     /// Each tenant's cached state behind its own lock, so a stalled tenant holds up no other.
     states: Mutex<HashMap<TenantId, Arc<Mutex<Option<TenantState>>>>>,
 }
@@ -197,6 +247,7 @@ impl Hub {
             log: FsEventLog::new(root),
             clock,
             geometry: None,
+            shop: None,
             states: Mutex::new(HashMap::new()),
         }
     }
@@ -204,6 +255,12 @@ impl Hub {
     /// Gives the hub a geometry worker for the inspect and render commands.
     pub fn with_geometry(mut self, worker: Box<dyn GeometryWorker>) -> Self {
         self.geometry = Some(worker);
+        self
+    }
+
+    /// Selects the tenant whose declared profiles and price book the hub uses.
+    pub fn with_shop(mut self, tenant: TenantId) -> Self {
+        self.shop = Some(tenant);
         self
     }
 
@@ -278,14 +335,20 @@ impl Hub {
     }
 
     fn run(&self, context: &Context, command: Command) -> Result<ToolResult> {
+        let shop = self.shop.as_ref().filter(|_| command.reads_shop());
+        let shop_snapshot = shop
+            .filter(|shop| *shop != &context.tenant)
+            .map(|shop| self.state(shop))
+            .transpose()?;
         // The tenant's file lock comes first and is held through commit; only this
         // tenant's cache is locked after it, so other tenants never wait on it.
         let writer = self.log.lock_tenant(&context.tenant)?;
         let slot = self.slot(&context.tenant)?;
         let mut cached = Self::lock(&slot)?;
         let state = self.loaded(&mut cached, &context.tenant)?;
+        let shop = shop.map(|shop| (shop, shop_snapshot.as_ref().unwrap_or(state)));
         let base_seq = state.seq;
-        let plan = self.plan(context, state, command)?;
+        let plan = self.plan(context, state, shop, command)?;
         if plan.kinds.is_empty() {
             return Ok(plan.result);
         }
@@ -327,6 +390,9 @@ impl Hub {
                 return Err(error);
             }
         };
+        let state = states
+            .get_mut(&context.tenant)
+            .ok_or_else(|| Error::not_found("tenant", &context.tenant))?;
         for event in events {
             state.apply(&event)?;
             result = result
@@ -336,7 +402,13 @@ impl Hub {
         Ok(result)
     }
 
-    fn plan(&self, context: &Context, state: &TenantState, command: Command) -> Result<Plan> {
+    fn plan(
+        &self,
+        context: &Context,
+        state: &TenantState,
+        shop: Option<(&TenantId, &TenantState)>,
+        command: Command,
+    ) -> Result<Plan> {
         Ok(match command {
             Command::CreatePart { part, name } => {
                 let result = ToolResult::success(format!("Created part {part}."))
@@ -499,6 +571,22 @@ impl Hub {
                 let (record, result) = state.research.plan(command)?;
                 Plan::new(result).event(EventKind::Research { record })
             }
+            Command::DeclareMachineProfile { content } => {
+                self.plan_declare_profile(context, state, content)?
+            }
+            Command::DeclarePriceBook { content } => {
+                self.plan_declare_price_book(context, state, content)?
+            }
+            Command::CheckDfm { revision } => self.plan_dfm(context, state, shop, revision)?,
+            Command::ProposeOptions { revision } => {
+                self.plan_options(context, state, shop, revision)?
+            }
+            Command::RequestQuote { revision, quantity } => {
+                self.plan_quote(context, state, shop, revision, quantity)?
+            }
+            Command::GetQuote { quote } => self.plan_get_quote(state, shop, &quote)?,
+            Command::CompareQuotes { a, b } => self.plan_compare_quotes(state, shop, &a, &b)?,
+            Command::GetCapabilities => self.plan_capabilities(shop)?,
         })
     }
 
@@ -761,8 +849,8 @@ impl Hub {
             .get(&revision)
             .ok_or_else(|| Error::not_found("revision", &revision))?;
         let inspection = state
-            .latest_evidence(|e| e.revision == revision && e.check == INSPECT_CHECK)
-            .filter(|e| e.passed)
+            .latest_check(&revision, INSPECT_CHECK)
+            .filter(|inspection| inspection.passed)
             .ok_or_else(|| {
                 Error::invalid(
                     "revision",
@@ -827,6 +915,7 @@ impl Hub {
             serde_json::to_vec_pretty(&json!({
                 "revision": revision.as_str(),
                 "inspection": inspection.report.as_str(),
+                "inspection_evidence": inspection.id()?,
                 "outcomes": outcomes,
                 "open_questions": open,
             }))?,
@@ -867,12 +956,10 @@ impl Hub {
             );
         }
         plan.result = result;
-        {
-            plan.kinds.push(EventKind::EvidenceRecorded {
-                evidence,
-                content: evidence_content,
-            });
-        }
+        plan.kinds.push(EventKind::EvidenceRecorded {
+            evidence,
+            content: evidence_content,
+        });
         Ok(plan)
     }
 }

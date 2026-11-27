@@ -1,0 +1,488 @@
+//! Declared shop capabilities, DFM reports and deterministic NZD pricing.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::f64::consts::PI;
+
+use serde::{Deserialize, Serialize};
+
+use crate::canonical;
+use crate::error::{Error, Result};
+use crate::geometry::{Feature, FeatureKind, GeometryReport};
+use crate::ids::{Digest, TenantId};
+
+pub const DFM_CHECK: &str = "dfm.check";
+pub(crate) const DAY_MS: u64 = 86_400_000;
+const MICRO: u128 = 1_000_000;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CuttingTool {
+    pub diameter_mm: f64,
+    pub reach_mm: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MachineProfile {
+    pub name: String,
+    pub travel_mm: [f64; 3],
+    pub materials: BTreeSet<String>,
+    pub tools: Vec<CuttingTool>,
+}
+
+fn positive(value: f64) -> bool {
+    value.is_finite() && value > 0.0
+}
+
+impl MachineProfile {
+    pub fn validate(&self) -> Result<()> {
+        if self.name.trim().is_empty() {
+            return Err(Error::invalid(
+                "machine profile",
+                "declare a non-empty name",
+            ));
+        }
+        if !self.travel_mm.into_iter().all(positive) {
+            return Err(Error::invalid(
+                "machine profile",
+                "declare positive, finite X, Y and Z travel in mm",
+            ));
+        }
+        if self.materials.is_empty() || self.materials.iter().any(|m| m.trim().is_empty()) {
+            return Err(Error::invalid(
+                "machine profile",
+                "declare the materials the machine can cut",
+            ));
+        }
+        if self.tools.is_empty()
+            || self
+                .tools
+                .iter()
+                .any(|t| !positive(t.diameter_mm) || !positive(t.reach_mm))
+        {
+            return Err(Error::invalid(
+                "machine profile",
+                "declare tools with positive, finite diameter and reach in mm",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaterialPrice {
+    pub density_kg_m3: f64,
+    pub price_per_kg_cents: u64,
+    pub removal_rate_mm3_min: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PriceBook {
+    pub materials: BTreeMap<String, MaterialPrice>,
+    pub machine_rate_cents_per_hour: BTreeMap<String, u64>,
+    pub setup_cents: u64,
+    pub per_hole_minutes: f64,
+    pub stock_allowance_mm_per_side: f64,
+    pub gst_basis_points: u32,
+    pub validity_days: u32,
+}
+
+impl PriceBook {
+    pub fn validate(&self) -> Result<()> {
+        if self.materials.is_empty()
+            || self.materials.iter().any(|(name, material)| {
+                name.trim().is_empty()
+                    || micro(material.density_kg_m3).is_none_or(|v| v == 0)
+                    || micro(material.removal_rate_mm3_min).is_none_or(|v| v == 0)
+            })
+        {
+            return Err(Error::invalid("price book", "declare materials with positive density and removal rate (precision: six decimals)"));
+        }
+        if self.machine_rate_cents_per_hour.is_empty()
+            || self
+                .machine_rate_cents_per_hour
+                .keys()
+                .any(|name| name.trim().is_empty())
+        {
+            return Err(Error::invalid(
+                "price book",
+                "declare hourly rates by machine profile name",
+            ));
+        }
+        if micro(self.per_hole_minutes).is_none()
+            || !self.stock_allowance_mm_per_side.is_finite()
+            || self.stock_allowance_mm_per_side < 0.0
+            || self.gst_basis_points > 10_000
+            || self.validity_days == 0
+        {
+            return Err(Error::invalid("price book", "declare nonnegative finite time and stock allowance, GST from 0 to 10000 basis points, and positive validity days"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    Blocking,
+    Warning,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DfmIssue {
+    Travel { axis: usize },
+    Material,
+    HoleDiameter,
+    HoleReach,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DfmFinding {
+    pub severity: Severity,
+    pub location: String,
+    pub reason: String,
+    pub issue: DfmIssue,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileCheck {
+    pub profile: Digest,
+    pub capable: bool,
+    pub findings: Vec<DfmFinding>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DfmReport {
+    pub revision: Digest,
+    pub inspection: Digest,
+    pub shop: TenantId,
+    pub price_book: Option<Digest>,
+    pub profiles: BTreeMap<String, ProfileCheck>,
+    pub assumptions: Vec<String>,
+}
+
+pub(crate) struct PartShape {
+    pub bbox_mm: [f64; 3],
+    pub volume_mm3: f64,
+    pub holes: Vec<Feature>,
+}
+
+impl PartShape {
+    pub fn from_report(report: &GeometryReport) -> Result<Self> {
+        let m = report
+            .measurements
+            .as_ref()
+            .ok_or_else(|| Error::invalid("geometry inspection", "it has no measurements"))?;
+        let bbox_mm = std::array::from_fn(|i| m.bbox_max_mm[i] - m.bbox_min_mm[i]);
+        let holes: Vec<_> = report
+            .features
+            .iter()
+            .filter(|f| f.kind == FeatureKind::Hole)
+            .cloned()
+            .collect();
+        if !bbox_mm.into_iter().all(positive)
+            || !positive(m.volume_mm3)
+            || holes
+                .iter()
+                .any(|f| !positive(f.diameter_mm) || !positive(f.length_mm))
+        {
+            return Err(Error::invalid(
+                "geometry inspection",
+                "part size, volume and hole sizes must be positive and finite",
+            ));
+        }
+        Ok(Self {
+            bbox_mm,
+            volume_mm3: m.volume_mm3,
+            holes,
+        })
+    }
+
+    pub fn stock_mm(&self, allowance: f64) -> [f64; 3] {
+        self.bbox_mm.map(|size| size + 2.0 * allowance)
+    }
+
+    pub fn with_hole(&self, id: &str, diameter_mm: f64, length_mm: f64) -> Self {
+        let mut adjusted = Self {
+            bbox_mm: self.bbox_mm,
+            volume_mm3: self.volume_mm3,
+            holes: self.holes.clone(),
+        };
+        if let Some(hole) = adjusted.holes.iter_mut().find(|h| h.id == id) {
+            let volume = |d: f64, l: f64| PI * (d / 2.0).powi(2) * l;
+            adjusted.volume_mm3 +=
+                volume(hole.diameter_mm, hole.length_mm) - volume(diameter_mm, length_mm);
+            hole.diameter_mm = diameter_mm;
+            hole.length_mm = length_mm;
+        }
+        adjusted
+    }
+}
+
+fn fits(required: f64, available: f64) -> bool {
+    required.is_finite() && required <= available + 1e-9 * available
+}
+
+pub(crate) fn required_reach(hole: &Feature) -> f64 {
+    if hole.through == Some(true) {
+        hole.length_mm / 2.0
+    } else {
+        hole.length_mm
+    }
+}
+
+pub(crate) fn profile_check(
+    shape: &PartShape,
+    material: Option<&str>,
+    profile: &MachineProfile,
+    allowance: f64,
+) -> Vec<DfmFinding> {
+    let mut findings = Vec::new();
+    let mut block = |location: &str, issue, reason| {
+        findings.push(DfmFinding {
+            severity: Severity::Blocking,
+            location: location.to_owned(),
+            reason,
+            issue,
+        })
+    };
+    for (axis, ((required, available), axis_name)) in shape
+        .stock_mm(allowance)
+        .into_iter()
+        .zip(profile.travel_mm)
+        .zip(["X", "Y", "Z"])
+        .enumerate()
+    {
+        if !fits(required, available) {
+            block("part", DfmIssue::Travel { axis }, format!(
+                "Part (including stock) needs {required:.3} mm on {axis_name}; {} has {available:.3} mm of travel.",
+                profile.name
+            ));
+        }
+    }
+    match material {
+        Some(material) if profile.materials.contains(material) => {}
+        Some(material) => block("material", DfmIssue::Material, format!(
+            "{} is not declared to cut {material}; declared materials: {}.",
+            profile.name, profile.materials.iter().cloned().collect::<Vec<_>>().join(", ")
+        )),
+        None => block("material", DfmIssue::Material,
+            "The revision does not declare a material; select a material and create a new revision.".to_owned()),
+    }
+    for hole in &shape.holes {
+        let diameter = hole.diameter_mm;
+        let length = hole.length_mm;
+        let reach = required_reach(hole);
+        let best_reach = profile
+            .tools
+            .iter()
+            .filter(|t| fits(t.diameter_mm, diameter))
+            .map(|t| t.reach_mm)
+            .reduce(f64::max);
+        let prefix = format!(
+            "Hole {} is {diameter:.3} mm in diameter and {length:.3} mm deep",
+            hole.id
+        );
+        match best_reach {
+            None => {
+                if let Some(smallest) = profile.tools.iter().map(|t| t.diameter_mm).reduce(f64::min) {
+                    block(&hole.id, DfmIssue::HoleDiameter, format!(
+                        "{prefix}; the smallest tool on {} is {smallest:.3} mm.", profile.name
+                    ));
+                }
+            }
+            Some(best) if !fits(reach, best) => block(&hole.id, DfmIssue::HoleReach, format!(
+                "{prefix} and needs {reach:.3} mm of reach; a tool that fits on {} reaches at most {best:.3} mm.",
+                profile.name
+            )),
+            Some(_) => {}
+        }
+    }
+    findings
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Amount {
+    pub ex_gst_cents: i64,
+    pub gst_cents: i64,
+    pub incl_gst_cents: i64,
+}
+
+impl Amount {
+    fn new(ex_gst: i64, gst: i64) -> Option<Self> {
+        Some(Self {
+            ex_gst_cents: ex_gst,
+            gst_cents: gst,
+            incl_gst_cents: ex_gst.checked_add(gst)?,
+        })
+    }
+
+    fn delta(a: Self, b: Self) -> Result<Self> {
+        let subtract = |before: i64, after: i64| {
+            after
+                .checked_sub(before)
+                .ok_or_else(|| Error::invalid("quote delta", "the amount is out of range"))
+        };
+        Ok(Self {
+            ex_gst_cents: subtract(a.ex_gst_cents, b.ex_gst_cents)?,
+            gst_cents: subtract(a.gst_cents, b.gst_cents)?,
+            incl_gst_cents: subtract(a.incl_gst_cents, b.incl_gst_cents)?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PriceBreakdown {
+    pub currency: String,
+    pub gst_basis_points: u32,
+    pub quantity: u32,
+    pub setup: Amount,
+    pub material: Amount,
+    pub machining: Amount,
+    pub per_part: Amount,
+    pub total: Amount,
+    pub machining_micro_minutes_per_part: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PriceDelta {
+    pub setup: Amount,
+    pub material: Amount,
+    pub machining: Amount,
+    pub per_part: Amount,
+    pub total: Amount,
+}
+
+impl PriceBreakdown {
+    pub fn compare(&self, to: &Self) -> Result<PriceDelta> {
+        Ok(PriceDelta {
+            setup: Amount::delta(self.setup, to.setup)?,
+            material: Amount::delta(self.material, to.material)?,
+            machining: Amount::delta(self.machining, to.machining)?,
+            per_part: Amount::delta(self.per_part, to.per_part)?,
+            total: Amount::delta(self.total, to.total)?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuoteContent {
+    pub revision: Digest,
+    pub shop: TenantId,
+    pub profile_name: String,
+    pub profile: Digest,
+    pub price_book: Digest,
+    pub dfm_evidence: Digest,
+    pub created_at_ms: u64,
+    pub expires_at_ms: u64,
+    pub assumptions: Vec<String>,
+    pub open_questions: Vec<Digest>,
+    pub price: PriceBreakdown,
+}
+
+impl QuoteContent {
+    pub fn id(&self) -> Result<Digest> {
+        canonical::digest(self)
+    }
+}
+
+fn micro(value: f64) -> Option<u128> {
+    let scaled = (value * MICRO as f64).round();
+    (value >= 0.0 && scaled < u64::MAX as f64).then_some(scaled as u128)
+}
+
+fn round_ratio(num: u128, denom: u128) -> Option<u128> {
+    num.checked_add(denom / 2)?.checked_div(denom)
+}
+
+fn cents(num: u128, denom: u128) -> Option<i64> {
+    i64::try_from(round_ratio(num, denom)?).ok()
+}
+
+fn price_from_inputs(
+    shape: &PartShape,
+    material: &MaterialPrice,
+    rate: u64,
+    book: &PriceBook,
+    qty: u32,
+) -> Option<PriceBreakdown> {
+    let stock = shape
+        .stock_mm(book.stock_allowance_mm_per_side)
+        .into_iter()
+        .product::<f64>();
+    let stock_micro = micro(stock)?;
+    let part_micro = micro(shape.volume_mm3)?;
+    if part_micro == 0 {
+        return None;
+    }
+    let removed_micro = stock_micro.checked_sub(part_micro)?;
+    let material_per_part = cents(
+        stock_micro
+            .checked_mul(micro(material.density_kg_m3)?)?
+            .checked_mul(u128::from(material.price_per_kg_cents))?,
+        MICRO * MICRO * 1_000_000_000,
+    )?;
+    let time_micro = round_ratio(
+        removed_micro.checked_mul(MICRO)?,
+        micro(material.removal_rate_mm3_min)?,
+    )?
+    .checked_add(micro(book.per_hole_minutes)?.checked_mul(shape.holes.len() as u128)?)?;
+    let machining_per_part = cents(time_micro.checked_mul(u128::from(rate))?, 60 * MICRO)?;
+    let gst = |cost: i64| {
+        cents(
+            (cost as u128).checked_mul(u128::from(book.gst_basis_points))?,
+            10_000,
+        )
+    };
+    let setup = i64::try_from(book.setup_cents).ok()?;
+    let material = material_per_part.checked_mul(i64::from(qty))?;
+    let machining = machining_per_part.checked_mul(i64::from(qty))?;
+    let setup_plus_material = setup.checked_add(material)?;
+    let total = setup_plus_material.checked_add(machining)?;
+    let per_part = material_per_part.checked_add(machining_per_part)?;
+    // Round GST on the invoice; allocate its cents in line order so the lines sum.
+    Some(PriceBreakdown {
+        currency: "NZD".to_owned(),
+        gst_basis_points: book.gst_basis_points,
+        quantity: qty,
+        setup: Amount::new(setup, gst(setup)?)?,
+        material: Amount::new(material, gst(setup_plus_material)? - gst(setup)?)?,
+        machining: Amount::new(machining, gst(total)? - gst(setup_plus_material)?)?,
+        per_part: Amount::new(per_part, gst(per_part)?)?,
+        total: Amount::new(total, gst(total)?)?,
+        machining_micro_minutes_per_part: u64::try_from(time_micro).ok()?,
+    })
+}
+
+pub(crate) fn price(
+    shape: &PartShape,
+    material: &str,
+    profile: &str,
+    book: &PriceBook,
+    qty: u32,
+) -> Result<PriceBreakdown> {
+    let material_price = book.materials.get(material).ok_or_else(|| {
+        Error::invalid(
+            "price book",
+            format!("declare pricing for material {material}"),
+        )
+    })?;
+    let rate = book
+        .machine_rate_cents_per_hour
+        .get(profile)
+        .ok_or_else(|| {
+            Error::invalid(
+                "price book",
+                format!("declare an hourly rate for profile {profile}"),
+            )
+        })?;
+    price_from_inputs(shape, material_price, *rate, book, qty).ok_or_else(|| {
+        Error::invalid(
+            "quote estimate",
+            "volume, machining time or totals are outside the supported range",
+        )
+    })
+}

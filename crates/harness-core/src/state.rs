@@ -11,6 +11,7 @@ use crate::ids::{ActorId, Digest, PartId};
 use crate::requirement::{QuestionContent, RequirementContent};
 use crate::research::ResearchState;
 use crate::revision::RevisionContent;
+use crate::shop::{QuoteContent, DFM_CHECK};
 
 /// Maximum byte length for free-form text metadata fields (part name, media type, material, etc.).
 pub const MAX_FIELD_LEN: usize = 256;
@@ -75,6 +76,12 @@ pub struct TenantState {
     /// Experiments and promoted practices of the R&D harness.
     #[serde(default)]
     pub research: ResearchState,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub machine_profiles: BTreeMap<String, Digest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_book: Option<Digest>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub quotes: BTreeMap<Digest, QuoteContent>,
     /// Number of events applied.
     pub seq: u64,
 }
@@ -271,6 +278,43 @@ impl TenantState {
                 }
             }
             EventKind::Research { record } => self.research.check(record, &self.artifacts)?,
+            EventKind::MachineProfileDeclared { name, profile } => {
+                if name.trim().is_empty() || self.machine_profiles.get(name) == Some(profile) {
+                    return Err(Error::invalid(
+                        "machine profile",
+                        "empty name or already current",
+                    ));
+                }
+                if !self.artifacts.contains_key(profile) {
+                    return Err(Error::not_found("machine profile artifact", profile));
+                }
+            }
+            EventKind::PriceBookDeclared { price_book } => {
+                if self.price_book.as_ref() == Some(price_book) {
+                    return Err(Error::invalid("price book", "already current"));
+                }
+                if !self.artifacts.contains_key(price_book) {
+                    return Err(Error::not_found("price book artifact", price_book));
+                }
+            }
+            EventKind::QuoteRecorded { quote, content } => {
+                if &content.id()? != quote || self.quotes.contains_key(quote) {
+                    return Err(Error::invalid(
+                        "quote",
+                        "incorrect hash or already recorded",
+                    ));
+                }
+                let dfm = self
+                    .evidence
+                    .get(&content.dfm_evidence)
+                    .ok_or_else(|| Error::not_found("DFM evidence", &content.dfm_evidence))?;
+                if dfm.check != DFM_CHECK || !dfm.passed || dfm.revision != content.revision {
+                    return Err(Error::invalid(
+                        "quote",
+                        "DFM evidence did not pass for this revision",
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -308,6 +352,10 @@ impl TenantState {
             .rev()
             .filter_map(|id| self.evidence.get(id))
             .find(|content| keep(content))
+    }
+
+    pub fn latest_check(&self, revision: &Digest, check: &str) -> Option<&EvidenceContent> {
+        self.latest_evidence(|e| &e.revision == revision && e.check == check)
     }
 
     /// Requirements of a part, in identifier order.
@@ -475,6 +523,15 @@ impl TenantState {
                 self.evidence_order.push(evidence.clone());
             }
             EventKind::Research { record } => self.research.apply(record, actor, at_ms)?,
+            EventKind::MachineProfileDeclared { name, profile } => {
+                self.machine_profiles.insert(name.clone(), profile.clone());
+            }
+            EventKind::PriceBookDeclared { price_book } => {
+                self.price_book = Some(price_book.clone());
+            }
+            EventKind::QuoteRecorded { quote, content } => {
+                self.quotes.insert(quote.clone(), content.as_ref().clone());
+            }
         }
         Ok(())
     }
