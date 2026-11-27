@@ -598,6 +598,27 @@ fn exact(values: &[f64]) -> Option<Exact> {
     })
 }
 
+fn exact_stock_bounds(bounds: StockBounds) -> Option<(BigRational, BigRational)> {
+    Some((
+        BigRational::from_float(bounds.certain_mm3.get())?,
+        BigRational::from_float(bounds.possible_mm3.get())?,
+    ))
+}
+
+fn published_stock_bound(value: &BigRational, lower: bool) -> Option<Number> {
+    let rounded = value.to_f64()?;
+    let binary = BigRational::from_float(rounded)?;
+    let text = decimal(rounded)?;
+    let outward = if lower && (&binary > value || &text > value) {
+        rounded.next_down()
+    } else if !lower && (&binary < value || &text < value) {
+        rounded.next_up()
+    } else {
+        rounded
+    };
+    Number::new(outward).ok()
+}
+
 struct ArmData {
     summary: ArmSummary,
     exact: Option<Exact>,
@@ -695,12 +716,7 @@ impl Experiment {
                         .stock_model
                         .as_ref()
                         .and_then(|run| run.bounds(&trial.measurements))
-                        .and_then(|bounds| {
-                            Some((
-                                decimal(bounds.certain_mm3.get())?,
-                                decimal(bounds.possible_mm3.get())?,
-                            ))
-                        })
+                        .and_then(exact_stock_bounds)
                     {
                         stock_lower += lower;
                         stock_upper += upper;
@@ -738,8 +754,8 @@ impl Experiment {
         });
         let stock_mean_bounds = stock_bounds.as_ref().and_then(|(lower, upper)| {
             Some(StockBounds {
-                certain_mm3: Number::new(lower.to_f64()?).ok()?,
-                possible_mm3: Number::new(upper.to_f64()?).ok()?,
+                certain_mm3: published_stock_bound(lower, true)?,
+                possible_mm3: published_stock_bound(upper, false)?,
             })
         });
         Ok(ArmData {
@@ -1551,6 +1567,38 @@ mod tests {
                 judge_stock(&criterion, better, &base, &data(limits.0, limits.1)).unwrap();
             assert_eq!(actual, verdict);
             assert_eq!(improvement.map(Number::get), percent);
+        }
+        let point = |value| {
+            let mut arm = data(0, 0);
+            let value = Number::new(value).unwrap();
+            arm.stock_bounds = exact_stock_bounds(StockBounds {
+                certain_mm3: value,
+                possible_mm3: value,
+            });
+            arm
+        };
+        // Exactly 10% lower in binary; shortest decimal endpoints give <10%.
+        let base = point(10.0 / 16_777_216.0);
+        let candidate = point(9.0 / 16_777_216.0);
+        let (verdict, _, improvement) =
+            judge_stock(&criterion, Better::Lower, &base, &candidate).unwrap();
+        assert_eq!(verdict, Verdict::Supported);
+        assert_eq!(improvement.map(Number::get), Some(10.0));
+    }
+
+    #[test]
+    fn published_stock_bounds_enclose_the_exact_mean() {
+        for value in [
+            BigRational::new(1.into(), 3.into()),
+            BigRational::new(5.into(), 3.into()),
+            BigRational::from_float(0.1).unwrap(),
+        ] {
+            let lower = published_stock_bound(&value, true).unwrap().get();
+            let upper = published_stock_bound(&value, false).unwrap().get();
+            assert!(BigRational::from_float(lower).unwrap() <= value);
+            assert!(BigRational::from_float(upper).unwrap() >= value);
+            assert!(decimal(lower).unwrap() <= value);
+            assert!(decimal(upper).unwrap() >= value);
         }
     }
 }
