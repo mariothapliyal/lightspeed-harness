@@ -166,17 +166,25 @@ impl<'a> HttpServer<'a> {
     }
 
     fn respond(&self, stream: TcpStream) {
-        if stream.set_read_timeout(Some(IO_TIMEOUT)).is_err()
-            || stream.set_write_timeout(Some(IO_TIMEOUT)).is_err()
-        {
-            return;
-        }
-        let mut reader = BufReader::new(stream);
-        let (status, body) = self.read_request(&mut reader);
-        let _ = write_response(reader.get_mut(), status, &body);
+        self.respond_before(stream, Instant::now() + IO_TIMEOUT);
     }
 
-    fn read_request(&self, reader: &mut BufReader<TcpStream>) -> (u16, Value) {
+    fn respond_before(&self, stream: TcpStream, deadline: Instant) {
+        if stream.set_write_timeout(Some(IO_TIMEOUT)).is_err() {
+            return;
+        }
+        let mut reader = BufReader::new(RequestReader {
+            stream,
+            deadline,
+            expired: false,
+        });
+        let (status, body) = self.read_request(&mut reader);
+        if !reader.get_ref().expired {
+            let _ = write_response(&mut reader.get_mut().stream, status, &body);
+        }
+    }
+
+    fn read_request(&self, reader: &mut BufReader<RequestReader>) -> (u16, Value) {
         let mut head = Vec::new();
         loop {
             let start = head.len();
@@ -189,6 +197,9 @@ impl<'a> HttpServer<'a> {
                 Ok(()) => {}
                 Err(_) => return bad_request(),
             }
+        }
+        if reader.get_mut().remaining().is_err() {
+            return bad_request();
         }
         let mut headers = [httparse::EMPTY_HEADER; 64];
         let mut request = httparse::Request::new(&mut headers);
@@ -203,7 +214,7 @@ impl<'a> HttpServer<'a> {
 
     fn route(
         &self,
-        reader: &mut BufReader<TcpStream>,
+        reader: &mut BufReader<RequestReader>,
         method: &str,
         path: &str,
         headers: &[httparse::Header<'_>],
@@ -264,6 +275,7 @@ impl<'a> HttpServer<'a> {
             Ok(Some(value)) if value.eq_ignore_ascii_case("100-continue") => {
                 if reader
                     .get_mut()
+                    .stream
                     .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
                     .is_err()
                 {
@@ -296,6 +308,9 @@ impl<'a> HttpServer<'a> {
                 "Send a JSON object of tool arguments.",
             );
         };
+        if reader.get_mut().remaining().is_err() {
+            return bad_request();
+        }
         match call(self.hub, identity, name, &arguments) {
             Ok(result) => (200, json!(result)),
             Err(CallError::UnknownTool) => refusal(
@@ -307,6 +322,44 @@ impl<'a> HttpServer<'a> {
                 refusal(400, &message, "Use the tool schema from GET /v1/tools.")
             }
         }
+    }
+}
+
+struct RequestReader {
+    stream: TcpStream,
+    deadline: Instant,
+    expired: bool,
+}
+
+impl RequestReader {
+    fn remaining(&mut self) -> io::Result<Duration> {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            self.expired = true;
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "HTTP request deadline expired",
+            ))
+        } else {
+            Ok(remaining)
+        }
+    }
+}
+
+impl Read for RequestReader {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        let remaining = self.remaining()?;
+        self.stream.set_read_timeout(Some(remaining))?;
+        let read = self.stream.read(bytes);
+        if read.as_ref().is_err_and(|error| {
+            matches!(
+                error.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            )
+        }) {
+            self.expired = true;
+        }
+        read
     }
 }
 
@@ -547,6 +600,41 @@ mod tests {
                 200
             );
         });
+    }
+
+    #[test]
+    fn the_same_deadline_bounds_trickled_headers_and_bodies() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::open(dir.path());
+        let server = server(&hub);
+        let address = server.local_addr().unwrap();
+        for initial in [
+            "GET /v1/tools HTTP/1.1\r\nHost: localhost\r\nX-Padding:",
+            "POST /v1/tools/capabilities.get HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer token\r\nContent-Length: 4\r\n\r\n",
+        ] {
+            thread::scope(|scope| {
+                let mut client = TcpStream::connect(address).unwrap();
+                client.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+                let worker = scope.spawn(|| {
+                    let stream = server.listener.accept().unwrap().0;
+                    server.respond_before(stream, Instant::now() + Duration::from_millis(320));
+                });
+                client.write_all(initial.as_bytes()).unwrap();
+                for _ in 0..3 {
+                    thread::sleep(Duration::from_millis(100));
+                    if client.write_all(b" ").is_err() {
+                        break;
+                    }
+                }
+                let mut byte = [0; 1];
+                match client.read(&mut byte) {
+                    Ok(0) => {}
+                    Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}
+                    result => assert!(matches!(result, Ok(0)), "expected a closed connection, got {result:?}"),
+                }
+                worker.join().unwrap();
+            });
+        }
     }
 
     #[test]
