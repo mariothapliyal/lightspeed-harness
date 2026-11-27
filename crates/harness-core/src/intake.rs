@@ -176,8 +176,9 @@ fn dimension(line: &str, bare: &str) -> Reading {
         .filter(|word| !word.is_empty())
         .collect();
     let has = |wanted: &[&str]| words.iter().any(|word| wanted.contains(word));
-    let says_length = has(&["depth", "deep", "length", "long"]);
-    let says_diameter = has(&["dia", "diameter", "bore"]) || text.contains(['Ø', '⌀', 'ø']);
+    let says_length = has(&["depth", "depths", "deep", "length", "lengths", "long"]);
+    let says_diameter =
+        has(&["dia", "diameter", "diameters", "bore", "bores"]) || text.contains(['Ø', '⌀', 'ø']);
     let measure = match (says_length, says_diameter || has(&["hole", "holes"])) {
         (true, _) if says_diameter => None,
         (true, _) => Some(Measure::Length),
@@ -282,10 +283,14 @@ fn unit_word(text: &str) -> String {
 /// Whether the text offers another size: "or 25", or a number with a
 /// length unit such as "25 mm".
 fn has_another_size(text: &str) -> bool {
-    let offers_alternative = text
-        .split(|c: char| !c.is_alphabetic())
-        .any(|word| word.eq_ignore_ascii_case("or"));
-    if offers_alternative && text.chars().any(|c| c.is_ascii_digit()) {
+    let lower = text.to_ascii_lowercase();
+    let offers_alternative = lower.match_indices("or").any(|(at, _)| {
+        let before = lower[..at].chars().next_back();
+        let after = lower[at + 2..].trim_start();
+        !before.is_some_and(|c| c.is_alphanumeric())
+            && after.starts_with(|c: char| c.is_ascii_digit() || c == '.')
+    });
+    if offers_alternative {
         return true;
     }
     let mut previous = ' ';
@@ -427,7 +432,7 @@ mod tests {
     #[test]
     fn depth_is_a_length_not_a_diameter() {
         let measures: Vec<_> = kinds(
-            "Hole depth 10 mm ±0.1 mm\nHole 10 mm ±0.1 mm deep\nBore depth 12 mm ±0.1 mm\nBore 20 mm ±0.1 mm (see Detail 2)\nØ20 mm ±0.1 mm (see longitudinal section)\nRadial slot 5 mm ±0.1 mm\n",
+            "Hole depth 10 mm ±0.1 mm\nHole 10 mm ±0.1 mm deep\nBore depth 12 mm ±0.1 mm\nBore 20 mm ±0.1 mm (see Detail 2)\nØ20 mm ±0.1 mm (see longitudinal section)\nRadial slot 5 mm ±0.1 mm\nHole depths: 10 mm ±0.1 mm\nBore 20 mm ±0.1 mm (see Detail 2 or Detail 3)\n",
         )
         .into_iter()
         .map(|kind| match kind {
@@ -443,7 +448,9 @@ mod tests {
                 None,
                 Some(Measure::Diameter),
                 Some(Measure::Diameter),
-                None
+                None,
+                Some(Measure::Length),
+                Some(Measure::Diameter)
             ]
         );
     }
