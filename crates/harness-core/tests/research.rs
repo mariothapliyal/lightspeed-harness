@@ -13,7 +13,9 @@ use harness_core::research::{
     TruthKind, Verdict,
 };
 use harness_core::ToolResult;
-use harness_core::{ActorId, Command, Context, Digest, ExperimentId, Hub, PracticeId, Role, TenantId};
+use harness_core::{
+    ActorId, Command, Context, Digest, ExperimentId, Hub, PracticeId, Role, TenantId,
+};
 
 struct FixedClock;
 
