@@ -110,7 +110,7 @@ impl Hub {
         let mut states = self.lock()?;
         let rebuilt = TenantState::replay(&self.log.read(tenant)?)?;
         for (digest, info) in &rebuilt.artifacts {
-            let size = self.artifacts.get(tenant, digest)?.len() as u64;
+            let size = self.artifacts.verify(tenant, digest)?;
             if size != info.size {
                 return Err(Error::invalid(
                     "artifact",
@@ -171,6 +171,7 @@ impl Hub {
                     media_type,
                     name,
                 };
+                TenantState::check_limits(&kind)?;
                 state.check(&kind)?;
                 self.artifacts.put(&context.tenant, &bytes)?;
                 let result = ToolResult::success(format!(
@@ -206,11 +207,12 @@ impl Hub {
                 (EventKind::RevisionCreated { revision, content }, result)
             }
         };
+        TenantState::check_limits(&kind)?;
         state.check(&kind)?;
         if let EventKind::RevisionCreated { content, .. } = &kind {
             // A revision may only name files that can still be read intact.
             for artifact in content.artifacts.values() {
-                self.artifacts.get(&context.tenant, artifact)?;
+                self.artifacts.verify(&context.tenant, artifact)?;
             }
         }
         let appended = self

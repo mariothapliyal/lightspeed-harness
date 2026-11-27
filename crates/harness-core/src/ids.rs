@@ -1,9 +1,12 @@
 use std::fmt;
+use std::io::Read;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use crate::error::{Error, Result};
+
+const HASH_CHUNK_BYTES: usize = 64 * 1024;
 
 /// A SHA-256 hash as 64 lowercase hex characters.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -14,6 +17,35 @@ impl Digest {
     pub fn of(bytes: &[u8]) -> Self {
         let hash = Sha256::digest(bytes);
         Self(hash.iter().map(|byte| format!("{byte:02x}")).collect())
+    }
+
+    /// Streams bytes from `reader`, returning their SHA-256 digest and total length.
+    /// Refuses input larger than `max_bytes` without buffering the whole stream.
+    pub fn of_reader(
+        reader: &mut impl Read,
+        max_bytes: u64,
+        what: &'static str,
+    ) -> Result<(Self, u64)> {
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; HASH_CHUNK_BYTES];
+        let mut total: u64 = 0;
+        loop {
+            let read = reader.read(&mut buf)?;
+            if read == 0 {
+                break;
+            }
+            total = total.saturating_add(read as u64);
+            if total > max_bytes {
+                return Err(Error::invalid(
+                    what,
+                    format!("exceeds maximum size of {max_bytes} bytes"),
+                ));
+            }
+            hasher.update(&buf[..read]);
+        }
+        let hash = hasher.finalize();
+        let hex: String = hash.iter().map(|byte| format!("{byte:02x}")).collect();
+        Ok((Self(hex), total))
     }
 
     pub fn parse(text: &str) -> Result<Self> {

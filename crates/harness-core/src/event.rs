@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -15,6 +15,12 @@ use crate::canonical;
 use crate::error::{Error, Result};
 use crate::ids::{ActorId, Digest, PartId, TenantId};
 use crate::revision::RevisionContent;
+
+/// Default maximum size of a single JSONL event line (256 KiB).
+pub const MAX_EVENT_LINE_BYTES: usize = 256 * 1024;
+/// Default maximum total size of a tenant's event log (64 MiB).
+pub const MAX_EVENT_LOG_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_HEAD_BYTES: u64 = 4096;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -69,13 +75,25 @@ struct Head {
 /// lost entries from its end is detected too.
 pub struct FsEventLog {
     root: PathBuf,
+    max_line_bytes: usize,
+    max_log_bytes: u64,
     heads: Mutex<HashMap<TenantId, Head>>,
 }
 
 impl FsEventLog {
     pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self::with_limits(root, MAX_EVENT_LINE_BYTES, MAX_EVENT_LOG_BYTES)
+    }
+
+    pub fn with_limits(
+        root: impl Into<PathBuf>,
+        max_line_bytes: usize,
+        max_log_bytes: u64,
+    ) -> Self {
         Self {
             root: root.into(),
+            max_line_bytes,
+            max_log_bytes,
             heads: Mutex::new(HashMap::new()),
         }
     }
@@ -100,16 +118,32 @@ impl FsEventLog {
 
     /// Checks that the log still reaches the newest entry that was recorded.
     fn check_head(&self, tenant: &TenantId, events: &[Event]) -> Result<()> {
-        let text = match fs::read_to_string(self.head_path(tenant)) {
-            Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        let file = match fs::File::open(self.head_path(tenant)) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if events.is_empty() {
+                    return Ok(());
+                }
+                return Err(Error::DamagedLog {
+                    seq: events.len() as u64,
+                    reason: "the record of the newest entry is missing".into(),
+                });
+            }
             Err(error) => return Err(error.into()),
         };
         let damaged = |reason: String| Error::DamagedLog {
             seq: events.len() as u64 + 1,
             reason,
         };
-        let head: Head = serde_json::from_str(&text).map_err(|error| {
+        let mut bytes = Vec::new();
+        file.take(MAX_HEAD_BYTES.saturating_add(1))
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_HEAD_BYTES {
+            return Err(damaged(
+                "the record of the newest entry exceeds maximum size".into(),
+            ));
+        }
+        let head: Head = serde_json::from_slice(&bytes).map_err(|error| {
             damaged(format!(
                 "the record of the newest entry is unreadable: {error}"
             ))
@@ -133,22 +167,46 @@ impl FsEventLog {
 
     /// Reads and verifies the whole log for a tenant.
     pub fn read(&self, tenant: &TenantId) -> Result<Vec<Event>> {
-        let text = match fs::read_to_string(self.path(tenant)) {
-            Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        let file = match fs::File::open(self.path(tenant)) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.check_head(tenant, &[])?;
+                return Ok(Vec::new());
+            }
             Err(error) => return Err(error.into()),
         };
+        let mut reader = BufReader::new(file);
         let mut events = Vec::new();
         let mut prev = Digest::zero();
-        if !text.is_empty() && !text.ends_with('\n') {
-            return Err(Error::DamagedLog {
-                seq: text.lines().count() as u64,
-                reason: "the last entry is not complete".into(),
-            });
-        }
-        for (index, line) in text.lines().enumerate() {
-            let seq = index as u64 + 1;
+        let mut total_bytes: u64 = 0;
+        let mut buf = Vec::new();
+        let line_cap = (self.max_line_bytes as u64).saturating_add(1);
+        loop {
+            buf.clear();
+            let read = (&mut reader).take(line_cap).read_until(b'\n', &mut buf)?;
+            if read == 0 {
+                break;
+            }
+            let seq = events.len() as u64 + 1;
             let damaged = |reason: String| Error::DamagedLog { seq, reason };
+            if buf.len() > self.max_line_bytes {
+                return Err(damaged(format!(
+                    "entry exceeds maximum line size of {} bytes",
+                    self.max_line_bytes
+                )));
+            }
+            total_bytes = total_bytes.saturating_add(buf.len() as u64);
+            if total_bytes > self.max_log_bytes {
+                return Err(damaged(format!(
+                    "event log exceeds maximum size of {} bytes",
+                    self.max_log_bytes
+                )));
+            }
+            if !buf.ends_with(b"\n") {
+                return Err(damaged("the last entry is not complete".into()));
+            }
+            let text = std::str::from_utf8(&buf).map_err(|error| damaged(error.to_string()))?;
+            let line = text.trim_end_matches('\n').trim_end_matches('\r');
             let event: Event =
                 serde_json::from_str(line).map_err(|error| damaged(error.to_string()))?;
             if event.body.seq != seq {
@@ -212,12 +270,27 @@ impl FsEventLog {
         };
         let mut line = serde_json::to_vec(&event)?;
         line.push(b'\n');
+        if line.len() > self.max_line_bytes {
+            return Err(Error::invalid(
+                "event",
+                format!(
+                    "entry exceeds maximum line size of {} bytes",
+                    self.max_line_bytes
+                ),
+            ));
+        }
         let path = self.path(tenant);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
         let mut file = OpenOptions::new().create(true).append(true).open(path)?;
         let length_before = file.metadata()?.len();
+        if length_before.saturating_add(line.len() as u64) > self.max_log_bytes {
+            return Err(Error::invalid(
+                "event log",
+                format!("exceeds maximum size of {} bytes", self.max_log_bytes),
+            ));
+        }
         if let Err(error) = file.write_all(&line).and_then(|()| file.sync_all()) {
             // Remove any partial entry so the earlier history stays readable.
             let _ = file.set_len(length_before);
@@ -377,5 +450,70 @@ mod tests {
             log.read(&tenant()),
             Err(Error::DamagedLog { seq: 3, .. })
         ));
+    }
+
+    #[test]
+    fn a_deleted_log_file_is_detected_when_head_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = log_with_three(dir.path());
+        fs::remove_file(log.path(&tenant())).unwrap();
+        assert!(matches!(
+            log.read(&tenant()),
+            Err(Error::DamagedLog { seq: 1, .. })
+        ));
+    }
+
+    #[test]
+    fn a_deleted_head_file_is_detected_when_log_has_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = log_with_three(dir.path());
+        fs::remove_file(log.head_path(&tenant())).unwrap();
+        assert!(matches!(
+            log.read(&tenant()),
+            Err(Error::DamagedLog { seq: 3, .. })
+        ));
+    }
+
+    #[test]
+    fn oversized_event_lines_logs_and_head_records_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = log_with_three(dir.path());
+
+        let narrow_line = FsEventLog::with_limits(dir.path(), 32, MAX_EVENT_LOG_BYTES);
+        assert!(matches!(
+            narrow_line.read(&tenant()),
+            Err(Error::DamagedLog { seq: 1, .. })
+        ));
+
+        let narrow_log = FsEventLog::with_limits(dir.path(), MAX_EVENT_LINE_BYTES, 100);
+        assert!(matches!(
+            narrow_log.read(&tenant()),
+            Err(Error::DamagedLog { .. })
+        ));
+
+        fs::write(log.head_path(&tenant()), vec![b'x'; 5000]).unwrap();
+        assert!(matches!(log.read(&tenant()), Err(Error::DamagedLog { .. })));
+    }
+
+    #[test]
+    fn append_refuses_writes_that_would_exceed_line_or_log_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let actor = ActorId::parse("mario").unwrap();
+
+        let small_line = FsEventLog::with_limits(dir.path(), 32, MAX_EVENT_LOG_BYTES);
+        assert!(matches!(
+            small_line.append(&tenant(), &actor, 1, part_created("a")),
+            Err(Error::Invalid { .. })
+        ));
+        assert!(small_line.read(&tenant()).unwrap().is_empty());
+
+        let log = log_with_three(dir.path());
+        let len_after_three = fs::metadata(log.path(&tenant())).unwrap().len();
+        let capped = FsEventLog::with_limits(dir.path(), MAX_EVENT_LINE_BYTES, len_after_three + 5);
+        assert!(matches!(
+            capped.append(&tenant(), &actor, 4, part_created("d")),
+            Err(Error::Invalid { .. })
+        ));
+        assert_eq!(capped.read(&tenant()).unwrap().len(), 3);
     }
 }
