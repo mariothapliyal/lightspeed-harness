@@ -207,6 +207,12 @@ impl Hub {
             }
         };
         state.check(&kind)?;
+        if let EventKind::RevisionCreated { content, .. } = &kind {
+            // A revision may only name files that can still be read intact.
+            for artifact in content.artifacts.values() {
+                self.artifacts.get(&context.tenant, artifact)?;
+            }
+        }
         let appended = self
             .log
             .append(&context.tenant, &context.actor, self.clock.now_ms(), kind);

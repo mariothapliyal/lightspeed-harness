@@ -163,6 +163,30 @@ fn a_second_revision_must_name_its_parent() {
 }
 
 #[test]
+fn a_revision_cannot_name_an_artifact_whose_file_is_missing_or_damaged() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let ctx = context("acme");
+    create_part(&hub, &ctx, "bracket");
+    let geometry = add(&hub, &ctx, b"original");
+    let file = dir
+        .path()
+        .join("acme/artifacts")
+        .join(&geometry.as_str()[..2])
+        .join(geometry.as_str());
+
+    fs::write(&file, b"tampered").unwrap();
+    assert!(!revise(&hub, &ctx, "bracket", None, &geometry).ok);
+    fs::remove_file(&file).unwrap();
+    assert!(!revise(&hub, &ctx, "bracket", None, &geometry).ok);
+    assert_eq!(hub.state(&ctx.tenant).unwrap().seq, 2);
+
+    // Adding the original bytes again restores the file.
+    assert_eq!(add(&hub, &ctx, b"original"), geometry);
+    assert!(revise(&hub, &ctx, "bracket", None, &geometry).ok);
+}
+
+#[test]
 fn adding_the_same_bytes_twice_records_one_event() {
     let dir = tempfile::tempdir().unwrap();
     let hub = hub(dir.path());
