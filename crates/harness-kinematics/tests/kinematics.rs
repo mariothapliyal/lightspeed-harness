@@ -597,6 +597,39 @@ fn travel_margins_reject_raw_endpoints_and_report_effective_bounds() {
 }
 
 #[test]
+fn tolerated_axis_tilt_preserves_the_free_single_rotary_angle() {
+    let mut profile = qa_profile(&[Side::Head]);
+    profile.rotary[0].direction = Z;
+    profile.rotary[0].travel_deg = travel(40.0, 50.0);
+    let machine = Machine::new(profile).unwrap();
+    let tool = qa_tool();
+    let previous = JointPose {
+        linear_mm: [0.0; 3],
+        rotary_deg: vec![47.0],
+    };
+    let target = machine.forward(&previous, &tool, &IDENTITY).unwrap();
+    let tilted = ToolPose {
+        axis: Z + X * 5e-8,
+        ..target
+    };
+    let options = InverseOptions {
+        near: Some(&previous),
+        axis_tolerance: 1e-7,
+        ..InverseOptions::default()
+    };
+
+    let result = machine.inverse(tilted, &tool, &IDENTITY, options).unwrap();
+    assert_eq!(result.solutions.len(), 1, "{result:?}");
+    assert!(result.singular);
+    assert!(result.rejected.is_empty());
+    assert_eq!(result.solutions[0].pose.rotary_deg, previous.rotary_deg);
+    assert!(matches!(
+        machine.inverse(tilted, &tool, &IDENTITY, InverseOptions::default()),
+        Err(SolveError::UnreachableOrientation { .. })
+    ));
+}
+
+#[test]
 fn rounded_axes_are_normalized_and_four_axis_reachability_uses_the_requested_tolerance() {
     let mut profile = qa_profile(&[Side::Head]);
     profile.rotary[0].direction = X * (1.0 + 5e-7);

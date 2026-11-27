@@ -722,17 +722,23 @@ fn solve_orientation(
         }
         [outer] => {
             let direction = outer.direction;
-            let angle = projected_angle(direction, direction.cross(home), direction.cross(target));
+            let home_projection = direction.cross(home);
+            let target_projection = direction.cross(target);
+            let home_radius = home_projection.norm();
+            let target_radius = target_projection.norm();
+            let max_axis_error = (home_radius + target_radius).hypot(direction.dot(home - target));
+            let angle = if home_radius <= EPS && max_axis_error <= axis_tolerance {
+                None
+            } else {
+                projected_angle(direction, home_projection, target_projection)
+            };
             let actual = angle.map_or(home, |angle| home.rotate(direction, angle.to_degrees()));
             if (actual - target).norm() > axis_tolerance {
                 return Err(unreachable(actual, target));
             }
             Ok((
-                vec![OrientationBranch::single(
-                    [angle, None],
-                    [outer.direction.cross(home).norm(), 0.0],
-                )],
-                outer.direction.cross(target).norm() <= tolerance || angle.is_none(),
+                vec![OrientationBranch::single([angle, None], [home_radius, 0.0])],
+                target_radius <= tolerance || angle.is_none(),
             ))
         }
         [outer, inner] => solve_two(outer.direction, inner.direction, home, target, tolerance),
