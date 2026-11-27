@@ -199,12 +199,8 @@ impl TenantState {
                         "its identifier is not the hash of its contents",
                     ));
                 }
-                if self.evidence.contains_key(evidence) {
-                    return Err(Error::invalid(
-                        "evidence",
-                        format!("identical evidence {evidence} already exists"),
-                    ));
-                }
+                // Recording identical evidence again is allowed: it makes that
+                // result the latest one again.
                 content.validate()?;
                 if !self.revisions.contains_key(&content.revision) {
                     return Err(Error::not_found("revision", &content.revision));
@@ -415,6 +411,7 @@ impl TenantState {
             }
             EventKind::EvidenceRecorded { evidence, content } => {
                 self.evidence.insert(evidence.clone(), content.clone());
+                self.evidence_order.retain(|id| id != evidence);
                 self.evidence_order.push(evidence.clone());
             }
         }

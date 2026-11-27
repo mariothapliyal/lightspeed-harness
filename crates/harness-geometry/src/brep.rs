@@ -172,9 +172,29 @@ fn length_unit(entities: &Entities) -> Result<LengthUnit> {
             _ => None,
         })
         .collect();
+    // The units a model uses are those its contexts assign; files without a
+    // unit context fall back to every length unit that is not a basis.
+    let assigned: std::collections::HashSet<u64> = entities
+        .values()
+        .filter_map(|entity| entity.record("GLOBAL_UNIT_ASSIGNED_CONTEXT"))
+        .filter_map(|args| match args.first() {
+            Some(Value::List(units)) => Some(units),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|unit| match unit {
+            Value::Ref(id) => Some(*id),
+            _ => None,
+        })
+        .collect();
     let mut units = Vec::new();
     for (id, entity) in entities {
-        if bases.contains(id) || entity.record("LENGTH_UNIT").is_none() {
+        let used = if assigned.is_empty() {
+            !bases.contains(id)
+        } else {
+            assigned.contains(id)
+        };
+        if !used || entity.record("LENGTH_UNIT").is_none() {
             continue;
         }
         let unit = if let Some(args) = entity.record("SI_UNIT") {

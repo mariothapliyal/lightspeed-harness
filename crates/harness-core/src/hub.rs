@@ -709,10 +709,8 @@ impl Hub {
             result.next("Fix the model or the declared units and inspect again.")
         };
         plan.result = result;
-        if !state.evidence.contains_key(&evidence) {
-            plan.kinds
-                .push(EventKind::EvidenceRecorded { evidence, content });
-        }
+        plan.kinds
+            .push(EventKind::EvidenceRecorded { evidence, content });
         Ok(plan)
     }
 
@@ -833,7 +831,7 @@ impl Hub {
             );
         }
         plan.result = result;
-        if !state.evidence.contains_key(&evidence) {
+        {
             plan.kinds.push(EventKind::EvidenceRecorded {
                 evidence,
                 content: evidence_content,

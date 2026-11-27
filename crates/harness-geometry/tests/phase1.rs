@@ -509,6 +509,14 @@ fn a_later_failed_cross_check_withdraws_an_earlier_pass() {
         )
         .ok
     );
+    // Inspecting again by one method makes that pass the latest result again.
+    assert_eq!(inspect(None).metadata["passed"], Value::Bool(true));
+    ok(hub.execute(
+        &cx,
+        Command::CheckRequirements {
+            revision: revision.clone(),
+        },
+    ));
     // A file is not a cross-check of itself.
     let itself = hub.execute(
         &cx,
