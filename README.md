@@ -2,7 +2,7 @@
 
 The engineering-agent harness for Lightspeed OS, by Lightspeed Metal Limited (Auckland, New Zealand).
 
-It lets AI agents design, check, quote, plan and release machined parts, with every result tied to evidence. It serves Lightspeed's own component R&D and customers' agents on the same contracts, and it does not depend on any one AI model, CAD or CAM engine, or machine.
+It lets AI agents design, check, quote, plan and release machined parts, with every result tied to evidence. It includes its own machining engine for 3-axis, 4-axis, 3+2 and simultaneous 5-axis work. It serves Lightspeed's own component R&D and customers' agents on the same contracts, and it does not depend on any one AI model, CAD or CAM engine, or machine.
 
 **Status: design phase.** This repository currently holds the research and the design. No harness code exists yet, and nothing here has run on a real machine.
 
@@ -47,6 +47,7 @@ Start with the [documentation index](docs/README.md).
 | Security, tenancy and observability | [docs/12-security-tenancy-observability.md](docs/12-security-tenancy-observability.md) |
 | Roadmap | [docs/13-roadmap.md](docs/13-roadmap.md) |
 | Open questions | [docs/14-open-questions.md](docs/14-open-questions.md) |
+| Multi-axis machining engine | [docs/15-multi-axis-engine.md](docs/15-multi-axis-engine.md) |
 
 ## Research
 
@@ -75,4 +76,4 @@ Checks that every document has frontmatter and that every relative link resolves
 
 ## Licence
 
-Proprietary. Copyright Lightspeed Metal Limited. All rights reserved.
+Proprietary. Copyright Lightspeed Metal Limited. All rights reserved. Open sourcing may be considered later.

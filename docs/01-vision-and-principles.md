@@ -12,7 +12,7 @@ One harness that takes a part from intent to an inspected, delivered component, 
 
 1. Lightspeed's own engineers and their agents, for in-house component R&D.
 2. Customers' agents, for ordering and optimising CNC parts. The harness is customer-agnostic: the same contracts serve anyone from a hobbyist to an industry professional.
-3. Lightspeed OS itself, for quoting, scheduling and costing.
+3. Lightspeed OS itself. The harness runs first; job costing works from its output, and scheduling follows.
 
 It must not depend on any one AI model, CAD program, CAM engine or machine.
 

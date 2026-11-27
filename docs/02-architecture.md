@@ -37,7 +37,7 @@ last_updated_utc: "2026-11-27"
 | **Hub** | Routes every command, applies policy, owns sessions and writes the event log. | One place for rules. Follows Backplane's hub. |
 | **Agent runtime** | Runs the model loop: builds context, calls the model, sends tool calls to the hub. | The model is swappable. The runtime never touches a store or a device directly. |
 | **Engineering workers** | Do the deterministic work: geometry, DFM, CAM, verification, posting, drawings. | Each is a pinned, sandboxed process, so a crash or licence boundary stays contained. |
-| **Operations** | Quoting, scheduling, costing, inventory. | These are separate Lightspeed OS systems. The harness calls them through versioned contracts and never shares their code or database. |
+| **Operations** | Quoting, job costing, scheduling, inventory. | These are separate Lightspeed OS systems. The harness runs first: the job is costed from its verified plan, then scheduled. They connect through versioned contracts and never share code or a database. |
 | **Device layer** | Reads machines and sensors and delivers released programs. | Built on MHS. No other part can reach a device. |
 | **Stores** | Keep artifacts, revisions, evidence, events and memory. | Nothing is overwritten. |
 
@@ -88,7 +88,8 @@ Proposed, not decided:
 | Part | Proposal | Reason |
 |---|---|---|
 | Hub, policy engine, stores, release gate | Rust | These are the safety boundary. Strong types, no garbage-collection pauses, one static binary. Backplane's hub and camlib's engine are both Rust. |
-| Engineering workers | Whatever each engine needs: Rust for camlib, Python on OCCT for CadQuery or build123d | Workers are separate processes behind one contract |
+| Machining engine | Rust | Geometry-heavy, safety-critical and performance-bound |
+| Other engineering workers | Whatever each engine needs, for example Python on OCCT for CadQuery or build123d | Workers are separate processes behind one contract |
 | Agent runtime, skills, evaluation | Python | Fast to change; where model tooling lives |
 | Contracts | One schema source that generates types for every language | No drift between hub, workers and clients |
 | Storage | An embedded database first, behind a store interface that a server database can replace | One site first, many later |

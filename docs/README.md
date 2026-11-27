@@ -32,6 +32,7 @@ A model on its own only produces text. A harness is everything around it that tu
 | 12 | [Security, tenancy and observability](12-security-tenancy-observability.md) | How is customer IP protected and every action recorded? |
 | 13 | [Roadmap](13-roadmap.md) | What do we build first, and what do we adopt? |
 | 14 | [Open questions](14-open-questions.md) | What needs Mario's decision or more evidence? |
+| 15 | [Multi-axis machining engine](15-multi-axis-engine.md) | How are 4-axis, 3+2 and 5-axis planned and verified? |
 
 ## Research behind the design
 

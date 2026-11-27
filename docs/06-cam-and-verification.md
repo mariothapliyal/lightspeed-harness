@@ -6,7 +6,7 @@ last_updated_utc: "2026-11-27"
 
 # CAM and verification
 
-This is where a mistake costs a cutter, a spindle or an injury. The design follows camlib closely because it is the only code in the archive built around that fact.
+This is where a mistake costs a cutter, a spindle or an injury. The pipeline follows camlib's design because it is the only code in the archive built around that fact. It applies to every axis mode, from 3-axis to simultaneous 5-axis.
 
 ## Pipeline
 
@@ -44,19 +44,19 @@ The right-hand column is closed by the device layer and by physical steps: probi
 
 Stated tolerance has a floor set by program decimal places, mesh error and stock cell size. The evidence bundle reports that floor.
 
-## Engine choice
+## Engine
 
-| Option | Licence | For | Against |
-|---|---|---|---|
-| camlib | MIT | Built for verification; 513 tests pass here; Python API; 3-axis milling, turning, laser | Experimental; unproven on machines; no 4/5-axis; one maintainer |
-| FreeCAD CAM | LGPL | Many operations and about 45 post scripts; some rotary support | Tied to the FreeCAD document; no independent verification |
-| OpenCAMLib | LGPL-2.1 | Well-defined cutter-location primitives | Primitives only |
-| Commercial CAM | Paid | Mature 5-axis | Cost, lock-in, hard for agents to drive |
-| Write our own | Ours | Full control | Years of work |
+The harness builds its own machining engine, covering 3-axis, 4-axis, 3+2 and simultaneous 5-axis. See [Multi-axis machining engine](15-multi-axis-engine.md).
 
-**Proposal:** build the pipeline contract above as ours. Put camlib behind it for 3-axis first, pinned to a commit, and qualify it on our machines. Use FreeCAD CAM or OpenCAMLib as offline comparators. Treat 5-axis as a later phase needing either camlib's planned multi-axis work, a commercial engine behind the same contract, or our own development.
+| Option | Licence | Role |
+|---|---|---|
+| Our own engine | Ours | **The engine.** Designed for five axes from the start; 3-axis is its simplest case. |
+| camlib | MIT | The model for verification design, and an independent comparator for 3-axis results. 513 tests pass here. Experimental, unproven on machines, no 4 or 5-axis. |
+| FreeCAD CAM | LGPL | Offline comparator. Many operations and about 45 post scripts; no independent verification. |
+| OpenCAMLib | LGPL-2.1 | Offline comparator for cutter-location results. |
+| Commercial CAM | Paid | Not used as the engine. May serve as an outside comparison during qualification. |
 
-This means the 5-axis kit on the first ToolDance is **not covered** by the first version of the harness.
+No reviewed open code plans or verifies 4-axis or 5-axis work, so there is nothing to adopt for it.
 
 ## Qualifying a machine and post
 
@@ -71,4 +71,4 @@ Each step produces evidence stored against the profile version. A changed profil
 
 ## Feeds, speeds and tool life
 
-Cutting data is declared per tool, material and machine, with its source: maker's data, our own trial, or inferred. Measured results from MHS (spindle load, cycle time, tool wear) and inspection update the data through a reviewed process, not automatically. The Quoting-engine's learning modules already separate real from simulated evidence; this extends that.
+Cutting data is declared per tool, material and machine, with its source: maker's data, our own trial, or inferred. Measured results from MHS (spindle load, cycle time, tool wear) and inspection update the data through a reviewed process, not automatically. The quoting engine's learning modules already separate real from simulated evidence; the harness keeps that separation.
