@@ -226,6 +226,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness-experiment-design"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "harness-kinematics"
 version = "0.1.0"
 dependencies = [

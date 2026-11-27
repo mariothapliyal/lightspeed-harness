@@ -49,6 +49,7 @@ Start with the [documentation index](docs/README.md).
 | Open questions | [docs/14-open-questions.md](docs/14-open-questions.md) |
 | Multi-axis machining engine | [docs/15-multi-axis-engine.md](docs/15-multi-axis-engine.md) |
 | R&D harness | [docs/16-rnd-harness.md](docs/16-rnd-harness.md) |
+| Run ledger (proposed) | [docs/17-run-ledger.md](docs/17-run-ledger.md) |
 
 ## Research
 
@@ -81,8 +82,9 @@ The design rests on a review of 18 public code bases read at pinned commits, the
 | `lsh` | Command-line client for the hub, including `lsh research` |
 | R&D runner (Python) | The agent-side piece that drives an experiment from open to a promoted practice, through `lsh` only. See [`python/`](python/README.md) |
 | Measurement readers | Read a measurement or simulation report (CSV or JSON) into named values with units; refuse a missing unit, a non-number or an undeclared kind. Not yet called by the hub |
+| Experiment design | Expands a parameter grid (for example stepover x feed) into a bounded, repeatable list of experiment arms. Not yet called by the hub |
 
-The code is Rust, in `crates/harness-core`, `crates/harness-cli` and [`crates/harness-measurements`](crates/harness-measurements/README.md). The agent side is Python, in [`python/`](python/README.md).
+The code is Rust, in `crates/harness-core`, `crates/harness-cli`, [`crates/harness-measurements`](crates/harness-measurements/README.md) and `crates/harness-experiment-design`. The agent side is Python, in [`python/`](python/README.md).
 
 ```sh
 cargo build

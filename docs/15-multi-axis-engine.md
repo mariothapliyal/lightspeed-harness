@@ -96,6 +96,14 @@ Each step ends with a proof, and nothing later starts without it.
 
 Steps 6 to 8 need a real machine and are subject to the qualification steps in [CAM and verification](06-cam-and-verification.md) and the release rules in [Safety and release](09-safety-and-release.md).
 
+### Step 1: machining review follow-up
+
+The solver accepts a per-setup work offset and a declared tool control point, and uses the measured gauge length when it passes the declared tolerance. The tool model distinguishes cutting length from cutter geometry. Machine profiles declare rotary direction using the right-hand rule for the moving body; table directions are reversed when qualifying a machine that uses the ISO 841 tool-relative convention.
+
+Inverse solving reports near-pole orientations, uses travel margins and supports continuous rotary axes without enumerating every turn. Solution selection can refuse a move that would exceed a linear or rotary step limit. The model also checks rounded direction inputs, estimates minimum joint-move time from declared rates and accelerations, and checks workpiece size, mass and static gravity torque against declared rotary limits.
+
+Path deviation and tool-centre-point behavior between poses remain for the step 3 verifier and step 8. Cutting-force torque needs a cutting model in steps 4–5. Non-round machine bodies are for step 3 collision checking; controller rollover and posting behavior are for the step 4 post.
+
 ## ToolDance X1 4-axis kit
 
 Mario shared the updated figures from a screenshot of ToolDance's X1 FAQ Part 7 post, under "The Upgraded 4-Axis Module". The figures have not been independently verified. Work sizes are diameter x length.
@@ -109,7 +117,7 @@ Mario shared the updated figures from a screenshot of ToolDance's X1 FAQ Part 7 
 
 Public figures for the earlier kit were dia 120 x 160 mm with tailstock and dia 50 x 230 mm without, with no published torque figure. The updated figures above supersede them.
 
-These values belong in the declared machine profile for the step 3 verifier's load, axis-speed and work-size checks; the step 1 solver does not use them.
+Step 1 supports declaring these values and checking workpiece size, mass and static gravity torque separately from the pose solve. No X1 profile is built in; step 3 will use these checks in verification.
 
 ## ToolDance X1 workholding
 
