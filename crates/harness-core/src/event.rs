@@ -136,6 +136,11 @@ impl FsEventLog {
         file.write_all(&serde_json::to_vec(head)?)?;
         file.sync_all()?;
         fs::rename(&temp, &path)?;
+        // The rename is only durable once the directory that holds it is synced.
+        #[cfg(unix)]
+        if let Some(parent) = path.parent() {
+            fs::File::open(parent)?.sync_all()?;
+        }
         Ok(())
     }
 
