@@ -72,3 +72,5 @@ Each step produces evidence stored against the profile version. A changed profil
 ## Feeds, speeds and tool life
 
 Cutting data is declared per tool, material and machine, with its source: maker's data, our own trial, or inferred. Measured results from MHS (spindle load, cycle time, tool wear) and inspection update the data through a reviewed process, not automatically. The quoting engine's learning modules already separate real from simulated evidence; the harness keeps that separation.
+
+The arithmetic that links these values is built in `crates/harness-cutting`: surface speed, chip load, maximum and mean chip thickness, material removal rate, cutting power, spindle torque, and tool tip deflection as a stepped cantilever. It keeps the revolution-averaged force (for power and torque) apart from the per-tooth peak force (for deflection and holding loads), and it accepts a specific cutting force only once it is corrected to the cut's mean chip thickness. It holds no material or tool data, and it has not been checked against a measured cut.
