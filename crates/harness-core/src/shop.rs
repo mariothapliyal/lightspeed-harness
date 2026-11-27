@@ -197,7 +197,7 @@ impl PartShape {
         Ok(Self {
             bbox_mm,
             volume_mm3: m.volume_mm3,
-            holes,
+            holes: merge_bores(holes),
         })
     }
 
@@ -239,20 +239,58 @@ pub(crate) fn required_reach(hole: &Feature, holes: &[Feature]) -> f64 {
 }
 
 fn shares_bore(hole: &Feature, other: &Feature) -> bool {
-    const POSITION_TOLERANCE_MM: f64 = 1e-6;
+    joined_extent(hole, other).is_some()
+}
+
+fn joined_extent(hole: &Feature, other: &Feature) -> Option<(f64, f64)> {
+    let tolerance = 1e-7 * (hole.diameter_mm.max(other.diameter_mm) / 2.0).max(1.0);
     let dot = |a: [f64; 3], b: [f64; 3]| a.into_iter().zip(b).map(|(a, b)| a * b).sum::<f64>();
     let axis = hole.axis_direction;
     let alignment = dot(axis, other.axis_direction);
-    if (alignment.abs() - 1.0).abs() > 1e-9 {
-        return false;
+    if (alignment.abs() - 1.0).abs() > 1e-12 {
+        return None;
     }
     let offset = std::array::from_fn(|i| other.axis_origin_mm[i] - hole.axis_origin_mm[i]);
     let start = dot(offset, axis);
     let radial: [f64; 3] = std::array::from_fn(|i| offset[i] - start * axis[i]);
     let end = start + alignment.signum() * other.length_mm;
-    dot(radial, radial) <= POSITION_TOLERANCE_MM.powi(2)
-        && start.min(end) <= hole.length_mm + POSITION_TOLERANCE_MM
-        && start.max(end) >= -POSITION_TOLERANCE_MM
+    let (low, high) = (start.min(end), start.max(end));
+    (dot(radial, radial) <= tolerance.powi(2)
+        && low <= hole.length_mm + tolerance
+        && high >= -tolerance)
+        .then_some((low, high))
+}
+
+fn merge_bores(holes: Vec<Feature>) -> Vec<Feature> {
+    let mut pending: std::collections::VecDeque<_> = holes.into();
+    let mut merged = Vec::new();
+    while let Some(mut bore) = pending.pop_front() {
+        while let Some((index, (low, high))) =
+            pending.iter().enumerate().find_map(|(index, section)| {
+                let diameter_tolerance = 2e-9 * (bore.diameter_mm / 2.0).max(1.0);
+                ((bore.diameter_mm - section.diameter_mm).abs() <= diameter_tolerance)
+                    .then(|| joined_extent(&bore, section))
+                    .flatten()
+                    .map(|extent| (index, extent))
+            })
+        {
+            let Some(section) = pending.remove(index) else {
+                break;
+            };
+            let start = low.min(0.0);
+            bore.length_mm = high.max(bore.length_mm) - start;
+            for (origin, direction) in bore.axis_origin_mm.iter_mut().zip(bore.axis_direction) {
+                *origin += start * direction;
+            }
+            bore.through = match (bore.through, section.through) {
+                (Some(false), _) | (_, Some(false)) => Some(false),
+                (Some(true), Some(true)) => Some(true),
+                _ => None,
+            };
+        }
+        merged.push(bore);
+    }
+    merged
 }
 
 pub(crate) fn profile_check(
@@ -327,7 +365,65 @@ pub(crate) fn profile_check(
 
 #[cfg(test)]
 mod reach_tests {
+    #![allow(clippy::unwrap_used)]
+
     use super::*;
+    use crate::geometry::Measurements;
+    use crate::LengthUnit;
+
+    #[test]
+    fn split_faces_form_one_through_bore_for_diameter_and_reach() {
+        let middle = Feature {
+            id: "middle".to_owned(),
+            kind: FeatureKind::Hole,
+            diameter_mm: 8.0,
+            length_mm: 7.0,
+            through: Some(true),
+            axis_origin_mm: [0.0, 0.0, 2.0],
+            axis_direction: [0.0, 0.0, 1.0],
+        };
+        let low = Feature {
+            id: "low".to_owned(),
+            length_mm: 2.0,
+            axis_direction: [0.0, 0.0, -1.0],
+            ..middle.clone()
+        };
+        let high = Feature {
+            id: "high".to_owned(),
+            length_mm: 1.0,
+            axis_origin_mm: [0.0, 0.0, 9.0],
+            ..middle.clone()
+        };
+        let report = GeometryReport {
+            method: "test".to_owned(),
+            source_unit: LengthUnit::Millimetre,
+            valid: true,
+            findings: vec![],
+            measurements: Some(Measurements {
+                volume_mm3: 1000.0,
+                area_mm2: 900.0,
+                bbox_min_mm: [0.0; 3],
+                bbox_max_mm: [20.0, 20.0, 10.0],
+            }),
+            features: vec![low, high, middle],
+        };
+        let shape = PartShape::from_report(&report).unwrap();
+        let mut profile = MachineProfile {
+            name: "mill".to_owned(),
+            travel_mm: [30.0; 3],
+            materials: BTreeSet::from(["steel".to_owned()]),
+            tools: vec![CuttingTool {
+                diameter_mm: 8.0,
+                reach_mm: 5.0,
+            }],
+        };
+        assert!(profile_check(&shape, Some("steel"), &profile, 0.0).is_empty());
+        assert_eq!(shape.holes.len(), 1);
+        profile.tools[0].reach_mm = 4.9;
+        let findings = profile_check(&shape, Some("steel"), &profile, 0.0);
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].reason.contains("needs 5.000 mm of reach"));
+    }
 
     #[test]
     fn a_counterbore_needs_full_reach_to_the_shoulder() {
