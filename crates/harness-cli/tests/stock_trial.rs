@@ -149,7 +149,15 @@ fn records_computed_bounds_with_replayable_evidence() {
             json!({"certain_mm3": lower, "possible_mm3": upper})
         );
         assert_eq!(evidence["measurements"], trial["measurements"]);
-        assert_eq!(evidence["stock_model"], trial["stock_model"]);
+        assert_eq!(
+            evidence["stock_model"]["setup"],
+            trial["stock_model"]["setup"]
+        );
+        assert_eq!(
+            evidence["stock_model"]["input"],
+            trial["stock_model"]["input"]
+        );
+        assert_eq!(evidence["remaining"], trial["stock_model"]["remaining"]);
     }
 
     let repeated = h.simulate("base", &stationary, false);
@@ -240,6 +248,86 @@ fn refuses_a_changed_setup_or_sweep_resolution_across_arms() {
 }
 
 #[test]
+fn splitting_the_same_path_cannot_win_on_a_tighter_upper_bound() {
+    let h = Harness::new();
+    let mut experiment = spec("simulated");
+    experiment["metrics"]
+        .as_object_mut()
+        .unwrap()
+        .remove(CERTAIN);
+    h.open(&experiment);
+
+    let mut input = stock();
+    input["divisions"] = json!([24, 4, 1]);
+    for point in input["tool"]["cutter"]["segment"]["profile"]
+        .as_array_mut()
+        .unwrap()
+    {
+        point["radius_mm"] = json!(0.5);
+    }
+    let sweep = |start, end| {
+        json!({
+            "kind": "sweep",
+            "start": {"linear_mm": [start, 0, 0], "rotary_deg": []},
+            "end": {"linear_mm": [end, 0, 0], "rotary_deg": []},
+            "subdivisions": 1
+        })
+    };
+    for z in [8, 9, 10] {
+        let above_stock = json!({
+            "kind": "stationary", "joints": {"linear_mm": [0.5, 0, z], "rotary_deg": []}
+        });
+        input["cuts"] = json!([sweep(0.5, 2.5), above_stock]);
+        let path = h.file("base.json", &input);
+        h.simulate("base", &path, true);
+        input["cuts"] = json!([
+            sweep(0.5, 1.0),
+            sweep(1.0, 1.5),
+            sweep(1.5, 2.0),
+            sweep(2.0, 2.5),
+            above_stock
+        ]);
+        let path = h.file("candidate.json", &input);
+        h.simulate("candidate", &path, true);
+    }
+    let result = h.run(&["research", "conclude", "e1"], true);
+    let conclusion = &result["metadata"]["conclusion"];
+    let baseline = &conclusion["baseline"];
+    let candidate = &conclusion["candidates"][0];
+    assert_eq!(conclusion["rule"], "stock-separated-mean-bounds/1");
+    assert_eq!(baseline["counted"], 3);
+    assert_eq!(candidate["counted"], 3);
+    assert_eq!(
+        baseline["stock_mean_bounds"],
+        json!({"certain_mm3": 0.0, "possible_mm3": 2.25})
+    );
+    assert_eq!(
+        candidate["stock_mean_bounds"],
+        json!({"certain_mm3": 0.0, "possible_mm3": 1.625})
+    );
+    assert_eq!(candidate["verdict"], "inconclusive");
+    assert!(candidate["improvement_percent"].is_null());
+    assert!(candidate["reasons"][0]
+        .as_str()
+        .unwrap()
+        .contains("overlap or touch"));
+    h.run(
+        &[
+            "research",
+            "promote",
+            "e1",
+            "--arm",
+            "candidate",
+            "--practice",
+            "split-path",
+            "--statement",
+            "Prefer the split path.",
+        ],
+        false,
+    );
+}
+
+#[test]
 fn comparable_distinct_runs_can_promote_a_simulated_practice() {
     let h = Harness::new();
     h.open(&spec("simulated"));
@@ -259,9 +347,15 @@ fn comparable_distinct_runs_can_promote_a_simulated_practice() {
     }
     let done = h.run(&["research", "conclude", "e1"], true);
     let conclusion = &done["metadata"]["conclusion"];
+    assert_eq!(conclusion["rule"], "stock-separated-mean-bounds/1");
     assert_eq!(conclusion["baseline"]["counted"], 3);
     assert_eq!(conclusion["candidates"][0]["counted"], 3);
     assert_eq!(conclusion["candidates"][0]["verdict"], "supported");
+    assert_eq!(conclusion["candidates"][0]["improvement_percent"], 100.0);
+    assert!(!conclusion["candidates"][0]["reasons"][0]
+        .as_str()
+        .unwrap()
+        .contains("noise"));
     h.run(
         &[
             "research",
@@ -358,11 +452,53 @@ fn measured_verdict_excludes_a_stock_trial() {
         .as_str()
         .unwrap()
         .contains("kept but not counted"));
+    let measured = h.file(
+        "measurement.json",
+        &json!({"fixture": "measurement report"}),
+    );
+    let report = h.run(
+        &[
+            "add-artifact",
+            measured.to_str().unwrap(),
+            "--media-type",
+            "application/json",
+        ],
+        true,
+    );
+    for (arm, value) in [("base", "2"), ("candidate", "1")] {
+        let measure = format!("{POSSIBLE}={value}");
+        for _ in 0..3 {
+            h.run(
+                &[
+                    "research",
+                    "trial",
+                    "e1",
+                    "--arm",
+                    arm,
+                    "--truth",
+                    "measured",
+                    "--measure",
+                    &measure,
+                    "--evidence",
+                    report["artifacts"][0].as_str().unwrap(),
+                ],
+                true,
+            );
+        }
+    }
     let done = h.run(&["research", "conclude", "e1"], true);
-    let summary = &done["metadata"]["conclusion"]["candidates"][0];
-    assert_eq!(summary["counted"], 0);
+    let conclusion = &done["metadata"]["conclusion"];
+    assert_eq!(conclusion["rule"], "mean-threshold-2se/1");
+    let summary = &conclusion["candidates"][0];
+    assert_eq!(summary["counted"], 3);
     assert_eq!(summary["excluded"], 1);
-    assert_eq!(summary["verdict"], "inconclusive");
+    assert_eq!(summary["verdict"], "supported");
+    assert_eq!(summary["improvement_percent"], 50.0);
+    assert!(summary.get("stock_mean_bounds").is_none());
+    assert!(summary["reasons"][0]
+        .as_str()
+        .unwrap()
+        .contains("clear of noise"));
 }
 
 #[test]

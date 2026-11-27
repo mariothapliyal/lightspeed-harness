@@ -40,6 +40,49 @@ pub struct StockRun {
     pub(super) setup: Digest,
     pub(super) input: Digest,
     pub(super) sweep_subdivisions: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) remaining: Option<StockBounds>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StockBounds {
+    pub certain_mm3: Number,
+    pub possible_mm3: Number,
+}
+
+impl StockBounds {
+    fn named(self) -> [(&'static str, Number); 2] {
+        [(CERTAIN, self.certain_mm3), (POSSIBLE, self.possible_mm3)]
+    }
+}
+
+impl StockRun {
+    pub(super) fn bounds(&self, measurements: &BTreeMap<String, Number>) -> Option<StockBounds> {
+        self.remaining.or_else(|| {
+            Some(StockBounds {
+                certain_mm3: *measurements.get(CERTAIN)?,
+                possible_mm3: *measurements.get(POSSIBLE)?,
+            })
+        })
+    }
+
+    pub(super) fn check_bounds(&self, measurements: &BTreeMap<String, Number>) -> Result<()> {
+        if let Some(bounds) = self.bounds(measurements) {
+            if bounds.certain_mm3.get() < 0.0
+                || bounds.certain_mm3 > bounds.possible_mm3
+                || bounds
+                    .named()
+                    .iter()
+                    .any(|(name, value)| measurements.get(*name).is_some_and(|m| m != value))
+            {
+                return Err(Error::invalid(
+                    "stock bounds",
+                    "expected ordered nonnegative bounds matching declared measurements",
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A computed trial prepared by this module, not a caller-provided result.
@@ -185,6 +228,7 @@ impl StockTrialSpec {
             setup,
             input,
             sweep_subdivisions,
+            remaining: None,
         })
     }
 
@@ -283,17 +327,19 @@ pub fn record_stock_trial(
     }
 
     input.check_budget()?;
-    let run = input.run_identity()?;
+    let mut run = input.run_identity()?;
     found.check_stock_trial(&arm, &run)?;
     let (initial, remaining) = input.simulate()?;
-    let measurements = [
-        (CERTAIN, remaining.certain_mm3),
-        (POSSIBLE, remaining.possible_mm3),
-    ]
-    .into_iter()
-    .filter(|(name, _)| found.spec.metrics.contains_key(*name))
-    .map(|(name, value)| Ok((name.to_owned(), Number::new(value)?)))
-    .collect::<Result<_>>()?;
+    let bounds = StockBounds {
+        certain_mm3: Number::new(remaining.certain_mm3)?,
+        possible_mm3: Number::new(remaining.possible_mm3)?,
+    };
+    let measurements = bounds
+        .named()
+        .into_iter()
+        .filter(|(name, _)| found.spec.metrics.contains_key(*name))
+        .map(|(name, value)| (name.to_owned(), value))
+        .collect();
     let bytes = serde_json::to_vec(&Evidence {
         model: MODEL,
         truth: TruthKind::Simulated,
@@ -306,6 +352,8 @@ pub fn record_stock_trial(
         stock_model: &run,
     })?;
     let digest = Digest::of(&bytes);
+    // The report already carries both endpoints; keep its digest stable.
+    run.remaining = Some(bounds);
     let command = ResearchCommand::RecordStockTrial(StockTrial {
         experiment,
         arm,

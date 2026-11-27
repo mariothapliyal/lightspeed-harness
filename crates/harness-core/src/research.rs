@@ -20,11 +20,12 @@ use crate::result::ToolResult;
 use crate::state::ArtifactInfo;
 
 pub mod stock_model;
-use stock_model::{StockRun, StockTrial};
+use stock_model::{StockBounds, StockRun, StockTrial};
 
 /// Names the rule used to reach a verdict, so old conclusions stay readable
 /// when the rule changes.
 pub const VERDICT_RULE: &str = "mean-threshold-2se/1";
+pub const STOCK_VERDICT_RULE: &str = "stock-separated-mean-bounds/1";
 /// Fewest trials per arm an experiment may ask for.
 pub const MIN_TRIALS_FLOOR: u32 = 3;
 pub const MAX_ARMS: usize = 8;
@@ -201,8 +202,12 @@ pub struct ArmSummary {
     pub max: Option<Number>,
     /// Sample standard deviation.
     pub std_dev: Option<Number>,
-    /// Improvement of the mean over the baseline's. `None` for the baseline.
+    /// Mean improvement, or guaranteed improvement for a stock comparison.
+    /// `None` for the baseline.
     pub improvement_percent: Option<Number>,
+    /// Range for the mean remaining volume of built-in stock trials only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stock_mean_bounds: Option<StockBounds>,
     /// `None` for the baseline.
     pub verdict: Option<Verdict>,
     pub reasons: Vec<String>,
@@ -596,6 +601,7 @@ fn exact(values: &[f64]) -> Option<Exact> {
 struct ArmData {
     summary: ArmSummary,
     exact: Option<Exact>,
+    stock_bounds: Option<(BigRational, BigRational)>,
     limit_breaches: Vec<String>,
 }
 
@@ -664,12 +670,15 @@ impl Experiment {
         Ok(())
     }
 
-    fn arm_data(&self, arm: &str) -> Result<ArmData> {
+    fn arm_data(&self, arm: &str, stock: bool) -> Result<ArmData> {
         let criterion = &self.spec.criterion;
         let mut values = Vec::new();
         let mut failed = 0;
         let mut excluded = 0;
         let mut limit_breaches = Vec::new();
+        let mut stock_lower = BigRational::zero();
+        let mut stock_upper = BigRational::zero();
+        let mut stock_count = 0;
         for trial in self.trials.iter().filter(|trial| trial.arm == arm) {
             if trial.truth != criterion.evidence {
                 excluded += 1;
@@ -681,6 +690,23 @@ impl Experiment {
             }
             if let Some(value) = trial.measurements.get(&criterion.primary) {
                 values.push(value.get());
+                if stock {
+                    if let Some((lower, upper)) = trial
+                        .stock_model
+                        .as_ref()
+                        .and_then(|run| run.bounds(&trial.measurements))
+                        .and_then(|bounds| {
+                            Some((
+                                decimal(bounds.certain_mm3.get())?,
+                                decimal(bounds.possible_mm3.get())?,
+                            ))
+                        })
+                    {
+                        stock_lower += lower;
+                        stock_upper += upper;
+                        stock_count += 1;
+                    }
+                }
             }
             for limit in &criterion.limits {
                 let Some(value) = trial.measurements.get(&limit.metric) else {
@@ -706,6 +732,16 @@ impl Experiment {
         let std_dev = stats
             .as_ref()
             .and_then(|s| Number::new(s.variance.sqrt()).ok());
+        let stock_bounds = (stock_count != 0 && stock_count == values.len()).then(|| {
+            let count = BigInt::from(stock_count);
+            (stock_lower / &count, stock_upper / &count)
+        });
+        let stock_mean_bounds = stock_bounds.as_ref().and_then(|(lower, upper)| {
+            Some(StockBounds {
+                certain_mm3: Number::new(lower.to_f64()?).ok()?,
+                possible_mm3: Number::new(upper.to_f64()?).ok()?,
+            })
+        });
         Ok(ArmData {
             summary: ArmSummary {
                 arm: arm.to_owned(),
@@ -717,10 +753,12 @@ impl Experiment {
                 max: number(|s| s.max)?,
                 std_dev,
                 improvement_percent: None,
+                stock_mean_bounds,
                 verdict: None,
                 reasons: Vec::new(),
             },
-            exact: exact(&values),
+            exact: if stock { None } else { exact(&values) },
+            stock_bounds,
             limit_breaches,
         })
     }
@@ -735,7 +773,9 @@ impl Experiment {
             .get(&criterion.primary)
             .map(|metric| metric.better)
             .ok_or_else(|| Error::not_found("metric", &criterion.primary))?;
-        let mut baseline = self.arm_data(&self.spec.baseline)?;
+        let stock = criterion.evidence == TruthKind::Simulated
+            && self.trials.iter().any(|trial| trial.stock_model.is_some());
+        let mut baseline = self.arm_data(&self.spec.baseline, stock)?;
         // Limits say what a candidate must achieve to be promoted. The
         // baseline is the comparison, so its breaches are reported, not judged.
         baseline.summary.reasons = baseline.breaches();
@@ -746,20 +786,115 @@ impl Experiment {
             .keys()
             .filter(|arm| **arm != self.spec.baseline)
         {
-            let mut data = self.arm_data(arm)?;
-            let (verdict, reasons, improvement) = judge(criterion, better, &baseline, &data)?;
+            let mut data = self.arm_data(arm, stock)?;
+            let (verdict, reasons, improvement) = if stock {
+                judge_stock(criterion, better, &baseline, &data)?
+            } else {
+                judge(criterion, better, &baseline, &data)?
+            };
             data.summary.verdict = Some(verdict);
             data.summary.reasons = reasons;
             data.summary.improvement_percent = improvement;
             candidates.push(data.summary);
         }
         Ok(Conclusion {
-            rule: VERDICT_RULE.to_owned(),
+            rule: if stock {
+                STOCK_VERDICT_RULE
+            } else {
+                VERDICT_RULE
+            }
+            .to_owned(),
             evidence: criterion.evidence,
             baseline: baseline.summary,
             candidates,
         })
     }
+}
+
+fn judgment_prerequisites(
+    criterion: &Criterion,
+    baseline: &ArmData,
+    candidate: &ArmData,
+) -> Option<(Verdict, Vec<String>)> {
+    if candidate.summary.failed > criterion.max_failed_trials {
+        let reason = format!(
+            "{} trial(s) failed; the experiment tolerates {}",
+            candidate.summary.failed, criterion.max_failed_trials
+        );
+        return Some((Verdict::NotSupported, vec![reason]));
+    }
+    if !candidate.limit_breaches.is_empty() {
+        return Some((Verdict::NotSupported, candidate.breaches()));
+    }
+    let mut missing = Vec::new();
+    for (name, data) in [("baseline", baseline), ("candidate", candidate)] {
+        if data.summary.counted < criterion.min_trials {
+            missing.push(format!(
+                "the {name} has {} counted trial(s) of the {} needed",
+                data.summary.counted, criterion.min_trials
+            ));
+        }
+    }
+    (!missing.is_empty()).then_some((Verdict::Inconclusive, missing))
+}
+
+fn judge_stock(
+    criterion: &Criterion,
+    better: Better,
+    baseline: &ArmData,
+    candidate: &ArmData,
+) -> Result<(Verdict, Vec<String>, Option<Number>)> {
+    if let Some((verdict, reasons)) = judgment_prerequisites(criterion, baseline, candidate) {
+        return Ok((verdict, reasons, None));
+    }
+    let reason = |verdict, message: &str| (verdict, vec![message.to_owned()], None);
+    let (Some((base_lo, base_hi)), Some((cand_lo, cand_hi))) =
+        (&baseline.stock_bounds, &candidate.stock_bounds)
+    else {
+        return Ok(reason(
+            Verdict::Inconclusive,
+            "both remaining-volume bounds are required for every counted stock trial",
+        ));
+    };
+    let (gain, scale, worse) = match better {
+        Better::Lower => (base_lo - cand_hi, base_lo, cand_lo > base_hi),
+        Better::Higher => (cand_lo - base_hi, base_hi, cand_hi < base_lo),
+    };
+    if worse {
+        return Ok(reason(
+            Verdict::NotSupported,
+            "the candidate's mean stock-volume range is strictly worse than the baseline's",
+        ));
+    }
+    if !gain.is_positive() {
+        return Ok(reason(
+            Verdict::Inconclusive,
+            "the mean stock-volume ranges overlap or touch",
+        ));
+    }
+    if scale.is_zero() {
+        return Ok(reason(
+            Verdict::Inconclusive,
+            "the compared baseline bound is zero, so a percentage cannot be formed",
+        ));
+    }
+    let required = criterion.min_improvement_percent.get();
+    let threshold = decimal(required)
+        .ok_or_else(|| Error::invalid("criterion", "the required improvement is not finite"))?;
+    let percent = gain * BigInt::from(100) / scale;
+    let display_percent = percent.to_f64().and_then(|p| Number::new(p).ok());
+    let shown = display_percent.map_or_else(
+        || "too large to show".to_owned(),
+        |p| format!("about {}%", p.get()),
+    );
+    if percent < threshold {
+        let reason = format!("guaranteed improvement is {shown}, below the {required}% required");
+        return Ok((Verdict::NotSupported, vec![reason], display_percent));
+    }
+    let reason = format!(
+        "the mean stock-volume ranges separate with guaranteed improvement of {shown}, at least the {required}% required"
+    );
+    Ok((Verdict::Supported, vec![reason], display_percent))
 }
 
 fn judge(
@@ -787,27 +922,8 @@ fn judge(
     }
     let improvement = percent.and_then(|value| Number::new(value).ok());
 
-    if candidate.summary.failed > criterion.max_failed_trials {
-        let reason = format!(
-            "{} trial(s) failed; the experiment tolerates {}",
-            candidate.summary.failed, criterion.max_failed_trials
-        );
-        return Ok((Verdict::NotSupported, vec![reason], improvement));
-    }
-    if !candidate.limit_breaches.is_empty() {
-        return Ok((Verdict::NotSupported, candidate.breaches(), improvement));
-    }
-    let mut missing = Vec::new();
-    for (name, data) in [("baseline", baseline), ("candidate", candidate)] {
-        if data.summary.counted < criterion.min_trials {
-            missing.push(format!(
-                "the {name} has {} counted trial(s) of the {} needed",
-                data.summary.counted, criterion.min_trials
-            ));
-        }
-    }
-    if !missing.is_empty() {
-        return Ok((Verdict::Inconclusive, missing, improvement));
+    if let Some((verdict, reasons)) = judgment_prerequisites(criterion, baseline, candidate) {
+        return Ok((verdict, reasons, improvement));
     }
     let Some((gain, scale, error_squared)) = compared else {
         return Ok((
@@ -1125,6 +1241,7 @@ impl ResearchState {
                         ));
                     }
                     found.check_stock_trial(arm, run)?;
+                    run.check_bounds(measurements)?;
                 } else if *truth == TruthKind::Simulated
                     && *outcome == Outcome::Completed
                     && found.spec.criterion.evidence == TruthKind::Simulated
@@ -1387,5 +1504,53 @@ mod tests {
         assert_eq!(found.variance, 4.0);
         assert_eq!((found.min, found.max), (2.0, 6.0));
         assert!(stats(&[]).is_none());
+    }
+
+    #[test]
+    fn stock_judgment_uses_the_least_favorable_endpoints_and_exact_threshold() {
+        let criterion = Criterion {
+            primary: "remaining_possible_mm3".into(),
+            min_improvement_percent: Number::new(10.0).unwrap(),
+            min_trials: 3,
+            max_failed_trials: 0,
+            limits: Vec::new(),
+            evidence: TruthKind::Simulated,
+        };
+        let data = |lower: i32, upper: i32| ArmData {
+            summary: ArmSummary {
+                arm: String::new(),
+                counted: 3,
+                failed: 0,
+                excluded: 0,
+                mean: None,
+                min: None,
+                max: None,
+                std_dev: None,
+                improvement_percent: None,
+                stock_mean_bounds: None,
+                verdict: None,
+                reasons: Vec::new(),
+            },
+            exact: None,
+            stock_bounds: Some((
+                BigRational::from_integer(lower.into()),
+                BigRational::from_integer(upper.into()),
+            )),
+            limit_breaches: Vec::new(),
+        };
+        let base = data(100, 110);
+        for (better, limits, verdict, percent) in [
+            (Better::Lower, (70, 90), Verdict::Supported, Some(10.0)),
+            (Better::Lower, (70, 91), Verdict::NotSupported, Some(9.0)),
+            (Better::Lower, (70, 100), Verdict::Inconclusive, None),
+            (Better::Higher, (121, 150), Verdict::Supported, Some(10.0)),
+            (Better::Higher, (110, 150), Verdict::Inconclusive, None),
+            (Better::Higher, (70, 90), Verdict::NotSupported, None),
+        ] {
+            let (actual, _, improvement) =
+                judge_stock(&criterion, better, &base, &data(limits.0, limits.1)).unwrap();
+            assert_eq!(actual, verdict);
+            assert_eq!(improvement.map(Number::get), percent);
+        }
     }
 }
