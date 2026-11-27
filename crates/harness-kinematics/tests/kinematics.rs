@@ -648,6 +648,62 @@ fn tolerated_axis_tilt_preserves_the_free_single_rotary_angle() {
 }
 
 #[test]
+fn free_single_rotary_angle_keeps_the_projected_candidate_for_travel_checks() {
+    let mut profile = qa_profile(&[Side::Head]);
+    profile.rotary[0].direction = Z;
+    profile.rotary[0].pivot_mm = Vec3::default();
+    profile.rotary[0].travel_deg = travel(-180.0, 180.0);
+    profile.tool_axis = Z + X * 8e-13;
+    profile.spindle_nose_mm = Vec3(1.0, 0.0, 20.0);
+    for axis in &mut profile.linear {
+        axis.travel_mm = travel(-0.01, 0.01);
+    }
+    let machine = Machine::new(profile).unwrap();
+    let tool = qa_tool();
+    let projected = JointPose {
+        linear_mm: [0.0; 3],
+        rotary_deg: vec![90.0],
+    };
+    let preferred = JointPose {
+        rotary_deg: vec![0.0],
+        ..projected.clone()
+    };
+    let actual = machine.forward(&projected, &tool, &IDENTITY).unwrap();
+    let target = ToolPose {
+        axis: Z + Y * 6e-13,
+        ..actual
+    };
+    let solve_near = |near| {
+        machine
+            .inverse(
+                target,
+                &tool,
+                &IDENTITY,
+                InverseOptions {
+                    near: Some(near),
+                    axis_tolerance: 2e-12,
+                    ..InverseOptions::default()
+                },
+            )
+            .unwrap()
+    };
+    let result = solve_near(&preferred);
+    assert_eq!(result.solutions.len(), 1, "{result:?}");
+    assert!(result.singular);
+    assert_eq!(result.solutions[0].pose.rotary_deg, projected.rotary_deg);
+    assert_eq!(result.rejected.len(), 1);
+    assert_eq!(
+        result.rejected[0].solution.pose.rotary_deg,
+        preferred.rotary_deg
+    );
+    assert!(!result.rejected[0].violations.is_empty());
+
+    let duplicate = solve_near(&projected);
+    assert_eq!(duplicate.solutions.len(), 1);
+    assert!(duplicate.rejected.is_empty());
+}
+
+#[test]
 fn rounded_axes_are_normalized_and_four_axis_reachability_uses_the_requested_tolerance() {
     let mut profile = qa_profile(&[Side::Head]);
     profile.rotary[0].direction = X * (1.0 + 5e-7);

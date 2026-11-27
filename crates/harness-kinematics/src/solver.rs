@@ -365,6 +365,7 @@ impl Machine {
         };
         let outer = factors.first();
         let inner = factors.get(1);
+        let mut free_single_angle = None;
         for OrientationBranch {
             id: branch,
             roots: [a, b],
@@ -372,7 +373,15 @@ impl Machine {
             inner_snap_rad,
         } in branches
         {
-            let outer_windings = self.rotary_positions(outer, a, options.near, ANGLE_EPS_DEG)?;
+            let mut outer_windings =
+                self.rotary_positions(outer, a, options.near, ANGLE_EPS_DEG)?;
+            if factors.len() == 1 {
+                if a.is_none() {
+                    free_single_angle = outer_windings.first().map(|winding| winding.degrees);
+                } else if let Some(preferred) = free_single_angle {
+                    outer_windings.retain(|winding| winding.degrees != preferred);
+                }
+            }
             let inner_windings = self.rotary_positions(
                 inner,
                 b,
@@ -727,8 +736,15 @@ fn solve_orientation(
             let home_radius = home_projection.norm();
             let target_radius = target_projection.norm();
             let max_axis_error = (home_radius + target_radius).hypot(direction.dot(home - target));
-            let angle = if home_radius <= EPS && max_axis_error <= axis_tolerance {
-                None
+            let free = home_radius <= EPS && max_axis_error <= axis_tolerance;
+            let angle = if free {
+                (home_radius > 0.0 && target_radius > 0.0).then(|| {
+                    signed_projection_angle(
+                        direction,
+                        home_projection * home_radius.max(f64::MIN_POSITIVE).recip(),
+                        target_projection * target_radius.max(f64::MIN_POSITIVE).recip(),
+                    )
+                })
             } else {
                 projected_angle(direction, home_projection, target_projection)
             };
@@ -736,9 +752,14 @@ fn solve_orientation(
             if (actual - target).norm() > axis_tolerance {
                 return Err(unreachable(actual, target));
             }
+            let mut branches = Vec::new();
+            if free && angle.is_some() {
+                branches.push(OrientationBranch::single([None; 2], [0.0; 2]));
+            }
+            branches.push(OrientationBranch::single([angle, None], [home_radius, 0.0]));
             Ok((
-                vec![OrientationBranch::single([angle, None], [home_radius, 0.0])],
-                target_radius <= tolerance || angle.is_none(),
+                branches,
+                free || target_radius <= tolerance || angle.is_none(),
             ))
         }
         [outer, inner] => solve_two(outer.direction, inner.direction, home, target, tolerance),
@@ -769,8 +790,12 @@ fn projected_angle(axis: Vec3, a: Vec3, b: Vec3) -> Option<f64> {
     if a.norm() <= EPS && b.norm() <= EPS {
         None
     } else {
-        Some(axis.dot(a.cross(b)).atan2(a.dot(b)))
+        Some(signed_projection_angle(axis, a, b))
     }
+}
+
+fn signed_projection_angle(axis: Vec3, a: Vec3, b: Vec3) -> f64 {
+    axis.dot(a.cross(b)).atan2(a.dot(b))
 }
 
 fn solve_two(
