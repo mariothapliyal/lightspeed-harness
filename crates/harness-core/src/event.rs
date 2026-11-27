@@ -270,12 +270,27 @@ impl FsEventLog {
         };
         let mut line = serde_json::to_vec(&event)?;
         line.push(b'\n');
+        if line.len() > self.max_line_bytes {
+            return Err(Error::invalid(
+                "event",
+                format!(
+                    "entry exceeds maximum line size of {} bytes",
+                    self.max_line_bytes
+                ),
+            ));
+        }
         let path = self.path(tenant);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
         let mut file = OpenOptions::new().create(true).append(true).open(path)?;
         let length_before = file.metadata()?.len();
+        if length_before.saturating_add(line.len() as u64) > self.max_log_bytes {
+            return Err(Error::invalid(
+                "event log",
+                format!("exceeds maximum size of {} bytes", self.max_log_bytes),
+            ));
+        }
         if let Err(error) = file.write_all(&line).and_then(|()| file.sync_all()) {
             // Remove any partial entry so the earlier history stays readable.
             let _ = file.set_len(length_before);
@@ -478,5 +493,27 @@ mod tests {
 
         fs::write(log.head_path(&tenant()), vec![b'x'; 5000]).unwrap();
         assert!(matches!(log.read(&tenant()), Err(Error::DamagedLog { .. })));
+    }
+
+    #[test]
+    fn append_refuses_writes_that_would_exceed_line_or_log_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let actor = ActorId::parse("mario").unwrap();
+
+        let small_line = FsEventLog::with_limits(dir.path(), 32, MAX_EVENT_LOG_BYTES);
+        assert!(matches!(
+            small_line.append(&tenant(), &actor, 1, part_created("a")),
+            Err(Error::Invalid { .. })
+        ));
+        assert!(small_line.read(&tenant()).unwrap().is_empty());
+
+        let log = log_with_three(dir.path());
+        let len_after_three = fs::metadata(log.path(&tenant())).unwrap().len();
+        let capped = FsEventLog::with_limits(dir.path(), MAX_EVENT_LINE_BYTES, len_after_three + 5);
+        assert!(matches!(
+            capped.append(&tenant(), &actor, 4, part_created("d")),
+            Err(Error::Invalid { .. })
+        ));
+        assert_eq!(capped.read(&tenant()).unwrap().len(), 3);
     }
 }
