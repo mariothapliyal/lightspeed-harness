@@ -18,6 +18,7 @@ INLINE_LINK = re.compile(r"\]\(\s*<?([^)\s>]*)>?(?:\s+(?:\"[^\"]*\"|'[^']*'))?\s
 REFERENCE_LINK = re.compile(r"^ {0,3}\[[^\]]+\]:\s*<?(\S+?)>?(?:\s|$)", re.M)
 HEADING = re.compile(r"^#{1,6}\s+(.+?)\s*#*\s*$", re.M)
 SETEXT = re.compile(r"^(?!\s*$)(?! {0,3}[-#>*|])(.+?)[ \t]*\n {0,3}(?:=+|-+)[ \t]*$", re.M)
+FRONTMATTER = re.compile(r"\A---\n.*?\n---[ \t]*\n", re.S)
 KEY = re.compile(r"^([A-Za-z_][\w-]*):\s*\S")
 SCHEME = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
 
@@ -47,7 +48,7 @@ def anchors(text):
     """Returns the heading anchors GitHub generates for text."""
     seen = {}
     result = set()
-    body = FENCE.sub("", text)
+    body = FENCE.sub("", FRONTMATTER.sub("", text))
     titles = [match.group(1) for match in HEADING.finditer(body)]
     titles += [match.group(1) for match in SETEXT.finditer(body)]
     for title in titles:
