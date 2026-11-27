@@ -1,0 +1,3 @@
+sample,cycle_time [s],peak_spindle_load [%],removal_rate [cm3/min],max_deflection [um]
+adaptive_6mm,312.5,64,18.2,11
+adaptive_8mm,281.0,81,24.9,

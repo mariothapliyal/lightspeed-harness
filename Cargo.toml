@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/harness-core", "crates/harness-cli", "crates/harness-kinematics", "crates/harness-cutting"]
+members = ["crates/harness-core", "crates/harness-cli", "crates/harness-kinematics", "crates/harness-measurements", "crates/harness-cutting"]
 
 [workspace.package]
 version = "0.1.0"

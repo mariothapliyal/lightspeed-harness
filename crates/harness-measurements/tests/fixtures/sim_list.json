@@ -1,0 +1,9 @@
+{
+  "kind": "simulated",
+  "metrics": [
+    {"name": "cycle_time", "value": 312.5, "unit": "s"},
+    {"name": "spindle_speed", "value": 12000, "unit": "rpm"},
+    {"name": "tool_wear", "value": 0.02, "unit": "mm", "sample": "T1"},
+    {"name": "tool_wear", "value": 0.05, "unit": "mm", "sample": "T2"}
+  ]
+}
