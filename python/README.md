@@ -2,7 +2,7 @@
 
 The Python agent side of the harness. It has no authority: it can only ask the hub, through the `lsh` program. It never reads or writes the harness data directory: its temporary files go in the system temporary folder, and it stops, before writing anything there, if that folder is inside the data directory. Evidence files are read where the caller put them, so keep them outside the data directory too.
 
-**One runner per experiment at a time.** Two runners on one experiment can both record the same attempt, because the hub takes no attempt identity. Writers to one tenant take turns through the hub's lock on that tenant's event log; before that lock existed, two runners writing to one tenant damaged the log in testing.
+**One runner per experiment at a time, and the caller must enforce it: nothing in the runner or the hub does.** Two runners on one experiment both record the same attempts, because the hub takes no attempt identity. The hub then counts the repeated trials as independent ones, so it can conclude `supported` and promote a practice that one run's trials would not support. The log still passes `lsh verify`, so nothing flags the result afterwards. Writers to one tenant take turns through the hub's lock on that tenant's event log, which keeps the log intact and makes runners on different experiments safe; it does not make two runners on one experiment safe.
 
 **Status: built and tested against the real hub with made-up numbers. It has not driven a real machine, a simulator, a measured cut or a live model.**
 

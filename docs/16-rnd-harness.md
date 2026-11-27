@@ -120,7 +120,7 @@ An experiment specification:
 
 ## Agent-side runner
 
-`python/lightspeed_agent` is the Python piece an agent uses to drive an experiment: open it, record trials with stored evidence, have the hub conclude, and promote the supported arm. It reaches the hub only through `lsh` and never reads or writes the data directory. Run one runner per experiment at a time: the hub takes no attempt identity, so two runners on one experiment can both record the same attempt. Writers to one tenant take turns through the hub's lock on that tenant's event log. See its [README](../python/README.md).
+`python/lightspeed_agent` is the Python piece an agent uses to drive an experiment: open it, record trials with stored evidence, have the hub conclude, and promote the supported arm. It reaches the hub only through `lsh` and never reads or writes the data directory. Run one runner per experiment at a time; the caller must enforce this, because neither the runner nor the hub does. The hub takes no attempt identity, so two runners on one experiment both record the same attempts, the hub counts the repeats as independent trials, and it can conclude `supported` and promote a practice that one run's trials would not support, in a log that still passes `lsh verify`. The hub's lock on a tenant's event log keeps the log intact and makes runners on different experiments safe; it is not a guard against this. See its [README](../python/README.md).
 
 | Rule | Effect |
 |---|---|
@@ -165,7 +165,7 @@ These bounds depend on the supplied envelopes, tool and discretisation. The comm
 | Simulated trials do not count towards a measured experiment | That the condition keys people choose will match between experiments and planners |
 | Bad experiments and trials are refused and change nothing | Behaviour under concurrent writers |
 | The whole record replays from the log, stays inside its tenant, and an edited measurement is detected | |
-| The Python runner takes an experiment from open to a promoted practice through `lsh`, with made-up numbers, and stops instead of promoting anything the hub did not support | The runner with a real trial source, a long run, or two runners on one experiment |
+| The Python runner takes an experiment from open to a promoted practice through `lsh`, with made-up numbers, and stops instead of promoting anything the hub did not support | The runner with a real trial source, a long run, or two runners on one experiment (known unsafe: it can give a wrong `supported` verdict) |
 | Synthetic joint cuts give the expected bounds; the hub stores and replays their simulated evidence | Controller behavior, clearance, and agreement with measured cuts |
 
 ## Not built yet
