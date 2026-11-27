@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use thiserror::Error;
 
 use crate::machine::{
@@ -365,6 +367,13 @@ impl Machine {
         };
         let outer = factors.first();
         let inner = factors.get(1);
+        let winding_reference = options.near.filter(|_| {
+            self.profile
+                .rotary
+                .iter()
+                .any(|axis| axis.kind == RotaryKind::Continuous)
+        });
+        let mut attempted = 0;
         let mut free_single_angle = None;
         for OrientationBranch {
             id: branch,
@@ -373,6 +382,7 @@ impl Machine {
             inner_snap_rad,
         } in branches
         {
+            let mut accepted_windings = HashMap::new();
             let mut outer_windings =
                 self.rotary_positions(outer, a, options.near, ANGLE_EPS_DEG)?;
             if factors.len() == 1 {
@@ -411,9 +421,6 @@ impl Machine {
                     _ => None,
                 };
                 for outer_winding in adjusted_outer.as_ref().unwrap_or(&outer_windings) {
-                    if result.solutions.len() + result.rejected.len() >= MAX_CANDIDATES {
-                        return Err(SolveError::Windings);
-                    }
                     let mut angles = [0.0; 2];
                     let mut angle_roundoff = [0.0; 2];
                     for ((factor, winding), roundoff) in factors
@@ -424,6 +431,21 @@ impl Machine {
                         angles[factor.index] = winding.degrees;
                         angle_roundoff[factor.index] = roundoff;
                     }
+                    let choice = winding_reference.map(|near| {
+                        let (key, distance) = self.winding_choice(&angles, near);
+                        ((key, inner_winding.adjusted), distance)
+                    });
+                    if choice.is_some_and(|(key, distance)| {
+                        accepted_windings
+                            .get(&key)
+                            .is_some_and(|&(_, best)| best <= distance)
+                    }) {
+                        continue;
+                    }
+                    if attempted >= MAX_CANDIDATES {
+                        return Err(SolveError::Windings);
+                    }
+                    attempted += 1;
                     let rotary_deg = angles[..factors.len()].to_vec();
                     let pose = self.solve_linear(
                         target.tip_mm,
@@ -452,6 +474,14 @@ impl Machine {
                         pole_angle_deg,
                     };
                     if violations.is_empty() && pose_mismatch.is_none() {
+                        if let Some((key, distance)) = choice {
+                            if let Some((index, best)) = accepted_windings.get_mut(&key) {
+                                result.solutions[*index] = solution;
+                                *best = distance;
+                                continue;
+                            }
+                            accepted_windings.insert(key, (result.solutions.len(), distance));
+                        }
                         result.solutions.push(solution);
                     } else {
                         result.rejected.push(RejectedSolution {
@@ -464,6 +494,21 @@ impl Machine {
             }
         }
         Ok(result)
+    }
+
+    fn winding_choice(&self, angles: &[f64; 2], near: &JointPose) -> ([u64; 2], [f64; 2]) {
+        let mut bounded = [0; 2];
+        let mut motion = [0.0; 2];
+        for (i, rotary) in self.profile.rotary.iter().enumerate() {
+            match rotary.kind {
+                RotaryKind::Bounded => bounded[i] = (angles[i] + 0.0).to_bits(),
+                RotaryKind::Continuous => motion[i] = (angles[i] - near.rotary_deg[i]).abs(),
+            }
+        }
+        (
+            bounded,
+            [motion[0].max(motion[1]), motion[0].min(motion[1])],
+        )
     }
 
     fn rotary_positions(
@@ -486,22 +531,22 @@ impl Machine {
             let Some(reference) = reference else {
                 return Ok(vec![Winding::fixed(root)]);
             };
-            let wound = continuous_winding(root, reference);
+            let mut positions = continuous_windings(root, reference);
             // A snapped tangent root has a range of possible inner angles.
             // Try the reference in that range as well as the snapped root.
             if tolerance_deg > ANGLE_EPS_DEG
-                && reference != wound
+                && !positions.iter().any(|winding| winding.degrees == reference)
                 && phase_delta(root, reference).abs() <= tolerance_deg
             {
-                return Ok(vec![
+                positions.insert(
+                    0,
                     Winding {
                         degrees: reference,
                         adjusted: true,
                     },
-                    Winding::fixed(wound),
-                ]);
+                );
             }
-            return Ok(vec![Winding::fixed(wound)]);
+            return Ok(positions);
         }
         let travel = rotary.travel_deg.effective();
         if let Some(root) = root {
@@ -700,16 +745,16 @@ fn phase_delta(root: f64, angle: f64) -> f64 {
     principal_angle(root - angle % 360.0)
 }
 
-fn continuous_winding(root: f64, reference: f64) -> f64 {
+fn continuous_windings(root: f64, reference: f64) -> Vec<Winding> {
     let wind_near = |near| near + phase_delta(root, near);
-    let same_phase = |angle: f64| phase_delta(root, angle).abs() <= ANGLE_EPS_DEG;
+    let phase_error = |angle: f64| phase_delta(root, angle).abs();
     let mut wound = wind_near(reference);
+    let distance = |angle: f64| (angle - reference).abs();
+    let mut positions = vec![Winding::fixed(wound)];
+    let mut best_error = phase_error(wound);
     let exponent = |angle: f64| angle.to_bits() & f64::INFINITY.to_bits();
     let mut band_start = f64::from_bits(exponent(wound));
-    loop {
-        if same_phase(wound) {
-            return wound;
-        }
+    while best_error > ANGLE_EPS_DEG {
         let magnitude = wound.abs();
         if magnitude.next_up() - magnitude >= 8.0 {
             // At coarse spacings (powers of two >= 8°), 45 adjacent
@@ -720,15 +765,24 @@ fn continuous_winding(root: f64, reference: f64) -> f64 {
                     std::iter::successors(Some(wound.next_up()), |angle| Some(angle.next_up()))
                         .take(45),
                 );
-            if let Some(best) = nearby
-                .filter(|&angle| same_phase(angle))
-                .min_by(|&a, &b| (a - reference).abs().total_cmp(&(b - reference).abs()))
-            {
-                return best;
+            let mut improving: Vec<_> = nearby
+                .filter(|&angle| phase_error(angle) < best_error)
+                .collect();
+            improving.sort_by(|&a, &b| distance(a).total_cmp(&distance(b)));
+            for angle in improving {
+                let error = phase_error(angle);
+                if error < best_error {
+                    positions.push(Winding::fixed(angle));
+                    best_error = error;
+                }
             }
         }
+        if best_error <= ANGLE_EPS_DEG {
+            break;
+        }
         if band_start <= 360.0 {
-            return root;
+            positions.push(Winding::fixed(root));
+            break;
         }
         // Finer float grids can represent phases lost to rounding in the
         // current grid. Probe the closest turn just inside the next grid.
@@ -740,7 +794,14 @@ fn continuous_winding(root: f64, reference: f64) -> f64 {
         };
         wound = wind_near(probe.copysign(reference));
         band_start = f64::from_bits(exponent(inward));
+        let error = phase_error(wound);
+        if error < best_error {
+            positions.push(Winding::fixed(wound));
+            best_error = error;
+        }
     }
+    positions.sort_by(|a, b| distance(a.degrees).total_cmp(&distance(b.degrees)));
+    positions
 }
 
 fn rotate_point(point: Vec3, axis: &RotaryAxis, angle: f64) -> Vec3 {

@@ -609,6 +609,39 @@ fn qa_continuous_inner_near_tangent_at_linear_corner() {
 }
 
 #[test]
+fn continuous_winding_preserves_a_short_move_when_the_nearest_pose_verifies() {
+    let mut profile = qa_profile(&[Side::Head]);
+    profile.rotary[0].direction = X;
+    profile.rotary[0].kind = RotaryKind::Continuous;
+    let machine = Machine::new(profile).unwrap();
+    let tool = continuous_qa_tool();
+    let previous = JointPose {
+        linear_mm: [0.0; 3],
+        rotary_deg: vec![360_000_000.3],
+    };
+    let target_pose = JointPose {
+        rotary_deg: vec![0.42],
+        ..previous.clone()
+    };
+    let target = machine.forward(&target_pose, &tool, &IDENTITY).unwrap();
+    let options = InverseOptions {
+        near: Some(&previous),
+        ..InverseOptions::default()
+    };
+    let ik = machine.inverse(target, &tool, &IDENTITY, options).unwrap();
+    let limits = StepLimits {
+        linear_mm: [1.0; 3],
+        rotary_deg: vec![1.0],
+    };
+    let selected = machine.choose_nearest(&ik, &previous, &limits).unwrap();
+    assert_eq!(selected.pose.rotary_deg, [360_000_000.42]);
+    assert_eq!(ik.solutions.len(), 1);
+    let actual = machine.forward(&selected.pose, &tool, &IDENTITY).unwrap();
+    assert_vec(actual.tip_mm, target.tip_mm);
+    assert_vec(actual.axis, target.axis);
+}
+
+#[test]
 fn qa_continuous_winding_precision_near_a_large_reference() {
     let mut profile = qa_profile(&[Side::Head]);
     profile.rotary[0].direction = X;
