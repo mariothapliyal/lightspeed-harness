@@ -1,0 +1,271 @@
+//! An append-only, hash-chained log per tenant.
+//!
+//! Each event names the digest of the one before it, so removing, reordering
+//! or editing an entry is detected when the log is read.
+
+use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use serde::{Deserialize, Serialize};
+
+use crate::canonical;
+use crate::error::{Error, Result};
+use crate::ids::{ActorId, Digest, PartId, TenantId};
+use crate::revision::RevisionContent;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum EventKind {
+    PartCreated {
+        part: PartId,
+        name: String,
+    },
+    ArtifactAdded {
+        artifact: Digest,
+        size: u64,
+        media_type: String,
+        name: Option<String>,
+    },
+    RevisionCreated {
+        revision: Digest,
+        content: RevisionContent,
+    },
+}
+
+/// The hashed part of an event.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventBody {
+    /// Position in the tenant's log, starting at 1.
+    pub seq: u64,
+    /// Milliseconds since the Unix epoch, UTC.
+    pub at_ms: u64,
+    pub tenant: TenantId,
+    pub actor: ActorId,
+    pub kind: EventKind,
+    /// Digest of the previous event, or all zeros for the first.
+    pub prev: Digest,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Event {
+    #[serde(flatten)]
+    pub body: EventBody,
+    /// Digest of the canonical bytes of `body`.
+    pub digest: Digest,
+}
+
+#[derive(Clone)]
+struct Head {
+    seq: u64,
+    digest: Digest,
+}
+
+/// Stores each tenant's log as one JSON object per line in `<root>/<tenant>/events.jsonl`.
+pub struct FsEventLog {
+    root: PathBuf,
+    heads: Mutex<HashMap<TenantId, Head>>,
+}
+
+impl FsEventLog {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self {
+            root: root.into(),
+            heads: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn path(&self, tenant: &TenantId) -> PathBuf {
+        self.root.join(tenant.as_str()).join("events.jsonl")
+    }
+
+    /// Reads and verifies the whole log for a tenant.
+    pub fn read(&self, tenant: &TenantId) -> Result<Vec<Event>> {
+        let text = match fs::read_to_string(self.path(tenant)) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        let mut events = Vec::new();
+        let mut prev = Digest::zero();
+        for (index, line) in text.lines().enumerate() {
+            let seq = index as u64 + 1;
+            let damaged = |reason: String| Error::DamagedLog { seq, reason };
+            let event: Event =
+                serde_json::from_str(line).map_err(|error| damaged(error.to_string()))?;
+            if event.body.seq != seq {
+                return Err(damaged(format!("entry is numbered {}", event.body.seq)));
+            }
+            if &event.body.tenant != tenant {
+                return Err(damaged(format!(
+                    "entry belongs to tenant {}",
+                    event.body.tenant
+                )));
+            }
+            if event.body.prev != prev {
+                return Err(damaged("entry does not follow the one before it".into()));
+            }
+            if canonical::digest(&event.body)? != event.digest {
+                return Err(damaged("entry content does not match its digest".into()));
+            }
+            prev = event.digest.clone();
+            events.push(event);
+        }
+        Ok(events)
+    }
+
+    /// Appends one event and returns it once it is on disk.
+    pub fn append(
+        &self,
+        tenant: &TenantId,
+        actor: &ActorId,
+        at_ms: u64,
+        kind: EventKind,
+    ) -> Result<Event> {
+        let mut heads = self
+            .heads
+            .lock()
+            .map_err(|_| Error::invalid("event log", "an earlier write failed part-way"))?;
+        let head = match heads.get(tenant) {
+            Some(head) => head.clone(),
+            None => match self.read(tenant)?.last() {
+                Some(last) => Head {
+                    seq: last.body.seq,
+                    digest: last.digest.clone(),
+                },
+                None => Head {
+                    seq: 0,
+                    digest: Digest::zero(),
+                },
+            },
+        };
+        let body = EventBody {
+            seq: head.seq + 1,
+            at_ms,
+            tenant: tenant.clone(),
+            actor: actor.clone(),
+            kind,
+            prev: head.digest,
+        };
+        let event = Event {
+            digest: canonical::digest(&body)?,
+            body,
+        };
+        let mut line = serde_json::to_vec(&event)?;
+        line.push(b'\n');
+        let path = self.path(tenant);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+        file.write_all(&line)?;
+        file.sync_all()?;
+        heads.insert(
+            tenant.clone(),
+            Head {
+                seq: event.body.seq,
+                digest: event.digest.clone(),
+            },
+        );
+        Ok(event)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tenant() -> TenantId {
+        TenantId::parse("acme").unwrap()
+    }
+
+    fn part_created(name: &str) -> EventKind {
+        EventKind::PartCreated {
+            part: PartId::parse(name).unwrap(),
+            name: name.to_owned(),
+        }
+    }
+
+    fn log_with_three(dir: &std::path::Path) -> FsEventLog {
+        let log = FsEventLog::new(dir);
+        let actor = ActorId::parse("mario").unwrap();
+        for (index, name) in ["a", "b", "c"].iter().enumerate() {
+            log.append(&tenant(), &actor, index as u64, part_created(name))
+                .unwrap();
+        }
+        log
+    }
+
+    #[test]
+    fn events_are_chained_and_survive_reopening() {
+        let dir = tempfile::tempdir().unwrap();
+        let events = log_with_three(dir.path()).read(&tenant()).unwrap();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].body.prev, Digest::zero());
+        assert_eq!(events[1].body.prev, events[0].digest);
+        assert_eq!(events[2].body.prev, events[1].digest);
+
+        let reopened = FsEventLog::new(dir.path());
+        let actor = ActorId::parse("mario").unwrap();
+        let fourth = reopened
+            .append(&tenant(), &actor, 9, part_created("d"))
+            .unwrap();
+        assert_eq!(fourth.body.seq, 4);
+        assert_eq!(fourth.body.prev, events[2].digest);
+    }
+
+    fn rewrite(log: &FsEventLog, change: impl Fn(Vec<String>) -> Vec<String>) {
+        let path = log.path(&tenant());
+        let lines = fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        fs::write(&path, change(lines).join("\n") + "\n").unwrap();
+    }
+
+    #[test]
+    fn an_edited_entry_is_detected() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = log_with_three(dir.path());
+        rewrite(&log, |mut lines| {
+            lines[1] = lines[1].replace("\"name\":\"b\"", "\"name\":\"x\"");
+            lines
+        });
+        assert!(matches!(
+            log.read(&tenant()),
+            Err(Error::DamagedLog { seq: 2, .. })
+        ));
+    }
+
+    #[test]
+    fn a_removed_entry_is_detected() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = log_with_three(dir.path());
+        rewrite(&log, |mut lines| {
+            lines.remove(1);
+            lines
+        });
+        assert!(matches!(
+            log.read(&tenant()),
+            Err(Error::DamagedLog { seq: 2, .. })
+        ));
+    }
+
+    #[test]
+    fn a_half_written_last_line_is_detected() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = log_with_three(dir.path());
+        rewrite(&log, |mut lines| {
+            let cut = lines[2].len() / 2;
+            lines[2].truncate(cut);
+            lines
+        });
+        assert!(matches!(
+            log.read(&tenant()),
+            Err(Error::DamagedLog { seq: 3, .. })
+        ));
+    }
+}

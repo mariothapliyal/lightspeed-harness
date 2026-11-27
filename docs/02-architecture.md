@@ -83,9 +83,9 @@ The quoting engine is the first system to integrate. It is a client of the harne
 
 ## Language and runtime
 
-Proposed, not decided:
+Decided by Mario: a Rust core with a Python agent side.
 
-| Part | Proposal | Reason |
+| Part | Language | Reason |
 |---|---|---|
 | Hub, policy engine, stores, release gate | Rust | These are the safety boundary. Strong types, no garbage-collection pauses, one static binary. Backplane's hub and camlib's engine are both Rust. |
 | Machining engine | Rust | Geometry-heavy, safety-critical and performance-bound |
@@ -94,7 +94,7 @@ Proposed, not decided:
 | Contracts | One schema source that generates types for every language | No drift between hub, workers and clients |
 | Storage | An embedded database first, behind a store interface that a server database can replace | One site first, many later |
 
-The alternative is Python throughout, which is faster to start and slower to harden. This choice is listed in [Open questions](14-open-questions.md).
+Python throughout was the alternative. It is faster to start, but the machining engine's stock simulation and collision checks need native speed, and the safety boundary benefits most from compile-time checks.
 
 ## Prior art inside Lightspeed
 

@@ -1,0 +1,19 @@
+[package]
+name = "harness-core"
+description = "Lightspeed harness foundations: artifact store, revision graph, event log and command router"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true
