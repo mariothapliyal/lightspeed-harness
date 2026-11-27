@@ -7,6 +7,7 @@ use crate::tool::ToolAssembly;
 const ORIENTATION_EPS: f64 = 1e-10;
 const ANGLE_EPS_DEG: f64 = 1e-9;
 const MAX_CANDIDATES: usize = 100_000;
+const ROUNDOFF: f64 = 8.0 * f64::EPSILON;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct JointPose {
@@ -193,13 +194,19 @@ impl Machine {
         };
         let outer = factors.first();
         let inner = factors.get(1);
-        for (branch, [a, b], inner_uncertainty) in branches {
+        for OrientationBranch {
+            id: branch,
+            roots: [a, b],
+            angle_roundoff_rad,
+            inner_snap_rad,
+        } in branches
+        {
             let outer_windings = self.rotary_positions(outer, a, options.near, ANGLE_EPS_DEG)?;
             let inner_windings = self.rotary_positions(
                 inner,
                 b,
                 options.near,
-                ANGLE_EPS_DEG.max(inner_uncertainty.to_degrees()),
+                ANGLE_EPS_DEG.max(inner_snap_rad.to_degrees()),
             )?;
             for inner_winding in inner_windings {
                 let adjusted_outer = match (inner_winding.clamped, outer, inner) {
@@ -228,11 +235,18 @@ impl Machine {
                         return Err(SolveError::Windings);
                     }
                     let mut angles = [0.0; 2];
-                    for (factor, winding) in factors.iter().zip([outer_winding, &inner_winding]) {
+                    let mut angle_roundoff = [0.0; 2];
+                    for ((factor, winding), roundoff) in factors
+                        .iter()
+                        .zip([outer_winding, &inner_winding])
+                        .zip(angle_roundoff_rad)
+                    {
                         angles[factor.index] = winding.degrees;
+                        angle_roundoff[factor.index] = roundoff;
                     }
                     let rotary_deg = angles[..factors.len()].to_vec();
-                    let pose = self.solve_linear(target.tip_mm, tool, rotary_deg)?;
+                    let pose =
+                        self.solve_linear(target.tip_mm, tool, rotary_deg, angle_roundoff)?;
                     let violations = self.limit_violations(&pose);
                     let pose_mismatch = if violations.is_empty() {
                         let actual = self.forward(&pose, tool)?;
@@ -323,22 +337,33 @@ impl Machine {
         mut target: Vec3,
         tool: &ToolAssembly,
         rotary_deg: Vec<f64>,
+        angle_roundoff: [f64; 2],
     ) -> Result<JointPose, SolveError> {
-        let rotations = self.profile.rotary.iter().zip(&rotary_deg).rev();
+        let rotations = self
+            .profile
+            .rotary
+            .iter()
+            .zip(&rotary_deg)
+            .zip(angle_roundoff)
+            .rev();
         let nose = self.profile.spindle_nose_mm;
         let gauge = tool.gauge_length_mm();
         let mut tip = nose - self.profile.tool_axis * gauge;
-        // A rotation about an offset pivot can cancel large Cartesian terms.
-        let mut scale = nose.norm().max(gauge).max(target.norm()).max(tip.norm());
-        for (rotary, &angle) in rotations {
-            match rotary.side {
-                Side::Table => target = rotate_point(target, rotary, angle),
-                Side::Head => tip = rotate_point(tip, rotary, angle),
-            }
-            scale = scale
-                .max(rotary.pivot_mm.norm())
-                .max(target.norm())
-                .max(tip.norm());
+        let mut cartesian_roundoff = ROUNDOFF * (nose.norm() + gauge + target.norm());
+        for ((rotary, &angle), solve_roundoff) in rotations {
+            let point = match rotary.side {
+                Side::Table => &mut target,
+                Side::Head => &mut tip,
+            };
+            let offset = *point - rotary.pivot_mm;
+            // Position errors accumulate across rotations; angle errors move the
+            // point in proportion to its perpendicular distance from the axis.
+            let lever = rotary.direction.cross(offset).norm();
+            let radians_roundoff = solve_roundoff + f64::EPSILON * angle.abs().to_radians();
+            cartesian_roundoff += ROUNDOFF
+                * (point.norm() + rotary.pivot_mm.norm() + offset.norm())
+                + radians_roundoff * lever;
+            *point = rotary.pivot_mm + offset.rotate(rotary.direction, angle);
         }
         let delta = target - tip;
         let [a, b, c] = self.profile.linear.each_ref().map(|axis| axis.direction);
@@ -348,11 +373,9 @@ impl Machine {
         if !linear_mm.iter().all(|p| p.is_finite()) {
             return Err(SolveError::NumericRange);
         }
-        let scale = linear_mm
-            .iter()
-            .fold(scale, |scale, position| scale.max(position.abs()));
         // Each inverse-basis row amplifies roundoff in the Cartesian tip.
-        let cartesian_roundoff = 8.0 * f64::EPSILON * scale;
+        cartesian_roundoff +=
+            ROUNDOFF * linear_mm.iter().map(|position| position.abs()).sum::<f64>();
         for ((position, axis), normal) in
             linear_mm.iter_mut().zip(&self.profile.linear).zip(normals)
         {
@@ -421,8 +444,29 @@ struct Factor {
     sign: f64,
 }
 
-// The final field is the inner angle uncertainty (radians) at a snapped tangency.
-type OrientationBranch = (Branch, [Option<f64>; 2], f64);
+struct OrientationBranch {
+    id: Branch,
+    roots: [Option<f64>; 2],
+    angle_roundoff_rad: [f64; 2],
+    inner_snap_rad: f64,
+}
+
+impl OrientationBranch {
+    fn single(roots: [Option<f64>; 2], radii: [f64; 2]) -> Self {
+        Self {
+            id: Branch::Single,
+            roots,
+            angle_roundoff_rad: std::array::from_fn(|i| {
+                roots[i].map_or(0.0, |_| chord_to_angle(ROUNDOFF, radii[i]))
+            }),
+            inner_snap_rad: 0.0,
+        }
+    }
+}
+
+fn chord_to_angle(chord: f64, radius: f64) -> f64 {
+    2.0 * (chord / (2.0 * radius)).min(1.0).asin()
+}
 
 fn solve_orientation(
     factors: &[Factor],
@@ -432,12 +476,15 @@ fn solve_orientation(
 ) -> Result<(Vec<OrientationBranch>, bool), SolveError> {
     match factors {
         [] if (target - home).norm() <= ORIENTATION_EPS => {
-            Ok((vec![(Branch::Single, [None; 2], 0.0)], false))
+            Ok((vec![OrientationBranch::single([None; 2], [0.0; 2])], false))
         }
         [outer] => {
             let angle = rotation_angle(outer.direction, home, target)?;
             Ok((
-                vec![(Branch::Single, [angle, None], 0.0)],
+                vec![OrientationBranch::single(
+                    [angle, None],
+                    [outer.direction.cross(home).norm(), 0.0],
+                )],
                 outer.direction.cross(target).norm() <= tolerance || angle.is_none(),
             ))
         }
@@ -474,12 +521,14 @@ fn solve_two(
 ) -> Result<(Vec<OrientationBranch>, bool), SolveError> {
     if inner.cross(home).norm() <= EPS {
         let angle = rotation_angle(outer, home, target)?;
-        return Ok((vec![(Branch::Single, [angle, None], 0.0)], true));
+        let radii = [outer.cross(home).norm(), 0.0];
+        return Ok((vec![OrientationBranch::single([angle, None], radii)], true));
     }
     let target_radius = outer.cross(target).norm();
     if target_radius <= EPS {
         let angle = rotation_angle(inner, home, target)?;
-        return Ok((vec![(Branch::Single, [None, angle], 0.0)], true));
+        let radii = [0.0, inner.cross(home).norm()];
+        return Ok((vec![OrientationBranch::single([None, angle], radii)], true));
     }
 
     // Paden–Kahan subproblem 2: intersect the two rotation circles to find
@@ -510,14 +559,25 @@ fn solve_two(
     }
     let x = x.clamp(-radius, radius);
     // Snap projection roundoff before the square root amplifies it.
-    let tangent_eps = (8.0 * f64::EPSILON / sine).min(ORIENTATION_EPS);
-    let (x, y, inner_uncertainty) = if radius - x.abs() <= tangent_eps {
-        let chord = (2.0 * radius * tangent_eps).sqrt();
-        let angle = 2.0 * (chord / (2.0 * home_radius)).min(1.0).asin();
-        (radius.copysign(x), 0.0, angle)
+    let tangent_eps = (ROUNDOFF / sine).min(ORIENTATION_EPS);
+    let height_sq_roundoff = 2.0 * radius * tangent_eps;
+    let (x, y, inner_snap_rad) = if radius - x.abs() <= tangent_eps {
+        (
+            radius.copysign(x),
+            0.0,
+            chord_to_angle(height_sq_roundoff.sqrt(), home_radius),
+        )
     } else {
         (x, ((radius - x.abs()) * (radius + x.abs())).sqrt(), 0.0)
     };
+    // Propagate the intersection error through the square root and the two
+    // angle projections; a small circle height can amplify angle roundoff.
+    let height_roundoff = (height_sq_roundoff / y).min(height_sq_roundoff.sqrt());
+    let middle_roundoff = tangent_eps.hypot(height_roundoff) + ROUNDOFF;
+    let angle_roundoff_rad = [
+        chord_to_angle(middle_roundoff, target_radius),
+        chord_to_angle(middle_roundoff, home_radius),
+    ];
     let mut branches = Vec::new();
     for (branch, height) in [(Branch::Positive, y), (Branch::Negative, -y)] {
         if y == 0.0 && branch == Branch::Negative {
@@ -530,7 +590,12 @@ fn solve_two(
         ) else {
             continue;
         };
-        branches.push((branch, [a, b], inner_uncertainty));
+        branches.push(OrientationBranch {
+            id: branch,
+            roots: [a, b],
+            angle_roundoff_rad,
+            inner_snap_rad,
+        });
     }
     if branches.is_empty() {
         return Err(SolveError::UnreachableOrientation);

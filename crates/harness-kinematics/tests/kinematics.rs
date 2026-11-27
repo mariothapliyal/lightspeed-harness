@@ -338,6 +338,119 @@ fn qa_skewed_linear_basis_at_limits() {
 }
 
 #[test]
+fn qa_table_table_round_trip_at_negative_linear_limits() {
+    let machine = Machine::new(qa_boundary_profile(&[Side::Table, Side::Table])).unwrap();
+    let start = JointPose {
+        linear_mm: [-60.0; 3],
+        rotary_deg: vec![57.0, 203.0],
+    };
+    assert_boundary_round_trip(&machine, &qa_tool(), &start);
+}
+
+#[test]
+fn round_trip_across_linear_travel_corners_for_each_layout() {
+    let tool = qa_tool();
+    for sides in [
+        &[][..],
+        &[Side::Table],
+        &[Side::Head],
+        &[Side::Table, Side::Table],
+        &[Side::Head, Side::Table],
+        &[Side::Table, Side::Head],
+        &[Side::Head, Side::Head],
+    ] {
+        for profile in [qa_boundary_profile(sides), profile(sides)] {
+            let machine = Machine::new(profile).unwrap();
+            let angles = |index, extra| {
+                machine.profile().rotary.get(index).map_or_else(
+                    || vec![0.0],
+                    |axis: &RotaryAxis| {
+                        let Travel { min, max } = axis.travel_deg;
+                        (0..=16)
+                            .map(|i| min + (max - min) * f64::from(i) / 16.0)
+                            .chain([extra])
+                            .collect()
+                    },
+                )
+            };
+            let (first, second) = (angles(0, 57.0), angles(1, 203.0));
+            for corner in 0..8 {
+                let linear_mm = std::array::from_fn(|i| {
+                    let Travel { min, max } = machine.profile().linear[i].travel_mm;
+                    if corner & (1 << i) == 0 {
+                        min
+                    } else {
+                        max
+                    }
+                });
+                for &a in &first {
+                    for &b in &second {
+                        let start = JointPose {
+                            linear_mm,
+                            rotary_deg: [a, b][..sides.len()].to_vec(),
+                        };
+                        assert_boundary_round_trip(&machine, &tool, &start);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn qa_boundary_profile(sides: &[Side]) -> MachineProfile {
+    let mut profile = qa_profile(sides);
+    profile.linear[1].direction = Vec3(0.6, 0.8, 0.0);
+    profile.linear[2].direction = Vec3(0.0, 0.6, 0.8);
+    if let Some(first) = profile.rotary.first_mut() {
+        first.direction = Z;
+        first.travel_deg = Travel {
+            min: -437.0,
+            max: 443.0,
+        };
+    }
+    if let Some(second) = profile.rotary.get_mut(1) {
+        second.direction = X;
+        second.pivot_mm = Vec3(-2.0, 1.0, 7.0);
+        second.travel_deg = Travel {
+            min: -333.0,
+            max: 409.0,
+        };
+    }
+    profile.tool_axis = Vec3(0.36, 0.48, 0.8);
+    profile
+}
+
+fn assert_boundary_round_trip(machine: &Machine, tool: &ToolAssembly, start: &JointPose) {
+    let target = machine.forward(start, tool).unwrap();
+    let inverse = machine
+        .inverse(target, tool, InverseOptions::default())
+        .unwrap();
+    assert!(
+        inverse.solutions.iter().any(|solution| {
+            solution
+                .pose
+                .linear_mm
+                .iter()
+                .zip(start.linear_mm)
+                .all(|(a, b)| (a - b).abs() <= 1e-9)
+                && solution
+                    .pose
+                    .rotary_deg
+                    .iter()
+                    .zip(&start.rotary_deg)
+                    .all(|(a, b)| (a - b).abs() <= 1e-8)
+        }),
+        "{:?} at {start:?}: {inverse:?}",
+        machine.layout(),
+    );
+    for solution in inverse.solutions {
+        let actual = machine.forward(&solution.pose, tool).unwrap();
+        assert_vec(actual.tip_mm, target.tip_mm);
+        assert_vec(actual.axis, target.axis);
+    }
+}
+
+#[test]
 fn offset_table_rotation_keeps_a_linear_endpoint_at_the_origin() {
     let mut profile = qa_profile(&[Side::Table]);
     profile.spindle_nose_mm = Vec3(0.0, 0.0, 20.0);
