@@ -568,3 +568,161 @@ fn an_edited_measurement_in_the_log_is_detected() {
     let acme = TenantId::parse("acme").unwrap();
     assert!(hub(dir.path()).verify(&acme).is_err());
 }
+
+fn judged(hub: &Hub, ctx: &Context, id: &str) -> Verdict {
+    let result = conclude(hub, ctx, id);
+    assert!(result.ok, "{}", result.summary);
+    verdict(hub, ctx, id)
+}
+
+/// Opens a one-metric experiment where higher is better and records `base`
+/// and `cand` as the two arms' trials.
+fn compare(hub: &Hub, ctx: &Context, id: &str, required: f64, base: &[f64], cand: &[f64]) {
+    let mut spec = spec();
+    spec.metrics.remove("roughness_ra_um");
+    spec.criterion.limits.clear();
+    spec.criterion.min_improvement_percent = num(required);
+    if let Some(metric) = spec.metrics.get_mut("cycle_time_s") {
+        metric.better = Better::Higher;
+    }
+    assert!(open(hub, ctx, id, spec).ok);
+    for (arm, values) in [("offset", base), ("adaptive", cand)] {
+        for value in values {
+            let proof = evidence(hub, ctx, &format!("{id} {arm} {value}"));
+            let result = hub.execute(
+                ctx,
+                Command::Research(ResearchCommand::RecordTrial {
+                    experiment: exp(id),
+                    arm: arm.into(),
+                    truth: TruthKind::Measured,
+                    outcome: Outcome::Completed,
+                    measurements: BTreeMap::from([("cycle_time_s".to_owned(), num(*value))]),
+                    evidence: vec![proof],
+                    note: None,
+                }),
+            );
+            assert!(result.ok, "{}", result.summary);
+        }
+    }
+}
+
+#[test]
+fn decimals_that_are_hard_to_print_survive_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context("acme");
+    // Each of these read back one step away without exact float parsing.
+    let hard = [394301.33835633675, 212918.90726713458, 198136.40638684994];
+    {
+        let hub = hub(dir.path());
+        compare(
+            &hub,
+            &ctx,
+            "hard",
+            10.0,
+            &hard,
+            &[902747.4764568267, 902747.0, 902748.0],
+        );
+    }
+    let hub = hub(dir.path());
+    hub.verify(&ctx.tenant).unwrap();
+    let state = hub.state(&ctx.tenant).unwrap();
+    let recorded: Vec<f64> = state.research.experiments[&exp("hard")]
+        .trials
+        .iter()
+        .take(3)
+        .map(|trial| trial.measurements["cycle_time_s"].get())
+        .collect();
+    assert_eq!(recorded, hard);
+    assert!(conclude(&hub, &ctx, "hard").ok);
+}
+
+#[test]
+fn a_misspelled_field_in_a_specification_is_refused() {
+    let good = serde_json::to_value(spec()).unwrap();
+    assert!(serde_json::from_value::<ExperimentSpec>(good.clone()).is_ok());
+
+    let mut misspelled = good.clone();
+    let criterion = misspelled["criterion"].as_object_mut().unwrap();
+    let limits = criterion.remove("limits").unwrap();
+    criterion.insert("limit".into(), limits);
+    assert!(serde_json::from_value::<ExperimentSpec>(misspelled).is_err());
+
+    let mut misspelled = good;
+    let limit = misspelled["criterion"]["limits"][0]
+        .as_object_mut()
+        .unwrap();
+    limit.insert("maximum".into(), 1.0.into());
+    assert!(serde_json::from_value::<ExperimentSpec>(misspelled).is_err());
+}
+
+#[test]
+fn extreme_numbers_still_get_a_verdict() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let ctx = context("acme");
+
+    // A tiny baseline makes the percentage too large to record.
+    compare(
+        &hub,
+        &ctx,
+        "tiny",
+        10.0,
+        &[1.0e-9, 1.1e-9, 0.9e-9],
+        &[1.0e6, 1.1e6, 0.9e6],
+    );
+    assert_eq!(judged(&hub, &ctx, "tiny"), Verdict::Supported);
+
+    // Trials at both ends of the range have a spread too large to record.
+    compare(
+        &hub,
+        &ctx,
+        "wide",
+        10.0,
+        &[1.0e12, -1.0e12, 1.0e12],
+        &[1.0, 2.0, 3.0],
+    );
+    assert_eq!(judged(&hub, &ctx, "wide"), Verdict::NotSupported);
+    hub.verify(&ctx.tenant).unwrap();
+}
+
+#[test]
+fn an_improvement_exactly_at_the_threshold_passes() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let ctx = context("acme");
+    // Each pair is exactly 10% apart on paper; rounding puts the computed
+    // figure a hair under 10 for each of them.
+    for (n, base) in [2.7_f64, 3.7, 5.4, 5.9, 6.9, 7.4].into_iter().enumerate() {
+        let id = format!("exact-{n}");
+        compare(&hub, &ctx, &id, 10.0, &[base; 3], &[base * 1.1; 3]);
+        assert_eq!(
+            judged(&hub, &ctx, &id),
+            Verdict::Supported,
+            "baseline {base}"
+        );
+    }
+    compare(&hub, &ctx, "short", 10.0, &[100.0; 3], &[109.99; 3]);
+    assert_eq!(judged(&hub, &ctx, "short"), Verdict::NotSupported);
+}
+
+#[test]
+fn many_limit_breaches_still_close_the_experiment() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let ctx = context("acme");
+    assert!(open(&hub, &ctx, "rough", spec()).ok);
+    measured(&hub, &ctx, "rough", "offset", &[100.0, 101.0, 99.0], 1.0);
+    let times: Vec<f64> = (0..40).map(|n| 80.0 + f64::from(n) * 0.01).collect();
+    measured(&hub, &ctx, "rough", "adaptive", &times, 9.0);
+    let result = conclude(&hub, &ctx, "rough");
+    assert!(result.ok, "{}", result.summary);
+    let state = hub.state(&ctx.tenant).unwrap();
+    let conclusion = state.research.experiments[&exp("rough")]
+        .conclusion
+        .as_ref()
+        .unwrap();
+    let candidate = &conclusion.candidates[0];
+    assert_eq!(candidate.verdict, Some(Verdict::NotSupported));
+    assert_eq!(candidate.reasons.len(), 9);
+    assert!(candidate.reasons[8].contains("32 more"));
+}

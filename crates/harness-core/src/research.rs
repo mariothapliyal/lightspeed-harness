@@ -31,6 +31,11 @@ pub const MAX_VALUE_LEN: usize = 256;
 pub const MAX_TEXT_LEN: usize = 2000;
 /// Largest magnitude a recorded number may have.
 pub const MAX_MAGNITUDE: f64 = 1.0e12;
+/// Most limit breaches listed in a verdict's reasons; the rest are counted.
+pub const MAX_REASONS: usize = 8;
+/// Relative slack when comparing an improvement with its threshold, so a
+/// result that meets the threshold exactly is not failed by rounding.
+const THRESHOLD_SLACK: f64 = 1.0e-9;
 
 /// A finite number. Refuses NaN and infinities, so equality is total.
 #[derive(Clone, Copy, Debug, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -98,6 +103,7 @@ pub enum Better {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Metric {
     pub unit: String,
     pub better: Better,
@@ -105,6 +111,7 @@ pub struct Metric {
 
 /// A bound every counted candidate trial must stay within.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Limit {
     pub metric: String,
     pub min: Option<Number>,
@@ -113,6 +120,7 @@ pub struct Limit {
 
 /// The pass rule, fixed when the experiment is opened.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Criterion {
     /// The metric the arms are compared on.
     pub primary: String,
@@ -130,6 +138,7 @@ pub struct Criterion {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExperimentSpec {
     pub title: String,
     /// The question, stated so that the trials can answer it.
@@ -556,6 +565,11 @@ impl Experiment {
         let stats = stats(&values);
         let number =
             |pick: fn(&Stats) -> f64| stats.as_ref().map(pick).map(Number::new).transpose();
+        // Widely scattered trials can have a spread above the largest
+        // recordable number. It is then left out; the verdict does not use it.
+        let std_dev = stats
+            .as_ref()
+            .and_then(|s| Number::new(s.variance.sqrt()).ok());
         Ok(ArmData {
             summary: ArmSummary {
                 arm: arm.to_owned(),
@@ -565,7 +579,7 @@ impl Experiment {
                 mean: number(|s| s.mean)?,
                 min: number(|s| s.min)?,
                 max: number(|s| s.max)?,
-                std_dev: number(|s| s.variance.sqrt())?,
+                std_dev,
                 improvement_percent: None,
                 verdict: None,
                 reasons: Vec::new(),
@@ -615,7 +629,9 @@ fn judge(
     baseline: &ArmData,
     candidate: &ArmData,
 ) -> Result<(Verdict, Vec<String>, Option<Number>)> {
-    let mut improvement = None;
+    // The verdict uses the unrounded percentage. The recorded one is left out
+    // when a tiny baseline makes it larger than a recordable number.
+    let mut percent = None;
     let mut gain_and_error = None;
     if let (Some(base), Some(cand)) = (&baseline.stats, &candidate.stats) {
         let gain = match better {
@@ -627,9 +643,10 @@ fn judge(
         .sqrt();
         gain_and_error = Some((gain, error));
         if base.mean != 0.0 {
-            improvement = Some(Number::new(gain / base.mean.abs() * 100.0)?);
+            percent = Some(gain / base.mean.abs() * 100.0);
         }
     }
+    let improvement = percent.and_then(|value| Number::new(value).ok());
 
     if candidate.summary.failed > criterion.max_failed_trials {
         let reason = format!(
@@ -639,11 +656,17 @@ fn judge(
         return Ok((Verdict::NotSupported, vec![reason], improvement));
     }
     if !candidate.limit_breaches.is_empty() {
-        return Ok((
-            Verdict::NotSupported,
-            candidate.limit_breaches.clone(),
-            improvement,
-        ));
+        let mut reasons: Vec<String> = candidate
+            .limit_breaches
+            .iter()
+            .take(MAX_REASONS)
+            .cloned()
+            .collect();
+        let more = candidate.limit_breaches.len() - reasons.len();
+        if more > 0 {
+            reasons.push(format!("and {more} more trial value(s) outside a limit"));
+        }
+        return Ok((Verdict::NotSupported, reasons, improvement));
     }
     let mut missing = Vec::new();
     for (name, data) in [("baseline", baseline), ("candidate", candidate)] {
@@ -664,16 +687,13 @@ fn judge(
             improvement,
         ));
     };
-    let Some(percent) = improvement else {
+    let Some(percent) = percent else {
         let reason = "the baseline mean is zero, so a percentage cannot be formed";
         return Ok((Verdict::Inconclusive, vec![reason.to_owned()], None));
     };
-    if percent.get() < criterion.min_improvement_percent.get() {
-        let reason = format!(
-            "improvement is {:.2}%, below the {:.2}% required",
-            percent.get(),
-            criterion.min_improvement_percent.get()
-        );
+    let required = criterion.min_improvement_percent.get();
+    if percent < required - THRESHOLD_SLACK * required.abs().max(1.0) {
+        let reason = format!("improvement is {percent:.2}%, below the {required:.2}% required");
         return Ok((Verdict::NotSupported, vec![reason], improvement));
     }
     if gain <= 2.0 * error {
@@ -684,9 +704,7 @@ fn judge(
         return Ok((Verdict::Inconclusive, vec![reason], improvement));
     }
     let reason = format!(
-        "improvement is {:.2}%, at least the {:.2}% required, and clear of noise",
-        percent.get(),
-        criterion.min_improvement_percent.get()
+        "improvement is {percent:.2}%, at least the {required:.2}% required, and clear of noise"
     );
     Ok((Verdict::Supported, vec![reason], improvement))
 }
