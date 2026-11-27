@@ -49,6 +49,7 @@ pub struct ToolAssembly {
     cutting_length_mm: f64,
     settings: ToolSettings,
     segments: [ToolSegment; 4],
+    cutter_radial_tolerance_mm: [f64; 2],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -86,6 +87,8 @@ pub enum ToolError {
     Placement,
     #[error("tool placement requires a unit axis within 1e-6 (norm {norm})")]
     AxisNorm { norm: f64 },
+    #[error("cutter inward and outward radial tolerances must be finite and nonnegative")]
+    CutterRadialTolerance,
 }
 
 impl ToolAssembly {
@@ -143,6 +146,7 @@ impl ToolAssembly {
             cutting_length_mm,
             settings: ToolSettings::default(),
             segments,
+            cutter_radial_tolerance_mm: [0.0; 2],
         })
     }
 
@@ -174,6 +178,31 @@ impl ToolAssembly {
         Ok(self)
     }
 
+    /// Declare radial error bounds relative to the nominal cutter profile.
+    /// At each axial position the real radius must lie between the nominal
+    /// radius minus the inward tolerance (clamped to zero) and the nominal
+    /// radius plus the outward tolerance. Include arc approximation error,
+    /// wear and runout as needed; the axial extent is unchanged.
+    pub fn with_cutter_radial_tolerance(
+        mut self,
+        inward_mm: f64,
+        outward_mm: f64,
+    ) -> Result<Self, ToolError> {
+        if ![inward_mm, outward_mm]
+            .into_iter()
+            .all(|r| r.is_finite() && r >= 0.0)
+        {
+            return Err(ToolError::CutterRadialTolerance);
+        }
+        self.cutter_radial_tolerance_mm = [inward_mm, outward_mm];
+        Ok(self)
+    }
+
+    /// [Inward, outward] radial error of the nominal cutter profile.
+    pub fn cutter_radial_tolerance_mm(&self) -> [f64; 2] {
+        self.cutter_radial_tolerance_mm
+    }
+
     /// Nominal distance from the physical tip to the holder/spindle-nose junction.
     pub fn gauge_length_mm(&self) -> f64 {
         self.gauge_length_mm
@@ -187,15 +216,21 @@ impl ToolAssembly {
         self.settings
     }
 
-    pub(crate) fn control_gauge_mm(&self) -> f64 {
-        let z = match self.settings.control_point {
+    pub(crate) fn control_point_offset_mm(&self) -> f64 {
+        match self.settings.control_point {
             ControlPoint::Tip => 0.0,
             ControlPoint::OnAxis { z_mm } => z_mm,
-        };
+        }
+    }
+
+    pub(crate) fn physical_gauge_mm(&self) -> f64 {
         self.settings
             .measured_gauge_mm
             .unwrap_or(self.gauge_length_mm)
-            - z
+    }
+
+    pub(crate) fn control_gauge_mm(&self) -> f64 {
+        self.physical_gauge_mm() - self.control_point_offset_mm()
     }
 
     /// Cutter, shank, holder and spindle nose, in that order.
