@@ -4,8 +4,10 @@ import contextlib
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
+from pathlib import Path
 
 from lightspeed_agent.cli import main
 
@@ -145,6 +147,26 @@ class Cli(HubCase):
         self.assertEqual(code, 1)
         self.assertIn("inside the data directory", out["error"])
         self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_a_temporary_folder_named_as_the_data_directory_is_never_written_to(self):
+        # A fresh process, so Python has not yet chosen its temporary folder.
+        self.root.mkdir()
+        tests = Path(__file__).resolve().parent
+        done = subprocess.run(
+            [sys.executable, str(tests / "scratch_probe.py")],
+            env={
+                **os.environ,
+                "TMPDIR": str(self.root),
+                "LSH_ROOT": str(self.root),
+                "PYTHONPATH": str(tests.parent),
+            },
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        refusal, opened = done.stdout.strip().splitlines()
+        self.assertIn("inside the data directory", refusal)
+        self.assertEqual(opened, "[]")
 
     def test_a_practice_id_that_is_not_text_is_refused_before_the_hub_is_asked(self):
         code, out = self.run_plan({}, promote={"practice": ["p1"], "statement": "Use it."})

@@ -140,13 +140,25 @@ class Hub:
     def scratch(self) -> str:
         """The folder for this side's temporary files, which must be outside the data
         directory: only `lsh` writes there."""
-        folder = Path(tempfile.gettempdir()).resolve()
         root = Path(self.root).resolve()
-        if folder == root or root in folder.parents:
-            raise HubError(
-                f"the temporary folder {folder} is inside the data directory {root}; "
-                "set TMPDIR to a folder outside it"
-            )
+
+        def refuse_inside(folder: Path) -> None:
+            if folder == root or root in folder.parents:
+                raise HubError(
+                    f"the temporary folder {folder} is inside the data directory {root}; "
+                    "set TMPDIR to a folder outside it"
+                )
+
+        if tempfile.tempdir is None:
+            # Python finds its temporary folder by writing a probe file into each
+            # candidate in turn, so the candidates it could reach are checked first.
+            for candidate in _temporary_candidates():
+                folder = Path(candidate).resolve()
+                refuse_inside(folder)
+                if folder.is_dir() and os.access(folder, os.W_OK | os.X_OK):
+                    break
+        folder = Path(tempfile.gettempdir()).resolve()
+        refuse_inside(folder)
         return str(folder)
 
     def _query(self, args: Sequence[str]) -> Any:
@@ -234,3 +246,12 @@ class Hub:
 
     def experiment(self, experiment: str) -> dict[str, Any] | None:
         return self.state().get("research", {}).get("experiments", {}).get(experiment)
+
+
+def _temporary_candidates() -> list[str]:
+    """The folders Python would try for temporary files, in its order."""
+    listed = getattr(tempfile, "_candidate_tempdir_list", None)
+    if listed is not None:
+        return list(listed())
+    named = [os.environ[name] for name in ("TMPDIR", "TEMP", "TMP") if os.environ.get(name)]
+    return [*named, os.getcwd()]

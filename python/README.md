@@ -1,6 +1,6 @@
 # lightspeed-agent
 
-The Python agent side of the harness. It has no authority: it can only ask the hub, through the `lsh` program. It never reads or writes the harness data directory: its temporary files go in the system temporary folder, and it stops if that folder is inside the data directory. Evidence files are read where the caller put them, so keep them outside the data directory too.
+The Python agent side of the harness. It has no authority: it can only ask the hub, through the `lsh` program. It never reads or writes the harness data directory: its temporary files go in the system temporary folder, and it stops, before writing anything there, if that folder is inside the data directory. Evidence files are read where the caller put them, so keep them outside the data directory too.
 
 **One writer per tenant at a time.** The hub's event log has no cross-process lock yet. Two runners writing to one tenant at the same moment damaged the log in testing, and two runners on one experiment can both record the same attempt. Run one runner, and no other `lsh` writer, per tenant until the hub locks the log.
 
