@@ -22,7 +22,7 @@ use crate::state::TenantState;
 
 type ShopRef<'a> = Option<(&'a TenantId, &'a TenantState)>;
 type Profiles = BTreeMap<String, MachineProfile>;
-const WORKER_VERSION: &str = env!("CARGO_PKG_VERSION");
+const WORKER_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+coaxial-reach");
 
 fn refused(summary: impl Into<String>, hint: &str) -> Plan {
     Plan::new(ToolResult::refusal(summary, hint))
@@ -265,7 +265,7 @@ impl Hub {
             .map(|book| book.stock_allowance_mm_per_side);
         let assumptions = vec![
             "Uses the inspected X/Y/Z orientation; workholding, setup access and toolpaths are not verified.".to_owned(),
-            "Through holes assume access from both faces; blind holes require full reach.".to_owned(),
+            "Through holes without adjoining or overlapping coaxial bores assume access from both faces; stepped and blind bores require full reach.".to_owned(),
             match allowance {
                 Some(mm) => format!("The price book specifies {mm} mm of stock allowance per side."),
                 None => "No price book is declared; travel was checked against the bare bounding box, not stock.".to_owned(),
@@ -791,6 +791,8 @@ impl Options<'_> {
                         for hole in &mut holes {
                             hole.length_mm *= factor;
                             hole.diameter_mm *= factor;
+                            hole.axis_origin_mm =
+                                hole.axis_origin_mm.map(|coordinate| coordinate * factor);
                         }
                         shape = Some(PartShape {
                             bbox_mm,
@@ -808,7 +810,7 @@ impl Options<'_> {
                         else {
                             continue;
                         };
-                        let reach = required_reach(hole);
+                        let reach = required_reach(hole, &self.shape.holes);
                         let reachable = profile
                             .tools
                             .iter()

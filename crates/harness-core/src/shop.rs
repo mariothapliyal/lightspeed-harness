@@ -226,12 +226,33 @@ fn fits(required: f64, available: f64) -> bool {
     required.is_finite() && required <= available + 1e-9 * available
 }
 
-pub(crate) fn required_reach(hole: &Feature) -> f64 {
-    if hole.through == Some(true) {
+pub(crate) fn required_reach(hole: &Feature, holes: &[Feature]) -> f64 {
+    if hole.through == Some(true)
+        && !holes
+            .iter()
+            .any(|other| hole.id != other.id && shares_bore(hole, other))
+    {
         hole.length_mm / 2.0
     } else {
         hole.length_mm
     }
+}
+
+fn shares_bore(hole: &Feature, other: &Feature) -> bool {
+    const POSITION_TOLERANCE_MM: f64 = 1e-6;
+    let dot = |a: [f64; 3], b: [f64; 3]| a.into_iter().zip(b).map(|(a, b)| a * b).sum::<f64>();
+    let axis = hole.axis_direction;
+    let alignment = dot(axis, other.axis_direction);
+    if (alignment.abs() - 1.0).abs() > 1e-9 {
+        return false;
+    }
+    let offset = std::array::from_fn(|i| other.axis_origin_mm[i] - hole.axis_origin_mm[i]);
+    let start = dot(offset, axis);
+    let radial: [f64; 3] = std::array::from_fn(|i| offset[i] - start * axis[i]);
+    let end = start + alignment.signum() * other.length_mm;
+    dot(radial, radial) <= POSITION_TOLERANCE_MM.powi(2)
+        && start.min(end) <= hole.length_mm + POSITION_TOLERANCE_MM
+        && start.max(end) >= -POSITION_TOLERANCE_MM
 }
 
 pub(crate) fn profile_check(
@@ -275,7 +296,7 @@ pub(crate) fn profile_check(
     for hole in &shape.holes {
         let diameter = hole.diameter_mm;
         let length = hole.length_mm;
-        let reach = required_reach(hole);
+        let reach = required_reach(hole, &shape.holes);
         let best_reach = profile
             .tools
             .iter()
@@ -302,6 +323,58 @@ pub(crate) fn profile_check(
         }
     }
     findings
+}
+
+#[cfg(test)]
+mod reach_tests {
+    use super::*;
+
+    #[test]
+    fn a_counterbore_needs_full_reach_to_the_shoulder() {
+        let wide = Feature {
+            id: "counterbore".to_owned(),
+            kind: FeatureKind::Hole,
+            diameter_mm: 8.0,
+            length_mm: 6.0,
+            through: Some(true),
+            axis_origin_mm: [0.0, 0.0, 0.0],
+            axis_direction: [0.0, 0.0, 1.0],
+        };
+        let pilot = Feature {
+            id: "pilot".to_owned(),
+            diameter_mm: 3.0,
+            length_mm: 2.0,
+            axis_origin_mm: [0.0, 0.0, 8.0],
+            axis_direction: [0.0, 0.0, -1.0],
+            ..wide.clone()
+        };
+        let mut shape = PartShape {
+            bbox_mm: [20.0, 20.0, 8.0],
+            volume_mm3: 3000.0,
+            holes: vec![wide, pilot],
+        };
+        let profile = MachineProfile {
+            name: "mill".to_owned(),
+            travel_mm: [30.0; 3],
+            materials: BTreeSet::from(["steel".to_owned()]),
+            tools: vec![CuttingTool {
+                diameter_mm: 3.0,
+                reach_mm: 4.0,
+            }],
+        };
+        let findings = profile_check(&shape, Some("steel"), &profile, 0.0);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].location, "counterbore");
+        assert!(matches!(findings[0].issue, DfmIssue::HoleReach));
+        assert!(findings[0].reason.contains("needs 6.000 mm of reach"));
+
+        shape.holes[1].axis_origin_mm[0] = 1.0;
+        assert!(profile_check(&shape, Some("steel"), &profile, 0.0).is_empty());
+        shape.holes[1].axis_origin_mm = [0.0, 0.0, 9.0];
+        assert!(profile_check(&shape, Some("steel"), &profile, 0.0).is_empty());
+        shape.holes.pop();
+        assert!(profile_check(&shape, Some("steel"), &profile, 0.0).is_empty());
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
