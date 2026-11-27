@@ -77,7 +77,7 @@ The design rests on a review of 18 public code bases read at pinned commits, the
 | Hub | The only way to change anything: checks a command, logs it, then applies it. A refused command changes nothing and says how to recover |
 | `lsh` | Command-line client for the hub |
 
-The code is Rust, in `crates/harness-core` and `crates/harness-cli`.
+The code is Rust, in `crates/harness-core` and `crates/harness-cli`. `crates/harness-experiment-design` expands a parameter grid into a bounded, repeatable list of experiment arms for R&D experiments; nothing calls it yet.
 
 ```sh
 cargo build

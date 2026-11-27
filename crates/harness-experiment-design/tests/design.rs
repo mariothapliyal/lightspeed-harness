@@ -1,0 +1,263 @@
+#![allow(clippy::unwrap_used, clippy::panic)]
+
+use std::collections::BTreeSet;
+
+use harness_experiment_design::{DesignError, Factor, Grid, Level, Plan, Strategy, HARD_ARM_LIMIT};
+
+fn stepover_feed() -> Grid {
+    Grid::new([
+        Factor::new("stepover_mm", [0.5, 1.0, 2.0]),
+        Factor::new("feed_mm_min", [800.0, 1200.0]),
+    ])
+}
+
+fn pairs(plan: &Plan) -> Vec<(f64, f64)> {
+    plan.arms
+        .iter()
+        .map(|arm| {
+            let number = |name: &str| match arm.level(name) {
+                Some(Level::Number(value)) => *value,
+                other => panic!("{name}: {other:?}"),
+            };
+            (number("stepover_mm"), number("feed_mm_min"))
+        })
+        .collect()
+}
+
+#[test]
+fn full_factorial_lists_every_combination_last_factor_fastest() {
+    let plan = stepover_feed().plan(Strategy::FullFactorial, 6).unwrap();
+    assert_eq!(
+        pairs(&plan),
+        vec![
+            (0.5, 800.0),
+            (0.5, 1200.0),
+            (1.0, 800.0),
+            (1.0, 1200.0),
+            (2.0, 800.0),
+            (2.0, 1200.0)
+        ]
+    );
+    assert_eq!(plan.combinations, 6);
+    assert!(!plan.partial);
+    let ids: Vec<&str> = plan.arms.iter().map(|arm| arm.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        ["arm-0000", "arm-0001", "arm-0002", "arm-0003", "arm-0004", "arm-0005"]
+    );
+    assert_eq!(plan.arms[3].index, 3);
+}
+
+#[test]
+fn full_factorial_over_the_limit_is_refused_not_truncated() {
+    assert_eq!(
+        stepover_feed().plan(Strategy::FullFactorial, 5),
+        Err(DesignError::TooManyArms {
+            required: 6,
+            max_arms: 5
+        })
+    );
+}
+
+#[test]
+fn one_factor_at_a_time_moves_one_factor_from_the_baseline() {
+    let plan = stepover_feed().plan(Strategy::OneFactorAtATime, 4).unwrap();
+    assert_eq!(
+        pairs(&plan),
+        vec![(0.5, 800.0), (1.0, 800.0), (2.0, 800.0), (0.5, 1200.0)]
+    );
+    assert!(plan.partial);
+    assert_eq!(
+        stepover_feed().plan(Strategy::OneFactorAtATime, 3),
+        Err(DesignError::TooManyArms {
+            required: 4,
+            max_arms: 3
+        })
+    );
+}
+
+fn big_grid() -> Grid {
+    Grid::new([
+        Factor::linspace("stepover_mm", 0.2, 2.0, 10).unwrap(),
+        Factor::linspace("feed_mm_min", 500.0, 2000.0, 16).unwrap(),
+        Factor::new("strategy", ["adaptive", "raster", "spiral"]),
+        Factor::linspace("depth_mm", 0.5, 4.0, 8).unwrap(),
+    ])
+}
+
+#[test]
+fn sampled_plan_is_bounded_distinct_and_repeatable() {
+    let grid = big_grid();
+    let plan = grid.plan(Strategy::Sampled { seed: 7 }, 25).unwrap();
+    assert_eq!(plan.combinations, 3840);
+    assert!(plan.partial);
+    assert_eq!(plan.arms.len(), 25);
+    assert!(plan.arms.iter().all(|arm| arm.settings.len() == 4));
+
+    let distinct: BTreeSet<String> = plan
+        .arms
+        .iter()
+        .map(|arm| serde_json::to_string(&arm.settings).unwrap())
+        .collect();
+    assert_eq!(distinct.len(), 25);
+
+    assert_eq!(plan, grid.plan(Strategy::Sampled { seed: 7 }, 25).unwrap());
+    assert_ne!(
+        plan.arms,
+        grid.plan(Strategy::Sampled { seed: 8 }, 25).unwrap().arms
+    );
+}
+
+#[test]
+fn sampled_plan_is_pinned_to_known_arms() {
+    // Guards against the generator or ordering changing between releases.
+    let grid = Grid::new([
+        Factor::new("a", [0.0, 1.0, 2.0, 3.0, 4.0]),
+        Factor::new("b", [0.0, 1.0, 2.0, 3.0, 4.0]),
+    ]);
+    let plan = grid.plan(Strategy::Sampled { seed: 1 }, 4).unwrap();
+    let ranks: Vec<u64> = plan
+        .arms
+        .iter()
+        .map(|arm| match (arm.level("a"), arm.level("b")) {
+            (Some(Level::Number(a)), Some(Level::Number(b))) => (*a * 5.0 + *b) as u64,
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(ranks, PINNED_RANKS);
+}
+
+const PINNED_RANKS: [u64; 4] = [10, 11, 15, 19];
+
+#[test]
+fn sampled_plan_is_the_full_factorial_when_it_fits() {
+    let grid = stepover_feed();
+    let sampled = grid.plan(Strategy::Sampled { seed: 99 }, 6).unwrap();
+    let full = grid.plan(Strategy::FullFactorial, 6).unwrap();
+    assert_eq!(sampled.arms, full.arms);
+    assert!(!sampled.partial);
+}
+
+#[test]
+fn sampling_one_short_of_everything_terminates() {
+    let plan = stepover_feed()
+        .plan(Strategy::Sampled { seed: 0 }, 5)
+        .unwrap();
+    assert_eq!(plan.arms.len(), 5);
+    let all = pairs(&stepover_feed().plan(Strategy::FullFactorial, 6).unwrap());
+    let mut last = None;
+    for pair in pairs(&plan) {
+        let position = all.iter().position(|candidate| *candidate == pair);
+        assert!(
+            position.is_some() && position > last,
+            "sampled arms keep grid order"
+        );
+        last = position;
+    }
+}
+
+#[test]
+fn linspace_hits_both_ends_and_can_step_down() {
+    let up = Factor::linspace("feed", 0.1, 0.7, 4).unwrap();
+    assert_eq!(up.levels.first(), Some(&Level::Number(0.1)));
+    assert_eq!(up.levels.last(), Some(&Level::Number(0.7)));
+    assert_eq!(up.levels.len(), 4);
+    let down = Factor::linspace("feed", 3.0, 1.0, 3).unwrap();
+    assert_eq!(
+        down.levels,
+        vec![Level::Number(3.0), Level::Number(2.0), Level::Number(1.0)]
+    );
+    for (first, last, count) in [
+        (1.0, 1.0, 3),
+        (1.0, 2.0, 1),
+        (f64::NAN, 2.0, 3),
+        (0.0, f64::INFINITY, 3),
+    ] {
+        assert_eq!(
+            Factor::linspace("feed", first, last, count),
+            Err(DesignError::InvalidRange {
+                factor: "feed".into()
+            })
+        );
+    }
+}
+
+#[test]
+fn bad_grids_and_limits_are_refused() {
+    let plan = |grid: Grid| grid.plan(Strategy::FullFactorial, 10);
+    let none: [f64; 0] = [];
+    assert_eq!(plan(Grid::new([])), Err(DesignError::NoFactors));
+    assert_eq!(
+        plan(Grid::new([Factor::new(" ", [1.0])])),
+        Err(DesignError::EmptyFactorName)
+    );
+    assert_eq!(
+        plan(Grid::new([Factor::new("feed", none)])),
+        Err(DesignError::NoLevels {
+            factor: "feed".into()
+        })
+    );
+    assert_eq!(
+        plan(Grid::new([Factor::new("feed", [1.0, f64::NAN])])),
+        Err(DesignError::InvalidLevel {
+            factor: "feed".into(),
+            index: 1
+        })
+    );
+    assert_eq!(
+        plan(Grid::new([Factor::new("tool", ["a", ""])])),
+        Err(DesignError::InvalidLevel {
+            factor: "tool".into(),
+            index: 1
+        })
+    );
+    assert_eq!(
+        plan(Grid::new([Factor::new("feed", [0.0, 1.0, -0.0])])),
+        Err(DesignError::DuplicateLevel {
+            factor: "feed".into(),
+            index: 2
+        })
+    );
+    assert_eq!(
+        plan(Grid::new([
+            Factor::new("feed", [1.0]),
+            Factor::new("feed", [2.0])
+        ])),
+        Err(DesignError::DuplicateFactor {
+            factor: "feed".into()
+        })
+    );
+    for max_arms in [0, HARD_ARM_LIMIT + 1] {
+        assert_eq!(
+            stepover_feed().plan(Strategy::FullFactorial, max_arms),
+            Err(DesignError::InvalidLimit { max_arms })
+        );
+    }
+}
+
+#[test]
+fn a_grid_too_large_to_count_is_refused() {
+    let wide: Vec<f64> = (0..70_000).map(f64::from).collect();
+    let grid = Grid::new((0..4).map(|i| Factor::new(format!("f{i}"), wide.clone())));
+    assert_eq!(grid.combinations(), None);
+    assert_eq!(
+        grid.plan(Strategy::Sampled { seed: 1 }, 10),
+        Err(DesignError::GridTooLarge)
+    );
+}
+
+#[test]
+fn grid_and_plan_round_trip_through_json() {
+    let json = r#"{"factors":[
+        {"name":"stepover_mm","levels":[0.5,1.0]},
+        {"name":"tool","levels":["6mm flat","6mm ball"]}]}"#;
+    let grid: Grid = serde_json::from_str(json).unwrap();
+    assert_eq!(grid.factors[1].levels[0], Level::Text("6mm flat".into()));
+    let plan = grid.plan(Strategy::Sampled { seed: 3 }, 3).unwrap();
+    let text = serde_json::to_string(&plan).unwrap();
+    assert!(
+        text.contains(r#""strategy":{"kind":"sampled","seed":3}"#),
+        "{text}"
+    );
+    assert_eq!(serde_json::from_str::<Plan>(&text).unwrap(), plan);
+}
