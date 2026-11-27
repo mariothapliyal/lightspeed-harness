@@ -212,6 +212,11 @@ fn dimension(line: &str, bare: &str) -> Reading {
             _ => return question_unread(line),
         }
     } else {
+        if has_another_size(rest) {
+            return Reading::Question(format!(
+                "{line:?} gives more than one size and no tolerance. Which size applies, and what tolerance?"
+            ));
+        }
         let unit = nominal_unit.or_else(|| unit_prefix(rest));
         return Reading::Question(match unit {
             Some(_) => format!("{line:?} gives a size but no tolerance. What tolerance applies?"),
@@ -411,15 +416,16 @@ mod tests {
     #[test]
     fn unclear_lines_become_questions_not_guesses() {
         let got = kinds(
-            "Thickness 10 ± 0.1\nWidth 60 mm\nRa 0.8\nOverall 12 mm ± 0.1 in\nBore 20 mm ± 1 mil\nBore 20 mm ±0.1 mm or 25 mm ±0.2 mm\nBore 20 mm ±0.1 mm or 25\nBore 1 mm ±0.1 mm, .5 mm\nBore 20 mm ±0.1 or 25\n",
+            "Thickness 10 ± 0.1\nWidth 60 mm\nRa 0.8\nOverall 12 mm ± 0.1 in\nBore 20 mm ± 1 mil\nBore 20 mm ±0.1 mm or 25 mm ±0.2 mm\nBore 20 mm ±0.1 mm or 25\nBore 1 mm ±0.1 mm, .5 mm\nBore 20 mm ±0.1 or 25\n20 mm or 25 mm\n",
         );
-        assert_eq!(got.len(), 9);
+        assert_eq!(got.len(), 10);
         for (entry, expected) in got.iter().zip([
             "no unit",
             "no tolerance",
             "no unit",
             "mixes units",
             "\"mil\"",
+            "more than one size",
             "more than one size",
             "more than one size",
             "more than one size",
