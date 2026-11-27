@@ -246,7 +246,8 @@ impl Hub {
     }
 }
 
-fn refusal(error: &Error) -> ToolResult {
+/// The standard result for a command that was refused.
+pub fn refusal(error: &Error) -> ToolResult {
     let hint = match error {
         Error::Invalid { .. } => "Correct the input and send the command again. Nothing was changed.",
         Error::NotFound { .. } => {

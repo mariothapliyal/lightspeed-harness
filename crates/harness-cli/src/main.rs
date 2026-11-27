@@ -144,7 +144,17 @@ fn research(action: Research) -> Result<Request, Error> {
     let command = match action {
         Research::Open { experiment, spec } => ResearchCommand::OpenExperiment {
             experiment: ExperimentId::parse(&experiment)?,
-            spec: serde_json::from_slice(&read_bounded(&spec, MAX_SPEC_BYTES)?)?,
+            spec: {
+                // An unreadable specification is bad input, not failed storage.
+                let bytes = read_bounded(&spec, MAX_SPEC_BYTES).map_err(|error| match error {
+                    Error::Io(error) => Error::invalid(
+                        "specification",
+                        format!("cannot read {}: {error}", spec.display()),
+                    ),
+                    other => other,
+                })?;
+                serde_json::from_slice(&bytes)?
+            },
         },
         Research::Trial {
             experiment,
@@ -324,13 +334,17 @@ fn run(cli: Cli) -> Result<(serde_json::Value, bool), Error> {
     }
 }
 
+/// A refusal before the hub is reached has the same shape as one from it.
+fn refused(error: &Error) -> serde_json::Value {
+    serde_json::to_value(harness_core::hub::refusal(error)).unwrap_or_else(
+        |_| serde_json::json!({ "ok": false, "summary": format!("Refused: {error}.") }),
+    )
+}
+
 fn main() -> ExitCode {
     let (value, ok) = match run(Cli::parse()) {
         Ok(output) => output,
-        Err(error) => (
-            serde_json::json!({ "ok": false, "summary": format!("Refused: {error}.") }),
-            false,
-        ),
+        Err(error) => (refused(&error), false),
     };
     let printed = serde_json::to_string_pretty(&value)
         .map_err(std::io::Error::from)
@@ -354,6 +368,34 @@ mod tests {
         std::fs::write(&path, b"0123456789").unwrap();
         assert_eq!(read_bounded(&path, 10).unwrap(), b"0123456789");
         assert!(matches!(read_bounded(&path, 9), Err(Error::Invalid { .. })));
+    }
+
+    #[test]
+    fn a_refusal_before_the_hub_has_the_standard_result_shape() {
+        let Err(error) = parse(&["open", "e1", "no-such-spec.json"]) else {
+            panic!("expected a refusal");
+        };
+        assert!(matches!(error, Error::Invalid { .. }));
+        let value = refused(&error);
+        let keys: Vec<&str> = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "artifacts",
+                "findings",
+                "metadata",
+                "next_actions",
+                "ok",
+                "recovery_hint",
+                "summary"
+            ]
+        );
+        assert_eq!(value["ok"], false);
     }
 
     fn parse(args: &[&str]) -> Result<Request, Error> {

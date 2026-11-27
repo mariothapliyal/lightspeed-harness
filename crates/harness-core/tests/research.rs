@@ -690,22 +690,118 @@ fn an_improvement_exactly_at_the_threshold_passes() {
     let dir = tempfile::tempdir().unwrap();
     let hub = hub(dir.path());
     let ctx = context("acme");
-    // Each pair is exactly 10% apart on paper; rounding puts the computed
-    // figure a hair under 10 for each of them.
-    for (n, base) in [2.7_f64, 3.7, 5.4, 5.9, 6.9, 7.4].into_iter().enumerate() {
-        let id = format!("exact-{n}");
-        compare(&hub, &ctx, &id, 10.0, &[base; 3], &[base * 1.1; 3]);
-        assert_eq!(
-            judged(&hub, &ctx, &id),
-            Verdict::Supported,
-            "baseline {base}"
-        );
+    // 10 to 11 and 2.5 to 2.75 are exactly 10% apart in binary.
+    for (id, base, cand) in [("exact-a", 10.0, 11.0), ("exact-b", 2.5, 2.75)] {
+        compare(&hub, &ctx, id, 10.0, &[base; 3], &[cand; 3]);
+        assert_eq!(judged(&hub, &ctx, id), Verdict::Supported, "{id}");
     }
     compare(&hub, &ctx, "short", 10.0, &[100.0; 3], &[109.99; 3]);
     assert_eq!(judged(&hub, &ctx, "short"), Verdict::NotSupported);
     // A real shortfall fails however small: a billionth of a percentage point.
     compare(&hub, &ctx, "hair", 10.0, &[100.0; 3], &[109.999_999_999; 3]);
     assert_eq!(judged(&hub, &ctx, "hair"), Verdict::NotSupported);
+    // The largest number below 110 is still a shortfall.
+    let under = f64::from_bits(110.0_f64.to_bits() - 1);
+    compare(&hub, &ctx, "ulp", 10.0, &[100.0; 3], &[under; 3]);
+    assert_eq!(judged(&hub, &ctx, "ulp"), Verdict::NotSupported);
+}
+
+/// The lower-is-better form of `compare`, as in the default specification.
+fn compare_lower(hub: &Hub, ctx: &Context, id: &str, required: f64, base: &[f64], cand: &[f64]) {
+    let mut spec = spec();
+    spec.criterion.min_improvement_percent = num(required);
+    assert!(open(hub, ctx, id, spec).ok);
+    for (arm, values) in [("offset", base), ("adaptive", cand)] {
+        measured(hub, ctx, id, arm, values, 1.0);
+    }
+}
+
+#[test]
+fn the_threshold_is_exact_when_lower_is_better_and_at_any_trial_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let ctx = context("acme");
+    // In the exact ratio 10 to 9: exactly a 10% gain, 300 trials per arm.
+    compare_lower(
+        &hub,
+        &ctx,
+        "many",
+        10.0,
+        &[1.000_000_000_002_112_5; 300],
+        &[0.900_000_000_001_901_3; 300],
+    );
+    assert_eq!(judged(&hub, &ctx, "many"), Verdict::Supported);
+    assert!(promote(&hub, &ctx, "many", "adaptive", "many").ok);
+
+    // Just short of 10%, by an amount a recorded number can express.
+    compare_lower(
+        &hub,
+        &ctx,
+        "short",
+        10.0,
+        &[100.0; 3],
+        &[90.000_000_000_000_1; 3],
+    );
+    assert_eq!(judged(&hub, &ctx, "short"), Verdict::NotSupported);
+    assert!(!promote(&hub, &ctx, "short", "adaptive", "short").ok);
+}
+
+#[test]
+fn the_noise_test_does_not_depend_on_the_size_of_the_numbers() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let ctx = context("acme");
+    // The same scattered result at ordinary and at tiny magnitudes.
+    compare_lower(&hub, &ctx, "plain", 9.0, &[1.0; 3], &[0.3, 0.9, 1.5]);
+    assert_eq!(judged(&hub, &ctx, "plain"), Verdict::Inconclusive);
+    compare_lower(
+        &hub,
+        &ctx,
+        "tiny",
+        9.0,
+        &[1e-200; 3],
+        &[3e-201, 9e-201, 1.5e-200],
+    );
+    assert_eq!(judged(&hub, &ctx, "tiny"), Verdict::Inconclusive);
+    assert!(!promote(&hub, &ctx, "tiny", "adaptive", "tiny").ok);
+}
+
+#[test]
+fn limits_bind_the_candidate_and_a_baseline_outside_them_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let ctx = context("acme");
+    assert!(open(&hub, &ctx, "rough-base", spec()).ok);
+    measured(
+        &hub,
+        &ctx,
+        "rough-base",
+        "offset",
+        &[100.0, 101.0, 99.0],
+        1.7,
+    );
+    measured(
+        &hub,
+        &ctx,
+        "rough-base",
+        "adaptive",
+        &[80.0, 81.0, 79.0],
+        1.6,
+    );
+    let result = conclude(&hub, &ctx, "rough-base");
+    assert!(result.ok, "{}", result.summary);
+    assert_eq!(verdict(&hub, &ctx, "rough-base"), Verdict::Supported);
+    let state = hub.state(&ctx.tenant).unwrap();
+    let conclusion = state.research.experiments[&exp("rough-base")]
+        .conclusion
+        .clone()
+        .unwrap();
+    assert_eq!(conclusion.baseline.reasons.len(), 3);
+    assert!(conclusion.baseline.reasons[0].contains("outside its limit"));
+    assert!(result
+        .findings
+        .iter()
+        .any(|finding| finding.contains("baseline")));
 }
 
 #[test]

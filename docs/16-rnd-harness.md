@@ -48,13 +48,17 @@ The rule is named `mean-threshold-2se/1` and its name is stored in every conclus
 | Check | Verdict if it fails |
 |---|---|
 | Failed trials do not exceed the number the experiment tolerates | Not supported |
-| Every counted trial is inside every declared limit, for example a maximum surface roughness | Not supported |
+| Every counted trial of the candidate is inside every declared limit, for example a maximum surface roughness | Not supported |
 | The baseline and the candidate each have the declared minimum of counted trials (never fewer than 3) | Inconclusive |
 | The baseline mean is not zero | Inconclusive |
-| The candidate's mean beats the baseline's by the declared percentage on the primary metric | Not supported |
+| The candidate's mean beats the baseline's by at least the declared percentage on the primary metric. Exactly the declared percentage passes | Not supported |
 | The difference in means is more than two standard errors, so it is clear of trial-to-trial scatter | Inconclusive |
 
 A candidate that passes every check is **supported**.
+
+Limits say what a candidate must achieve to be promoted. The baseline is only the comparison: baseline trials outside a limit are listed in the conclusion and do not change the verdict.
+
+The threshold and noise checks are computed in exact fractions from the recorded numbers, so rounding never decides a verdict, whether there are 3 trials or 1,000 and whatever the size of the numbers. The mean, spread and improvement shown in a conclusion are rounded for reading.
 
 Only trials of the kind the experiment declared (measured or simulated) are counted. Trials of the other kind are kept and reported as excluded. A simulated result and a measured result are never averaged, following rule 3 of the [data model](03-data-model.md#rules).
 
@@ -73,7 +77,7 @@ No planner reads practices yet. That starts with phase 4 of the [roadmap](13-roa
 
 ## Commands
 
-Every command goes through the hub and returns the standard result shape.
+Every command goes through the hub and returns the standard result shape. A command `lsh` refuses before reaching the hub, such as an unreadable specification file, prints the same shape.
 
 | Command | `lsh` form | Refused when |
 |---|---|---|

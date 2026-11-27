@@ -8,6 +8,9 @@
 
 use std::collections::BTreeMap;
 
+use num_bigint::BigInt;
+use num_rational::BigRational;
+use num_traits::{One, Signed, ToPrimitive, Zero};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
@@ -33,11 +36,6 @@ pub const MAX_TEXT_LEN: usize = 2000;
 pub const MAX_MAGNITUDE: f64 = 1.0e12;
 /// Most limit breaches listed in a verdict's reasons; the rest are counted.
 pub const MAX_REASONS: usize = 8;
-/// Rounding steps allowed for when comparing an improvement with its
-/// threshold. This covers only the error of the arithmetic itself (two means,
-/// a difference and a ratio), so an exact pass is not failed by rounding while
-/// any shortfall a measurement could express still fails.
-const ROUNDING_STEPS: f64 = 8.0;
 
 /// A finite number. Refuses NaN and infinities, so equality is total.
 #[derive(Clone, Copy, Debug, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -523,10 +521,61 @@ fn stats(values: &[f64]) -> Option<Stats> {
     })
 }
 
+/// The mean and sample variance of an arm as exact fractions. Every recorded
+/// number is an exact binary fraction, so the verdict can be decided without
+/// rounding: no accumulated error at many trials and no underflow at tiny
+/// magnitudes.
+struct Exact {
+    mean: BigRational,
+    variance: BigRational,
+    count: BigRational,
+}
+
+fn exact(values: &[f64]) -> Option<Exact> {
+    if values.is_empty() {
+        return None;
+    }
+    let mut sum = BigRational::zero();
+    let mut squares = BigRational::zero();
+    for value in values {
+        let value = BigRational::from_float(*value)?;
+        squares += &value * &value;
+        sum += value;
+    }
+    let count = BigRational::from_integer(BigInt::from(values.len()));
+    let variance = if values.len() > 1 {
+        (squares - &sum * &sum / &count) / (&count - BigRational::one())
+    } else {
+        BigRational::zero()
+    };
+    Some(Exact {
+        mean: sum / &count,
+        variance,
+        count,
+    })
+}
+
 struct ArmData {
     summary: ArmSummary,
-    stats: Option<Stats>,
+    exact: Option<Exact>,
     limit_breaches: Vec<String>,
+}
+
+impl ArmData {
+    /// The limit breaches to report: the first few, then a count of the rest.
+    fn breaches(&self) -> Vec<String> {
+        let mut listed: Vec<String> = self
+            .limit_breaches
+            .iter()
+            .take(MAX_REASONS)
+            .cloned()
+            .collect();
+        let more = self.limit_breaches.len() - listed.len();
+        if more > 0 {
+            listed.push(format!("and {more} more trial value(s) outside a limit"));
+        }
+        listed
+    }
 }
 
 impl Experiment {
@@ -586,7 +635,7 @@ impl Experiment {
                 verdict: None,
                 reasons: Vec::new(),
             },
-            stats,
+            exact: exact(&values),
             limit_breaches,
         })
     }
@@ -601,7 +650,10 @@ impl Experiment {
             .get(&criterion.primary)
             .map(|metric| metric.better)
             .ok_or_else(|| Error::not_found("metric", &criterion.primary))?;
-        let baseline = self.arm_data(&self.spec.baseline)?;
+        let mut baseline = self.arm_data(&self.spec.baseline)?;
+        // Limits say what a candidate must achieve to be promoted. The
+        // baseline is the comparison, so its breaches are reported, not judged.
+        baseline.summary.reasons = baseline.breaches();
         let mut candidates = Vec::new();
         for arm in self
             .spec
@@ -631,22 +683,22 @@ fn judge(
     baseline: &ArmData,
     candidate: &ArmData,
 ) -> Result<(Verdict, Vec<String>, Option<Number>)> {
-    // The verdict uses the unrounded percentage. The recorded one is left out
-    // when a tiny baseline makes it larger than a recordable number.
+    // Decided in exact fractions. The recorded percentage is the nearest
+    // number for display, left out when it is too large to record.
+    let hundred = BigRational::from_integer(BigInt::from(100));
+    let mut compared = None;
     let mut percent = None;
-    let mut gain_and_error = None;
-    if let (Some(base), Some(cand)) = (&baseline.stats, &candidate.stats) {
+    if let (Some(base), Some(cand)) = (&baseline.exact, &candidate.exact) {
         let gain = match better {
-            Better::Lower => base.mean - cand.mean,
-            Better::Higher => cand.mean - base.mean,
+            Better::Lower => &base.mean - &cand.mean,
+            Better::Higher => &cand.mean - &base.mean,
         };
-        let error = (base.variance / f64::from(baseline.summary.counted)
-            + cand.variance / f64::from(candidate.summary.counted))
-        .sqrt();
-        gain_and_error = Some((gain, error));
-        if base.mean != 0.0 {
-            percent = Some(gain / base.mean.abs() * 100.0);
+        let scale = base.mean.abs();
+        if !scale.is_zero() {
+            percent = (&gain * &hundred / &scale).to_f64();
         }
+        let error_squared = &base.variance / &base.count + &cand.variance / &cand.count;
+        compared = Some((gain, scale, error_squared));
     }
     let improvement = percent.and_then(|value| Number::new(value).ok());
 
@@ -658,17 +710,7 @@ fn judge(
         return Ok((Verdict::NotSupported, vec![reason], improvement));
     }
     if !candidate.limit_breaches.is_empty() {
-        let mut reasons: Vec<String> = candidate
-            .limit_breaches
-            .iter()
-            .take(MAX_REASONS)
-            .cloned()
-            .collect();
-        let more = candidate.limit_breaches.len() - reasons.len();
-        if more > 0 {
-            reasons.push(format!("and {more} more trial value(s) outside a limit"));
-        }
-        return Ok((Verdict::NotSupported, reasons, improvement));
+        return Ok((Verdict::NotSupported, candidate.breaches(), improvement));
     }
     let mut missing = Vec::new();
     for (name, data) in [("baseline", baseline), ("candidate", candidate)] {
@@ -682,35 +724,44 @@ fn judge(
     if !missing.is_empty() {
         return Ok((Verdict::Inconclusive, missing, improvement));
     }
-    let Some((gain, error)) = gain_and_error else {
+    let Some((gain, scale, error_squared)) = compared else {
         return Ok((
             Verdict::Inconclusive,
             vec!["there are no counted trials".to_owned()],
             improvement,
         ));
     };
-    let Some(percent) = percent else {
+    if scale.is_zero() {
         let reason = "the baseline mean is zero, so a percentage cannot be formed";
         return Ok((Verdict::Inconclusive, vec![reason.to_owned()], None));
-    };
+    }
     let required = criterion.min_improvement_percent.get();
-    // Both means are near 100% of the baseline, so their rounding error enters
-    // the percentage at a scale of about 200 plus the percentage itself.
-    let rounding = ROUNDING_STEPS * f64::EPSILON * (200.0 + required.abs());
-    if percent < required - rounding {
-        let reason = format!("improvement is {percent:.2}%, below the {required:.2}% required");
+    let shown = percent.map_or_else(|| "too large to show".to_owned(), |p| format!("about {p}%"));
+    let threshold = BigRational::from_float(required)
+        .ok_or_else(|| Error::invalid("criterion", "the required improvement is not finite"))?;
+    if &gain * &hundred < threshold * &scale {
+        let reason = format!("improvement is {shown}, below the {required}% required");
         return Ok((Verdict::NotSupported, vec![reason], improvement));
     }
-    if gain <= 2.0 * error {
+    // gain > 2 standard errors, compared as squares so no root is taken.
+    let four = BigRational::from_integer(BigInt::from(4));
+    if !gain.is_positive() {
+        let reason = "the candidate is not better than the baseline";
+        return Ok((Verdict::Inconclusive, vec![reason.to_owned()], improvement));
+    }
+    let noise_squared = four * &error_squared;
+    if &gain * &gain <= noise_squared {
+        // Shown as a ratio, which has no unit and cannot underflow.
+        let ratio = (noise_squared / (&gain * &gain))
+            .to_f64()
+            .map_or(f64::NAN, f64::sqrt);
         let reason = format!(
-            "the difference of {gain:.4} is within trial-to-trial noise (2 standard errors = {:.4}); run more trials",
-            2.0 * error
+            "the difference is within trial-to-trial noise (2 standard errors are {ratio:.2} times the difference); run more trials"
         );
         return Ok((Verdict::Inconclusive, vec![reason], improvement));
     }
-    let reason = format!(
-        "improvement is {percent:.2}%, at least the {required:.2}% required, and clear of noise"
-    );
+    let reason =
+        format!("improvement is {shown}, at least the {required}% required, and clear of noise");
     Ok((Verdict::Supported, vec![reason], improvement))
 }
 
@@ -815,6 +866,11 @@ impl ResearchState {
                 ))
                 .meta("experiment", experiment.as_str())
                 .meta("conclusion", serde_json::to_value(&conclusion)?);
+                for reason in &conclusion.baseline.reasons {
+                    result
+                        .findings
+                        .push(format!("baseline {}: {reason}", conclusion.baseline.arm));
+                }
                 for summary in &conclusion.candidates {
                     for reason in &summary.reasons {
                         result.findings.push(format!("{}: {reason}", summary.arm));
