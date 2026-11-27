@@ -74,6 +74,7 @@ fn records(text: &str) -> Result<(Vec<Record>, Option<MetricKind>), ReadError> {
                     was_quoted = false;
                 }
                 Some('\r') if chars.peek() == Some(&'\n') => {}
+                Some('\r') => return Err(error(line, "carriage return without a line feed")),
                 Some('\n') => {
                     line += 1;
                     break;

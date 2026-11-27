@@ -501,3 +501,17 @@ fn json_locations_are_pointers_that_resolve() {
         assert_eq!(found["value"].as_f64().unwrap(), metric.value);
     }
 }
+
+#[test]
+fn bare_carriage_returns_are_refused() {
+    // Text after a closing quote must not slip into the field behind a lone CR.
+    assert!(matches!(
+        csv("name,value,unit\n\"bore\"\rx,12.0,mm\n"),
+        Err(ReadError::Csv { line: 2, .. })
+    ));
+    assert!(matches!(
+        csv("name,value,unit\rbore,12.0,mm\r"),
+        Err(ReadError::Csv { line: 1, .. })
+    ));
+    assert!(csv("name,value,unit\r\n\"bore\",12.0,mm\r\n").is_ok());
+}
