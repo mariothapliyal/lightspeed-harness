@@ -146,6 +146,12 @@ class Cli(HubCase):
         self.assertIn("inside the data directory", out["error"])
         self.assertEqual(list(self.root.iterdir()), [])
 
+    def test_a_practice_id_that_is_not_text_is_refused_before_the_hub_is_asked(self):
+        code, out = self.run_plan({}, promote={"practice": ["p1"], "statement": "Use it."})
+        self.assertEqual(code, 1)
+        self.assertIn("each as text", out["error"])
+        self.assertIsNone(self.hub.experiment("e1"))
+
     def test_a_plan_with_unknown_keys_is_refused_before_the_hub_is_asked(self):
         code, out = self.run_plan({}, conclude=False)
         self.assertEqual(code, 1)
