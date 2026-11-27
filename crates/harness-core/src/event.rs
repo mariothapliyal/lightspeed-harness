@@ -297,8 +297,15 @@ impl FsEventLog {
             .heads
             .lock()
             .map_err(|_| Error::invalid("event log", "an earlier write failed part-way"))?;
-        let (mut head, committed_len) = match heads.get(tenant) {
-            Some(cached) => cached.clone(),
+        let on_disk = fs::metadata(self.path(tenant)).map_or(0, |meta| meta.len());
+        let cached = heads
+            .get(tenant)
+            .filter(|(_, len)| *len == on_disk)
+            .cloned();
+        // A log whose length is not what this writer left may hold another writer's
+        // commits, so it is read again rather than trusted.
+        let (mut head, committed_len) = match cached {
+            Some(cached) => cached,
             None => {
                 let (events, len) = self.read_committed(tenant)?;
                 let head = match events.last() {
@@ -531,6 +538,25 @@ mod tests {
         let text = fs::read_to_string(fresh.path(&tenant())).unwrap();
         assert_eq!(text.lines().count(), 4);
         assert!(!text.contains("torn"));
+    }
+
+    #[test]
+    fn a_second_writer_on_the_same_log_keeps_the_first_writers_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = log_with_three(dir.path());
+        let second = FsEventLog::new(dir.path());
+        let actor = ActorId::parse("mario").unwrap();
+        second
+            .append(&tenant(), &actor, 9, part_created("d"))
+            .unwrap();
+        let fifth = first
+            .append(&tenant(), &actor, 10, part_created("e"))
+            .unwrap();
+        assert_eq!(fifth.body.seq, 5);
+        assert_eq!(
+            FsEventLog::new(dir.path()).read(&tenant()).unwrap().len(),
+            5
+        );
     }
 
     #[test]
