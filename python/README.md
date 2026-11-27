@@ -1,6 +1,8 @@
 # lightspeed-agent
 
-The Python agent side of the harness. It has no authority: it can only ask the hub, through the `lsh` program. It never reads or writes the harness data directory.
+The Python agent side of the harness. It has no authority: it can only ask the hub, through the `lsh` program. It never reads or writes the harness data directory: its temporary files go in the system temporary folder, and it stops if that folder is inside the data directory. Evidence files are read where the caller put them, so keep them outside the data directory too.
+
+**One writer per tenant at a time.** The hub's event log has no cross-process lock yet. Two runners writing to one tenant at the same moment damaged the log in testing, and two runners on one experiment can both record the same attempt. Run one runner, and no other `lsh` writer, per tenant until the hub locks the log.
 
 **Status: built and tested against the real hub with made-up numbers. It has not driven a real machine, a simulator, a measured cut or a live model.**
 
@@ -66,7 +68,7 @@ PYTHONPATH=python python3 -m lightspeed_agent plan.json
 }
 ```
 
-The trial command is run once per trial, in the folder the runner was started in, with `LSH_TRIAL_DIR` naming an empty folder for that trial's evidence. It reads the request (`experiment`, `arm`, `parameters`, `conditions`, `metrics`, `truth`, `attempt`) as JSON on standard input and prints the trial as JSON: `truth`, and either `measurements` with `evidence` (a list of `path` and `media_type`, relative to and inside that folder) or `failed` with the reason. The runner prints one JSON report and exits 0 only if the hub concluded the experiment and any promotion asked for was made.
+The trial command is run once per trial, in the folder the runner was started in, with `LSH_TRIAL_DIR` naming an empty folder for that trial's evidence. It reads the request (`experiment`, `arm`, `parameters`, `conditions`, `metrics`, `truth`, `attempt`) as JSON on standard input and prints the trial as JSON: `truth`, and either `measurements` with `evidence` (a list of `path` and `media_type`, relative to and inside that folder) or `failed` with the reason. The runner prints one JSON report and exits 0 only if the hub concluded the experiment and any promotion asked for was made. A finished plan can be run again: it records nothing, and if the practice is already promoted from this experiment and arm with the same statement, the report says `"already": true` and the exit is 0. Options must be spelled in full; an abbreviation such as `--tenan` is refused.
 
 ## Tests
 

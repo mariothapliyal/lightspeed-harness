@@ -137,6 +137,18 @@ class Hub:
     def _command(self, args: Sequence[str]) -> ToolResult:
         return ToolResult.from_json(self._ask(args))
 
+    def scratch(self) -> str:
+        """The folder for this side's temporary files, which must be outside the data
+        directory: only `lsh` writes there."""
+        folder = Path(tempfile.gettempdir()).resolve()
+        root = Path(self.root).resolve()
+        if folder == root or root in folder.parents:
+            raise HubError(
+                f"the temporary folder {folder} is inside the data directory {root}; "
+                "set TMPDIR to a folder outside it"
+            )
+        return str(folder)
+
     def _query(self, args: Sequence[str]) -> Any:
         answer = self._ask(args)
         # A refused read comes back in the result shape; a served one does not.
@@ -150,7 +162,7 @@ class Hub:
         return self._command(["add-artifact", f"--media-type={media_type}", "--", str(file)])
 
     def open_experiment(self, experiment: str, spec: Mapping[str, Any]) -> ToolResult:
-        with tempfile.TemporaryDirectory(prefix="lsh-spec-") as folder:
+        with tempfile.TemporaryDirectory(prefix="lsh-spec-", dir=self.scratch()) as folder:
             path = Path(folder) / "spec.json"
             path.write_text(json.dumps(spec, allow_nan=False), encoding="utf-8")
             return self._command(["research", "open", "--", experiment, str(path)])

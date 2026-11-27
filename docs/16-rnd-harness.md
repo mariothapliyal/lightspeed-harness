@@ -119,7 +119,7 @@ An experiment specification:
 
 ## Agent-side runner
 
-`python/lightspeed_agent` is the Python piece an agent uses to drive an experiment: open it, record trials with stored evidence, have the hub conclude, and promote the supported arm. It reaches the hub only through `lsh` and never reads or writes the data directory. See its [README](../python/README.md).
+`python/lightspeed_agent` is the Python piece an agent uses to drive an experiment: open it, record trials with stored evidence, have the hub conclude, and promote the supported arm. It reaches the hub only through `lsh` and never reads or writes the data directory. Run one runner per tenant at a time: the event log has no cross-process lock yet, and two runners writing at once damaged it in testing. See its [README](../python/README.md).
 
 | Rule | Effect |
 |---|---|

@@ -5,6 +5,7 @@ import io
 import json
 import os
 import sys
+import tempfile
 
 from lightspeed_agent.cli import main
 
@@ -106,6 +107,44 @@ class Cli(HubCase):
         self.assertEqual(code, 1)
         self.assertIn("failed must be text", out["error"])
         self.assertEqual(self.hub.experiment("e1")["trials"], [])
+
+    def test_a_finished_plan_run_again_reports_the_promotion_and_exits_0(self):
+        times = {"offset": [100, 101, 99], "adaptive": [80, 81, 79]}
+        self.assertEqual(self.run_plan(times)[0], 0)
+        code, out = self.run_plan(times)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["trials_recorded"], [])
+        self.assertEqual(
+            out["promoted"], {"practice": "adaptive-pockets", "arm": "adaptive", "already": True}
+        )
+        self.assertEqual(list(self.hub.practices()), ["adaptive-pockets"])
+
+    def test_a_practice_id_held_by_another_statement_is_not_reported_as_promoted(self):
+        times = {"offset": [100, 101, 99], "adaptive": [80, 81, 79]}
+        self.assertEqual(self.run_plan(times)[0], 0)
+        code, out = self.run_plan(
+            times, promote={"practice": "adaptive-pockets", "statement": "Something else."}
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("Refused", out["error"])
+
+    def test_an_abbreviated_option_is_refused_and_nothing_is_recorded(self):
+        path = self.folder / "plan.json"
+        path.write_text("{}")
+        with self.assertRaises(SystemExit) as stopped, contextlib.redirect_stderr(io.StringIO()):
+            main([str(path), f"--root={self.root}", "--tenan=acme", "--actor=agent-1"])
+        self.assertEqual(stopped.exception.code, 2)
+        self.assertFalse(self.root.exists())
+
+    def test_temporary_files_inside_the_data_directory_are_refused(self):
+        self.root.mkdir()
+        old = tempfile.tempdir
+        self.addCleanup(setattr, tempfile, "tempdir", old)
+        tempfile.tempdir = str(self.root)
+        code, out = self.run_plan({"offset": [100, 101, 99], "adaptive": [80, 81, 79]})
+        self.assertEqual(code, 1)
+        self.assertIn("inside the data directory", out["error"])
+        self.assertEqual(list(self.root.iterdir()), [])
 
     def test_a_plan_with_unknown_keys_is_refused_before_the_hub_is_asked(self):
         code, out = self.run_plan({}, conclude=False)

@@ -89,6 +89,15 @@ def command_source(command: Sequence[str], work: Path, timeout_s: float):
     return run
 
 
+def _same_promotion(held: Any, runner: ExperimentRunner, arm: str, wanted: Any) -> bool:
+    return (
+        held.get("experiment") == runner.experiment
+        and held.get("arm") == arm
+        and held.get("statement") == wanted["statement"]
+        and held.get("retired") is None
+    )
+
+
 def run_plan(hub: Hub, plan: Any, timeout_s: float = 3600.0) -> tuple[dict[str, Any], bool]:
     """Runs a plan. Returns the report and whether everything asked for was done."""
     if not isinstance(plan, dict) or not set(plan) <= PLAN_KEYS:
@@ -107,7 +116,7 @@ def run_plan(hub: Hub, plan: Any, timeout_s: float = 3600.0) -> tuple[dict[str, 
         raise RunnerError("promote holds practice, statement and optionally arm")
 
     runner = ExperimentRunner(hub, plan["experiment"], plan["spec"])
-    with tempfile.TemporaryDirectory(prefix="lsh-run-") as work:
+    with tempfile.TemporaryDirectory(prefix="lsh-run-", dir=hub.scratch()) as work:
         report = runner.run(
             command_source(command, Path(work), timeout_s),
             max_attempts_per_arm=plan.get("max_attempts_per_arm"),
@@ -126,7 +135,11 @@ def run_plan(hub: Hub, plan: Any, timeout_s: float = 3600.0) -> tuple[dict[str, 
         arm = wanted.get("arm")
         if arm is None and len(supported) == 1:
             arm = supported[0]
-        if arm in supported:
+        held = hub.practices().get(wanted["practice"])
+        if arm in supported and held is not None and _same_promotion(held, runner, arm, wanted):
+            # A plan run again after it finished: the promotion asked for is already made.
+            out["promoted"] = {"practice": wanted["practice"], "arm": arm, "already": True}
+        elif arm in supported:
             result = runner.promote(wanted["practice"], wanted["statement"], arm)
             out["promoted"] = {"practice": result.metadata["practice"], "arm": arm}
         else:
@@ -141,7 +154,9 @@ def run_plan(hub: Hub, plan: Any, timeout_s: float = 3600.0) -> tuple[dict[str, 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        prog="lsh-research-run", description="Run one R&D experiment through the hub."
+        prog="lsh-research-run",
+        description="Run one R&D experiment through the hub.",
+        allow_abbrev=False,
     )
     parser.add_argument("plan", help="JSON plan file")
     parser.add_argument("--root", default=os.environ.get("LSH_ROOT"))
