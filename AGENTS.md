@@ -13,4 +13,4 @@ This repository is the Lightspeed engineering-agent harness: a standalone produc
 - Production Rust code never panics: no `unwrap`, `expect`, `panic` or `unsafe` outside tests. Clippy enforces this.
 - Nothing is edited in place and every record has a tenant. State changes only by appending an event through the hub.
 - Tests come with the change and fail without it.
-- Changes land through pull requests. Before pushing, run `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` and `python3 scripts/check_docs.py`.
+- Changes land through pull requests. Before pushing, run `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` and `python3 scripts/check_docs.py`. For changes under `python/`, also run `cargo build -p harness-cli` then `python3 -m unittest discover -t . -s tests` from `python/`.

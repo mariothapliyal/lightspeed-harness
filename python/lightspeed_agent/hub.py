@@ -1,0 +1,224 @@
+"""The agent's only door to the harness: the hub, reached through the `lsh` program.
+
+Nothing here reads or writes the harness data directory. Every change is a
+command the hub checks, logs and applies, and every read is the hub's own
+replay of its log.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import subprocess
+import tempfile
+from dataclasses import dataclass, field
+from decimal import Decimal
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+RESULT_KEYS = frozenset(
+    ("ok", "summary", "artifacts", "findings", "next_actions", "recovery_hint", "metadata")
+)
+
+
+class HubError(Exception):
+    """The hub could not be asked, or its answer was not in the standard shape."""
+
+
+@dataclass(frozen=True)
+class ToolResult:
+    """The one shape every hub command returns."""
+
+    ok: bool
+    summary: str
+    artifacts: tuple[str, ...] = ()
+    findings: tuple[str, ...] = ()
+    next_actions: tuple[str, ...] = ()
+    recovery_hint: str | None = None
+    metadata: Mapping[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_json(cls, value: Any) -> "ToolResult":
+        if not isinstance(value, dict) or set(value) != RESULT_KEYS:
+            raise HubError("the hub's answer is not in the standard result shape")
+        if not isinstance(value["ok"], bool) or not isinstance(value["summary"], str):
+            raise HubError("the hub's answer is not in the standard result shape")
+        return cls(
+            ok=value["ok"],
+            summary=value["summary"],
+            artifacts=tuple(value["artifacts"]),
+            findings=tuple(value["findings"]),
+            next_actions=tuple(value["next_actions"]),
+            recovery_hint=value["recovery_hint"],
+            metadata=value["metadata"],
+        )
+
+    def require(self) -> "ToolResult":
+        """Returns this result, or raises `Refused` if the hub said no."""
+        if not self.ok:
+            raise Refused(self)
+        return self
+
+
+class Refused(Exception):
+    """The hub refused a command. Nothing was changed."""
+
+    def __init__(self, result: ToolResult):
+        hint = f" {result.recovery_hint}" if result.recovery_hint else ""
+        super().__init__(f"{result.summary}{hint}")
+        self.result = result
+
+
+def number_text(value: Any) -> str:
+    """Writes a measurement as the decimal text `lsh` reads, without losing digits."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
+        raise ValueError(f"{value!r} is not a number")
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"{value!r} is not a finite number")
+        return repr(value)
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            raise ValueError(f"{value!r} is not a finite number")
+        return format(value, "f")
+    return str(value)
+
+
+def find_lsh() -> str:
+    """The `lsh` program: `LSH_BIN` if set, otherwise `lsh` on the PATH."""
+    return os.environ.get("LSH_BIN", "lsh")
+
+
+class Hub:
+    """Asks the hub on behalf of one actor in one tenant."""
+
+    def __init__(
+        self,
+        root: str | os.PathLike[str],
+        tenant: str,
+        actor: str,
+        *,
+        lsh: str | os.PathLike[str] | None = None,
+        timeout_s: float = 120.0,
+    ):
+        self.root = Path(root)
+        self.tenant = tenant
+        self.actor = actor
+        self.lsh = str(lsh) if lsh is not None else find_lsh()
+        self.timeout_s = timeout_s
+
+    def _ask(self, args: Sequence[str]) -> Any:
+        argv = [
+            self.lsh,
+            f"--root={self.root}",
+            f"--tenant={self.tenant}",
+            f"--actor={self.actor}",
+            *args,
+        ]
+        try:
+            done = subprocess.run(
+                argv,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=self.timeout_s,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise HubError(f"could not run {self.lsh}: {error}") from error
+        try:
+            return json.loads(done.stdout)
+        except ValueError as error:
+            detail = done.stderr.decode("utf-8", "replace").strip()
+            raise HubError(
+                f"{self.lsh} exited {done.returncode} without a JSON answer: {detail}"
+            ) from error
+
+    def _command(self, args: Sequence[str]) -> ToolResult:
+        return ToolResult.from_json(self._ask(args))
+
+    def _query(self, args: Sequence[str]) -> Any:
+        answer = self._ask(args)
+        # A refused read comes back in the result shape; a served one does not.
+        if isinstance(answer, dict) and answer.get("ok") is False and set(answer) == RESULT_KEYS:
+            raise Refused(ToolResult.from_json(answer))
+        return answer
+
+    # Commands. Each returns the hub's result; a refusal has ok == False.
+
+    def add_artifact(self, file: str | os.PathLike[str], media_type: str) -> ToolResult:
+        return self._command(["add-artifact", f"--media-type={media_type}", "--", str(file)])
+
+    def open_experiment(self, experiment: str, spec: Mapping[str, Any]) -> ToolResult:
+        with tempfile.TemporaryDirectory(prefix="lsh-spec-") as folder:
+            path = Path(folder) / "spec.json"
+            path.write_text(json.dumps(spec, allow_nan=False), encoding="utf-8")
+            return self._command(["research", "open", "--", experiment, str(path)])
+
+    def record_trial(
+        self,
+        experiment: str,
+        *,
+        arm: str,
+        truth: str,
+        measurements: Mapping[str, Any] | None = None,
+        evidence: Sequence[str] = (),
+        failed: str | None = None,
+        note: str | None = None,
+    ) -> ToolResult:
+        args = ["research", "trial", f"--arm={arm}", f"--truth={truth}"]
+        for metric, value in (measurements or {}).items():
+            if "=" in metric:
+                raise ValueError(f"metric name {metric!r} contains '='")
+            args.append(f"--measure={metric}={number_text(value)}")
+        args += [f"--evidence={digest}" for digest in evidence]
+        if failed is not None:
+            args.append(f"--failed={failed}")
+        if note is not None:
+            args.append(f"--note={note}")
+        return self._command([*args, "--", experiment])
+
+    def conclude_experiment(self, experiment: str) -> ToolResult:
+        return self._command(["research", "conclude", "--", experiment])
+
+    def promote_practice(
+        self, experiment: str, *, arm: str, practice: str, statement: str
+    ) -> ToolResult:
+        return self._command(
+            [
+                "research",
+                "promote",
+                f"--arm={arm}",
+                f"--practice={practice}",
+                f"--statement={statement}",
+                "--",
+                experiment,
+            ]
+        )
+
+    def retire_practice(self, practice: str, *, reason: str) -> ToolResult:
+        return self._command(["research", "retire", f"--reason={reason}", "--", practice])
+
+    # Reads. Each raises `Refused` if the hub cannot serve it.
+
+    def practices(
+        self, *, subject: str | None = None, conditions: Mapping[str, str] | None = None
+    ) -> dict[str, Any]:
+        args = ["research", "practices"]
+        if subject is not None:
+            args.append(f"--subject={subject}")
+        for key, value in (conditions or {}).items():
+            if "=" in key:
+                raise ValueError(f"condition name {key!r} contains '='")
+            args.append(f"--condition={key}={value}")
+        return self._query(args)
+
+    def state(self) -> dict[str, Any]:
+        return self._query(["state"])
+
+    def verify(self) -> dict[str, Any]:
+        """Has the hub rebuild the state from its log and re-check every artifact."""
+        return self._query(["verify"])
+
+    def experiment(self, experiment: str) -> dict[str, Any] | None:
+        return self.state().get("research", {}).get("experiments", {}).get(experiment)

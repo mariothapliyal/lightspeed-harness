@@ -1,0 +1,158 @@
+"""Runs one experiment from a plan file: `python -m lightspeed_agent plan.json`.
+
+The plan names the experiment, its specification and a trial command. The
+command is run once per trial in an empty folder, reads the request as JSON on
+standard input and prints the trial as JSON:
+
+    {"truth": "simulated", "measurements": {"cycle_time_s": 81.2},
+     "evidence": [{"path": "sim.log", "media_type": "text/plain"}]}
+
+or `{"truth": "measured", "failed": "tool broke"}`. Evidence paths are relative
+to that folder. The runner prints one JSON report and exits 0 only if the hub
+concluded the experiment and any promotion asked for was made.
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any, Sequence
+
+from .hub import Hub, HubError, Refused
+from .research import Evidence, ExperimentRunner, RunnerError, TrialOutput, TrialRequest
+
+PLAN_KEYS = {"experiment", "spec", "trial_command", "max_attempts_per_arm", "promote"}
+TRIAL_KEYS = {"truth", "measurements", "evidence", "failed", "note"}
+
+
+def command_source(command: Sequence[str], work: Path, timeout_s: float):
+    """A trial source that runs `command` once per trial, each in its own folder under `work`."""
+
+    def run(request: TrialRequest) -> TrialOutput:
+        folder = Path(tempfile.mkdtemp(prefix=f"{request.arm}-{request.attempt}-", dir=work))
+        try:
+            done = subprocess.run(
+                list(command),
+                input=json.dumps(dataclasses.asdict(request)).encode(),
+                capture_output=True,
+                cwd=folder,
+                timeout=timeout_s,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise RunnerError(f"the trial command could not be run: {error}") from error
+        if done.returncode != 0:
+            detail = done.stderr.decode("utf-8", "replace").strip()[-500:]
+            raise RunnerError(f"the trial command exited {done.returncode}: {detail}")
+        try:
+            told = json.loads(done.stdout)
+        except ValueError as error:
+            raise RunnerError("the trial command did not print JSON") from error
+        if not isinstance(told, dict) or not set(told) <= TRIAL_KEYS or "truth" not in told:
+            raise RunnerError(
+                "the trial command must print an object with truth and any of "
+                "measurements, evidence, failed, note"
+            )
+        try:
+            evidence = [
+                Evidence(folder / item["path"], item["media_type"])
+                for item in told.get("evidence") or []
+            ]
+        except (KeyError, TypeError) as error:
+            raise RunnerError("each evidence entry needs path and media_type") from error
+        for item in evidence:
+            if folder.resolve() not in Path(item.path).resolve().parents:
+                raise RunnerError(f"evidence {item.path} is outside the trial's folder")
+        return TrialOutput(
+            truth=told["truth"],
+            measurements=told.get("measurements") or {},
+            evidence=evidence,
+            failed=told.get("failed"),
+            note=told.get("note"),
+        )
+
+    return run
+
+
+def run_plan(hub: Hub, plan: Any, timeout_s: float = 3600.0) -> tuple[dict[str, Any], bool]:
+    """Runs a plan. Returns the report and whether everything asked for was done."""
+    if not isinstance(plan, dict) or not set(plan) <= PLAN_KEYS:
+        raise RunnerError(f"a plan holds only {', '.join(sorted(PLAN_KEYS))}")
+    for key in ("experiment", "spec", "trial_command"):
+        if key not in plan:
+            raise RunnerError(f"the plan is missing {key}")
+    command = plan["trial_command"]
+    if not isinstance(command, list) or not command or not all(isinstance(a, str) for a in command):
+        raise RunnerError("trial_command is a list holding the program and its arguments")
+    wanted = plan.get("promote")
+    if wanted is not None and (
+        not isinstance(wanted, dict)
+        or not {"practice", "statement"} <= set(wanted) <= {"practice", "statement", "arm"}
+    ):
+        raise RunnerError("promote holds practice, statement and optionally arm")
+
+    runner = ExperimentRunner(hub, plan["experiment"], plan["spec"])
+    with tempfile.TemporaryDirectory(prefix="lsh-run-") as work:
+        report = runner.run(
+            command_source(command, Path(work), timeout_s),
+            max_attempts_per_arm=plan.get("max_attempts_per_arm"),
+        )
+    out: dict[str, Any] = {
+        "experiment": report.experiment,
+        "trials_recorded": [result.metadata["trial"] for result in report.recorded],
+        "conclusion": report.conclusion,
+        "left_open": report.left_open,
+        "promoted": None,
+        "not_promoted": None,
+    }
+    done = report.conclusion is not None
+    if done and wanted is not None:
+        supported = report.supported()
+        arm = wanted.get("arm")
+        if arm is None and len(supported) == 1:
+            arm = supported[0]
+        if arm in supported:
+            result = runner.promote(wanted["practice"], wanted["statement"], arm)
+            out["promoted"] = {"practice": result.metadata["practice"], "arm": arm}
+        else:
+            out["not_promoted"] = (
+                f"arm {arm} is not supported"
+                if arm is not None
+                else f"{len(supported)} arms are supported; name the arm to promote"
+            )
+            done = False
+    return out, done
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="lsh-research-run", description="Run one R&D experiment through the hub."
+    )
+    parser.add_argument("plan", help="JSON plan file")
+    parser.add_argument("--root", default=os.environ.get("LSH_ROOT"))
+    parser.add_argument("--tenant", default=os.environ.get("LSH_TENANT"))
+    parser.add_argument("--actor", default=os.environ.get("LSH_ACTOR"))
+    parser.add_argument("--lsh", default=None, help="the lsh program (default: LSH_BIN or lsh)")
+    parser.add_argument("--trial-timeout-s", type=float, default=3600.0)
+    args = parser.parse_args(argv)
+    for name in ("root", "tenant", "actor"):
+        if not getattr(args, name):
+            parser.error(f"--{name} or LSH_{name.upper()} is required")
+    try:
+        plan = json.loads(Path(args.plan).read_text(encoding="utf-8"))
+        hub = Hub(args.root, args.tenant, args.actor, lsh=args.lsh)
+        out, done = run_plan(hub, plan, args.trial_timeout_s)
+    except (OSError, ValueError, HubError, RunnerError, Refused) as error:
+        out, done = {"error": f"{type(error).__name__}: {error}"}, False
+    print(json.dumps(out, indent=2, sort_keys=True))
+    return 0 if done else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

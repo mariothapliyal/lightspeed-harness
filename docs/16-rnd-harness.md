@@ -10,7 +10,7 @@ The R&D harness is where agents and people run machining experiments on new stra
 
 It is a module of this repository, not a separate product: `crates/harness-core/src/research.rs`. It uses the same hub, event log, artifact store and tenant boundary as everything else, so an experiment is traced by the same hashes as a production job.
 
-**Status: the records, the hub commands, the verdict rule and the `lsh research` commands are built and tested. No experiment has been run on a real machine, simulator or live model.** The design below is proposed and is not final until Mario approves it.
+**Status: the records, the hub commands, the verdict rule, the `lsh research` commands and the Python agent-side runner are built and tested. No experiment has been run on a real machine, simulator or live model.** The design below is proposed and is not final until Mario approves it.
 
 ## Why it is part of the harness
 
@@ -117,6 +117,21 @@ An experiment specification:
 }
 ```
 
+## Agent-side runner
+
+`python/lightspeed_agent` is the Python piece an agent uses to drive an experiment: open it, record trials with stored evidence, have the hub conclude, and promote the supported arm. It reaches the hub only through `lsh` and never reads or writes the data directory. See its [README](../python/README.md).
+
+| Rule | Effect |
+|---|---|
+| The runner computes no verdict | It reads the conclusion the hub returns and promotes only by asking the hub |
+| Numbers and evidence come from a trial source the caller supplies | The runner ships no source, so it cannot invent a result |
+| A trial source must say measured or simulated | There is no default kind |
+| Each evidence file is hashed by the runner and compared with the digest the hub returns | A trial is not recorded against evidence stored under another digest |
+| Progress is read from the hub | A stopped run is picked up without repeating trials |
+| An arm short of trials leaves the experiment open | The runner does not close an experiment early |
+
+The runner drives an experiment. It does not design one: the caller writes the specification.
+
 ## What is and is not proven
 
 | Proven by tests | Not proven |
@@ -126,12 +141,13 @@ An experiment specification:
 | Simulated trials do not count towards a measured experiment | That the condition keys people choose will match between experiments and planners |
 | Bad experiments and trials are refused and change nothing | Behaviour under concurrent writers |
 | The whole record replays from the log, stays inside its tenant, and an edited measurement is detected | |
+| The Python runner takes an experiment from open to a promoted practice through `lsh`, with made-up numbers, and stops instead of promoting anything the hub did not support | The runner with a real trial source, a long run, or two runners on one experiment |
 
 ## Not built yet
 
 | Piece | Depends on |
 |---|---|
-| An agent-side runner that designs and drives experiments | The Python agent runtime |
+| An agent that designs experiments: proposes the arms, metrics and pass rule | The Python agent runtime and a live model |
 | Trials produced by the stock model and verifier | Multi-axis engine steps 2 and later |
 | Research commands over MCP and HTTP | The customer agent surface of phase 2 |
 | Measured trials from machine and inspection records | Phases 5 and 7 |
