@@ -52,7 +52,8 @@ impl ArtifactStore for FsArtifactStore {
     fn put(&self, tenant: &TenantId, bytes: &[u8]) -> Result<Digest> {
         let digest = Digest::of(bytes);
         let dest = self.path(tenant, &digest);
-        if dest.exists() {
+        // An existing copy counts only if it is intact; a damaged one is replaced.
+        if fs::read(&dest).is_ok_and(|stored| Digest::of(&stored) == digest) {
             return Ok(digest);
         }
         if let Some(parent) = dest.parent() {
@@ -134,5 +135,15 @@ mod tests {
             store.get(&tenant("acme"), &digest),
             Err(Error::DamagedArtifact { .. })
         ));
+    }
+
+    #[test]
+    fn storing_the_original_bytes_again_repairs_a_damaged_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FsArtifactStore::new(dir.path());
+        let digest = store.put(&tenant("acme"), b"abc").unwrap();
+        fs::write(store.path(&tenant("acme"), &digest), b"abd").unwrap();
+        assert_eq!(store.put(&tenant("acme"), b"abc").unwrap(), digest);
+        assert_eq!(store.get(&tenant("acme"), &digest).unwrap(), b"abc");
     }
 }
