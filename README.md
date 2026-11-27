@@ -65,14 +65,14 @@ The design rests on a review of 18 public code bases read at pinned commits, the
 | The reviewed sources say what the reviews report, at the stated commits | Any behaviour of a closed product |
 | camlib's Rust test suite passes (513 passed, 5 ignored) | Any vendor benchmark figure |
 | The quoting engine's test suite passes (340 tests) | Anything on a real machine, controller or live model |
-| Phase 0 behaves as its 16 tests state: hashes, replay from the log, refusals, tenant separation, damage detection | Phase 0 under concurrent writers, power loss or large files |
+| Phase 0 behaves as its 20 tests state: hashes, replay from the log, refusals, tenant separation, damage detection | Phase 0 under concurrent writers, power loss or large files |
 
 ## What is built
 
 | Piece | What it does |
 |---|---|
 | Artifact store | Keeps each file once, under the SHA-256 of its bytes, and re-checks the hash on every read |
-| Event log | Append-only log per tenant; each entry names the hash of the one before, so edits and removals are detected |
+| Event log | Append-only log per tenant; each entry names the hash of the one before, so edits, removals and a shortened log are detected |
 | Revision graph | A revision's identifier is the hash of its contents; each new revision names its parent |
 | Hub | The only way to change anything: checks a command, logs it, then applies it. A refused command changes nothing and says how to recover |
 | `lsh` | Command-line client for the hub |
