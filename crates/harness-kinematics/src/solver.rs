@@ -325,13 +325,20 @@ impl Machine {
         rotary_deg: Vec<f64>,
     ) -> Result<JointPose, SolveError> {
         let rotations = self.profile.rotary.iter().zip(&rotary_deg).rev();
-        let mut tip =
-            self.profile.spindle_nose_mm - self.profile.tool_axis * tool.gauge_length_mm();
+        let nose = self.profile.spindle_nose_mm;
+        let gauge = tool.gauge_length_mm();
+        let mut tip = nose - self.profile.tool_axis * gauge;
+        // A rotation about an offset pivot can cancel large Cartesian terms.
+        let mut scale = nose.norm().max(gauge).max(target.norm()).max(tip.norm());
         for (rotary, &angle) in rotations {
             match rotary.side {
                 Side::Table => target = rotate_point(target, rotary, angle),
                 Side::Head => tip = rotate_point(tip, rotary, angle),
             }
+            scale = scale
+                .max(rotary.pivot_mm.norm())
+                .max(target.norm())
+                .max(tip.norm());
         }
         let delta = target - tip;
         let [a, b, c] = self.profile.linear.each_ref().map(|axis| axis.direction);
@@ -343,9 +350,7 @@ impl Machine {
         }
         let scale = linear_mm
             .iter()
-            .fold(target.norm().max(tip.norm()), |scale, position| {
-                scale.max(position.abs())
-            });
+            .fold(scale, |scale, position| scale.max(position.abs()));
         // Each inverse-basis row amplifies roundoff in the Cartesian tip.
         let cartesian_roundoff = 8.0 * f64::EPSILON * scale;
         for ((position, axis), normal) in

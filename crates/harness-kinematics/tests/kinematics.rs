@@ -338,6 +338,37 @@ fn qa_skewed_linear_basis_at_limits() {
 }
 
 #[test]
+fn offset_table_rotation_keeps_a_linear_endpoint_at_the_origin() {
+    let mut profile = qa_profile(&[Side::Table]);
+    profile.spindle_nose_mm = Vec3(0.0, 0.0, 20.0);
+    profile.rotary[0].direction = X;
+    profile.rotary[0].pivot_mm = Vec3(0.0, 1_000_000.0, 1_000_000.0);
+    for axis in &mut profile.linear {
+        axis.travel_mm.max = 0.0;
+    }
+    let machine = Machine::new(profile).unwrap();
+    let tool = qa_tool();
+    let start = JointPose {
+        linear_mm: [0.0; 3],
+        rotary_deg: vec![16.0],
+    };
+    let target = machine.forward(&start, &tool).unwrap();
+    let inverse = machine
+        .inverse(target, &tool, InverseOptions::default())
+        .unwrap();
+    assert!(!inverse.solutions.is_empty(), "{inverse:?}");
+    let solution = choose_nearest(&inverse, &start).unwrap();
+    assert!(solution
+        .pose
+        .linear_mm
+        .iter()
+        .all(|position| position.abs() <= 1e-9));
+    let actual = machine.forward(&solution.pose, &tool).unwrap();
+    assert_vec(actual.tip_mm, target.tip_mm);
+    assert_vec(actual.axis, target.axis);
+}
+
+#[test]
 fn qa_extreme_winding_is_rejected_before_solving() {
     let mut profile = qa_profile(&[Side::Head]);
     profile.rotary[0].direction = X;
