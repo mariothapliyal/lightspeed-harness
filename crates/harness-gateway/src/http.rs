@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::net::SocketAddr;
+use std::thread;
 use std::time::Duration;
 
 use harness_core::{ActorId, Digest, Error, Hub, TenantId, ToolResult};
@@ -10,6 +11,8 @@ use serde_json::{json, Value};
 use tiny_http::{Header, Method, Request, Response, Server};
 
 use crate::{call, tools, CallError, Identity, MAX_REQUEST_BYTES};
+
+pub const DEFAULT_MAX_BODY_BYTES: u64 = MAX_REQUEST_BYTES;
 
 pub struct Credentials(BTreeMap<Digest, Identity>);
 
@@ -82,15 +85,32 @@ pub struct HttpServer<'a> {
     server: Server,
     hub: &'a Hub,
     credentials: Credentials,
+    max_body_bytes: u64,
 }
 
 impl<'a> HttpServer<'a> {
     pub fn bind(address: &str, hub: &'a Hub, credentials: Credentials) -> io::Result<Self> {
+        Self::bind_with_body_limit(address, hub, credentials, DEFAULT_MAX_BODY_BYTES)
+    }
+
+    pub fn bind_with_body_limit(
+        address: &str,
+        hub: &'a Hub,
+        credentials: Credentials,
+        max_body_bytes: u64,
+    ) -> io::Result<Self> {
+        if max_body_bytes == 0 || max_body_bytes == u64::MAX {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid HTTP body limit",
+            ));
+        }
         let server = Server::http(address).map_err(io::Error::other)?;
         Ok(Self {
             server,
             hub,
             credentials,
+            max_body_bytes,
         })
     }
 
@@ -102,10 +122,20 @@ impl<'a> HttpServer<'a> {
     }
 
     pub fn serve(&self) -> io::Result<()> {
-        loop {
-            let request = self.server.recv()?;
-            self.respond(request);
-        }
+        self.serve_requests(std::iter::repeat_with(|| self.server.recv()))
+    }
+
+    fn serve_requests(
+        &self,
+        requests: impl IntoIterator<Item = io::Result<Request>>,
+    ) -> io::Result<()> {
+        thread::scope(|scope| {
+            for request in requests {
+                let request = request?;
+                thread::Builder::new().spawn_scoped(scope, move || self.respond(request))?;
+            }
+            Ok(())
+        })
     }
 
     /// Handles at most one request; returns false if no request arrived in time.
@@ -167,19 +197,19 @@ impl<'a> HttpServer<'a> {
             refusal(
                 413,
                 "Request body is too large.",
-                "Send no more than 16 MiB of JSON.",
+                &format!("Send no more than {} bytes of JSON.", self.max_body_bytes),
             )
         };
         if request
             .body_length()
-            .is_some_and(|len| len as u64 > MAX_REQUEST_BYTES)
+            .is_some_and(|len| len as u64 > self.max_body_bytes)
         {
             return too_large();
         }
         let mut body = Vec::new();
         if request
             .as_reader()
-            .take(MAX_REQUEST_BYTES + 1)
+            .take(self.max_body_bytes + 1)
             .read_to_end(&mut body)
             .is_err()
         {
@@ -189,7 +219,7 @@ impl<'a> HttpServer<'a> {
                 "Send a complete JSON object.",
             );
         }
-        if body.len() as u64 > MAX_REQUEST_BYTES {
+        if body.len() as u64 > self.max_body_bytes {
             return too_large();
         }
         let Ok(arguments) = serde_json::from_slice(&body) else {
@@ -215,4 +245,74 @@ impl<'a> HttpServer<'a> {
 
 fn refusal(status: u16, summary: &str, hint: &str) -> (u16, Value) {
     (status, json!(ToolResult::refusal(summary, hint)))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpStream;
+
+    #[test]
+    fn stalled_body_does_not_delay_other_responses_and_body_limits_apply() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::open(dir.path());
+        let credentials =
+            Credentials::from_json(br#"{"token":{"tenant":"buyer","actor":"agent"}}"#).unwrap();
+        let server = HttpServer::bind_with_body_limit("127.0.0.1:0", &hub, credentials, 4).unwrap();
+        let address = server.local_addr().unwrap();
+        let send = |method_path: &str, headers: &str| {
+            let mut socket = TcpStream::connect(address).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            write!(socket, "{method_path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\nAuthorization: Bearer token\r\n{headers}").unwrap();
+            BufReader::new(socket)
+        };
+        let status = |reader: &mut BufReader<TcpStream>| {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            line.split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse::<u16>()
+                .unwrap()
+        };
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                server
+                    .serve_requests((0..5).map(|_| {
+                        server
+                            .server
+                            .recv_timeout(Duration::from_secs(3))?
+                            .ok_or_else(|| io::Error::other("no request"))
+                    }))
+                    .unwrap()
+            });
+            let post = "POST /v1/tools/capabilities.get";
+            let mut stalled = send(post, "Content-Length: 2\r\nExpect: 100-continue\r\n\r\n");
+            assert_eq!(status(&mut stalled), 100);
+            assert_eq!(status(&mut send("GET /v1/tools", "\r\n")), 200);
+            assert_eq!(
+                status(&mut send(
+                    post,
+                    "Content-Length: 5\r\nExpect: 100-continue\r\n\r\n"
+                )),
+                413
+            );
+            assert_eq!(
+                status(&mut send(
+                    post,
+                    "Transfer-Encoding: chunked\r\n\r\n5\r\n{}   \r\n0\r\n\r\n"
+                )),
+                413
+            );
+            assert_eq!(
+                status(&mut send(post, "Content-Length: 4\r\n\r\n{}  ")),
+                200
+            );
+        });
+    }
 }

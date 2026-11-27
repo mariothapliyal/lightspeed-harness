@@ -13,7 +13,7 @@ use harness_core::{
     ActorId, Command, Context, Digest, Error, ExperimentId, Hub, Length, LengthUnit, PartId,
     PracticeId, Role, TenantId,
 };
-use harness_gateway::http::{Credentials, HttpServer};
+use harness_gateway::http::{Credentials, HttpServer, DEFAULT_MAX_BODY_BYTES};
 use harness_gateway::{mcp, Identity};
 use harness_geometry::LocalGeometryWorker;
 
@@ -136,6 +136,9 @@ enum Action {
         /// JSON mapping of bearer tokens to tenant and actor.
         #[arg(long)]
         credentials: PathBuf,
+        /// Maximum HTTP request body size, in bytes.
+        #[arg(long, default_value_t = DEFAULT_MAX_BODY_BYTES)]
+        max_body_bytes: u64,
     },
     /// Show the tenant's current state.
     State,
@@ -479,9 +482,14 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
         Some(shop) => hub.with_shop(TenantId::parse(&shop)?),
         None => hub,
     };
-    if let Action::ServeHttp { bind, credentials } = &cli.action {
+    if let Action::ServeHttp {
+        bind,
+        credentials,
+        max_body_bytes,
+    } = &cli.action
+    {
         let credentials = Credentials::from_json(&std::fs::read(credentials)?)?;
-        HttpServer::bind(bind, &hub, credentials)?.serve()?;
+        HttpServer::bind_with_body_limit(bind, &hub, credentials, *max_body_bytes)?.serve()?;
         return Ok(None);
     }
     let tenant = TenantId::parse(
