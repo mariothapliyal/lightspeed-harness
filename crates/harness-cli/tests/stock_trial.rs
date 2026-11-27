@@ -258,6 +258,31 @@ fn incompatible_experiments_leave_no_evidence() {
 }
 
 #[test]
+fn refuses_a_misspelled_measured_gauge_instead_of_using_the_nominal_gauge() {
+    let h = Harness::new();
+    h.open(&spec("simulated"));
+    let before = h.verify();
+    let mut input = stock();
+    input["tool"]["settings"] = json!({"measured_guage_mm": 3.25, "measured_tolerance_mm": 1.25});
+    let path = h.file("stock.json", &input);
+    let reply = h.simulate("base", &path, false);
+    assert!(reply["summary"]
+        .as_str()
+        .unwrap()
+        .contains("unknown field `measured_guage_mm`"));
+    assert_eq!(h.verify(), before);
+
+    input["tool"]["settings"] = json!({"measured_gauge_mm": 3.25, "measured_tolerance_mm": 1.25});
+    let path = h.file("stock.json", &input);
+    h.simulate("base", &path, true);
+    let state = h.verify();
+    assert_eq!(
+        state["research"]["experiments"]["e1"]["trials"][0]["measurements"][POSSIBLE],
+        3.0
+    );
+}
+
+#[test]
 fn oversized_sweep_and_forged_truth_write_nothing() {
     let h = Harness::new();
     h.open(&spec("simulated"));

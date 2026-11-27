@@ -27,7 +27,7 @@ pub struct Cutter {
 
 /// Control point on the tool axis, measured from the physical tip toward the spindle.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum ControlPoint {
     #[default]
     Tip,
@@ -37,6 +37,7 @@ pub enum ControlPoint {
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ToolSettings {
     #[serde(default)]
     pub control_point: ControlPoint,
