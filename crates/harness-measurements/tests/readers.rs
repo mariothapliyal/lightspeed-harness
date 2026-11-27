@@ -554,6 +554,19 @@ fn json_numeric_samples_that_are_equal_are_the_same_sample() {
         "{repeated:?}"
     );
 
+    for (a, b) in [("0", "-0.0"), ("1000000000000000", "1e15"), ("-3", "-3.0")] {
+        let text = format!(
+            r#"{{"kind":"measured","metrics":[
+                {{"name":"bore","value":1,"unit":"mm","sample":{a}}},
+                {{"name":"bore","value":2,"unit":"mm","sample":{b}}}]}}"#
+        );
+        let repeated = json(&text);
+        assert!(
+            matches!(repeated, Err(ReadError::Duplicate { .. })),
+            "{a} {b}: {repeated:?}"
+        );
+    }
+
     let report = json(
         r#"{"kind":"measured","metrics":[
             {"name":"bore","value":1,"unit":"mm","sample":2.0},

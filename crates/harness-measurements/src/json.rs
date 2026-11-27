@@ -131,13 +131,12 @@ impl<'de> Visitor<'de> for NodeVisitor {
     }
 }
 
-/// A numeric sample label. Whole numbers are written without a fraction so
-/// `1` and `1.0` are the same sample.
+/// A numeric sample label. Whole numbers are written without a fraction or
+/// exponent so `1`, `1.0` and `1e0` are the same sample, as are `0` and `-0.0`.
 fn sample_label(number: &Number) -> String {
     match number.as_f64() {
-        Some(value) if number.is_f64() && value.fract() == 0.0 && value.abs() < 1e15 => {
-            format!("{value:.0}")
-        }
+        Some(value) if number.is_f64() && value == 0.0 => "0".to_string(),
+        Some(value) if number.is_f64() && value.fract() == 0.0 => format!("{value:.0}"),
         _ => number.to_string(),
     }
 }
