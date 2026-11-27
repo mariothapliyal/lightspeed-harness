@@ -4,19 +4,22 @@ use thiserror::Error;
 use crate::math::Vec3;
 
 /// A point on the meridian of a revolved shape.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProfilePoint {
     pub z_mm: f64,
     pub radius_mm: f64,
 }
 
 /// Piecewise linear meridian, with z measured from the tool tip.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ToolSegment {
     pub profile: Vec<ProfilePoint>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Cutter {
     pub segment: ToolSegment,
     pub cutting_length_mm: f64,
@@ -24,7 +27,7 @@ pub struct Cutter {
 
 /// Control point on the tool axis, measured from the physical tip toward the spindle.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum ControlPoint {
     #[default]
     Tip,
@@ -34,6 +37,7 @@ pub enum ControlPoint {
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ToolSettings {
     #[serde(default)]
     pub control_point: ControlPoint,

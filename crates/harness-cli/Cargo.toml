@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 harness-core = { path = "../harness-core" }
+harness-geometry = { path = "../harness-geometry" }
 clap = { version = "4", features = ["derive", "env"] }
 serde = "1"
 # float_roundtrip: a recorded number must read back bit for bit, or its event no longer matches its digest.

@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::event::{Event, EventKind};
-use crate::ids::{Digest, PartId};
+use crate::evidence::EvidenceContent;
+use crate::ids::{ActorId, Digest, PartId};
+use crate::requirement::{QuestionContent, RequirementContent};
 use crate::research::ResearchState;
 use crate::revision::RevisionContent;
 
@@ -39,11 +41,37 @@ pub struct ArtifactInfo {
     pub name: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequirementRecord {
+    pub content: RequirementContent,
+    /// Who confirmed it. Until then it is a claim to check, not a fact.
+    pub confirmed_by: Option<ActorId>,
+    /// The feature it applies to: stated with it, or named when confirmed.
+    pub feature: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Answer {
+    pub by: ActorId,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionRecord {
+    pub content: QuestionContent,
+    pub answer: Option<Answer>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TenantState {
     pub parts: BTreeMap<PartId, Part>,
     pub artifacts: BTreeMap<Digest, ArtifactInfo>,
     pub revisions: BTreeMap<Digest, RevisionContent>,
+    pub requirements: BTreeMap<Digest, RequirementRecord>,
+    pub questions: BTreeMap<Digest, QuestionRecord>,
+    pub evidence: BTreeMap<Digest, EvidenceContent>,
+    /// Evidence identifiers in the order they were recorded.
+    pub evidence_order: Vec<Digest>,
     /// Experiments and promoted practices of the R&D harness.
     #[serde(default)]
     pub research: ResearchState,
@@ -83,13 +111,18 @@ impl TenantState {
                         format!("names more than {MAX_REVISION_ARTIFACTS} artifacts"),
                     ));
                 }
-                for role in content.artifacts.keys() {
+                for role in content.artifacts.keys().chain(content.units.keys()) {
                     check_field_len("artifact role", role)?;
                 }
                 if let Some(material) = &content.material {
                     check_field_len("material", material)?;
                 }
             }
+            EventKind::RequirementAdded { .. }
+            | EventKind::RequirementConfirmed { .. }
+            | EventKind::QuestionRaised { .. }
+            | EventKind::QuestionAnswered { .. }
+            | EventKind::EvidenceRecorded { .. } => {}
             EventKind::Research { record } => ResearchState::check_limits(record)?,
         }
         Ok(())
@@ -128,9 +161,173 @@ impl TenantState {
             EventKind::RevisionCreated { revision, content } => {
                 self.check_revision(revision, content)?;
             }
+            EventKind::RequirementAdded {
+                requirement,
+                content,
+            } => {
+                if &content.id()? != requirement {
+                    return Err(Error::invalid(
+                        "requirement",
+                        "its identifier is not the hash of its contents",
+                    ));
+                }
+                if self.requirements.contains_key(requirement) {
+                    return Err(Error::invalid(
+                        "requirement",
+                        format!("an identical requirement {requirement} already exists"),
+                    ));
+                }
+                content.validate()?;
+                self.check_part_and_source(&content.part, content.source.artifact())?;
+            }
+            EventKind::RequirementConfirmed {
+                requirement,
+                feature,
+            } => {
+                let record = self
+                    .requirements
+                    .get(requirement)
+                    .ok_or_else(|| Error::not_found("requirement", requirement))?;
+                if record.confirmed_by.is_some() && (record.feature.is_some() || feature.is_none())
+                {
+                    return Err(Error::invalid(
+                        "requirement",
+                        format!("{requirement} is already confirmed"),
+                    ));
+                }
+                if let Some(feature) = feature {
+                    if record
+                        .feature
+                        .as_ref()
+                        .is_some_and(|stated| stated != feature)
+                    {
+                        return Err(Error::invalid(
+                            "feature",
+                            format!(
+                                "the requirement already names feature {}",
+                                record.feature.as_deref().unwrap_or_default()
+                            ),
+                        ));
+                    }
+                    if !self.part_has_feature(&record.content.part, feature) {
+                        return Err(Error::invalid(
+                            "feature",
+                            format!(
+                                "no geometry inspection of part {} found feature {feature}",
+                                record.content.part
+                            ),
+                        ));
+                    }
+                }
+            }
+            EventKind::QuestionRaised { question, content } => {
+                if &content.id()? != question {
+                    return Err(Error::invalid(
+                        "question",
+                        "its identifier is not the hash of its contents",
+                    ));
+                }
+                if self.questions.contains_key(question) {
+                    return Err(Error::invalid(
+                        "question",
+                        format!("an identical question {question} already exists"),
+                    ));
+                }
+                content.validate()?;
+                self.check_part_and_source(&content.part, content.source.artifact())?;
+            }
+            EventKind::QuestionAnswered { question, answer } => {
+                let record = self
+                    .questions
+                    .get(question)
+                    .ok_or_else(|| Error::not_found("question", question))?;
+                if record.answer.is_some() {
+                    return Err(Error::invalid(
+                        "question",
+                        format!("{question} is already answered"),
+                    ));
+                }
+                if answer.trim().is_empty() {
+                    return Err(Error::invalid("answer", "it is empty"));
+                }
+            }
+            EventKind::EvidenceRecorded { evidence, content } => {
+                if &content.id()? != evidence {
+                    return Err(Error::invalid(
+                        "evidence",
+                        "its identifier is not the hash of its contents",
+                    ));
+                }
+                // Recording identical evidence again is allowed: it makes that
+                // result the latest one again.
+                content.validate()?;
+                if !self.revisions.contains_key(&content.revision) {
+                    return Err(Error::not_found("revision", &content.revision));
+                }
+                for artifact in content.inputs.iter().chain([&content.report]) {
+                    if !self.artifacts.contains_key(artifact) {
+                        return Err(Error::not_found("artifact", artifact));
+                    }
+                }
+            }
             EventKind::Research { record } => self.research.check(record, &self.artifacts)?,
         }
         Ok(())
+    }
+
+    fn check_part_and_source(&self, part: &PartId, artifact: Option<&Digest>) -> Result<()> {
+        if !self.parts.contains_key(part) {
+            return Err(Error::not_found("part", part));
+        }
+        if let Some(artifact) = artifact {
+            if !self.artifacts.contains_key(artifact) {
+                return Err(Error::not_found("artifact", artifact));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether any geometry inspection of a revision of `part` found `feature`.
+    pub fn part_has_feature(&self, part: &PartId, feature: &str) -> bool {
+        self.evidence.values().any(|evidence| {
+            evidence.features.iter().any(|found| found == feature)
+                && self
+                    .revisions
+                    .get(&evidence.revision)
+                    .is_some_and(|revision| &revision.part == part)
+        })
+    }
+
+    /// The most recent evidence that matches `keep`.
+    pub fn latest_evidence(
+        &self,
+        keep: impl Fn(&EvidenceContent) -> bool,
+    ) -> Option<&EvidenceContent> {
+        self.evidence_order
+            .iter()
+            .rev()
+            .filter_map(|id| self.evidence.get(id))
+            .find(|content| keep(content))
+    }
+
+    /// Requirements of a part, in identifier order.
+    pub fn requirements_of<'a>(
+        &'a self,
+        part: &'a PartId,
+    ) -> impl Iterator<Item = (&'a Digest, &'a RequirementRecord)> + 'a {
+        self.requirements
+            .iter()
+            .filter(move |(_, record)| &record.content.part == part)
+    }
+
+    /// Questions about a part that nobody has answered yet.
+    pub fn open_questions<'a>(
+        &'a self,
+        part: &'a PartId,
+    ) -> impl Iterator<Item = (&'a Digest, &'a QuestionRecord)> + 'a {
+        self.questions
+            .iter()
+            .filter(move |(_, record)| &record.content.part == part && record.answer.is_none())
     }
 
     fn check_revision(&self, revision: &Digest, content: &RevisionContent) -> Result<()> {
@@ -152,6 +349,14 @@ impl TenantState {
         }
         if content.artifacts.is_empty() {
             return Err(Error::invalid("revision", "it names no artifacts"));
+        }
+        for role in content.units.keys() {
+            if !content.artifacts.contains_key(role) {
+                return Err(Error::invalid(
+                    "revision",
+                    format!("a unit is given for role {role}, which names no artifact"),
+                ));
+            }
         }
         for (role, artifact) in &content.artifacts {
             if role.trim().is_empty() {
@@ -185,7 +390,14 @@ impl TenantState {
 
     pub fn apply(&mut self, event: &Event) -> Result<()> {
         self.check(&event.body.kind)?;
-        match &event.body.kind {
+        self.apply_kind(&event.body.kind, &event.body.actor, event.body.at_ms)?;
+        self.seq = event.body.seq;
+        Ok(())
+    }
+
+    /// Applies an event that has already passed [`TenantState::check`].
+    pub fn apply_kind(&mut self, kind: &EventKind, actor: &ActorId, at_ms: u64) -> Result<()> {
+        match kind {
             EventKind::PartCreated { part, name } => {
                 self.parts.insert(
                     part.clone(),
@@ -216,9 +428,54 @@ impl TenantState {
                 }
                 self.revisions.insert(revision.clone(), content.clone());
             }
-            EventKind::Research { record } => self.research.apply(record, &event.body)?,
+            EventKind::RequirementAdded {
+                requirement,
+                content,
+            } => {
+                self.requirements.insert(
+                    requirement.clone(),
+                    RequirementRecord {
+                        content: content.clone(),
+                        confirmed_by: None,
+                        feature: content.feature.clone(),
+                    },
+                );
+            }
+            EventKind::RequirementConfirmed {
+                requirement,
+                feature,
+            } => {
+                if let Some(record) = self.requirements.get_mut(requirement) {
+                    record.confirmed_by = Some(actor.clone());
+                    if feature.is_some() {
+                        record.feature.clone_from(feature);
+                    }
+                }
+            }
+            EventKind::QuestionRaised { question, content } => {
+                self.questions.insert(
+                    question.clone(),
+                    QuestionRecord {
+                        content: content.clone(),
+                        answer: None,
+                    },
+                );
+            }
+            EventKind::QuestionAnswered { question, answer } => {
+                if let Some(record) = self.questions.get_mut(question) {
+                    record.answer = Some(Answer {
+                        by: actor.clone(),
+                        text: answer.clone(),
+                    });
+                }
+            }
+            EventKind::EvidenceRecorded { evidence, content } => {
+                self.evidence.insert(evidence.clone(), content.clone());
+                self.evidence_order.retain(|id| id != evidence);
+                self.evidence_order.push(evidence.clone());
+            }
+            EventKind::Research { record } => self.research.apply(record, actor, at_ms)?,
         }
-        self.seq = event.body.seq;
         Ok(())
     }
 }

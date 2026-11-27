@@ -6,6 +6,7 @@ use crate::math::{Vec3, UNIT_INPUT_TOLERANCE};
 /// The part frame in the table frame at rotary zero, or in the machine
 /// frame for a machine with no table rotary.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WorkOffset {
     pub origin_mm: Vec3,
     pub x_axis: Vec3,

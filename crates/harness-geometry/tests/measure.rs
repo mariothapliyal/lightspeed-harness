@@ -1,0 +1,356 @@
+//! The fixed test parts, measured against hand maths and against a second
+//! method (OCCT's own STL export of the same model, read by the mesh code).
+//!
+//! The fixtures were written by scripts/make_geometry_fixtures.py.
+
+#![allow(clippy::unwrap_used, clippy::panic)]
+
+use std::f64::consts::PI;
+
+use harness_core::geometry::{FeatureKind, GeometryInput, GeometryReport, GeometryWorker};
+use harness_core::LengthUnit;
+use harness_geometry::LocalGeometryWorker;
+
+struct Expected {
+    name: &'static str,
+    volume: f64,
+    area: f64,
+    min: [f64; 3],
+    max: [f64; 3],
+    /// (kind, diameter, length, through)
+    features: &'static [(FeatureKind, f64, f64, Option<bool>)],
+}
+
+fn parts() -> Vec<Expected> {
+    vec![
+        Expected {
+            name: "block",
+            volume: 40.0 * 30.0 * 20.0,
+            area: 2.0 * (40.0 * 30.0 + 40.0 * 20.0 + 30.0 * 20.0),
+            min: [-20.0, -15.0, -10.0],
+            max: [20.0, 15.0, 10.0],
+            features: &[],
+        },
+        Expected {
+            name: "plate_with_hole",
+            volume: 100.0 * 60.0 * 10.0 - PI * 10.0 * 10.0 * 10.0,
+            // The hole removes two discs of 100 pi and adds a wall of 2 pi 10 x 10.
+            area: 2.0 * (100.0 * 60.0 + 100.0 * 10.0 + 60.0 * 10.0),
+            min: [-50.0, -30.0, -5.0],
+            max: [50.0, 30.0, 5.0],
+            features: &[(FeatureKind::Hole, 20.0, 10.0, Some(true))],
+        },
+        Expected {
+            name: "cylinder",
+            volume: PI * 15.0 * 15.0 * 50.0,
+            area: 2.0 * PI * 15.0 * 15.0 + 2.0 * PI * 15.0 * 50.0,
+            min: [-15.0, -15.0, 0.0],
+            max: [15.0, 15.0, 50.0],
+            features: &[(FeatureKind::Boss, 30.0, 50.0, None)],
+        },
+        Expected {
+            name: "l_bracket",
+            // Profile 60 x 8 plus 8 x 42, 25 deep; perimeter 220.
+            volume: (60.0 * 8.0 + 8.0 * 42.0) * 25.0,
+            area: 2.0 * (60.0 * 8.0 + 8.0 * 42.0) + 220.0 * 25.0,
+            min: [0.0, 0.0, 0.0],
+            max: [60.0, 25.0, 50.0],
+            features: &[],
+        },
+        Expected {
+            name: "blind_hole",
+            volume: 50.0 * 50.0 * 30.0 - PI * 5.0 * 5.0 * 15.0,
+            // The floor replaces the disc taken from the top; the wall is 2 pi 5 x 15.
+            area: 2.0 * 50.0 * 50.0 + 4.0 * 50.0 * 30.0 + 2.0 * PI * 5.0 * 15.0,
+            min: [-25.0, -25.0, -15.0],
+            max: [25.0, 25.0, 15.0],
+            features: &[(FeatureKind::Hole, 10.0, 15.0, Some(false))],
+        },
+        Expected {
+            name: "two_blind_holes",
+            // Two holes on one axis, drilled 10 deep from each face.
+            volume: 50.0 * 50.0 * 30.0 - 2.0 * PI * 5.0 * 5.0 * 10.0,
+            area: 2.0 * 50.0 * 50.0 + 4.0 * 50.0 * 30.0 + 2.0 * (2.0 * PI * 5.0 * 10.0),
+            min: [-25.0, -25.0, -15.0],
+            max: [25.0, 25.0, 15.0],
+            features: &[
+                (FeatureKind::Hole, 10.0, 10.0, Some(false)),
+                (FeatureKind::Hole, 10.0, 10.0, Some(false)),
+            ],
+        },
+    ]
+}
+
+fn fixture(name: &str) -> Vec<u8> {
+    let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
+    std::fs::read(&path).unwrap_or_else(|error| panic!("{path}: {error}"))
+}
+
+fn inspect(name: &str, media_type: &str, unit: Option<LengthUnit>) -> GeometryReport {
+    LocalGeometryWorker
+        .inspect(&GeometryInput {
+            media_type,
+            bytes: &fixture(name),
+            declared_unit: unit,
+        })
+        .unwrap()
+}
+
+fn close(a: f64, b: f64, relative: f64) -> bool {
+    (a - b).abs() <= relative * a.abs().max(b.abs()).max(1.0)
+}
+
+#[test]
+fn exact_measurements_match_hand_maths() {
+    for part in parts() {
+        let report = inspect(&format!("{}.step", part.name), "model/step", None);
+        assert!(report.valid, "{}: {:?}", part.name, report.findings);
+        assert!(
+            report.findings.is_empty(),
+            "{}: {:?}",
+            part.name,
+            report.findings
+        );
+        assert_eq!(report.source_unit, LengthUnit::Millimetre);
+        let m = report.measurements.unwrap();
+        assert!(
+            close(m.volume_mm3, part.volume, 1e-9),
+            "{} volume {} vs {}",
+            part.name,
+            m.volume_mm3,
+            part.volume
+        );
+        assert!(
+            close(m.area_mm2, part.area, 1e-9),
+            "{} area {} vs {}",
+            part.name,
+            m.area_mm2,
+            part.area
+        );
+        for axis in 0..3 {
+            assert!(
+                close(m.bbox_min_mm[axis], part.min[axis], 1e-9),
+                "{} min {:?}",
+                part.name,
+                m.bbox_min_mm
+            );
+            assert!(
+                close(m.bbox_max_mm[axis], part.max[axis], 1e-9),
+                "{} max {:?}",
+                part.name,
+                m.bbox_max_mm
+            );
+        }
+        assert_eq!(
+            report.features.len(),
+            part.features.len(),
+            "{}: {:?}",
+            part.name,
+            report.features
+        );
+        for (feature, (kind, diameter, length, through)) in
+            report.features.iter().zip(part.features)
+        {
+            assert_eq!(feature.kind, *kind, "{}", part.name);
+            assert!(close(feature.diameter_mm, *diameter, 1e-9), "{}", part.name);
+            assert!(close(feature.length_mm, *length, 1e-9), "{}", part.name);
+            assert_eq!(feature.through, *through, "{}", part.name);
+        }
+    }
+}
+
+#[test]
+fn mesh_measurements_agree_with_hand_maths_and_the_exact_method() {
+    for part in parts() {
+        let mesh = inspect(
+            &format!("{}.stl", part.name),
+            "model/stl",
+            Some(LengthUnit::Millimetre),
+        );
+        assert!(mesh.valid, "{}: {:?}", part.name, mesh.findings);
+        let m = mesh.measurements.unwrap();
+        // The mesh is a chordal approximation, so it agrees to a tolerance.
+        assert!(
+            close(m.volume_mm3, part.volume, 1e-3),
+            "{} mesh volume {} vs {}",
+            part.name,
+            m.volume_mm3,
+            part.volume
+        );
+        assert!(
+            close(m.area_mm2, part.area, 1e-3),
+            "{} mesh area {} vs {}",
+            part.name,
+            m.area_mm2,
+            part.area
+        );
+        let exact = inspect(&format!("{}.step", part.name), "model/step", None)
+            .measurements
+            .unwrap();
+        assert_eq!(
+            exact.compare(&m, 0.005, 0.05),
+            Vec::<String>::new(),
+            "{}",
+            part.name
+        );
+    }
+}
+
+#[test]
+fn feature_identifiers_are_stable_and_distinct() {
+    let first = inspect("plate_with_hole.step", "model/step", None).features;
+    let again = inspect("plate_with_hole.step", "model/step", None).features;
+    assert_eq!(first[0].id, again[0].id);
+    assert!(first[0].id.starts_with("hole-"));
+    let other = inspect("blind_hole.step", "model/step", None).features;
+    assert_ne!(first[0].id, other[0].id);
+    let coaxial = inspect("two_blind_holes.step", "model/step", None).features;
+    assert_ne!(coaxial[0].id, coaxial[1].id);
+}
+
+#[test]
+fn units_are_explicit_at_the_boundary() {
+    let step = fixture("block.step");
+    // A STEP file in mm read as if it were inches is refused, not rescaled.
+    let refused = LocalGeometryWorker.inspect(&GeometryInput {
+        media_type: "model/step",
+        bytes: &step,
+        declared_unit: Some(LengthUnit::Inch),
+    });
+    assert!(refused.is_err());
+    // An STL has no unit of its own and is refused without one.
+    let refused = LocalGeometryWorker.inspect(&GeometryInput {
+        media_type: "model/stl",
+        bytes: &fixture("block.stl"),
+        declared_unit: None,
+    });
+    assert!(refused.is_err());
+    // The same STL declared in inches measures 25.4 cubed times larger.
+    let inches = inspect("block.stl", "model/stl", Some(LengthUnit::Inch))
+        .measurements
+        .unwrap();
+    assert!(close(inches.volume_mm3, 24000.0 * 25.4f64.powi(3), 1e-6));
+    // A STEP file whose unit is inches is scaled to millimetres.
+    // As exporters write it: the inch is defined as 25.4 of an SI millimetre.
+    let text = String::from_utf8(step)
+        .unwrap()
+        .replace(
+            "( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) )",
+            "( CONVERSION_BASED_UNIT('INCH',#900) LENGTH_UNIT() NAMED_UNIT(*) )",
+        )
+        .replacen(
+            "ENDSEC;\nEND-ISO",
+            "#900=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#901);\n#901=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\nENDSEC;\nEND-ISO",
+            1,
+        );
+    assert!(text.contains("#901="));
+    let report = LocalGeometryWorker
+        .inspect(&GeometryInput {
+            media_type: "model/step",
+            bytes: text.as_bytes(),
+            declared_unit: Some(LengthUnit::Inch),
+        })
+        .unwrap();
+    assert_eq!(report.source_unit, LengthUnit::Inch);
+    assert!(close(
+        report.measurements.unwrap().volume_mm3,
+        24000.0 * 25.4f64.powi(3),
+        1e-9
+    ));
+    // A second context that assigns the millimetre basis itself makes the
+    // file mixed-unit, which is refused rather than scaled as inches.
+    let mixed = text.replacen(
+        "ENDSEC;\nEND-ISO",
+        "#902=( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#901)) REPRESENTATION_CONTEXT('','') );\nENDSEC;\nEND-ISO",
+        1,
+    );
+    let simple = text.replacen(
+        "ENDSEC;\nEND-ISO",
+        "#902=GLOBAL_UNIT_ASSIGNED_CONTEXT('','',(#901));\nENDSEC;\nEND-ISO",
+        1,
+    );
+    for mixed in [mixed, simple] {
+        assert!(LocalGeometryWorker
+            .inspect(&GeometryInput {
+                media_type: "model/step",
+                bytes: mixed.as_bytes(),
+                declared_unit: Some(LengthUnit::Inch),
+            })
+            .is_err());
+    }
+    // A STEP file that does not state its unit is refused.
+    let text = String::from_utf8(fixture("block.step")).unwrap().replace(
+        "( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) )",
+        "NAMED_UNIT2()",
+    );
+    assert!(LocalGeometryWorker
+        .inspect(&GeometryInput {
+            media_type: "model/step",
+            bytes: text.as_bytes(),
+            declared_unit: None
+        })
+        .is_err());
+}
+
+#[test]
+fn a_shell_with_a_missing_face_is_invalid() {
+    let text = String::from_utf8(fixture("block.step")).unwrap();
+    // Drop the last face from the closed shell.
+    let start = text.find("CLOSED_SHELL('',(").unwrap();
+    let end = start + text[start..].find("));").unwrap();
+    let faces = &text[start..end];
+    let cut = faces.rfind(",#").unwrap();
+    let damaged = format!("{}{}", &text[..start + cut], &text[end..]);
+    let report = LocalGeometryWorker
+        .inspect(&GeometryInput {
+            media_type: "model/step",
+            bytes: damaged.as_bytes(),
+            declared_unit: None,
+        })
+        .unwrap();
+    assert!(!report.valid);
+    assert!(
+        report.findings.iter().any(|f| f.contains("not closed")),
+        "{:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn a_body_that_is_not_read_is_refused_not_left_out() {
+    let text = String::from_utf8(fixture("block.step")).unwrap().replacen(
+        "ENDSEC;\nEND-ISO",
+        "#990=BREP_WITH_VOIDS('',#991,());\nENDSEC;\nEND-ISO",
+        1,
+    );
+    let refused = LocalGeometryWorker.inspect(&GeometryInput {
+        media_type: "model/step",
+        bytes: text.as_bytes(),
+        declared_unit: None,
+    });
+    assert!(refused.is_err());
+}
+
+#[test]
+fn renders_are_svg_drawings() {
+    for (name, media_type, unit) in [
+        ("plate_with_hole.step", "model/step", None),
+        (
+            "plate_with_hole.stl",
+            "model/stl",
+            Some(LengthUnit::Millimetre),
+        ),
+    ] {
+        let svg = LocalGeometryWorker
+            .render(&GeometryInput {
+                media_type,
+                bytes: &fixture(name),
+                declared_unit: unit,
+            })
+            .unwrap();
+        let text = String::from_utf8(svg).unwrap();
+        assert!(text.starts_with("<svg"));
+        assert!(text.contains("<polyline"));
+        assert!(text.contains("Isometric"));
+    }
+}
