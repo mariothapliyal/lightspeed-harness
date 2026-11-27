@@ -247,3 +247,99 @@ fn verify_detects_a_damaged_artifact_and_an_edited_log() {
     assert!(!result.ok);
     assert!(result.recovery_hint.unwrap().contains("do not retry"));
 }
+
+#[test]
+fn verify_detects_deleted_log_and_deleted_head() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context("acme");
+    let hub_instance = hub(dir.path());
+    assert!(create_part(&hub_instance, &ctx, "bracket").ok);
+
+    let log_path = dir.path().join("acme/events.jsonl");
+    let head_path = dir.path().join("acme/events.head");
+    let saved_log = fs::read(&log_path).unwrap();
+
+    fs::remove_file(&log_path).unwrap();
+    assert!(hub(dir.path()).verify(&ctx.tenant).is_err());
+
+    fs::write(&log_path, saved_log).unwrap();
+    fs::remove_file(&head_path).unwrap();
+    assert!(hub(dir.path()).verify(&ctx.tenant).is_err());
+}
+
+#[test]
+fn oversized_metadata_fields_and_artifact_counts_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub_instance = hub(dir.path());
+    let ctx = context("acme");
+    assert!(create_part(&hub_instance, &ctx, "bracket").ok);
+    let geometry = add(&hub_instance, &ctx, b"step");
+    let before = hub_instance.state(&ctx.tenant).unwrap();
+
+    let long = "x".repeat(harness_core::state::MAX_FIELD_LEN + 1);
+    let mut too_many = BTreeMap::new();
+    for i in 0..=harness_core::state::MAX_REVISION_ARTIFACTS {
+        too_many.insert(format!("role-{i}"), geometry.clone());
+    }
+
+    let refusals = [
+        hub_instance.execute(
+            &ctx,
+            Command::CreatePart {
+                part: part("second"),
+                name: long.clone(),
+            },
+        ),
+        hub_instance.execute(
+            &ctx,
+            Command::AddArtifact {
+                bytes: b"other".to_vec(),
+                media_type: long.clone(),
+                name: None,
+            },
+        ),
+        hub_instance.execute(
+            &ctx,
+            Command::AddArtifact {
+                bytes: b"other".to_vec(),
+                media_type: "model/step".into(),
+                name: Some(long.clone()),
+            },
+        ),
+        hub_instance.execute(
+            &ctx,
+            Command::CreateRevision {
+                part: part("bracket"),
+                parent: None,
+                artifacts: BTreeMap::from([(long.clone(), geometry.clone())]),
+                material: None,
+                quantity: None,
+            },
+        ),
+        hub_instance.execute(
+            &ctx,
+            Command::CreateRevision {
+                part: part("bracket"),
+                parent: None,
+                artifacts: BTreeMap::from([("geometry".to_owned(), geometry)]),
+                material: Some(long),
+                quantity: None,
+            },
+        ),
+        hub_instance.execute(
+            &ctx,
+            Command::CreateRevision {
+                part: part("bracket"),
+                parent: None,
+                artifacts: too_many,
+                material: None,
+                quantity: None,
+            },
+        ),
+    ];
+
+    for result in &refusals {
+        assert!(!result.ok, "{}", result.summary);
+    }
+    assert_eq!(hub_instance.state(&ctx.tenant).unwrap(), before);
+}

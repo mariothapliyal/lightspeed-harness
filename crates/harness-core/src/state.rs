@@ -9,6 +9,21 @@ use crate::event::{Event, EventKind};
 use crate::ids::{Digest, PartId};
 use crate::revision::RevisionContent;
 
+/// Maximum byte length for free-form text metadata fields (part name, media type, material, etc.).
+pub const MAX_FIELD_LEN: usize = 256;
+/// Maximum number of artifact entries attached to a single revision.
+pub const MAX_REVISION_ARTIFACTS: usize = 64;
+
+fn check_field_len(what: &'static str, value: &str) -> Result<()> {
+    if value.len() > MAX_FIELD_LEN {
+        return Err(Error::invalid(
+            what,
+            format!("exceeds maximum length of {MAX_FIELD_LEN} bytes"),
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Part {
     pub name: String,
@@ -49,6 +64,7 @@ impl TenantState {
                 if name.trim().is_empty() {
                     return Err(Error::invalid("part name", "it is empty"));
                 }
+                check_field_len("part name", name)?;
                 if self.parts.contains_key(part) {
                     return Err(Error::invalid(
                         "part id",
@@ -59,10 +75,15 @@ impl TenantState {
             EventKind::ArtifactAdded {
                 artifact,
                 media_type,
+                name,
                 ..
             } => {
                 if media_type.trim().is_empty() {
                     return Err(Error::invalid("media type", "it is empty"));
+                }
+                check_field_len("media type", media_type)?;
+                if let Some(name) = name {
+                    check_field_len("artifact name", name)?;
                 }
                 if self.artifacts.contains_key(artifact) {
                     return Err(Error::invalid(
@@ -98,10 +119,17 @@ impl TenantState {
         if content.artifacts.is_empty() {
             return Err(Error::invalid("revision", "it names no artifacts"));
         }
+        if content.artifacts.len() > MAX_REVISION_ARTIFACTS {
+            return Err(Error::invalid(
+                "revision",
+                format!("names more than {MAX_REVISION_ARTIFACTS} artifacts"),
+            ));
+        }
         for (role, artifact) in &content.artifacts {
             if role.trim().is_empty() {
                 return Err(Error::invalid("revision", "an artifact role is empty"));
             }
+            check_field_len("artifact role", role)?;
             if !self.artifacts.contains_key(artifact) {
                 return Err(Error::not_found("artifact", artifact));
             }
@@ -113,6 +141,7 @@ impl TenantState {
             if material.trim().is_empty() {
                 return Err(Error::invalid("material", "it is empty"));
             }
+            check_field_len("material", material)?;
         }
         match (&content.parent, part.revisions.is_empty()) {
             (None, true) => Ok(()),
