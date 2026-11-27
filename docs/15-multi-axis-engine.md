@@ -1,0 +1,103 @@
+---
+title: "Harness: multi-axis machining engine"
+status: Current
+last_updated_utc: "2026-11-27"
+---
+
+# Multi-axis machining engine
+
+The harness includes its own machining engine covering 3-axis, 4-axis, 3+2 (positional 5-axis) and full simultaneous 5-axis. This is in scope from the start, by Mario's decision. It is built in-house.
+
+This page is a design. None of it is built, and none of it has been checked against a real controller.
+
+## Why build it
+
+| Finding from the code review | Consequence |
+|---|---|
+| camlib has the best verification design reviewed, and covers 3-axis milling, turning and laser only. Its own rules forbid partial rotary work. | It cannot be the engine. It is the model for how to verify. |
+| FreeCAD CAM has some rotary support, tied to the FreeCAD document, with no independent verification. | Useful as a comparator only. |
+| OpenCAMLib gives cutter-location primitives for 3-axis. | Useful as a comparator only. |
+| No reviewed open code plans or verifies simultaneous 5-axis. | There is nothing to adopt. |
+| Commercial 5-axis engines exist. | They would put the core of the product outside our control and are hard for agents to drive. |
+
+Adding rotary axes to a 3-axis design later means replacing its stock model, collision checks, post and decoder. So the engine is designed for five axes from the first line, and 3-axis is the simplest case of it.
+
+## Axis modes
+
+| Mode | Meaning | What it needs beyond 3-axis |
+|---|---|---|
+| 3-axis | Tool axis fixed along Z | Baseline |
+| 4-axis indexed | One rotary axis moves between cuts, locked while cutting | Kinematic model, work-offset transform per index |
+| 4-axis continuous | Rotary axis moves while cutting | Feed handling for rotary moves, wrapped toolpaths |
+| 3+2 | Two rotary axes position the tool, then 3-axis cutting in a tilted plane | Tilted work plane, reach and collision checks at each orientation |
+| 5-axis simultaneous | All five axes move while cutting | Tool-axis control, tool-centre-point handling, singularity handling, full swept collision checks |
+
+All five modes run through the same pipeline in [CAM and verification](06-cam-and-verification.md): declare, compile, plan, simulate, verify, post, decode, re-verify, export.
+
+## Engine parts
+
+| Part | Responsibility |
+|---|---|
+| **Kinematic model** | A declared chain of linear and rotary axes per machine: table-table, head-table or head-head, axis directions, pivot offsets, travel limits, rotary limits. Forward and inverse solutions. No built-in machine. |
+| **Tool model** | Cutter, shank, holder and spindle nose as exact revolved shapes with gauge length. All of it is checked for collision, not only the cutter. |
+| **Stock model** | Material that is certainly present and possibly present, updated for a tool at any orientation. A height map is not enough once the tool tilts; the model must hold undercuts. |
+| **Access analysis** | For each face or feature: from which directions a given tool can reach it without collision. This drives setup count and 3+2 orientations. |
+| **Planner** | Toolpath strategies per mode. Outputs tool-tip position and tool-axis direction in part coordinates, independent of any machine. |
+| **Tool-axis control** | How the axis direction is chosen: fixed, normal to surface, lead and tilt, towards a point or line, or interpolated between set directions. Smoothed so rotary axes do not reverse sharply. |
+| **Machine solver** | Turns tip and axis into axis positions for one declared machine. Chooses between the two inverse solutions, handles rotary wind-up and limits, and detects singular positions. |
+| **Motion simulator** | Moves the declared machine model through every block, including rotary motion between points. |
+| **Verifier** | Collision of cutter, holder and head against stock, part, fixtures and machine; gouge and leftover checks against the target; travel and rotary limits; feed and axis-speed limits. |
+| **Post** | Writes the program for a declared controller dialect. |
+| **Decoder** | Separate code that reads the posted program back into machine motion, for comparison with the plan. |
+
+## Hazards specific to rotary axes
+
+Each of these is a known way multi-axis machining goes wrong. Each needs an explicit check that blocks export.
+
+| Hazard | What goes wrong | Check |
+|---|---|---|
+| Motion between points | With rotary axes moving, the tool tip does not travel in a straight line between two programmed points unless the controller compensates. | Simulate the real interpolated path per controller mode; bound the deviation; split moves until within tolerance. |
+| Singular positions | Near the pole of a rotary axis, a small change in tool direction needs a very large rotary move. | Detect and report; re-plan the tool axis or refuse. |
+| Solution flips | The inverse solution switches branch mid-cut and an axis swings through a large angle. | Track the branch along the path; any flip while in the cut is a finding. |
+| Rotary limits and wind-up | An axis reaches its limit and must unwind. | Plan retract, unwind and re-engage as explicit, verified moves. |
+| Pivot and offset errors | A wrong pivot distance or tool length shifts every tilted cut. | Kinematic values come from the declared, qualified machine profile only; measured on the machine during qualification. |
+| Tool-centre-point mode | Whether the controller or the post compensates for rotation changes what the same program does. | Declared per controller; the decoder models the same mode; a mismatch is a refusal. |
+| Tilted work plane | 3+2 depends on the controller's plane-rotation convention and rotation order. | Declared per controller; proven during qualification by cutting and measuring a test part. |
+| Feed on rotary moves | Feed in mm per minute is not meaningful when rotary axes dominate a move. | Use the feed mode the controller declares; check resulting axis speeds against limits. |
+| Holder and head collisions | The cutter clears while the holder or spindle does not. | Full tool assembly and machine bodies in every check. |
+| Fixture reach | The table tilts the fixture into the spindle or the enclosure. | Fixtures and machine bodies are part of the collision model. |
+
+Controller behaviour for each of these must come from the controller's own documentation, not from assumption. What the ToolDance X1 controller supports is unknown and is listed in [Open questions](14-open-questions.md).
+
+## Verification for five axes
+
+The rule from [CAM and verification](06-cam-and-verification.md) stands: the checker does not trust what it checks. For multi-axis this means:
+
+1. The planner works in part coordinates. The verifier works in machine coordinates, from the solved axis positions.
+2. The decoder is separate code from the post, and reconstructs tip and axis from the program using the declared kinematics.
+3. The decoded motion is replayed through the same stock and collision checks as the plan.
+4. A second, simpler stock method cross-checks the main one on a fixed set of jobs.
+5. Uncertain results block export, exactly as failures do.
+
+## Build order
+
+Each step ends with a proof, and nothing later starts without it.
+
+| Step | Build | Proof |
+|---|---|---|
+| 1 | Kinematic model, tool model, machine solver | Forward then inverse returns the starting pose across the whole travel, for all three machine layouts |
+| 2 | Stock model that holds undercuts, with certain and possible material | Matches hand-calculated volumes; agrees with a second method |
+| 3 | Collision and limit verifier for a tool at any orientation | A fixed set of known-bad moves is all caught; known-good moves pass |
+| 4 | 3-axis strategies, post and decoder | Results agree with camlib on shared test jobs |
+| 5 | Access analysis and 4-axis indexed | Setup orientations for test parts match hand analysis |
+| 6 | 3+2 | A test part cut on five faces in one setup, measured |
+| 7 | 4-axis continuous | A wrapped feature cut and measured |
+| 8 | 5-axis simultaneous: tool-axis control, singularity handling, tool-centre-point | A standard 5-axis test piece cut and measured |
+
+Steps 6 to 8 need a real machine and are subject to the qualification steps in [CAM and verification](06-cam-and-verification.md) and the release rules in [Safety and release](09-safety-and-release.md).
+
+## What is not known yet
+
+- The ToolDance X1's controller, its 5-axis kit layout, pivot values, and whether it supports tool-centre-point control or tilted work planes.
+- Which stock representation gives enough accuracy at acceptable speed. This needs a measured comparison.
+- How long each step takes. No estimate is given here.

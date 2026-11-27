@@ -1,0 +1,73 @@
+---
+title: "Harness: roadmap"
+status: Current
+last_updated_utc: "2026-11-27"
+---
+
+# Roadmap
+
+Phases are ordered by dependency and each ends with a proof, not a date. Durations depend on who is building and are not estimated here.
+
+The harness is a standalone product in its own repository.
+
+Its place in Lightspeed OS is fixed: **the harness runs first, the job is costed from the harness's output, and then everything is scheduled.** Job costing and scheduling consume the harness's verified plan (operations, setups, tools, stock and cycle times) through contracts.
+
+## Phases
+
+| Phase | Build | Exit proof |
+|---|---|---|
+| **0. Foundations** | Artifact store, revision graph, event log, command router with the standard result shape, tenant field on every record | A file goes in, gets a hash and revision, and every action on it is replayable from the log |
+| **1. Understand a part** | Geometry worker (validity, measure, features), render tool, requirement records, intake reader, stand-in model tests | Fixed set of parts measured correctly against hand maths and a second method |
+| **2. Advise and quote** | DFM checks against declared machine profiles, options with cost effect, quote bound to revision hash, customer MCP and API extended | A scripted outside agent submits a part, gets findings, tries a change and receives a quote that changes correctly |
+| **3. Edit** | Typed edit commands, scripted CAD in a sandbox, predict-then-measure, checkpoints, subagents | Agent task suite passing on two different models |
+| **4. Plan and verify** | Job manifest, our machining engine with five-axis foundations from the start (kinematics, stock model, verifier) and 3-axis strategies, post and independent decode, export gate | Frozen jobs produce the expected findings; a bad job is refused; no program exports without evidence |
+| **5. First machine** | Machine profile and post for one mill, adapter (file drop first), qualification steps, setup confirmation, run records | A standard test part cut, measured and linked to its manifest |
+| **6. Multi-axis** | Access analysis, 4-axis indexed, 3+2, 4-axis continuous, simultaneous 5-axis, in the order set out in [Multi-axis machining engine](15-multi-axis-engine.md) | Test parts cut and measured in each mode |
+| **7. Close the loop** | Inspection records, measured data back into limits and cutting data, quote-versus-actual | Yield and quote accuracy reported from real jobs |
+| **8. Customer ordering** | Identity, mandates, order confirmation, status, hand-over to a person | An outside agent places and tracks a real order end to end |
+| **9. Widen** | Second machine type, turning, further adapters, autonomy levels above A1 | The fixed suite passes on a second machine profile |
+
+Evaluation, security controls and the ratchet run through every phase.
+
+## Build, adopt or learn
+
+| Area | Decision | Reason |
+|---|---|---|
+| Hub, command contracts, policy, release gate | **Build** | This is the product and the safety boundary |
+| Data model, evidence ledger | **Build** | The long-term asset |
+| Customer agent surface | **Build** | The pattern is proven in the quoting engine's portal |
+| MHS contract, conformance suite and adapters | **Build** | Native by Mario's rule; the quoting engine's layer proves the permission ladder |
+| DFM rules and machine profiles | **Build** | Our shop knowledge |
+| Skills | **Build**, hand-written | Our shop practice |
+| Evaluation suite | **Build**, plus CADGenBench as an outside check | No public benchmark covers machining |
+| Geometry kernel | **Adopt** OCCT through CadQuery or build123d, behind a worker | Mature; replaceable boundary |
+| Machining engine: 3-axis, 4-axis, 3+2 and 5-axis | **Build** | Mario's decision; no reviewed open code covers 4 or 5-axis |
+| camlib | **Learn**, and use as a 3-axis comparator | Best verification design found; MIT |
+| Model runtime | **Adopt** providers and local runtimes behind slots | Swappable by rule |
+| Protocols | **Adopt** MCP, STEP AP242, MTConnect, OPC UA | Open standards at the edges |
+| Backplane, SolidCraft, Draftwright, FreeCAD CAM | **Learn** | Patterns, comparators; licence or maturity limits |
+| Closed products in the landscape | **Watch** | No verifiable detail |
+
+## Engineering practice
+
+Taken from the reviewed projects:
+
+- Every change starts from a written issue with acceptance criteria.
+- Tests come with the change and fail without it. No test is weakened to pass.
+- Each rule is paired with the command that checks it.
+- Main branch is protected; changes land through pull requests with green checks.
+- Tests use stand-in models; real model turns need a person's go.
+- Pin every dependency, engine and skill by version or commit.
+- Each release states what is proven and what is not.
+
+## Main risks
+
+| Risk | Response |
+|---|---|
+| Building a multi-axis engine is a large, hard piece of work | Fixed build order where each step ends in a proof; five-axis foundations first; comparators at every step |
+| Multi-axis errors are costly on a real machine | Hazard checks that block export; qualification by cutting and measuring; people at the machine |
+| OCCT feature identity is weak | Our own identifiers and "reference changed" findings; consider a second kernel |
+| Scope is large for a small team | Each phase ends in a demonstrable proof and is useful on its own |
+| Models change quickly | Slots, evaluation sets and a second model kept passing |
+| Safety incident | Gates in code, people at the machine, autonomy earned by evidence |
+| Licence mistake | Licence check in CI; legal review before shipping any LGPL, GPL or AGPL component |

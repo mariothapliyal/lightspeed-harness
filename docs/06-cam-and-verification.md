@@ -1,0 +1,74 @@
+---
+title: "Harness: CAM and verification"
+status: Current
+last_updated_utc: "2026-11-27"
+---
+
+# CAM and verification
+
+This is where a mistake costs a cutter, a spindle or an injury. The pipeline follows camlib's design because it is the only code in the archive built around that fact. It applies to every axis mode, from 3-axis to simultaneous 5-axis.
+
+## Pipeline
+
+| Stage | Output | Gate |
+|---|---|---|
+| 1. Declare | Job manifest: revision, machine profile, stock, fixtures, tool assemblies, operations, feeds and speeds | Every value present. No defaults. |
+| 2. Compile | Canonical manifest and its digest | Deterministic: same inputs, same digest |
+| 3. Plan | Toolpaths per operation | Planner refuses what it cannot do exactly |
+| 4. Simulate | Stock state after every move | Each move checked as it is produced |
+| 5. Verify | Findings: collisions, gouges, limits, leftover material, target comparison | No unaccepted finding |
+| 6. Post | Machine program for a declared controller dialect | Only words the controller needs |
+| 7. Decode | Motion recovered from the posted text by independent code | Matches the plan within stated tolerance |
+| 8. Re-verify | The decoded motion replayed through stock checks | Same result as stage 5 |
+| 9. Export | Program plus setup sheet plus evidence bundle | Refused unless stages 1 to 8 passed for these hashes |
+
+## Rules
+
+1. **No assumed machine, tool or cutting data.** If the manifest lacks a tool length or a feed, the job does not compile.
+2. **Refuse rather than approximate.** No check is relaxed to get a pass.
+3. **The post is not trusted.** The decoder is separate code.
+4. **Uncertainty is carried.** Stock is held as "certainly present" and "possibly present". A check that cannot decide returns "uncertain", which blocks export like a failure.
+5. **Display is not proof.** An animation or a rendering never counts as verification.
+6. **Acceptances are explicit.** A person may accept a specific finding; the acceptance is recorded with their name and the hash it applies to.
+
+## What verification can and cannot prove
+
+| Can prove (within stated tolerance) | Cannot prove |
+|---|---|
+| The planned moves do not hit declared fixtures or protected surfaces | That the real fixture is where the manifest says |
+| The planned moves stay inside declared machine limits | That real work offsets and tool lengths match |
+| The stock ends close to the target | That the real stock matches the declared stock |
+| The posted program matches the plan | How a real controller handles rapids, look-ahead or modal state it was not modelled for |
+
+The right-hand column is closed by the device layer and by physical steps: probing, tool measurement, setup confirmation and a first-article inspection. See [Safety and release](09-safety-and-release.md).
+
+Stated tolerance has a floor set by program decimal places, mesh error and stock cell size. The evidence bundle reports that floor.
+
+## Engine
+
+The harness builds its own machining engine, covering 3-axis, 4-axis, 3+2 and simultaneous 5-axis. See [Multi-axis machining engine](15-multi-axis-engine.md).
+
+| Option | Licence | Role |
+|---|---|---|
+| Our own engine | Ours | **The engine.** Designed for five axes from the start; 3-axis is its simplest case. |
+| camlib | MIT | The model for verification design, and an independent comparator for 3-axis results. 513 tests pass here. Experimental, unproven on machines, no 4 or 5-axis. |
+| FreeCAD CAM | LGPL | Offline comparator. Many operations and about 45 post scripts; no independent verification. |
+| OpenCAMLib | LGPL-2.1 | Offline comparator for cutter-location results. |
+| Commercial CAM | Paid | Not used as the engine. May serve as an outside comparison during qualification. |
+
+No reviewed open code plans or verifies 4-axis or 5-axis work, so there is nothing to adopt for it.
+
+## Qualifying a machine and post
+
+A machine profile and its post are untrusted until they pass, in order:
+
+1. Decoder agreement on a fixed set of test programs.
+2. A dry run in air with a person at the machine.
+3. Cutting a standard test part in soft material.
+4. Measuring that part and recording the result against the profile.
+
+Each step produces evidence stored against the profile version. A changed profile or post goes back to step 1.
+
+## Feeds, speeds and tool life
+
+Cutting data is declared per tool, material and machine, with its source: maker's data, our own trial, or inferred. Measured results from MHS (spindle load, cycle time, tool wear) and inspection update the data through a reviewed process, not automatically. The quoting engine's learning modules already separate real from simulated evidence; the harness keeps that separation.
