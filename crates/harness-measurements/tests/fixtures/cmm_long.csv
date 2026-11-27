@@ -1,0 +1,8 @@
+# CMM report, bracket rev C, part 3
+# kind: measured
+metric,value,unit,note
+bore_diameter,12.007,mm,"nominal 12, H7"
+surface_roughness_ra,0.8,µm,
+flatness,0.012,mm,"datum A, ""as clamped"""
+cycle_time,4.5,min,
+
