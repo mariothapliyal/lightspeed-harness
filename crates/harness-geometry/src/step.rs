@@ -55,15 +55,18 @@ pub fn parse(bytes: &[u8]) -> Result<Entities> {
     if !text.trim_start().starts_with("ISO-10303-21;") {
         return Err(invalid("it does not start with ISO-10303-21;"));
     }
-    if !text.trim_end().ends_with("END-ISO-10303-21;") {
+    let data_at = text
+        .find("DATA;")
+        .ok_or_else(|| invalid("it has no DATA section"))?;
+    if text
+        .rfind("END-ISO-10303-21;")
+        .is_none_or(|end| end < data_at)
+    {
         return Err(invalid(
-            "it does not end with END-ISO-10303-21;, so it may be cut short",
+            "it has no END-ISO-10303-21; after its data, so it may be cut short",
         ));
     }
-    let data = text
-        .find("DATA;")
-        .map(|index| &text[index + 5..])
-        .ok_or_else(|| invalid("it has no DATA section"))?;
+    let data = &text[data_at + 5..];
     let mut parser = Parser {
         chars: data.as_bytes(),
         at: 0,
@@ -336,5 +339,7 @@ mod tests {
         assert!(parse(whole.as_bytes()).is_ok());
         let cut = whole.trim_end().strip_suffix("END-ISO-10303-21;").unwrap();
         assert!(parse(cut.as_bytes()).is_err());
+        let signed = format!("{whole}SIGNATURE;\nabc\nEND-SIGNATURE;\n");
+        assert!(parse(signed.as_bytes()).is_ok());
     }
 }
