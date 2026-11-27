@@ -74,7 +74,7 @@ pub enum DesignError {
     InvalidLevel { factor: String, index: usize },
     #[error("factor `{factor}` level {index} repeats an earlier level")]
     DuplicateLevel { factor: String, index: usize },
-    #[error("factor `{factor}` needs two different finite ends and at least two levels")]
+    #[error("factor `{factor}` needs two different finite ends and 2 to {HARD_ARM_LIMIT} levels that all differ")]
     InvalidRange { factor: String },
     #[error("max_arms must be between 1 and {HARD_ARM_LIMIT}, got {max_arms}")]
     InvalidLimit { max_arms: usize },
@@ -87,8 +87,10 @@ pub enum DesignError {
 impl Grid {
     /// Expands the grid into at most `max_arms` arms.
     ///
-    /// Arms come out in grid order with the last factor varying fastest, so
-    /// stepover [a, b] x feed [x, y] gives (a,x), (a,y), (b,x), (b,y).
+    /// Full factorial and sampled arms come out in grid order with the last
+    /// factor varying fastest, so stepover [a, b] x feed [x, y] gives (a,x),
+    /// (a,y), (b,x), (b,y). One-factor-at-a-time arms start with the baseline
+    /// and then take the factors in the order listed: (a,x), (b,x), (a,y).
     pub fn plan(&self, strategy: Strategy, max_arms: usize) -> Result<Plan, DesignError> {
         if max_arms == 0 || max_arms > HARD_ARM_LIMIT {
             return Err(DesignError::InvalidLimit { max_arms });

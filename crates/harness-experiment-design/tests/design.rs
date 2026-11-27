@@ -183,6 +183,34 @@ fn linspace_hits_both_ends_and_can_step_down() {
 }
 
 #[test]
+fn linspace_survives_extreme_ranges_and_counts() {
+    let wide = Factor::linspace("x", -f64::MAX, f64::MAX, 3).unwrap();
+    assert_eq!(
+        wide.levels,
+        vec![
+            Level::Number(-f64::MAX),
+            Level::Number(0.0),
+            Level::Number(f64::MAX)
+        ]
+    );
+
+    let refused = Err(DesignError::InvalidRange { factor: "x".into() });
+    // Adjacent floats: there is no third distinct value between them.
+    let next = f64::from_bits(1.0_f64.to_bits() + 1);
+    assert_eq!(Factor::linspace("x", 1.0, next, 3), refused);
+    assert_eq!(Factor::linspace("x", next, 1.0, 3), refused);
+    assert_eq!(Factor::linspace("x", 1.0, next, 2).unwrap().levels.len(), 2);
+
+    assert_eq!(Factor::linspace("x", 0.0, 1.0, usize::MAX), refused);
+    assert_eq!(Factor::linspace("x", 0.0, 1.0, HARD_ARM_LIMIT + 1), refused);
+    let most = Factor::linspace("x", 0.0, 1.0, HARD_ARM_LIMIT).unwrap();
+    assert_eq!(most.levels.len(), HARD_ARM_LIMIT);
+    assert!(Grid::new([most])
+        .plan(Strategy::FullFactorial, HARD_ARM_LIMIT)
+        .is_ok());
+}
+
+#[test]
 fn bad_grids_and_limits_are_refused() {
     let plan = |grid: Grid| grid.plan(Strategy::FullFactorial, 10);
     let none: [f64; 0] = [];

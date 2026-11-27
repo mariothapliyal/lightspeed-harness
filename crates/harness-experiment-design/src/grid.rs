@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
-use crate::plan::DesignError;
+use crate::plan::{DesignError, HARD_ARM_LIMIT};
 
 /// One value a factor can take.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -66,6 +66,10 @@ impl Factor {
 
     /// `count` evenly spaced numeric levels from `first` to `last` inclusive.
     /// `first` is the baseline, so pass a larger `first` to step downwards.
+    ///
+    /// Refused unless the ends are finite and different, `count` is between 2
+    /// and [`HARD_ARM_LIMIT`], and the ends are far enough apart to hold
+    /// `count` distinct values.
     pub fn linspace(
         name: impl Into<String>,
         first: f64,
@@ -73,20 +77,33 @@ impl Factor {
         count: usize,
     ) -> Result<Self, DesignError> {
         let name = name.into();
-        if count < 2 || !first.is_finite() || !last.is_finite() || first == last {
+        let valid = (2..=HARD_ARM_LIMIT).contains(&count)
+            && first.is_finite()
+            && last.is_finite()
+            && first != last;
+        if !valid {
             return Err(DesignError::InvalidRange { factor: name });
         }
         let steps = (count - 1) as f64;
-        let levels = (0..count)
+        let values: Vec<f64> = (0..count)
             .map(|i| {
-                if i == count - 1 {
-                    Level::Number(last)
-                } else {
-                    Level::Number(first + (last - first) * (i as f64 / steps))
-                }
+                // Weighted sum, not `first + (last - first) * t`: the difference
+                // of two finite ends can overflow.
+                let t = i as f64 / steps;
+                first * (1.0 - t) + last * t
             })
             .collect();
-        Ok(Factor { name, levels })
+        let rising = first < last;
+        let ordered = values
+            .windows(2)
+            .all(|pair| pair[0].is_finite() && (pair[0] < pair[1]) == rising && pair[0] != pair[1]);
+        if !ordered {
+            return Err(DesignError::InvalidRange { factor: name });
+        }
+        Ok(Factor {
+            name,
+            levels: values.into_iter().map(Level::Number).collect(),
+        })
     }
 
     pub(crate) fn validate(&self) -> Result<(), DesignError> {
