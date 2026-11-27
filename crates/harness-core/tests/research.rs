@@ -703,6 +703,9 @@ fn an_improvement_exactly_at_the_threshold_passes() {
     }
     compare(&hub, &ctx, "short", 10.0, &[100.0; 3], &[109.99; 3]);
     assert_eq!(judged(&hub, &ctx, "short"), Verdict::NotSupported);
+    // A real shortfall fails however small: a billionth of a percentage point.
+    compare(&hub, &ctx, "hair", 10.0, &[100.0; 3], &[109.999_999_999; 3]);
+    assert_eq!(judged(&hub, &ctx, "hair"), Verdict::NotSupported);
 }
 
 #[test]

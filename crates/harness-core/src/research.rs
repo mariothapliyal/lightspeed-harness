@@ -33,9 +33,11 @@ pub const MAX_TEXT_LEN: usize = 2000;
 pub const MAX_MAGNITUDE: f64 = 1.0e12;
 /// Most limit breaches listed in a verdict's reasons; the rest are counted.
 pub const MAX_REASONS: usize = 8;
-/// Relative slack when comparing an improvement with its threshold, so a
-/// result that meets the threshold exactly is not failed by rounding.
-const THRESHOLD_SLACK: f64 = 1.0e-9;
+/// Rounding steps allowed for when comparing an improvement with its
+/// threshold. This covers only the error of the arithmetic itself (two means,
+/// a difference and a ratio), so an exact pass is not failed by rounding while
+/// any shortfall a measurement could express still fails.
+const ROUNDING_STEPS: f64 = 8.0;
 
 /// A finite number. Refuses NaN and infinities, so equality is total.
 #[derive(Clone, Copy, Debug, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -692,7 +694,10 @@ fn judge(
         return Ok((Verdict::Inconclusive, vec![reason.to_owned()], None));
     };
     let required = criterion.min_improvement_percent.get();
-    if percent < required - THRESHOLD_SLACK * required.abs().max(1.0) {
+    // Both means are near 100% of the baseline, so their rounding error enters
+    // the percentage at a scale of about 200 plus the percentage itself.
+    let rounding = ROUNDING_STEPS * f64::EPSILON * (200.0 + required.abs());
+    if percent < required - rounding {
         let reason = format!("improvement is {percent:.2}%, below the {required:.2}% required");
         return Ok((Verdict::NotSupported, vec![reason], improvement));
     }
