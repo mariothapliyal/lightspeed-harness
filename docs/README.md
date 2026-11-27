@@ -8,7 +8,7 @@ last_updated_utc: "2026-11-27"
 
 These documents plan the engineering-agent harness for Lightspeed OS: the software that lets AI agents design, check, quote, plan and release machined parts, for our own R&D and for customers' agents.
 
-**Status: research and design only.** Nothing here is built. No decision here is final until Mario approves it.
+**Status: phase 0 and multi-axis engine step 1 are built.** No design decision here is final until Mario approves it.
 
 ## What a harness is
 

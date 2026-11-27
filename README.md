@@ -4,7 +4,7 @@ The engineering-agent harness for Lightspeed OS, by Lightspeed Metal Limited (Au
 
 It lets AI agents design, check, quote, plan and release machined parts, with every result tied to evidence. It includes its own machining engine for 3-axis, 4-axis, 3+2 and simultaneous 5-axis work. It serves Lightspeed's own component R&D and customers' agents on the same contracts, and it does not depend on any one AI model, CAD or CAM engine, or machine.
 
-**Status: phase 0 of the [roadmap](docs/13-roadmap.md) is built.** The foundations exist and are tested: the artifact store, revision graph, event log and command router. Everything after that (geometry, CAM, machines, agents) is design only, and nothing here has run on a real machine.
+**Status: phase 0 of the [roadmap](docs/13-roadmap.md) and step 1 of the [multi-axis engine](docs/15-multi-axis-engine.md) are built.** The foundations and the kinematic model, tool model and machine solver are tested. The solver has not been checked against a real machine or controller.
 
 ## Why it exists
 

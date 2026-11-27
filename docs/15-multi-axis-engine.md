@@ -8,7 +8,7 @@ last_updated_utc: "2026-11-27"
 
 The harness includes its own machining engine covering 3-axis, 4-axis, 3+2 (positional 5-axis) and full simultaneous 5-axis. This is in scope from the start, by Mario's decision. It is built in-house.
 
-This page is a design. None of it is built, and none of it has been checked against a real controller.
+Step 1 is built in `crates/harness-kinematics`. It has not been checked against a real controller. The remaining steps are design only.
 
 ## Why build it
 
