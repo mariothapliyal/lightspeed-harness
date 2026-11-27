@@ -273,6 +273,30 @@ fn get_quote(hub: &Hub, quote: &Digest) -> ToolResult {
 }
 
 #[test]
+fn customer_reads_shop_changes_committed_by_another_hub() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START));
+    let reader = hub(dir.path(), Arc::clone(&clock));
+    let writer = hub(dir.path(), clock);
+    assert_eq!(
+        ok(reader.execute(&customer(), Command::GetCapabilities)).metadata["profiles"],
+        json!([])
+    );
+    declare(&writer, mill(20.0, 5.0));
+    let first = ok(reader.execute(&customer(), Command::GetCapabilities));
+    assert_eq!(
+        first.metadata["profiles"][0]["tools"][0]["diameter_mm"],
+        20.0
+    );
+    declare(&writer, mill(10.0, 5.0));
+    let updated = ok(reader.execute(&customer(), Command::GetCapabilities));
+    assert_eq!(
+        updated.metadata["profiles"][0]["tools"][0]["diameter_mm"],
+        10.0
+    );
+}
+
+#[test]
 fn declarations_are_validated_staff_only_and_isolated_in_shop() {
     let dir = tempfile::tempdir().unwrap();
     let h = hub(dir.path(), Arc::new(AtomicU64::new(START)));

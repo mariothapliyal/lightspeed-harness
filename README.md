@@ -115,7 +115,7 @@ Exact measurement covers planes and cylinders bounded by lines and circles; othe
 
 For phase 2, set `LSH_SHOP` or `--shop` to the shop tenant. From that tenant, use `lsh declare-machine-profile profile.json` and `lsh declare-price-book prices.json`. Use `lsh serve-mcp` with the caller's tenant and actor, or `lsh serve-http --bind 127.0.0.1:8080 --credentials credentials.json` for HTTP. See [customer surfaces](docs/08-customer-agents.md#surfaces) and [phase 2 shop data and quotes](docs/08-customer-agents.md#phase-2-shop-data-and-quotes).
 
-File storage still supports one writer process per data directory. Stop a server before running a separate writing CLI command against its directory, then restart it so it loads the new state. Keep HTTP on loopback or behind a TLS proxy.
+The hub serializes writes per tenant and reloads state after another process commits. A running server can read shop declarations written by a separate CLI process using the same data directory. Keep HTTP on loopback or behind a TLS proxy.
 
 Stock bounds depend on the declared blank envelope and cutter radial tolerances. Sweeps model linear interpolation of machine joints, not controller-specific tool-centre-point compensation. Clearance and travel verification are not part of the stock model.
 
