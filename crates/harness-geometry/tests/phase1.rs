@@ -6,7 +6,9 @@
 
 use std::collections::BTreeMap;
 
-use harness_core::requirement::{QuestionContent, RequirementContent, RequirementKind, Source};
+use harness_core::requirement::{
+    Measure, QuestionContent, RequirementContent, RequirementKind, Source,
+};
 use harness_core::{
     ActorId, Command, Context, Digest, Hub, Length, LengthUnit, PartId, TenantId, ToolResult,
 };
@@ -247,6 +249,7 @@ fn a_stand_in_model_understands_a_part_end_to_end() {
                     nominal: Length::parse("19.9 mm").unwrap(),
                     upper: Length::parse("0.05 mm").unwrap(),
                     lower: Length::parse("-0.05 mm").unwrap(),
+                    measure: Some(Measure::Diameter),
                 },
                 source: Source::Stated {
                     by: person.actor.clone(),
@@ -633,5 +636,95 @@ fn a_confirmed_requirement_can_later_be_tied_to_a_feature_once() {
             .feature
             .as_deref(),
         Some(hole.as_str())
+    );
+}
+
+#[test]
+fn a_depth_is_checked_against_the_hole_length_not_its_diameter() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let cx = context("acme", "mario");
+    let part = PartId::parse("block").unwrap();
+    ok(hub.execute(
+        &cx,
+        Command::CreatePart {
+            part: part.clone(),
+            name: "Block".to_owned(),
+        },
+    ));
+    let step = add(&hub, &cx, fixture("blind_hole.step"), "model/step");
+    let stl = add(&hub, &cx, fixture("blind_hole.stl"), "model/stl");
+    let revision = digest(
+        &ok(hub.execute(
+            &cx,
+            Command::CreateRevision {
+                part: part.clone(),
+                parent: None,
+                artifacts: BTreeMap::from([
+                    ("geometry".to_owned(), step),
+                    ("mesh".to_owned(), stl),
+                ]),
+                material: None,
+                quantity: None,
+                units: BTreeMap::from([("mesh".to_owned(), LengthUnit::Millimetre)]),
+            },
+        )),
+        "revision",
+    );
+    let inspected = ok(hub.execute(
+        &cx,
+        Command::InspectGeometry {
+            revision: revision.clone(),
+            role: "geometry".to_owned(),
+            cross_check: Some("mesh".to_owned()),
+        },
+    ));
+    let hole = &inspected.metadata["features"][0];
+    assert!((hole["diameter_mm"].as_f64().unwrap() - 10.0).abs() < 1e-6);
+    assert!((hole["length_mm"].as_f64().unwrap() - 15.0).abs() < 1e-6);
+    let hole = hole["id"].as_str().unwrap().to_owned();
+
+    let check = |nominal: &str, measure: Option<Measure>| {
+        let added = ok(hub.execute(
+            &cx,
+            Command::AddRequirement {
+                content: RequirementContent {
+                    part: part.clone(),
+                    feature: Some(hole.clone()),
+                    requirement: RequirementKind::Dimension {
+                        nominal: Length::parse(nominal).unwrap(),
+                        upper: Length::parse("0.1 mm").unwrap(),
+                        lower: Length::parse("-0.1 mm").unwrap(),
+                        measure,
+                    },
+                    source: Source::Stated {
+                        by: cx.actor.clone(),
+                        text: format!("{nominal} ± 0.1 mm"),
+                    },
+                },
+            },
+        ));
+        ok(hub.execute(
+            &cx,
+            Command::ConfirmRequirement {
+                requirement: digest(&added, "requirement"),
+                feature: None,
+            },
+        ));
+        ok(hub.execute(
+            &cx,
+            Command::CheckRequirements {
+                revision: revision.clone(),
+            },
+        ))
+    };
+    let deep = check("15 mm", Some(Measure::Length));
+    assert_eq!(deep.metadata["passed"], Value::Bool(true), "{deep:#?}");
+    // A 10 mm depth matches the diameter, so it must still fail.
+    let shallow = check("10 mm", Some(Measure::Length));
+    assert_eq!(
+        shallow.metadata["passed"],
+        Value::Bool(false),
+        "{shallow:#?}"
     );
 }

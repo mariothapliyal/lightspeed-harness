@@ -55,6 +55,11 @@ pub fn parse(bytes: &[u8]) -> Result<Entities> {
     if !text.trim_start().starts_with("ISO-10303-21;") {
         return Err(invalid("it does not start with ISO-10303-21;"));
     }
+    if !text.trim_end().ends_with("END-ISO-10303-21;") {
+        return Err(invalid(
+            "it does not end with END-ISO-10303-21;, so it may be cut short",
+        ));
+    }
     let data = text
         .find("DATA;")
         .map(|index| &text[index + 5..])
@@ -326,5 +331,10 @@ mod tests {
         assert!(parse(b"solid x\nendsolid x\n").is_err());
         assert!(parse(b"ISO-10303-21;\nDATA;\n#1 = POINT((0.,0.);\nENDSEC;\n").is_err());
         assert!(parse(b"ISO-10303-21;\nDATA;\n#1 = A();\n#1 = B();\nENDSEC;\n").is_err());
+        let whole =
+            "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n#1 = A();\nENDSEC;\nEND-ISO-10303-21;\n";
+        assert!(parse(whole.as_bytes()).is_ok());
+        let cut = whole.trim_end().strip_suffix("END-ISO-10303-21;").unwrap();
+        assert!(parse(cut.as_bytes()).is_err());
     }
 }

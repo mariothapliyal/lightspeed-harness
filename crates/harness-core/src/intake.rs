@@ -8,7 +8,7 @@
 
 use crate::error::{Error, Result};
 use crate::ids::{Digest, PartId};
-use crate::requirement::{QuestionContent, RequirementContent, RequirementKind, Source};
+use crate::requirement::{Measure, QuestionContent, RequirementContent, RequirementKind, Source};
 use crate::units::{Length, LengthUnit};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -170,6 +170,21 @@ fn dimension(line: &str, bare: &str) -> Reading {
     if before.ends_with(['+', '-']) {
         return question_unread(line);
     }
+    let label = text[..start].to_ascii_lowercase();
+    let measure = if ["depth", "deep", "length", "long"]
+        .iter()
+        .any(|w| label.contains(w))
+    {
+        Some(Measure::Length)
+    } else if ["ø", "⌀", "dia", "bore", "hole"]
+        .iter()
+        .any(|w| label.contains(w))
+        || text[..start].contains('Ø')
+    {
+        Some(Measure::Diameter)
+    } else {
+        None
+    };
     let (nominal, rest) = number_prefix(&text[start..]);
     let Some(nominal) = nominal else {
         return question_unread(line);
@@ -221,6 +236,11 @@ fn dimension(line: &str, bare: &str) -> Reading {
             return Reading::Question(format!("{line:?} gives a size with no unit. Which unit?"))
         }
     };
+    if skip_unit(rest).chars().any(|c| c.is_ascii_digit()) {
+        return Reading::Question(format!(
+            "{line:?} gives more than one size. Which one applies?"
+        ));
+    }
     match (
         Length::new(nominal, unit),
         Length::new(upper, unit),
@@ -230,6 +250,7 @@ fn dimension(line: &str, bare: &str) -> Reading {
             nominal,
             upper,
             lower,
+            measure,
         }),
         _ => question_unread(line),
     }
@@ -315,17 +336,20 @@ mod tests {
                 Ok(RequirementKind::Dimension {
                     nominal: mm("20 mm"),
                     upper: mm("0.021 mm"),
-                    lower: mm("0 mm")
+                    lower: mm("0 mm"),
+                    measure: Some(Measure::Diameter)
                 }),
                 Ok(RequirementKind::Dimension {
                     nominal: mm("100 mm"),
                     upper: mm("0.1 mm"),
-                    lower: mm("-0.1 mm")
+                    lower: mm("-0.1 mm"),
+                    measure: Some(Measure::Length)
                 }),
                 Ok(RequirementKind::Dimension {
                     nominal: mm("60 mm"),
                     upper: mm("0.2 mm"),
-                    lower: mm("-0.2 mm")
+                    lower: mm("-0.2 mm"),
+                    measure: None
                 }),
                 Ok(RequirementKind::Material {
                     spec: "6061-T6".to_owned()
@@ -349,7 +373,8 @@ mod tests {
             vec![Ok(RequirementKind::Dimension {
                 nominal: mm("0.75 in"),
                 upper: mm("0.002 in"),
-                lower: mm("0 in")
+                lower: mm("0 in"),
+                measure: Some(Measure::Diameter)
             })]
         );
     }
@@ -357,9 +382,9 @@ mod tests {
     #[test]
     fn unclear_lines_become_questions_not_guesses() {
         let got = kinds(
-            "Thickness 10 ± 0.1\nWidth 60 mm\nRa 0.8\nOverall 12 mm ± 0.1 in\nBore 20 mm ± 1 mil\n",
+            "Thickness 10 ± 0.1\nWidth 60 mm\nRa 0.8\nOverall 12 mm ± 0.1 in\nBore 20 mm ± 1 mil\nBore 20 mm ±0.1 mm or 25 mm ±0.2 mm\n",
         );
-        assert_eq!(got.len(), 5);
+        assert_eq!(got.len(), 6);
         for (entry, expected) in got.iter().zip([
             "no unit",
             "no tolerance",
@@ -370,6 +395,18 @@ mod tests {
             let question = entry.as_ref().expect_err("should be a question");
             assert!(question.contains(expected), "{question}");
         }
+    }
+
+    #[test]
+    fn depth_is_a_length_not_a_diameter() {
+        let got = kinds("Hole depth 10 mm ±0.1 mm\n");
+        assert!(matches!(
+            got.as_slice(),
+            [Ok(RequirementKind::Dimension {
+                measure: Some(Measure::Length),
+                ..
+            })]
+        ));
     }
 
     #[test]

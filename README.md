@@ -98,6 +98,8 @@ target/debug/lsh check-requirements <revision>
 target/debug/lsh verify
 ```
 
+`lsh` exits 0 on success, 1 when a command is refused, 2 for bad arguments, and 3 when an inspection or requirement check ran and did not pass.
+
 Exact measurement covers planes and cylinders bounded by lines and circles; other faces are reported, not approximated, and a mesh export measures them. Known limits of phase 0: one process writes to a data directory at a time, there is no login or permission check yet, and storage is plain files.
 
 ## Repository checks

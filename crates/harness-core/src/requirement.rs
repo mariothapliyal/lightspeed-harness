@@ -11,6 +11,28 @@ use crate::error::{Error, Result};
 use crate::ids::{ActorId, Digest, PartId};
 use crate::units::Length;
 
+/// Which size of a hole or boss a dimension states.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Measure {
+    Diameter,
+    /// Length along the axis: the depth of a hole, the height of a boss.
+    Length,
+}
+
+impl Measure {
+    pub fn parse(text: &str) -> Result<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "diameter" => Ok(Self::Diameter),
+            "length" | "depth" => Ok(Self::Length),
+            other => Err(Error::invalid(
+                "measure",
+                format!("{other:?} is not diameter or length"),
+            )),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RequirementKind {
@@ -19,6 +41,10 @@ pub enum RequirementKind {
         nominal: Length,
         upper: Length,
         lower: Length,
+        /// What the size measures on its feature. Without it the dimension
+        /// is never checked against geometry.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        measure: Option<Measure>,
     },
     /// The roughest allowed surface, as arithmetic mean roughness Ra.
     SurfaceFinish {
@@ -87,6 +113,7 @@ impl RequirementContent {
                 nominal,
                 upper,
                 lower,
+                ..
             } => {
                 if nominal.to_mm() <= 0.0 {
                     return Err(Error::invalid(
@@ -213,6 +240,7 @@ mod tests {
                 nominal: Length::parse(nominal).unwrap(),
                 upper: Length::parse(upper).unwrap(),
                 lower: Length::parse(lower).unwrap(),
+                measure: None,
             },
             source: Source::Stated {
                 by: ActorId::parse("mario").unwrap(),

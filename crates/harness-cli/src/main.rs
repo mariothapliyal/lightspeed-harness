@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use harness_core::requirement::{RequirementContent, RequirementKind, Source};
+use harness_core::requirement::{Measure, RequirementContent, RequirementKind, Source};
 use harness_core::{
     ActorId, Command, Context, Digest, Error, Hub, Length, LengthUnit, PartId, TenantId,
 };
@@ -61,8 +61,13 @@ enum Action {
     AddDimension {
         part: String,
         nominal: String,
+        #[arg(allow_hyphen_values = true)]
         upper: String,
+        #[arg(allow_hyphen_values = true)]
         lower: String,
+        /// What the size measures: diameter, or length (a hole's depth).
+        #[arg(long)]
+        measure: Option<String>,
         /// The feature it applies to, as named by inspect-geometry.
         #[arg(long)]
         feature: Option<String>,
@@ -127,7 +132,15 @@ fn command(action: Action, actor: &str) -> Result<Option<Command>, Error> {
                 let (role, unit) = entry
                     .split_once('=')
                     .ok_or_else(|| Error::invalid("unit", "expected ROLE=UNIT"))?;
-                unit_by_role.insert(role.to_owned(), LengthUnit::parse(unit)?);
+                if unit_by_role
+                    .insert(role.to_owned(), LengthUnit::parse(unit)?)
+                    .is_some()
+                {
+                    return Err(Error::invalid(
+                        "unit",
+                        format!("role {role} is given a unit twice"),
+                    ));
+                }
             }
             let mut by_role = BTreeMap::new();
             for entry in artifacts {
@@ -162,6 +175,7 @@ fn command(action: Action, actor: &str) -> Result<Option<Command>, Error> {
             nominal,
             upper,
             lower,
+            measure,
             feature,
             said,
         } => Command::AddRequirement {
@@ -172,6 +186,7 @@ fn command(action: Action, actor: &str) -> Result<Option<Command>, Error> {
                     nominal: Length::parse(&nominal)?,
                     upper: Length::parse(&upper)?,
                     lower: Length::parse(&lower)?,
+                    measure: measure.as_deref().map(Measure::parse).transpose()?,
                 },
                 source: Source::Stated {
                     by: ActorId::parse(actor)?,
@@ -210,7 +225,12 @@ fn command(action: Action, actor: &str) -> Result<Option<Command>, Error> {
     }))
 }
 
-fn run(cli: Cli) -> Result<(serde_json::Value, bool), Error> {
+/// Exit code for a refused command.
+const REFUSED: u8 = 1;
+/// Exit code for a check or inspection that ran and did not pass.
+const NOT_PASSED: u8 = 3;
+
+fn run(cli: Cli) -> Result<(serde_json::Value, u8), Error> {
     let context = Context {
         tenant: TenantId::parse(&cli.tenant)?,
         actor: ActorId::parse(&cli.actor)?,
@@ -220,28 +240,34 @@ fn run(cli: Cli) -> Result<(serde_json::Value, bool), Error> {
     match command(cli.action, &cli.actor)? {
         Some(command) => {
             let result = hub.execute(&context, command);
-            let ok = result.ok;
-            Ok((serde_json::to_value(result)?, ok))
+            let code = if !result.ok {
+                REFUSED
+            } else if result.metadata.get("passed") == Some(&serde_json::Value::Bool(false)) {
+                NOT_PASSED
+            } else {
+                0
+            };
+            Ok((serde_json::to_value(result)?, code))
         }
-        None if verify => Ok((serde_json::to_value(hub.verify(&context.tenant)?)?, true)),
-        None => Ok((serde_json::to_value(hub.state(&context.tenant)?)?, true)),
+        None if verify => Ok((serde_json::to_value(hub.verify(&context.tenant)?)?, 0)),
+        None => Ok((serde_json::to_value(hub.state(&context.tenant)?)?, 0)),
     }
 }
 
 fn main() -> ExitCode {
-    let (value, ok) = match run(Cli::parse()) {
+    let (value, code) = match run(Cli::parse()) {
         Ok(output) => output,
         Err(error) => (
             serde_json::json!({ "ok": false, "summary": format!("Refused: {error}.") }),
-            false,
+            REFUSED,
         ),
     };
     let printed = serde_json::to_string_pretty(&value)
         .map_err(std::io::Error::from)
         .and_then(|text| writeln!(std::io::stdout().lock(), "{text}"));
     // The reader may have gone away, for example a closed pipe.
-    if ok && printed.is_ok() {
-        ExitCode::SUCCESS
+    if printed.is_ok() {
+        ExitCode::from(code)
     } else {
         ExitCode::FAILURE
     }

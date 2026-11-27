@@ -18,7 +18,7 @@ use crate::evidence::EvidenceContent;
 use crate::geometry::{GeometryInput, GeometryReport, GeometryWorker};
 use crate::ids::{ActorId, Digest, PartId, TenantId};
 use crate::intake::{self, Proposal};
-use crate::requirement::{QuestionContent, RequirementContent, RequirementKind, Source};
+use crate::requirement::{Measure, QuestionContent, RequirementContent, RequirementKind, Source};
 use crate::result::ToolResult;
 use crate::revision::RevisionContent;
 use crate::state::TenantState;
@@ -865,14 +865,24 @@ fn requirement_outcome(
                 nominal,
                 upper,
                 lower,
+                measure,
             },
             Some(feature),
         ) => {
+            let size = match measure {
+                Some(Measure::Diameter) => feature.diameter_mm,
+                Some(Measure::Length) => feature.length_mm,
+                None => {
+                    return (
+                        "unchecked",
+                        "it does not say whether it is a diameter or a length".to_owned(),
+                    )
+                }
+            };
             let low = nominal.to_mm() + lower.to_mm();
             let high = nominal.to_mm() + upper.to_mm();
             // Allow for floating-point rounding in the model, not for machining.
             let slack = 1e-6 * high.abs().max(1.0);
-            let size = feature.diameter_mm;
             if size >= low - slack && size <= high + slack {
                 (
                     "met",
