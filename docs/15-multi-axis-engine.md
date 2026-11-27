@@ -108,7 +108,7 @@ Path deviation and tool-centre-point behavior between poses remain for the step 
 
 The stock starts as a declared rectangular blank on a 3-D Cartesian grid in part coordinates. After subtracting the revolved cutter, cells are certain, possible only, or empty. A cell is removed from the upper bound only when a sampled pose covers it, and is retained in the lower bound only when the cutter can be ruled out across the move. Boundary cells can remain uncertain, even after repeated passes. The shank, holder and spindle nose do not remove stock; collision checking is step 3.
 
-The model accepts individual tool poses and explicitly modelled sweeps with linear tip and normalized linear axis interpolation. It does not infer the controller's motion between joint positions. Finer cells and more sweep subdivisions can tighten bounds at additional cost.
+The model accepts individual tool poses and explicitly modelled sweeps with linear tip and normalized linear axis interpolation. Exactly opposing directions require an intermediate pose because the interpolated axis passes through zero. Near-opposed directions are accepted, but their material bounds can be wider. The model does not infer the controller's motion between joint positions. Finer cells and more sweep subdivisions can tighten bounds at additional cost.
 
 `cargo test -p harness-kinematics --test stock -- --nocapture` shows volume bounds for a lateral blind bore, a tilted tapered cut and a translated sweep. The tests bracket the hand-calculated volumes with a second method (section integration) and require the stock bounds to contain those results within fixed gap limits. The blind-bore test also checks that stock remains directly above the removed material.
 

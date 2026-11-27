@@ -212,6 +212,60 @@ fn rotating_cutter_cannot_miss_the_material_between_endpoints() {
 }
 
 #[test]
+fn extreme_volume_bounds_do_not_depend_on_axis_order() {
+    let zero = Vec3(0.0, 0.0, 0.0);
+    for (powers, total) in [([800, 500, -600], 700), ([-800, -500, 600], -700)] {
+        let [x, y, z] = powers.map(|p| 2.0_f64.powi(p));
+        let exact = 2.0_f64.powi(total);
+        for max in [
+            Vec3(x, y, z),
+            Vec3(x, z, y),
+            Vec3(y, x, z),
+            Vec3(y, z, x),
+            Vec3(z, x, y),
+            Vec3(z, y, x),
+        ] {
+            let stock = Stock::new(zero, max, [1; 3]).unwrap();
+            let bounds = stock.volume_bounds();
+            assert!(bounds.certain_mm3 <= exact && exact <= bounds.possible_mm3);
+            assert!((bounds.possible_mm3 - bounds.certain_mm3) / exact < 1e-14);
+        }
+    }
+}
+
+#[test]
+fn near_opposed_sweep_has_a_unique_interpolation() {
+    let tip = Vec3(0.0, 0.0, 0.0);
+    let stock = Stock::new(tip, Vec3(1.0, 1.0, 1.0), [1; 3]).unwrap();
+    let tool = tool(1.0, 0.25, 0.25);
+    let start = pose(tip, Vec3(0.0, 0.0, 1.0));
+    let end = pose(tip, Vec3(5e-11, 0.0, -1.0));
+    assert!(stock.cut_at(&tool, end).is_ok());
+    assert!(stock.cut_sweep(&tool, start, end, 2).is_ok());
+
+    let midpoint_blank = Stock::new(Vec3(0.4, 0.0, 0.0), Vec3(0.6, 0.1, 0.1), [1; 3]).unwrap();
+    assert_eq!(
+        midpoint_blank
+            .cut_sweep(&tool, start, end, 2)
+            .unwrap()
+            .material_at([0; 3]),
+        Some(Material::Empty)
+    );
+    let subnormal_offset = pose(tip, Vec3(f64::from_bits(1), 0.0, -1.0));
+    assert!(stock.cut_sweep(&tool, start, subnormal_offset, 2).is_ok());
+
+    let component = std::f64::consts::FRAC_1_SQRT_2;
+    let diagonal = pose(tip, Vec3(component, component, 0.0));
+    let scaled_opposite = pose(tip, diagonal.axis * -(1.0 + f64::EPSILON));
+    assert_eq!(
+        stock
+            .cut_sweep(&tool, diagonal, scaled_opposite, 2)
+            .unwrap_err(),
+        StockError::OpposedAxes
+    );
+}
+
+#[test]
 fn refuses_invalid_stock_and_motion() {
     let zero = Vec3(0.0, 0.0, 0.0);
     let max = Vec3(1.0, 1.0, 1.0);

@@ -21,7 +21,9 @@ pub enum Material {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VolumeBounds {
+    /// Lower bound on the remaining stock volume (Certain cells only).
     pub certain_mm3: f64,
+    /// Inclusive upper bound on the remaining stock volume (Certain and Possible cells).
     pub possible_mm3: f64,
 }
 
@@ -60,9 +62,12 @@ impl Stock {
             .filter(|&count| (1..=MAX_CELLS).contains(&count))
             .ok_or(StockError::Resolution)?;
         let widths: Vector = std::array::from_fn(|i| I::point(max[i]) - I::point(min[i]));
-        let cell_volume = (0..3).fold(I::point(1.0), |v, i| {
-            v * (widths[i] / I::point(f64::from(divisions[i])))
-        });
+        let mut sides: Vector =
+            std::array::from_fn(|i| widths[i] / I::point(f64::from(divisions[i])));
+        sides.sort_unstable_by(|a, b| a.lo.total_cmp(&b.lo).then_with(|| a.hi.total_cmp(&b.hi)));
+        let [smallest, middle, largest] = sides;
+        // Balance the extreme sides before multiplying by the middle side.
+        let cell_volume = (smallest * largest) * middle;
         if cell_volume.lo <= 0.0 || !(cell_volume * I::point(count as f64)).hi.is_finite() {
             return Err(StockError::Bounds);
         }
@@ -123,6 +128,10 @@ impl Stock {
     /// Subtract a modelled sweep: linear tip motion and normalized linear
     /// interpolation of the axis, not controller motion. Each subspan encloses
     /// all possible removals; its endpoints witness definite removals.
+    ///
+    /// Exactly antiparallel supplied axes make the interpolated vector zero
+    /// somewhere along the sweep and require an intermediate pose. Near-opposed
+    /// axes are accepted, but can produce wider uncertainty bounds.
     pub fn cut_sweep(
         &self,
         tool: &ToolAssembly,
@@ -135,7 +144,7 @@ impl Stock {
         if !(1..=MAX_SWEEP_STEPS).contains(&subdivisions) {
             return Err(StockError::SweepSteps);
         }
-        if (start.axis + end.axis).norm() <= 1e-10 {
+        if antiparallel(start.axis, end.axis) {
             return Err(StockError::OpposedAxes);
         }
         let motion = Motion::new(start, end);
@@ -185,6 +194,40 @@ impl Stock {
 
 fn components(v: Vec3) -> [f64; 3] {
     [v.0, v.1, v.2]
+}
+
+fn antiparallel(start: Vec3, end: Vec3) -> bool {
+    let a = components(start);
+    let b = components(end);
+    (0..3).any(|i| a[i] != 0.0 && b[i] != 0.0 && a[i].is_sign_negative() != b[i].is_sign_negative())
+        && [(0, 1), (1, 2), (2, 0)]
+            .into_iter()
+            .all(|(i, j)| exact_product(a[i], b[j]) == exact_product(a[j], b[i]))
+}
+
+// A canonical finite binary64 product without rounding the cross-product terms.
+fn exact_product(a: f64, b: f64) -> (bool, i32, u128) {
+    fn parts(x: f64) -> (bool, i32, u128) {
+        let bits = x.to_bits();
+        let exponent = ((bits >> 52) & 0x7ff) as i32;
+        let implicit_bit = u64::from(exponent != 0) << 52;
+        let significand = (bits & ((1 << 52) - 1)) | implicit_bit;
+        let power = exponent.max(1) - 1075;
+        (x.is_sign_negative(), power, u128::from(significand))
+    }
+
+    let (a_negative, a_power, a_significand) = parts(a);
+    let (b_negative, b_power, b_significand) = parts(b);
+    let significand = a_significand * b_significand;
+    if significand == 0 {
+        return (false, 0, 0);
+    }
+    let shift = significand.trailing_zeros();
+    (
+        a_negative != b_negative,
+        a_power + b_power + shift as i32,
+        significand >> shift,
+    )
 }
 
 struct Motion {
