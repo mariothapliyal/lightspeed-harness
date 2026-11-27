@@ -515,3 +515,67 @@ fn bare_carriage_returns_are_refused() {
     ));
     assert!(csv("name,value,unit\r\n\"bore\",12.0,mm\r\n").is_ok());
 }
+
+#[test]
+fn json_map_metrics_keep_file_order() {
+    let report = json(
+        r#"{"kind":"measured","metrics":{"z":{"value":1,"unit":"mm"},"a":{"value":2,"unit":"mm"},"m":{"value":3,"unit":"mm"}}}"#,
+    )
+    .unwrap();
+    assert_eq!(report.names(), ["z", "a", "m"]);
+}
+
+#[test]
+fn csv_line_starting_with_hash_after_the_header_is_refused() {
+    let dropped = csv("# kind: measured\nname,value,unit\na,1,mm\n#b,2,mm\n");
+    assert!(
+        matches!(dropped, Err(ReadError::Csv { line: 4, .. })),
+        "{dropped:?}"
+    );
+    let only = csv("# kind: measured\nname,value,unit\n#a,1,mm\n");
+    assert!(
+        matches!(only, Err(ReadError::Csv { line: 3, .. })),
+        "{only:?}"
+    );
+
+    let quoted = csv("# a note\n# kind: measured\nname,value,unit\n\"#b\",2,mm\n").unwrap();
+    assert_eq!(quoted.names(), ["#b"]);
+}
+
+#[test]
+fn json_numeric_samples_that_are_equal_are_the_same_sample() {
+    let repeated = json(
+        r#"{"kind":"measured","metrics":[
+            {"name":"bore","value":1,"unit":"mm","sample":1},
+            {"name":"bore","value":2,"unit":"mm","sample":1.0}]}"#,
+    );
+    assert!(
+        matches!(repeated, Err(ReadError::Duplicate { .. })),
+        "{repeated:?}"
+    );
+
+    for (a, b) in [("0", "-0.0"), ("1000000000000000", "1e15"), ("-3", "-3.0")] {
+        let text = format!(
+            r#"{{"kind":"measured","metrics":[
+                {{"name":"bore","value":1,"unit":"mm","sample":{a}}},
+                {{"name":"bore","value":2,"unit":"mm","sample":{b}}}]}}"#
+        );
+        let repeated = json(&text);
+        assert!(
+            matches!(repeated, Err(ReadError::Duplicate { .. })),
+            "{a} {b}: {repeated:?}"
+        );
+    }
+
+    let report = json(
+        r#"{"kind":"measured","metrics":[
+            {"name":"bore","value":1,"unit":"mm","sample":2.0},
+            {"name":"bore","value":2,"unit":"mm","sample":2.5}]}"#,
+    )
+    .unwrap();
+    let labels: Vec<_> = report
+        .samples("bore")
+        .map(|m| m.sample.as_deref())
+        .collect();
+    assert_eq!(labels, [Some("2"), Some("2.5")]);
+}

@@ -38,7 +38,7 @@ adaptive_8mm,281.0,81
 {"kind": "simulated", "metrics": [{"name": "cycle_time", "value": 312.5, "unit": "s"}]}
 ```
 
-In CSV, lines starting with `#` are comments and `# kind: measured` or `# kind: simulated` declares the kind. Files are UTF-8 and at most 16 MiB.
+In CSV, lines starting with `#` above the header row are comments and `# kind: measured` or `# kind: simulated` declares the kind. Metrics are returned in file order in every format. Files are UTF-8 and at most 16 MiB.
 
 ## What is refused
 
@@ -51,6 +51,7 @@ A reader returns an error, never a guessed value, when:
 - a CSV row has a different number of fields from the header, or its quoting is broken;
 - a long-form CSV has two `name`/`metric`, `value`, `unit`, `sample` or `kind` columns, or a JSON object repeats a key;
 - a CSV line ends in a carriage return without a line feed;
+- a CSV line below the header row starts with `#` (comments go above the header; quote a name that starts with `#`);
 - the file has no metrics, or the extension is not `.csv` or `.json`.
 
 ## Units
