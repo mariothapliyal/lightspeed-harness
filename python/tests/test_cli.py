@@ -180,7 +180,7 @@ class Cli(HubCase):
         outside = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, outside)
         full = outside
-        while len(str(full)) < 4089:
+        while len(str(full)) < 4088:
             full = full / ("x" * min(200, 4089 - len(str(full)) - 1))
             os.mkdir(full)
         self.assertTrue(os.access(full, os.W_OK | os.X_OK))
