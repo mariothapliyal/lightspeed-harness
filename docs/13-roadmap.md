@@ -1,7 +1,7 @@
 ---
 title: "Harness: roadmap"
 status: Current
-last_updated_utc: "2026-11-27T05:40:07Z"
+last_updated_utc: "2026-11-27T05:54:43Z"
 ---
 
 # Roadmap
@@ -16,7 +16,7 @@ Its place in Lightspeed OS is fixed: **the harness runs first, the job is costed
 
 Phases 0–2 are built and tested. Phase 1 reads STEP (planes and cylinders) and STL in-process rather than through an OCCT worker; drawing and PDF intake are not built. Phase 2 implements [shop declarations, DFM, options and quotes](08-customer-agents.md#phase-2-shop-data-and-quotes) in `crates/harness-core`, serves the customer tools in `crates/harness-gateway`, and adds staff commands and server launchers in `crates/harness-cli`.
 
-The workspace tests were run on the rebased phase 2 implementation at `87ab123`. The [MCP exit proof](../crates/harness-gateway/tests/exit_proof.rs) exercises a blocking finding, a refused first quote, revised geometry, hand-calculated quotes, and voiding the earlier quote. The [HTTP test](../crates/harness-gateway/tests/http.rs) exercises bearer authentication and tenant isolation. These are software tests, not evidence from a real machine or a live model.
+The workspace tests were run on the rebased phase 2 implementation at `3eb06eb`. The [MCP exit proof](../crates/harness-gateway/tests/exit_proof.rs) exercises a blocking finding, quote refusals with callable recovery hints, revised geometry, hand-calculated quotes, and voiding the earlier quote. The [HTTP test](../crates/harness-gateway/tests/http.rs) exercises bearer authentication and tenant isolation. These are software tests, not evidence from a real machine or a live model.
 
 | Phase | Build | Exit proof |
 |---|---|---|
