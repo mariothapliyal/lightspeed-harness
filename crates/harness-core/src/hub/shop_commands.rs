@@ -427,9 +427,9 @@ impl Hub {
             .map(EvidenceContent::id)
             .transpose()?;
         let requirements = self.plan_requirements(context, state, revision.clone())?;
-        if current_requirements.is_none_or(|id| {
-            requirements.result.metadata.get("evidence") != Some(&json!(id))
-        }) {
+        if current_requirements
+            .is_none_or(|id| requirements.result.metadata.get("evidence") != Some(&json!(id)))
+        {
             return Ok(refused(
                 "The revision has no current passing requirements check.",
                 "Confirm the requirements and run check_requirements for the current revision.",
