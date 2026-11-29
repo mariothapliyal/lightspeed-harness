@@ -50,6 +50,14 @@ pub struct StockBounds {
 }
 
 impl StockBounds {
+    pub(super) fn component_extreme(self, other: Self, prefer: fn(Number, Number) -> bool) -> Self {
+        let pick = |a, b| if prefer(a, b) { a } else { b };
+        Self {
+            certain_mm3: pick(self.certain_mm3, other.certain_mm3),
+            possible_mm3: pick(self.possible_mm3, other.possible_mm3),
+        }
+    }
+
     fn named(self) -> [(&'static str, Number); 2] {
         [(CERTAIN, self.certain_mm3), (POSSIBLE, self.possible_mm3)]
     }

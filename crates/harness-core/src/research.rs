@@ -186,7 +186,7 @@ impl Verdict {
     }
 }
 
-/// One arm's trials reduced to numbers on the primary metric.
+/// One arm's trials reduced to primary-metric statistics or stock-volume ranges.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArmSummary {
     pub arm: String,
@@ -207,6 +207,12 @@ pub struct ArmSummary {
     /// Range for the mean remaining volume of built-in stock trials only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stock_mean_bounds: Option<StockBounds>,
+    /// Range for the minimum remaining volume of built-in stock trials only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stock_min_bounds: Option<StockBounds>,
+    /// Range for the maximum remaining volume of built-in stock trials only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stock_max_bounds: Option<StockBounds>,
     /// `None` for the baseline.
     pub verdict: Option<Verdict>,
     pub reasons: Vec<String>,
@@ -734,6 +740,8 @@ impl Experiment {
         let mut stock_lower = BigRational::zero();
         let mut stock_upper = BigRational::zero();
         let mut stock_count = 0;
+        let mut stock_min: Option<StockBounds> = None;
+        let mut stock_max: Option<StockBounds> = None;
         for trial in self.trials.iter().filter(|trial| trial.arm == arm) {
             if trial.truth != criterion.evidence {
                 excluded += 1;
@@ -746,15 +754,23 @@ impl Experiment {
             if let Some(value) = trial.measurements.get(&criterion.primary) {
                 values.push(value.get());
                 if stock {
-                    if let Some((lower, upper)) = trial
+                    if let Some((bounds, (lower, upper))) = trial
                         .stock_model
                         .as_ref()
                         .and_then(|run| run.bounds(&trial.measurements))
-                        .and_then(exact_stock_bounds)
+                        .and_then(|bounds| Some((bounds, exact_stock_bounds(bounds)?)))
                     {
                         stock_lower += lower;
                         stock_upper += upper;
                         stock_count += 1;
+                        stock_min = Some(
+                            stock_min
+                                .map_or(bounds, |min| min.component_extreme(bounds, |a, b| a < b)),
+                        );
+                        stock_max = Some(
+                            stock_max
+                                .map_or(bounds, |max| max.component_extreme(bounds, |a, b| a > b)),
+                        );
                     }
                 }
             }
@@ -774,19 +790,14 @@ impl Experiment {
                 }
             }
         }
-        let stats = stats(&values);
+        let stats = if stock { None } else { stats(&values) };
         let number =
             |pick: fn(&Stats) -> f64| stats.as_ref().map(pick).map(Number::new).transpose();
-        // Deterministic stock-model verdicts do not report trial-to-trial spread.
         // Widely scattered trials can have a spread above the largest
         // recordable number. It is then left out; the verdict does not use it.
-        let std_dev = if stock {
-            None
-        } else {
-            stats
-                .as_ref()
-                .and_then(|s| Number::new(s.variance.sqrt()).ok())
-        };
+        let std_dev = stats
+            .as_ref()
+            .and_then(|s| Number::new(s.variance.sqrt()).ok());
         let stock_bounds = (stock_count != 0 && stock_count == values.len()).then(|| {
             let count = BigInt::from(stock_count);
             (stock_lower / &count, stock_upper / &count)
@@ -809,6 +820,8 @@ impl Experiment {
                 std_dev,
                 improvement_percent: None,
                 stock_mean_bounds,
+                stock_min_bounds: stock_bounds.as_ref().and(stock_min),
+                stock_max_bounds: stock_bounds.as_ref().and(stock_max),
                 verdict: None,
                 reasons: Vec::new(),
             },
@@ -1597,6 +1610,8 @@ mod tests {
                 std_dev: None,
                 improvement_percent: None,
                 stock_mean_bounds: None,
+                stock_min_bounds: None,
+                stock_max_bounds: None,
                 verdict: None,
                 reasons: Vec::new(),
             },
