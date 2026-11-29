@@ -13,7 +13,10 @@ use self::interval::{norm, Interval as I, Vector};
 use self::kinematic::JointMotion;
 use self::volume::GridVolume;
 use crate::math::EPS;
-use crate::{JointPose, Machine, SolveError, ToolAssembly, ToolError, ToolPose, Vec3, WorkOffset};
+use crate::{
+    JointPose, Machine, MachineProfile, SolveError, ToolAssembly, ToolError, ToolPose, Vec3,
+    WorkOffset,
+};
 pub use refinement::TargetRefinement;
 
 const MAX_CELLS: usize = 1 << 22;
@@ -95,6 +98,16 @@ pub struct Stock {
     axes: [Vec<I>; 3],
     cells: Vec<Material>,
     uniform_volume: Option<GridVolume>,
+    outer_envelope: [Vec3; 2],
+    last_verified_cut: Option<Box<VerifiedCutEnd>>,
+}
+
+#[derive(Debug, Clone)]
+struct VerifiedCutEnd {
+    profile: MachineProfile,
+    tool: ToolAssembly,
+    work_offset: WorkOffset,
+    joints: JointPose,
 }
 
 impl Stock {
@@ -136,6 +149,8 @@ impl Stock {
             axes,
             cells: vec![Material::Certain; count],
             uniform_volume: Some(volume),
+            outer_envelope: [min_mm, max_mm],
+            last_verified_cut: None,
         })
     }
 
@@ -184,6 +199,8 @@ impl Stock {
         }
         let exact_edges = self.uniform_volume.is_none();
         let mut target = self.clone();
+        target.outer_envelope = outer;
+        target.last_verified_cut = None;
         target.classify_blank(|cell| {
             if (0..3).any(|i| {
                 if exact_edges {

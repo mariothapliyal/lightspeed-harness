@@ -996,25 +996,54 @@ fn refined_grid_distinguishes_a_tenth_of_clearance_from_a_tenth_of_gouge() {
         start.linear_mm = [2.0, 0.0, 15.8 - 15.0];
         let mut end = start.clone();
         end.linear_mm[2] += 2.0;
-        let retract = setup
-            .verify_move(
-                JointMove {
-                    start: &start,
-                    end: &end,
-                    duration_s: 2.0,
-                    kind: MoveKind::Traverse,
-                    mode: MotionMode::Rapid,
-                },
+        let rapid = |stock, end| {
+            setup
+                .verify_move(
+                    JointMove {
+                        start: &start,
+                        end,
+                        duration_s: 2.0,
+                        kind: MoveKind::Traverse,
+                        mode: MotionMode::Rapid,
+                    },
+                    stock,
+                )
+                .unwrap()
+        };
+        let retract = rapid(&cut, &end);
+        assert!(retract.contacts.is_empty(), "{retract:?}");
+        assert_eq!(
+            retract.next_stock.unwrap().volume_bounds(),
+            cut.volume_bounds()
+        );
+
+        let uncut = rapid(stock, &end);
+        for blocked in [
+            uncut,
+            rapid(
                 &cut,
-            )
-            .unwrap();
-        assert!(has_tool_contact(
-            &retract,
-            ToolMember::Cutter,
-            Obstacle::Stock,
-            Evidence::Possible
-        ));
-        assert!(retract.next_stock.is_none());
+                &JointPose {
+                    linear_mm: [8.0, 0.0, end.linear_mm[2]],
+                    ..end.clone()
+                },
+            ),
+            rapid(
+                &cut,
+                &JointPose {
+                    linear_mm: [2.0, 0.0, -0.4],
+                    ..end.clone()
+                },
+            ),
+        ] {
+            assert!(
+                blocked.contacts.iter().any(|contact| {
+                    contact.tool_member == Some(ToolMember::Cutter)
+                        && contact.obstacle == Obstacle::Stock
+                }),
+                "{blocked:?}"
+            );
+            assert!(blocked.next_stock.is_none());
+        }
 
         let with_jaw = VerificationSetup {
             bodies: &jaws,
@@ -1023,9 +1052,47 @@ fn refined_grid_distinguishes_a_tenth_of_clearance_from_a_tenth_of_gouge() {
         let mut parked = joint(0.0, 0.0);
         parked.linear_mm[2] = 10.0;
         let clamped = run(&with_jaw, stock, &parked, &parked, 1.0, MoveKind::Traverse);
-        assert!(clamped.contacts.iter().any(|contact| {
-            contact.obstacle == Obstacle::Target && contact.moving_body.as_deref() == Some("jaw")
-        }));
-        assert!(clamped.next_stock.is_none());
+        assert!(clamped.contacts.is_empty(), "{clamped:?}");
+        assert!(clamped.next_stock.is_some());
+
+        for bad_jaw in [
+            Body {
+                min_mm: Vec3(29.0, -4.0, 2.0),
+                ..jaws[0]
+            },
+            Body {
+                allow_stock_contact: false,
+                ..jaws[0]
+            },
+        ] {
+            let bodies = [bad_jaw];
+            let setup = VerificationSetup {
+                bodies: &bodies,
+                ..with_jaw
+            };
+            let blocked = run(&setup, stock, &parked, &parked, 1.0, MoveKind::Traverse);
+            assert!(
+                blocked.contacts.iter().any(|contact| {
+                    contact.obstacle == Obstacle::Target
+                        && contact.moving_body.as_deref() == Some("jaw")
+                }),
+                "{blocked:?}"
+            );
+            assert!(blocked.next_stock.is_none());
+        }
+
+        let mut at_jaw = joint(0.0, 0.0);
+        at_jaw.linear_mm = [34.0, 0.0, -22.0];
+        let clash = run(&with_jaw, stock, &at_jaw, &at_jaw, 1.0, MoveKind::Traverse);
+        assert!(
+            has_tool_contact(
+                &clash,
+                ToolMember::Holder,
+                Obstacle::Body("jaw".into()),
+                Evidence::Witnessed
+            ),
+            "{clash:?}"
+        );
+        assert!(clash.next_stock.is_none());
     }
 }

@@ -72,6 +72,8 @@ impl Stock {
             axes,
             cells: vec![Material::Certain; count],
             uniform_volume: None,
+            outer_envelope: outer,
+            last_verified_cut: None,
         };
         stock.classify_box_blank(inner, outer);
         let target = stock.box_on_grid(target_inner, target_outer)?;

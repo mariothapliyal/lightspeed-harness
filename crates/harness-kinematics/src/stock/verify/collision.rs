@@ -220,13 +220,36 @@ fn tool_grid(
     stock: &Stock,
     span: Placement,
     samples: &[Placement],
+    cut_end: Option<(Placement, f64)>,
 ) -> Option<Evidence> {
     check_grid(
         stock,
         span.tip.map(|p| p + I::new(-shape.reach, shape.reach)),
-        |cell| shape.may_touch(cell, span),
+        |cell| {
+            // A constant-radius cutter moving away along its axis stays within
+            // the old bore below its upper cap. It cannot move below the old tip.
+            !cut_end.is_some_and(|(at, length)| at.cutter_coordinates(cell).0.hi <= length)
+                && shape.may_touch(cell, span)
+        },
         |p| samples.iter().any(|&at| shape.contains(p, at)),
     )
+}
+
+fn retract_cut_end(
+    setup: &VerificationSetup<'_>,
+    motion: &JointMotion<'_>,
+    stock: &Stock,
+) -> Option<(Placement, f64)> {
+    let cut = stock.last_verified_cut.as_deref()?;
+    let profile = &setup.tool.segments()[0].profile;
+    (cut.joints == *motion.start
+        && cut.profile == *setup.machine.profile()
+        && cut.tool == *setup.tool
+        && cut.work_offset == *setup.work_offset
+        && setup.tool.cutter_radial_tolerance_mm() == [0.0; 2]
+        && profile.windows(2).all(|p| p[0].radius_mm == p[1].radius_mm)
+        && motion.is_axial_retract())
+    .then(|| (motion.at(I::point(0.0)), setup.tool.cutting_length_mm()))
 }
 
 fn body_grid(
@@ -248,6 +271,15 @@ fn body_grid(
                 .any(|&t| contains(local, motion.transform(p, BodyFrame::Part, body.frame, t)))
         },
     )
+}
+
+fn clear_of_target_interior(body: &Body<'_>, target: &Stock) -> bool {
+    if body.frame != BodyFrame::Part || !body.allow_stock_contact {
+        return false;
+    }
+    let jaw = bounds(body);
+    let [min, max] = target.outer_envelope.map(vector);
+    (0..3).any(|i| jaw[i].hi <= min[i].lo || max[i].hi <= jaw[i].lo)
 }
 
 fn body_pair(
@@ -279,12 +311,16 @@ pub(super) fn check(
     setup: &VerificationSetup<'_>,
     motion: &JointMotion<'_>,
     kind: MoveKind,
+    rapid_traverse: bool,
     stock: &Stock,
 ) -> (Vec<Contact>, Stock) {
     let cutting = kind == MoveKind::Cut;
     let full_tool = ToolShape::assembly(setup.tool, false);
     let stock_tool = ToolShape::assembly(setup.tool, cutting);
     let cutter = cutting.then(|| Cutter::new(setup.tool));
+    let cut_end = rapid_traverse
+        .then(|| retract_cut_end(setup, motion, stock))
+        .flatten();
     let mut next_stock = stock.clone();
     let mut contacts: Vec<Contact> = Vec::new();
     for (subspan, [span, from, to]) in spans(setup.subdivisions).enumerate() {
@@ -318,7 +354,13 @@ pub(super) fn check(
                 Some(shape.member),
                 Obstacle::Stock,
                 None,
-                tool_grid(shape, &next_stock, part_span, &part_samples[..count]),
+                tool_grid(
+                    shape,
+                    &next_stock,
+                    part_span,
+                    &part_samples[..count],
+                    cut_end.filter(|_| shape.member == ToolMember::Cutter),
+                ),
             );
         }
         for shape in &full_tool {
@@ -326,7 +368,7 @@ pub(super) fn check(
                 Some(shape.member),
                 Obstacle::Target,
                 None,
-                tool_grid(shape, setup.target, part_span, &part_samples),
+                tool_grid(shape, setup.target, part_span, &part_samples, None),
             );
         }
         for (i, body) in setup.bodies.iter().enumerate() {
@@ -347,7 +389,11 @@ pub(super) fn check(
                 (Obstacle::Stock, &next_stock, &samples[..count]),
                 (Obstacle::Target, setup.target, &samples[..]),
             ] {
-                if material == Obstacle::Stock && body.allow_stock_contact {
+                if match material {
+                    Obstacle::Stock => body.allow_stock_contact,
+                    Obstacle::Target => clear_of_target_interior(body, grid),
+                    Obstacle::Body(_) => false,
+                } {
                     continue;
                 }
                 record(
