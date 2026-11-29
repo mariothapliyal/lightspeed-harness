@@ -3,16 +3,18 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn git_output(dir: &Path, args: &[&str]) -> Option<String> {
+fn git_bytes(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
     let output = Command::new("git")
         .args(args)
         .current_dir(dir)
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .output()
         .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = String::from_utf8(output.stdout).ok()?;
+    output.status.success().then_some(output.stdout)
+}
+
+fn git_output(dir: &Path, args: &[&str]) -> Option<String> {
+    let text = String::from_utf8(git_bytes(dir, args)?).ok()?;
     let trimmed = text.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
@@ -28,8 +30,25 @@ fn watch_git_path(dir: &Path, git_rel: &str, only_if_exists: bool) -> Option<Pat
     }
 }
 
+fn watch_worktree(dir: &Path) -> Option<()> {
+    let root = PathBuf::from(git_output(dir, &["rev-parse", "--show-toplevel"])?);
+    let tracked = git_bytes(&root, &["ls-files", "--cached", "-z"])?;
+    for file in tracked
+        .split(|byte| *byte == 0)
+        .filter(|file| !file.is_empty())
+    {
+        if let Ok(file) = std::str::from_utf8(file) {
+            if !file.contains(['\r', '\n']) {
+                println!("cargo:rerun-if-changed={}", root.join(file).display());
+            }
+        }
+    }
+    Some(())
+}
+
 fn main() {
     println!("cargo:rerun-if-env-changed=HARNESS_COMMIT");
+    println!("cargo:rerun-if-changed=build.rs");
 
     let manifest_dir = env::var_os("CARGO_MANIFEST_DIR")
         .map(PathBuf::from)
@@ -48,13 +67,27 @@ fn main() {
         }
     }
     watch_git_path(&manifest_dir, "packed-refs", true);
+    watch_git_path(&manifest_dir, "index", true);
+    watch_worktree(&manifest_dir);
 
-    let commit = env::var("HARNESS_COMMIT")
+    let supplied = env::var("HARNESS_COMMIT")
         .ok()
         .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
-        .or_else(|| git_output(&manifest_dir, &["rev-parse", "HEAD"]))
+        .filter(|value| !value.is_empty());
+    let dirty = git_bytes(
+        &manifest_dir,
+        &["status", "--porcelain", "--untracked-files=no", "-z"],
+    )
+    .map(|changes| !changes.is_empty());
+    let mut commit = supplied
+        .or_else(|| {
+            dirty?;
+            git_output(&manifest_dir, &["rev-parse", "HEAD"])
+        })
         .unwrap_or_default();
+    if dirty == Some(true) && !commit.is_empty() && !commit.ends_with("-dirty") {
+        commit.push_str("-dirty");
+    }
 
     println!("cargo:rustc-env=HARNESS_COMMIT={commit}");
 }

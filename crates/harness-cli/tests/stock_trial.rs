@@ -200,10 +200,12 @@ fn records_computed_bounds_with_replayable_evidence() {
             .is_err());
         let evidence: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(evidence["model"], "stock-model/1");
-        let commit = HARNESS_COMMIT.unwrap();
-        assert_eq!(commit.len(), 40);
-        assert!(commit.bytes().all(|b| b.is_ascii_hexdigit()));
-        assert_eq!(evidence["harness_commit"], commit);
+        if let Some(commit) = HARNESS_COMMIT {
+            let hash = commit.strip_suffix("-dirty").unwrap_or(commit);
+            assert_eq!(hash.len(), 40);
+            assert!(hash.bytes().all(|b| b.is_ascii_hexdigit()));
+        }
+        assert_eq!(evidence["harness_commit"], json!(HARNESS_COMMIT));
         assert_eq!(evidence["truth"], "simulated");
         assert_eq!(evidence["experiment"], "e1");
         assert_eq!(evidence["arm"], trial["arm"]);
@@ -401,6 +403,46 @@ fn splitting_the_same_path_cannot_win_on_a_tighter_upper_bound() {
 }
 
 #[test]
+fn stock_statistics_bound_minimum_and_maximum_independently_of_the_primary() {
+    let h = Harness::new();
+    let mut experiment = spec("simulated");
+    experiment["metrics"]
+        .as_object_mut()
+        .unwrap()
+        .remove(CERTAIN);
+    h.open(&experiment);
+    let spot = h.file("spot.json", &stock());
+    h.simulate("base", &spot, true);
+    let mut no_cut = stock();
+    no_cut["cuts"][0]["joints"]["linear_mm"][2] = json!(8);
+    let no_cut = h.file("no-cut.json", &no_cut);
+    h.simulate("base", &no_cut, true);
+
+    let result = h.run(&["research", "conclude", "e1"], true);
+    let conclusion = &result["metadata"]["conclusion"];
+    let baseline = &conclusion["baseline"];
+    let candidate = &conclusion["candidates"][0];
+    assert_eq!(baseline["counted"], 2);
+    assert_eq!(candidate["counted"], 0);
+    for stat in ["mean", "min", "max", "std_dev"] {
+        assert_eq!(baseline[stat], Value::Null);
+        assert_eq!(candidate[stat], Value::Null);
+    }
+    for (stat, lower, upper) in [
+        ("stock_mean_bounds", 2.0, 2.5),
+        ("stock_min_bounds", 1.0, 2.0),
+        ("stock_max_bounds", 3.0, 3.0),
+    ] {
+        assert_eq!(
+            baseline[stat],
+            json!({"certain_mm3": lower, "possible_mm3": upper})
+        );
+        assert!(candidate.get(stat).is_none());
+    }
+    assert_eq!(candidate["verdict"], "inconclusive");
+}
+
+#[test]
 fn comparable_distinct_runs_can_promote_a_simulated_practice() {
     let h = Harness::new();
     h.open(&spec("simulated"));
@@ -451,6 +493,11 @@ fn comparable_distinct_runs_can_promote_a_simulated_practice() {
     assert_eq!(practice["rule"], "stock-separated-mean-bounds/1");
     assert!(practice["result"]["std_dev"].is_null());
     assert!(practice["baseline"]["std_dev"].is_null());
+    for stat in ["stock_mean_bounds", "stock_min_bounds", "stock_max_bounds"] {
+        assert!(practice["result"][stat].is_object());
+        assert_eq!(practice["result"][stat], conclusion["candidates"][0][stat]);
+        assert_eq!(practice["baseline"][stat], conclusion["baseline"][stat]);
+    }
     let listed = h.run(&["research", "practices"], true);
     assert_eq!(listed["use-sweep"]["rule"], "stock-separated-mean-bounds/1");
 }
@@ -580,8 +627,13 @@ fn measured_verdict_excludes_a_stock_trial() {
     assert_eq!(summary["excluded"], 1);
     assert_eq!(summary["verdict"], "supported");
     assert_eq!(summary["improvement_percent"], 50.0);
+    assert_eq!(summary["mean"], 1.0);
+    assert_eq!(summary["min"], 1.0);
+    assert_eq!(summary["max"], 1.0);
     assert_eq!(summary["std_dev"], 0.0);
     assert!(summary.get("stock_mean_bounds").is_none());
+    assert!(summary.get("stock_min_bounds").is_none());
+    assert!(summary.get("stock_max_bounds").is_none());
     assert!(summary["reasons"][0]
         .as_str()
         .unwrap()
