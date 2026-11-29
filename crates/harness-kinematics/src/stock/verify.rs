@@ -8,7 +8,7 @@ use std::collections::HashSet;
 
 use thiserror::Error;
 
-use super::{kinematic::JointMotion, Stock, MAX_SWEEP_STEPS};
+use super::{kinematic::JointMotion, Stock, VerifiedCutEnd, MAX_SWEEP_STEPS};
 use crate::{JointPose, Machine, Side, SolveError, ToolAssembly, Vec3, WorkOffset, Workpiece};
 
 pub use super::kinematic::BodyFrame;
@@ -54,7 +54,8 @@ pub struct Body<'a> {
     pub min_mm: Vec3,
     pub max_mm: Vec3,
     /// True only for an intentional stock contact, such as a jaw or table.
-    /// Does not allow contact with protected target material.
+    /// In the part frame this also permits contact with, but not penetration
+    /// of, the protected target's outer envelope.
     pub allow_stock_contact: bool,
 }
 
@@ -69,7 +70,7 @@ pub struct VerificationSetup<'a> {
     /// One entry in profile rotary order; required for axes declaring load limits.
     pub rotary_workpieces: &'a [Option<Workpiece>],
     /// Protected target material in part coordinates. This may be inset by a
-    /// declared machining tolerance; contact with the protected region blocks.
+    /// declared machining tolerance. Tool contact with the protected region blocks.
     pub target: &'a Stock,
     /// Required for cuts. Values are job declarations, not machine defaults.
     pub cutting_limits: Option<CuttingLimits>,
@@ -150,8 +151,20 @@ impl VerificationSetup<'_> {
         } else {
             movement.kind
         };
-        let (contacts, replayed) = collision::check(self, &motion, kind, stock);
-        let next_stock = (limits.is_empty() && contacts.is_empty()).then_some(replayed);
+        let rapid_traverse =
+            movement.mode == MotionMode::Rapid && movement.kind == MoveKind::Traverse;
+        let (contacts, mut replayed) = collision::check(self, &motion, kind, rapid_traverse, stock);
+        let next_stock = (limits.is_empty() && contacts.is_empty()).then(|| {
+            replayed.last_verified_cut = (kind == MoveKind::Cut).then(|| {
+                Box::new(VerifiedCutEnd {
+                    profile: self.machine.profile().clone(),
+                    tool: self.tool.clone(),
+                    work_offset: *self.work_offset,
+                    joints: movement.end.clone(),
+                })
+            });
+            replayed
+        });
         Ok(MoveReport {
             scope: if stock.uniform_volume.is_none()
                 && self.target.uniform_volume.is_none()

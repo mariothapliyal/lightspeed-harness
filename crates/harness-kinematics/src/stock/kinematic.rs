@@ -34,6 +34,27 @@ impl JointMotion<'_> {
         self.tool_at(BodyFrame::Part, t)
     }
 
+    pub(super) fn is_axial_retract(&self) -> bool {
+        if self.start.rotary_deg != self.end.rotary_deg {
+            return false;
+        }
+        let [a, b, c] = self.control_on_head(I::point(0.0)).1;
+        let [x, y, z] = self.with_linear_velocity([I::point(0.0); 3]);
+        [y * c - z * b, z * a - x * c, x * b - y * a] == [I::point(0.0); 3]
+            && dot([x, y, z], [a, b, c]).lo > 0.0
+    }
+
+    fn with_linear_velocity(&self, mut velocity: Vector) -> Vector {
+        for (i, joint) in self.machine.profile().linear.iter().enumerate() {
+            let delta = I::sum_points(self.end.linear_mm[i], -self.start.linear_mm[i]);
+            velocity = add(
+                velocity,
+                scale(vector(joint.tool_relative_direction()), delta),
+            );
+        }
+        velocity
+    }
+
     /// Upper and lower bounds on tip speed and tipward speed per unit of joint progress.
     pub(super) fn cutting_motion(&self, t: I) -> [I; 2] {
         let profile = self.machine.profile();
@@ -62,7 +83,7 @@ impl JointMotion<'_> {
                 velocity,
             )
         };
-        let (tip, axis, mut velocity) = rotary
+        let (tip, axis, velocity) = rotary
             .clone()
             .rev()
             .filter(|(_, joint)| joint.side == Side::Head)
@@ -70,13 +91,7 @@ impl JointMotion<'_> {
                 rotate(state, joint, 1.0)
             });
         let tip = self.translate_between(tip, Some(Side::Head), Some(Side::Table), t);
-        for (i, joint) in profile.linear.iter().enumerate() {
-            let delta = I::sum_points(self.end.linear_mm[i], -self.start.linear_mm[i]);
-            velocity = add(
-                velocity,
-                scale(vector(joint.tool_relative_direction()), delta),
-            );
-        }
+        let velocity = self.with_linear_velocity(velocity);
         let (_, axis, velocity) = rotary
             .filter(|(_, joint)| joint.side == Side::Table)
             .fold((tip, axis, velocity), |state, joint| {
