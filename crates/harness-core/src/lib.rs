@@ -5,6 +5,7 @@
 //! - [`revision`]: exact part states identified by the hash of their contents.
 //! - [`state`]: the current view, rebuilt by replaying the log.
 //! - [`research`]: the R&D harness: experiments, trials, verdicts and promoted practices.
+//! - [`ledger`]: versioned workflow procedures.
 //! - [`hub`]: the only way to change anything, through typed commands.
 //! - [`units`]: lengths that always carry their unit.
 //! - [`requirement`]: requirements and open questions, each with its source.
@@ -23,6 +24,7 @@ pub mod geometry;
 pub mod hub;
 pub mod ids;
 pub mod intake;
+pub mod ledger;
 pub mod requirement;
 pub mod research;
 pub mod result;
@@ -37,6 +39,7 @@ pub use hub::{Command, Context, Hub, Role};
 pub use ids::{
     ActorId, Digest, ExperimentId, PartId, PracticeId, ProcedureId, RunId, StepId, TenantId,
 };
+pub use ledger::LedgerCommand;
 pub use research::ResearchCommand;
 pub use result::ToolResult;
 pub use units::{Length, LengthUnit};

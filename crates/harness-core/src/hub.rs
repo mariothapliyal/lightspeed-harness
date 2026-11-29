@@ -18,6 +18,7 @@ use crate::evidence::EvidenceContent;
 use crate::geometry::{GeometryInput, GeometryReport, GeometryWorker};
 use crate::ids::{ActorId, Digest, PartId, TenantId};
 use crate::intake::{self, Proposal};
+use crate::ledger::{LedgerCommand, LedgerEvent};
 use crate::requirement::{Measure, QuestionContent, RequirementContent, RequirementKind, Source};
 use crate::research::ResearchCommand;
 use crate::result::ToolResult;
@@ -107,6 +108,7 @@ pub enum Command {
     },
     /// A command of the R&D harness.
     Research(ResearchCommand),
+    Ledger(LedgerCommand),
     DeclareMachineProfile {
         content: MachineProfile,
     },
@@ -133,7 +135,60 @@ pub enum Command {
     GetCapabilities,
 }
 
+macro_rules! command_kinds {
+    ($($variant:pat => $name:literal),+ $(,)?) => {
+        /// The command's stable name in a ledger procedure.
+        pub fn kind(&self) -> &'static str {
+            match self {
+                $($variant => $name,)+
+            }
+        }
+
+        pub(crate) fn is_known_kind(name: &str) -> bool {
+            matches!(
+                name,
+                $($name)|+ |
+                    "start_run" | "start_attempt" | "finish_attempt" |
+                    "record_deviation" | "decide_approval" | "finish_run"
+            )
+        }
+
+        #[cfg(test)]
+        const IMPLEMENTED_KINDS: &'static [&'static str] = &[$($name),+];
+    };
+}
+
 impl Command {
+    command_kinds! {
+        Self::CreatePart { .. } => "create_part",
+        Self::AddArtifact { .. } => "add_artifact",
+        Self::CreateRevision { .. } => "create_revision",
+        Self::AddRequirement { .. } => "add_requirement",
+        Self::ConfirmRequirement { .. } => "confirm_requirement",
+        Self::RaiseQuestion { .. } => "raise_question",
+        Self::AnswerQuestion { .. } => "answer_question",
+        Self::ReadIntake { .. } => "read_intake",
+        Self::InspectGeometry { .. } => "inspect_geometry",
+        Self::SummarizeGeometry { .. } => "summarize_geometry",
+        Self::RenderGeometry { .. } => "render_geometry",
+        Self::CheckRequirements { .. } => "check_requirements",
+        Self::Research(ResearchCommand::OpenExperiment { .. }) => "research.open_experiment",
+        Self::Research(ResearchCommand::RecordTrial { .. }) => "research.record_trial",
+        Self::Research(ResearchCommand::RecordStockTrial(_)) => "research.record_stock_trial",
+        Self::Research(ResearchCommand::ConcludeExperiment { .. }) => "research.conclude_experiment",
+        Self::Research(ResearchCommand::PromotePractice { .. }) => "research.promote_practice",
+        Self::Research(ResearchCommand::RetirePractice { .. }) => "research.retire_practice",
+        Self::Ledger(LedgerCommand::RegisterProcedure { .. }) => "register_procedure",
+        Self::DeclareMachineProfile { .. } => "declare_machine_profile",
+        Self::DeclarePriceBook { .. } => "declare_price_book",
+        Self::CheckDfm { .. } => "check_dfm",
+        Self::ProposeOptions { .. } => "propose_options",
+        Self::RequestQuote { .. } => "request_quote",
+        Self::GetQuote { .. } => "get_quote",
+        Self::CompareQuotes { .. } => "compare_quotes",
+        Self::GetCapabilities => "get_capabilities",
+    }
+
     fn records_shop_bindings(&self) -> bool {
         matches!(self, Self::CheckDfm { .. } | Self::RequestQuote { .. })
     }
@@ -147,6 +202,22 @@ impl Command {
                     | Self::CompareQuotes { .. }
                     | Self::GetCapabilities
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::Command;
+
+    #[test]
+    fn every_implemented_command_kind_is_known_and_unique() {
+        let mut seen = BTreeSet::new();
+        for &kind in Command::IMPLEMENTED_KINDS {
+            assert!(Command::is_known_kind(kind));
+            assert!(seen.insert(kind), "duplicate command kind {kind}");
+        }
     }
 }
 
@@ -667,6 +738,17 @@ impl Hub {
             Command::Research(command) => {
                 let (record, result) = state.research.plan(command)?;
                 Plan::new(result).event(EventKind::Research { record })
+            }
+            Command::Ledger(LedgerCommand::RegisterProcedure { content }) => {
+                let procedure = content.id()?;
+                let result = ToolResult::success(format!(
+                    "Registered procedure {} as {procedure}.",
+                    content.name
+                ))
+                .meta("procedure", procedure.as_str());
+                Plan::new(result).event(EventKind::Ledger {
+                    record: LedgerEvent::ProcedureRegistered { procedure, content },
+                })
             }
             Command::DeclareMachineProfile { content } => {
                 self.plan_declare_profile(context, state, content)?

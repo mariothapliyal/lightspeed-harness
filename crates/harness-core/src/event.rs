@@ -15,6 +15,7 @@ use crate::canonical;
 use crate::error::{Error, Result};
 use crate::evidence::EvidenceContent;
 use crate::ids::{ActorId, Digest, PartId, RunId, StepId, TenantId};
+use crate::ledger::LedgerEvent;
 use crate::requirement::{QuestionContent, RequirementContent};
 use crate::research::ResearchEvent;
 use crate::revision::RevisionContent;
@@ -67,6 +68,9 @@ pub enum EventKind {
     /// A record of the R&D harness.
     Research {
         record: ResearchEvent,
+    },
+    Ledger {
+        record: LedgerEvent,
     },
     MachineProfileDeclared {
         name: String,
