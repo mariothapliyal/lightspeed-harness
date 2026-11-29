@@ -548,6 +548,7 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
         tenant,
         actor,
         role: Role::Staff,
+        run: None,
     };
     match request(cli.action, &context.actor).map_err(bad_input)? {
         Request::Command(command) => {

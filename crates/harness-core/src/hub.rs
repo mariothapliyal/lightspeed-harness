@@ -13,7 +13,7 @@ use serde_json::json;
 
 use crate::artifact::{ArtifactStore, FsArtifactStore};
 use crate::error::{Error, Result};
-use crate::event::{EventKind, FsEventLog, TenantLock};
+use crate::event::{EventKind, FsEventLog, RunLink, TenantLock};
 use crate::evidence::EvidenceContent;
 use crate::geometry::{GeometryInput, GeometryReport, GeometryWorker};
 use crate::ids::{ActorId, Digest, PartId, TenantId};
@@ -40,6 +40,7 @@ pub struct Context {
     pub tenant: TenantId,
     pub actor: ActorId,
     pub role: Role,
+    pub run: Option<RunLink>,
 }
 
 #[derive(Clone, Debug)]
@@ -470,9 +471,14 @@ impl Hub {
             }
         }
         let mut result = plan.result;
-        let appended =
-            self.log
-                .append_all_locked(writer, &context.actor, at_ms, Some(state.seq), plan.kinds);
+        let appended = self.log.append_all_locked(
+            writer,
+            &context.actor,
+            at_ms,
+            Some(state.seq),
+            context.run.as_ref(),
+            plan.kinds,
+        );
         let events = match appended {
             Ok(events) => events,
             Err(error) => {

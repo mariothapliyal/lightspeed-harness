@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::canonical;
 use crate::error::{Error, Result};
 use crate::evidence::EvidenceContent;
-use crate::ids::{ActorId, Digest, PartId, TenantId};
+use crate::ids::{ActorId, Digest, PartId, RunId, StepId, TenantId};
 use crate::requirement::{QuestionContent, RequirementContent};
 use crate::research::ResearchEvent;
 use crate::revision::RevisionContent;
@@ -81,6 +81,14 @@ pub enum EventKind {
     },
 }
 
+/// The run attempt associated with a command's events.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunLink {
+    pub run: RunId,
+    pub step: StepId,
+    pub attempt: u32,
+}
+
 /// The hashed part of an event.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventBody {
@@ -93,6 +101,8 @@ pub struct EventBody {
     pub kind: EventKind,
     /// Digest of the previous event, or all zeros for the first.
     pub prev: Digest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<RunLink>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -390,7 +400,7 @@ impl FsEventLog {
         kinds: Vec<EventKind>,
     ) -> Result<Vec<Event>> {
         let lock = self.lock_tenant(tenant)?;
-        self.append_all_locked(&lock, actor, at_ms, base_seq, kinds)
+        self.append_all_locked(&lock, actor, at_ms, base_seq, None, kinds)
     }
 
     /// `append_all` for a caller that already holds the tenant's lock.
@@ -400,6 +410,7 @@ impl FsEventLog {
         actor: &ActorId,
         at_ms: u64,
         base_seq: Option<u64>,
+        run: Option<&RunLink>,
         kinds: Vec<EventKind>,
     ) -> Result<Vec<Event>> {
         let tenant = &lock.tenant;
@@ -450,6 +461,7 @@ impl FsEventLog {
                 actor: actor.clone(),
                 kind,
                 prev: head.digest,
+                run: run.cloned(),
             };
             let event = Event {
                 digest: canonical::digest(&body)?,
@@ -727,12 +739,12 @@ mod tests {
             .lock_tenant(&tenant())
             .unwrap();
         let actor = ActorId::parse("library").unwrap();
-        let refused = log.append_all_locked(&wrong, &actor, 9, None, vec![part_created("d")]);
+        let refused = log.append_all_locked(&wrong, &actor, 9, None, None, vec![part_created("d")]);
         assert!(matches!(refused, Err(Error::Invalid { .. })), "{refused:?}");
         assert_eq!(log.read(&tenant()).unwrap().len(), 3);
         let right = log.lock_tenant(&tenant()).unwrap();
         let appended = log
-            .append_all_locked(&right, &actor, 9, None, vec![part_created("d")])
+            .append_all_locked(&right, &actor, 9, None, None, vec![part_created("d")])
             .unwrap();
         assert_eq!(appended[0].body.seq, 4);
     }

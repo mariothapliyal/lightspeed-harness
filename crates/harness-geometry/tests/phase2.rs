@@ -69,6 +69,7 @@ fn context(tenant: &str, role: Role) -> Context {
         tenant: TenantId::parse(tenant).unwrap(),
         actor: ActorId::parse("tester").unwrap(),
         role,
+        run: None,
     }
 }
 

@@ -32,8 +32,11 @@ pub mod state;
 pub mod units;
 
 pub use error::{Error, Result};
+pub use event::RunLink;
 pub use hub::{Command, Context, Hub, Role};
-pub use ids::{ActorId, Digest, ExperimentId, PartId, PracticeId, TenantId};
+pub use ids::{
+    ActorId, Digest, ExperimentId, PartId, PracticeId, ProcedureId, RunId, StepId, TenantId,
+};
 pub use research::ResearchCommand;
 pub use result::ToolResult;
 pub use units::{Length, LengthUnit};
