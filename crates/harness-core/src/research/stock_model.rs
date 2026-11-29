@@ -374,6 +374,10 @@ pub fn record_stock_trial(
     let (record, _) = state.research.plan(command.clone())?;
     ResearchState::check_limits(&record)?;
     state.research.check(&record, &state.artifacts)?;
+    let command = Command::Research(command);
+    if let Some(link) = &context.run {
+        state.ledger.check_link(link, command.kind())?;
+    }
 
     let stored = hub.execute(
         context,
@@ -386,7 +390,7 @@ pub fn record_stock_trial(
     if !stored.ok {
         return Ok(stored);
     }
-    let mut result = hub.execute(context, Command::Research(command));
+    let mut result = hub.execute(context, command);
     if result.ok {
         return Ok(result.meta("truth", "simulated"));
     }
