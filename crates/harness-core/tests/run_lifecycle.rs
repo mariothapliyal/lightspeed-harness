@@ -1,0 +1,361 @@
+//! Step 3 proof: run links are admitted and observed against replayed attempts.
+
+#![allow(clippy::unwrap_used)]
+
+use harness_core::event::FsEventLog;
+use harness_core::ledger::{
+    AttemptOutcome, DeviationKind, ProcedureContent, ProcedureStep, Provenance, RunEnvironmentInput,
+};
+use harness_core::{
+    ActorId, Command, Context, Digest, Hub, LedgerCommand, PartId, ProcedureId, Role, RunId,
+    RunLink, StepId, TenantId, ToolResult,
+};
+
+struct Fixture {
+    dir: tempfile::TempDir,
+    hub: Hub,
+    log: FsEventLog,
+    ctx: Context,
+    procedure: Digest,
+    run: RunId,
+    step: StepId,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::open(dir.path());
+        let log = FsEventLog::new(dir.path());
+        let ctx = Context {
+            tenant: TenantId::parse("tenant").unwrap(),
+            actor: ActorId::parse("actor").unwrap(),
+            role: Role::Staff,
+            run: None,
+        };
+        let step = StepId::parse("input").unwrap();
+        let content = ProcedureContent {
+            name: ProcedureId::parse("procedure").unwrap(),
+            parent: None,
+            steps: vec![ProcedureStep {
+                id: step.clone(),
+                title: "Upload input".into(),
+                expects: vec!["add_artifact".into(), "finish_attempt".into()],
+                required: true,
+            }],
+        };
+        let procedure = content.id().unwrap();
+        accepted(hub.execute(
+            &ctx,
+            Command::Ledger(LedgerCommand::RegisterProcedure { content }),
+        ));
+        Self {
+            dir,
+            hub,
+            log,
+            ctx,
+            procedure,
+            step,
+            run: RunId::parse("run").unwrap(),
+        }
+    }
+
+    fn start_run(&self, environment: RunEnvironmentInput) -> LedgerCommand {
+        LedgerCommand::StartRun {
+            run: self.run.clone(),
+            procedure: self.procedure.clone(),
+            environment,
+            resumes: None,
+        }
+    }
+
+    fn start_attempt(&self, step: &StepId) -> LedgerCommand {
+        LedgerCommand::StartAttempt {
+            run: self.run.clone(),
+            step: step.clone(),
+        }
+    }
+
+    fn finish(&self, step: &StepId, outcome: AttemptOutcome) -> LedgerCommand {
+        LedgerCommand::FinishAttempt {
+            run: self.run.clone(),
+            step: step.clone(),
+            outcome,
+            reason: None,
+            result: None,
+        }
+    }
+
+    fn deviation(&self, step: &StepId, kind: DeviationKind, reason: &str) -> LedgerCommand {
+        LedgerCommand::RecordDeviation {
+            run: self.run.clone(),
+            step: step.clone(),
+            kind,
+            reason: reason.into(),
+        }
+    }
+
+    fn link(&self, step: &StepId, number: u32) -> Context {
+        Context {
+            run: Some(RunLink {
+                run: self.run.clone(),
+                step: step.clone(),
+                attempt: number,
+            }),
+            ..self.ctx.clone()
+        }
+    }
+
+    fn execute(&self, command: LedgerCommand) -> ToolResult {
+        self.hub.execute(&self.ctx, Command::Ledger(command))
+    }
+
+    fn refuse(&self, ctx: &Context, command: Command, reason: &str) -> ToolResult {
+        let before = self.log.read(&ctx.tenant).unwrap();
+        let result = self.hub.execute(ctx, command);
+        assert!(!result.ok, "{}", result.summary);
+        assert!(result.summary.contains(reason), "{}", result.summary);
+        assert_eq!(self.log.read(&ctx.tenant).unwrap(), before);
+        result
+    }
+
+    fn replay(&self) -> harness_core::state::TenantState {
+        let replayed = Hub::open(self.dir.path()).verify(&self.ctx.tenant).unwrap();
+        assert_eq!(self.hub.state(&self.ctx.tenant).unwrap(), replayed);
+        replayed
+    }
+}
+
+fn accepted(result: ToolResult) -> ToolResult {
+    assert!(result.ok, "{}", result.summary);
+    result
+}
+
+fn upload() -> Command {
+    Command::AddArtifact {
+        bytes: b"test input".to_vec(),
+        media_type: "text/plain".into(),
+        name: None,
+    }
+}
+
+fn create_part() -> Command {
+    Command::CreatePart {
+        part: PartId::parse("bracket").unwrap(),
+        name: "Bracket".into(),
+    }
+}
+
+#[test]
+fn linked_commands_require_an_expected_kind_and_the_current_open_attempt() {
+    let f = Fixture::new();
+    let linked = f.link(&f.step, 1);
+    f.refuse(&linked, upload(), "was not found");
+    accepted(f.execute(f.start_run(RunEnvironmentInput::default())));
+
+    let extra = StepId::parse("unknown").unwrap();
+    f.refuse(
+        &f.ctx,
+        Command::Ledger(f.start_attempt(&extra)),
+        "step unknown",
+    );
+    f.refuse(&f.link(&extra, 1), upload(), "step unknown");
+    f.refuse(
+        &f.ctx,
+        Command::Ledger(f.finish(&f.step, AttemptOutcome::Failed)),
+        "no open attempt",
+    );
+    assert_eq!(
+        accepted(f.execute(f.start_attempt(&f.step))).metadata["attempt"],
+        1
+    );
+    f.refuse(
+        &f.ctx,
+        Command::Ledger(f.start_attempt(&f.step)),
+        "already has an open attempt",
+    );
+    f.refuse(&linked, create_part(), "does not expect");
+    f.refuse(
+        &linked,
+        Command::Ledger(f.finish(&f.step, AttemptOutcome::Completed)),
+        "completion needs an observed linked event",
+    );
+
+    let mut failed = f.finish(&f.step, AttemptOutcome::Failed);
+    if let LedgerCommand::FinishAttempt { reason, result, .. } = &mut failed {
+        *reason = Some("not tried".into());
+        *result = Some(Digest::of(b"reported result"));
+    }
+    accepted(f.execute(failed));
+    f.refuse(&linked, upload(), "no open attempt");
+    assert_eq!(
+        accepted(f.execute(f.start_attempt(&f.step))).metadata["attempt"],
+        2
+    );
+    f.refuse(&linked, upload(), "does not name the open attempt");
+    let mut foreign = f.link(&f.step, 2);
+    foreign.tenant = TenantId::parse("other-tenant").unwrap();
+    f.refuse(&foreign, upload(), "was not found");
+    let added = accepted(f.hub.execute(&f.link(&f.step, 2), upload()));
+    accepted(f.execute(f.finish(&f.step, AttemptOutcome::Completed)));
+
+    let state = f.replay();
+    let attempts = &state.ledger.runs[&f.run].attempts[&f.step];
+    let failed = attempts[0].finish.as_ref().unwrap();
+    assert_eq!(failed.outcome, AttemptOutcome::Failed);
+    assert_eq!(failed.provenance, Provenance::Reported);
+    assert_eq!(failed.reason.as_deref(), Some("not tried"));
+    assert_eq!(failed.result, Some(Digest::of(b"reported result")));
+    assert!(attempts[0].linked_events.is_empty());
+    assert_eq!(
+        attempts[1].linked_events,
+        vec![added.metadata["event_seq"].as_u64().unwrap()]
+    );
+    assert_eq!(
+        attempts[1].finish.as_ref().unwrap().provenance,
+        Provenance::Observed
+    );
+}
+
+#[test]
+fn a_deviation_allows_an_extra_step_or_changes_a_planned_steps_commands() {
+    let f = Fixture::new();
+    accepted(f.execute(f.start_run(RunEnvironmentInput::default())));
+    let extra = StepId::parse("extra").unwrap();
+    f.refuse(
+        &f.ctx,
+        Command::Ledger(f.deviation(&extra, DeviationKind::Added, " ")),
+        "reason is empty",
+    );
+    f.refuse(
+        &f.ctx,
+        Command::Ledger(f.deviation(&extra, DeviationKind::Added, &"é".repeat(1001))),
+        "exceeds 2000 bytes",
+    );
+    accepted(f.execute(f.deviation(&extra, DeviationKind::Skipped, "No longer needed")));
+    f.refuse(
+        &f.ctx,
+        Command::Ledger(f.start_attempt(&extra)),
+        "step extra",
+    );
+    accepted(f.execute(f.deviation(&extra, DeviationKind::Changed, "Alternate command")));
+    f.refuse(
+        &f.ctx,
+        Command::Ledger(f.start_attempt(&extra)),
+        "step extra",
+    );
+    accepted(f.execute(f.deviation(&extra, DeviationKind::Added, "Gather another input")));
+    assert_eq!(
+        accepted(f.execute(f.start_attempt(&extra))).metadata["attempt"],
+        1
+    );
+    accepted(f.hub.execute(&f.link(&extra, 1), upload()));
+    accepted(f.execute(f.finish(&extra, AttemptOutcome::Completed)));
+
+    accepted(f.execute(f.start_attempt(&f.step)));
+    f.refuse(&f.link(&f.step, 1), create_part(), "does not expect");
+    accepted(f.execute(f.deviation(
+        &f.step,
+        DeviationKind::Changed,
+        "Use a part instead of a file",
+    )));
+    accepted(f.hub.execute(&f.link(&f.step, 1), create_part()));
+    let run = &f.replay().ledger.runs[&f.run];
+    assert_eq!(run.deviations.len(), 4);
+    assert_eq!(run.attempts[&extra][0].linked_events.len(), 1);
+    assert_eq!(run.attempts[&f.step][0].linked_events.len(), 1);
+}
+
+#[test]
+fn start_run_pins_the_environment_and_refuses_invalid_inputs_without_writing() {
+    let f = Fixture::new();
+    let start = |env| Command::Ledger(f.start_run(env));
+    let mut unknown_input = RunEnvironmentInput::default();
+    unknown_input
+        .inputs
+        .insert("spec".into(), Digest::of(b"not stored"));
+    f.refuse(&f.ctx, start(unknown_input), "run input artifact");
+
+    let mut secret = RunEnvironmentInput::default();
+    let fake_credential = "ghp_synthetic_test_marker";
+    secret
+        .models
+        .insert("planner".into(), fake_credential.into());
+    let refusal = f.refuse(&f.ctx, start(secret), "credential pattern");
+    assert!(!refusal.summary.contains(fake_credential));
+
+    let mut too_many = RunEnvironmentInput::default();
+    for i in 0..33 {
+        too_many.skills.insert(format!("skill-{i}"), "1".into());
+    }
+    f.refuse(&f.ctx, start(too_many), "more than 32 entries");
+    let mut too_long = RunEnvironmentInput::default();
+    too_long.tools.insert("x".into(), "é".repeat(128));
+    f.refuse(&f.ctx, start(too_long), "exceeds 256 bytes");
+
+    let input = accepted(f.hub.execute(&f.ctx, upload())).artifacts[0].clone();
+    let mut env = RunEnvironmentInput::default();
+    env.inputs.insert("spec".into(), input.clone());
+    env.models.insert("planner".into(), "model@version".into());
+    env.tools.insert("driver".into(), "1".into());
+    env.skills.insert("prepare".into(), "3".into());
+
+    let resume = |resumes| {
+        Command::Ledger(LedgerCommand::StartRun {
+            run: RunId::parse("continuation").unwrap(),
+            procedure: f.procedure.clone(),
+            environment: RunEnvironmentInput::default(),
+            resumes: Some(resumes),
+        })
+    };
+    f.refuse(&f.ctx, resume(f.run.clone()), "resumed run");
+    f.refuse(
+        &f.ctx,
+        Command::Ledger(LedgerCommand::StartRun {
+            run: f.run.clone(),
+            procedure: Digest::of(b"not registered"),
+            environment: RunEnvironmentInput::default(),
+            resumes: None,
+        }),
+        "procedure",
+    );
+
+    accepted(f.hub.execute(&f.ctx, start(env.clone())));
+    f.refuse(&f.ctx, start(env.clone()), "already exists");
+    accepted(f.hub.execute(&f.ctx, resume(f.run.clone())));
+    let replayed = f.replay();
+    let environment = &replayed.ledger.runs[&f.run].environment;
+    assert_eq!(environment.harness_version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(environment.procedure, f.procedure);
+    assert_eq!(environment.skills, env.skills);
+    assert_eq!(environment.models.reported, env.models);
+    assert_eq!(environment.tools.reported, env.tools);
+    assert_eq!(environment.inputs["spec"], input);
+    assert_eq!(
+        replayed.ledger.runs[&RunId::parse("continuation").unwrap()].resumes,
+        Some(f.run)
+    );
+}
+
+#[test]
+fn reported_refusals_never_reopen_and_attempts_are_capped_per_step() {
+    let f = Fixture::new();
+    accepted(f.execute(f.start_run(RunEnvironmentInput::default())));
+    for n in 1..=100 {
+        assert_eq!(
+            accepted(f.execute(f.start_attempt(&f.step))).metadata["attempt"],
+            n
+        );
+        accepted(f.execute(f.finish(&f.step, AttemptOutcome::Refused)));
+    }
+    f.refuse(
+        &f.ctx,
+        Command::Ledger(f.start_attempt(&f.step)),
+        "already has 100 attempts",
+    );
+    let replayed = f.replay();
+    let attempts = &replayed.ledger.runs[&f.run].attempts[&f.step];
+    assert_eq!(attempts.len(), 100);
+    let finish = attempts[99].finish.as_ref().unwrap();
+    assert_eq!(finish.outcome, AttemptOutcome::Refused);
+    assert_eq!(finish.provenance, Provenance::Reported);
+}

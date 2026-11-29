@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
-use crate::event::{Event, EventKind};
+use crate::event::{Event, EventKind, RunLink};
 use crate::evidence::EvidenceContent;
 use crate::ids::{ActorId, Digest, PartId};
 use crate::ledger::LedgerState;
@@ -289,7 +289,7 @@ impl TenantState {
                 }
             }
             EventKind::Research { record } => self.research.check(record, &self.artifacts)?,
-            EventKind::Ledger { record } => self.ledger.check(record)?,
+            EventKind::Ledger { record } => self.ledger.check(record, &self.artifacts)?,
             EventKind::MachineProfileDeclared { name, profile } => {
                 if name.trim().is_empty() || self.machine_profiles.get(name) == Some(profile) {
                     return Err(Error::invalid(
@@ -449,9 +449,30 @@ impl TenantState {
     }
 
     pub fn apply(&mut self, event: &Event) -> Result<()> {
-        self.check(&event.body.kind)?;
-        self.apply_kind(&event.body.kind, &event.body.actor, event.body.at_ms)?;
-        self.seq = event.body.seq;
+        let body = &event.body;
+        self.apply_entry(
+            &body.kind,
+            &body.actor,
+            body.at_ms,
+            body.run.as_ref(),
+            body.seq,
+        )
+    }
+
+    pub(crate) fn apply_entry(
+        &mut self,
+        kind: &EventKind,
+        actor: &ActorId,
+        at_ms: u64,
+        run: Option<&RunLink>,
+        seq: u64,
+    ) -> Result<()> {
+        self.check(kind)?;
+        if let Some(link) = run {
+            self.ledger.observe(link, seq)?;
+        }
+        self.apply_kind(kind, actor, at_ms)?;
+        self.seq = seq;
         Ok(())
     }
 
@@ -535,7 +556,7 @@ impl TenantState {
                 self.evidence_order.push(evidence.clone());
             }
             EventKind::Research { record } => self.research.apply(record, actor, at_ms)?,
-            EventKind::Ledger { record } => self.ledger.apply(record),
+            EventKind::Ledger { record } => self.ledger.apply(record)?,
             EventKind::MachineProfileDeclared { name, profile } => {
                 self.machine_profiles.insert(name.clone(), profile.clone());
             }

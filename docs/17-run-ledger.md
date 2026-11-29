@@ -1,14 +1,14 @@
 ---
 title: "Harness: run ledger (spec and plan)"
-status: Steps 1–2 built; steps 3–8 planned
-last_updated_utc: "2026-11-29"
+status: Steps 1–3 built; steps 4–8 planned
+last_updated_utc: "2026-11-29T09:02:23Z"
 ---
 
 # Run ledger: spec and plan
 
 The run ledger records what an agent or person actually did in one run of a workflow: the procedure it followed, each step and each retry, the hub commands that ran, the artifacts that came out and the approvals given. It adds the as-run record that sits beside the plan, the way an as-built BOM sits beside an engineering BOM.
 
-**Status: steps 1–2 are built.** The hub can include a run link in an event and register versioned procedures. The remaining steps are planned, and each [decision below](#decisions-for-mario) has a default that holds until Mario says otherwise.
+**Status: steps 1–3 are built.** The hub can register versioned procedures, start runs, record attempts and deviations, and validate links on commands. The remaining steps are planned, and each [decision below](#decisions-for-mario) has a default that holds until Mario says otherwise.
 
 ## Where the idea comes from
 
@@ -82,7 +82,7 @@ Recorded once at run start, so the run says what it ran on. Every entry is an id
 
 | Field | Example | Source |
 |---|---|---|
-| `harness_version` | crate version and git commit | The hub binary |
+| `harness_version` | crate version | The hub binary; the git commit is not yet recorded |
 | `procedure` | digest | Pinned at start |
 | `skills` | `{"run-experiment": "3"}` | Caller, checked against registered skill digests once skills are records |
 | `models` | `{"planner": "provider/model@date"}` | Caller; labelled `reported` |
@@ -111,7 +111,7 @@ Because the field is left out when empty, every event already on disk keeps exac
 
 When one command writes several events (`append_all` in #4), every event of that command carries the same link, and all of them are checked before any is written.
 
-`Context` has `run: Option<RunLink>`. When set, the link is part of each hashed event, with no separate write. Step 3 will check before writing that the run is open, the attempt is the open attempt of that step, and the command kind is one the step expects or a recorded deviation allows. Step 1 does not validate that a link refers to an actual run, step or attempt.
+`Context` has `run: Option<RunLink>`. When set, the hub checks before executing the command that the run is open in this tenant, the link names the step's open attempt, and the step expects the command kind. An `added` or `changed` deviation on that step also permits the command; only `added` lets an unplanned step start an attempt. The link is part of each hashed event, with no separate write. Older links written before their run exists still replay, but do not count as attempt evidence.
 
 Refused commands keep today's rule and write nothing. The refusal comes back to the caller, which records it with `finish_attempt` as outcome `refused` and the refusal's digest, labelled reported. See [decision 3](#decisions-for-mario).
 
@@ -131,13 +131,13 @@ A finished run takes no more attempts. To continue, start a new run; it may name
 
 All go through the hub and return the standard result shape.
 
-Only `register_procedure` is implemented so far, through the typed Rust hub command. The `lsh run` forms are planned.
+The typed Rust hub implements `register_procedure`, `start_run`, `start_attempt`, `finish_attempt` and `record_deviation`. The `lsh run` forms are planned.
 
 | Command | `lsh` form | Refused when |
 |---|---|---|
 | `register_procedure` | `lsh run procedure <file.json>` | Duplicate step ids, no steps, more than 64 steps, unknown command kind, parent not found in this tenant, identical content already registered |
-| `start_run` | `lsh run start <run> --procedure <digest> --env <file.json>` | Run id taken, procedure unknown, an input digest not stored |
-| `start_attempt` | `lsh run attempt <run> <step>` | Run finished, step not in procedure and no deviation, another attempt of that step still open |
+| `start_run` | `lsh run start <run> --procedure <digest> --env <file.json>` | Run id taken, procedure or named resume parent unknown in this tenant, an input digest not stored, or environment violates the limits below |
+| `start_attempt` | `lsh run attempt <run> <step>` | Run finished, step not in procedure and no `added` deviation, another attempt of that step still open, or the step has reached its attempt limit |
 | `finish_attempt` | `lsh run done <run> <step> --outcome completed\|failed\|refused [--reason <text>] [--result <digest>]` | No open attempt; `completed` with no observed linked event |
 | `record_deviation` | `lsh run deviate <run> <step> --kind added\|skipped\|changed --reason <text>` | Run finished, empty reason |
 | `decide_approval` | `lsh run approve <run> --action <digest> --seen <seq> --decision approve\|reject --reason <text>` | `seen` older than the run's last event (stale) |
@@ -172,7 +172,7 @@ It is stored as an artifact in canonical JSON when the run finishes, so its dige
 |---|---|
 | Steps per procedure | 64 |
 | Attempts per step | 100 |
-| Environment entries | 32, each 256 bytes |
+| Environment entries | 32 caller entries across all maps, each key and value together at most 256 bytes |
 | Reason text | 2,000 bytes |
 | Payloads | Never in the log. Large or private content goes in the artifact store and the ledger keeps its digest |
 | Secrets | Never accepted. Environment values are checked against a short deny-list of credential patterns and refused on a match |
@@ -229,7 +229,7 @@ Each step lands as its own pull request, ends in a proof, and comes with tests t
 | 0 | This spec, approved by Mario | Approval on the pull request |
 | 1 | Built after #4 merged: `RunLink` on `EventBody` and `Context`; ids `ProcedureId`, `RunId`, `StepId` | A log written before the change replays with identical digests; an event with a link is chained and verified; a multi-event command's events all carry the link |
 | 2 | Built: `ledger.rs` procedure records and `register_procedure` | Same content gives the same digest; a new version names its parent; bad procedures are refused and write nothing |
-| 3 | `start_run`, `start_attempt`, `finish_attempt`, `record_deviation`; the hub check on linked commands | A command for an unknown step, a closed attempt or a finished run is refused; a retry gets attempt 2; a deviation allows an extra step |
+| 3 | Built: `start_run`, `start_attempt`, `finish_attempt`, `record_deviation`; the hub check on linked commands | A command for an unknown step or a closed attempt is refused; a retry gets attempt 2; a deviation allows an extra step. End-to-end refusal after `finish_run` awaits step 4 |
 | 4 | `finish_run` and the receipt | A run missing a required step is `incomplete` with the step named; a reported-only step is not counted; the receipt artifact's digest is stable on replay |
 | 5 | Reverse lookups and `lsh run` | Every `find` form returns exactly the runs seeded for it, and none from another tenant |
 | 6 | `decide_approval` and staleness | An approval seen before a later event is refused as stale; a rejected action cannot be linked |
@@ -253,8 +253,9 @@ Steps 1 to 6 change only `harness-core` and `harness-cli`; step 7 changes only `
 
 | Proven | Not proven |
 |---|---|
-| A two-event log written at `78d4808` replays with the same digests, and an unlinked rewrite produces the same bytes | The run lifecycle and validation of run links against open attempts |
+| A two-event log written at `78d4808` replays with the same digests, and an unlinked rewrite produces the same bytes | Closing a run and refusing commands against a run closed by `finish_run` |
 | Both events from one intake command carry the same link; each link affects its event's digest and the resulting chain verifies | Receipts, reverse lookups, approvals and their staleness rules |
 | The three IDs and run links round-trip through JSON and malformed IDs are rejected | End-to-end R&D runner integration and whether the four measures improve |
 | The R&D procedure and a child version register and replay with stable content digests and the parent link intact; invalid registrations (including a parent in another tenant) leave the log unchanged | CLI registration and executing the registered workflow |
+| Unknown steps, closed attempts and unexpected command kinds are refused without an event; retries get fresh numbers, and a deviation permits an extra step. Replay retains each attempt's observed event positions; completion requires at least one | Recording the binary's git commit, validating skill digests against a skill registry, and detecting credentials outside the environment deny-list |
 | | Any behaviour of Boltline beyond its public pages |
