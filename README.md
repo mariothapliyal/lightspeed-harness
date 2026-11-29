@@ -71,7 +71,7 @@ The design rests on a review of 18 public code bases read at pinned commits, the
 | Phase 1 measures five fixed STEP parts to within 1e-9 of hand maths, and their STL exports agree by a second method to 0.1% | Geometry beyond planes and cylinders bounded by lines and circles; drawings, PDF or AP242 PMI intake; any real model turn |
 | The R&D harness computes verdicts and records simulated stock trials with hub-stored evidence | Any experiment on a real machine, external simulator or live model |
 | The [phase 2 exit proof](crates/harness-gateway/tests/exit_proof.rs) was run: a scripted MCP client gets a blocking finding and a refusal, submits revised STEP files, compares quotes against hand calculations, and reads the earlier quote as void. An HTTP test verifies bearer-token authentication and tenant isolation. | Quote accuracy against actual machining, automated CAD edits, order tools, or delegated identity |
-| The [step 3 move suite](crates/harness-kinematics/tests/verify.rs) passes known-clear moves and blocks declared limit violations and contacts, including between clear endpoints. | Real X1 limits and geometry, controller feed or interpolation, or release-gate integration |
+| The [step 3 move suite](crates/harness-kinematics/tests/verify.rs) passes known-clear moves and blocks declared limit violations and contacts, including between clear endpoints. | Finish tolerance or net shape; real X1 limits and geometry; controller feed or interpolation; release-gate integration |
 
 ## What is built
 
@@ -120,7 +120,7 @@ For phase 2, set `LSH_SHOP` or `--shop` to the shop tenant. From that tenant, us
 
 The hub serializes writes per tenant and reloads state after another process commits. A running server can read shop declarations written by a separate CLI process using the same data directory. Keep HTTP on loopback or behind a TLS proxy.
 
-Stock bounds depend on the declared blank envelope and cutter radial tolerances. The verifier uses the same joint-linear sweeps, not controller-specific tool-centre-point compensation. Possible contacts and missing speed limits for moving axes block the move.
+The verifier is a **crash check only**, not proof of finish tolerance or net shape. It uses the stock grid and joint-linear sweeps, not controller-specific tool-centre-point compensation. Possible contacts, missing speed limits for moving axes, and rapid moves labelled as cuts block the move.
 
 ## Repository checks
 

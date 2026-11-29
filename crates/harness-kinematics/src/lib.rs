@@ -1,5 +1,5 @@
 //! Controller-independent machine kinematics. Linear travel translates the
-//! head chain in the machine frame. Rotary axes and pivots are specified in
+//! declared head or table chain in the machine base frame. Rotary axes and pivots are specified in
 //! that frame at home; a per-setup work offset locates the part frame.
 
 mod machine;

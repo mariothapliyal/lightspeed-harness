@@ -2,19 +2,22 @@ use crate::work_offset::PartFrame;
 use crate::{JointPose, Machine, Side, ToolAssembly, Vec3};
 
 use super::{
-    interval::{Interval as I, Vector},
+    interval::{norm, Interval as I, Vector},
     vector, Placement,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BodyFrame {
+    /// Fixed to the base, independent of every joint.
     Machine,
     Part,
-    /// Translates with the three linear axes, before any head rotation.
+    /// Translates with the head-side linear axes, without head rotation.
     HeadLinear,
-    /// Rotates with the table axis at this index in the machine profile.
+    /// Translates with the table-side linear axes, without table rotation.
+    TableLinear,
+    /// Carried by the table linear axes and the indicated profile rotary.
     Table(usize),
-    /// Translates with the linear axes and rotates with this head axis.
+    /// Carried by the head linear axes and the indicated profile rotary.
     Head(usize),
 }
 
@@ -31,16 +34,70 @@ impl JointMotion<'_> {
         self.tool_at(BodyFrame::Part, t)
     }
 
+    /// Upper and lower bounds on tip speed and tipward speed per unit of joint progress.
+    pub(super) fn cutting_motion(&self, t: I) -> [I; 2] {
+        let profile = self.machine.profile();
+        let axis = vector(profile.tool_axis);
+        let tip = sub(
+            vector(profile.spindle_nose_mm),
+            scale(axis, I::point(self.tool.physical_gauge_mm())),
+        );
+        let rotary = profile.rotary.iter().enumerate();
+        let rotate = |(tip, axis, velocity), (i, joint): (usize, &crate::RotaryAxis), sign| {
+            let (a, b) = (
+                self.start.rotary_deg[i] * sign,
+                self.end.rotary_deg[i] * sign,
+            );
+            let pivot = vector(joint.pivot_mm);
+            let offset = sub(tip, pivot);
+            let rotation = Rotation::new(vector(joint.direction), interpolate(a, b, t));
+            let omega = I::sum_points(b, -a) * radians_per_degree();
+            let velocity = add(
+                rotation.apply(velocity),
+                scale(rotation.derivative(offset), omega),
+            );
+            (
+                add(pivot, rotation.apply(offset)),
+                rotation.apply(axis),
+                velocity,
+            )
+        };
+        let (tip, axis, mut velocity) = rotary
+            .clone()
+            .rev()
+            .filter(|(_, joint)| joint.side == Side::Head)
+            .fold((tip, axis, [I::point(0.0); 3]), |state, joint| {
+                rotate(state, joint, 1.0)
+            });
+        let tip = self.translate_between(tip, Some(Side::Head), Some(Side::Table), t);
+        for (i, joint) in profile.linear.iter().enumerate() {
+            let delta = I::sum_points(self.end.linear_mm[i], -self.start.linear_mm[i]);
+            velocity = add(
+                velocity,
+                scale(vector(joint.tool_relative_direction()), delta),
+            );
+        }
+        let (_, axis, velocity) = rotary
+            .filter(|(_, joint)| joint.side == Side::Table)
+            .fold((tip, axis, velocity), |state, joint| {
+                rotate(state, joint, -1.0)
+            });
+        let tipward =
+            (I::point(0.0) - dot(velocity, super::normalize(axis))).clamp(0.0, f64::INFINITY);
+        [norm(velocity), tipward]
+    }
+
     pub(super) fn tool_at(&self, frame: BodyFrame, t: I) -> Placement {
-        let (point, axis) = self.control_in_machine(t);
+        let (point, axis) = self.control_on_head(t);
+        let point = self.translate_between(point, Some(Side::Head), linear_side(frame), t);
         Placement::from_control_point(
-            self.express_in(point, frame, t, false),
-            self.express_in(axis, frame, t, true),
+            self.undo_rotaries(point, frame, BodyFrame::Machine, t, false),
+            self.undo_rotaries(axis, frame, BodyFrame::Machine, t, true),
             self.tool,
         )
     }
 
-    fn control_in_machine(&self, t: I) -> (Vector, Vector) {
+    fn control_on_head(&self, t: I) -> (Vector, Vector) {
         let profile = self.machine.profile();
         let mut axis = vector(profile.tool_axis);
         let control_gauge = I::sum_points(
@@ -58,10 +115,6 @@ impl JointMotion<'_> {
             control_point = add(pivot, rotation.apply(sub(control_point, pivot)));
             axis = rotation.apply(axis);
         }
-        for (i, joint) in profile.linear.iter().enumerate() {
-            let position = interpolate(self.start.linear_mm[i], self.end.linear_mm[i], t);
-            control_point = add(control_point, scale(vector(joint.direction), position));
-        }
         (control_point, axis)
     }
 
@@ -69,10 +122,12 @@ impl JointMotion<'_> {
         if from == to {
             return p;
         }
-        self.express_in(self.to_machine(p, from, t), to, t, false)
+        let p = self.apply_rotaries(p, from, to, t);
+        let p = self.translate_between(p, linear_side(from), linear_side(to), t);
+        self.undo_rotaries(p, to, from, t, false)
     }
 
-    fn to_machine(&self, mut p: Vector, frame: BodyFrame, t: I) -> Vector {
+    fn apply_rotaries(&self, mut p: Vector, frame: BodyFrame, other: BodyFrame, t: I) -> Vector {
         if frame == BodyFrame::Part {
             p = add(
                 vector(self.frame.origin_mm),
@@ -85,7 +140,7 @@ impl JointMotion<'_> {
             );
         }
         for (i, joint) in self.machine.profile().rotary.iter().enumerate().rev() {
-            if includes(frame, i, joint.side) {
+            if includes(frame, i, joint.side) && !includes(other, i, joint.side) {
                 let angle = interpolate(self.start.rotary_deg[i], self.end.rotary_deg[i], t);
                 let pivot = vector(joint.pivot_mm);
                 p = add(
@@ -94,24 +149,47 @@ impl JointMotion<'_> {
                 );
             }
         }
-        if follows_linear(frame) {
+        p
+    }
+
+    fn translate_between(
+        &self,
+        mut p: Vector,
+        from: Option<Side>,
+        to: Option<Side>,
+        t: I,
+    ) -> Vector {
+        if from != to {
             for (i, joint) in self.machine.profile().linear.iter().enumerate() {
-                let position = interpolate(self.start.linear_mm[i], self.end.linear_mm[i], t);
-                p = add(p, scale(vector(joint.direction), position));
+                let side = Some(joint.side);
+                let sign = if from == side {
+                    1.0
+                } else if to == side {
+                    -1.0
+                } else {
+                    continue;
+                };
+                let start = self.start.linear_mm[i] * sign;
+                let end = self.end.linear_mm[i] * sign;
+                p = add(
+                    p,
+                    scale(vector(joint.direction), interpolate(start, end, t)),
+                );
             }
         }
         p
     }
 
-    fn express_in(&self, mut p: Vector, frame: BodyFrame, t: I, direction: bool) -> Vector {
-        if !direction && follows_linear(frame) {
-            for (i, joint) in self.machine.profile().linear.iter().enumerate().rev() {
-                let position = interpolate(-self.start.linear_mm[i], -self.end.linear_mm[i], t);
-                p = add(p, scale(vector(joint.direction), position));
-            }
-        }
+    fn undo_rotaries(
+        &self,
+        mut p: Vector,
+        frame: BodyFrame,
+        other: BodyFrame,
+        t: I,
+        direction: bool,
+    ) -> Vector {
         for (i, joint) in self.machine.profile().rotary.iter().enumerate() {
-            if includes(frame, i, joint.side) {
+            if includes(frame, i, joint.side) && !includes(other, i, joint.side) {
                 let angle = interpolate(-self.start.rotary_deg[i], -self.end.rotary_deg[i], t);
                 let pivot = if direction {
                     [I::point(0.0); 3]
@@ -155,8 +233,12 @@ fn includes(frame: BodyFrame, index: usize, side: Side) -> bool {
     }
 }
 
-fn follows_linear(frame: BodyFrame) -> bool {
-    matches!(frame, BodyFrame::HeadLinear | BodyFrame::Head(_))
+fn linear_side(frame: BodyFrame) -> Option<Side> {
+    match frame {
+        BodyFrame::Machine => None,
+        BodyFrame::Head(_) | BodyFrame::HeadLinear => Some(Side::Head),
+        BodyFrame::Table(_) | BodyFrame::TableLinear | BodyFrame::Part => Some(Side::Table),
+    }
 }
 
 fn interpolate(a: f64, b: f64, t: I) -> I {
@@ -172,6 +254,7 @@ fn interpolate(a: f64, b: f64, t: I) -> I {
 struct Rotation {
     direction: Vector,
     sin: I,
+    cos: I,
     one_minus_cos: I,
 }
 
@@ -186,15 +269,13 @@ impl Rotation {
         Self {
             direction,
             sin,
+            cos,
             one_minus_cos,
         }
     }
 
     fn apply(&self, v: Vector) -> Vector {
-        let [a, b, c] = self.direction;
-        let [x, y, z] = v;
-        let parallel = scale(self.direction, a * x + b * y + c * z);
-        let cross = [b * z - c * y, c * x - a * z, a * y - b * x];
+        let (parallel, cross) = self.components(v);
         add(
             v,
             add(
@@ -203,13 +284,30 @@ impl Rotation {
             ),
         )
     }
+
+    fn derivative(&self, v: Vector) -> Vector {
+        let (parallel, cross) = self.components(v);
+        add(scale(sub(parallel, v), self.sin), scale(cross, self.cos))
+    }
+
+    fn components(&self, v: Vector) -> (Vector, Vector) {
+        let [a, b, c] = self.direction;
+        let [x, y, z] = v;
+        let parallel = scale(self.direction, a * x + b * y + c * z);
+        let cross = [b * z - c * y, c * x - a * z, a * y - b * x];
+        (parallel, cross)
+    }
+}
+
+fn radians_per_degree() -> I {
+    I::new(
+        std::f64::consts::PI.next_down(),
+        std::f64::consts::PI.next_up(),
+    ) / I::point(180.0)
 }
 
 fn sin_cos(angle_deg: I) -> (I, I) {
-    let rad_per_deg = I::new(
-        std::f64::consts::PI.next_down(),
-        std::f64::consts::PI.next_up(),
-    ) / I::point(180.0);
+    let rad_per_deg = radians_per_degree();
     let width = if angle_deg.lo == angle_deg.hi {
         0.0
     } else {
@@ -257,4 +355,8 @@ fn sub(a: Vector, b: Vector) -> Vector {
 
 fn scale(v: Vector, n: I) -> Vector {
     v.map(|x| x * n)
+}
+
+fn dot(a: Vector, b: Vector) -> I {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }

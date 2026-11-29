@@ -7,11 +7,18 @@ use crate::math::{Vec3, EPS};
 
 const MAX_ROTARY_DEG: f64 = 1e6;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Side {
     Table,
+    #[default]
     Head,
+}
+
+impl Side {
+    fn is_head(&self) -> bool {
+        *self == Self::Head
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,6 +79,10 @@ impl Travel {
 #[serde(deny_unknown_fields)]
 pub struct LinearAxis {
     pub name: String,
+    /// The moving chain. Omitted side retains the head-moving model.
+    #[serde(default, skip_serializing_if = "Side::is_head")]
+    pub side: Side,
+    /// Direction of positive travel of the declared moving body in the base frame.
     pub direction: Vec3,
     pub travel_mm: Travel,
     /// Maximum speed in mm/min.
@@ -80,6 +91,15 @@ pub struct LinearAxis {
     /// Maximum acceleration in mm/s².
     #[serde(default)]
     pub max_accel: Option<f64>,
+}
+
+impl LinearAxis {
+    pub(crate) fn tool_relative_direction(&self) -> Vec3 {
+        match self.side {
+            Side::Head => self.direction,
+            Side::Table => self.direction * -1.0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

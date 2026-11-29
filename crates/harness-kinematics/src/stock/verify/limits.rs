@@ -1,6 +1,6 @@
-use super::{Evidence, JointMove, VerificationSetup};
-use crate::stock::interval::Interval as I;
+use super::{Evidence, JointMotion, JointMove, MotionMode, MoveKind, VerificationSetup};
 use crate::stock::volume::{units, width};
+use crate::stock::{interval::Interval as I, spans};
 use crate::{RotaryKind, Travel, WorkpieceError, WorkpieceViolation};
 
 #[derive(Debug, PartialEq)]
@@ -22,6 +22,18 @@ pub enum LimitFinding {
         evidence: Evidence,
     },
     SynchronizedRestToRestTime {
+        evidence: Evidence,
+    },
+    RapidCut,
+    MissingCuttingLimits,
+    InvalidCuttingLimits,
+    CuttingFeed {
+        evidence: Evidence,
+    },
+    CuttingPlunge {
+        evidence: Evidence,
+    },
+    CuttingRestToRestTime {
         evidence: Evidence,
     },
     MissingWorkpiece {
@@ -112,19 +124,19 @@ struct SharedProgress {
 }
 
 impl SharedProgress {
-    fn include(&mut self, distance: I, speed: I, accel: Option<f64>) {
-        fn tighten(bound: &mut Option<I>, next: I) {
-            *bound = Some(bound.map_or(next, |i| I::new(i.lo.min(next.lo), i.hi.min(next.hi))));
-        }
+    fn tighten(bound: &mut Option<I>, next: I) {
+        *bound = Some(bound.map_or(next, |i| I::new(i.lo.min(next.lo), i.hi.min(next.hi))));
+    }
 
+    fn include(&mut self, distance: I, speed: I, accel: Option<f64>) {
         self.moving_axes += 1;
-        tighten(&mut self.speed, speed / distance);
+        Self::tighten(&mut self.speed, speed / distance);
         if let Some(accel) = accel {
-            tighten(&mut self.acceleration, I::point(accel) / distance);
+            Self::tighten(&mut self.acceleration, I::point(accel) / distance);
         }
     }
 
-    fn check(self, duration_s: f64) -> Option<LimitFinding> {
+    fn check(&self, duration_s: f64) -> Option<LimitFinding> {
         if self.moving_axes < 2 {
             return None;
         }
@@ -133,6 +145,60 @@ impl SharedProgress {
         exceeds(I::point(1.0), reachable)
             .map(|evidence| LimitFinding::SynchronizedRestToRestTime { evidence })
     }
+}
+
+fn cutting_speed(
+    setup: &VerificationSetup<'_>,
+    movement: &JointMove<'_>,
+    motion: &JointMotion<'_>,
+    findings: &mut Vec<LimitFinding>,
+) -> Option<I> {
+    if movement.kind != MoveKind::Cut {
+        return None;
+    }
+    if movement.mode == MotionMode::Rapid {
+        findings.push(LimitFinding::RapidCut);
+        return None;
+    }
+    let Some(limits) = setup.cutting_limits else {
+        findings.push(LimitFinding::MissingCuttingLimits);
+        return None;
+    };
+    let rates = [limits.max_feed_mm_min, limits.max_plunge_mm_min];
+    if rates.iter().any(|&rate| !rate.is_finite() || rate <= 0.0) {
+        findings.push(LimitFinding::InvalidCuttingLimits);
+        return None;
+    }
+    let distances = spans(setup.subdivisions).fold([I::point(0.0); 2], |max, [span, ..]| {
+        let distances = motion.cutting_motion(span);
+        std::array::from_fn(|i| {
+            I::new(
+                max[i].lo.max(distances[i].lo),
+                max[i].hi.max(distances[i].hi),
+            )
+        })
+    });
+    let mut cap = None;
+    for (i, (distance, rate)) in distances.into_iter().zip(rates).enumerate() {
+        let distance = distance * I::point(60.0);
+        let rate = I::point(rate);
+        if let Some(evidence) = exceeds(distance, rate * I::point(movement.duration_s)) {
+            findings.push(if i == 0 {
+                LimitFinding::CuttingFeed { evidence }
+            } else {
+                LimitFinding::CuttingPlunge { evidence }
+            });
+        } else if distance.hi > 0.0 {
+            let lo = (rate / I::point(distance.hi)).lo;
+            let hi = if distance.lo > 0.0 {
+                (rate / I::point(distance.lo)).hi
+            } else {
+                f64::INFINITY
+            };
+            SharedProgress::tighten(&mut cap, I::new(lo, hi));
+        }
+    }
+    cap
 }
 
 fn exceeds(value: I, bound: I) -> Option<Evidence> {
@@ -160,7 +226,11 @@ fn rest_to_rest_distance(duration: I, speed: I, acceleration: I) -> I {
     }
 }
 
-pub(super) fn check(setup: &VerificationSetup<'_>, movement: &JointMove<'_>) -> Vec<LimitFinding> {
+pub(super) fn check(
+    setup: &VerificationSetup<'_>,
+    movement: &JointMove<'_>,
+    motion: &JointMotion<'_>,
+) -> Vec<LimitFinding> {
     let profile = setup.machine.profile();
     let mut findings = Vec::new();
     let mut progress = SharedProgress::default();
@@ -220,6 +290,16 @@ pub(super) fn check(setup: &VerificationSetup<'_>, movement: &JointMove<'_>) -> 
         )
     }) {
         findings.extend(progress.check(movement.duration_s));
+    }
+    let cap = cutting_speed(setup, movement, motion, &mut findings);
+    if let (true, Some(cap), Some(accel)) = (findings.is_empty(), cap, progress.acceleration) {
+        SharedProgress::tighten(&mut progress.speed, cap);
+        if let Some(speed) = progress.speed {
+            let reachable = rest_to_rest_distance(I::point(movement.duration_s), speed, accel);
+            if let Some(evidence) = exceeds(I::point(1.0), reachable) {
+                findings.push(LimitFinding::CuttingRestToRestTime { evidence });
+            }
+        }
     }
     findings
 }
