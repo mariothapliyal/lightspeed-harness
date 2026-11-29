@@ -622,7 +622,7 @@ impl LedgerState {
         let latest: BTreeMap<_, _> = run
             .approvals
             .iter()
-            .map(|approval| (&approval.action, approval))
+            .map(|approval| (&approval.action, approval.decision))
             .collect();
         for step in steps.iter().filter(|step| step.required) {
             let step_id = &step.id;
@@ -639,8 +639,9 @@ impl LedgerState {
             }
             if approval_gated && step.expects.iter().any(|kind| kind == "decide_approval") {
                 let approved =
-                    latest.values().any(|approval| {
+                    run.approvals.iter().any(|approval| {
                         approval.decision == ApprovalDecision::Approve
+                            && latest.get(&approval.action) == Some(&ApprovalDecision::Approve)
                             && approval.link.as_ref().is_some_and(|link| {
                                 link.run == *id
                                     && link.step == step.id

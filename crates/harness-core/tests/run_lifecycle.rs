@@ -329,6 +329,68 @@ fn only_a_current_linked_approve_in_a_completed_attempt_satisfies_the_gate() {
 }
 
 #[test]
+fn one_current_action_can_approve_two_steps_and_one_rejection_revokes_both() {
+    for reject in [false, true] {
+        let f = Fixture::new();
+        let second = StepId::parse("second").unwrap();
+        let steps = [&f.step, &second];
+        let content = ProcedureContent {
+            name: ProcedureId::parse("two-approvals").unwrap(),
+            parent: None,
+            steps: steps
+                .iter()
+                .map(|step| ProcedureStep {
+                    id: (*step).clone(),
+                    title: "Review".into(),
+                    expects: vec!["decide_approval".into()],
+                    required: true,
+                })
+                .collect(),
+        };
+        let procedure = content.id().unwrap();
+        accepted(f.execute(LedgerCommand::RegisterProcedure { content }));
+        accepted(f.execute(LedgerCommand::StartRun {
+            run: f.run.clone(),
+            procedure,
+            environment: RunEnvironmentInput::default(),
+            resumes: None,
+        }));
+        let action = upload().digest().unwrap();
+        let seq = || f.hub.state(&f.ctx.tenant).unwrap().ledger.runs[&f.run].last_event_seq;
+        for step in steps {
+            accepted(f.execute(f.start_attempt(step)));
+            accepted(f.hub.execute(
+                &f.link(step, 1),
+                Command::Ledger(approval(&f, &action, seq(), ApprovalDecision::Approve)),
+            ));
+            accepted(f.execute(f.finish(step, AttemptOutcome::Completed)));
+        }
+        if reject {
+            accepted(f.execute(approval(&f, &action, seq(), ApprovalDecision::Reject)));
+        }
+        let result = accepted(f.execute(finish_run(&f)));
+        let bytes = f.hub.artifact(&f.ctx.tenant, &result.artifacts[0]).unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let reasons: Vec<_> = if reject {
+            steps
+                .iter()
+                .map(|step| RunIncompleteReason::NotApproved {
+                    step: (*step).clone(),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        assert_eq!(body["reasons"], serde_json::json!(reasons));
+        assert_eq!(
+            body["outcome"],
+            if reject { "incomplete" } else { "completed" }
+        );
+        f.replay();
+    }
+}
+
+#[test]
 fn approval_free_receipts_keep_step_five_digests_and_legacy_finish_rules() {
     let f = Fixture::new();
     accepted(f.execute(f.start_run(RunEnvironmentInput::default())));
