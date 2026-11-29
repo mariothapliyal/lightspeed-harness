@@ -1,9 +1,13 @@
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::panic)]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Barrier};
 
-use harness_core::{Digest, Hub, TenantId};
+use harness_core::event::{EventKind, FsEventLog};
+use harness_core::research::stock_model::{record_stock_trial, StockTrialSpec};
+use harness_core::research::ResearchEvent;
+use harness_core::{ActorId, Context, Digest, ExperimentId, Hub, Role, TenantId, HARNESS_COMMIT};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
@@ -196,6 +200,10 @@ fn records_computed_bounds_with_replayable_evidence() {
             .is_err());
         let evidence: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(evidence["model"], "stock-model/1");
+        let commit = HARNESS_COMMIT.unwrap();
+        assert_eq!(commit.len(), 40);
+        assert!(commit.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(evidence["harness_commit"], commit);
         assert_eq!(evidence["truth"], "simulated");
         assert_eq!(evidence["experiment"], "e1");
         assert_eq!(evidence["arm"], trial["arm"]);
@@ -360,6 +368,8 @@ fn splitting_the_same_path_cannot_win_on_a_tighter_upper_bound() {
     assert_eq!(conclusion["rule"], "stock-separated-mean-bounds/1");
     assert_eq!(baseline["counted"], 3);
     assert_eq!(candidate["counted"], 3);
+    assert!(baseline["std_dev"].is_null());
+    assert!(candidate["std_dev"].is_null());
     assert_eq!(
         baseline["stock_mean_bounds"],
         json!({"certain_mm3": 0.0, "possible_mm3": 2.25})
@@ -413,6 +423,8 @@ fn comparable_distinct_runs_can_promote_a_simulated_practice() {
     assert_eq!(conclusion["rule"], "stock-separated-mean-bounds/1");
     assert_eq!(conclusion["baseline"]["counted"], 3);
     assert_eq!(conclusion["candidates"][0]["counted"], 3);
+    assert!(conclusion["baseline"]["std_dev"].is_null());
+    assert!(conclusion["candidates"][0]["std_dev"].is_null());
     assert_eq!(conclusion["candidates"][0]["verdict"], "supported");
     assert_eq!(conclusion["candidates"][0]["improvement_percent"], 100.0);
     assert!(!conclusion["candidates"][0]["reasons"][0]
@@ -433,10 +445,14 @@ fn comparable_distinct_runs_can_promote_a_simulated_practice() {
         ],
         true,
     );
-    assert_eq!(
-        h.verify()["research"]["practices"]["use-sweep"]["evidence"],
-        "simulated"
-    );
+    let verified = h.verify();
+    let practice = &verified["research"]["practices"]["use-sweep"];
+    assert_eq!(practice["evidence"], "simulated");
+    assert_eq!(practice["rule"], "stock-separated-mean-bounds/1");
+    assert!(practice["result"]["std_dev"].is_null());
+    assert!(practice["baseline"]["std_dev"].is_null());
+    let listed = h.run(&["research", "practices"], true);
+    assert_eq!(listed["use-sweep"]["rule"], "stock-separated-mean-bounds/1");
 }
 
 #[test]
@@ -564,6 +580,7 @@ fn measured_verdict_excludes_a_stock_trial() {
     assert_eq!(summary["excluded"], 1);
     assert_eq!(summary["verdict"], "supported");
     assert_eq!(summary["improvement_percent"], 50.0);
+    assert_eq!(summary["std_dev"], 0.0);
     assert!(summary.get("stock_mean_bounds").is_none());
     assert!(summary["reasons"][0]
         .as_str()
@@ -678,4 +695,102 @@ fn oversized_sweep_and_forged_truth_write_nothing() {
     let reply = h.simulate("base", &path, false);
     assert!(reply["summary"].as_str().unwrap().contains("unknown field"));
     assert_eq!(h.verify(), before);
+}
+
+#[test]
+fn concurrent_stock_trials_commit_artifact_and_trial_atomically() {
+    let h = Harness::new();
+    h.open(&spec("simulated"));
+    let root = h.0.path().to_path_buf();
+    let tenant = TenantId::parse("shop").unwrap();
+    let experiment = ExperimentId::parse("e1").unwrap();
+
+    // Two concurrent identical inputs on the same arm: exactly one commits,
+    // and the refused one leaves no orphan artifact in the log.
+    let barrier = Arc::new(Barrier::new(2));
+    let mut handles = Vec::new();
+    for actor in ["worker-a", "worker-b"] {
+        let root = root.clone();
+        let tenant = tenant.clone();
+        let experiment = experiment.clone();
+        let barrier = Arc::clone(&barrier);
+        let parsed: StockTrialSpec = serde_json::from_value(stock()).unwrap();
+        handles.push(std::thread::spawn(move || {
+            let hub = Hub::open(&root);
+            let ctx = Context {
+                tenant,
+                actor: ActorId::parse(actor).unwrap(),
+                role: Role::Staff,
+                run: None,
+            };
+            barrier.wait();
+            record_stock_trial(&hub, &ctx, experiment, "base".into(), &parsed)
+        }));
+    }
+    let results: Vec<_> = handles
+        .into_iter()
+        .map(|handle| handle.join().unwrap())
+        .collect();
+    let ok_count = results
+        .iter()
+        .filter(|res| matches!(res, Ok(r) if r.ok))
+        .count();
+    assert_eq!(ok_count, 1);
+    let state = h.verify();
+    assert_eq!(state["seq"], 3);
+    assert_eq!(state["artifacts"].as_object().unwrap().len(), 1);
+    assert_eq!(
+        state["research"]["experiments"]["e1"]["trials"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Two concurrent distinct inputs across arms: both commit as atomic
+    // (ArtifactAdded, TrialRecorded) pairs with matching timestamps.
+    let barrier = Arc::new(Barrier::new(2));
+    let mut handles = Vec::new();
+    for (actor, arm, x) in [("worker-a", "base", 0.52), ("worker-b", "candidate", 0.54)] {
+        let root = root.clone();
+        let tenant = tenant.clone();
+        let experiment = experiment.clone();
+        let barrier = Arc::clone(&barrier);
+        let mut input = stock();
+        input["cuts"][0]["joints"]["linear_mm"][0] = json!(x);
+        let parsed: StockTrialSpec = serde_json::from_value(input).unwrap();
+        handles.push(std::thread::spawn(move || {
+            let hub = Hub::open(&root);
+            let ctx = Context {
+                tenant,
+                actor: ActorId::parse(actor).unwrap(),
+                role: Role::Staff,
+                run: None,
+            };
+            barrier.wait();
+            record_stock_trial(&hub, &ctx, experiment, arm.into(), &parsed)
+        }));
+    }
+    for handle in handles {
+        let reply = handle.join().unwrap().unwrap();
+        assert!(reply.ok, "{}", reply.summary);
+    }
+
+    let state = h.verify();
+    assert_eq!(state["seq"], 7);
+    assert_eq!(state["artifacts"].as_object().unwrap().len(), 3);
+    let events = FsEventLog::new(&root).read(&tenant).unwrap();
+    assert_eq!(events.len(), 7);
+    for pair in events[1..].as_chunks::<2>().0 {
+        let (EventKind::ArtifactAdded { artifact, .. }, EventKind::Research { record }) =
+            (&pair[0].body.kind, &pair[1].body.kind)
+        else {
+            panic!("expected consecutive ArtifactAdded and TrialRecorded events");
+        };
+        let ResearchEvent::TrialRecorded { evidence, .. } = record else {
+            panic!("expected TrialRecorded after ArtifactAdded");
+        };
+        assert_eq!(evidence, std::slice::from_ref(artifact));
+        assert_eq!(pair[0].body.at_ms, pair[1].body.at_ms);
+    }
 }
