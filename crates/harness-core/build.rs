@@ -17,10 +17,10 @@ fn git_output(dir: &Path, args: &[&str]) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
-fn watch_git_path(dir: &Path, git_rel: &str) -> Option<PathBuf> {
+fn watch_git_path(dir: &Path, git_rel: &str, only_if_exists: bool) -> Option<PathBuf> {
     let raw = git_output(dir, &["rev-parse", "--git-path", git_rel])?;
     let path = dir.join(raw);
-    if path.exists() {
+    if !only_if_exists || path.exists() {
         println!("cargo:rerun-if-changed={}", path.display());
         Some(path)
     } else {
@@ -35,17 +35,19 @@ fn main() {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
 
-    if let Some(head_path) = watch_git_path(&manifest_dir, "HEAD") {
+    if let Some(head_path) = watch_git_path(&manifest_dir, "HEAD", true) {
         if let Ok(head) = fs::read_to_string(&head_path) {
             if let Some(reference) = head.trim().strip_prefix("ref:") {
                 let reference = reference.trim();
                 if !reference.is_empty() {
-                    watch_git_path(&manifest_dir, reference);
+                    // Always watch the active ref even when packed, so creating
+                    // the loose ref on the next commit triggers a rebuild.
+                    watch_git_path(&manifest_dir, reference, false);
                 }
             }
         }
     }
-    watch_git_path(&manifest_dir, "packed-refs");
+    watch_git_path(&manifest_dir, "packed-refs", true);
 
     let commit = env::var("HARNESS_COMMIT")
         .ok()
