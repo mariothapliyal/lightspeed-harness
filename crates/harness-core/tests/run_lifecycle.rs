@@ -282,6 +282,14 @@ fn only_a_current_linked_approve_in_a_completed_attempt_satisfies_the_gate() {
         (vec![], "incomplete"),
         (vec![(Approve, false)], "incomplete"),
         (vec![(Approve, true), (Reject, false)], "incomplete"),
+        (
+            vec![(Approve, true), (Reject, false), (Approve, false)],
+            "incomplete",
+        ),
+        (
+            vec![(Approve, true), (Reject, false), (Approve, true)],
+            "completed",
+        ),
     ] {
         let f = Fixture::new();
         start_gated_run(&f);

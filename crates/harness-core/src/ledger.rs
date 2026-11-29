@@ -629,10 +629,11 @@ impl LedgerState {
             .ok_or_else(|| Error::not_found("procedure", procedure))?
             .steps;
         let mut reasons = Vec::new();
-        let latest: BTreeMap<_, _> = run
+        let latest_rejections: BTreeMap<_, _> = run
             .approvals
             .iter()
-            .map(|approval| (&approval.action, approval.decision))
+            .filter(|approval| approval.decision == ApprovalDecision::Reject)
+            .map(|approval| (&approval.action, approval.seq))
             .collect();
         for step in steps.iter().filter(|step| step.required) {
             let step_id = &step.id;
@@ -651,7 +652,9 @@ impl LedgerState {
                 let approved =
                     run.approvals.iter().any(|approval| {
                         approval.decision == ApprovalDecision::Approve
-                            && latest.get(&approval.action) == Some(&ApprovalDecision::Approve)
+                            && latest_rejections
+                                .get(&approval.action)
+                                .is_none_or(|&seq| seq < approval.seq)
                             && approval.link.as_ref().is_some_and(|link| {
                                 link.run == *id
                                     && link.step == step.id
