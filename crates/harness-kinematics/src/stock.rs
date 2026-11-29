@@ -2,6 +2,7 @@
 
 mod interval;
 mod kinematic;
+mod refinement;
 pub mod verify;
 mod volume;
 
@@ -13,6 +14,7 @@ use self::kinematic::JointMotion;
 use self::volume::GridVolume;
 use crate::math::EPS;
 use crate::{JointPose, Machine, SolveError, ToolAssembly, ToolError, ToolPose, Vec3, WorkOffset};
+pub use refinement::TargetRefinement;
 
 const MAX_CELLS: usize = 1 << 22;
 const MAX_SWEEP_STEPS: u32 = 1024;
@@ -78,6 +80,8 @@ pub enum StockError {
     CylinderAxis,
     #[error("stock requires at least one cell per dimension and at most {MAX_CELLS} total")]
     Resolution,
+    #[error("target refinement requires finite, positive band and cell sizes")]
+    Refinement,
     #[error(transparent)]
     Placement(#[from] ToolError),
     #[error("sweep requires 1 to {MAX_SWEEP_STEPS} subdivisions")]
@@ -90,7 +94,7 @@ pub enum StockError {
 pub struct Stock {
     axes: [Vec<I>; 3],
     cells: Vec<Material>,
-    volume: GridVolume,
+    uniform_volume: Option<GridVolume>,
 }
 
 impl Stock {
@@ -131,7 +135,7 @@ impl Stock {
         Ok(Self {
             axes,
             cells: vec![Material::Certain; count],
-            volume,
+            uniform_volume: Some(volume),
         })
     }
 
@@ -143,14 +147,18 @@ impl Stock {
         outer: [Vec3; 2],
         divisions: [u32; 3],
     ) -> Result<Self, StockError> {
-        let [min, max] = inner.map(components);
-        let [outer_min, outer_max] = outer.map(components);
-        if !(0..3).all(|i| outer_min[i] <= min[i] && min[i] < max[i] && max[i] <= outer_max[i]) {
+        if !box_contains(outer, inner) {
             return Err(StockError::Envelope);
         }
         let mut stock = Self::new(outer[0], outer[1], divisions)?;
+        stock.classify_box_blank(inner, outer);
+        Ok(stock)
+    }
+
+    fn classify_box_blank(&mut self, inner: [Vec3; 2], outer: [Vec3; 2]) {
         if inner != outer {
-            stock.classify_blank(|cell| {
+            let [min, max] = inner.map(components);
+            self.classify_blank(|cell| {
                 if (0..3).all(|i| min[i] <= cell[i].lo && cell[i].hi <= max[i]) {
                     Material::Certain
                 } else {
@@ -158,7 +166,6 @@ impl Stock {
                 }
             });
         }
-        Ok(stock)
     }
 
     /// Declare an independent rectangular material region on this stock's grid,
@@ -175,9 +182,16 @@ impl Stock {
         }) {
             return Err(StockError::Envelope);
         }
+        let exact_edges = self.uniform_volume.is_none();
         let mut target = self.clone();
         target.classify_blank(|cell| {
-            if (0..3).any(|i| cell[i].hi < outer_min[i] || cell[i].lo > outer_max[i]) {
+            if (0..3).any(|i| {
+                if exact_edges {
+                    cell[i].hi <= outer_min[i] || cell[i].lo >= outer_max[i]
+                } else {
+                    cell[i].hi < outer_min[i] || cell[i].lo > outer_max[i]
+                }
+            }) {
                 Material::Empty
             } else if (0..3).all(|i| min[i] <= cell[i].lo && cell[i].hi <= max[i]) {
                 Material::Certain
@@ -285,6 +299,9 @@ impl Stock {
     }
 
     pub fn volume_bounds(&self) -> VolumeBounds {
+        let Some(volume) = &self.uniform_volume else {
+            return volume::refined_bounds(self);
+        };
         let mut certain = 0;
         let mut possible = 0;
         for cell in &self.cells {
@@ -292,8 +309,8 @@ impl Stock {
             possible += usize::from(*cell != Material::Empty);
         }
         VolumeBounds {
-            certain_mm3: self.volume.bounds(certain).lo,
-            possible_mm3: self.volume.bounds(possible).hi,
+            certain_mm3: volume.bounds(certain).lo,
+            possible_mm3: volume.bounds(possible).hi,
         }
     }
 
@@ -416,6 +433,12 @@ fn spans(subdivisions: u32) -> impl Iterator<Item = [I; 3]> {
 
 fn components(v: Vec3) -> [f64; 3] {
     [v.0, v.1, v.2]
+}
+
+fn box_contains(outer: [Vec3; 2], inner: [Vec3; 2]) -> bool {
+    let [min, max] = inner.map(components);
+    let [outer_min, outer_max] = outer.map(components);
+    (0..3).all(|i| outer_min[i] <= min[i] && min[i] < max[i] && max[i] <= outer_max[i])
 }
 
 fn vector(v: Vec3) -> Vector {

@@ -1,4 +1,5 @@
-//! Crash checks only, for joint-linear motion against declared geometry and limits.
+//! Collision and protected-target checks for joint-linear motion against
+//! declared geometry and limits.
 
 mod collision;
 mod limits;
@@ -112,9 +113,12 @@ pub struct MoveReport {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Grid coverage only, not a finish-tolerance, net-shape or release certification.
 pub enum VerificationScope {
-    /// Not a net-shape, finish-tolerance, or release certification.
-    CrashCheckOnly,
+    /// No shared target refinement; close clearances can remain unresolved.
+    UnrefinedGrid,
+    /// Stock and target share a grid constructed with local target refinement.
+    TargetRefinedGrid,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,7 +153,14 @@ impl VerificationSetup<'_> {
         let (contacts, replayed) = collision::check(self, &motion, kind, stock);
         let next_stock = (limits.is_empty() && contacts.is_empty()).then_some(replayed);
         Ok(MoveReport {
-            scope: VerificationScope::CrashCheckOnly,
+            scope: if stock.uniform_volume.is_none()
+                && self.target.uniform_volume.is_none()
+                && stock.axes == self.target.axes
+            {
+                VerificationScope::TargetRefinedGrid
+            } else {
+                VerificationScope::UnrefinedGrid
+            },
             limits,
             contacts,
             next_stock,

@@ -3,7 +3,7 @@
 use std::f64::consts::PI;
 
 use harness_kinematics::{
-    stock::{CylinderExtent, Material, Stock, StockError},
+    stock::{CylinderExtent, Material, Stock, StockError, TargetRefinement, VolumeBounds},
     ControlPoint, Cutter, JointPose, LinearAxis, Machine, MachineProfile, ProfilePoint, RotaryAxis,
     RotaryKind, Side, ToolAssembly, ToolPose, ToolSegment, ToolSettings, Travel, Vec3, WorkOffset,
 };
@@ -13,6 +13,54 @@ const IDENTITY: WorkOffset = WorkOffset::identity();
 
 fn blank(n: u32) -> Stock {
     Stock::new(Vec3(0.0, 0.0, 0.0), Vec3(4.0, 4.0, 4.0), [n; 3]).unwrap()
+}
+
+#[test]
+fn refined_grid_preserves_unequal_cell_volumes_and_declared_envelopes() {
+    let blank_outer = [Vec3(0.0, 0.0, 0.0), Vec3(4.0, 4.0, 4.0)];
+    let target_outer = [Vec3(0.5, 0.5, 0.5), Vec3(3.5, 3.5, 3.5)];
+    let target_inner = [Vec3(1.0, 1.0, 1.0), Vec3(3.0, 3.0, 3.0)];
+    let refinement = TargetRefinement {
+        band_mm: 0.25,
+        max_cell_mm: 0.125,
+    };
+    let (stock, target) = Stock::box_with_refined_target(
+        target_outer,
+        blank_outer,
+        [2; 3],
+        target_inner,
+        target_outer,
+        refinement,
+    )
+    .unwrap();
+    assert_eq!(
+        stock.volume_bounds(),
+        VolumeBounds {
+            certain_mm3: 27.0,
+            possible_mm3: 64.0,
+        }
+    );
+    assert_eq!(
+        target.volume_bounds(),
+        VolumeBounds {
+            certain_mm3: 8.0,
+            possible_mm3: 27.0,
+        }
+    );
+    assert!(matches!(
+        Stock::box_with_refined_target(
+            target_outer,
+            blank_outer,
+            [256, 128, 128],
+            target_inner,
+            target_outer,
+            TargetRefinement {
+                band_mm: 0.26,
+                ..refinement
+            },
+        ),
+        Err(StockError::Resolution)
+    ));
 }
 
 fn segment(z0: f64, r0: f64, z1: f64, r1: f64) -> ToolSegment {
