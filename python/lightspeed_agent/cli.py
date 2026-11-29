@@ -29,7 +29,7 @@ from .hub import Hub, HubError, Refused
 from .research import Evidence, ExperimentRunner, RunnerError, TrialOutput, TrialRequest
 from .run_ledger import LedgerRunner
 
-PLAN_KEYS = {"experiment", "spec", "trial_command", "max_attempts_per_arm", "promote", "run"}
+PLAN_KEYS = {"experiment", "spec", "trial_command", "max_attempts_per_arm", "promote", "run", "tiers"}
 TRIAL_KEYS = {"truth", "measurements", "evidence", "failed", "note"}
 
 
@@ -106,6 +106,15 @@ def run_plan(hub: Hub, plan: Any, timeout_s: float = 3600.0) -> tuple[dict[str, 
     for key in ("experiment", "spec", "trial_command"):
         if key not in plan:
             raise RunnerError(f"the plan is missing {key}")
+    spec = plan["spec"]
+    criterion = spec.get("criterion") if isinstance(spec, dict) else None
+    if isinstance(criterion, dict):
+        missing = [
+            key for key in ("min_improvement_percent", "min_trials")
+            if criterion.get(key) is None
+        ]
+        if missing:
+            raise RunnerError(f"set the experiment criterion before running: {', '.join(missing)}")
     command = plan["trial_command"]
     if not isinstance(command, list) or not command or not all(isinstance(a, str) for a in command):
         raise RunnerError("trial_command is a list holding the program and its arguments")

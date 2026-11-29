@@ -69,6 +69,8 @@ pub(super) enum Action {
     Show { run: String },
     /// Find runs using exactly one filter.
     Find(Find),
+    /// Read run outcomes and approval timestamps for ledger measures.
+    MeasureEvents,
 }
 
 #[derive(Parser)]
@@ -191,6 +193,9 @@ pub(super) fn request(action: Action) -> Result<Request, Error> {
                 find.filter()?,
             ))))
         }
+        Action::MeasureEvents => {
+            return Ok(Request::Query(super::Query::Run(Query::MeasureEvents)))
+        }
     };
     Ok(Request::Command(Box::new(Command::Ledger(command))))
 }
@@ -223,6 +228,7 @@ pub(super) enum Query {
     Show(RunId),
     Find(RunFilter),
     ActionDigest(Vec<OsString>),
+    MeasureEvents,
 }
 
 #[derive(Serialize)]
@@ -242,6 +248,9 @@ struct FoundRuns<'a> {
 impl Query {
     pub(super) fn execute(self, hub: &Hub, context: &Context) -> Result<Value, Error> {
         match self {
+            Self::MeasureEvents => Ok(serde_json::to_value(
+                hub.run_measure_events(&context.tenant)?,
+            )?),
             Self::Show(id) => {
                 let state = hub.state(&context.tenant)?;
                 let run = state

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::canonical;
 use crate::error::{Error, Result};
-use crate::event::{EventKind, RunLink};
+use crate::event::{Event, EventKind, RunLink};
 use crate::hub::Command;
 use crate::ids::{ActorId, Digest, ProcedureId, RunId, StepId};
 use crate::result::ToolResult;
@@ -412,6 +412,72 @@ impl LedgerEvent {
             | Self::RunFinished { run, .. } => Some(run),
             Self::ProcedureRegistered { .. } | Self::ArtifactReferenced { .. } => None,
         }
+    }
+}
+
+#[derive(Serialize)]
+pub struct RunMeasureEvents {
+    finished_runs: Vec<MeasuredRun>,
+    approvals: Vec<MeasuredApproval>,
+}
+
+#[derive(Serialize)]
+struct MeasuredRun {
+    run: RunId,
+    outcome: RunOutcome,
+}
+
+#[derive(Serialize)]
+struct MeasuredApproval {
+    run: RunId,
+    seq: u64,
+    seen: u64,
+    seen_at_ms: u64,
+    decision_at_ms: u64,
+}
+
+impl RunMeasureEvents {
+    pub(crate) fn from_events(events: &[Event]) -> Result<Self> {
+        let mut started = Vec::new();
+        let mut outcomes = BTreeMap::new();
+        let mut approvals = Vec::new();
+        for event in events {
+            let EventKind::Ledger { record } = &event.body.kind else {
+                continue;
+            };
+            match record {
+                LedgerEvent::RunStarted { run, .. } => started.push(run),
+                LedgerEvent::RunFinished { run, outcome, .. } => {
+                    outcomes.insert(run, *outcome);
+                }
+                LedgerEvent::ApprovalDecided { run, seen, .. } => {
+                    let seen_event = events
+                        .binary_search_by_key(seen, |event| event.body.seq)
+                        .map_err(|_| Error::not_found("event sequence", seen))?;
+                    approvals.push(MeasuredApproval {
+                        run: run.clone(),
+                        seq: event.body.seq,
+                        seen: *seen,
+                        seen_at_ms: events[seen_event].body.at_ms,
+                        decision_at_ms: event.body.at_ms,
+                    });
+                }
+                _ => {}
+            }
+        }
+        let finished_runs = started
+            .into_iter()
+            .filter_map(|run| {
+                outcomes.get(run).map(|&outcome| MeasuredRun {
+                    run: run.clone(),
+                    outcome,
+                })
+            })
+            .collect();
+        Ok(Self {
+            finished_runs,
+            approvals,
+        })
     }
 }
 

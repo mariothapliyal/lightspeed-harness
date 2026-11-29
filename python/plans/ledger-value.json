@@ -1,0 +1,29 @@
+{
+  "experiment": "ledger-value",
+  "spec": {
+    "title": "Run ledger value",
+    "hypothesis": "The run ledger reduces the time needed to reconstruct a failed run.",
+    "subject": "strategy",
+    "conditions": {"tasks": "Use the same task and dataset on both arms"},
+    "metrics": {
+      "reconstruct_failed_run_s": {"unit": "s", "better": "lower"},
+      "completed_run_share": {"unit": "fraction", "better": "higher"},
+      "find_affected_runs_s": {"unit": "s", "better": "lower"},
+      "approval_wait_ms": {"unit": "ms", "better": "lower"}
+    },
+    "arms": {
+      "baseline": {"source": "raw log and shell history"},
+      "ledger": {"source": "lsh run"}
+    },
+    "baseline": "baseline",
+    "criterion": {
+      "primary": "reconstruct_failed_run_s",
+      "min_improvement_percent": 20,
+      "min_trials": 3,
+      "evidence": "measured"
+    }
+  },
+  "tiers": {"silver": 20, "gold": 30},
+  "trial_command": [],
+  "run": {"id": "ledger-value-run-1"}
+}
