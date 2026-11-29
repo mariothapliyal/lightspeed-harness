@@ -59,6 +59,7 @@ fn machine_at(tip: Vec3, tool: &ToolAssembly, rotary: Vec<RotaryAxis>) -> Machin
     Machine::new(MachineProfile {
         linear: [("X", x), ("Y", y), ("Z", z)].map(|(name, direction)| LinearAxis {
             name: name.into(),
+            side: Side::Head,
             direction,
             travel_mm: Travel {
                 min: -200.0,
@@ -443,6 +444,7 @@ fn tilted_taper_matches_frustum_volume_without_subtracting_the_shank() {
     let machine = Machine::new(MachineProfile {
         linear: [("X", x), ("Y", y), ("Z", z)].map(|(name, direction)| LinearAxis {
             name: name.into(),
+            side: Side::Head,
             direction,
             travel_mm: Travel {
                 min: -5.0,

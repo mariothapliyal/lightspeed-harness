@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::machine::{
-    Layout, MachineProfile, ProfileError, RotaryAxis, RotaryKind, Side, Travel, Workpiece,
-    WorkpieceError, WorkpieceViolation,
+    Layout, LinearAxis, MachineProfile, ProfileError, RotaryAxis, RotaryKind, Side, Travel,
+    Workpiece, WorkpieceError, WorkpieceViolation,
 };
 use crate::math::{Vec3, EPS};
 use crate::tool::ToolAssembly;
@@ -287,7 +287,7 @@ impl Machine {
             }
         }
         for (linear, &position) in self.profile.linear.iter().zip(&pose.linear_mm) {
-            tip = tip + linear.direction * position;
+            tip = tip + linear.tool_relative_direction() * position;
         }
         for (rotary, &angle) in self.profile.rotary.iter().zip(&pose.rotary_deg) {
             if rotary.side == Side::Table {
@@ -670,7 +670,11 @@ impl Machine {
             *point = rotary.pivot_mm + offset.rotate(rotary.direction, angle);
         }
         let delta = target - tip;
-        let [a, b, c] = self.profile.linear.each_ref().map(|axis| axis.direction);
+        let [a, b, c] = self
+            .profile
+            .linear
+            .each_ref()
+            .map(LinearAxis::tool_relative_direction);
         let normals = [b.cross(c), c.cross(a), a.cross(b)];
         let det = a.dot(normals[0]);
         let mut linear_mm = normals.map(|normal| delta.dot(normal) / det);

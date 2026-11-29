@@ -1,4 +1,4 @@
-//! Blocking checks for joint-linear motion against declared geometry and limits.
+//! Crash checks only, for joint-linear motion against declared geometry and limits.
 
 mod collision;
 mod limits;
@@ -20,6 +20,19 @@ pub enum MoveKind {
     Cut,
 }
 
+/// Execution mode, independent of whether material removal is requested.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MotionMode {
+    Rapid,
+    Feed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CuttingLimits {
+    pub max_feed_mm_min: f64,
+    pub max_plunge_mm_min: f64,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct JointMove<'a> {
     pub start: &'a JointPose,
@@ -27,6 +40,7 @@ pub struct JointMove<'a> {
     /// Elapsed seconds, not a controller-specific feed word.
     pub duration_s: f64,
     pub kind: MoveKind,
+    pub mode: MotionMode,
 }
 
 /// A closed box in its attachment's home coordinates, except Part boxes,
@@ -56,6 +70,8 @@ pub struct VerificationSetup<'a> {
     /// Protected target material in part coordinates. This may be inset by a
     /// declared machining tolerance; contact with the protected region blocks.
     pub target: &'a Stock,
+    /// Required for cuts. Values are job declarations, not machine defaults.
+    pub cutting_limits: Option<CuttingLimits>,
     /// Number of full-motion interval enclosures (1–1024).
     pub subdivisions: u32,
 }
@@ -88,10 +104,17 @@ pub enum Evidence {
 
 #[derive(Debug)]
 pub struct MoveReport {
+    pub scope: VerificationScope,
     pub limits: Vec<LimitFinding>,
     pub contacts: Vec<Contact>,
     /// In part coordinates. Present only when the move has no findings.
     pub next_stock: Option<Stock>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerificationScope {
+    /// Not a net-shape, finish-tolerance, or release certification.
+    CrashCheckOnly,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,10 +140,16 @@ impl VerificationSetup<'_> {
             start: movement.start,
             end: movement.end,
         };
-        let limits = limits::check(self, &movement);
-        let (contacts, replayed) = collision::check(self, &motion, movement.kind, stock);
+        let limits = limits::check(self, &movement, &motion);
+        let kind = if movement.mode == MotionMode::Rapid {
+            MoveKind::Traverse
+        } else {
+            movement.kind
+        };
+        let (contacts, replayed) = collision::check(self, &motion, kind, stock);
         let next_stock = (limits.is_empty() && contacts.is_empty()).then_some(replayed);
         Ok(MoveReport {
+            scope: VerificationScope::CrashCheckOnly,
             limits,
             contacts,
             next_stock,
@@ -128,7 +157,8 @@ impl VerificationSetup<'_> {
     }
 
     /// Compare the replay result to a registered target on the same grid.
-    /// A possible difference is not proof of net shape.
+    /// Grid-level diagnostics only; even a clear comparison does not certify
+    /// finished shape or machining tolerance.
     pub fn compare_target(&self, stock: &Stock) -> Result<TargetDifference, VerificationError> {
         if self.target.axes != stock.axes {
             return Err(VerificationError::TargetGrid);

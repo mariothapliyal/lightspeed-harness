@@ -5,6 +5,8 @@ use crate::stock::{
 };
 use crate::ToolAssembly;
 
+const MAX_TOOL_BODY_SPLITS: u32 = 128;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolMember {
     Cutter,
@@ -132,6 +134,42 @@ fn disjoint(a: Vector, b: Vector) -> bool {
 
 fn contains(region: Vector, p: Vector) -> bool {
     (0..3).all(|i| region[i].lo <= p[i].lo && p[i].hi <= region[i].hi)
+}
+
+fn tool_body(
+    shape: &ToolShape,
+    region: Vector,
+    span: Placement,
+    samples: &[Placement],
+    splits: &mut u32,
+) -> Option<Evidence> {
+    if !shape.may_touch(region, span) {
+        return None;
+    }
+    let midpoint = center(region);
+    if samples.iter().any(|&at| shape.contains(midpoint, at)) {
+        return Some(Evidence::Witnessed);
+    }
+    if *splits == 0 {
+        return Some(Evidence::Possible);
+    }
+    let axis = (0..3).max_by(|&a, &b| {
+        let width = |i: usize| region[i].hi - region[i].lo;
+        width(a).total_cmp(&width(b))
+    })?;
+    let mid = midpoint[axis].lo;
+    if mid <= region[axis].lo || mid >= region[axis].hi {
+        return Some(Evidence::Possible);
+    }
+    *splits -= 1;
+    let (mut lo, mut hi) = (region, region);
+    lo[axis].hi = mid;
+    hi[axis].lo = mid;
+    let first = tool_body(shape, lo, span, samples, splits);
+    if first == Some(Evidence::Witnessed) {
+        return first;
+    }
+    tool_body(shape, hi, span, samples, splits).or(first)
 }
 
 fn check_grid(
@@ -300,17 +338,9 @@ pub(super) fn check(
                 motion.tool_at(body.frame, to),
             ];
             for shape in &full_tool {
-                if shape.may_touch(body_bounds, tool_span) {
-                    let evidence = if tool_samples
-                        .iter()
-                        .any(|&at| shape.contains(center(body_bounds), at))
-                    {
-                        Evidence::Witnessed
-                    } else {
-                        Evidence::Possible
-                    };
-                    record(Some(shape.member), obstacle(), None, Some(evidence));
-                }
+                let mut splits = MAX_TOOL_BODY_SPLITS;
+                let evidence = tool_body(shape, body_bounds, tool_span, &tool_samples, &mut splits);
+                record(Some(shape.member), obstacle(), None, evidence);
             }
             let samples = [from, to];
             for (material, grid, times) in [

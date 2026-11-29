@@ -3,11 +3,13 @@
 use harness_kinematics::{
     stock::Stock,
     verify::{
-        Body, BodyFrame, Evidence, JointMove, LimitFinding, MoveKind, MoveReport, Obstacle,
-        TargetDifference, ToolMember, VerificationError, VerificationSetup,
+        Body, BodyFrame, CuttingLimits, Evidence, JointMove, LimitFinding, MotionMode, MoveKind,
+        MoveReport, Obstacle, TargetDifference, ToolMember, VerificationError, VerificationScope,
+        VerificationSetup,
     },
-    Cutter, JointPose, Machine, MachineProfile, ProfilePoint, RotaryEnvelope, RotaryKind,
-    RotaryLoad, Side, ToolAssembly, ToolSegment, Vec3, WorkOffset, Workpiece, WorkpieceViolation,
+    Cutter, InverseOptions, JointPose, Machine, MachineProfile, ProfilePoint, RotaryEnvelope,
+    RotaryKind, RotaryLoad, Side, ToolAssembly, ToolSegment, Vec3, WorkOffset, Workpiece,
+    WorkpieceViolation,
 };
 
 const HOME: WorkOffset = WorkOffset::identity();
@@ -90,6 +92,10 @@ fn setup<'a>(
         bodies: &[],
         allowed_contacts: &[],
         rotary_workpieces: &[None, None],
+        cutting_limits: Some(CuttingLimits {
+            max_feed_mm_min: 10000.0,
+            max_plunge_mm_min: 10000.0,
+        }),
         subdivisions: 8,
     }
 }
@@ -109,6 +115,7 @@ fn run(
                 end,
                 duration_s,
                 kind,
+                mode: MotionMode::Feed,
             },
             stock,
         )
@@ -148,6 +155,7 @@ fn clear_joint_linear_move_passes_and_declared_travel_and_motion_limits_block() 
     let mut end = joint(20.0, 35.0);
     end.linear_mm[0] = 48.0;
     let report = run(&setup, &stock, &start, &end, 10.0, MoveKind::Traverse);
+    assert_eq!(report.scope, VerificationScope::CrashCheckOnly);
     assert!(
         report.limits.is_empty() && report.contacts.is_empty(),
         "{report:?}"
@@ -389,6 +397,179 @@ fn tilted_shank_holder_and_spindle_nose_each_hit_where_the_cutter_clears() {
 }
 
 #[test]
+fn a_cut_label_does_not_excuse_a_fast_plunge() {
+    let mut profile = declared_profile();
+    profile.linear[2].max_rate = Some(6000.0);
+    let machine = Machine::new(profile).unwrap();
+    let tool = tool();
+    let stock = solid(Vec3(9.9, -0.1, 0.2), Vec3(10.1, 0.1, 0.6));
+    let target = remote_grid();
+    let mut setup = setup(&machine, &tool, &target);
+    setup.cutting_limits = Some(CuttingLimits {
+        max_feed_mm_min: 3000.0,
+        max_plunge_mm_min: 300.0,
+    });
+    let end = joint(0.0, 0.0);
+    let mut start = end.clone();
+    start.linear_mm[2] = 20.0;
+    let report = run(&setup, &stock, &start, &end, 0.5, MoveKind::Cut);
+    assert_eq!(
+        report.limits,
+        [LimitFinding::CuttingPlunge {
+            evidence: Evidence::Witnessed
+        }]
+    );
+    assert!(report.next_stock.is_none(), "{report:?}");
+    let movement = JointMove {
+        start: &start,
+        end: &end,
+        duration_s: 5.0,
+        kind: MoveKind::Cut,
+        mode: MotionMode::Rapid,
+    };
+    let report = setup.verify_move(movement, &stock).unwrap();
+    assert_eq!(report.limits, [LimitFinding::RapidCut]);
+    assert!(report.next_stock.is_none());
+    assert!(report
+        .contacts
+        .iter()
+        .any(|c| c.obstacle == Obstacle::Stock));
+    assert!(setup
+        .verify_move(
+            JointMove {
+                mode: MotionMode::Feed,
+                ..movement
+            },
+            &stock
+        )
+        .unwrap()
+        .next_stock
+        .is_some());
+    setup.cutting_limits = None;
+    let report = setup
+        .verify_move(
+            JointMove {
+                mode: MotionMode::Feed,
+                ..movement
+            },
+            &stock,
+        )
+        .unwrap();
+    assert_eq!(report.limits, [LimitFinding::MissingCuttingLimits]);
+    assert!(report.next_stock.is_none());
+}
+
+#[test]
+fn rotary_feed_uses_the_arc_and_a_tilted_plunge_uses_the_tool_axis() {
+    let mut profile = declared_profile();
+    profile.rotary[0].max_rate = Some(2400.0);
+    let machine = Machine::new(profile).unwrap();
+    let tool = tool();
+    let stock = remote_grid();
+    let mut setup = setup(&machine, &tool, &stock);
+    setup.cutting_limits = Some(CuttingLimits {
+        max_feed_mm_min: 303.0,
+        max_plunge_mm_min: 10000.0,
+    });
+    // 60 degrees in 2 s at a 10 mm radius: 314 mm/min along the arc,
+    // but only 300 mm/min from the endpoints.
+    let report = run(
+        &setup,
+        &stock,
+        &joint(-30.0, 0.0),
+        &joint(30.0, 0.0),
+        3.1,
+        MoveKind::Cut,
+    );
+    assert!(report.next_stock.is_some(), "{report:?}");
+    let report = run(
+        &setup,
+        &stock,
+        &joint(-30.0, 0.0),
+        &joint(30.0, 0.0),
+        2.0,
+        MoveKind::Cut,
+    );
+    assert!(matches!(
+        report.limits.as_slice(),
+        [LimitFinding::CuttingFeed { .. }]
+    ));
+
+    setup.cutting_limits = Some(CuttingLimits {
+        max_feed_mm_min: 900.0,
+        max_plunge_mm_min: 100.0,
+    });
+    let start = joint(0.0, 60.0);
+    let mut end = start.clone();
+    end.linear_mm[0] = -5.0;
+    let report = run(&setup, &stock, &start, &end, 1.5, MoveKind::Cut);
+    assert_eq!(
+        report.limits,
+        [LimitFinding::CuttingPlunge {
+            evidence: Evidence::Witnessed
+        }]
+    );
+    assert!(run(&setup, &stock, &end, &start, 1.5, MoveKind::Cut)
+        .next_stock
+        .is_some());
+}
+
+#[test]
+fn exact_maximum_cutting_feed_passes_but_one_ulp_over_blocks() {
+    let mut profile = declared_profile();
+    profile.linear[0].max_accel = None;
+    let machine = Machine::new(profile).unwrap();
+    let tool = tool();
+    let stock = remote_grid();
+    let mut setup = setup(&machine, &tool, &stock);
+    setup.cutting_limits = Some(CuttingLimits {
+        max_feed_mm_min: 300.0,
+        max_plunge_mm_min: 60.0,
+    });
+    let start = joint(0.0, 0.0);
+    let mut end = start.clone();
+    end.linear_mm = [3.0, -4.0, 0.0];
+    let report = run(&setup, &stock, &start, &end, 1.0, MoveKind::Cut);
+    assert!(report.next_stock.is_some(), "{report:?}");
+
+    end.linear_mm[1] = end.linear_mm[1].next_down();
+    let report = run(&setup, &stock, &start, &end, 1.0, MoveKind::Cut);
+    assert!(matches!(
+        report.limits.as_slice(),
+        [LimitFinding::CuttingFeed { .. }]
+    ));
+    assert!(report.next_stock.is_none());
+}
+
+#[test]
+fn cutting_feed_and_axis_acceleration_share_one_time_budget() {
+    let mut profile = declared_profile();
+    profile.linear[0].max_accel = Some(1.0);
+    let machine = Machine::new(profile).unwrap();
+    let tool = tool();
+    let stock = remote_grid();
+    let mut setup = setup(&machine, &tool, &stock);
+    setup.cutting_limits = Some(CuttingLimits {
+        max_feed_mm_min: 60.0,
+        max_plunge_mm_min: 30.0,
+    });
+    let start = joint(0.0, 0.0);
+    let mut end = start.clone();
+    end.linear_mm[0] = 2.0;
+    let report = run(&setup, &stock, &start, &end, 2.9, MoveKind::Cut);
+    assert_eq!(
+        report.limits,
+        [LimitFinding::CuttingRestToRestTime {
+            evidence: Evidence::Witnessed
+        }]
+    );
+    assert!(report.next_stock.is_none());
+    assert!(run(&setup, &stock, &start, &end, 3.1, MoveKind::Cut)
+        .next_stock
+        .is_some());
+}
+
+#[test]
 fn intentional_cut_replays_but_noncutting_flute_contact_and_target_gouge_block() {
     let machine = Machine::new(declared_profile()).unwrap();
     let tool = tool();
@@ -538,6 +719,123 @@ fn stock_contact_exemption_does_not_exempt_protected_target() {
 }
 
 #[test]
+fn a_table_linear_axis_moves_the_fixture_into_a_fixed_base_body() {
+    let mut declaration = serde_json::to_value(declared_profile()).unwrap();
+    declaration["linear"][0]["side"] = serde_json::json!("table");
+    let machine = Machine::new(serde_json::from_value(declaration).unwrap()).unwrap();
+    let tool = tool();
+    let stock = remote_grid();
+    let bodies = [
+        body(
+            "tailstock",
+            BodyFrame::Table(0),
+            Vec3(10.0, 0.0, 10.0),
+            0.25,
+        ),
+        body("column", BodyFrame::Machine, Vec3(0.0, 10.0, 10.0), 0.3),
+    ];
+    let mut setup = setup(&machine, &tool, &stock);
+    setup.bodies = &bodies;
+    let start = joint(90.0, 0.0);
+    let mut end = start.clone();
+    end.linear_mm[0] = 10.0;
+    // The rotary table carries the tailstock to (0, 10, 10) at home X.
+    let colliding = run(&setup, &stock, &start, &start, 1.0, MoveKind::Traverse);
+    assert!(colliding
+        .contacts
+        .iter()
+        .any(|c| c.moving_body.as_deref() == Some("tailstock")
+            && c.obstacle == Obstacle::Body("column".into())
+            && c.evidence == Evidence::Witnessed));
+    assert!(run(&setup, &stock, &end, &end, 1.0, MoveKind::Traverse)
+        .next_stock
+        .is_some());
+    // Reversing the table direction in the relative pose must also affect inverse.
+    let target = machine.forward(&end, &tool, &HOME).unwrap();
+    assert!(target.tip_mm.norm() < 1e-10, "{target:?}");
+    let solution = machine
+        .inverse(
+            target,
+            &tool,
+            &HOME,
+            InverseOptions {
+                near: Some(&end),
+                ..InverseOptions::default()
+            },
+        )
+        .unwrap();
+    assert!(solution
+        .solutions
+        .iter()
+        .any(|s| (s.pose.linear_mm[0] - 10.0).abs() < 1e-9));
+
+    let mut opposite = end.clone();
+    opposite.linear_mm[0] = -10.0;
+    assert!(run(
+        &setup,
+        &stock,
+        &opposite,
+        &opposite,
+        1.0,
+        MoveKind::Traverse
+    )
+    .next_stock
+    .is_some());
+    let crossing = run(&setup, &stock, &end, &opposite, 4.0, MoveKind::Traverse);
+    assert!(crossing.contacts.iter().any(
+        |c| c.obstacle == Obstacle::Body("column".into()) && c.evidence == Evidence::Witnessed
+    ));
+    assert!(crossing.next_stock.is_none());
+}
+
+#[test]
+fn a_tilted_tool_clears_a_large_table_box_but_not_when_the_box_is_raised() {
+    let machine = Machine::new(declared_profile()).unwrap();
+    let tool = tool();
+    let stock = remote_grid();
+    let table = |z| Body {
+        id: "table",
+        frame: BodyFrame::TableLinear,
+        min_mm: Vec3(-150.0, -100.0, z - 2.0),
+        max_mm: Vec3(150.0, 100.0, z),
+        allow_stock_contact: false,
+    };
+    let pose = joint(0.0, 60.0);
+    for (z, clear) in [(-2.0, true), (0.5, false)] {
+        let bodies = [table(z)];
+        let setup = VerificationSetup {
+            bodies: &bodies,
+            ..setup(&machine, &tool, &stock)
+        };
+        let report = run(&setup, &stock, &pose, &pose, 1.0, MoveKind::Traverse);
+        assert_eq!(report.next_stock.is_some(), clear, "{:?}", report.contacts);
+    }
+}
+
+#[test]
+fn shared_table_rotation_does_not_inflate_the_fixture_against_its_part() {
+    let machine = Machine::new(declared_profile()).unwrap();
+    let tool = tool();
+    let stock = solid(Vec3(15.0, -5.0, 10.0), Vec3(25.0, 5.0, 15.0));
+    let start = joint(0.0, 0.0);
+    let end = joint(90.0, 0.0);
+    for (x, clear) in [(10.0, true), (15.0, false)] {
+        let bodies = [body(
+            "fixture",
+            BodyFrame::Table(0),
+            Vec3(x, 0.0, 12.5),
+            2.0,
+        )];
+        let setup = VerificationSetup {
+            bodies: &bodies,
+            ..setup(&machine, &tool, &stock)
+        };
+        let report = run(&setup, &stock, &start, &end, 6.0, MoveKind::Traverse);
+        assert_eq!(report.next_stock.is_some(), clear, "{:?}", report.contacts);
+    }
+}
+
+#[test]
 fn target_on_a_shared_grid_reports_leftover_and_bad_declarations_refuse() {
     let machine = Machine::new(declared_profile()).unwrap();
     let tool = tool();
@@ -565,6 +863,7 @@ fn target_on_a_shared_grid_reports_leftover_and_bad_declarations_refuse() {
         end: &pose,
         duration_s: 1.0,
         kind: MoveKind::Traverse,
+        mode: MotionMode::Feed,
     };
     let rejected = setup.verify_move(
         JointMove {

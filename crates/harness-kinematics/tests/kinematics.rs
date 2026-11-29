@@ -69,6 +69,7 @@ fn profile(sides: &[Side]) -> MachineProfile {
         linear: [
             LinearAxis {
                 name: "X".into(),
+                side: Side::Head,
                 direction: X,
                 travel_mm: travel(-42.0, 55.0),
                 max_rate: None,
@@ -76,6 +77,7 @@ fn profile(sides: &[Side]) -> MachineProfile {
             },
             LinearAxis {
                 name: "Y".into(),
+                side: Side::Head,
                 direction: Vec3(0.6, 0.8, 0.0),
                 travel_mm: travel(-31.0, 46.0),
                 max_rate: None,
@@ -83,6 +85,7 @@ fn profile(sides: &[Side]) -> MachineProfile {
             },
             LinearAxis {
                 name: "Z".into(),
+                side: Side::Head,
                 direction: Vec3(0.0, 0.6, 0.8),
                 travel_mm: travel(-18.0, 93.0),
                 max_rate: None,
