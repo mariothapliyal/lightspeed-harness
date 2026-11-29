@@ -72,6 +72,9 @@ class HubCommands(HubCase):
             hub.record_trial("e1", arm="a", attempt=1, truth="simulated", measurements={"t": float("nan")})
         with self.assertRaises(ValueError):
             hub.record_trial("e1", arm="a", attempt=1, truth="simulated", measurements={"t=1": 2})
+        for attempt in (-1, 0, 1.0, "1", True, None):
+            with self.assertRaises(ValueError):
+                hub.record_trial("e1", arm="a", attempt=attempt, truth="simulated")
 
     def test_a_missing_program_or_a_usage_error_is_a_hub_error(self):
         with self.assertRaises(HubError):
