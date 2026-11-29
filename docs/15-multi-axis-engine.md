@@ -1,14 +1,14 @@
 ---
 title: "Harness: multi-axis machining engine"
 status: Current
-last_updated_utc: "2026-11-27"
+last_updated_utc: "2026-11-29"
 ---
 
 # Multi-axis machining engine
 
 The harness includes its own machining engine covering 3-axis, 4-axis, 3+2 (positional 5-axis) and full simultaneous 5-axis. This is in scope from the start, by Mario's decision. It is built in-house.
 
-Steps 1 and 2 are built in `crates/harness-kinematics`. They have not been checked against a real controller. Steps 3 onward are design only.
+Steps 1–3 are built in `crates/harness-kinematics`. They have not been checked against a real machine, external simulator or controller. Steps 4 onward are design only.
 
 ## Why build it
 
@@ -102,19 +102,29 @@ The solver accepts a per-setup work offset and a declared tool control point, an
 
 Inverse solving reports near-pole orientations, uses travel margins and supports continuous rotary axes without enumerating every turn. Solution selection can refuse a move that would exceed a linear or rotary step limit. The model also checks rounded direction inputs, estimates minimum joint-move time from declared rates and accelerations, and checks workpiece size, mass and static gravity torque against declared rotary limits.
 
-Path deviation and tool-centre-point behavior between poses remain for the step 3 verifier and step 8. Cutting-force torque needs a cutting model in steps 4–5. Non-round machine bodies are for step 3 collision checking; controller rollover and posting behavior are for the step 4 post.
+The step 3 verifier encloses the joint-linear path between poses. Deviation from a programmed tool-centre-point path and the controller's tool-centre-point behavior are not checked. Cutting-force torque needs a cutting model in steps 4–5. Controller rollover and posting behavior are for the step 4 post.
 
 ### Step 2: stock proof
 
 Stock starts as a rectangular blank or round bar on a 3-D Cartesian grid in part coordinates. Declare an inner shape guaranteed to be filled and an outer envelope guaranteed to contain the blank. Account for dimensional variation (including oversize) and setup-position error in both declarations. A round bar uses two coaxial cylinders around a declared direction. Cells inside only the outer bound are possible, not certain. Cells outside the outer bound are empty.
 
-For a cut, a cell is removed from the upper bound only when the inner cutter covers it at a sampled joint pose. A cell is retained in the lower bound only when the outer cutter can be ruled out across the move. A measured or specified radial error bound is required when using a polyline to represent a curved cutter (for example, an outward tolerance covering the gap between a ball-nose arc and its chords). Zero cutter tolerance declares the polyline as exact. This bounds radius; removal is limited to the declared cutting length. The rest of the tool assembly does not remove stock; collision checking is step 3.
+For a cut, a cell is removed from the upper bound only when the inner cutter covers it at a sampled joint pose. A cell is retained in the lower bound only when the outer cutter can be ruled out across the move. A measured or specified radial error bound is required when using a polyline to represent a curved cutter (for example, an outward tolerance covering the gap between a ball-nose arc and its chords). Zero cutter tolerance declares the polyline as exact. This bounds radius; removal is limited to the declared cutting length. The rest of the tool assembly does not remove stock.
 
 `Stock::cut_at` takes an exact, caller-supplied tool control-point pose in the part frame. For a solver-derived stationary cut, use `Stock::cut_at_joints` with the machine, tool, work offset and joint pose. Do not pass the rounded pose from `Machine::forward` to `cut_at`: it has lost the error bounds needed to place the physical tip conservatively.
 
 Joint-based cuts use the setup's work offset to express the motion in stock coordinates. All cuts subtract the axial control-point offset toward the physical tip before placing the cutter profile. Sweeps linearly interpolate the declared machine's joints (unwrapped rotary angles and linear travel). Outward-rounded interval forward kinematics encloses the stationary pose or each sweep subspan, including motion between samples. This does not model tool-centre-point compensation or establish how a particular controller moves. Finer cells and more subdivisions can tighten bounds at additional cost; boundary cells can remain uncertain.
 
 `cargo test -p harness-kinematics --test stock -- --nocapture` shows volume bounds for a lateral blind bore, a tilted tapered cut and a translated sweep. The tests bracket the hand-calculated volumes with a second method (section integration) and require the stock bounds to contain those results within fixed gap limits. The suite also checks that stock remains above an undercut, that a 30° table move follows the arc rather than its chord, and that round bar and oversize blanks are bounded.
+
+### Step 3: collision and limit proof
+
+`verify::VerificationSetup::verify_move` takes solved joints, a duration in seconds, an explicit cut or traverse, the work offset, remaining stock and a protected target. It does not use the planner's tip poses. Axes use their declared travel and margins, including bounded rotary axes; continuous rotary axes use unwrapped deltas. Moving axes need a declared speed. Where acceleration is declared, duration must also allow a rest-to-rest move on a shared progress curve under every moving axis's limits. That is a feasibility bound, not a simulated velocity or acceleration trace. Where a rotary profile declares load limits, the verifier requires workpiece data and checks size, mass and worst-case static gravity torque.
+
+The verifier encloses each subspan of the tool's revolved meridians and declared body boxes. Check the cutter, shank, holder and spindle nose against stock, target, fixtures and machine bodies; check body pairs and moving bodies against material. Boxes can be fixed, mounted on the linear head or an indexed head or table link, or in the part frame. Declare all relevant bodies and include tolerances in their envelopes. Intentional body-body and body-stock contacts must be declared explicitly. A witnessed contact is with the **declared** geometry; it is not proof that the physical bodies touch.
+
+Only the cutter's declared cutting length may enter stock on a cut. The start-of-subspan stock upper bound is used for clearance and then cutter removal is replayed. Clearance may remain unproven if a surface would be removed earlier within the same subspan. A traverse never removes stock. Any violation or possible contact withholds the next stock state. To check the finished part, call `compare_target` on matching stock and target grids; it reports witnessed or possible missing and leftover material. `Stock::box_on_grid` declares a rectangular target on an existing grid.
+
+`cargo test -p harness-kinematics --test verify` uses synthetic declarations, not X1 specifications. It checks clear motion including a declared travel boundary; a rotary collision between clear endpoints; tilted non-cutter contacts; fixture, stock and target contacts; a cut and replay; and bad travel, rate, duration and load. It does not establish actual X1 limits, geometry or work offsets, any simulator or controller behaviour, controller feed modes or TCP, fixture compliance, cutting loads, general CAD target ingestion, or an integrated export gate.
 
 ## ToolDance X1 4-axis kit
 
@@ -129,7 +139,7 @@ Mario shared the updated figures from a screenshot of ToolDance's X1 FAQ Part 7 
 
 Public figures for the earlier kit were dia 120 x 160 mm with tailstock and dia 50 x 230 mm without, with no published torque figure. The updated figures above supersede them.
 
-Step 1 supports declaring these values and checking workpiece size, mass and static gravity torque separately from the pose solve. No X1 profile is built in; step 3 will use these checks in verification.
+These figures remain unconfirmed. No X1 profile is built in. Step 3 runs the workpiece checks when a supplied profile declares load limits.
 
 ## ToolDance X1 workholding
 
@@ -141,7 +151,7 @@ ToolDance's X1 FAQ Part 7 post, from a screenshot Mario shared, describes up to 
 | Dual station | 350 x 70 mm |
 | Eight stations | 110 x 30 mm per station |
 
-Vise counts and workpiece sizes depend on the fixture arrangement. Fixtures are declared per job against the machine profile and included in the step 3 collision model.
+Vise counts and workpiece sizes depend on the fixture arrangement. Declare fixture envelopes per job to include them in the step 3 collision model.
 
 ## ToolDance X1 public claims (development preview, not verified)
 

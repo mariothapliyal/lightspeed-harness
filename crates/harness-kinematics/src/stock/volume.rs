@@ -46,7 +46,7 @@ impl GridVolume {
     }
 }
 
-fn units(x: f64) -> BigUint {
+pub(super) fn units(x: f64) -> BigUint {
     let bits = x.abs().to_bits();
     let exponent = (bits >> FRACTION_BITS) as usize;
     let implicit = u64::from(exponent != 0) << FRACTION_BITS;
@@ -54,7 +54,7 @@ fn units(x: f64) -> BigUint {
     BigUint::from(significand) << exponent.saturating_sub(1)
 }
 
-fn width(lo: f64, hi: f64) -> BigUint {
+pub(super) fn width(lo: f64, hi: f64) -> BigUint {
     if lo >= 0.0 {
         units(hi) - units(lo)
     } else if hi <= 0.0 {

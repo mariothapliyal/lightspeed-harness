@@ -1,0 +1,350 @@
+use super::{Body, BodyFrame, Evidence, JointMotion, MoveKind, VerificationSetup};
+use crate::stock::{
+    interval::{Interval as I, Vector},
+    spans, vector, Cutter, Frustum, Material, Placement, Stock,
+};
+use crate::ToolAssembly;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolMember {
+    Cutter,
+    Shank,
+    Holder,
+    SpindleNose,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Obstacle {
+    Stock,
+    Target,
+    Body(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Contact {
+    pub tool_member: Option<ToolMember>,
+    pub obstacle: Obstacle,
+    /// Set for body-stock, body-target and body-body contacts.
+    pub moving_body: Option<String>,
+    pub evidence: Evidence,
+    /// Zero-based sweep subspan for the reported evidence.
+    pub subspan: usize,
+}
+
+struct ToolShape {
+    member: ToolMember,
+    frusta: Vec<(Frustum, [f64; 2])>,
+    inward: I,
+    outward: I,
+    reach: f64,
+}
+
+impl ToolShape {
+    fn assembly(tool: &ToolAssembly, noncutting_only: bool) -> Vec<Self> {
+        [
+            ToolMember::Cutter,
+            ToolMember::Shank,
+            ToolMember::Holder,
+            ToolMember::SpindleNose,
+        ]
+        .into_iter()
+        .zip(tool.segments())
+        .filter_map(|(member, segment)| {
+            let cut_end = tool.cutting_length_mm();
+            let [inward, outward] = if member == ToolMember::Cutter {
+                tool.cutter_radial_tolerance_mm()
+            } else {
+                [0.0; 2]
+            }
+            .map(I::point);
+            let frusta: Vec<_> = segment
+                .profile
+                .windows(2)
+                .filter_map(|p| {
+                    let z0 = p[0].z_mm;
+                    let z1 = p[1].z_mm;
+                    let lo = if noncutting_only && member == ToolMember::Cutter {
+                        if z1 <= cut_end {
+                            return None;
+                        }
+                        z0.max(cut_end)
+                    } else {
+                        z0
+                    };
+                    Some((
+                        Frustum {
+                            z0,
+                            z1,
+                            r0: p[0].radius_mm,
+                            r1: p[1].radius_mm,
+                        },
+                        [lo, z1],
+                    ))
+                })
+                .collect();
+            let reach = frusta
+                .iter()
+                .map(|(f, _)| (I::point(f.z1) + I::point(f.r0.max(f.r1)) + outward).hi)
+                .reduce(f64::max)?;
+            Some(Self {
+                member,
+                frusta,
+                inward,
+                outward,
+                reach,
+            })
+        })
+        .collect()
+    }
+
+    fn may_touch(&self, region: Vector, placement: Placement) -> bool {
+        let (z, r) = placement.cutter_coordinates(region);
+        self.frusta.iter().any(|(f, [lo, hi])| {
+            z.hi >= *lo
+                && z.lo <= *hi
+                && r.lo <= (f.radius_over(z.clamp(*lo, *hi)) + self.outward).hi
+        })
+    }
+
+    fn contains(&self, point: Vector, placement: Placement) -> bool {
+        let (z, r) = placement.cutter_coordinates(point);
+        self.frusta.iter().any(|(f, [lo, hi])| {
+            z.lo >= *lo
+                && z.hi <= *hi
+                && r.hi <= (f.radius_over(z.clamp(*lo, *hi)) - self.inward).lo
+        })
+    }
+}
+
+fn bounds(body: &Body<'_>) -> Vector {
+    let lo = vector(body.min_mm);
+    let hi = vector(body.max_mm);
+    std::array::from_fn(|i| I::new(lo[i].lo, hi[i].hi))
+}
+
+fn center(region: Vector) -> Vector {
+    region.map(|b| I::point((0.5 * b.lo + 0.5 * b.hi).clamp(b.lo, b.hi)))
+}
+
+fn disjoint(a: Vector, b: Vector) -> bool {
+    (0..3).any(|i| a[i].hi < b[i].lo || b[i].hi < a[i].lo)
+}
+
+fn contains(region: Vector, p: Vector) -> bool {
+    (0..3).all(|i| region[i].lo <= p[i].lo && p[i].hi <= region[i].hi)
+}
+
+fn check_grid(
+    stock: &Stock,
+    region: Vector,
+    may_touch: impl Fn(Vector) -> bool,
+    witness: impl Fn(Vector) -> bool,
+) -> Option<Evidence> {
+    let [(x0, x1), (y0, y1), (z0, z1)] = stock.cell_ranges(region);
+    let [nx, ny, _] = stock.axes.each_ref().map(Vec::len);
+    let mut evidence = None;
+    for z in z0..z1 {
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let material = stock.cells[(z * ny + y) * nx + x];
+                if material == Material::Empty {
+                    continue;
+                }
+                let cell = [stock.axes[0][x], stock.axes[1][y], stock.axes[2][z]];
+                if !may_touch(cell) {
+                    continue;
+                }
+                evidence = Some(Evidence::Possible);
+                if material == Material::Certain {
+                    let inner = std::array::from_fn(|axis| {
+                        let i = [x, y, z][axis];
+                        let cells = &stock.axes[axis];
+                        let lo = if i == 0 {
+                            cell[axis].lo
+                        } else {
+                            cells[i - 1].hi
+                        };
+                        let hi = cells.get(i + 1).map_or(cell[axis].hi, |c| c.lo);
+                        I::new(lo, hi)
+                    });
+                    if inner.iter().all(|r| r.lo <= r.hi) && witness(center(inner)) {
+                        return Some(Evidence::Witnessed);
+                    }
+                }
+            }
+        }
+    }
+    evidence
+}
+
+fn tool_grid(
+    shape: &ToolShape,
+    stock: &Stock,
+    span: Placement,
+    samples: &[Placement],
+) -> Option<Evidence> {
+    check_grid(
+        stock,
+        span.tip.map(|p| p + I::new(-shape.reach, shape.reach)),
+        |cell| shape.may_touch(cell, span),
+        |p| samples.iter().any(|&at| shape.contains(p, at)),
+    )
+}
+
+fn body_grid(
+    motion: &JointMotion<'_>,
+    body: &Body<'_>,
+    stock: &Stock,
+    [span, ..]: [I; 3],
+    samples: &[I],
+) -> Option<Evidence> {
+    let local = bounds(body);
+    let swept = motion.transform(local, body.frame, BodyFrame::Part, span);
+    check_grid(
+        stock,
+        swept,
+        |cell| !disjoint(cell, swept),
+        |p| {
+            samples
+                .iter()
+                .any(|&t| contains(local, motion.transform(p, BodyFrame::Part, body.frame, t)))
+        },
+    )
+}
+
+fn body_pair(
+    motion: &JointMotion<'_>,
+    a: &Body<'_>,
+    b: &Body<'_>,
+    [span, from, to]: [I; 3],
+) -> Option<Evidence> {
+    let box_a = bounds(a);
+    let box_b = bounds(b);
+    let ab = |p, t| motion.transform(p, a.frame, b.frame, t);
+    let ba = |p, t| motion.transform(p, b.frame, a.frame, t);
+    if disjoint(ab(box_a, span), box_b) || disjoint(ba(box_b, span), box_a) {
+        return None;
+    }
+    Some(
+        if [from, to]
+            .into_iter()
+            .any(|t| contains(box_b, ab(center(box_a), t)) || contains(box_a, ba(center(box_b), t)))
+        {
+            Evidence::Witnessed
+        } else {
+            Evidence::Possible
+        },
+    )
+}
+
+pub(super) fn check(
+    setup: &VerificationSetup<'_>,
+    motion: &JointMotion<'_>,
+    kind: MoveKind,
+    stock: &Stock,
+) -> (Vec<Contact>, Stock) {
+    let cutting = kind == MoveKind::Cut;
+    let full_tool = ToolShape::assembly(setup.tool, false);
+    let stock_tool = ToolShape::assembly(setup.tool, cutting);
+    let cutter = cutting.then(|| Cutter::new(setup.tool));
+    let mut next_stock = stock.clone();
+    let mut contacts: Vec<Contact> = Vec::new();
+    for (subspan, [span, from, to]) in spans(setup.subdivisions).enumerate() {
+        let mut record = |tool_member, obstacle, moving_body, evidence| {
+            if let Some(evidence) = evidence {
+                let contact = Contact {
+                    tool_member,
+                    obstacle,
+                    moving_body,
+                    evidence,
+                    subspan,
+                };
+                if let Some(previous) = contacts.iter_mut().find(|p| {
+                    p.tool_member == contact.tool_member
+                        && p.obstacle == contact.obstacle
+                        && p.moving_body == contact.moving_body
+                }) {
+                    if previous.evidence == Evidence::Possible && evidence == Evidence::Witnessed {
+                        *previous = contact;
+                    }
+                } else {
+                    contacts.push(contact);
+                }
+            }
+        };
+        let part_span = motion.at(span);
+        let part_samples = [motion.at(from), motion.at(to)];
+        let count = if cutting { 1 } else { 2 };
+        for shape in &stock_tool {
+            record(
+                Some(shape.member),
+                Obstacle::Stock,
+                None,
+                tool_grid(shape, &next_stock, part_span, &part_samples[..count]),
+            );
+        }
+        for shape in &full_tool {
+            record(
+                Some(shape.member),
+                Obstacle::Target,
+                None,
+                tool_grid(shape, setup.target, part_span, &part_samples),
+            );
+        }
+        for (i, body) in setup.bodies.iter().enumerate() {
+            let obstacle = || Obstacle::Body(body.id.to_owned());
+            let body_bounds = bounds(body);
+            let tool_span = motion.tool_at(body.frame, span);
+            let tool_samples = [
+                motion.tool_at(body.frame, from),
+                motion.tool_at(body.frame, to),
+            ];
+            for shape in &full_tool {
+                if shape.may_touch(body_bounds, tool_span) {
+                    let evidence = if tool_samples
+                        .iter()
+                        .any(|&at| shape.contains(center(body_bounds), at))
+                    {
+                        Evidence::Witnessed
+                    } else {
+                        Evidence::Possible
+                    };
+                    record(Some(shape.member), obstacle(), None, Some(evidence));
+                }
+            }
+            let samples = [from, to];
+            for (material, grid, times) in [
+                (Obstacle::Stock, &next_stock, &samples[..count]),
+                (Obstacle::Target, setup.target, &samples[..]),
+            ] {
+                if material == Obstacle::Stock && body.allow_stock_contact {
+                    continue;
+                }
+                record(
+                    None,
+                    material,
+                    Some(body.id.to_owned()),
+                    body_grid(motion, body, grid, [span, from, to], times),
+                );
+            }
+            for other in &setup.bodies[i + 1..] {
+                if !setup
+                    .allowed_contacts
+                    .iter()
+                    .any(|&pair| pair == (body.id, other.id) || pair == (other.id, body.id))
+                {
+                    record(
+                        None,
+                        Obstacle::Body(other.id.to_owned()),
+                        Some(body.id.to_owned()),
+                        body_pair(motion, body, other, [span, from, to]),
+                    );
+                }
+            }
+        }
+        if let Some(cutter) = &cutter {
+            next_stock.subtract(cutter, part_span, part_samples[0], part_samples[1]);
+        }
+    }
+    (contacts, next_stock)
+}
