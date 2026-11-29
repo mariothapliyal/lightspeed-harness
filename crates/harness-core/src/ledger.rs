@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::canonical;
 use crate::error::{Error, Result};
-use crate::event::RunLink;
+use crate::event::{EventKind, RunLink};
 use crate::hub::Command;
 use crate::ids::{Digest, ProcedureId, RunId, StepId};
 use crate::result::ToolResult;
@@ -173,6 +173,8 @@ pub struct AttemptFinish {
 pub struct Attempt {
     pub number: u32,
     pub linked_events: Vec<u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub linked_artifacts: BTreeMap<u64, Digest>,
     pub finish: Option<AttemptFinish>,
 }
 
@@ -198,6 +200,49 @@ pub struct Run {
     pub attempts: BTreeMap<StepId, Vec<Attempt>>,
     pub deviations: Vec<Deviation>,
     pub finished: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<Digest>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunOutcome {
+    Completed,
+    Incomplete,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RunIncompleteReason {
+    Missing {
+        step: StepId,
+    },
+    NoObservedCompletion {
+        step: StepId,
+    },
+    Skipped {
+        step: StepId,
+        deviation_index: usize,
+    },
+}
+
+#[derive(Serialize)]
+struct RunReceipt<'a> {
+    run: &'a RunId,
+    procedure: &'a Digest,
+    steps: &'a [ProcedureStep],
+    attempts: &'a BTreeMap<StepId, Vec<Attempt>>,
+    deviations: &'a [Deviation],
+    environment: &'a RunEnvironment,
+    resumes: &'a Option<RunId>,
+    outcome: RunOutcome,
+    reasons: Vec<RunIncompleteReason>,
+}
+
+pub(crate) struct LedgerPlan {
+    pub record: LedgerEvent,
+    pub result: ToolResult,
+    pub receipt: Option<Vec<u8>>,
 }
 
 impl Run {
@@ -253,6 +298,9 @@ pub enum LedgerCommand {
         kind: DeviationKind,
         reason: String,
     },
+    FinishRun {
+        run: RunId,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -281,6 +329,15 @@ pub enum LedgerEvent {
     DeviationRecorded {
         run: RunId,
         deviation: Deviation,
+    },
+    RunFinished {
+        run: RunId,
+        outcome: RunOutcome,
+        reasons: Vec<RunIncompleteReason>,
+        receipt: Digest,
+    },
+    ArtifactReferenced {
+        artifact: Digest,
     },
 }
 
@@ -392,7 +449,7 @@ impl LedgerState {
         Ok(())
     }
 
-    pub(crate) fn observe(&mut self, link: &RunLink, seq: u64) -> Result<()> {
+    pub(crate) fn observe(&mut self, link: &RunLink, seq: u64, kind: &EventKind) -> Result<()> {
         let Some(run) = self.runs.get_mut(&link.run) else {
             // Step 1 could write links before any registered run existed.
             return Ok(());
@@ -406,11 +463,80 @@ impl LedgerState {
             ));
         }
         attempt.linked_events.push(seq);
+        if let EventKind::ArtifactAdded { artifact, .. }
+        | EventKind::Ledger {
+            record: LedgerEvent::ArtifactReferenced { artifact },
+        } = kind
+        {
+            attempt.linked_artifacts.insert(seq, artifact.clone());
+        }
         Ok(())
     }
 
-    pub(crate) fn plan(&self, command: LedgerCommand) -> Result<(LedgerEvent, ToolResult)> {
-        Ok(match command {
+    fn receipt<'a>(&'a self, id: &'a RunId) -> Result<RunReceipt<'a>> {
+        let run = self.open_run(id)?;
+        for (step, attempts) in &run.attempts {
+            if attempts.iter().any(|attempt| attempt.finish.is_none()) {
+                return Err(Error::invalid(
+                    "run",
+                    format!("step {step} has an open attempt"),
+                ));
+            }
+        }
+        let procedure = &run.environment.procedure;
+        let steps = &self
+            .procedures
+            .get(procedure)
+            .ok_or_else(|| Error::not_found("procedure", procedure))?
+            .steps;
+        let mut reasons = Vec::new();
+        for step in steps.iter().filter(|step| step.required) {
+            let id = &step.id;
+            if let Some(deviation_index) = run
+                .deviations
+                .iter()
+                .position(|d| &d.step == id && d.kind == DeviationKind::Skipped)
+            {
+                reasons.push(RunIncompleteReason::Skipped {
+                    step: id.clone(),
+                    deviation_index,
+                });
+                continue;
+            }
+            let Some(attempts) = run.attempts.get(id) else {
+                reasons.push(RunIncompleteReason::Missing { step: id.clone() });
+                continue;
+            };
+            if !attempts.iter().any(|attempt| {
+                !attempt.linked_events.is_empty()
+                    && attempt.finish.as_ref().is_some_and(|finish| {
+                        finish.outcome == AttemptOutcome::Completed
+                            && finish.provenance == Provenance::Observed
+                    })
+            }) {
+                reasons.push(RunIncompleteReason::NoObservedCompletion { step: id.clone() });
+            }
+        }
+        let outcome = if reasons.is_empty() {
+            RunOutcome::Completed
+        } else {
+            RunOutcome::Incomplete
+        };
+        Ok(RunReceipt {
+            run: id,
+            procedure,
+            steps,
+            attempts: &run.attempts,
+            deviations: &run.deviations,
+            environment: &run.environment,
+            resumes: &run.resumes,
+            outcome,
+            reasons,
+        })
+    }
+
+    pub(crate) fn plan(&self, command: LedgerCommand) -> Result<LedgerPlan> {
+        let (record, result) = match command {
             LedgerCommand::RegisterProcedure { content } => {
                 let procedure = content.id()?;
                 let result = ToolResult::success(format!(
@@ -501,6 +627,36 @@ impl LedgerState {
                     result,
                 )
             }
+            LedgerCommand::FinishRun { run } => {
+                let summary = self.receipt(&run)?;
+                let bytes = canonical::to_bytes(&summary)?;
+                let receipt = Digest::of(&bytes);
+                let outcome = summary.outcome;
+                let status = match outcome {
+                    RunOutcome::Completed => "completed",
+                    RunOutcome::Incomplete => "incomplete",
+                };
+                let result = ToolResult::success(format!("Closed run {run} as {status}."))
+                    .meta("run", run.as_str())
+                    .meta("outcome", status)
+                    .artifact(receipt.clone());
+                let reasons = summary.reasons;
+                return Ok(LedgerPlan {
+                    record: LedgerEvent::RunFinished {
+                        run,
+                        outcome,
+                        reasons,
+                        receipt,
+                    },
+                    result,
+                    receipt: Some(bytes),
+                });
+            }
+        };
+        Ok(LedgerPlan {
+            record,
+            result,
+            receipt: None,
         })
     }
 
@@ -611,6 +767,31 @@ impl LedgerState {
                 }
                 check_reason(&deviation.reason)?;
             }
+            LedgerEvent::RunFinished {
+                run,
+                outcome,
+                reasons,
+                receipt,
+            } => {
+                let summary = self.receipt(run)?;
+                if summary.outcome != *outcome
+                    || summary.reasons != *reasons
+                    || canonical::digest(&summary)? != *receipt
+                {
+                    return Err(Error::invalid(
+                        "run receipt",
+                        "does not match the replayed run",
+                    ));
+                }
+                if !artifacts.contains_key(receipt) {
+                    return Err(Error::not_found("receipt artifact", receipt));
+                }
+            }
+            LedgerEvent::ArtifactReferenced { artifact } => {
+                if !artifacts.contains_key(artifact) {
+                    return Err(Error::not_found("referenced artifact", artifact));
+                }
+            }
         }
         Ok(())
     }
@@ -633,6 +814,7 @@ impl LedgerState {
                         attempts: BTreeMap::new(),
                         deviations: Vec::new(),
                         finished: false,
+                        receipt: None,
                     },
                 );
             }
@@ -644,6 +826,7 @@ impl LedgerState {
                     .push(Attempt {
                         number: *attempt,
                         linked_events: Vec::new(),
+                        linked_artifacts: BTreeMap::new(),
                         finish: None,
                     });
             }
@@ -655,6 +838,12 @@ impl LedgerState {
             LedgerEvent::DeviationRecorded { run, deviation } => {
                 self.open_run_mut(run)?.deviations.push(deviation.clone());
             }
+            LedgerEvent::RunFinished { run, receipt, .. } => {
+                let run = self.open_run_mut(run)?;
+                run.finished = true;
+                run.receipt = Some(receipt.clone());
+            }
+            LedgerEvent::ArtifactReferenced { .. } => {}
         }
         Ok(())
     }
