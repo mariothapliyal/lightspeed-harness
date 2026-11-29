@@ -636,6 +636,13 @@ fn published_stock_bound(value: &BigRational, lower: bool) -> Option<Number> {
     Number::new(outward).ok()
 }
 
+fn published_stock_range((lower, upper): &(BigRational, BigRational)) -> Option<StockBounds> {
+    Some(StockBounds {
+        certain_mm3: published_stock_bound(lower, true)?,
+        possible_mm3: published_stock_bound(upper, false)?,
+    })
+}
+
 struct ArmData {
     summary: ArmSummary,
     exact: Option<Exact>,
@@ -802,12 +809,8 @@ impl Experiment {
             let count = BigInt::from(stock_count);
             (stock_lower / &count, stock_upper / &count)
         });
-        let stock_mean_bounds = stock_bounds.as_ref().and_then(|(lower, upper)| {
-            Some(StockBounds {
-                certain_mm3: published_stock_bound(lower, true)?,
-                possible_mm3: published_stock_bound(upper, false)?,
-            })
-        });
+        let stock_mean_bounds = stock_bounds.as_ref().and_then(published_stock_range);
+        let publish_extreme = |bounds| published_stock_range(&exact_stock_bounds(bounds)?);
         Ok(ArmData {
             summary: ArmSummary {
                 arm: arm.to_owned(),
@@ -820,8 +823,14 @@ impl Experiment {
                 std_dev,
                 improvement_percent: None,
                 stock_mean_bounds,
-                stock_min_bounds: stock_bounds.as_ref().and(stock_min),
-                stock_max_bounds: stock_bounds.as_ref().and(stock_max),
+                stock_min_bounds: stock_bounds
+                    .as_ref()
+                    .and(stock_min)
+                    .and_then(publish_extreme),
+                stock_max_bounds: stock_bounds
+                    .as_ref()
+                    .and(stock_max)
+                    .and_then(publish_extreme),
                 verdict: None,
                 reasons: Vec::new(),
             },
@@ -1667,6 +1676,66 @@ mod tests {
             assert!(BigRational::from_float(upper).unwrap() >= value);
             assert!(decimal(lower).unwrap() <= value);
             assert!(decimal(upper).unwrap() >= value);
+        }
+    }
+
+    #[test]
+    fn stock_extrema_enclose_the_modeled_volume_in_decimal() {
+        let spec = serde_json::from_value(serde_json::json!({
+            "title": "Stock extrema",
+            "hypothesis": "A cut reduces stock volume.",
+            "subject": "strategy",
+            "conditions": {},
+            "metrics": { "remaining_possible_mm3": {"unit": "mm3", "better": "lower"} },
+            "arms": { "base": {}, "candidate": {} },
+            "baseline": "base",
+            "criterion": {
+                "primary": "remaining_possible_mm3",
+                "min_improvement_percent": 10,
+                "min_trials": 3,
+                "evidence": "simulated"
+            }
+        }))
+        .unwrap();
+        let actor = ActorId::parse("operator").unwrap();
+        let lower = Number::new(0.3).unwrap();
+        let upper = Number::new(0.4).unwrap();
+        let experiment = Experiment {
+            spec,
+            opened_by: actor.clone(),
+            opened_at_ms: 0,
+            trials: vec![Trial {
+                n: 1,
+                arm: "base".to_owned(),
+                truth: TruthKind::Simulated,
+                outcome: Outcome::Completed,
+                measurements: BTreeMap::from([("remaining_possible_mm3".to_owned(), upper)]),
+                evidence: vec![],
+                note: None,
+                actor,
+                at_ms: 0,
+                stock_model: Some(StockRun {
+                    setup: Digest::of(b"setup"),
+                    input: Digest::of(b"input"),
+                    sweep_subdivisions: None,
+                    remaining: Some(StockBounds {
+                        certain_mm3: lower,
+                        possible_mm3: upper,
+                    }),
+                }),
+                attempt: None,
+            }],
+            conclusion: None,
+        };
+        let summary = experiment.conclude().unwrap().baseline;
+        let exact_lower = BigRational::from_float(lower.get()).unwrap();
+        let exact_upper = BigRational::from_float(upper.get()).unwrap();
+        assert!(decimal(lower.get()).unwrap() > exact_lower);
+        assert!(decimal(upper.get()).unwrap() < exact_upper);
+        for published in [summary.stock_min_bounds, summary.stock_max_bounds] {
+            let published = published.unwrap();
+            assert!(decimal(published.certain_mm3.get()).unwrap() <= exact_lower);
+            assert!(decimal(published.possible_mm3.get()).unwrap() >= exact_upper);
         }
     }
 }
