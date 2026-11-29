@@ -147,9 +147,7 @@ macro_rules! command_kinds {
         pub(crate) fn is_known_kind(name: &str) -> bool {
             matches!(
                 name,
-                $($name)|+ |
-                    "start_run" | "start_attempt" | "finish_attempt" |
-                    "record_deviation" | "decide_approval" | "finish_run"
+                $($name)|+ | "decide_approval" | "finish_run"
             )
         }
 
@@ -179,6 +177,10 @@ impl Command {
         Self::Research(ResearchCommand::PromotePractice { .. }) => "research.promote_practice",
         Self::Research(ResearchCommand::RetirePractice { .. }) => "research.retire_practice",
         Self::Ledger(LedgerCommand::RegisterProcedure { .. }) => "register_procedure",
+        Self::Ledger(LedgerCommand::StartRun { .. }) => "start_run",
+        Self::Ledger(LedgerCommand::StartAttempt { .. }) => "start_attempt",
+        Self::Ledger(LedgerCommand::FinishAttempt { .. }) => "finish_attempt",
+        Self::Ledger(LedgerCommand::RecordDeviation { .. }) => "record_deviation",
         Self::DeclareMachineProfile { .. } => "declare_machine_profile",
         Self::DeclarePriceBook { .. } => "declare_price_book",
         Self::CheckDfm { .. } => "check_dfm",
@@ -521,8 +523,13 @@ impl Hub {
         let mut trial = state.clone();
         for kind in &plan.kinds {
             TenantState::check_limits(kind)?;
-            trial.check(kind)?;
-            trial.apply_kind(kind, &context.actor, at_ms)?;
+            trial.apply_entry(
+                kind,
+                &context.actor,
+                at_ms,
+                context.run.as_ref(),
+                trial.seq + 1,
+            )?;
         }
         for bytes in &plan.store {
             self.artifacts.put(&context.tenant, bytes)?;
@@ -538,6 +545,14 @@ impl Hub {
                 // Evidence must still be readable intact when a trial relies on it.
                 for artifact in record.evidence() {
                     self.artifacts.verify(&context.tenant, artifact)?;
+                }
+            }
+            if let EventKind::Ledger {
+                record: LedgerEvent::RunStarted { environment, .. },
+            } = kind
+            {
+                for input in environment.inputs.values() {
+                    self.artifacts.verify(&context.tenant, input)?;
                 }
             }
         }
@@ -574,6 +589,9 @@ impl Hub {
         shop: Option<(&TenantId, &TenantState)>,
         command: Command,
     ) -> Result<Plan> {
+        if let Some(link) = &context.run {
+            state.ledger.check_link(link, command.kind())?;
+        }
         Ok(match command {
             Command::CreatePart { part, name } => {
                 let result = ToolResult::success(format!("Created part {part}."))
@@ -739,16 +757,9 @@ impl Hub {
                 let (record, result) = state.research.plan(command)?;
                 Plan::new(result).event(EventKind::Research { record })
             }
-            Command::Ledger(LedgerCommand::RegisterProcedure { content }) => {
-                let procedure = content.id()?;
-                let result = ToolResult::success(format!(
-                    "Registered procedure {} as {procedure}.",
-                    content.name
-                ))
-                .meta("procedure", procedure.as_str());
-                Plan::new(result).event(EventKind::Ledger {
-                    record: LedgerEvent::ProcedureRegistered { procedure, content },
-                })
+            Command::Ledger(command) => {
+                let (record, result) = state.ledger.plan(command)?;
+                Plan::new(result).event(EventKind::Ledger { record })
             }
             Command::DeclareMachineProfile { content } => {
                 self.plan_declare_profile(context, state, content)?

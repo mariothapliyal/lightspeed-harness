@@ -5,9 +5,12 @@
 use std::fs;
 
 use harness_core::canonical;
-use harness_core::event::{EventKind, FsEventLog};
+use harness_core::event::{Event, EventBody, EventKind, FsEventLog};
+use harness_core::ledger::{ProcedureContent, ProcedureStep, RunEnvironmentInput};
+use harness_core::state::TenantState;
 use harness_core::{
-    ActorId, Command, Context, Hub, PartId, ProcedureId, Role, RunId, RunLink, StepId, TenantId,
+    ActorId, Command, Context, Digest, Hub, LedgerCommand, PartId, ProcedureId, Role, RunId,
+    RunLink, StepId, TenantId,
 };
 
 #[test]
@@ -85,28 +88,57 @@ fn a_multi_event_command_hashes_the_same_run_link_into_each_event() {
         part,
         artifact: added.artifacts[0].clone(),
     };
+    let run = RunId::parse("run-1").unwrap();
+    let step = StepId::parse("read-intake").unwrap();
+    let content = ProcedureContent {
+        name: ProcedureId::parse("intake").unwrap(),
+        parent: None,
+        steps: vec![ProcedureStep {
+            id: step.clone(),
+            title: "Read intake".into(),
+            expects: vec!["read_intake".into(), "create_part".into()],
+            required: true,
+        }],
+    };
+    let procedure = content.id().unwrap();
+    for command in [
+        LedgerCommand::RegisterProcedure { content },
+        LedgerCommand::StartRun {
+            run: run.clone(),
+            procedure,
+            environment: RunEnvironmentInput::default(),
+            resumes: None,
+        },
+        LedgerCommand::StartAttempt {
+            run: run.clone(),
+            step: step.clone(),
+        },
+    ] {
+        let result = hub.execute(&context, Command::Ledger(command));
+        assert!(result.ok, "{}", result.summary);
+    }
     context.run = Some(RunLink {
-        run: RunId::parse("run-1").unwrap(),
-        step: StepId::parse("read-intake").unwrap(),
-        attempt: 2,
+        run,
+        step,
+        attempt: 1,
     });
     let result = hub.execute(&context, intake.clone());
     assert!(result.ok, "{}", result.summary);
 
     let log = FsEventLog::new(dir.path());
     let events = log.read(&context.tenant).unwrap();
-    assert_eq!(events.len(), 4);
+    assert_eq!(events.len(), 7);
     assert_eq!(events[0].body.run, None);
     assert_eq!(events[1].body.run, None);
     assert!(matches!(
-        events[2].body.kind,
+        events[5].body.kind,
         EventKind::RequirementAdded { .. }
     ));
     assert!(matches!(
-        events[3].body.kind,
+        events[6].body.kind,
         EventKind::QuestionRaised { .. }
     ));
-    for index in 2..events.len() {
+    for index in 5..events.len() {
         let event = &events[index];
         assert_eq!(event.body.run, context.run);
         assert_eq!(event.body.prev, events[index - 1].digest);
@@ -114,11 +146,46 @@ fn a_multi_event_command_hashes_the_same_run_link_into_each_event() {
         unlinked.run = None;
         assert_ne!(event.digest, canonical::digest(&unlinked).unwrap());
     }
-    assert_eq!(hub.verify(&context.tenant).unwrap().seq, 4);
+    let verified = hub.verify(&context.tenant).unwrap();
+    assert_eq!(verified.seq, 7);
+    let link = context.run.as_ref().unwrap();
+    assert_eq!(
+        verified.ledger.runs[&link.run].attempts[&link.step][0].linked_events,
+        [6, 7]
+    );
 
     assert!(hub.execute(&context, intake).ok);
     assert!(!hub.execute(&context, create).ok);
     assert_eq!(log.read(&context.tenant).unwrap(), events);
+}
+
+#[test]
+fn old_unassociated_links_replay_without_creating_attempt_evidence() {
+    let part = PartId::parse("bracket").unwrap();
+    let body = EventBody {
+        seq: 1,
+        at_ms: 1_795_000_000_000,
+        tenant: TenantId::parse("acme").unwrap(),
+        actor: ActorId::parse("agent-1").unwrap(),
+        kind: EventKind::PartCreated {
+            part: part.clone(),
+            name: "Bracket".into(),
+        },
+        prev: Digest::zero(),
+        run: Some(RunLink {
+            run: RunId::parse("unknown-run").unwrap(),
+            step: StepId::parse("unknown-step").unwrap(),
+            attempt: 2,
+        }),
+    };
+    let event = Event {
+        digest: canonical::digest(&body).unwrap(),
+        body,
+    };
+    let replayed = TenantState::replay(&[event]).unwrap();
+    assert!(replayed.parts.contains_key(&part));
+    assert_eq!(replayed.seq, 1);
+    assert!(replayed.ledger.runs.is_empty());
 }
 
 #[test]
