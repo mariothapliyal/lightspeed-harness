@@ -1,5 +1,7 @@
 //! `lsh`: a command-line client for the harness hub. Prints each result as JSON.
 
+mod run_ledger;
+
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -33,6 +35,9 @@ struct Cli {
     /// Tenant holding the shop's declared machine profiles and price book.
     #[arg(long, env = "LSH_SHOP", global = true)]
     shop: Option<String>,
+    /// Link a hub command to an open attempt as RUN/STEP/ATTEMPT.
+    #[arg(long, global = true, value_name = "RUN/STEP/ATTEMPT")]
+    link: Option<String>,
     #[command(subcommand)]
     action: Action,
 }
@@ -112,6 +117,9 @@ enum Action {
     /// Run R&D experiments and manage the practices they prove.
     #[command(subcommand)]
     Research(Research),
+    /// Record and inspect as-run workflows.
+    #[command(subcommand)]
+    Run(run_ledger::Action),
     /// Declare a shop machine profile from its JSON file.
     DeclareMachineProfile { file: PathBuf },
     /// Declare the shop price book from its JSON file.
@@ -215,6 +223,7 @@ enum Research {
 enum Query {
     State,
     Verify,
+    Run(run_ledger::Query),
     Practices {
         subject: Option<Subject>,
         conditions: BTreeMap<String, String>,
@@ -341,7 +350,7 @@ fn research(action: Research) -> Result<Request, Error> {
     Ok(Request::Command(Box::new(Command::Research(command))))
 }
 
-/// Largest research specification file accepted.
+/// Largest JSON specification file accepted.
 const MAX_SPEC_BYTES: u64 = 128 * 1024;
 
 fn read_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, Error> {
@@ -499,6 +508,7 @@ fn request(action: Action, actor: &ActorId) -> Result<Request, Error> {
             ));
         }
         Action::Research(action) => return research(action),
+        Action::Run(action) => return run_ledger::request(action),
         Action::State => return Ok(Request::Query(Query::State)),
         Action::Verify => return Ok(Request::Query(Query::Verify)),
     })))
@@ -510,6 +520,14 @@ const REFUSED: u8 = 1;
 const NOT_PASSED: u8 = 3;
 
 fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
+    let link = cli
+        .link
+        .as_deref()
+        .map(run_ledger::parse_link)
+        .transpose()?;
+    if link.is_some() && matches!(cli.action, Action::ServeMcp | Action::ServeHttp { .. }) {
+        return Err(Error::invalid("run link", "cannot be set for a server"));
+    }
     let hub = Hub::open(&cli.root).with_geometry(Box::new(LocalGeometryWorker));
     let hub = match cli.shop {
         Some(shop) => hub.with_shop(TenantId::parse(&shop)?),
@@ -548,7 +566,7 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
         tenant,
         actor,
         role: Role::Staff,
-        run: None,
+        run: link,
     };
     match request(cli.action, &context.actor).map_err(bad_input)? {
         Request::Command(command) => {
@@ -575,6 +593,7 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
             Ok((serde_json::to_value(hub.verify(&context.tenant)?)?, 0))
         }
         Request::Query(Query::State) => Ok((serde_json::to_value(hub.state(&context.tenant)?)?, 0)),
+        Request::Query(Query::Run(query)) => Ok((query.execute(&hub, &context.tenant)?, 0)),
         Request::Query(Query::Practices {
             subject,
             conditions,

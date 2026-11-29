@@ -96,6 +96,69 @@ fn stock() -> Value {
 }
 
 #[test]
+fn a_step_allowing_only_upload_does_not_write_stock_trial_evidence() {
+    let h = Harness::new();
+    h.open(&spec("simulated"));
+    let stock = h.file("stock.json", &stock());
+    let procedure = h.file(
+        "procedure.json",
+        &json!({
+            "name": "upload-only",
+            "steps": [{ "id": "upload", "title": "Upload", "expects": ["add_artifact"], "required": true }]
+        }),
+    );
+    let registered = h.run(&["run", "procedure", procedure.to_str().unwrap()], true);
+    let digest = registered["metadata"]["procedure"].as_str().unwrap();
+    let env = h.file("env.json", &json!({}));
+    h.run(
+        &[
+            "run",
+            "start",
+            "demo",
+            "--procedure",
+            digest,
+            "--env",
+            env.to_str().unwrap(),
+        ],
+        true,
+    );
+    h.run(&["run", "attempt", "demo", "upload"], true);
+    let before = h.verify();
+    let command = [
+        "--link",
+        "demo/upload/1",
+        "research",
+        "simulate-stock",
+        "e1",
+        "--arm",
+        "base",
+        stock.to_str().unwrap(),
+    ];
+    let refusal = h.run(&command, false);
+    assert!(refusal["summary"]
+        .as_str()
+        .unwrap()
+        .contains("research.record_stock_trial"));
+    assert_eq!(h.verify(), before);
+
+    h.run(
+        &[
+            "run",
+            "deviate",
+            "demo",
+            "upload",
+            "--kind",
+            "changed",
+            "--reason",
+            "simulate stock",
+        ],
+        true,
+    );
+    let accepted = h.run(&command, true);
+    assert_eq!(accepted["metadata"]["truth"], "simulated");
+}
+
+#[test]
 fn records_computed_bounds_with_replayable_evidence() {
     let h = Harness::new();
     h.open(&spec("simulated"));
