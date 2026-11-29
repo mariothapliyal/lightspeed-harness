@@ -348,6 +348,15 @@ pub struct LedgerState {
     pub runs: BTreeMap<RunId, Run>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RunFilter {
+    Procedure(Digest),
+    Skill { name: String, version: String },
+    Artifact(Digest),
+    Model(String),
+    Tool(String),
+}
+
 fn check_reason(reason: &str) -> Result<()> {
     if reason.len() > MAX_REASON_BYTES {
         return Err(Error::invalid(
@@ -359,6 +368,31 @@ fn check_reason(reason: &str) -> Result<()> {
 }
 
 impl LedgerState {
+    /// Finds runs in this tenant's replayed state, in run ID order.
+    pub fn find_runs<'a>(&'a self, filter: &'a RunFilter) -> impl Iterator<Item = &'a RunId> {
+        self.runs.iter().filter_map(move |(id, run)| {
+            let environment = &run.environment;
+            let matches = match filter {
+                RunFilter::Procedure(procedure) => &environment.procedure == procedure,
+                RunFilter::Skill { name, version } => environment.skills.get(name) == Some(version),
+                RunFilter::Artifact(artifact) => {
+                    environment.inputs.values().any(|digest| digest == artifact)
+                        || run.attempts.values().flatten().any(|attempt| {
+                            attempt
+                                .linked_artifacts
+                                .values()
+                                .any(|digest| digest == artifact)
+                        })
+                }
+                RunFilter::Model(model) => {
+                    environment.models.reported.values().any(|id| id == model)
+                }
+                RunFilter::Tool(tool) => environment.tools.reported.values().any(|id| id == tool),
+            };
+            matches.then_some(id)
+        })
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.procedures.is_empty() && self.runs.is_empty()
     }

@@ -5,7 +5,7 @@
 use harness_core::event::{EventKind, FsEventLog};
 use harness_core::ledger::{
     AttemptOutcome, DeviationKind, LedgerEvent, ProcedureContent, ProcedureStep, Provenance,
-    RunEnvironmentInput, RunIncompleteReason, RunOutcome,
+    RunEnvironmentInput, RunFilter, RunIncompleteReason, RunOutcome,
 };
 use harness_core::{
     ActorId, Command, Context, Digest, Hub, LedgerCommand, PartId, ProcedureId, Role, RunId,
@@ -148,6 +148,112 @@ fn create_part() -> Command {
 
 fn finish_run(f: &Fixture) -> LedgerCommand {
     LedgerCommand::FinishRun { run: f.run.clone() }
+}
+
+#[test]
+fn reverse_lookups_use_exact_values_and_replayed_tenant_evidence() {
+    let f = Fixture::new();
+    let artifact = accepted(f.hub.execute(&f.ctx, upload())).artifacts[0].clone();
+    let content = f.hub.state(&f.ctx.tenant).unwrap().ledger.procedures[&f.procedure].clone();
+    let other = Context {
+        tenant: TenantId::parse("other").unwrap(),
+        ..f.ctx.clone()
+    };
+    accepted(f.hub.execute(&other, upload()));
+    accepted(f.hub.execute(
+        &other,
+        Command::Ledger(LedgerCommand::RegisterProcedure { content }),
+    ));
+    let tagged = RunEnvironmentInput {
+        skills: [("builder".into(), "3".into())].into(),
+        models: [("planner".into(), "model-a".into())].into(),
+        tools: [("worker".into(), "tool-a".into())].into(),
+        inputs: [("source".into(), artifact.clone())].into(),
+    };
+    let start = |id: &str, environment| {
+        Command::Ledger(LedgerCommand::StartRun {
+            run: RunId::parse(id).unwrap(),
+            procedure: f.procedure.clone(),
+            environment,
+            resumes: None,
+        })
+    };
+    accepted(f.hub.execute(&f.ctx, start("z-input", tagged.clone())));
+    accepted(f.hub.execute(&other, start("foreign", tagged)));
+    accepted(
+        f.hub.execute(
+            &f.ctx,
+            start(
+                "a-output",
+                RunEnvironmentInput {
+                    skills: [
+                        ("builder".into(), "30".into()),
+                        ("other".into(), "3".into()),
+                    ]
+                    .into(),
+                    models: [("model-a".into(), "model-aa".into())].into(),
+                    tools: [("tool-a".into(), "tool-aa".into())].into(),
+                    ..RunEnvironmentInput::default()
+                },
+            ),
+        ),
+    );
+    let output = RunId::parse("a-output").unwrap();
+    accepted(f.execute(LedgerCommand::StartAttempt {
+        run: output.clone(),
+        step: f.step.clone(),
+    }));
+    let linked = Context {
+        run: Some(RunLink {
+            run: output,
+            step: f.step.clone(),
+            attempt: 1,
+        }),
+        ..f.ctx.clone()
+    };
+    accepted(f.hub.execute(&linked, upload()));
+    let state = f.replay();
+    let foreign = Hub::open(f.dir.path()).verify(&other.tenant).unwrap();
+    for (filter, expected) in [
+        (
+            RunFilter::Procedure(f.procedure.clone()),
+            vec!["a-output", "z-input"],
+        ),
+        (
+            RunFilter::Skill {
+                name: "builder".into(),
+                version: "3".into(),
+            },
+            vec!["z-input"],
+        ),
+        (RunFilter::Artifact(artifact), vec!["a-output", "z-input"]),
+        (RunFilter::Model("model-a".into()), vec!["z-input"]),
+        (RunFilter::Tool("tool-a".into()), vec!["z-input"]),
+    ] {
+        assert_eq!(
+            state
+                .ledger
+                .find_runs(&filter)
+                .map(RunId::as_str)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(
+            foreign
+                .ledger
+                .find_runs(&filter)
+                .map(RunId::as_str)
+                .collect::<Vec<_>>(),
+            ["foreign"]
+        );
+    }
+    assert_eq!(
+        state
+            .ledger
+            .find_runs(&RunFilter::Artifact(Digest::of(b"missing")))
+            .count(),
+        0
+    );
 }
 
 #[test]

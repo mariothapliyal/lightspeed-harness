@@ -1,14 +1,14 @@
 ---
 title: "Harness: run ledger (spec and plan)"
-status: Steps 1–3 built; steps 4–8 planned
-last_updated_utc: "2026-11-29T09:18:12Z"
+status: Steps 1–5 built; steps 6–8 planned
+last_updated_utc: "2026-11-29T09:32:22Z"
 ---
 
 # Run ledger: spec and plan
 
 The run ledger records what an agent or person actually did in one run of a workflow: the procedure it followed, each step and each retry, the hub commands that ran, the artifacts that came out and the approvals given. It adds the as-run record that sits beside the plan, the way an as-built BOM sits beside an engineering BOM.
 
-**Status: steps 1–4 are built.** The hub can register versioned procedures, start and finish runs, record attempts and deviations, validate links on commands, and store receipts. The remaining steps are planned, and each [decision below](#decisions-for-mario) has a default that holds until Mario says otherwise.
+**Status: steps 1–5 are built; steps 6–8 are planned.** The hub can register versioned procedures, start and finish runs, record attempts and deviations, validate command links, and store receipts. The `lsh run` commands expose these operations, receipts and reverse lookups. Each [decision below](#decisions-for-mario) has a default that holds until Mario says otherwise.
 
 ## Where the idea comes from
 
@@ -117,6 +117,8 @@ Refused commands keep today's rule and write nothing. The refusal comes back to 
 
 A linked `add_artifact` for bytes already recorded by this tenant writes an observed `artifact_referenced` event rather than a second artifact record. An unlinked re-upload still writes no event. The receipt lists each linked upload or reference by event position and artifact digest.
 
+To link a hub command from the CLI, pass the global `--link <run>/<step>/<attempt>` option, for example `lsh --link demo/upload/1 add-artifact evidence.txt --media-type text/plain`. Read-only queries do not write link evidence.
+
 ## Lifecycle
 
 ```
@@ -133,7 +135,7 @@ A finished run takes no more attempts. To continue, start a new run; it may name
 
 All go through the hub and return the standard result shape.
 
-The typed Rust hub implements `register_procedure`, `start_run`, `start_attempt`, `finish_attempt`, `record_deviation` and `finish_run`. The `lsh run` forms are planned.
+The typed Rust hub and `lsh run` implement the commands below except `decide_approval`, which is planned for step 6. The CLI reads procedure and environment JSON files up to 128 KiB each. The hub identifies the open attempt for `lsh run done`; the caller does not supply an attempt number.
 
 | Command | `lsh` form | Refused when |
 |---|---|---|
@@ -148,6 +150,8 @@ The typed Rust hub implements `register_procedure`, `start_run`, `start_attempt`
 `finish_run` takes no outcome from the caller. The hub sets it: **completed** if every required step has a completed attempt with an observed linked event and no required step was skipped; otherwise **incomplete**, with the steps and reasons listed. A skipped required step points to its deviation in the receipt. The hub still closes an incomplete run. Current approvals will also be required once approval checks are built in step 6.
 
 Read-only queries, from replayed state:
+
+`show` prints the stored receipt for a finished run or its current state marked `open`, without an outcome. `find` takes exactly one filter and returns matching run IDs in sorted order within the selected tenant. Model and tool matches have `provenance: reported`.
 
 | Query | `lsh` form | Answers |
 |---|---|---|
@@ -233,7 +237,7 @@ Each step lands as its own pull request, ends in a proof, and comes with tests t
 | 2 | Built: `ledger.rs` procedure records and `register_procedure` | Same content gives the same digest; a new version names its parent; bad procedures are refused and write nothing |
 | 3 | Built: `start_run`, `start_attempt`, `finish_attempt`, `record_deviation`; the hub check on linked commands | A command for an unknown step or a closed attempt is refused; a retry gets attempt 2; a deviation allows an extra step |
 | 4 | Built: `finish_run` and the receipt | A run missing a required step is `incomplete` with the step named; a reported-only step is not counted; the receipt artifact's digest is stable on replay |
-| 5 | Reverse lookups and `lsh run` | Every `find` form returns exactly the runs seeded for it, and none from another tenant |
+| 5 | Built: reverse lookups and `lsh run` (except approvals) | Every `find` form returns exactly the runs seeded for it, and none from another tenant |
 | 6 | `decide_approval` and staleness | An approval seen before a later event is refused as stale; a rejected action cannot be linked |
 | 7 | After #14 merges: `run-experiment` procedure; #14's runner opens a run and wraps each trial in an attempt | The runner's tests re-run inside a run give a `completed` receipt; a seeded failed trial gives an `incomplete` one naming the failed step; no trial or evidence is recorded twice |
 | 8 | The `ledger-value` experiment | The four measures recorded as trials, concluded by the hub against the criterion Mario sets |
@@ -255,11 +259,12 @@ Steps 1 to 6 change only `harness-core` and `harness-cli`; step 7 changes only `
 
 | Proven | Not proven |
 |---|---|
-| A two-event log written at `78d4808` replays with the same digests, and an unlinked rewrite produces the same bytes | Reverse lookups and CLI receipt access |
+| A two-event log written at `78d4808` replays with the same digests, and an unlinked rewrite produces the same bytes | |
 | Both events from one intake command carry the same link; each link affects its event's digest and the resulting chain verifies | Approvals and their staleness rules |
 | The three IDs and run links round-trip through JSON and malformed IDs are rejected | End-to-end R&D runner integration and whether the four measures improve |
-| The R&D procedure and a child version register and replay with stable content digests and the parent link intact; invalid registrations (including a parent in another tenant) leave the log unchanged | CLI registration and executing the registered workflow |
+| The R&D procedure and a child version register and replay with stable content digests and the parent link intact; invalid registrations (including a parent in another tenant) leave the log unchanged | Executing the registered R&D workflow |
 | Unknown steps, closed attempts and unexpected command kinds are refused without an event; retries get fresh numbers, and a deviation permits an extra step. Replay retains each attempt's observed event positions; completion requires at least one | Recording the binary's git commit, validating skill digests against a skill registry, and detecting credentials outside the environment deny-list |
 | Finishing stores a receipt and closes the run; open attempts block finish, and later attempts, deviations and linked commands are refused. Missing, skipped and reported-only required steps give an incomplete receipt; replay checks the digest | Receipt outcome with an approval gate |
 | An explicit linked re-upload produces observed evidence and appears in the receipt; an unlinked re-upload still writes no event | Reuse of evidence by the R&D runner |
+| Every CLI `find` form returns exact, tenant-scoped matches. A linked CLI upload flows through to the stored receipt shown by `lsh run show`; invalid environments and unknown procedures write nothing | |
 | | Any behaviour of Boltline beyond its public pages |
