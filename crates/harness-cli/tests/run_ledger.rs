@@ -238,6 +238,17 @@ fn find_returns_exact_sorted_matches_from_only_the_selected_tenant() {
 }
 
 #[test]
+fn find_accepts_a_scoped_skill_name() {
+    let lsh = Lsh::new();
+    let tenant = "acme";
+    let procedure = lsh.procedure(tenant, "workflow");
+    let env = lsh.file("env.json", r#"{"skills":{"@team/builder":"1.0"}}"#);
+    lsh.start(tenant, "demo", &procedure, &env);
+    let found = lsh.ok(tenant, &["run", "find", "--skill", "@team/builder@1.0"]);
+    assert_eq!(found["runs"], json!(["demo"]));
+}
+
+#[test]
 fn rejected_starts_and_unknown_receipts_do_not_write() {
     let lsh = Lsh::new();
     let tenant = "acme";

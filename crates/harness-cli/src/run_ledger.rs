@@ -71,7 +71,7 @@ impl Find {
             Ok(RunFilter::Procedure(Digest::parse(&procedure)?))
         } else if let Some(skill) = self.skill {
             let (name, version) = skill
-                .split_once('@')
+                .rsplit_once('@')
                 .filter(|(name, version)| !name.is_empty() && !version.is_empty())
                 .ok_or_else(|| Error::invalid("skill", "expected NAME@VERSION"))?;
             Ok(RunFilter::Skill {
