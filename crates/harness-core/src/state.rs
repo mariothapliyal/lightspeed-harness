@@ -8,7 +8,7 @@ use crate::error::{Error, Result};
 use crate::event::{Event, EventKind, RunLink};
 use crate::evidence::EvidenceContent;
 use crate::ids::{ActorId, Digest, PartId};
-use crate::ledger::LedgerState;
+use crate::ledger::{LedgerEvent, LedgerState};
 use crate::requirement::{QuestionContent, RequirementContent};
 use crate::research::ResearchState;
 use crate::revision::RevisionContent;
@@ -468,8 +468,16 @@ impl TenantState {
         seq: u64,
     ) -> Result<()> {
         self.check(kind)?;
+        if let EventKind::Ledger {
+            record: LedgerEvent::ArtifactReferenced { .. },
+        } = kind
+        {
+            let link =
+                run.ok_or_else(|| Error::invalid("run link", "artifact reference needs a link"))?;
+            self.ledger.check_link(link, "add_artifact")?;
+        }
         if let Some(link) = run {
-            self.ledger.observe(link, seq)?;
+            self.ledger.observe(link, seq, kind)?;
         }
         self.apply_kind(kind, actor, at_ms)?;
         self.seq = seq;

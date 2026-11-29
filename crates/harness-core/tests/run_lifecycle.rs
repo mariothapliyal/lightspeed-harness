@@ -2,9 +2,10 @@
 
 #![allow(clippy::unwrap_used)]
 
-use harness_core::event::FsEventLog;
+use harness_core::event::{EventKind, FsEventLog};
 use harness_core::ledger::{
-    AttemptOutcome, DeviationKind, ProcedureContent, ProcedureStep, Provenance, RunEnvironmentInput,
+    AttemptOutcome, DeviationKind, LedgerEvent, ProcedureContent, ProcedureStep, Provenance,
+    RunEnvironmentInput, RunIncompleteReason, RunOutcome,
 };
 use harness_core::{
     ActorId, Command, Context, Digest, Hub, LedgerCommand, PartId, ProcedureId, Role, RunId,
@@ -143,6 +144,175 @@ fn create_part() -> Command {
         part: PartId::parse("bracket").unwrap(),
         name: "Bracket".into(),
     }
+}
+
+fn finish_run(f: &Fixture) -> LedgerCommand {
+    LedgerCommand::FinishRun { run: f.run.clone() }
+}
+
+#[test]
+fn receipt_distinguishes_missing_skipped_and_reported_steps() {
+    let f = Fixture::new();
+    let reported = StepId::parse("reported").unwrap();
+    let skipped = StepId::parse("skipped").unwrap();
+    let mut content = f.hub.state(&f.ctx.tenant).unwrap().ledger.procedures[&f.procedure].clone();
+    content.parent = Some(f.procedure.clone());
+    for id in [&reported, &skipped] {
+        content.steps.push(ProcedureStep {
+            id: id.clone(),
+            ..content.steps[0].clone()
+        });
+    }
+    let procedure = content.id().unwrap();
+    accepted(f.execute(LedgerCommand::RegisterProcedure {
+        content: content.clone(),
+    }));
+    accepted(f.execute(LedgerCommand::StartRun {
+        run: f.run.clone(),
+        procedure: procedure.clone(),
+        environment: RunEnvironmentInput::default(),
+        resumes: None,
+    }));
+    accepted(f.execute(f.start_attempt(&reported)));
+    let artifact = accepted(f.hub.execute(&f.link(&reported, 1), upload())).artifacts[0].clone();
+    accepted(f.execute(LedgerCommand::FinishAttempt {
+        run: f.run.clone(),
+        step: reported.clone(),
+        outcome: AttemptOutcome::Failed,
+        reason: Some("Tool failed after uploading".into()),
+        result: Some(artifact.clone()),
+    }));
+    accepted(f.execute(f.start_attempt(&reported)));
+    accepted(f.execute(f.finish(&reported, AttemptOutcome::Refused)));
+
+    accepted(f.execute(f.start_attempt(&skipped)));
+    accepted(f.hub.execute(&f.link(&skipped, 1), upload()));
+    accepted(f.execute(f.finish(&skipped, AttemptOutcome::Completed)));
+    accepted(f.execute(f.deviation(&skipped, DeviationKind::Skipped, "No longer applicable")));
+    let result = accepted(f.execute(finish_run(&f)));
+    let digest = &result.artifacts[0];
+    let reasons = vec![
+        RunIncompleteReason::Missing {
+            step: f.step.clone(),
+        },
+        RunIncompleteReason::NoObservedCompletion { step: reported },
+        RunIncompleteReason::Skipped {
+            step: skipped,
+            deviation_index: 0,
+        },
+    ];
+    let events = f.log.read(&f.ctx.tenant).unwrap();
+    assert_eq!(
+        events.last().unwrap().body.kind,
+        EventKind::Ledger {
+            record: LedgerEvent::RunFinished {
+                run: f.run.clone(),
+                outcome: RunOutcome::Incomplete,
+                reasons: reasons.clone(),
+                receipt: digest.clone(),
+            },
+        }
+    );
+    let bytes = f.hub.artifact(&f.ctx.tenant, digest).unwrap();
+    assert_eq!(&Digest::of(&bytes), digest);
+    let receipt: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(receipt["procedure"], serde_json::json!(procedure));
+    assert_eq!(receipt["steps"], serde_json::json!(content.steps));
+    assert_eq!(receipt["outcome"], "incomplete");
+    assert_eq!(receipt["reasons"], serde_json::json!(reasons));
+    assert_eq!(receipt["deviations"][0]["reason"], "No longer applicable");
+    let run = &f.replay().ledger.runs[&f.run];
+    assert_eq!(run.receipt.as_ref(), Some(digest));
+    assert_eq!(receipt["environment"], serde_json::json!(run.environment));
+    assert_eq!(receipt["attempts"], serde_json::json!(run.attempts));
+    let attempt = &receipt["attempts"]["reported"][0];
+    assert_eq!(attempt["finish"]["provenance"], "reported");
+    assert_eq!(attempt["finish"]["reason"], "Tool failed after uploading");
+    assert_eq!(attempt["finish"]["result"], serde_json::json!(artifact));
+}
+
+#[test]
+fn linked_reupload_is_observed_and_a_closed_run_rejects_further_writes() {
+    let f = Fixture::new();
+    f.refuse(&f.ctx, Command::Ledger(finish_run(&f)), "was not found");
+    let artifact = accepted(f.hub.execute(&f.ctx, upload())).artifacts[0].clone();
+    let before = f.log.read(&f.ctx.tenant).unwrap();
+    assert_eq!(
+        accepted(f.hub.execute(&f.ctx, upload()))
+            .artifacts
+            .as_slice(),
+        std::slice::from_ref(&artifact)
+    );
+    assert_eq!(f.log.read(&f.ctx.tenant).unwrap(), before);
+    accepted(f.execute(f.start_run(RunEnvironmentInput::default())));
+    accepted(f.execute(f.start_attempt(&f.step)));
+    let linked = f.link(&f.step, 1);
+    f.refuse(&f.ctx, Command::Ledger(finish_run(&f)), "open attempt");
+    accepted(f.hub.execute(&linked, upload()));
+    let events = f.log.read(&f.ctx.tenant).unwrap();
+    let reference = &events.last().unwrap().body;
+    assert_eq!(reference.run, linked.run);
+    assert_eq!(
+        reference.kind,
+        EventKind::Ledger {
+            record: LedgerEvent::ArtifactReferenced {
+                artifact: artifact.clone()
+            },
+        }
+    );
+    accepted(f.execute(f.finish(&f.step, AttemptOutcome::Completed)));
+    let result = accepted(f.execute(finish_run(&f)));
+    let bytes = f.hub.artifact(&f.ctx.tenant, &result.artifacts[0]).unwrap();
+    let receipt: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(receipt["outcome"], "completed");
+    assert_eq!(receipt["reasons"], serde_json::json!([]));
+    let attempt = &receipt["attempts"]["input"][0];
+    assert_eq!(attempt["number"], 1);
+    assert_eq!(attempt["linked_events"], serde_json::json!([reference.seq]));
+    assert_eq!(
+        attempt["linked_artifacts"][reference.seq.to_string()],
+        serde_json::json!(artifact)
+    );
+    assert_eq!(attempt["finish"]["outcome"], "completed");
+    assert_eq!(attempt["finish"]["provenance"], "observed");
+    for command in [
+        finish_run(&f),
+        f.start_attempt(&f.step),
+        f.finish(&f.step, AttemptOutcome::Failed),
+        f.deviation(&f.step, DeviationKind::Changed, "no"),
+    ] {
+        f.refuse(&f.ctx, Command::Ledger(command), "finished");
+    }
+    f.refuse(&linked, upload(), "finished");
+    assert!(f.replay().ledger.runs[&f.run].finished);
+}
+
+#[test]
+fn a_valid_event_chain_with_a_wrong_receipt_digest_fails_replay() {
+    let f = Fixture::new();
+    accepted(f.execute(f.start_run(RunEnvironmentInput::default())));
+    accepted(f.execute(finish_run(&f)));
+    let dir = tempfile::tempdir().unwrap();
+    let log = FsEventLog::new(dir.path());
+    for event in f.log.read(&f.ctx.tenant).unwrap() {
+        let mut kind = event.body.kind;
+        if let EventKind::Ledger {
+            record: LedgerEvent::RunFinished { receipt, .. },
+        } = &mut kind
+        {
+            *receipt = Digest::of(b"wrong receipt");
+        }
+        log.append(&f.ctx.tenant, &event.body.actor, event.body.at_ms, kind)
+            .unwrap();
+    }
+    assert_eq!(log.read(&f.ctx.tenant).unwrap().len(), 4);
+    let error = Hub::open(dir.path()).verify(&f.ctx.tenant).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("does not match the replayed run"),
+        "{error}"
+    );
 }
 
 #[test]

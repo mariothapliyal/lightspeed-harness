@@ -147,7 +147,7 @@ macro_rules! command_kinds {
         pub(crate) fn is_known_kind(name: &str) -> bool {
             matches!(
                 name,
-                $($name)|+ | "decide_approval" | "finish_run"
+                $($name)|+ | "decide_approval"
             )
         }
 
@@ -181,6 +181,7 @@ impl Command {
         Self::Ledger(LedgerCommand::StartAttempt { .. }) => "start_attempt",
         Self::Ledger(LedgerCommand::FinishAttempt { .. }) => "finish_attempt",
         Self::Ledger(LedgerCommand::RecordDeviation { .. }) => "record_deviation",
+        Self::Ledger(LedgerCommand::FinishRun { .. }) => "finish_run",
         Self::DeclareMachineProfile { .. } => "declare_machine_profile",
         Self::DeclarePriceBook { .. } => "declare_price_book",
         Self::CheckDfm { .. } => "check_dfm",
@@ -606,6 +607,20 @@ impl Hub {
             } => {
                 let digest = Digest::of(&bytes);
                 if state.artifacts.contains_key(&digest) {
+                    if context.run.is_some() {
+                        return Ok(Plan {
+                            kinds: vec![EventKind::Ledger {
+                                record: LedgerEvent::ArtifactReferenced {
+                                    artifact: digest.clone(),
+                                },
+                            }],
+                            store: vec![bytes],
+                            result: ToolResult::success(format!(
+                                "Referenced stored artifact {digest}."
+                            ))
+                            .artifact(digest),
+                        });
+                    }
                     self.artifacts.put(&context.tenant, &bytes)?;
                     return Ok(Plan::new(
                         ToolResult::success(format!(
@@ -758,8 +773,18 @@ impl Hub {
                 Plan::new(result).event(EventKind::Research { record })
             }
             Command::Ledger(command) => {
-                let (record, result) = state.ledger.plan(command)?;
-                Plan::new(result).event(EventKind::Ledger { record })
+                let ledger = state.ledger.plan(command)?;
+                let mut plan = Plan::new(ledger.result);
+                if let Some(bytes) = ledger.receipt {
+                    if state.artifacts.contains_key(&Digest::of(&bytes)) {
+                        plan.store.push(bytes);
+                    } else {
+                        plan.add_artifact(state, bytes, "application/json", "run-receipt.json");
+                    }
+                }
+                plan.event(EventKind::Ledger {
+                    record: ledger.record,
+                })
             }
             Command::DeclareMachineProfile { content } => {
                 self.plan_declare_profile(context, state, content)?
