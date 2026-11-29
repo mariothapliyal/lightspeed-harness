@@ -27,7 +27,7 @@ It is a module of this repository, not a separate product: `crates/harness-core/
 |---|---|---|
 | **Experiment** | A question, the arms to compare, the conditions held fixed, the metrics and the pass rule | The pass rule is fixed when the experiment is opened and cannot be changed |
 | **Arm** | One option under test, as named parameters. One arm is the baseline | Two arms may not have the same parameters |
-| **Trial** | One run of one arm, with its numbers | A completed trial names at least one stored artifact as evidence. It is labelled measured or simulated |
+| **Trial** | One run of one arm, with its numbers | A completed trial names at least one stored artifact as evidence. It is labelled measured or simulated. It carries its attempt number on its arm, counted from 1 over every trial of that arm, and each number is recorded once |
 | **Conclusion** | Each candidate arm's numbers and verdict | Computed by the hub from the recorded trials. The caller supplies nothing |
 | **Practice** | A supported result, with what to do, the parameters, the conditions and the numbers behind it | Only a supported arm can be promoted. A practice can be retired, never edited |
 
@@ -82,7 +82,7 @@ Every command goes through the hub and returns the standard result shape. A comm
 | Command | `lsh` form | Refused when |
 |---|---|---|
 | `open_experiment` | `lsh research open <id> <spec.json>` | No baseline, fewer than two arms, undeclared metric, fewer than 3 trials per arm, no conditions |
-| `record_trial` | `lsh research trial <id> --arm <arm> --truth measured\|simulated --measure <metric>=<value> --evidence <digest>` | Unknown arm or metric, missing required metric, no evidence, evidence not stored or damaged, experiment concluded |
+| `record_trial` | `lsh research trial <id> --arm <arm> --attempt <n> --truth measured\|simulated --measure <metric>=<value> --evidence <digest>` | Unknown arm or metric, missing required metric, no evidence, evidence not stored or damaged, attempt not the arm's next, experiment concluded |
 | Stock-model trial | `lsh research simulate-stock <id> --arm <arm> <stock.json>` | Unknown arm, incompatible metric or unit, invalid or incompatible stock input, same input already recorded on this arm, experiment concluded |
 | `conclude_experiment` | `lsh research conclude <id>` | Already concluded |
 | `promote_practice` | `lsh research promote <id> --arm <arm> --practice <id> --statement <text>` | Not concluded, arm not supported, result already in force |
@@ -120,7 +120,7 @@ An experiment specification:
 
 ## Agent-side runner
 
-`python/lightspeed_agent` is the Python piece an agent uses to drive an experiment: open it, record trials with stored evidence, have the hub conclude, and promote the supported arm. It reaches the hub only through `lsh` and never reads or writes the data directory. Run one runner per experiment at a time; the caller must enforce this, because neither the runner nor the hub does. The hub takes no attempt identity, so two runners on one experiment both record the same attempts, the hub counts the repeats as independent trials, and it can conclude `supported` and promote a practice that one run's trials would not support, in a log that still passes `lsh verify`. The hub's lock on a tenant's event log keeps the log intact and makes runners on different experiments safe; it is not a guard against this. See its [README](../python/README.md).
+`python/lightspeed_agent` is the Python piece an agent uses to drive an experiment: open it, record trials with stored evidence, have the hub conclude, and promote the supported arm. It reaches the hub only through `lsh` and never reads or writes the data directory. Run one runner per experiment at a time. The hub enforces the part that matters: each trial carries its attempt number on its arm, and a number that is not the arm's next is refused, so two runners on one experiment cannot both record the same attempt and have it counted twice. The runner that loses stops; its trial's result is dropped and must not be recorded under a later number. Two limits remain for the caller: runners restarted with different trial sources can take turns on one experiment, and the hub can then conclude `supported` and promote from a mix that neither source alone would support; and a losing runner's evidence, if already stored, stays as an artifact no trial names. See its [README](../python/README.md).
 
 | Rule | Effect |
 |---|---|

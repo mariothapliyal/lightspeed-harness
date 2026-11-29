@@ -48,11 +48,12 @@ class HubCommands(HubCase):
     def test_values_that_look_like_flags_reach_the_hub_as_values(self):
         self.hub.open_experiment("e1", spec()).require()
         digest = self.hub.add_artifact(self.evidence().path, "text/plain").require().artifacts[0]
-        refused = self.hub.record_trial("e1", arm="--note", truth="simulated", evidence=[digest])
+        refused = self.hub.record_trial("e1", arm="--note", attempt=1, truth="simulated", evidence=[digest])
         self.assertIn("--note is not an arm", refused.summary)
         recorded = self.hub.record_trial(
             "e1",
             arm="offset",
+            attempt=1,
             truth="simulated",
             measurements={"cycle_time_s": -1.5, "roughness_ra_um": 1},
             evidence=[digest],
@@ -68,9 +69,12 @@ class HubCommands(HubCase):
     def test_a_bad_measurement_is_refused_before_lsh_is_run(self):
         hub = Hub(self.root, "acme", "agent-1", lsh="/no/such/lsh")
         with self.assertRaises(ValueError):
-            hub.record_trial("e1", arm="a", truth="simulated", measurements={"t": float("nan")})
+            hub.record_trial("e1", arm="a", attempt=1, truth="simulated", measurements={"t": float("nan")})
         with self.assertRaises(ValueError):
-            hub.record_trial("e1", arm="a", truth="simulated", measurements={"t=1": 2})
+            hub.record_trial("e1", arm="a", attempt=1, truth="simulated", measurements={"t=1": 2})
+        for attempt in (-1, 0, 1.0, "1", True, None):
+            with self.assertRaises(ValueError):
+                hub.record_trial("e1", arm="a", attempt=attempt, truth="simulated")
 
     def test_a_missing_program_or_a_usage_error_is_a_hub_error(self):
         with self.assertRaises(HubError):

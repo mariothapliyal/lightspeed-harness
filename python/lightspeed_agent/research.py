@@ -146,18 +146,34 @@ class ExperimentRunner:
             )
         return expected
 
-    def record(self, arm: str, output: TrialOutput) -> ToolResult:
-        """Stores a trial's evidence, then records the trial."""
+    def record(self, arm: str, output: TrialOutput, *, attempt: int) -> ToolResult:
+        """Stores a trial's evidence, then records the trial.
+
+        `attempt` is which try on the arm this trial was, starting at 1, as decided
+        before the trial ran. The hub records each attempt once: if another runner
+        recorded it first, this trial is refused and must not be sent again under a
+        later number, because it would count one try twice.
+        """
         if output.truth not in TRUTH_KINDS:
             raise RunnerError(
                 f"a trial must say whether it is measured or simulated, not {output.truth!r}"
             )
         if output.failed is None and not output.evidence:
             raise RunnerError("a completed trial needs at least one evidence file")
+        # Looked at first so a trial the hub would refuse leaves no evidence behind.
+        # The hub's own check, made when it records, is the one that counts.
+        seen = self.progress().get(arm)
+        if seen is not None and seen.attempts + 1 != attempt:
+            raise RunnerError(
+                f"attempt {attempt} on arm {arm} is not the next one: the hub holds "
+                f"{seen.attempts} trials on it. Another runner may be working on experiment "
+                f"{self.experiment}; this trial was not recorded"
+            )
         digests = [self.store_evidence(item) for item in output.evidence]
         return self.hub.record_trial(
             self.experiment,
             arm=arm,
+            attempt=attempt,
             truth=output.truth,
             measurements=output.measurements,
             evidence=digests,
@@ -257,7 +273,7 @@ class ExperimentRunner:
                     truth=criterion["evidence"],
                     attempt=progress[arm].attempts + 1,
                 )
-                recorded.append(self.record(arm, source(request)))
+                recorded.append(self.record(arm, source(request), attempt=request.attempt))
 
         short = [
             arm

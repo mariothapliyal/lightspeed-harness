@@ -156,6 +156,10 @@ enum Research {
         experiment: String,
         #[arg(long)]
         arm: String,
+        /// Which try on this arm the trial is, starting at 1. The hub refuses a
+        /// number that is not the arm's next, so one try is never recorded twice.
+        #[arg(long)]
+        attempt: u32,
         /// How the numbers were obtained: measured or simulated.
         #[arg(long)]
         truth: String,
@@ -247,6 +251,7 @@ fn research(action: Research) -> Result<Request, Error> {
         Research::Trial {
             experiment,
             arm,
+            attempt,
             truth,
             measurements,
             evidence,
@@ -272,6 +277,7 @@ fn research(action: Research) -> Result<Request, Error> {
             ResearchCommand::RecordTrial {
                 experiment: ExperimentId::parse(&experiment)?,
                 arm,
+                attempt,
                 truth: word::<TruthKind>("truth", &truth)?,
                 outcome: match failed {
                     Some(reason) => Outcome::Failed { reason },
@@ -686,6 +692,8 @@ mod tests {
             "e1",
             "--arm",
             "adaptive",
+            "--attempt",
+            "2",
             "--truth",
             "measured",
             "--measure",
@@ -698,6 +706,7 @@ mod tests {
             panic!("expected a command");
         };
         let Command::Research(ResearchCommand::RecordTrial {
+            attempt,
             truth,
             outcome,
             measurements,
@@ -707,6 +716,7 @@ mod tests {
         else {
             panic!("expected a trial");
         };
+        assert_eq!(attempt, 2);
         assert_eq!(truth, TruthKind::Measured);
         assert_eq!(outcome, Outcome::Completed);
         assert_eq!(measurements["cycle_time_s"].get(), 80.5);
@@ -715,7 +725,7 @@ mod tests {
 
     #[test]
     fn bad_trial_flags_are_refused() {
-        let trial = ["trial", "e1", "--arm", "a"];
+        let trial = ["trial", "e1", "--arm", "a", "--attempt", "1"];
         let with = |extra: &[&str]| parse(&[&trial[..], extra].concat());
         assert!(with(&["--truth", "guessed"]).is_err());
         assert!(with(&["--truth", "measured", "--measure", "time"]).is_err());

@@ -218,3 +218,46 @@ class Cli(HubCase):
         self.assertEqual(code, 1)
         self.assertIn("a plan holds only", out["error"])
         self.assertIsNone(self.hub.experiment("e1"))
+
+    def test_two_runners_started_together_on_one_experiment_record_each_attempt_once(self):
+        """What QA found: both runners recorded the same attempts, and the hub counted
+        the repeats. Each arm's attempts must now be 1, 2, 3 with no repeat."""
+        script = self.folder / "trial.py"
+        script.write_text(TRIAL)
+        times = {"offset": [100.0, 101.0, 99.0], "adaptive": [80.0, 81.0, 79.0]}
+        plan = {
+            "experiment": "e1",
+            "spec": spec(),
+            "trial_command": [sys.executable, str(script), json.dumps(times)],
+            "promote": {"practice": "adaptive-pockets", "statement": "Use adaptive clearing."},
+        }
+        path = self.folder / "plan.json"
+        path.write_text(json.dumps(plan))
+        package = Path(__file__).resolve().parent.parent
+        command = [
+            sys.executable,
+            "-m",
+            "lightspeed_agent",
+            str(path),
+            f"--root={self.root}",
+            "--tenant=acme",
+            f"--lsh={self.hub.lsh}",
+        ]
+        runners = [
+            subprocess.Popen(
+                [*command, f"--actor=agent-{n}"],
+                env={**os.environ, "PYTHONPATH": str(package)},
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            for n in (1, 2)
+        ]
+        for runner in runners:
+            runner.communicate(timeout=120)
+
+        self.hub.verify()
+        for arm in ("offset", "adaptive"):
+            attempts = [t["attempt"] for t in self.hub.experiment("e1")["trials"] if t["arm"] == arm]
+            self.assertEqual(attempts, list(range(1, len(attempts) + 1)))
+            self.assertLessEqual(len(attempts), 3)
