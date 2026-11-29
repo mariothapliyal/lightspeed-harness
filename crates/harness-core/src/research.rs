@@ -332,7 +332,8 @@ impl ResearchEvent {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "kind", content = "arguments", rename_all = "snake_case")]
 pub enum ResearchCommand {
     OpenExperiment {
         experiment: ExperimentId,

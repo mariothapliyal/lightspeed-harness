@@ -17,6 +17,13 @@ pub fn digest<T: Serialize>(value: &T) -> Result<Digest> {
     Ok(Digest::of(&to_bytes(value)?))
 }
 
+pub(crate) fn serialize_bytes_digest<S: serde::Serializer>(
+    bytes: &[u8],
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    Digest::of(bytes).serialize(serializer)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -4,8 +4,8 @@
 
 use harness_core::event::{EventKind, FsEventLog};
 use harness_core::ledger::{
-    AttemptOutcome, DeviationKind, LedgerEvent, ProcedureContent, ProcedureStep, Provenance,
-    RunEnvironmentInput, RunFilter, RunIncompleteReason, RunOutcome,
+    ApprovalDecision, AttemptOutcome, DeviationKind, LedgerEvent, ProcedureContent, ProcedureStep,
+    Provenance, RunEnvironmentInput, RunFilter, RunIncompleteReason, RunOutcome,
 };
 use harness_core::{
     ActorId, Command, Context, Digest, Hub, LedgerCommand, PartId, ProcedureId, Role, RunId,
@@ -148,6 +148,231 @@ fn create_part() -> Command {
 
 fn finish_run(f: &Fixture) -> LedgerCommand {
     LedgerCommand::FinishRun { run: f.run.clone() }
+}
+
+fn approval(f: &Fixture, action: &Digest, seen: u64, decision: ApprovalDecision) -> LedgerCommand {
+    LedgerCommand::DecideApproval {
+        run: f.run.clone(),
+        action: action.clone(),
+        seen,
+        decision,
+        reason: "Reviewed the proposed action".into(),
+    }
+}
+
+#[test]
+fn decisions_require_the_runs_sequence_and_the_latest_rejection_blocks_only_its_action() {
+    let f = Fixture::new();
+    accepted(f.execute(f.start_run(RunEnvironmentInput::default())));
+    let seq = || f.hub.state(&f.ctx.tenant).unwrap().ledger.runs[&f.run].last_event_seq;
+    let before_attempt = seq();
+    accepted(f.execute(f.start_attempt(&f.step)));
+    assert_eq!(seq(), before_attempt + 1);
+    let action = upload().digest().unwrap();
+    let other = Command::AddArtifact {
+        bytes: b"other input".to_vec(),
+        media_type: "text/plain".into(),
+        name: None,
+    };
+    assert_ne!(action, other.digest().unwrap());
+    assert_eq!(
+        action,
+        harness_core::canonical::digest(&serde_json::json!({
+            "kind": "add_artifact", "arguments": {
+                "bytes": Digest::of(b"test input"), "media_type": "text/plain", "name": null
+            }
+        }))
+        .unwrap()
+    );
+    let only_metadata_differs = Command::AddArtifact {
+        bytes: b"test input".to_vec(),
+        media_type: "text/plain".into(),
+        name: Some("other".into()),
+    };
+    assert_ne!(action, only_metadata_differs.digest().unwrap());
+    f.refuse(
+        &f.ctx,
+        Command::Ledger(approval(
+            &f,
+            &action,
+            before_attempt,
+            ApprovalDecision::Reject,
+        )),
+        "stale",
+    );
+    f.refuse(
+        &f.ctx,
+        Command::Ledger(approval(&f, &action, seq() + 1, ApprovalDecision::Reject)),
+        "ahead of",
+    );
+    for (reason, message) in [("  ".into(), "empty"), ("a".repeat(2001), "exceeds")] {
+        f.refuse(
+            &f.ctx,
+            Command::Ledger(LedgerCommand::DecideApproval {
+                run: f.run.clone(),
+                action: action.clone(),
+                seen: seq(),
+                decision: ApprovalDecision::Reject,
+                reason,
+            }),
+            message,
+        );
+    }
+    let actor = Context {
+        actor: ActorId::parse("reviewer").unwrap(),
+        ..f.ctx.clone()
+    };
+    let seen = seq();
+    accepted(f.hub.execute(&f.ctx, create_part()));
+    assert_eq!(seq(), seen);
+    accepted(f.hub.execute(
+        &actor,
+        Command::Ledger(approval(&f, &action, seen, ApprovalDecision::Reject)),
+    ));
+    assert_eq!(seq(), seen + 2);
+    let linked = f.link(&f.step, 1);
+    f.refuse(&linked, upload(), "rejected");
+    let seen = seq();
+    accepted(f.hub.execute(&linked, other));
+    f.refuse(
+        &actor,
+        Command::Ledger(approval(&f, &action, seen, ApprovalDecision::Approve)),
+        "stale",
+    );
+    accepted(f.hub.execute(
+        &actor,
+        Command::Ledger(approval(&f, &action, seq(), ApprovalDecision::Approve)),
+    ));
+    accepted(f.hub.execute(&linked, upload()));
+    accepted(f.execute(f.finish(&f.step, AttemptOutcome::Completed)));
+    accepted(f.execute(finish_run(&f)));
+    f.refuse(
+        &f.ctx,
+        Command::Ledger(approval(&f, &action, seq(), ApprovalDecision::Reject)),
+        "finished",
+    );
+    let state = f.replay();
+    let run = &state.ledger.runs[&f.run];
+    assert_eq!(run.last_event_seq, state.seq);
+    assert_eq!(run.approvals.len(), 2);
+    assert_eq!(run.approvals[0].actor, actor.actor);
+    assert!(run.approvals[0].link.is_none());
+}
+
+fn start_gated_run(f: &Fixture) {
+    let mut content = f.hub.state(&f.ctx.tenant).unwrap().ledger.procedures[&f.procedure].clone();
+    content.steps[0].expects = vec!["add_artifact".into(), "decide_approval".into()];
+    let procedure = content.id().unwrap();
+    accepted(f.execute(LedgerCommand::RegisterProcedure { content }));
+    accepted(f.execute(LedgerCommand::StartRun {
+        run: f.run.clone(),
+        procedure,
+        environment: RunEnvironmentInput::default(),
+        resumes: None,
+    }));
+    accepted(f.execute(f.start_attempt(&f.step)));
+}
+
+#[test]
+fn only_a_current_linked_approve_in_a_completed_attempt_satisfies_the_gate() {
+    use ApprovalDecision::{Approve, Reject};
+    for (decisions, outcome) in [
+        (vec![(Approve, true)], "completed"),
+        (vec![(Reject, true)], "incomplete"),
+        (vec![], "incomplete"),
+        (vec![(Approve, false)], "incomplete"),
+        (vec![(Approve, true), (Reject, false)], "incomplete"),
+    ] {
+        let f = Fixture::new();
+        start_gated_run(&f);
+        let linked = f.link(&f.step, 1);
+        accepted(f.hub.execute(&linked, upload()));
+        let action = upload().digest().unwrap();
+        for (decision, link) in &decisions {
+            let seen = f.hub.state(&f.ctx.tenant).unwrap().ledger.runs[&f.run].last_event_seq;
+            let context = if *link { &linked } else { &f.ctx };
+            accepted(f.hub.execute(
+                context,
+                Command::Ledger(approval(&f, &action, seen, *decision)),
+            ));
+        }
+        accepted(f.execute(f.finish(&f.step, AttemptOutcome::Completed)));
+        let result = accepted(f.execute(finish_run(&f)));
+        let receipt = &result.artifacts[0];
+        let bytes = f.hub.artifact(&f.ctx.tenant, receipt).unwrap();
+        assert_eq!(&Digest::of(&bytes), receipt);
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["outcome"], outcome);
+        let expected = if outcome == "completed" {
+            serde_json::json!([])
+        } else {
+            serde_json::json!([RunIncompleteReason::NotApproved {
+                step: f.step.clone()
+            }])
+        };
+        assert_eq!(body["reasons"], expected);
+        let state = f.replay();
+        let run = &state.ledger.runs[&f.run];
+        assert_eq!(run.receipt.as_ref(), Some(receipt));
+        if decisions.is_empty() {
+            assert!(body.get("approvals").is_none());
+        } else {
+            assert_eq!(body["approvals"], serde_json::json!(run.approvals));
+            assert_eq!(body["approvals"][0]["action"], serde_json::json!(action));
+            assert_eq!(
+                body["approvals"][0]["reason"],
+                "Reviewed the proposed action"
+            );
+            assert_eq!(body["approvals"][0]["actor"], "actor");
+        }
+    }
+}
+
+#[test]
+fn approval_free_receipts_keep_step_five_digests_and_legacy_finish_rules() {
+    let f = Fixture::new();
+    accepted(f.execute(f.start_run(RunEnvironmentInput::default())));
+    let result = accepted(f.execute(finish_run(&f)));
+    assert_eq!(
+        result.artifacts[0].as_str(),
+        "442b5cbc265161e1356c3a28df62d6e9d5b65ca056bae50573dd97322ec1b825"
+    );
+    f.replay();
+
+    let f = Fixture::new();
+    start_gated_run(&f);
+    accepted(f.hub.execute(&f.link(&f.step, 1), upload()));
+    accepted(f.execute(f.finish(&f.step, AttemptOutcome::Completed)));
+    let receipt =
+        Digest::parse("ad5a5d0711483a33a8dfe029aa06b6441e0b21dbb86724bf31c6bbe296087815").unwrap();
+    f.log
+        .append_all(
+            &f.ctx.tenant,
+            &f.ctx.actor,
+            0,
+            None,
+            vec![
+                EventKind::ArtifactAdded {
+                    artifact: receipt.clone(),
+                    size: 694,
+                    media_type: "application/json".into(),
+                    name: Some("run-receipt.json".into()),
+                },
+                EventKind::Ledger {
+                    record: LedgerEvent::RunFinished {
+                        run: f.run.clone(),
+                        outcome: RunOutcome::Completed,
+                        reasons: Vec::new(),
+                        receipt: receipt.clone(),
+                        approval_gated: false,
+                    },
+                },
+            ],
+        )
+        .unwrap();
+    let events = f.log.read(&f.ctx.tenant).unwrap();
+    let state = harness_core::state::TenantState::replay(&events).unwrap();
+    assert_eq!(state.ledger.runs[&f.run].receipt.as_ref(), Some(&receipt));
 }
 
 #[test]
@@ -316,6 +541,7 @@ fn receipt_distinguishes_missing_skipped_and_reported_steps() {
                 outcome: RunOutcome::Incomplete,
                 reasons: reasons.clone(),
                 receipt: digest.clone(),
+                approval_gated: true,
             },
         }
     );

@@ -477,15 +477,34 @@ impl TenantState {
             self.ledger.check_link(link, "add_artifact")?;
         }
         if let Some(link) = run {
+            if matches!(
+                kind,
+                EventKind::Ledger {
+                    record: LedgerEvent::ApprovalDecided { .. }
+                }
+            ) {
+                self.ledger.check_link(link, "decide_approval")?;
+            }
             self.ledger.observe(link, seq, kind)?;
         }
-        self.apply_kind(kind, actor, at_ms)?;
+        self.apply_kind_with_context(kind, actor, at_ms, run, seq)?;
         self.seq = seq;
         Ok(())
     }
 
     /// Applies an event that has already passed [`TenantState::check`].
     pub fn apply_kind(&mut self, kind: &EventKind, actor: &ActorId, at_ms: u64) -> Result<()> {
+        self.apply_kind_with_context(kind, actor, at_ms, None, self.seq.saturating_add(1))
+    }
+
+    fn apply_kind_with_context(
+        &mut self,
+        kind: &EventKind,
+        actor: &ActorId,
+        at_ms: u64,
+        run: Option<&RunLink>,
+        seq: u64,
+    ) -> Result<()> {
         match kind {
             EventKind::PartCreated { part, name } => {
                 self.parts.insert(
@@ -564,7 +583,7 @@ impl TenantState {
                 self.evidence_order.push(evidence.clone());
             }
             EventKind::Research { record } => self.research.apply(record, actor, at_ms)?,
-            EventKind::Ledger { record } => self.ledger.apply(record)?,
+            EventKind::Ledger { record } => self.ledger.apply(record, actor, run, seq)?,
             EventKind::MachineProfileDeclared { name, profile } => {
                 self.machine_profiles.insert(name.clone(), profile.clone());
             }

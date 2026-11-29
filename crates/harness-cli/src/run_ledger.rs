@@ -1,8 +1,9 @@
+use std::ffi::OsString;
 use std::path::PathBuf;
 
-use clap::{Args, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use harness_core::ledger::{LedgerCommand, Provenance, Run, RunFilter};
-use harness_core::{Command, Digest, Error, Hub, RunId, RunLink, StepId, TenantId};
+use harness_core::{Command, Context, Digest, Error, Hub, RunId, RunLink, StepId};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -42,12 +43,37 @@ pub(super) enum Action {
         #[arg(long)]
         reason: String,
     },
+    /// Record a decision on an exact proposed action and observed run sequence.
+    Approve {
+        run: String,
+        #[arg(long)]
+        action: String,
+        #[arg(long)]
+        seen: u64,
+        #[arg(long, value_parser = ["approve", "reject"])]
+        decision: String,
+        #[arg(long)]
+        reason: String,
+    },
+    /// Print the digest of a proposed hub command without executing it.
+    #[command(name = "action-digest")]
+    ProposedDigest {
+        #[arg(last = true, required = true, value_name = "COMMAND")]
+        args: Vec<OsString>,
+    },
     /// Finish a run and have the hub compute its receipt.
     Finish { run: String },
     /// Show the run's receipt, or its current state if open.
     Show { run: String },
     /// Find runs using exactly one filter.
     Find(Find),
+}
+
+#[derive(Parser)]
+#[command(name = "lsh")]
+struct ProposedAction {
+    #[command(subcommand)]
+    action: super::Action,
 }
 
 #[derive(Args)]
@@ -133,6 +159,22 @@ pub(super) fn request(action: Action) -> Result<Request, Error> {
             kind: word("deviation kind", &kind)?,
             reason,
         },
+        Action::Approve {
+            run,
+            action,
+            seen,
+            decision,
+            reason,
+        } => LedgerCommand::DecideApproval {
+            run: RunId::parse(&run)?,
+            action: Digest::parse(&action)?,
+            seen,
+            decision: word("approval decision", &decision)?,
+            reason,
+        },
+        Action::ProposedDigest { args } => {
+            return Ok(Request::Query(super::Query::Run(Query::ActionDigest(args))))
+        }
         Action::Finish { run } => LedgerCommand::FinishRun {
             run: RunId::parse(&run)?,
         },
@@ -177,6 +219,7 @@ pub(super) fn parse_link(text: &str) -> Result<RunLink, Error> {
 pub(super) enum Query {
     Show(RunId),
     Find(RunFilter),
+    ActionDigest(Vec<OsString>),
 }
 
 #[derive(Serialize)]
@@ -194,17 +237,19 @@ struct FoundRuns<'a> {
 }
 
 impl Query {
-    pub(super) fn execute(self, hub: &Hub, tenant: &TenantId) -> Result<Value, Error> {
-        let state = hub.state(tenant)?;
+    pub(super) fn execute(self, hub: &Hub, context: &Context) -> Result<Value, Error> {
         match self {
             Self::Show(id) => {
+                let state = hub.state(&context.tenant)?;
                 let run = state
                     .ledger
                     .runs
                     .get(&id)
                     .ok_or_else(|| Error::not_found("run", &id))?;
                 if let Some(receipt) = &run.receipt {
-                    Ok(serde_json::from_slice(&hub.artifact(tenant, receipt)?)?)
+                    Ok(serde_json::from_slice(
+                        &hub.artifact(&context.tenant, receipt)?,
+                    )?)
                 } else {
                     Ok(serde_json::to_value(OpenRun {
                         status: "open",
@@ -213,11 +258,29 @@ impl Query {
                     })?)
                 }
             }
-            Self::Find(filter) => Ok(serde_json::to_value(FoundRuns {
-                runs: state.ledger.find_runs(&filter).collect(),
-                provenance: matches!(filter, RunFilter::Model(_) | RunFilter::Tool(_))
-                    .then_some(Provenance::Reported),
-            })?),
+            Self::Find(filter) => {
+                let state = hub.state(&context.tenant)?;
+                Ok(serde_json::to_value(FoundRuns {
+                    runs: state.ledger.find_runs(&filter).collect(),
+                    provenance: matches!(filter, RunFilter::Model(_) | RunFilter::Tool(_))
+                        .then_some(Provenance::Reported),
+                })?)
+            }
+            Self::ActionDigest(args) => {
+                let proposed = ProposedAction::try_parse_from(
+                    std::iter::once(OsString::from("lsh")).chain(args),
+                )
+                .map_err(|error| Error::invalid("proposed command", error.to_string()))?;
+                let request =
+                    super::request(proposed.action, &context.actor).map_err(super::bad_input)?;
+                let Request::Command(command) = request else {
+                    return Err(Error::invalid(
+                        "proposed command",
+                        "expected a single hub command",
+                    ));
+                };
+                Ok(serde_json::json!({ "action": command.digest()? }))
+            }
         }
     }
 }

@@ -70,6 +70,89 @@ impl Lsh {
 }
 
 #[test]
+fn action_digest_and_approve_round_trip_without_executing_the_proposal() {
+    let lsh = Lsh::new();
+    let tenant = "acme";
+    let file = lsh.file("procedure.json", json!({
+        "name": "approval-demo",
+        "steps": [{ "id": "review", "title": "Review", "expects": ["decide_approval"], "required": true }]
+    }).to_string());
+    let registered = lsh.ok(tenant, &["run", "procedure", &file]);
+    let procedure = registered["metadata"]["procedure"].as_str().unwrap();
+    let env = lsh.file("env.json", "{}");
+    lsh.start(tenant, "demo", procedure, &env);
+    lsh.ok(tenant, &["run", "attempt", "demo", "review"]);
+    let before = lsh.ok(tenant, &["state"]);
+    let proposed = lsh.ok(
+        tenant,
+        &[
+            "run",
+            "action-digest",
+            "--",
+            "create-part",
+            "plate",
+            "Plate",
+        ],
+    );
+    let action = proposed["action"].as_str().unwrap();
+    let parsed = Digest::parse(action).unwrap();
+    assert_eq!(
+        parsed,
+        harness_core::Command::CreatePart {
+            part: harness_core::PartId::parse("plate").unwrap(),
+            name: "Plate".into(),
+        }
+        .digest()
+        .unwrap()
+    );
+    let (code, refusal) = lsh.run(
+        tenant,
+        &["run", "action-digest", "--", "run", "show", "demo"],
+    );
+    assert_eq!(code, 1);
+    assert_eq!(refusal["ok"], false);
+    assert_eq!(lsh.ok(tenant, &["state"]), before);
+    let open = lsh.ok(tenant, &["run", "show", "demo"]);
+    let seen = open["state"]["last_event_seq"]
+        .as_u64()
+        .unwrap()
+        .to_string();
+    let approved = lsh.ok(
+        tenant,
+        &[
+            "run",
+            "approve",
+            "demo",
+            "--action",
+            action,
+            "--seen",
+            &seen,
+            "--decision",
+            "approve",
+            "--reason",
+            "Reviewed",
+            "--link",
+            "demo/review/1",
+        ],
+    );
+    lsh.ok(
+        tenant,
+        &["run", "done", "demo", "review", "--outcome", "completed"],
+    );
+    lsh.ok(tenant, &["run", "finish", "demo"]);
+    let receipt = lsh.ok(tenant, &["run", "show", "demo"]);
+    assert_eq!(receipt["outcome"], "completed");
+    assert_eq!(
+        receipt["approvals"][0],
+        json!({
+            "seq": approved["metadata"]["event_seq"], "action": action, "actor": "mario",
+            "seen": seen.parse::<u64>().unwrap(), "decision": "approve", "reason": "Reviewed",
+            "link": { "run": "demo", "step": "review", "attempt": 1 }
+        })
+    );
+}
+
+#[test]
 fn a_linked_cli_workflow_has_an_open_view_and_a_stored_receipt() {
     let lsh = Lsh::new();
     let tenant = "acme";

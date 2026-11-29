@@ -8,7 +8,7 @@ use crate::canonical;
 use crate::error::{Error, Result};
 use crate::event::{EventKind, RunLink};
 use crate::hub::Command;
-use crate::ids::{Digest, ProcedureId, RunId, StepId};
+use crate::ids::{ActorId, Digest, ProcedureId, RunId, StepId};
 use crate::result::ToolResult;
 use crate::state::ArtifactInfo;
 
@@ -178,6 +178,16 @@ pub struct Attempt {
     pub finish: Option<AttemptFinish>,
 }
 
+impl Attempt {
+    fn is_observed_completion(&self) -> bool {
+        !self.linked_events.is_empty()
+            && self.finish.as_ref().is_some_and(|finish| {
+                finish.outcome == AttemptOutcome::Completed
+                    && finish.provenance == Provenance::Observed
+            })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeviationKind {
@@ -193,6 +203,25 @@ pub struct Deviation {
     pub reason: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalDecision {
+    Approve,
+    Reject,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Approval {
+    pub seq: u64,
+    pub action: Digest,
+    pub seen: u64,
+    pub decision: ApprovalDecision,
+    pub actor: ActorId,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<RunLink>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Run {
     pub environment: RunEnvironment,
@@ -202,6 +231,14 @@ pub struct Run {
     pub finished: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receipt: Option<Digest>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub last_event_seq: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub approvals: Vec<Approval>,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -220,6 +257,9 @@ pub enum RunIncompleteReason {
     NoObservedCompletion {
         step: StepId,
     },
+    NotApproved {
+        step: StepId,
+    },
     Skipped {
         step: StepId,
         deviation_index: usize,
@@ -233,6 +273,8 @@ struct RunReceipt<'a> {
     steps: &'a [ProcedureStep],
     attempts: &'a BTreeMap<StepId, Vec<Attempt>>,
     deviations: &'a [Deviation],
+    #[serde(skip_serializing_if = "<[Approval]>::is_empty")]
+    approvals: &'a [Approval],
     environment: &'a RunEnvironment,
     resumes: &'a Option<RunId>,
     outcome: RunOutcome,
@@ -270,7 +312,8 @@ impl Run {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "kind", content = "arguments", rename_all = "snake_case")]
 pub enum LedgerCommand {
     RegisterProcedure {
         content: ProcedureContent,
@@ -296,6 +339,13 @@ pub enum LedgerCommand {
         run: RunId,
         step: StepId,
         kind: DeviationKind,
+        reason: String,
+    },
+    DecideApproval {
+        run: RunId,
+        action: Digest,
+        seen: u64,
+        decision: ApprovalDecision,
         reason: String,
     },
     FinishRun {
@@ -330,15 +380,38 @@ pub enum LedgerEvent {
         run: RunId,
         deviation: Deviation,
     },
+    ApprovalDecided {
+        run: RunId,
+        action: Digest,
+        seen: u64,
+        decision: ApprovalDecision,
+        reason: String,
+    },
     RunFinished {
         run: RunId,
         outcome: RunOutcome,
         reasons: Vec<RunIncompleteReason>,
         receipt: Digest,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        approval_gated: bool,
     },
     ArtifactReferenced {
         artifact: Digest,
     },
+}
+
+impl LedgerEvent {
+    fn run_id(&self) -> Option<&RunId> {
+        match self {
+            Self::RunStarted { run, .. }
+            | Self::AttemptStarted { run, .. }
+            | Self::AttemptFinished { run, .. }
+            | Self::DeviationRecorded { run, .. }
+            | Self::ApprovalDecided { run, .. }
+            | Self::RunFinished { run, .. } => Some(run),
+            Self::ProcedureRegistered { .. } | Self::ArtifactReferenced { .. } => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -483,6 +556,27 @@ impl LedgerState {
         Ok(())
     }
 
+    pub(crate) fn check_action(&self, id: &RunId, command: &Command) -> Result<()> {
+        let run = self.open_run(id)?;
+        if run.approvals.is_empty() {
+            return Ok(());
+        }
+        let action = command.digest()?;
+        if run
+            .approvals
+            .iter()
+            .rev()
+            .find(|approval| approval.action == action)
+            .is_some_and(|approval| approval.decision == ApprovalDecision::Reject)
+        {
+            return Err(Error::invalid(
+                "run action",
+                format!("{action} was rejected"),
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn observe(&mut self, link: &RunLink, seq: u64, kind: &EventKind) -> Result<()> {
         let Some(run) = self.runs.get_mut(&link.run) else {
             // Step 1 could write links before any registered run existed.
@@ -504,10 +598,11 @@ impl LedgerState {
         {
             attempt.linked_artifacts.insert(seq, artifact.clone());
         }
+        run.last_event_seq = seq;
         Ok(())
     }
 
-    fn receipt<'a>(&'a self, id: &'a RunId) -> Result<RunReceipt<'a>> {
+    fn receipt<'a>(&'a self, id: &'a RunId, approval_gated: bool) -> Result<RunReceipt<'a>> {
         let run = self.open_run(id)?;
         for (step, attempts) in &run.attempts {
             if attempts.iter().any(|attempt| attempt.finish.is_none()) {
@@ -524,31 +619,57 @@ impl LedgerState {
             .ok_or_else(|| Error::not_found("procedure", procedure))?
             .steps;
         let mut reasons = Vec::new();
+        let latest: BTreeMap<_, _> = run
+            .approvals
+            .iter()
+            .map(|approval| (&approval.action, approval))
+            .collect();
         for step in steps.iter().filter(|step| step.required) {
-            let id = &step.id;
+            let step_id = &step.id;
             if let Some(deviation_index) = run
                 .deviations
                 .iter()
-                .position(|d| &d.step == id && d.kind == DeviationKind::Skipped)
+                .position(|d| &d.step == step_id && d.kind == DeviationKind::Skipped)
             {
                 reasons.push(RunIncompleteReason::Skipped {
-                    step: id.clone(),
+                    step: step.id.clone(),
                     deviation_index,
                 });
                 continue;
             }
-            let Some(attempts) = run.attempts.get(id) else {
-                reasons.push(RunIncompleteReason::Missing { step: id.clone() });
+            if approval_gated && step.expects.iter().any(|kind| kind == "decide_approval") {
+                let approved =
+                    latest.values().any(|approval| {
+                        approval.decision == ApprovalDecision::Approve
+                            && approval.link.as_ref().is_some_and(|link| {
+                                link.run == *id
+                                    && link.step == step.id
+                                    && run.attempts.get(&step.id).into_iter().flatten().any(
+                                        |attempt| {
+                                            attempt.number == link.attempt
+                                                && attempt.is_observed_completion()
+                                                && attempt.linked_events.contains(&approval.seq)
+                                        },
+                                    )
+                            })
+                    });
+                if !approved {
+                    reasons.push(RunIncompleteReason::NotApproved {
+                        step: step.id.clone(),
+                    });
+                }
+                continue;
+            }
+            let Some(attempts) = run.attempts.get(step_id) else {
+                reasons.push(RunIncompleteReason::Missing {
+                    step: step.id.clone(),
+                });
                 continue;
             };
-            if !attempts.iter().any(|attempt| {
-                !attempt.linked_events.is_empty()
-                    && attempt.finish.as_ref().is_some_and(|finish| {
-                        finish.outcome == AttemptOutcome::Completed
-                            && finish.provenance == Provenance::Observed
-                    })
-            }) {
-                reasons.push(RunIncompleteReason::NoObservedCompletion { step: id.clone() });
+            if !attempts.iter().any(Attempt::is_observed_completion) {
+                reasons.push(RunIncompleteReason::NoObservedCompletion {
+                    step: step.id.clone(),
+                });
             }
         }
         let outcome = if reasons.is_empty() {
@@ -562,6 +683,7 @@ impl LedgerState {
             steps,
             attempts: &run.attempts,
             deviations: &run.deviations,
+            approvals: &run.approvals,
             environment: &run.environment,
             resumes: &run.resumes,
             outcome,
@@ -661,8 +783,30 @@ impl LedgerState {
                     result,
                 )
             }
+            LedgerCommand::DecideApproval {
+                run,
+                action,
+                seen,
+                decision,
+                reason,
+            } => {
+                let result =
+                    ToolResult::success(format!("Recorded the decision on {action} in run {run}."))
+                        .meta("action", action.as_str())
+                        .meta("run", run.as_str());
+                (
+                    LedgerEvent::ApprovalDecided {
+                        run,
+                        action,
+                        seen,
+                        decision,
+                        reason,
+                    },
+                    result,
+                )
+            }
             LedgerCommand::FinishRun { run } => {
-                let summary = self.receipt(&run)?;
+                let summary = self.receipt(&run, true)?;
                 let bytes = canonical::to_bytes(&summary)?;
                 let receipt = Digest::of(&bytes);
                 let outcome = summary.outcome;
@@ -681,6 +825,7 @@ impl LedgerState {
                         outcome,
                         reasons,
                         receipt,
+                        approval_gated: true,
                     },
                     result,
                     receipt: Some(bytes),
@@ -801,15 +946,38 @@ impl LedgerState {
                 }
                 check_reason(&deviation.reason)?;
             }
+            LedgerEvent::ApprovalDecided {
+                run, seen, reason, ..
+            } => {
+                let last = self.open_run(run)?.last_event_seq;
+                if *seen < last {
+                    return Err(Error::invalid(
+                        "approval",
+                        format!("stale: saw {seen}, run is at {last}"),
+                    ));
+                }
+                if *seen > last {
+                    return Err(Error::invalid(
+                        "approval",
+                        format!("seen sequence {seen} is ahead of run at {last}"),
+                    ));
+                }
+                if reason.trim().is_empty() {
+                    return Err(Error::invalid("approval", "the reason is empty"));
+                }
+                check_reason(reason)?;
+            }
             LedgerEvent::RunFinished {
                 run,
                 outcome,
                 reasons,
                 receipt,
+                approval_gated,
             } => {
-                let summary = self.receipt(run)?;
+                let summary = self.receipt(run, *approval_gated)?;
                 if summary.outcome != *outcome
                     || summary.reasons != *reasons
+                    || (!approval_gated && !summary.approvals.is_empty())
                     || canonical::digest(&summary)? != *receipt
                 {
                     return Err(Error::invalid(
@@ -830,7 +998,13 @@ impl LedgerState {
         Ok(())
     }
 
-    pub(crate) fn apply(&mut self, record: &LedgerEvent) -> Result<()> {
+    pub(crate) fn apply(
+        &mut self,
+        record: &LedgerEvent,
+        actor: &ActorId,
+        link: Option<&RunLink>,
+        seq: u64,
+    ) -> Result<()> {
         match record {
             LedgerEvent::ProcedureRegistered { procedure, content } => {
                 self.procedures.insert(procedure.clone(), content.clone());
@@ -849,6 +1023,8 @@ impl LedgerState {
                         deviations: Vec::new(),
                         finished: false,
                         receipt: None,
+                        last_event_seq: 0,
+                        approvals: Vec::new(),
                     },
                 );
             }
@@ -872,12 +1048,34 @@ impl LedgerState {
             LedgerEvent::DeviationRecorded { run, deviation } => {
                 self.open_run_mut(run)?.deviations.push(deviation.clone());
             }
+            LedgerEvent::ApprovalDecided {
+                run,
+                action,
+                seen,
+                decision,
+                reason,
+            } => {
+                self.open_run_mut(run)?.approvals.push(Approval {
+                    seq,
+                    action: action.clone(),
+                    seen: *seen,
+                    decision: *decision,
+                    actor: actor.clone(),
+                    reason: reason.clone(),
+                    link: link.cloned(),
+                });
+            }
             LedgerEvent::RunFinished { run, receipt, .. } => {
                 let run = self.open_run_mut(run)?;
                 run.finished = true;
                 run.receipt = Some(receipt.clone());
             }
             LedgerEvent::ArtifactReferenced { .. } => {}
+        }
+        if let Some(id) = record.run_id() {
+            if let Some(run) = self.runs.get_mut(id) {
+                run.last_event_seq = seq;
+            }
         }
         Ok(())
     }

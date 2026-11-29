@@ -85,12 +85,14 @@ impl StockRun {
 }
 
 /// A computed trial prepared by this module, not a caller-provided result.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct StockTrial {
     pub(super) experiment: ExperimentId,
     pub(super) arm: String,
     pub(super) measurements: BTreeMap<String, Number>,
+    #[serde(skip)]
     pub(crate) evidence: Digest,
+    #[serde(serialize_with = "canonical::serialize_bytes_digest")]
     pub(crate) evidence_bytes: Vec<u8>,
     pub(super) run: StockRun,
 }
