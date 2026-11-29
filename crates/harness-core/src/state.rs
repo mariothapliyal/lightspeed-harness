@@ -8,6 +8,7 @@ use crate::error::{Error, Result};
 use crate::event::{Event, EventKind};
 use crate::evidence::EvidenceContent;
 use crate::ids::{ActorId, Digest, PartId};
+use crate::ledger::LedgerState;
 use crate::requirement::{QuestionContent, RequirementContent};
 use crate::research::ResearchState;
 use crate::revision::RevisionContent;
@@ -76,6 +77,8 @@ pub struct TenantState {
     /// Experiments and promoted practices of the R&D harness.
     #[serde(default)]
     pub research: ResearchState,
+    #[serde(default, skip_serializing_if = "LedgerState::is_empty")]
+    pub ledger: LedgerState,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub machine_profiles: BTreeMap<String, Digest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -136,6 +139,7 @@ impl TenantState {
             | EventKind::QuestionRaised { .. }
             | EventKind::QuestionAnswered { .. }
             | EventKind::EvidenceRecorded { .. }
+            | EventKind::Ledger { .. }
             | EventKind::PriceBookDeclared { .. } => {}
             EventKind::Research { record } => ResearchState::check_limits(record)?,
         }
@@ -285,6 +289,7 @@ impl TenantState {
                 }
             }
             EventKind::Research { record } => self.research.check(record, &self.artifacts)?,
+            EventKind::Ledger { record } => self.ledger.check(record)?,
             EventKind::MachineProfileDeclared { name, profile } => {
                 if name.trim().is_empty() || self.machine_profiles.get(name) == Some(profile) {
                     return Err(Error::invalid(
@@ -530,6 +535,7 @@ impl TenantState {
                 self.evidence_order.push(evidence.clone());
             }
             EventKind::Research { record } => self.research.apply(record, actor, at_ms)?,
+            EventKind::Ledger { record } => self.ledger.apply(record),
             EventKind::MachineProfileDeclared { name, profile } => {
                 self.machine_profiles.insert(name.clone(), profile.clone());
             }
