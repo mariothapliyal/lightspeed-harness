@@ -222,6 +222,23 @@ fn joint_linear_axes_share_speed_and_acceleration_constraints() {
 }
 
 #[test]
+fn exact_maximum_axis_rate_passes_but_one_ulp_over_blocks() {
+    let machine = Machine::new(declared_profile()).unwrap();
+    let tool = tool();
+    let stock = remote_grid();
+    let setup = setup(&machine, &tool, &stock);
+    let start = joint(0.0, 0.0);
+    let mut end = start.clone();
+    end.linear_mm[1] = 10.0;
+    let report = run(&setup, &stock, &start, &end, 1.0, MoveKind::Traverse);
+    assert!(report.next_stock.is_some(), "{report:?}");
+    end.linear_mm[1] = end.linear_mm[1].next_up();
+    let report = run(&setup, &stock, &start, &end, 1.0, MoveKind::Traverse);
+    assert!(matches!(report.limits.as_slice(), [LimitFinding::Rate { axis, .. }] if axis == "Y"));
+    assert!(report.next_stock.is_none());
+}
+
+#[test]
 fn continuous_rotary_uses_unwrapped_delta_and_checks_declared_workpiece_load() {
     let mut profile = declared_profile();
     profile.rotary[0].kind = RotaryKind::Continuous;

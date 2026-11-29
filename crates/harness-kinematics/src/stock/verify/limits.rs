@@ -1,5 +1,6 @@
 use super::{Evidence, JointMove, VerificationSetup};
 use crate::stock::interval::Interval as I;
+use crate::stock::volume::{units, width};
 use crate::{RotaryKind, Travel, WorkpieceError, WorkpieceViolation};
 
 #[derive(Debug, PartialEq)]
@@ -75,11 +76,17 @@ impl Axis<'_> {
             });
             return;
         };
-        let distance = I::sum_points(self.from.max(self.to), -self.from.min(self.to));
+        let (low, high) = (self.from.min(self.to), self.from.max(self.to));
+        let distance = I::sum_points(high, -low);
         let duration = I::point(duration_s);
         let rate = I::point(rate);
         let speed = rate / I::point(60.0);
-        if let Some(evidence) = exceeds(distance * I::point(60.0), rate * duration) {
+        let rate_finding =
+            exceeds(distance * I::point(60.0), rate * duration).filter(|&evidence| {
+                evidence != Evidence::Possible
+                    || width(low, high) * units(60.0) != units(rate.lo) * units(duration_s)
+            });
+        if let Some(evidence) = rate_finding {
             findings.push(LimitFinding::Rate {
                 axis: self.name.to_owned(),
                 evidence,
