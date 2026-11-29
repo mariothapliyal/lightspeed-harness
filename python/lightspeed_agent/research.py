@@ -127,13 +127,16 @@ class ExperimentRunner:
         specification. Returns None when it was picked up."""
         found = self.hub.experiment(self.experiment)
         if found is None:
-            return self.hub.open_experiment(self.experiment, self.spec).require()
+            return self._open_new()
         if found["spec"] != self.spec:
             raise RunnerError(
                 f"experiment {self.experiment} already exists with a different "
                 "specification; a pass rule cannot be changed, so open a new experiment"
             )
         return None
+
+    def _open_new(self) -> ToolResult:
+        return self.hub.open_experiment(self.experiment, self.spec).require()
 
     def store_evidence(self, evidence: Evidence) -> str:
         """Stores one evidence file and returns its digest, checked against our own hash."""
@@ -186,6 +189,9 @@ class ExperimentRunner:
         found = self._found()
         if found["conclusion"] is not None:
             return found["conclusion"]
+        return self._conclude_new()
+
+    def _conclude_new(self) -> Mapping[str, Any]:
         return self.hub.conclude_experiment(self.experiment).require().metadata["conclusion"]
 
     def promote(self, practice: str, statement: str, arm: str | None = None) -> ToolResult:
@@ -273,7 +279,7 @@ class ExperimentRunner:
                     truth=criterion["evidence"],
                     attempt=progress[arm].attempts + 1,
                 )
-                recorded.append(self.record(arm, source(request), attempt=request.attempt))
+                recorded.append(self._run_trial(source, request))
 
         short = [
             arm
@@ -292,9 +298,11 @@ class ExperimentRunner:
             )
         return RunReport(self.experiment, tuple(recorded), self.conclude())
 
+    def _run_trial(self, source: TrialSource, request: TrialRequest) -> ToolResult:
+        return self.record(request.arm, source(request), attempt=request.attempt)
+
     def _found(self) -> dict[str, Any]:
         found = self.hub.experiment(self.experiment)
         if found is None:
             raise RunnerError(f"experiment {self.experiment} is not open")
         return found
-

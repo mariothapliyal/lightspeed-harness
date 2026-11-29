@@ -20,6 +20,8 @@ pub(super) enum Action {
         procedure: String,
         #[arg(long)]
         env: PathBuf,
+        #[arg(long)]
+        resumes: Option<String>,
     },
     /// Open the next attempt for a step.
     Attempt { run: String, step: String },
@@ -125,11 +127,12 @@ pub(super) fn request(action: Action) -> Result<Request, Error> {
             run,
             procedure,
             env,
+            resumes,
         } => LedgerCommand::StartRun {
             run: RunId::parse(&run)?,
             procedure: Digest::parse(&procedure)?,
             environment: serde_json::from_slice(&read_bounded(&env, MAX_SPEC_BYTES)?)?,
-            resumes: None,
+            resumes: resumes.as_deref().map(RunId::parse).transpose()?,
         },
         Action::Attempt { run, step } => LedgerCommand::StartAttempt {
             run: RunId::parse(&run)?,

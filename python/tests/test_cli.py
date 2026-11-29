@@ -64,6 +64,87 @@ class Cli(HubCase):
         self.assertEqual(list(self.hub.practices()), ["adaptive-pockets"])
         self.assertEqual(len(self.hub.verify()["artifacts"]), 6)
 
+    def test_a_ledger_plan_links_each_trial_once_and_refuses_to_reuse_the_run(self):
+        times = {"offset": [100, 101, 99], "adaptive": [80, 81, 79]}
+        code, out = self.run_plan(times, run={"id": "first"})
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["trials_recorded"], [1, 2, 3, 4, 5, 6])
+        self.assertEqual(out["promoted"]["practice"], "adaptive-pockets")
+        self.assertEqual(out["run"]["outcome"], "completed")
+        state = self.hub.verify()
+        receipt = self.hub.show_run("first")
+        self.assertEqual(state["ledger"]["runs"]["first"]["receipt"], out["run"]["receipt"])
+        self.assertEqual(receipt["reasons"], [])
+        attempts = receipt["attempts"]
+        self.assertEqual(set(attempts), {"store-spec", "open", "trial", "conclude", "promote"})
+        self.assertEqual(len(attempts["trial"]), 6)
+        self.assertTrue(all(len(a["linked_events"]) == 2 for a in attempts["trial"]))
+        trials = self.hub.experiment("e1")["trials"]
+        evidence = {digest for trial in trials for digest in trial["evidence"]}
+        self.assertEqual(len(trials), 6)
+        self.assertEqual(len(evidence), 6)
+        spec_digest = receipt["environment"]["inputs"]["spec"]
+        self.assertEqual(list(attempts["store-spec"][0]["linked_artifacts"].values()), [spec_digest])
+        self.assertEqual(set(state["artifacts"]), evidence | {spec_digest, out["run"]["receipt"]})
+        for digest in evidence:
+            found = self.hub._query(["run", "find", "--artifact", digest])
+            self.assertEqual(found["runs"], ["first"])
+
+        code, out = self.run_plan(times, run={"id": "first"}, spec=spec(min_trials=1))
+        self.assertEqual(code, 1)
+        self.assertIn("use a new run id with resumes=first", out["error"])
+        self.assertEqual(self.hub.verify(), state)
+
+    def test_a_seeded_failed_trial_is_recorded_once_and_leaves_an_incomplete_receipt(self):
+        command = [
+            sys.executable,
+            "-c",
+            'print(\'{"truth":"simulated","failed":"tool broke"}\')',
+        ]
+        code, out = self.run_plan(
+            {}, run={"id": "failed"}, trial_command=command, max_attempts_per_arm=1,
+        )
+        self.assertEqual(code, 1, out)
+        self.assertEqual(out["run"]["outcome"], "incomplete")
+        receipt = self.hub.show_run("failed")
+        self.assertIn({"kind": "no_observed_completion", "step": "trial"}, receipt["reasons"])
+        attempts = receipt["attempts"]["trial"]
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(attempts[0]["finish"]["outcome"], "failed")
+        self.assertEqual(attempts[0]["finish"]["reason"], "tool broke")
+        self.assertEqual(len(self.hub.experiment("e1")["trials"]), 2)
+
+    def test_a_raising_trial_source_still_closes_the_attempt_and_run(self):
+        code, out = self.run_plan(
+            {}, run={"id": "broken"}, trial_command=[sys.executable, "-c", "raise SystemExit(2)"],
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("trial command exited 2", out["error"])
+        self.assertEqual(out["run"]["outcome"], "incomplete")
+        attempt, = self.hub.show_run("broken")["attempts"]["trial"]
+        self.assertEqual(attempt["finish"]["outcome"], "failed")
+        self.assertEqual(attempt["linked_events"], [])
+        self.assertEqual(self.hub.experiment("e1")["trials"], [])
+
+    def test_a_new_run_picks_up_an_open_experiment_without_claiming_it_opened_it(self):
+        times = {"offset": [100, 101, 99], "adaptive": [80, 81, 79]}
+        code, first = self.run_plan(times, run={"id": "first"}, max_attempts_per_arm=1)
+        self.assertEqual(code, 1, first)
+        self.assertEqual(first["run"]["outcome"], "incomplete")
+        code, out = self.run_plan(times, run={"id": "second", "resumes": "first"})
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["trials_recorded"], [3, 4, 5, 6])
+        self.assertEqual(out["run"]["outcome"], "incomplete")
+        receipt = self.hub.show_run("second")
+        self.assertEqual(receipt["resumes"], "first")
+        self.assertNotIn("open", receipt["attempts"])
+        self.assertEqual(receipt["reasons"], [{"kind": "skipped", "step": "open", "deviation_index": 0}])
+        self.assertEqual(receipt["deviations"], [{
+            "kind": "skipped", "step": "open",
+            "reason": "experiment already open; picked up without a new open event",
+        }])
+        self.assertEqual(len(self.hub.verify()["ledger"]["procedures"]), 1)
+
     def test_a_result_that_is_not_supported_is_not_promoted_and_exits_1(self):
         code, out = self.run_plan({"offset": [100, 101, 99], "adaptive": [99, 100, 98]})
         self.assertEqual(code, 1)

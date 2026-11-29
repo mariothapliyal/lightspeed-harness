@@ -12,6 +12,7 @@ import math
 import os
 import subprocess
 import tempfile
+from copy import copy
 from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
@@ -107,6 +108,12 @@ class Hub:
         self.actor = actor
         self.lsh = str(lsh) if lsh is not None else find_lsh()
         self.timeout_s = timeout_s
+        self._link: str | None = None
+
+    def linked(self, run: str, step: str, attempt: int) -> "Hub":
+        linked = copy(self)
+        linked._link = f"{run}/{step}/{attempt}"
+        return linked
 
     def _ask(self, args: Sequence[str]) -> Any:
         argv = [
@@ -114,6 +121,7 @@ class Hub:
             f"--root={self.root}",
             f"--tenant={self.tenant}",
             f"--actor={self.actor}",
+            *([f"--link={self._link}"] if self._link is not None else []),
             *args,
         ]
         try:
@@ -169,6 +177,46 @@ class Hub:
         return answer
 
     # Commands. Each returns the hub's result; a refusal has ok == False.
+
+    def register_procedure(self, content: Mapping[str, Any]) -> ToolResult:
+        with tempfile.TemporaryDirectory(prefix="lsh-procedure-", dir=self.scratch()) as folder:
+            path = Path(folder) / "procedure.json"
+            path.write_text(json.dumps(content, allow_nan=False), encoding="utf-8")
+            return self._command(["run", "procedure", str(path)])
+
+    def start_run(
+        self, run: str, procedure: str, environment: Mapping[str, Any], *, resumes: str | None = None
+    ) -> ToolResult:
+        with tempfile.TemporaryDirectory(prefix="lsh-env-", dir=self.scratch()) as folder:
+            path = Path(folder) / "environment.json"
+            path.write_text(json.dumps(environment, allow_nan=False), encoding="utf-8")
+            args = ["run", "start", f"--procedure={procedure}", f"--env={path}"]
+            if resumes is not None:
+                args.append(f"--resumes={resumes}")
+            return self._command([*args, "--", run])
+
+    def start_attempt(self, run: str, step: str) -> ToolResult:
+        return self._command(["run", "attempt", "--", run, step])
+
+    def finish_attempt(
+        self, run: str, step: str, outcome: str, *, reason: str | None = None,
+        result: str | None = None,
+    ) -> ToolResult:
+        args = ["run", "done", f"--outcome={outcome}"]
+        if reason is not None:
+            args.append(f"--reason={reason}")
+        if result is not None:
+            args.append(f"--result={result}")
+        return self._command([*args, "--", run, step])
+
+    def skip_step(self, run: str, step: str, reason: str) -> ToolResult:
+        return self._command(["run", "deviate", "--kind=skipped", f"--reason={reason}", "--", run, step])
+
+    def finish_run(self, run: str) -> ToolResult:
+        return self._command(["run", "finish", "--", run])
+
+    def show_run(self, run: str) -> dict[str, Any]:
+        return self._query(["run", "show", "--", run])
 
     def add_artifact(self, file: str | os.PathLike[str], media_type: str) -> ToolResult:
         return self._command(["add-artifact", f"--media-type={media_type}", "--", str(file)])

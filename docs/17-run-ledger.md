@@ -1,14 +1,14 @@
 ---
 title: "Harness: run ledger (spec and plan)"
-status: Steps 1–6 built; steps 7–8 planned
-last_updated_utc: "2026-11-29T09:59:49Z"
+status: Steps 1–7 built; step 8 planned
+last_updated_utc: "2026-11-29T10:23:13Z"
 ---
 
 # Run ledger: spec and plan
 
 The run ledger records what an agent or person actually did in one run of a workflow: the procedure it followed, each step and each retry, the hub commands that ran, the artifacts that came out and the approvals given. It adds the as-run record that sits beside the plan, the way an as-built BOM sits beside an engineering BOM.
 
-**Status: steps 1–6 are built; steps 7–8 are planned.** The hub can register versioned procedures, start and finish runs, record attempts, deviations and approval decisions, validate command links, and store receipts. The `lsh run` commands expose these operations, receipts and reverse lookups. Each [decision below](#decisions-for-mario) has a default that holds until Mario says otherwise.
+**Status: steps 1–7 are built; step 8 is planned.** The hub can register versioned procedures, start and finish runs, record attempts, deviations and approval decisions, validate command links, and store receipts. The `lsh run` commands expose these operations, receipts and reverse lookups. The R&D runner can opt in from a plan file. Each [decision below](#decisions-for-mario) has a default that holds until Mario says otherwise.
 
 ## Where the idea comes from
 
@@ -140,7 +140,7 @@ The typed Rust hub and `lsh run` implement the commands below. The CLI reads pro
 | Command | `lsh` form | Refused when |
 |---|---|---|
 | `register_procedure` | `lsh run procedure <file.json>` | Duplicate step ids, no steps, more than 64 steps, unknown command kind, parent not found in this tenant, identical content already registered |
-| `start_run` | `lsh run start <run> --procedure <digest> --env <file.json>` | Run id taken, procedure or named resume parent unknown in this tenant, an input digest not stored, or environment violates the limits below |
+| `start_run` | `lsh run start <run> --procedure <digest> --env <file.json> [--resumes <run>]` | Run id taken, procedure or named resume parent unknown in this tenant, an input digest not stored, or environment violates the limits below |
 | `start_attempt` | `lsh run attempt <run> <step>` | Run finished, step not in procedure and no `added` deviation, another attempt of that step still open, or the step has reached its attempt limit |
 | `finish_attempt` | `lsh run done <run> <step> --outcome completed\|failed\|refused [--reason <text>] [--result <digest>]` | No open attempt; `completed` with no observed linked event |
 | `record_deviation` | `lsh run deviate <run> <step> --kind added\|skipped\|changed --reason <text>` | Run finished, empty reason |
@@ -201,7 +201,7 @@ Procedure `run-experiment`, version 1:
 | `open` | `research.open_experiment` | Yes |
 | `trial` | `add_artifact`, `research.record_trial` (repeats) | Yes |
 | `conclude` | `research.conclude_experiment` | Yes |
-| `approve-promotion` | `decide_approval` on the promote command | Only if promoting |
+| `approve-promotion` | `decide_approval` on the promote command | No in v1; conditional requirement not modelled |
 | `promote` | `research.promote_practice` | No |
 
 This reuses the R&D records end to end:
@@ -209,11 +209,11 @@ This reuses the R&D records end to end:
 | Run piece | Existing record it reuses |
 |---|---|
 | Run inputs | The experiment spec, stored as an artifact |
-| `trial` attempt | One call of the trial source by #14's `ExperimentRunner`; its attempt counter per arm maps to ledger attempts |
+| `trial` attempt | One call of the trial source by `ExperimentRunner`; the ledger counts these across all arms without changing the experiment's per-arm counters |
 | Attempt evidence | The `add_artifact` events for the trial's evidence files and the `record_trial` event, linked; the runner already checks the hub's digest against its own SHA-256 |
 | Run outcome evidence | The hub's conclusion from `conclude_experiment` |
 
-The runner in #14 gains one change: when given a run, it calls `start_attempt` and `finish_attempt` around each trial and passes the run link to `lsh`. It computes nothing new. Dogfooding uses the runner's plan-file command on internal experiments. The alternative first workflow is assembling a release-evidence packet, which the research note recommends; it has to wait for the release gate of phase 4.
+The plan's optional `"run": {"id": "run-1"}` enables the ledger. The runner stores the spec as an input and links its re-upload, then links the open, trial, conclude and promotion commands to their attempts. It does not recompute experiment results. It closes the run even when a trial raises and reports the ledger outcome and receipt digest separately from the experiment result. A finished run ID cannot be reused; supply a new ID and optionally set `"resumes": "run-1"` in the run object. Picking up an existing experiment records a skipped `open` deviation rather than claiming a new open event, so that receipt is incomplete. Plans without a run behave as before. Dogfooding uses the plan-file command on internal experiments; the release-evidence alternative waits for the phase 4 release gate.
 
 ## Measures
 
@@ -243,10 +243,10 @@ Each step lands as its own pull request, ends in a proof, and comes with tests t
 | 4 | Built: `finish_run` and the receipt | A run missing a required step is `incomplete` with the step named; a reported-only step is not counted; the receipt artifact's digest is stable on replay |
 | 5 | Built: reverse lookups and `lsh run` | Every `find` form returns exactly the runs seeded for it, and none from another tenant |
 | 6 | Built: `decide_approval` and staleness | An approval seen before a later event is refused as stale; a rejected action cannot be linked |
-| 7 | After #14 merges: `run-experiment` procedure; #14's runner opens a run and wraps each trial in an attempt | The runner's tests re-run inside a run give a `completed` receipt; a seeded failed trial gives an `incomplete` one naming the failed step; no trial or evidence is recorded twice |
+| 7 | Built: `run-experiment` procedure and opt-in ledger recording in the R&D runner | A fresh successful experiment gives a `completed` receipt; a seeded failed trial gives an `incomplete` receipt naming the failed step; no trial or evidence is recorded twice |
 | 8 | The `ledger-value` experiment | The four measures recorded as trials, concluded by the hub against the criterion Mario sets |
 
-Steps 1 to 6 change only `harness-core` and `harness-cli`; step 7 changes only `python/lightspeed_agent`. Step 1 changes `Context`, so every caller that builds a `Context` gains `run: None`; that is mechanical and is the only breaking change.
+Steps 1 to 6 change `harness-core` and `harness-cli`; step 7 connects `python/lightspeed_agent` and exposes `lsh run start --resumes`. Step 1 changes `Context`, so every caller that builds a `Context` gains `run: None`; that is mechanical and is the only breaking change.
 
 ## Decisions for Mario
 
@@ -265,11 +265,12 @@ Steps 1 to 6 change only `harness-core` and `harness-cli`; step 7 changes only `
 |---|---|
 | A two-event log written at `78d4808` replays with the same digests, and an unlinked rewrite produces the same bytes | |
 | Both events from one intake command carry the same link; each link affects its event's digest and the resulting chain verifies | |
-| The three IDs and run links round-trip through JSON and malformed IDs are rejected | End-to-end R&D runner integration and whether the four measures improve |
-| The R&D procedure and a child version register and replay with stable content digests and the parent link intact; invalid registrations (including a parent in another tenant) leave the log unchanged | Executing the registered R&D workflow |
+| The three IDs and run links round-trip through JSON and malformed IDs are rejected | Whether the four measures improve |
+| The R&D procedure and a child version register and replay with stable content digests and the parent link intact; invalid registrations (including a parent in another tenant) leave the log unchanged | |
 | Unknown steps, closed attempts and unexpected command kinds are refused without an event; retries get fresh numbers, and a deviation permits an extra step. Replay retains each attempt's observed event positions; completion requires at least one | Recording the binary's git commit, validating skill digests against a skill registry, and detecting credentials outside the environment deny-list |
 | Finishing stores a receipt and closes the run; open attempts block finish, and later attempts, deviations and linked commands are refused. Missing, skipped and reported-only required steps give an incomplete receipt; replay checks the digest | |
-| An explicit linked re-upload produces observed evidence and appears in the receipt; an unlinked re-upload still writes no event | Reuse of evidence by the R&D runner |
+| An explicit linked re-upload produces observed evidence and appears in the receipt; an unlinked re-upload still writes no event | |
 | Every CLI `find` form returns exact, tenant-scoped matches. A linked CLI upload flows through to the stored receipt shown by `lsh run show`; invalid environments and unknown procedures write nothing | |
 | Stale decisions and rejected linked actions write nothing. Current linked approvals can satisfy a required step; rejection or no linked approval cannot. CLI approvals appear in receipts, and earlier approval-free receipts replay with their original digest | Identity and permission enforcement for approvers |
+| Runner tests against the real hub prove complete and incomplete receipts, skipped open on pickup, one record per trial and evidence file, evidence reverse lookup, and refusal before writes when a finished run ID is reused | Conditional approval before promotion, internal dogfood measurements, and concurrent plans sharing a run ID |
 | | Any behaviour of Boltline beyond its public pages |

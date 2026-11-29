@@ -27,8 +27,9 @@ from typing import Any, Sequence
 
 from .hub import Hub, HubError, Refused
 from .research import Evidence, ExperimentRunner, RunnerError, TrialOutput, TrialRequest
+from .run_ledger import LedgerRunner
 
-PLAN_KEYS = {"experiment", "spec", "trial_command", "max_attempts_per_arm", "promote"}
+PLAN_KEYS = {"experiment", "spec", "trial_command", "max_attempts_per_arm", "promote", "run"}
 TRIAL_KEYS = {"truth", "measurements", "evidence", "failed", "note"}
 
 
@@ -118,7 +119,21 @@ def run_plan(hub: Hub, plan: Any, timeout_s: float = 3600.0) -> tuple[dict[str, 
     ):
         raise RunnerError("promote holds practice, statement and optionally arm, each as text")
 
-    runner = ExperimentRunner(hub, plan["experiment"], plan["spec"])
+    if "run" in plan:
+        runner = LedgerRunner(hub, plan["experiment"], plan["spec"], plan["run"])
+        with runner.recording():
+            out, done = _execute_plan(hub, plan, timeout_s, runner)
+        out["run"] = runner.receipt
+        return out, done
+    return _execute_plan(
+        hub, plan, timeout_s, ExperimentRunner(hub, plan["experiment"], plan["spec"])
+    )
+
+
+def _execute_plan(
+    hub: Hub, plan: dict[str, Any], timeout_s: float, runner: ExperimentRunner
+) -> tuple[dict[str, Any], bool]:
+    command, wanted = plan["trial_command"], plan.get("promote")
     with tempfile.TemporaryDirectory(prefix="lsh-run-", dir=hub.scratch()) as work:
         report = runner.run(
             command_source(command, Path(work), timeout_s),
@@ -177,6 +192,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         out, done = run_plan(hub, plan, args.trial_timeout_s)
     except (OSError, ValueError, HubError, RunnerError, Refused) as error:
         out, done = {"error": f"{type(error).__name__}: {error}"}, False
+        receipt = getattr(error, "run_receipt", None)
+        if receipt is not None:
+            out["run"] = receipt
     print(json.dumps(out, indent=2, sort_keys=True))
     return 0 if done else 1
 
