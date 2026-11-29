@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use harness_kinematics::{
-    stock::Stock,
+    stock::{Stock, TargetRefinement},
     verify::{
         Body, BodyFrame, CuttingLimits, Evidence, JointMove, LimitFinding, MotionMode, MoveKind,
         MoveReport, Obstacle, TargetDifference, ToolMember, VerificationError, VerificationScope,
@@ -155,7 +155,7 @@ fn clear_joint_linear_move_passes_and_declared_travel_and_motion_limits_block() 
     let mut end = joint(20.0, 35.0);
     end.linear_mm[0] = 48.0;
     let report = run(&setup, &stock, &start, &end, 10.0, MoveKind::Traverse);
-    assert_eq!(report.scope, VerificationScope::CrashCheckOnly);
+    assert_eq!(report.scope, VerificationScope::UnrefinedGrid);
     assert!(
         report.limits.is_empty() && report.contacts.is_empty(),
         "{report:?}"
@@ -884,4 +884,148 @@ fn target_on_a_shared_grid_reports_leftover_and_bad_declarations_refuse() {
         setup.verify_move(movement, &blank),
         Err(VerificationError::Body(_))
     ));
+}
+
+#[test]
+fn refined_grid_distinguishes_a_tenth_of_clearance_from_a_tenth_of_gouge() {
+    let mut profile = declared_profile();
+    profile.spindle_nose_mm = Vec3(0.0, 0.0, 30.0);
+    profile.linear[2].max_rate = Some(600.0);
+    let machine = Machine::new(profile).unwrap();
+    let segment = |start, end, radius| ToolSegment {
+        profile: [start, end]
+            .map(|z_mm| ProfilePoint {
+                z_mm,
+                radius_mm: radius,
+            })
+            .to_vec(),
+    };
+    let tool = ToolAssembly::new(
+        15.0,
+        Cutter {
+            segment: segment(0.0, 8.0, 3.0),
+            cutting_length_mm: 8.0,
+        },
+        segment(8.0, 12.0, 3.0),
+        segment(12.0, 15.0, 5.0),
+        segment(15.0, 18.0, 6.0),
+    )
+    .unwrap();
+    let bounds = [Vec3(-30.0, -20.0, 0.0), Vec3(30.0, 20.0, 20.0)];
+    let protected = [bounds[0], Vec3(30.0, 20.0, 14.7)];
+    let divisions = [24, 16, 8];
+    let coarse = Stock::new(bounds[0], bounds[1], divisions).unwrap();
+    let coarse_target = coarse.box_on_grid(protected, protected).unwrap();
+    let (fine, fine_target) = Stock::box_with_refined_target(
+        bounds,
+        bounds,
+        divisions,
+        protected,
+        protected,
+        TargetRefinement {
+            band_mm: 0.25,
+            max_cell_mm: 0.08,
+        },
+    )
+    .unwrap();
+    let coarse_setup = setup(&machine, &tool, &coarse_target);
+    let fine_setup = setup(&machine, &tool, &fine_target);
+    let sweep = |setup, stock, tip_z| {
+        let mut start = joint(0.0, 0.0);
+        start.linear_mm[2] = tip_z - 15.0;
+        let mut end = start.clone();
+        end.linear_mm[0] = 2.0;
+        run(setup, stock, &start, &end, 2.0, MoveKind::Cut)
+    };
+
+    let coarse_close = sweep(&coarse_setup, &coarse, 14.8);
+    assert!(has_tool_contact(
+        &coarse_close,
+        ToolMember::Cutter,
+        Obstacle::Target,
+        Evidence::Possible
+    ));
+    assert!(coarse_close.next_stock.is_none());
+    let fine_close = sweep(&fine_setup, &fine, 14.8);
+    assert_eq!(fine_close.scope, VerificationScope::TargetRefinedGrid);
+    assert!(fine_close.contacts.is_empty(), "{fine_close:?}");
+    let cut = fine_close.next_stock.unwrap();
+    assert!(cut.volume_bounds().possible_mm3 < fine.volume_bounds().possible_mm3);
+    assert_eq!(
+        fine_setup.compare_target(&cut).unwrap(),
+        TargetDifference {
+            missing: None,
+            leftover: Some(Evidence::Witnessed),
+        }
+    );
+
+    let coarse_gouge = sweep(&coarse_setup, &coarse, 14.6);
+    assert!(has_tool_contact(
+        &coarse_gouge,
+        ToolMember::Cutter,
+        Obstacle::Target,
+        Evidence::Possible
+    ));
+    let fine_gouge = sweep(&fine_setup, &fine, 14.6);
+    assert!(has_tool_contact(
+        &fine_gouge,
+        ToolMember::Cutter,
+        Obstacle::Target,
+        Evidence::Witnessed
+    ));
+    assert!(fine_gouge.next_stock.is_none());
+    let tangent = sweep(&fine_setup, &fine, 14.7);
+    assert!(has_tool_contact(
+        &tangent,
+        ToolMember::Cutter,
+        Obstacle::Target,
+        Evidence::Possible
+    ));
+    assert!(tangent.next_stock.is_none());
+
+    let jaws = [Body {
+        id: "jaw",
+        frame: BodyFrame::Part,
+        min_mm: Vec3(30.0, -4.0, 2.0),
+        max_mm: Vec3(32.0, 4.0, 8.0),
+        allow_stock_contact: true,
+    }];
+    for (stock, setup) in [(&coarse, &coarse_setup), (&fine, &fine_setup)] {
+        let cut = sweep(setup, stock, 15.8).next_stock.unwrap();
+        let mut start = joint(0.0, 0.0);
+        start.linear_mm = [2.0, 0.0, 15.8 - 15.0];
+        let mut end = start.clone();
+        end.linear_mm[2] += 2.0;
+        let retract = setup
+            .verify_move(
+                JointMove {
+                    start: &start,
+                    end: &end,
+                    duration_s: 2.0,
+                    kind: MoveKind::Traverse,
+                    mode: MotionMode::Rapid,
+                },
+                &cut,
+            )
+            .unwrap();
+        assert!(has_tool_contact(
+            &retract,
+            ToolMember::Cutter,
+            Obstacle::Stock,
+            Evidence::Possible
+        ));
+        assert!(retract.next_stock.is_none());
+
+        let with_jaw = VerificationSetup {
+            bodies: &jaws,
+            ..*setup
+        };
+        let mut parked = joint(0.0, 0.0);
+        parked.linear_mm[2] = 10.0;
+        let clamped = run(&with_jaw, stock, &parked, &parked, 1.0, MoveKind::Traverse);
+        assert!(clamped.contacts.iter().any(|contact| {
+            contact.obstacle == Obstacle::Target && contact.moving_body.as_deref() == Some("jaw")
+        }));
+        assert!(clamped.next_stock.is_none());
+    }
 }

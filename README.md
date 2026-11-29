@@ -120,7 +120,7 @@ For phase 2, set `LSH_SHOP` or `--shop` to the shop tenant. From that tenant, us
 
 The hub serializes writes per tenant and reloads state after another process commits. A running server can read shop declarations written by a separate CLI process using the same data directory. Keep HTTP on loopback or behind a TLS proxy.
 
-The verifier is a **crash check only**, not proof of finish tolerance or net shape. It uses the stock grid and joint-linear sweeps, not controller-specific tool-centre-point compensation. Possible contacts, missing speed limits for moving axes, and rapid moves labelled as cuts block the move.
+The verifier checks collisions and gouges against declared geometry. For rectangular blanks and targets, a [shared grid refined near target faces](docs/15-multi-axis-engine.md#step-3-collision-and-limit-proof) gives finer clearance checks without refining the whole blank. This is not proof of finish tolerance or net shape. The verifier models joint-linear sweeps, not controller-specific tool-centre-point compensation. Possible contacts, missing speed limits for moving axes, and rapid moves labelled as cuts block the move.
 
 ## Repository checks
 
