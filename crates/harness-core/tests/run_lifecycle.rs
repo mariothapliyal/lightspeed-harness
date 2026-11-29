@@ -391,6 +391,52 @@ fn one_current_action_can_approve_two_steps_and_one_rejection_revokes_both() {
 }
 
 #[test]
+fn an_approval_cannot_link_to_another_runs_open_attempt() {
+    let f = Fixture::new();
+    start_gated_run(&f);
+    let open = f.hub.state(&f.ctx.tenant).unwrap();
+    let other = RunId::parse("other").unwrap();
+    accepted(f.execute(LedgerCommand::StartRun {
+        run: other.clone(),
+        procedure: open.ledger.runs[&f.run].environment.procedure.clone(),
+        environment: RunEnvironmentInput::default(),
+        resumes: None,
+    }));
+    accepted(f.execute(LedgerCommand::StartAttempt {
+        run: other.clone(),
+        step: f.step.clone(),
+    }));
+    let link = RunLink {
+        run: other,
+        step: f.step.clone(),
+        attempt: 1,
+    };
+    let context = Context {
+        run: Some(link.clone()),
+        ..f.ctx.clone()
+    };
+    let command = Command::Ledger(approval(
+        &f,
+        &upload().digest().unwrap(),
+        open.ledger.runs[&f.run].last_event_seq,
+        ApprovalDecision::Approve,
+    ));
+    f.refuse(&context, command.clone(), "must name the same run");
+    accepted(f.hub.execute(&f.link(&f.step, 1), command));
+    f.replay();
+
+    let mut events = f.log.read(&f.ctx.tenant).unwrap();
+    let tampered = events.last_mut().unwrap();
+    tampered.body.run = Some(link);
+    tampered.digest = harness_core::canonical::digest(&tampered.body).unwrap();
+    let error = harness_core::state::TenantState::replay(&events).unwrap_err();
+    assert!(
+        error.to_string().contains("must name the same run"),
+        "{error}"
+    );
+}
+
+#[test]
 fn approval_free_receipts_keep_step_five_digests_and_legacy_finish_rules() {
     let f = Fixture::new();
     accepted(f.execute(f.start_run(RunEnvironmentInput::default())));

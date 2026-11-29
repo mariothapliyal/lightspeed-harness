@@ -556,6 +556,16 @@ impl LedgerState {
         Ok(())
     }
 
+    pub(crate) fn check_approval_link(&self, run: &RunId, link: &RunLink) -> Result<()> {
+        if &link.run != run {
+            return Err(Error::invalid(
+                "run link",
+                "approval and link must name the same run",
+            ));
+        }
+        self.check_link(link, "decide_approval")
+    }
+
     pub(crate) fn check_action(&self, id: &RunId, command: &Command) -> Result<()> {
         let run = self.open_run(id)?;
         if run.approvals.is_empty() {

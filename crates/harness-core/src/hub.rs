@@ -600,7 +600,11 @@ impl Hub {
         command: Command,
     ) -> Result<Plan> {
         if let Some(link) = &context.run {
-            state.ledger.check_link(link, command.kind())?;
+            if let Command::Ledger(LedgerCommand::DecideApproval { run, .. }) = &command {
+                state.ledger.check_approval_link(run, link)?;
+            } else {
+                state.ledger.check_link(link, command.kind())?;
+            }
             state.ledger.check_action(&link.run, &command)?;
         }
         Ok(match command {

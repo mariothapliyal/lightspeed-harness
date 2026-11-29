@@ -477,13 +477,11 @@ impl TenantState {
             self.ledger.check_link(link, "add_artifact")?;
         }
         if let Some(link) = run {
-            if matches!(
-                kind,
-                EventKind::Ledger {
-                    record: LedgerEvent::ApprovalDecided { .. }
-                }
-            ) {
-                self.ledger.check_link(link, "decide_approval")?;
+            if let EventKind::Ledger {
+                record: LedgerEvent::ApprovalDecided { run, .. },
+            } = kind
+            {
+                self.ledger.check_approval_link(run, link)?;
             }
             self.ledger.observe(link, seq, kind)?;
         }
