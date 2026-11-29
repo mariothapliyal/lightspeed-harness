@@ -218,6 +218,9 @@ class Hub:
     def show_run(self, run: str) -> dict[str, Any]:
         return self._query(["run", "show", "--", run])
 
+    def run_measure_events(self) -> dict[str, Any]:
+        return self._query(["run", "measure-events"])
+
     def add_artifact(self, file: str | os.PathLike[str], media_type: str) -> ToolResult:
         return self._command(["add-artifact", f"--media-type={media_type}", "--", str(file)])
 

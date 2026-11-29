@@ -73,6 +73,26 @@ The trial command is run once per trial, in the folder the runner was started in
 
 The optional `run` object enables the run ledger. The report then includes `run.id`, `run.outcome`, and the `run.receipt` digest when the run closes, even on a trial error. The ledger outcome is separate from the experiment's exit status. Do not reuse a finished run ID; choose a new ID and optionally set `"resumes": "pocket-run-1"` in the run object. Picking up an existing experiment leaves the new receipt incomplete because that run did not open the experiment. Omit `run` for the original behaviour.
 
+## Ledger-value tools
+
+The [ledger-value plan template](plans/ledger-value.json) compares raw records and the run ledger. Before using it, set `min_improvement_percent` and `min_trials` and supply a `trial_command` that captures human measurements. The template does not open the experiment or generate timings.
+
+From the repo root after building `lsh`, use an empty root for the reconstruction task:
+
+```sh
+export LSH_BIN=$PWD/target/debug/lsh LSH_TENANT=acme LSH_ACTOR=agent-1
+PYTHONPATH=python python3 -m lightspeed_agent.ledger_value seed-failure --root ./ledger-value-seed
+target/debug/lsh --root ./ledger-value-seed run show seeded-failure
+```
+
+To report completion share and approval waits for a tenant:
+
+```sh
+PYTHONPATH=python python3 -m lightspeed_agent.ledger_value measure --root ./data --limit 20
+```
+
+The JSON uses the first finished runs in start order (default 20) and the first approval decisions in event order (same limit). It includes sample counts. No finished runs yields a `null` share. Approval wait is the decision timestamp minus the timestamp of the event cited by `seen`, since proposals are not timestamped. A backwards clock yields a `null` wait. Reconstruction and affected-run lookup are timed by people.
+
 ## Tests
 
 ```sh

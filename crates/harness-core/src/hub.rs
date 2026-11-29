@@ -19,7 +19,7 @@ use crate::evidence::EvidenceContent;
 use crate::geometry::{GeometryInput, GeometryReport, GeometryWorker};
 use crate::ids::{ActorId, Digest, PartId, TenantId};
 use crate::intake::{self, Proposal};
-use crate::ledger::{LedgerCommand, LedgerEvent};
+use crate::ledger::{LedgerCommand, LedgerEvent, RunMeasureEvents};
 use crate::requirement::{Measure, QuestionContent, RequirementContent, RequirementKind, Source};
 use crate::research::ResearchCommand;
 use crate::result::ToolResult;
@@ -369,6 +369,11 @@ impl Hub {
         let slot = self.slot(tenant)?;
         let mut cached = Self::lock(&slot)?;
         Ok(self.loaded(&mut cached, tenant)?.clone())
+    }
+
+    /// Reads run starts, outcomes and approval timestamps from one committed tenant log.
+    pub fn run_measure_events(&self, tenant: &TenantId) -> Result<RunMeasureEvents> {
+        RunMeasureEvents::from_events(&self.log.read(tenant)?)
     }
 
     /// Reads a stored artifact that this tenant has recorded.

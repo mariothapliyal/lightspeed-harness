@@ -1,14 +1,14 @@
 ---
 title: "Harness: run ledger (spec and plan)"
-status: Steps 1–7 built; step 8 planned
-last_updated_utc: "2026-11-29T10:23:13Z"
+status: Steps 1–7 and step 8 tooling built; measures experiment pending
+last_updated_utc: "2026-11-29T10:44:08Z"
 ---
 
 # Run ledger: spec and plan
 
 The run ledger records what an agent or person actually did in one run of a workflow: the procedure it followed, each step and each retry, the hub commands that ran, the artifacts that came out and the approvals given. It adds the as-run record that sits beside the plan, the way an as-built BOM sits beside an engineering BOM.
 
-**Status: steps 1–7 are built; step 8 is planned.** The hub can register versioned procedures, start and finish runs, record attempts, deviations and approval decisions, validate command links, and store receipts. The `lsh run` commands expose these operations, receipts and reverse lookups. The R&D runner can opt in from a plan file. Each [decision below](#decisions-for-mario) has a default that holds until Mario says otherwise.
+**Status: steps 1–7 and step 8 tooling are built; the measures experiment is pending.** The hub can register versioned procedures, start and finish runs, record attempts, deviations and approval decisions, validate command links, and store receipts. The `lsh run` commands expose these operations, receipts and reverse lookups. The R&D runner can opt in from a plan file. Each [decision below](#decisions-for-mario) has a default that holds until Mario says otherwise.
 
 ## Where the idea comes from
 
@@ -224,9 +224,11 @@ Taken from the research note's "measure whether it works". They are measured as 
 | Time to reconstruct a failed run | A person answers "what ran, with what, and why did it fail" for a seeded failure; timed | Same task from the raw event log and shell history |
 | Runs with evidence for every required step | Share of finished runs that come out `completed` | First 20 dogfood runs |
 | Time to find runs affected by a bad version | Timed `lsh run find` for a named skill or input | Same question answered by hand from the log |
-| Approval wait | Time from a proposed action to its decision, from ledger timestamps | First 20 approvals |
+| Approval wait | Time from the event cited by the decision's `seen` sequence to the decision event | First 20 approvals |
 
-The criterion's threshold is set by Mario when the experiment is opened, not in this spec. Stoke's business figures are not used as targets.
+The [plan template](../python/plans/ledger-value.json) leaves `min_improvement_percent` and `min_trials` unset; the runner refuses it until both are filled. Mario sets the criterion before opening the experiment. A human timing command must also be supplied. Stoke's business figures are not used as targets.
+
+The [ledger-value tools](../python/README.md#ledger-value-tools) seed a reproducible failed trial in a fresh root and report measures 2 and 4 from one committed, tenant-scoped event snapshot. The run sample is the first 20 finished runs in start order; open runs are excluded. Approval decisions are sampled in event order. The hub does not record a proposal timestamp, so the timestamp of the event cited by `seen` is a proxy, not a measured proposal-to-decision latency. If the clock moved backwards, the sample's wait is `null`. People time reconstruction and affected-run lookup; the tools do not supply those times.
 
 ## Plan
 
@@ -244,7 +246,7 @@ Each step lands as its own pull request, ends in a proof, and comes with tests t
 | 5 | Built: reverse lookups and `lsh run` | Every `find` form returns exactly the runs seeded for it, and none from another tenant |
 | 6 | Built: `decide_approval` and staleness | An approval seen before a later event is refused as stale; a rejected action cannot be linked |
 | 7 | Built: `run-experiment` procedure and opt-in ledger recording in the R&D runner | A fresh successful experiment gives a `completed` receipt; a seeded failed trial gives an `incomplete` receipt naming the failed step; no trial or evidence is recorded twice |
-| 8 | The `ledger-value` experiment | The four measures recorded as trials, concluded by the hub against the criterion Mario sets |
+| 8 | Tooling built: `ledger-value` template, seeded failure, completion-share and approval-wait queries; experiment waits on Mario's threshold | Seeded receipts and tenant-scoped measures tested; trials recording the four measures and a hub conclusion against Mario's criterion are still pending |
 
 Steps 1 to 6 change `harness-core` and `harness-cli`; step 7 connects `python/lightspeed_agent` and exposes `lsh run start --resumes`. Step 1 changes `Context`, so every caller that builds a `Context` gains `run: None`; that is mechanical and is the only breaking change.
 
@@ -273,4 +275,5 @@ Steps 1 to 6 change `harness-core` and `harness-cli`; step 7 connects `python/li
 | Every CLI `find` form returns exact, tenant-scoped matches. A linked CLI upload flows through to the stored receipt shown by `lsh run show`; invalid environments and unknown procedures write nothing | |
 | Stale decisions and rejected linked actions write nothing. Current linked approvals can satisfy a required step; rejection or no linked approval cannot. CLI approvals appear in receipts, and earlier approval-free receipts replay with their original digest | Identity and permission enforcement for approvers |
 | Runner tests against the real hub prove complete and incomplete receipts, skipped open on pickup, one record per trial and evidence file, evidence reverse lookup, and refusal before writes when a finished run ID is reused | Conditional approval before promotion, internal dogfood measurements, and concurrent plans sharing a run ID |
+| Unset template criteria write nothing; a seeded failure names the failed step; measured samples report exact completion shares and elapsed times from cited events without including another tenant | Actual proposal-to-decision latency, human task timings and experiment results |
 | | Any behaviour of Boltline beyond its public pages |
