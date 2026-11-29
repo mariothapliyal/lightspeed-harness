@@ -199,7 +199,7 @@ pub struct ArmSummary {
     pub mean: Option<Number>,
     pub min: Option<Number>,
     pub max: Option<Number>,
-    /// Sample standard deviation.
+    /// Sample standard deviation. `None` for deterministic stock-model verdicts.
     pub std_dev: Option<Number>,
     /// Mean improvement, or guaranteed improvement for a stock comparison.
     /// `None` for the baseline.
@@ -276,6 +276,8 @@ pub struct Practice {
     pub parameters: BTreeMap<String, String>,
     /// Whether the supporting trials were measured or simulated.
     pub evidence: TruthKind,
+    /// Verdict rule that supported this practice.
+    pub rule: String,
     pub result: ArmSummary,
     pub baseline: ArmSummary,
     pub promoted_by: ActorId,
@@ -775,11 +777,16 @@ impl Experiment {
         let stats = stats(&values);
         let number =
             |pick: fn(&Stats) -> f64| stats.as_ref().map(pick).map(Number::new).transpose();
+        // Deterministic stock-model verdicts do not report trial-to-trial spread.
         // Widely scattered trials can have a spread above the largest
         // recordable number. It is then left out; the verdict does not use it.
-        let std_dev = stats
-            .as_ref()
-            .and_then(|s| Number::new(s.variance.sqrt()).ok());
+        let std_dev = if stock {
+            None
+        } else {
+            stats
+                .as_ref()
+                .and_then(|s| Number::new(s.variance.sqrt()).ok())
+        };
         let stock_bounds = (stock_count != 0 && stock_count == values.len()).then(|| {
             let count = BigInt::from(stock_count);
             (stock_lower / &count, stock_upper / &count)
@@ -1064,6 +1071,9 @@ impl ResearchState {
             .meta("experiment", experiment.as_str())
             .meta("trial", n)
             .next("Record further trials, or close the experiment with conclude_experiment.");
+        if input.stock_model.is_some() {
+            result = result.meta("truth", "simulated");
+        }
         if input.truth != found.spec.criterion.evidence {
             result.findings.push(format!(
                 "This trial is {} and the experiment counts only {} trials, so it is kept but not counted.",
@@ -1511,6 +1521,7 @@ impl ResearchState {
                     conditions: found.spec.conditions.clone(),
                     parameters: found.spec.arms.get(arm).cloned().unwrap_or_default(),
                     evidence: conclusion.evidence,
+                    rule: conclusion.rule.clone(),
                     result: result.clone(),
                     baseline: conclusion.baseline.clone(),
                     promoted_by: actor.clone(),

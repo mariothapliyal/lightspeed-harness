@@ -753,6 +753,23 @@ impl Hub {
             Command::CheckRequirements { revision } => {
                 self.plan_requirements(context, state, revision)?
             }
+            Command::Research(ResearchCommand::RecordStockTrial(mut stock)) => {
+                let bytes = std::mem::take(&mut stock.evidence_bytes);
+                let mut plan = Plan::new(ToolResult::success(""));
+                let digest = plan.add_artifact(
+                    state,
+                    bytes,
+                    crate::research::stock_model::MEDIA_TYPE,
+                    crate::research::stock_model::EVIDENCE_NAME,
+                );
+                stock.evidence = digest;
+                let (record, result) = state
+                    .research
+                    .plan(ResearchCommand::RecordStockTrial(stock))?;
+                plan.result = result;
+                plan.kinds.push(EventKind::Research { record });
+                plan
+            }
             Command::Research(command) => {
                 let (record, result) = state.research.plan(command)?;
                 Plan::new(result).event(EventKind::Research { record })

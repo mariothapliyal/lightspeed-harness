@@ -267,9 +267,17 @@ fn a_clear_win_is_supported_promoted_and_found_by_lookup() {
         pairs(&[("strategy", "adaptive"), ("stepover", "0.25")])
     );
     assert_eq!(practice.evidence, TruthKind::Measured);
+    assert_eq!(practice.rule, harness_core::research::VERDICT_RULE);
     assert_eq!(practice.result.mean, Some(num(80.0)));
     assert_eq!(practice.baseline.mean, Some(num(100.0)));
     assert_eq!(practice.result.improvement_percent, Some(num(20.0)));
+    assert!(practice.result.std_dev.is_some());
+    assert!(practice.baseline.std_dev.is_some());
+    let replayed = hub.verify(&ctx.tenant).unwrap();
+    assert_eq!(
+        replayed.research.practices[found[0].0].rule,
+        harness_core::research::VERDICT_RULE
+    );
 
     let other_material = pairs(&[("material", "7075-T6")]);
     assert_eq!(

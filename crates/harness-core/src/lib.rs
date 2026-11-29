@@ -43,3 +43,9 @@ pub use ledger::LedgerCommand;
 pub use research::ResearchCommand;
 pub use result::ToolResult;
 pub use units::{Length, LengthUnit};
+
+/// Git commit that built this harness, when available at build time.
+pub const HARNESS_COMMIT: Option<&str> = match option_env!("HARNESS_COMMIT") {
+    Some(commit) if !commit.is_empty() => Some(commit),
+    _ => None,
+};
