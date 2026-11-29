@@ -120,7 +120,7 @@ An experiment specification:
 
 ## Agent-side runner
 
-`python/lightspeed_agent` is the Python piece an agent uses to drive an experiment: open it, record trials with stored evidence, have the hub conclude, and promote the supported arm. It reaches the hub only through `lsh` and never reads or writes the data directory. Run one runner per experiment at a time. The hub enforces the part that matters: each trial carries its attempt number on its arm, and a number that is not the arm's next is refused, so two runners on one experiment cannot both record the same attempt and have it counted twice. The runner that loses stops; its trial's result is dropped and must not be recorded under a later number. See its [README](../python/README.md).
+`python/lightspeed_agent` is the Python piece an agent uses to drive an experiment: open it, record trials with stored evidence, have the hub conclude, and promote the supported arm. It reaches the hub only through `lsh` and never reads or writes the data directory. Run one runner per experiment at a time. The hub enforces the part that matters: each trial carries its attempt number on its arm, and a number that is not the arm's next is refused, so two runners on one experiment cannot both record the same attempt and have it counted twice. The runner that loses stops; its trial's result is dropped and must not be recorded under a later number. Two limits remain for the caller: runners restarted with different trial sources can take turns on one experiment, and the hub can then conclude `supported` and promote from a mix that neither source alone would support; and a losing runner's evidence, if already stored, stays as an artifact no trial names. See its [README](../python/README.md).
 
 | Rule | Effect |
 |---|---|
