@@ -1,4 +1,4 @@
-//! Run a stock-model trial and use the ordinary hub commands to keep its evidence.
+//! Run a stock-model trial and commit its evidence and trial record together through the hub.
 
 use std::collections::BTreeMap;
 
@@ -9,14 +9,13 @@ use harness_kinematics::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::{Number, ResearchCommand, ResearchState, TruthKind, MAX_TRIALS};
+use super::{Number, ResearchCommand, TruthKind, MAX_TRIALS};
 use crate::canonical;
-use crate::state::ArtifactInfo;
 use crate::{Command, Context, Digest, Error, ExperimentId, Hub, Result, ToolResult};
 
 const MODEL: &str = "stock-model/1";
-const MEDIA_TYPE: &str = "application/json";
-const EVIDENCE_NAME: &str = "stock-model-trial.json";
+pub(crate) const MEDIA_TYPE: &str = "application/json";
+pub(crate) const EVIDENCE_NAME: &str = "stock-model-trial.json";
 const MAX_CUTS: usize = 256;
 const MAX_WORK: u64 = 1 << 24;
 const CERTAIN: &str = "remaining_certain_mm3";
@@ -91,7 +90,8 @@ pub struct StockTrial {
     pub(super) experiment: ExperimentId,
     pub(super) arm: String,
     pub(super) measurements: BTreeMap<String, Number>,
-    pub(super) evidence: Digest,
+    pub(crate) evidence: Digest,
+    pub(crate) evidence_bytes: Vec<u8>,
     pub(super) run: StockRun,
 }
 
@@ -140,6 +140,7 @@ enum Cut {
 #[derive(Serialize)]
 struct Evidence<'a> {
     model: &'static str,
+    harness_commit: Option<&'static str>,
     truth: TruthKind,
     experiment: &'a ExperimentId,
     arm: &'a str,
@@ -284,8 +285,8 @@ impl StockTrialSpec {
     }
 }
 
-/// Calculate a completed simulated trial. Store its versioned report and
-/// append the trial through the hub. The two appends are not transactional.
+/// Calculate a completed simulated trial, then store its versioned report and
+/// append the trial together in one atomic hub commit.
 pub fn record_stock_trial(
     hub: &Hub,
     context: &Context,
@@ -293,7 +294,7 @@ pub fn record_stock_trial(
     arm: String,
     input: &StockTrialSpec,
 ) -> Result<ToolResult> {
-    let mut state = hub.state(&context.tenant)?;
+    let state = hub.state(&context.tenant)?;
     let found = state.research.open_experiment(&experiment)?;
     if !found.spec.arms.contains_key(&arm) {
         return Err(Error::invalid(
@@ -342,6 +343,7 @@ pub fn record_stock_trial(
         .collect();
     let bytes = serde_json::to_vec(&Evidence {
         model: MODEL,
+        harness_commit: crate::HARNESS_COMMIT,
         truth: TruthKind::Simulated,
         experiment: &experiment,
         arm: &arm,
@@ -358,42 +360,9 @@ pub fn record_stock_trial(
         experiment,
         arm,
         measurements,
-        evidence: digest.clone(),
+        evidence: digest,
+        evidence_bytes: bytes,
         run,
     });
-    // Check the exact trial against the state it would see after AddArtifact.
-    // The hub still validates the real record and verifies the evidence bytes.
-    state
-        .artifacts
-        .entry(digest.clone())
-        .or_insert(ArtifactInfo {
-            size: bytes.len() as u64,
-            media_type: MEDIA_TYPE.into(),
-            name: Some(EVIDENCE_NAME.into()),
-        });
-    let (record, _) = state.research.plan(command.clone())?;
-    ResearchState::check_limits(&record)?;
-    state.research.check(&record, &state.artifacts)?;
-
-    let stored = hub.execute(
-        context,
-        Command::AddArtifact {
-            bytes,
-            media_type: MEDIA_TYPE.into(),
-            name: Some(EVIDENCE_NAME.into()),
-        },
-    );
-    if !stored.ok {
-        return Ok(stored);
-    }
-    let mut result = hub.execute(context, Command::Research(command));
-    if result.ok {
-        return Ok(result.meta("truth", "simulated"));
-    }
-    result.artifacts.push(digest);
-    result
-        .findings
-        .push("The evidence is stored, but trial recording did not return success.".into());
-    result.recovery_hint = Some("Run verify to see what was recorded before trying again.".into());
-    Ok(result)
+    Ok(hub.execute(context, Command::Research(command)))
 }
