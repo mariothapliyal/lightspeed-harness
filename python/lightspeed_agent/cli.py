@@ -121,7 +121,7 @@ def run_plan(hub: Hub, plan: Any, timeout_s: float = 3600.0) -> tuple[dict[str, 
 
     if "run" in plan:
         runner = LedgerRunner(hub, plan["experiment"], plan["spec"], plan["run"])
-        with runner.recording():
+        with runner.recording(max_attempts_per_arm=plan.get("max_attempts_per_arm")):
             out, done = _execute_plan(hub, plan, timeout_s, runner)
         out["run"] = runner.receipt
         return out, done

@@ -958,7 +958,8 @@ fn start_run_pins_the_environment_and_refuses_invalid_inputs_without_writing() {
 fn reported_refusals_never_reopen_and_attempts_are_capped_per_step() {
     let f = Fixture::new();
     accepted(f.execute(f.start_run(RunEnvironmentInput::default())));
-    for n in 1..=100 {
+    let limit = 2 * harness_core::research::MAX_TRIALS;
+    for n in 1..=limit {
         assert_eq!(
             accepted(f.execute(f.start_attempt(&f.step))).metadata["attempt"],
             n
@@ -968,12 +969,12 @@ fn reported_refusals_never_reopen_and_attempts_are_capped_per_step() {
     f.refuse(
         &f.ctx,
         Command::Ledger(f.start_attempt(&f.step)),
-        "already has 100 attempts",
+        &format!("already has {limit} attempts"),
     );
     let replayed = f.replay();
     let attempts = &replayed.ledger.runs[&f.run].attempts[&f.step];
-    assert_eq!(attempts.len(), 100);
-    let finish = attempts[99].finish.as_ref().unwrap();
+    assert_eq!(attempts.len(), limit);
+    let finish = attempts[limit - 1].finish.as_ref().unwrap();
     assert_eq!(finish.outcome, AttemptOutcome::Refused);
     assert_eq!(finish.provenance, Provenance::Reported);
 }

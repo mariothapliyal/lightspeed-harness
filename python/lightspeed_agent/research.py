@@ -247,7 +247,7 @@ class ExperimentRunner:
         criterion = self.spec["criterion"]
         need = criterion["min_trials"]
         tolerated = criterion["max_failed_trials"]
-        budget = 2 * need if max_attempts_per_arm is None else max_attempts_per_arm
+        budget = self._attempt_budget(max_attempts_per_arm)
         baseline = self.spec["baseline"]
         order = [baseline] + sorted(arm for arm in self.spec["arms"] if arm != baseline)
         recorded: list[ToolResult] = []
@@ -300,6 +300,11 @@ class ExperimentRunner:
 
     def _run_trial(self, source: TrialSource, request: TrialRequest) -> ToolResult:
         return self.record(request.arm, source(request), attempt=request.attempt)
+
+    def _attempt_budget(self, max_attempts_per_arm: int | None) -> int:
+        if max_attempts_per_arm is None:
+            return 2 * self.spec["criterion"]["min_trials"]
+        return max_attempts_per_arm
 
     def _found(self) -> dict[str, Any]:
         found = self.hub.experiment(self.experiment)

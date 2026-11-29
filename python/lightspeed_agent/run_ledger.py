@@ -13,6 +13,9 @@ from .hub import Hub, Refused, ToolResult
 from .research import Evidence, ExperimentRunner, RunnerError, TrialRequest, TrialSource
 
 
+MAX_STEP_ATTEMPTS = 2000
+
+
 PROCEDURE = {
     "name": "run-experiment",
     "parent": None,
@@ -53,7 +56,7 @@ class LedgerRunner(ExperimentRunner):
         self.receipt: dict[str, Any] = {}
 
     @contextmanager
-    def recording(self):
+    def recording(self, *, max_attempts_per_arm: int | None = None):
         hub = self.hub
         ledger = hub.state().get("ledger", {})
         runs = ledger.get("runs", {})
@@ -65,6 +68,18 @@ class LedgerRunner(ExperimentRunner):
             raise RunnerError(f"run {self.run_id} already exists and is open")
         if self.resumes is not None and self.resumes not in runs:
             raise RunnerError(f"run {self.resumes} to resume was not found")
+
+        arms = self.spec.get("arms")
+        if isinstance(arms, Mapping) and arms and (
+            max_attempts_per_arm is not None
+            or isinstance(self.spec["criterion"].get("min_trials"), int)
+        ):
+            budget = self._attempt_budget(max_attempts_per_arm)
+            if budget > MAX_STEP_ATTEMPTS // len(arms):
+                raise RunnerError(
+                    f"trial attempt budget exceeds the ledger limit of {MAX_STEP_ATTEMPTS}: "
+                    f"{len(arms)} arms × {budget} attempts per arm; lower max_attempts_per_arm"
+                )
 
         with tempfile.TemporaryDirectory(prefix="lsh-ledger-", dir=hub.scratch()) as folder:
             path = Path(folder) / "spec.json"

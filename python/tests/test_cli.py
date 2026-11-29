@@ -95,6 +95,19 @@ class Cli(HubCase):
         self.assertIn("use a new run id with resumes=first", out["error"])
         self.assertEqual(self.hub.verify(), state)
 
+    def test_oversized_ledger_trial_budgets_are_refused_before_any_write(self):
+        before = self.hub.state()
+        for extra, budget in [
+            ({"max_attempts_per_arm": 1001}, 1001),
+            ({"spec": spec(min_trials=501)}, 1002),
+        ]:
+            with self.subTest(budget=budget):
+                code, out = self.run_plan({}, run={"id": "oversized"}, **extra)
+                self.assertEqual(code, 1, out)
+                self.assertIn("trial attempt budget exceeds the ledger limit of 2000", out["error"])
+                self.assertIn(f"2 arms × {budget} attempts per arm", out["error"])
+                self.assertEqual(self.hub.verify(), before)
+
     def test_a_seeded_failed_trial_is_recorded_once_and_leaves_an_incomplete_receipt(self):
         command = [
             sys.executable,

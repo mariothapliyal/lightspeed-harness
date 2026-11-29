@@ -181,7 +181,7 @@ It includes the pinned run environment and any approval decisions and is stored 
 | Rule | Value |
 |---|---|
 | Steps per procedure | 64 |
-| Attempts per step | 100 |
+| Attempts per step | 2,000 (twice the R&D experiment trial limit) |
 | Environment entries | 32 caller entries across all maps, each key and value together at most 256 bytes |
 | Reason text | 2,000 bytes |
 | Payloads | Never in the log. Large or private content goes in the artifact store and the ledger keeps its digest |
