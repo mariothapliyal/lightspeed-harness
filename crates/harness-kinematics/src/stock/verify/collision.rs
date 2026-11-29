@@ -312,19 +312,20 @@ pub(super) fn check(
                     record(Some(shape.member), obstacle(), None, Some(evidence));
                 }
             }
-            if !body.allow_stock_contact {
-                let samples = [from, to];
-                for (material, grid, times) in [
-                    (Obstacle::Stock, &next_stock, &samples[..count]),
-                    (Obstacle::Target, setup.target, &samples[..]),
-                ] {
-                    record(
-                        None,
-                        material,
-                        Some(body.id.to_owned()),
-                        body_grid(motion, body, grid, [span, from, to], times),
-                    );
+            let samples = [from, to];
+            for (material, grid, times) in [
+                (Obstacle::Stock, &next_stock, &samples[..count]),
+                (Obstacle::Target, setup.target, &samples[..]),
+            ] {
+                if material == Obstacle::Stock && body.allow_stock_contact {
+                    continue;
                 }
+                record(
+                    None,
+                    material,
+                    Some(body.id.to_owned()),
+                    body_grid(motion, body, grid, [span, from, to], times),
+                );
             }
             for other in &setup.bodies[i + 1..] {
                 if !setup

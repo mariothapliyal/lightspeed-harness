@@ -39,6 +39,7 @@ pub struct Body<'a> {
     pub min_mm: Vec3,
     pub max_mm: Vec3,
     /// True only for an intentional stock contact, such as a jaw or table.
+    /// Does not allow contact with protected target material.
     pub allow_stock_contact: bool,
 }
 

@@ -492,6 +492,35 @@ fn attached_fixture_hits_machine_and_stock_contacts_require_an_explicit_exemptio
 }
 
 #[test]
+fn stock_contact_exemption_does_not_exempt_protected_target() {
+    let machine = Machine::new(declared_profile()).unwrap();
+    let tool = tool();
+    let stock = solid(Vec3(19.0, 19.0, 19.0), Vec3(21.0, 21.0, 21.0));
+    let mut jaw = body("jaw", BodyFrame::Part, Vec3(20.0, 20.0, 20.0), 0.5);
+    jaw.allow_stock_contact = true;
+    let bodies = [jaw];
+    let setup = VerificationSetup {
+        bodies: &bodies,
+        ..setup(&machine, &tool, &stock)
+    };
+    let pose = joint(0.0, 0.0);
+    let report = run(&setup, &stock, &pose, &pose, 1.0, MoveKind::Traverse);
+    assert!(
+        report.contacts.iter().any(|c| {
+            c.moving_body.as_deref() == Some("jaw")
+                && c.obstacle == Obstacle::Target
+                && c.evidence == Evidence::Witnessed
+        }),
+        "{report:?}"
+    );
+    assert!(report
+        .contacts
+        .iter()
+        .all(|c| c.obstacle != Obstacle::Stock));
+    assert!(report.next_stock.is_none());
+}
+
+#[test]
 fn target_on_a_shared_grid_reports_leftover_and_bad_declarations_refuse() {
     let machine = Machine::new(declared_profile()).unwrap();
     let tool = tool();
