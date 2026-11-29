@@ -184,13 +184,16 @@ class Hub:
         experiment: str,
         *,
         arm: str,
+        attempt: int,
         truth: str,
         measurements: Mapping[str, Any] | None = None,
         evidence: Sequence[str] = (),
         failed: str | None = None,
         note: str | None = None,
     ) -> ToolResult:
-        args = ["research", "trial", f"--arm={arm}", f"--truth={truth}"]
+        """Records one trial. `attempt` is which try on the arm it is, starting at 1;
+        the hub refuses a number that is not the arm's next."""
+        args = ["research", "trial", f"--arm={arm}", f"--attempt={attempt}", f"--truth={truth}"]
         for metric, value in (measurements or {}).items():
             if "=" in metric:
                 raise ValueError(f"metric name {metric!r} contains '='")

@@ -398,6 +398,8 @@ fn cannot_mix_completed_stock_and_external_simulated_trials_in_either_order() {
             "e1",
             "--arm",
             "candidate",
+            "--attempt",
+            "1",
             "--truth",
             "simulated",
             "--measure",
@@ -467,7 +469,10 @@ fn measured_verdict_excludes_a_stock_trial() {
     );
     for (arm, value) in [("base", "2"), ("candidate", "1")] {
         let measure = format!("{POSSIBLE}={value}");
-        for _ in 0..3 {
+        // The stock trial above was the candidate's first try.
+        let taken = u32::from(arm == "candidate");
+        for round in 1..=3 {
+            let attempt = (taken + round).to_string();
             h.run(
                 &[
                     "research",
@@ -475,6 +480,8 @@ fn measured_verdict_excludes_a_stock_trial() {
                     "e1",
                     "--arm",
                     arm,
+                    "--attempt",
+                    &attempt,
                     "--truth",
                     "measured",
                     "--measure",

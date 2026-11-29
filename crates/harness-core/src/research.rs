@@ -241,6 +241,10 @@ pub struct Trial {
     pub at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stock_model: Option<StockRun>,
+    /// Which try on its arm the caller said this was, starting at 1. Absent on
+    /// stock-model trials and on trials recorded before the hub asked for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -297,6 +301,8 @@ pub enum ResearchEvent {
         note: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stock_model: Option<StockRun>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attempt: Option<u32>,
     },
     ExperimentConcluded {
         experiment: ExperimentId,
@@ -333,6 +339,10 @@ pub enum ResearchCommand {
     RecordTrial {
         experiment: ExperimentId,
         arm: String,
+        /// Which try on this arm the trial is: one more than the trials the arm
+        /// already holds. The hub refuses any other number, so two callers working
+        /// on one experiment cannot both record the same try.
+        attempt: u32,
         truth: TruthKind,
         outcome: Outcome,
         measurements: BTreeMap<String, Number>,
@@ -632,6 +642,7 @@ struct TrialInput {
     evidence: Vec<Digest>,
     note: Option<String>,
     stock_model: Option<StockRun>,
+    attempt: Option<u32>,
 }
 
 impl ArmData {
@@ -652,6 +663,28 @@ impl ArmData {
 }
 
 impl Experiment {
+    /// A trial must be the next try on its arm. A number already used means someone
+    /// else recorded that try, so recording it again would count one try twice.
+    fn check_attempt(&self, arm: &str, attempt: u32) -> Result<()> {
+        let held: Vec<&Trial> = self
+            .trials
+            .iter()
+            .filter(|trial| trial.arm == arm)
+            .collect();
+        let next = held.len() + 1;
+        if attempt as usize == next {
+            return Ok(());
+        }
+        let detail = match attempt.checked_sub(1).and_then(|at| held.get(at as usize)) {
+            Some(trial) => format!(
+                "attempt {attempt} on arm {arm} is already recorded as trial {} by {}; the next is attempt {next}. Another runner may be working on this experiment: do not record this result as a later attempt",
+                trial.n, trial.actor
+            ),
+            None => format!("attempt {attempt} on arm {arm} is out of order; the next is attempt {next}"),
+        };
+        Err(Error::invalid("attempt", detail))
+    }
+
     fn check_stock_trial(&self, arm: &str, run: &StockRun) -> Result<()> {
         for trial in &self.trials {
             if let Some(previous) = &trial.stock_model {
@@ -1049,6 +1082,7 @@ impl ResearchState {
             evidence: input.evidence,
             note: input.note,
             stock_model: input.stock_model,
+            attempt: input.attempt,
         };
         Ok((record, result))
     }
@@ -1071,6 +1105,7 @@ impl ResearchState {
             ResearchCommand::RecordTrial {
                 experiment,
                 arm,
+                attempt,
                 truth,
                 outcome,
                 measurements,
@@ -1086,6 +1121,7 @@ impl ResearchState {
                     evidence,
                     note,
                     stock_model: None,
+                    attempt: Some(attempt),
                 },
             )?,
             ResearchCommand::RecordStockTrial(stock) => self.plan_trial(
@@ -1098,6 +1134,7 @@ impl ResearchState {
                     evidence: vec![stock.evidence],
                     note: None,
                     stock_model: Some(stock.run),
+                    attempt: None,
                 },
             )?,
             ResearchCommand::ConcludeExperiment { experiment } => {
@@ -1230,6 +1267,7 @@ impl ResearchState {
                 evidence,
                 stock_model,
                 truth,
+                attempt,
                 ..
             } => {
                 let found = self.open_experiment(experiment)?;
@@ -1247,6 +1285,9 @@ impl ResearchState {
                         "arm",
                         format!("{arm} is not an arm of experiment {experiment}"),
                     ));
+                }
+                if let Some(attempt) = attempt {
+                    found.check_attempt(arm, *attempt)?;
                 }
                 if let Some(run) = stock_model {
                     if *truth != TruthKind::Simulated || *outcome != Outcome::Completed {
@@ -1418,6 +1459,7 @@ impl ResearchState {
                 evidence,
                 note,
                 stock_model,
+                attempt,
             } => {
                 let found = self
                     .experiments
@@ -1434,6 +1476,7 @@ impl ResearchState {
                     actor: actor.clone(),
                     at_ms,
                     stock_model: stock_model.clone(),
+                    attempt: *attempt,
                 });
             }
             ResearchEvent::ExperimentConcluded {

@@ -57,6 +57,7 @@ class Runner(HubCase):
                 evidence=[report],
                 note="first pass",
             ),
+            attempt=1,
         )
         digest = file_digest(report.path)
         self.assertEqual(result.artifacts, (digest,))
@@ -184,11 +185,12 @@ class Runner(HubCase):
         runner.open()
         numbers = {"cycle_time_s": 100, "roughness_ra_um": 0.8}
         with self.assertRaises(RunnerError):
-            runner.record("offset", TrialOutput(truth="simulated", measurements=numbers))
+            runner.record("offset", TrialOutput(truth="simulated", measurements=numbers), attempt=1)
         with self.assertRaises(RunnerError):
             runner.record(
                 "offset",
                 TrialOutput(truth="guessed", measurements=numbers, evidence=[self.evidence()]),
+                attempt=1,
             )
         self.assertEqual(self.trials(), [])
         self.assertEqual(self.hub.state()["artifacts"], {})
@@ -204,6 +206,7 @@ class Runner(HubCase):
                     measurements={"cycle_time_s": 100},
                     evidence=[self.evidence()],
                 ),
+                attempt=1,
             )
         self.assertIn("must report roughness_ra_um", str(caught.exception))
         self.assertEqual(self.trials(), [])
@@ -224,6 +227,7 @@ class Runner(HubCase):
                     measurements={"cycle_time_s": 100, "roughness_ra_um": 0.8},
                     evidence=[self.evidence()],
                 ),
+                attempt=1,
             )
         self.assertEqual(self.trials(), [])
 
@@ -236,3 +240,50 @@ class Runner(HubCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+    def test_an_attempt_another_runner_already_recorded_is_refused(self):
+        """Two runners read the same progress; the second to record is turned away."""
+        first, second = self.runner(), self.runner()
+        first.open()
+        numbers = {"cycle_time_s": 100, "roughness_ra_um": 0.8}
+
+        def output():
+            return TrialOutput(truth="simulated", measurements=numbers, evidence=[self.evidence()])
+
+        first.record("offset", output(), attempt=1)
+        stored = dict(self.hub.state()["artifacts"])
+        with self.assertRaises(RunnerError) as caught:
+            second.record("offset", output(), attempt=1)
+        self.assertIn("Another runner", str(caught.exception))
+        self.assertEqual(self.hub.state()["artifacts"], stored)
+        # The hub itself refuses it too, whatever the caller checked first.
+        digest = next(iter(stored))
+        again = self.hub.record_trial(
+            "e1", arm="offset", attempt=1, truth="simulated", measurements=numbers, evidence=[digest]
+        )
+        self.assertFalse(again.ok)
+        self.assertIn("attempt 1 on arm offset is already recorded as trial 1", again.summary)
+        skipped = self.hub.record_trial(
+            "e1", arm="offset", attempt=3, truth="simulated", measurements=numbers, evidence=[digest]
+        )
+        self.assertIn("out of order", skipped.summary)
+        self.assertEqual([(t["arm"], t["attempt"]) for t in self.trials()], [("offset", 1)])
+
+    def test_a_runner_that_loses_an_attempt_to_another_stops_without_recording_it(self):
+        """The other runner's trial lands while this runner's trial is still running."""
+        other = self.runner()
+        made_up = self.source(WIN)
+
+        def source(request):
+            output = made_up(request)
+            if (request.arm, request.attempt) == ("adaptive", 2):
+                other.record(request.arm, made_up(request), attempt=request.attempt)
+            return output
+
+        with self.assertRaises(RunnerError):
+            self.runner().run(source)
+        trials = [(t["arm"], t["attempt"]) for t in self.trials()]
+        self.assertEqual(
+            trials, [("offset", 1), ("adaptive", 1), ("offset", 2), ("adaptive", 2)]
+        )
+        self.assertIsNone(self.hub.experiment("e1")["conclusion"])

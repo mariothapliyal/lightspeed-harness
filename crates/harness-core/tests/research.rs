@@ -129,6 +129,16 @@ struct TrialInput<'a> {
     roughness: f64,
 }
 
+/// The number the arm's next trial must carry.
+fn next_attempt(hub: &Hub, ctx: &Context, id: &str, arm: &str) -> u32 {
+    let state = hub.state(&ctx.tenant).unwrap();
+    let held = state.research.experiments.get(&exp(id));
+    let trials = held.map_or(0, |found| {
+        found.trials.iter().filter(|trial| trial.arm == arm).count()
+    });
+    trials as u32 + 1
+}
+
 fn trial(hub: &Hub, ctx: &Context, id: &str, input: TrialInput) -> ToolResult {
     let report = evidence(
         hub,
@@ -140,6 +150,7 @@ fn trial(hub: &Hub, ctx: &Context, id: &str, input: TrialInput) -> ToolResult {
         Command::Research(ResearchCommand::RecordTrial {
             experiment: exp(id),
             arm: input.arm.into(),
+            attempt: next_attempt(hub, ctx, id, input.arm),
             truth: input.truth,
             outcome: Outcome::Completed,
             measurements: BTreeMap::from([
@@ -171,6 +182,7 @@ fn failed(hub: &Hub, ctx: &Context, id: &str, arm: &str) -> ToolResult {
         Command::Research(ResearchCommand::RecordTrial {
             experiment: exp(id),
             arm: arm.into(),
+            attempt: next_attempt(hub, ctx, id, arm),
             truth: TruthKind::Measured,
             outcome: Outcome::Failed {
                 reason: "tool broke at 40% depth".into(),
@@ -413,6 +425,7 @@ fn bad_experiments_and_trials_are_refused_and_change_nothing() {
             Command::Research(ResearchCommand::RecordTrial {
                 experiment: exp("e1"),
                 arm: arm.into(),
+                attempt: next_attempt(&hub, &ctx, "e1", arm),
                 truth: TruthKind::Measured,
                 outcome: Outcome::Completed,
                 measurements: measurements
@@ -597,6 +610,7 @@ fn compare(hub: &Hub, ctx: &Context, id: &str, required: f64, base: &[f64], cand
                 Command::Research(ResearchCommand::RecordTrial {
                     experiment: exp(id),
                     arm: arm.into(),
+                    attempt: next_attempt(hub, ctx, id, arm),
                     truth: TruthKind::Measured,
                     outcome: Outcome::Completed,
                     measurements: BTreeMap::from([("cycle_time_s".to_owned(), num(*value))]),
@@ -857,4 +871,90 @@ fn many_limit_breaches_still_close_the_experiment() {
     assert_eq!(candidate.verdict, Some(Verdict::NotSupported));
     assert_eq!(candidate.reasons.len(), 9);
     assert!(candidate.reasons[8].contains("32 more"));
+}
+
+fn attempt(hub: &Hub, ctx: &Context, arm: &str, attempt: u32, time: f64) -> ToolResult {
+    let report = evidence(hub, ctx, &format!("{arm} {attempt} {time}"));
+    hub.execute(
+        ctx,
+        Command::Research(ResearchCommand::RecordTrial {
+            experiment: exp("e1"),
+            arm: arm.into(),
+            attempt,
+            truth: TruthKind::Measured,
+            outcome: Outcome::Completed,
+            measurements: BTreeMap::from([
+                ("cycle_time_s".to_owned(), num(time)),
+                ("roughness_ra_um".to_owned(), num(1.0)),
+            ]),
+            evidence: vec![report],
+            note: None,
+        }),
+    )
+}
+
+#[test]
+fn an_attempt_is_recorded_once_so_a_second_runner_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let first = context("acme");
+    let mut second = context("acme");
+    second.actor = harness_core::ActorId::parse("second-runner").unwrap();
+    assert!(open(&hub, &first, "e1", spec()).ok);
+
+    refused(&attempt(&hub, &first, "offset", 0, 100.0), "out of order");
+    refused(&attempt(&hub, &first, "offset", 2, 100.0), "out of order");
+    assert!(attempt(&hub, &first, "offset", 1, 100.0).ok);
+
+    // A second runner that read the experiment before that trial landed.
+    let before = hub.state(&first.tenant).unwrap();
+    let again = attempt(&hub, &second, "offset", 1, 100.0);
+    refused(
+        &again,
+        "attempt 1 on arm offset is already recorded as trial 1",
+    );
+    refused(&again, "Another runner");
+    // The same result under the next number is a new try, which the hub cannot tell
+    // from an honest one; the refusal above is what tells the caller not to send it.
+    assert_eq!(hub.state(&first.tenant).unwrap().research, before.research);
+
+    // Each arm counts its own tries, and two callers taking turns are accepted.
+    assert!(attempt(&hub, &second, "adaptive", 1, 80.0).ok);
+    assert!(attempt(&hub, &first, "offset", 2, 101.0).ok);
+    refused(
+        &attempt(&hub, &second, "adaptive", 1, 80.0),
+        "already recorded",
+    );
+    let state = hub.state(&first.tenant).unwrap();
+    let attempts: Vec<(String, Option<u32>)> = state.research.experiments[&exp("e1")]
+        .trials
+        .iter()
+        .map(|trial| (trial.arm.clone(), trial.attempt))
+        .collect();
+    assert_eq!(
+        attempts,
+        [
+            ("offset".to_owned(), Some(1)),
+            ("adaptive".to_owned(), Some(1)),
+            ("offset".to_owned(), Some(2)),
+        ]
+    );
+    hub.verify(&first.tenant).unwrap();
+}
+
+#[test]
+fn a_trial_recorded_before_attempts_existed_still_reads_and_keeps_its_bytes() {
+    let old = serde_json::json!({
+        "kind": "trial_recorded",
+        "experiment": "e1",
+        "n": 1,
+        "arm": "offset",
+        "truth": "measured",
+        "outcome": {"status": "failed", "reason": "tool broke"},
+        "measurements": {},
+        "evidence": [],
+        "note": null
+    });
+    let read: harness_core::research::ResearchEvent = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&read).unwrap(), old);
 }
