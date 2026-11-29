@@ -64,11 +64,14 @@ PYTHONPATH=python python3 -m lightspeed_agent plan.json
   "spec": { "...": "an experiment specification, as in docs/16-rnd-harness.md" },
   "trial_command": ["python3", "run_trial.py"],
   "max_attempts_per_arm": 6,
+  "run": { "id": "pocket-run-1" },
   "promote": { "practice": "adaptive-pockets-6061", "statement": "Use adaptive clearing on 6061 pockets." }
 }
 ```
 
 The trial command is run once per trial, in the folder the runner was started in, with `LSH_TRIAL_DIR` naming an empty folder for that trial's evidence. It reads the request (`experiment`, `arm`, `parameters`, `conditions`, `metrics`, `truth`, `attempt`) as JSON on standard input and prints the trial as JSON: `truth`, and either `measurements` with `evidence` (a list of `path` and `media_type`, relative to and inside that folder) or `failed` with the reason. The runner prints one JSON report and exits 0 only if the hub concluded the experiment and any promotion asked for was made. A finished plan can be run again: it records nothing, and if the practice is already promoted from this experiment and arm with the same statement, the report says `"already": true` and the exit is 0. Options must be spelled in full; an abbreviation such as `--tenan` is refused.
+
+The optional `run` object enables the run ledger. The report then includes `run.id`, `run.outcome`, and the `run.receipt` digest when the run closes, even on a trial error. The ledger outcome is separate from the experiment's exit status. Do not reuse a finished run ID; choose a new ID and optionally set `"resumes": "pocket-run-1"` in the run object. Picking up an existing experiment leaves the new receipt incomplete because that run did not open the experiment. Omit `run` for the original behaviour.
 
 ## Tests
 

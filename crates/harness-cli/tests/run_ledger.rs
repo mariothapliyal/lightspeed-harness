@@ -70,6 +70,54 @@ impl Lsh {
 }
 
 #[test]
+fn start_can_resume_an_existing_run_but_refuses_an_unknown_parent() {
+    let lsh = Lsh::new();
+    let tenant = "acme";
+    let procedure = lsh.procedure(tenant, "demo");
+    let env = lsh.file("env.json", "{}");
+    lsh.start(tenant, "prior", &procedure, &env);
+    lsh.ok(tenant, &["run", "finish", "prior"]);
+
+    let before = lsh.ok(tenant, &["state"]);
+    let (code, refusal) = lsh.run(
+        tenant,
+        &[
+            "run",
+            "start",
+            "next",
+            "--procedure",
+            &procedure,
+            "--env",
+            &env,
+            "--resumes",
+            "missing",
+        ],
+    );
+    assert_eq!(code, 1, "{refusal:#}");
+    assert!(refusal["summary"].as_str().unwrap().contains("missing"));
+    assert_eq!(lsh.ok(tenant, &["state"]), before);
+
+    lsh.ok(
+        tenant,
+        &[
+            "run",
+            "start",
+            "next",
+            "--procedure",
+            &procedure,
+            "--env",
+            &env,
+            "--resumes",
+            "prior",
+        ],
+    );
+    assert_eq!(
+        lsh.ok(tenant, &["run", "show", "next"])["state"]["resumes"],
+        "prior"
+    );
+}
+
+#[test]
 fn action_digest_and_approve_round_trip_without_executing_the_proposal() {
     let lsh = Lsh::new();
     let tenant = "acme";

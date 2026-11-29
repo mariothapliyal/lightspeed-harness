@@ -13,7 +13,8 @@ use crate::result::ToolResult;
 use crate::state::ArtifactInfo;
 
 const MAX_PROCEDURE_STEPS: usize = 64;
-const MAX_STEP_ATTEMPTS: u32 = 100;
+// The experiment runner budgets up to two attempts per trial by default.
+const MAX_STEP_ATTEMPTS: usize = 2 * crate::research::MAX_TRIALS;
 const MAX_ENV_ENTRIES: usize = 32;
 const MAX_ENV_ENTRY_BYTES: usize = 256;
 const MAX_REASON_BYTES: usize = 2_000;
@@ -516,7 +517,7 @@ impl LedgerState {
                 "attempt",
                 format!("step {step} already has an open attempt"),
             )),
-            Some(attempt) if attempt.number >= MAX_STEP_ATTEMPTS => Err(Error::invalid(
+            Some(attempt) if attempt.number as usize >= MAX_STEP_ATTEMPTS => Err(Error::invalid(
                 "attempt",
                 format!("step {step} already has {MAX_STEP_ATTEMPTS} attempts"),
             )),
