@@ -1,7 +1,7 @@
 ---
 title: "Harness: roadmap"
 status: Current
-last_updated_utc: "2026-11-27T08:13:11Z"
+last_updated_utc: "2026-11-29"
 ---
 
 # Roadmap
@@ -32,6 +32,8 @@ The workspace tests were run on the rebased phase 2 implementation at `9245a07`.
 | **9. Widen** | Second machine type, turning, further adapters, autonomy levels above A1 | The fixed suite passes on a second machine profile |
 
 Evaluation, security controls and the ratchet run through every phase.
+
+The [first three multi-axis engine steps](15-multi-axis-engine.md#build-order) are built as library components. Phase 4 still needs the job manifest, planner, post, decoder and export gate.
 
 The [R&D harness](16-rnd-harness.md) runs alongside the phases. Its records and verdict rule are built on phase 0. It gains simulated trials with the machining engine, measured trials from phase 5, and planners that read its practices from phase 4.
 

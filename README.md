@@ -4,7 +4,7 @@ The engineering-agent harness for Lightspeed OS, by Lightspeed Metal Limited (Au
 
 The harness lets agents submit, inspect, check and quote parts, with results tied to evidence. The roadmap adds design edits, machining plans and release, including a planned machining engine for 3-axis, 4-axis, 3+2 and simultaneous 5-axis work. The same contracts serve Lightspeed's own component R&D and customers' agents.
 
-**Status: phases 0–2 of the [roadmap](docs/13-roadmap.md) and steps 1–2 of the [multi-axis engine](docs/15-multi-axis-engine.md) are built and tested.** Phase 2 adds design-for-manufacture (DFM) checks against declared shop capabilities, options with estimated cost effects, and revision-bound quotes over customer MCP and HTTP. No real machine, controller or live model was used in the phase 2 proof. The kinematics, tooling, solver and stock model are tested; the multi-axis engine has not been checked against a real machine or controller.
+**Status: phases 0–2 of the [roadmap](docs/13-roadmap.md) and steps 1–3 of the [multi-axis engine](docs/15-multi-axis-engine.md) are built and tested.** Phase 2 adds design-for-manufacture (DFM) checks against declared shop capabilities, options with estimated cost effects, and revision-bound quotes over customer MCP and HTTP. No real machine, controller or live model was used in the phase 2 proof. The multi-axis verifier uses declared profiles and geometry; it has not been checked against a real machine, external simulator or controller.
 
 ## Why it exists
 
@@ -71,6 +71,7 @@ The design rests on a review of 18 public code bases read at pinned commits, the
 | Phase 1 measures five fixed STEP parts to within 1e-9 of hand maths, and their STL exports agree by a second method to 0.1% | Geometry beyond planes and cylinders bounded by lines and circles; drawings, PDF or AP242 PMI intake; any real model turn |
 | The R&D harness computes verdicts and records simulated stock trials with hub-stored evidence | Any experiment on a real machine, external simulator or live model |
 | The [phase 2 exit proof](crates/harness-gateway/tests/exit_proof.rs) was run: a scripted MCP client gets a blocking finding and a refusal, submits revised STEP files, compares quotes against hand calculations, and reads the earlier quote as void. An HTTP test verifies bearer-token authentication and tenant isolation. | Quote accuracy against actual machining, automated CAD edits, order tools, or delegated identity |
+| The [step 3 move suite](crates/harness-kinematics/tests/verify.rs) passes known-clear moves and blocks declared limit violations and contacts, including between clear endpoints. | Real X1 limits and geometry, controller feed or interpolation, or release-gate integration |
 
 ## What is built
 
@@ -88,6 +89,7 @@ The design rests on a review of 18 public code bases read at pinned commits, the
 | R&D runner (Python) | The agent-side piece that drives an experiment from open to a promoted practice, through `lsh` only. See [`python/`](python/README.md) |
 | Measurement readers | Read a measurement or simulation report (CSV or JSON) into named values with units; refuse a missing unit, a non-number or an undeclared kind. Not yet called by the hub |
 | Multi-axis stock model | Tracks definite and possible material in box and round blanks, including undercuts and joint-linear rotary sweeps |
+| Multi-axis verifier | Checks joint-linear moves against declared axis limits, stock, protected target material, tool assembly and attached body envelopes |
 | Experiment design | Expands a parameter grid (for example stepover x feed) into a bounded, repeatable list of experiment arms. Not yet called by the hub |
 | Evidence | Inspections, requirement checks and DFM checks are recorded with reports and the inputs they depend on |
 | Shop declarations and advice | Staff declare versioned machine profiles and a price book; customers can discover machine limits, run DFM and ask for estimated effects of changes |
@@ -118,7 +120,7 @@ For phase 2, set `LSH_SHOP` or `--shop` to the shop tenant. From that tenant, us
 
 The hub serializes writes per tenant and reloads state after another process commits. A running server can read shop declarations written by a separate CLI process using the same data directory. Keep HTTP on loopback or behind a TLS proxy.
 
-Stock bounds depend on the declared blank envelope and cutter radial tolerances. Sweeps model linear interpolation of machine joints, not controller-specific tool-centre-point compensation. Clearance and travel verification are not part of the stock model.
+Stock bounds depend on the declared blank envelope and cutter radial tolerances. The verifier uses the same joint-linear sweeps, not controller-specific tool-centre-point compensation. Possible contacts and missing speed limits for moving axes block the move.
 
 ## Repository checks
 

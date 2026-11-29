@@ -1,0 +1,196 @@
+//! Blocking checks for joint-linear motion against declared geometry and limits.
+
+mod collision;
+mod limits;
+
+use std::collections::HashSet;
+
+use thiserror::Error;
+
+use super::{kinematic::JointMotion, Stock, MAX_SWEEP_STEPS};
+use crate::{JointPose, Machine, Side, SolveError, ToolAssembly, Vec3, WorkOffset, Workpiece};
+
+pub use super::kinematic::BodyFrame;
+pub use collision::{Contact, Obstacle, ToolMember};
+pub use limits::LimitFinding;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoveKind {
+    Traverse,
+    Cut,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct JointMove<'a> {
+    pub start: &'a JointPose,
+    pub end: &'a JointPose,
+    /// Elapsed seconds, not a controller-specific feed word.
+    pub duration_s: f64,
+    pub kind: MoveKind,
+}
+
+/// A closed box in its attachment's home coordinates, except Part boxes,
+/// whose coordinates are relative to the work offset. Declare an envelope
+/// containing the body, including its position and geometry uncertainty.
+#[derive(Debug, Clone, Copy)]
+pub struct Body<'a> {
+    pub id: &'a str,
+    pub frame: BodyFrame,
+    pub min_mm: Vec3,
+    pub max_mm: Vec3,
+    /// True only for an intentional stock contact, such as a jaw or table.
+    pub allow_stock_contact: bool,
+}
+
+#[derive(Debug)]
+pub struct VerificationSetup<'a> {
+    pub machine: &'a Machine,
+    pub tool: &'a ToolAssembly,
+    pub work_offset: &'a WorkOffset,
+    pub bodies: &'a [Body<'a>],
+    /// Intentional body contacts only (for instance, mounted fixture to table).
+    pub allowed_contacts: &'a [(&'a str, &'a str)],
+    /// One entry in profile rotary order; required for axes declaring load limits.
+    pub rotary_workpieces: &'a [Option<Workpiece>],
+    /// Protected target material in part coordinates. This may be inset by a
+    /// declared machining tolerance; contact with the protected region blocks.
+    pub target: &'a Stock,
+    /// Number of full-motion interval enclosures (1–1024).
+    pub subdivisions: u32,
+}
+
+#[derive(Debug, Error, PartialEq)]
+pub enum VerificationError {
+    #[error(transparent)]
+    Kinematics(#[from] SolveError),
+    #[error("verification requires a finite, positive move duration")]
+    Duration,
+    #[error("verification requires 1 to {MAX_SWEEP_STEPS} sweep subdivisions")]
+    Subdivisions,
+    #[error("invalid or duplicate body declaration {0:?}")]
+    Body(String),
+    #[error("allowed body contact must name two different declared bodies: {0:?}, {1:?}")]
+    AllowedContact(String, String),
+    #[error("declare one optional workpiece per rotary axis in profile order")]
+    WorkpieceCount,
+    #[error("stock and target grids must agree to compare remaining material")]
+    TargetGrid,
+}
+
+/// A witness uses the inner material/tool bounds and a pose on the move.
+/// Otherwise an overlap of outer bounds is possible and still blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Evidence {
+    Witnessed,
+    Possible,
+}
+
+#[derive(Debug)]
+pub struct MoveReport {
+    pub limits: Vec<LimitFinding>,
+    pub contacts: Vec<Contact>,
+    /// In part coordinates. Present only when the move has no findings.
+    pub next_stock: Option<Stock>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TargetDifference {
+    pub missing: Option<Evidence>,
+    pub leftover: Option<Evidence>,
+}
+
+impl VerificationSetup<'_> {
+    /// Verifies one move without changing the input stock. Replay a sequence
+    /// by passing the previous report's next stock, stopping at any finding.
+    pub fn verify_move(
+        &self,
+        movement: JointMove<'_>,
+        stock: &Stock,
+    ) -> Result<MoveReport, VerificationError> {
+        self.validate(&movement)?;
+        let frame = self.work_offset.frame().map_err(SolveError::from)?;
+        let motion = JointMotion {
+            machine: self.machine,
+            tool: self.tool,
+            frame: &frame,
+            start: movement.start,
+            end: movement.end,
+        };
+        let limits = limits::check(self, &movement);
+        let (contacts, replayed) = collision::check(self, &motion, movement.kind, stock);
+        let next_stock = (limits.is_empty() && contacts.is_empty()).then_some(replayed);
+        Ok(MoveReport {
+            limits,
+            contacts,
+            next_stock,
+        })
+    }
+
+    /// Compare the replay result to a registered target on the same grid.
+    /// A possible difference is not proof of net shape.
+    pub fn compare_target(&self, stock: &Stock) -> Result<TargetDifference, VerificationError> {
+        if self.target.axes != stock.axes {
+            return Err(VerificationError::TargetGrid);
+        }
+        let one_sided = |actual: &Stock, expected: &Stock| {
+            use super::Material::{Certain, Empty};
+            let mut evidence = None;
+            for (&a, &b) in actual.cells.iter().zip(&expected.cells) {
+                match (a, b) {
+                    (Certain, Empty) => return Some(Evidence::Witnessed),
+                    (a, b) if a != Empty && b != Certain => evidence = Some(Evidence::Possible),
+                    _ => (),
+                }
+            }
+            evidence
+        };
+        Ok(TargetDifference {
+            missing: one_sided(self.target, stock),
+            leftover: one_sided(stock, self.target),
+        })
+    }
+
+    fn validate(&self, movement: &JointMove<'_>) -> Result<(), VerificationError> {
+        if !movement.duration_s.is_finite() || movement.duration_s <= 0.0 {
+            return Err(VerificationError::Duration);
+        }
+        if !(1..=MAX_SWEEP_STEPS).contains(&self.subdivisions) {
+            return Err(VerificationError::Subdivisions);
+        }
+        let rotary = &self.machine.profile().rotary;
+        if self.rotary_workpieces.len() != rotary.len() {
+            return Err(VerificationError::WorkpieceCount);
+        }
+        let mut ids = HashSet::new();
+        for body in self.bodies {
+            let valid_frame = match body.frame {
+                BodyFrame::Table(i) => rotary.get(i).is_some_and(|a| a.side == Side::Table),
+                BodyFrame::Head(i) => rotary.get(i).is_some_and(|a| a.side == Side::Head),
+                _ => true,
+            };
+            let [x, y, z] = super::components(body.max_mm - body.min_mm);
+            if !valid_frame
+                || body.id.trim().is_empty()
+                || !ids.insert(body.id)
+                || !body.min_mm.is_finite()
+                || !body.max_mm.is_finite()
+                || ![x, y, z].into_iter().all(|d| d.is_finite() && d > 0.0)
+            {
+                return Err(VerificationError::Body(body.id.to_owned()));
+            }
+        }
+        for &(a, b) in self.allowed_contacts {
+            if a == b || !ids.contains(a) || !ids.contains(b) {
+                return Err(VerificationError::AllowedContact(
+                    a.to_owned(),
+                    b.to_owned(),
+                ));
+            }
+        }
+        self.machine
+            .forward(movement.start, self.tool, self.work_offset)?;
+        self.machine
+            .forward(movement.end, self.tool, self.work_offset)?;
+        Ok(())
+    }
+}

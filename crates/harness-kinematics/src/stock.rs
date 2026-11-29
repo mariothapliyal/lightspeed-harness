@@ -2,6 +2,7 @@
 
 mod interval;
 mod kinematic;
+pub mod verify;
 mod volume;
 
 use serde::{Deserialize, Serialize};
@@ -158,6 +159,33 @@ impl Stock {
             });
         }
         Ok(stock)
+    }
+
+    /// Declare an independent rectangular material region on this stock's grid,
+    /// for example a protected target. The grid must enclose the outer box.
+    pub fn box_on_grid(&self, inner: [Vec3; 2], outer: [Vec3; 2]) -> Result<Self, StockError> {
+        let [min, max] = inner.map(components);
+        let [outer_min, outer_max] = outer.map(components);
+        if !(0..3).all(|i| {
+            self.axes[i].first().is_some_and(|c| c.lo <= outer_min[i])
+                && self.axes[i].last().is_some_and(|c| outer_max[i] <= c.hi)
+                && outer_min[i] <= min[i]
+                && min[i] < max[i]
+                && max[i] <= outer_max[i]
+        }) {
+            return Err(StockError::Envelope);
+        }
+        let mut target = self.clone();
+        target.classify_blank(|cell| {
+            if (0..3).any(|i| cell[i].hi < outer_min[i] || cell[i].lo > outer_max[i]) {
+                Material::Empty
+            } else if (0..3).all(|i| min[i] <= cell[i].lo && cell[i].hi <= max[i]) {
+                Material::Certain
+            } else {
+                Material::Possible
+            }
+        });
+        Ok(target)
     }
 
     /// Bound a round blank by coaxial inner and outer cylinders. The caller
@@ -326,30 +354,20 @@ impl Stock {
         };
         let cutter = Cutter::new(tool);
         let mut next = self.clone();
-        let mut start_t = I::point(0.0);
-        let mut from = motion.at(start_t);
-        for i in 1..=subdivisions {
-            let end_t = if i == subdivisions {
-                I::point(1.0)
-            } else {
-                (I::point(f64::from(i)) / I::point(f64::from(subdivisions))).clamp(0.0, 1.0)
-            };
-            let to = motion.at(end_t);
-            next.subtract(&cutter, motion.at(I::new(start_t.lo, end_t.hi)), from, to);
-            start_t = end_t;
+        let mut from = motion.at(I::point(0.0));
+        for [span, _, to] in spans(subdivisions) {
+            let to = motion.at(to);
+            next.subtract(&cutter, motion.at(span), from, to);
             from = to;
         }
         Ok(next)
     }
 
     fn subtract(&mut self, cutter: &Cutter, span: Placement, from: Placement, to: Placement) {
-        let ranges: [(usize, usize); 3] = std::array::from_fn(|i| {
-            let envelope = span.tip[i] + I::new(-cutter.reach, cutter.reach);
-            (
-                self.axes[i].partition_point(|cell| cell.hi < envelope.lo),
-                self.axes[i].partition_point(|cell| cell.lo <= envelope.hi),
-            )
-        });
+        let ranges = self.cell_ranges(
+            span.tip
+                .map(|tip| tip + I::new(-cutter.reach, cutter.reach)),
+        );
         let [(x0, x1), (y0, y1), (z0, z1)] = ranges;
         let [nx, ny, _] = self.axes.each_ref().map(Vec::len);
         for z in z0..z1 {
@@ -369,6 +387,31 @@ impl Stock {
             }
         }
     }
+
+    fn cell_ranges(&self, bounds: Vector) -> [(usize, usize); 3] {
+        std::array::from_fn(|i| {
+            let envelope = bounds[i];
+            (
+                self.axes[i].partition_point(|cell| cell.hi < envelope.lo),
+                self.axes[i].partition_point(|cell| cell.lo <= envelope.hi),
+            )
+        })
+    }
+}
+
+fn spans(subdivisions: u32) -> impl Iterator<Item = [I; 3]> {
+    let mut from = I::point(0.0);
+    (1..=subdivisions).map(move |i| {
+        let to = if i == subdivisions {
+            I::point(1.0)
+        } else {
+            (I::point(f64::from(i)) / I::point(f64::from(subdivisions))).clamp(0.0, 1.0)
+        };
+        let span = I::new(from.lo, to.hi);
+        let result = [span, from, to];
+        from = to;
+        result
+    })
 }
 
 fn components(v: Vec3) -> [f64; 3] {

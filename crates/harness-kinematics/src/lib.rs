@@ -6,6 +6,7 @@ mod machine;
 mod math;
 mod solver;
 pub mod stock;
+pub use stock::verify;
 mod tool;
 mod work_offset;
 
