@@ -696,6 +696,9 @@ mod tests {
         assert_eq!(quote["metadata"]["status"], "valid");
     }
 
+    /// Long enough for a loaded CI disk; only reached when a test is failing.
+    const PATIENCE: Duration = Duration::from_secs(30);
+
     fn assert_progress_during_lock_wait(
         root: &std::path::Path,
         hub: &Hub,
@@ -721,9 +724,7 @@ mod tests {
         let address = server.local_addr().unwrap();
         let send = |token, tool, body: &str| {
             let mut socket = TcpStream::connect(address).unwrap();
-            socket
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
+            socket.set_read_timeout(Some(PATIENCE)).unwrap();
             write!(socket, "POST /v1/tools/{tool} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\nExpect: 100-continue\r\n\r\n", body.len()).unwrap();
             let mut reader = BufReader::new(socket);
             assert_eq!(status(&mut reader), 100);
@@ -759,29 +760,37 @@ mod tests {
                 .unwrap();
             let blocked = first_response.get_ref().peek(&mut [0]);
 
+            // The lock stays held until the unrelated tenant has answered, so a
+            // slow disk only costs time; a write stalled behind the lock never
+            // answers and fails the wait below.
             let second = r#"{"part":"second","name":"Second"}"#;
             let mut second_response = send(other_token, "part.create", second);
             second_response
                 .get_ref()
-                .set_read_timeout(Some(Duration::from_millis(500)))
+                .set_read_timeout(Some(PATIENCE))
                 .unwrap();
             let progress = second_response.get_ref().peek(&mut [0]);
+            first_response.get_ref().set_nonblocking(true).unwrap();
+            let still_blocked = first_response.get_ref().peek(&mut [0]);
+            first_response.get_ref().set_nonblocking(false).unwrap();
             drop(lock);
 
             first_response
                 .get_ref()
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
-            second_response
-                .get_ref()
-                .set_read_timeout(Some(Duration::from_secs(2)))
+                .set_read_timeout(Some(PATIENCE))
                 .unwrap();
             let first = response(&mut first_response);
             response(&mut second_response);
+            let waiting = |peeked: &io::Result<usize>| matches!(peeked, Err(error) if matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock));
             assert!(
-                matches!(blocked, Err(ref error) if matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock))
+                waiting(&blocked),
+                "{tool} answered while the {locked_tenant} lock was held: {blocked:?}"
             );
-            assert!(matches!(progress, Ok(1)), "unrelated tenant did not respond within 500 ms while {tool} waited on the {locked_tenant} lock: {progress:?}");
+            assert!(matches!(progress, Ok(1)), "unrelated tenant did not respond while {tool} waited on the {locked_tenant} lock: {progress:?}");
+            assert!(
+                waiting(&still_blocked),
+                "{tool} answered before the {locked_tenant} lock was released: {still_blocked:?}"
+            );
             first
         })
     }
