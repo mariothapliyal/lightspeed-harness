@@ -29,7 +29,7 @@ from .hub import Hub, HubError, Refused
 from .research import Evidence, ExperimentRunner, RunnerError, TrialOutput, TrialRequest
 from .run_ledger import LedgerRunner
 
-PLAN_KEYS = {"experiment", "spec", "trial_command", "max_attempts_per_arm", "promote", "run"}
+PLAN_KEYS = {"experiment", "spec", "trial_command", "max_attempts_per_arm", "promote", "run", "tiers"}
 TRIAL_KEYS = {"truth", "measurements", "evidence", "failed", "note"}
 
 

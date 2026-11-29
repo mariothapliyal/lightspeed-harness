@@ -18,11 +18,12 @@
     "baseline": "baseline",
     "criterion": {
       "primary": "reconstruct_failed_run_s",
-      "min_improvement_percent": null,
-      "min_trials": null,
+      "min_improvement_percent": 20,
+      "min_trials": 3,
       "evidence": "measured"
     }
   },
+  "tiers": {"silver": 20, "gold": 30},
   "trial_command": [],
   "run": {"id": "ledger-value-run-1"}
 }

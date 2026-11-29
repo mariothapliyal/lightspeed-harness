@@ -75,7 +75,7 @@ The optional `run` object enables the run ledger. The report then includes `run.
 
 ## Ledger-value tools
 
-The [ledger-value plan template](plans/ledger-value.json) compares raw records and the run ledger. Before using it, set `min_improvement_percent` and `min_trials` and supply a `trial_command` that captures human measurements. The template does not open the experiment or generate timings.
+The [ledger-value plan template](plans/ledger-value.json) compares raw records and the run ledger. It fixes the hub's Silver criterion at 20% faster reconstruction with three measured trials per arm. The plan's `tiers` records Silver (20%) and Gold (30%) for reference; it is not passed to the hub. Supply a `trial_command` that captures human measurements. The template does not open the experiment or generate timings.
 
 From the repo root after building `lsh`, use an empty root for the reconstruction task:
 
@@ -92,6 +92,8 @@ PYTHONPATH=python python3 -m lightspeed_agent.ledger_value measure --root ./data
 ```
 
 The JSON uses the first finished runs in start order (default 20) and the first approval decisions in event order (same limit). It includes sample counts. No finished runs yields a `null` share. Approval wait is the decision timestamp minus the timestamp of the event cited by `seen`, since proposals are not timestamped. A backwards clock yields a `null` wait. Reconstruction and affected-run lookup are timed by people.
+
+The JSON also reports `tier` for the tenant's `ledger-value` experiment. A hub-supported ledger arm is `gold` if the hub recorded at least 30% improvement on reconstruction time and `silver` otherwise. A concluded result that was not supported is `none`; a missing or unconcluded experiment yields `null`. If the conclusion has no recorded improvement percentage for the ledger arm, the command reports an error.
 
 ## Tests
 

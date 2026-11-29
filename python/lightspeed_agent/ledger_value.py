@@ -13,6 +13,23 @@ from .hub import Hub, HubError, Refused
 from .research import RunnerError
 
 
+GOLD_PERCENT = 30
+
+
+def _concluded_tier(hub: Hub) -> str | None:
+    experiment = hub.experiment("ledger-value")
+    conclusion = experiment["conclusion"] if experiment is not None else None
+    if conclusion is None:
+        return None
+    candidate = next((arm for arm in conclusion["candidates"] if arm["arm"] == "ledger"), None)
+    improvement = candidate.get("improvement_percent") if candidate is not None else None
+    if improvement is None:
+        raise HubError("the ledger-value conclusion has no recorded improvement percentage for the ledger arm")
+    if candidate["verdict"] != "supported":
+        return "none"
+    return "gold" if improvement >= GOLD_PERCENT else "silver"
+
+
 def measure(hub: Hub, limit: int = 20) -> dict[str, Any]:
     if limit < 1:
         raise ValueError("limit must be a positive integer")
@@ -24,6 +41,7 @@ def measure(hub: Hub, limit: int = 20) -> dict[str, Any]:
         elapsed = approval["decision_at_ms"] - approval["seen_at_ms"]
         approvals.append({**approval, "wait_ms": elapsed if elapsed >= 0 else None})
     return {
+        "tier": _concluded_tier(hub),
         "run_completion": {
             "count": len(finished),
             "completed": completed,

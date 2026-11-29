@@ -3,41 +3,97 @@
 import contextlib
 import io
 import json
+import sys
 
 from lightspeed_agent import Hub
 from lightspeed_agent.cli import main as run_plan
 from lightspeed_agent.ledger_value import main, measure
 
-from .support import HubCase, REPO
+from .support import HubCase, REPO, spec
+
+
+TIMED_TRIAL = """
+import json, os, sys
+from pathlib import Path
+
+request = json.load(sys.stdin)
+times = json.loads(sys.argv[1])[request["arm"]]
+Path(os.environ["LSH_TRIAL_DIR"], "test-notes.txt").write_text("Synthetic test timing")
+print(json.dumps({
+    "truth": request["truth"],
+    "measurements": {
+        "reconstruct_failed_run_s": times[request["attempt"] - 1],
+        "completed_run_share": 1,
+        "find_affected_runs_s": 50,
+        "approval_wait_ms": 500,
+    },
+    "evidence": [{"path": "test-notes.txt", "media_type": "text/plain"}],
+}))
+"""
 
 
 class LedgerValue(HubCase):
-    def invoke(self, cli, *args):
+    def invoke(self, cli, *args, hub=None):
+        hub = self.hub if hub is None else hub
         stdout = io.StringIO()
         with contextlib.redirect_stdout(stdout):
             code = cli([
-                *args, f"--root={self.root}", "--tenant=acme", "--actor=agent-1",
-                f"--lsh={self.hub.lsh}",
+                *args, f"--root={hub.root}", f"--tenant={hub.tenant}", f"--actor={hub.actor}",
+                f"--lsh={hub.lsh}",
             ])
         return code, json.loads(stdout.getvalue())
 
     def test_plan_template_refuses_each_unset_criterion_before_writing(self):
-        template = REPO / "python" / "plans" / "ledger-value.json"
-        code, out = self.invoke(run_plan, str(template))
-        self.assertEqual(code, 1)
-        self.assertIn("min_improvement_percent, min_trials", out["error"])
-        plan = json.loads(template.read_text())
-        plan["trial_command"] = ["must-not-run"]
+        keys = ("min_improvement_percent", "min_trials")
+        plan = {
+            "experiment": "unconfigured",
+            "trial_command": ["must-not-run"],
+            "run": {"id": "unconfigured-run"},
+        }
         path = self.folder / "partly-filled.json"
-        for key in ("min_improvement_percent", "min_trials"):
-            with self.subTest(key=key):
-                plan["spec"]["criterion"].update(min_improvement_percent=10, min_trials=3)
-                plan["spec"]["criterion"][key] = None
+        for unset in (keys, keys[:1], keys[1:]):
+            with self.subTest(unset=unset):
+                plan["spec"] = spec(**dict.fromkeys(unset))
                 path.write_text(json.dumps(plan))
                 code, out = self.invoke(run_plan, str(path))
                 self.assertEqual(code, 1)
-                self.assertTrue(out["error"].endswith(key), out)
+                self.assertTrue(out["error"].endswith(", ".join(unset)), out)
                 self.assertFalse(self.root.exists())
+
+    def test_measure_reports_the_tier_from_the_hub_conclusion(self):
+        plan = json.loads((REPO / "python" / "plans" / "ledger-value.json").read_text())
+        self.assertEqual(plan["tiers"], {"silver": 20, "gold": 30})
+        criterion = plan["spec"]["criterion"]
+        self.assertEqual(criterion["min_improvement_percent"], plan["tiers"]["silver"])
+        self.assertEqual(criterion["min_trials"], 3)
+        path = self.folder / "plan.json"
+        for tier, baseline, ledger, verdict, improvement in [
+            ("gold", 100, [70, 70, 70], "supported", 30),
+            ("silver", 100, [80, 80, 80], "supported", 20),
+            ("none", 100, [81, 81, 81], "not_supported", 19),
+            ("none", 100, [0, 0, 150], "inconclusive", 50),
+            (None, 0, [0, 0, 0], "inconclusive", None),
+        ]:
+            with self.subTest(tier=tier, verdict=verdict):
+                hub = Hub(self.folder / verdict / str(improvement), "acme", "agent-1", lsh=self.hub.lsh)
+                times = json.dumps({"baseline": [baseline] * 3, "ledger": ledger})
+                plan["trial_command"] = [sys.executable, "-c", TIMED_TRIAL, times]
+                path.write_text(json.dumps(plan))
+                code, report = self.invoke(run_plan, str(path), hub=hub)
+                self.assertEqual(code, 0, report)
+                self.assertEqual(len(report["trials_recorded"]), 6)
+                candidate, = report["conclusion"]["candidates"]
+                self.assertEqual(candidate["verdict"], verdict)
+                self.assertEqual(candidate["improvement_percent"], improvement)
+                before = hub.verify()
+                code, measured = self.invoke(main, "measure", hub=hub)
+                if improvement is None:
+                    self.assertEqual(code, 1, measured)
+                    self.assertIn("no recorded improvement percentage", measured["error"])
+                else:
+                    self.assertEqual(code, 0, measured)
+                    self.assertEqual(measured["tier"], tier)
+                self.assertEqual(hub.verify(), before)
 
     def test_seed_failure_has_an_incomplete_receipt_and_does_not_overwrite_a_root(self):
         code, out = self.invoke(main, "seed-failure")
@@ -78,6 +134,7 @@ class LedgerValue(HubCase):
         approve(other, "other-run", "approve")
         other.finish_run("other-run").require()
         empty = measure(self.hub)
+        self.assertIsNone(empty["tier"])
         self.assertEqual(empty["run_completion"], {"count": 0, "completed": 0, "share": None, "runs": []})
         self.assertEqual(empty["approval_wait"], {"count": 0, "approvals": []})
 

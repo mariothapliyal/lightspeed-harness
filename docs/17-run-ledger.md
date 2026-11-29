@@ -1,7 +1,7 @@
 ---
 title: "Harness: run ledger (spec and plan)"
 status: Steps 1–7 and step 8 tooling built; measures experiment pending
-last_updated_utc: "2026-11-29T10:44:08Z"
+last_updated_utc: "2026-11-29T10:50:38Z"
 ---
 
 # Run ledger: spec and plan
@@ -226,7 +226,7 @@ Taken from the research note's "measure whether it works". They are measured as 
 | Time to find runs affected by a bad version | Timed `lsh run find` for a named skill or input | Same question answered by hand from the log |
 | Approval wait | Time from the event cited by the decision's `seen` sequence to the decision event | First 20 approvals |
 
-The [plan template](../python/plans/ledger-value.json) leaves `min_improvement_percent` and `min_trials` unset; the runner refuses it until both are filled. Mario sets the criterion before opening the experiment. A human timing command must also be supplied. Stoke's business figures are not used as targets.
+Mario set Silver at **20% faster**, Gold at **30% faster**, with **three measured trials per arm**. The [plan template](../python/plans/ledger-value.json) uses reconstruction time as the primary metric and fixes the hub's pass criterion at Silver. The `measure` tool reports Gold only if the hub supported the ledger arm and its recorded improvement is at least 30%; a supported result below 30% is Silver. A concluded result the hub did not support earns neither tier; if the conclusion has no improvement figure at all, `measure` reports an error rather than deriving one. A human timing command must still be supplied. Stoke's business figures are not used as targets.
 
 The [ledger-value tools](../python/README.md#ledger-value-tools) seed a reproducible failed trial in a fresh root and report measures 2 and 4 from one committed, tenant-scoped event snapshot. The run sample is the first 20 finished runs in start order; open runs are excluded. Approval decisions are sampled in event order. The hub does not record a proposal timestamp, so the timestamp of the event cited by `seen` is a proxy, not a measured proposal-to-decision latency. If the clock moved backwards, the sample's wait is `null`. People time reconstruction and affected-run lookup; the tools do not supply those times.
 
@@ -246,7 +246,7 @@ Each step lands as its own pull request, ends in a proof, and comes with tests t
 | 5 | Built: reverse lookups and `lsh run` | Every `find` form returns exactly the runs seeded for it, and none from another tenant |
 | 6 | Built: `decide_approval` and staleness | An approval seen before a later event is refused as stale; a rejected action cannot be linked |
 | 7 | Built: `run-experiment` procedure and opt-in ledger recording in the R&D runner | A fresh successful experiment gives a `completed` receipt; a seeded failed trial gives an `incomplete` receipt naming the failed step; no trial or evidence is recorded twice |
-| 8 | Tooling built: `ledger-value` template, seeded failure, completion-share and approval-wait queries; experiment waits on Mario's threshold | Seeded receipts and tenant-scoped measures tested; trials recording the four measures and a hub conclusion against Mario's criterion are still pending |
+| 8 | Tooling built: `ledger-value` plan, seeded failure, completion and approval-wait measures, and tier reporting. Hub criterion: Silver (20%) with three trials per arm; Gold reported at 30% | Seeded receipts, tenant-scoped measures and tiers tested; human trials recording the four measures and the dogfood conclusion are still pending |
 
 Steps 1 to 6 change `harness-core` and `harness-cli`; step 7 connects `python/lightspeed_agent` and exposes `lsh run start --resumes`. Step 1 changes `Context`, so every caller that builds a `Context` gains `run: None`; that is mechanical and is the only breaking change.
 
@@ -275,5 +275,5 @@ Steps 1 to 6 change `harness-core` and `harness-cli`; step 7 connects `python/li
 | Every CLI `find` form returns exact, tenant-scoped matches. A linked CLI upload flows through to the stored receipt shown by `lsh run show`; invalid environments and unknown procedures write nothing | |
 | Stale decisions and rejected linked actions write nothing. Current linked approvals can satisfy a required step; rejection or no linked approval cannot. CLI approvals appear in receipts, and earlier approval-free receipts replay with their original digest | Identity and permission enforcement for approvers |
 | Runner tests against the real hub prove complete and incomplete receipts, skipped open on pickup, one record per trial and evidence file, evidence reverse lookup, and refusal before writes when a finished run ID is reused | Conditional approval before promotion, internal dogfood measurements, and concurrent plans sharing a run ID |
-| Unset template criteria write nothing; a seeded failure names the failed step; measured samples report exact completion shares and elapsed times from cited events without including another tenant | Actual proposal-to-decision latency, human task timings and experiment results |
+| Unset plan criteria write nothing; a seeded failure names the failed step; samples report exact completion shares and elapsed times from cited events without including another tenant. Synthetic trials exercise Silver, Gold and no tier using real hub conclusions | Actual proposal-to-decision latency, human task timings and the dogfood experiment's result |
 | | Any behaviour of Boltline beyond its public pages |
