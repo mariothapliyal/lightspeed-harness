@@ -1,14 +1,14 @@
 ---
 title: "Harness: run ledger (spec and plan)"
-status: Proposed
-last_updated_utc: "2026-11-27"
+status: Step 1 built; steps 2–8 planned
+last_updated_utc: "2026-11-27T09:32:21Z"
 ---
 
 # Run ledger: spec and plan
 
 The run ledger records what an agent or person actually did in one run of a workflow: the procedure it followed, each step and each retry, the hub commands that ran, the artifacts that came out and the approvals given. It adds the as-run record that sits beside the plan, the way an as-built BOM sits beside an engineering BOM.
 
-**Status: proposed. Nothing on this page is built.** The spec and the plan are for Mario's review. Code starts only after he approves them, and each [decision below](#decisions-for-mario) has a default that holds until he says otherwise.
+**Status: step 1 is built.** The hub can include a run link in an event. The remaining steps are planned, and each [decision below](#decisions-for-mario) has a default that holds until Mario says otherwise.
 
 ## Where the idea comes from
 
@@ -107,11 +107,11 @@ The receipt counts a required step as done only when it has an observed linked e
 pub run: Option<RunLink>, // { run: RunId, step: StepId, attempt: u32 }
 ```
 
-Because the field is left out when empty, every event already on disk keeps exactly the bytes, and so the digest, it was written with. Old logs replay unchanged; a test will prove it on a log written by the current code. This is the same rule #4 uses for its new optional revision `units`.
+Because the field is left out when empty, every event already on disk keeps exactly the bytes, and so the digest, it was written with. The replay test uses a log written before step 1. This is the same rule #4 uses for its new optional revision `units`.
 
 When one command writes several events (`append_all` in #4), every event of that command carries the same link, and all of them are checked before any is written.
 
-`Context` gains `run: Option<RunLink>`. When it is set, the hub checks, before writing, that the run is open, the attempt is the open attempt of that step, and the command kind is one the step expects or a recorded deviation allows. The link is then part of the hashed event. One command still makes one event, so a run adds no second write and cannot be half-recorded.
+`Context` has `run: Option<RunLink>`. When set, the link is part of each hashed event, with no separate write. Step 3 will check before writing that the run is open, the attempt is the open attempt of that step, and the command kind is one the step expects or a recorded deviation allows. Step 1 does not validate that a link refers to an actual run, step or attempt.
 
 Refused commands keep today's rule and write nothing. The refusal comes back to the caller, which records it with `finish_attempt` as outcome `refused` and the refusal's digest, labelled reported. See [decision 3](#decisions-for-mario).
 
@@ -225,7 +225,7 @@ Each step lands as its own pull request, ends in a proof, and comes with tests t
 | # | Build | Proof |
 |---|---|---|
 | 0 | This spec, approved by Mario | Approval on the pull request |
-| 1 | After #4 merges: `RunLink` on `EventBody` and `Context`; ids `ProcedureId`, `RunId`, `StepId` | A log written before the change replays with identical digests; an event with a link is chained and verified; a multi-event command's events all carry the link |
+| 1 | Built after #4 merged: `RunLink` on `EventBody` and `Context`; ids `ProcedureId`, `RunId`, `StepId` | A log written before the change replays with identical digests; an event with a link is chained and verified; a multi-event command's events all carry the link |
 | 2 | `ledger.rs`: procedure records and `register_procedure` | Same content gives the same digest; a new version names its parent; bad procedures are refused and write nothing |
 | 3 | `start_run`, `start_attempt`, `finish_attempt`, `record_deviation`; the hub check on linked commands | A command for an unknown step, a closed attempt or a finished run is refused; a retry gets attempt 2; a deviation allows an extra step |
 | 4 | `finish_run` and the receipt | A run missing a required step is `incomplete` with the step named; a reported-only step is not counted; the receipt artifact's digest is stable on replay |
@@ -251,7 +251,7 @@ Steps 1 to 6 change only `harness-core` and `harness-cli`; step 7 changes only `
 
 | Proven | Not proven |
 |---|---|
-| The current code has no run, step, attempt or approval record (read at `3908f62`) | Anything on this page, since none of it is built |
-| #4 adds a per-tenant lock file and `append_all` in `event.rs`; #14's runner counts attempts per arm and checks evidence digests (both read, not run, at `66b09b7` and `e620a73`) | How the run link fits #4 and #14 after any further review changes to them |
-| Leaving an empty optional field out of serialisation keeps old event bytes unchanged (follows from `canonical.rs`; test planned in step 1) | That the four measures improve |
+| A two-event log written at `78d4808` replays with the same digests, and an unlinked rewrite produces the same bytes | Procedure registration, the run lifecycle, and validation of run links against open attempts |
+| Both events from one intake command carry the same link; each link affects its event's digest and the resulting chain verifies | Receipts, reverse lookups, approvals and their staleness rules |
+| The three IDs and run links round-trip through JSON and malformed IDs are rejected | End-to-end R&D runner integration and whether the four measures improve |
 | | Any behaviour of Boltline beyond its public pages |

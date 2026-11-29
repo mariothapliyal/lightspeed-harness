@@ -56,6 +56,7 @@ pub fn call(
             tenant: identity.tenant.clone(),
             actor: identity.actor.clone(),
             role: Role::Customer,
+            run: None,
         },
         command,
     );
