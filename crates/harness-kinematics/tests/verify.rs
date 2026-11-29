@@ -515,6 +515,33 @@ fn rotary_feed_uses_the_arc_and_a_tilted_plunge_uses_the_tool_axis() {
 }
 
 #[test]
+fn exact_maximum_cutting_feed_passes_but_one_ulp_over_blocks() {
+    let mut profile = declared_profile();
+    profile.linear[0].max_accel = None;
+    let machine = Machine::new(profile).unwrap();
+    let tool = tool();
+    let stock = remote_grid();
+    let mut setup = setup(&machine, &tool, &stock);
+    setup.cutting_limits = Some(CuttingLimits {
+        max_feed_mm_min: 300.0,
+        max_plunge_mm_min: 60.0,
+    });
+    let start = joint(0.0, 0.0);
+    let mut end = start.clone();
+    end.linear_mm = [3.0, -4.0, 0.0];
+    let report = run(&setup, &stock, &start, &end, 1.0, MoveKind::Cut);
+    assert!(report.next_stock.is_some(), "{report:?}");
+
+    end.linear_mm[1] = end.linear_mm[1].next_down();
+    let report = run(&setup, &stock, &start, &end, 1.0, MoveKind::Cut);
+    assert!(matches!(
+        report.limits.as_slice(),
+        [LimitFinding::CuttingFeed { .. }]
+    ));
+    assert!(report.next_stock.is_none());
+}
+
+#[test]
 fn cutting_feed_and_axis_acceleration_share_one_time_budget() {
     let mut profile = declared_profile();
     profile.linear[0].max_accel = Some(1.0);

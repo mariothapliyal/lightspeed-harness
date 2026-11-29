@@ -1,7 +1,9 @@
+use num_bigint::{BigInt, Sign};
+
 use super::{Evidence, JointMotion, JointMove, MotionMode, MoveKind, VerificationSetup};
 use crate::stock::volume::{units, width};
 use crate::stock::{interval::Interval as I, spans};
-use crate::{RotaryKind, Travel, WorkpieceError, WorkpieceViolation};
+use crate::{RotaryKind, Side, Travel, Vec3, WorkpieceError, WorkpieceViolation};
 
 #[derive(Debug, PartialEq)]
 pub enum LimitFinding {
@@ -182,7 +184,12 @@ fn cutting_speed(
     for (i, (distance, rate)) in distances.into_iter().zip(rates).enumerate() {
         let distance = distance * I::point(60.0);
         let rate = I::point(rate);
-        if let Some(evidence) = exceeds(distance, rate * I::point(movement.duration_s)) {
+        let finding = exceeds(distance, rate * I::point(movement.duration_s)).filter(|&evidence| {
+            evidence != Evidence::Possible
+                || i != 0
+                || !exact_linear_feed(motion, rate.lo, movement.duration_s)
+        });
+        if let Some(evidence) = finding {
             findings.push(if i == 0 {
                 LimitFinding::CuttingFeed { evidence }
             } else {
@@ -199,6 +206,31 @@ fn cutting_speed(
         }
     }
     cap
+}
+
+fn exact_linear_feed(motion: &JointMotion<'_>, rate: f64, duration_s: f64) -> bool {
+    let profile = motion.machine.profile();
+    if profile.rotary.iter().enumerate().any(|(i, joint)| {
+        let start = motion.start.rotary_deg[i];
+        start != motion.end.rotary_deg[i] || (joint.side == Side::Table && start != 0.0)
+    }) {
+        return false;
+    }
+    let signed_units = |value: f64| {
+        let sign = if value < 0.0 { Sign::Minus } else { Sign::Plus };
+        BigInt::from_biguint(sign, units(value))
+    };
+    let mut velocity = [BigInt::ZERO, BigInt::ZERO, BigInt::ZERO];
+    for (i, joint) in profile.linear.iter().enumerate() {
+        let delta = signed_units(motion.end.linear_mm[i]) - signed_units(motion.start.linear_mm[i]);
+        let Vec3(x, y, z) = joint.tool_relative_direction();
+        for (component, direction) in velocity.iter_mut().zip([x, y, z]) {
+            *component += &delta * signed_units(direction);
+        }
+    }
+    let squared_speed: BigInt = velocity.iter().map(|v| v * v).sum();
+    // Both sides use two binary-coordinate factors before squaring.
+    squared_speed.magnitude() * 3600u32 == (units(rate) * units(duration_s)).pow(2)
 }
 
 fn exceeds(value: I, bound: I) -> Option<Evidence> {
