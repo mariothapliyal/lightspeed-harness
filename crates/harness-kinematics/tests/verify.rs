@@ -182,6 +182,46 @@ fn clear_joint_linear_move_passes_and_declared_travel_and_motion_limits_block() 
 }
 
 #[test]
+fn joint_linear_axes_share_speed_and_acceleration_constraints() {
+    let mut profile = declared_profile();
+    profile.linear[0].max_rate = Some(60.0);
+    profile.linear[0].max_accel = None;
+    profile.linear[1].max_rate = Some(600.0);
+    profile.linear[1].max_accel = Some(1.0);
+    let machine = Machine::new(profile).unwrap();
+    let tool = tool();
+    let stock = remote_grid();
+    let setup = setup(&machine, &tool, &stock);
+    let start = joint(0.0, 0.0);
+    let mut end = start.clone();
+    end.linear_mm = [2.0, 2.0, 0.0];
+    // Each axis can move alone in 2.9 s, but at 1 mm/s and 1 mm/s²
+    // together, the maximum shared travel is 1.9 mm.
+    for positions in [[2.0, 0.0, 0.0], [0.0, 2.0, 0.0]] {
+        let one_axis = JointPose {
+            linear_mm: positions,
+            ..start.clone()
+        };
+        assert!(
+            run(&setup, &stock, &start, &one_axis, 2.9, MoveKind::Traverse)
+                .next_stock
+                .is_some()
+        );
+    }
+    let report = run(&setup, &stock, &start, &end, 2.9, MoveKind::Traverse);
+    assert_eq!(
+        report.limits,
+        [LimitFinding::SynchronizedRestToRestTime {
+            evidence: Evidence::Witnessed
+        }]
+    );
+    assert!(report.next_stock.is_none(), "{report:?}");
+    assert!(run(&setup, &stock, &start, &end, 3.1, MoveKind::Traverse)
+        .next_stock
+        .is_some());
+}
+
+#[test]
 fn continuous_rotary_uses_unwrapped_delta_and_checks_declared_workpiece_load() {
     let mut profile = declared_profile();
     profile.rotary[0].kind = RotaryKind::Continuous;

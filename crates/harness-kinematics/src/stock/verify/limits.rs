@@ -20,6 +20,9 @@ pub enum LimitFinding {
         axis: String,
         evidence: Evidence,
     },
+    SynchronizedRestToRestTime {
+        evidence: Evidence,
+    },
     MissingWorkpiece {
         axis: String,
     },
@@ -43,7 +46,12 @@ struct Axis<'a> {
 }
 
 impl Axis<'_> {
-    fn check(&self, duration_s: f64, findings: &mut Vec<LimitFinding>) {
+    fn check(
+        &self,
+        duration_s: f64,
+        findings: &mut Vec<LimitFinding>,
+        progress: &mut SharedProgress,
+    ) {
         if let Some(allowed) = self.travel.map(Travel::effective) {
             for position in [Some(self.from), (self.to != self.from).then_some(self.to)]
                 .into_iter()
@@ -70,13 +78,14 @@ impl Axis<'_> {
         let distance = I::sum_points(self.from.max(self.to), -self.from.min(self.to));
         let duration = I::point(duration_s);
         let rate = I::point(rate);
+        let speed = rate / I::point(60.0);
         if let Some(evidence) = exceeds(distance * I::point(60.0), rate * duration) {
             findings.push(LimitFinding::Rate {
                 axis: self.name.to_owned(),
                 evidence,
             });
         } else if let Some(accel) = self.max_accel {
-            let reachable = rest_to_rest_distance(duration, rate / I::point(60.0), I::point(accel));
+            let reachable = rest_to_rest_distance(duration, speed, I::point(accel));
             if let Some(evidence) = exceeds(distance, reachable) {
                 findings.push(LimitFinding::RestToRestTime {
                     axis: self.name.to_owned(),
@@ -84,6 +93,38 @@ impl Axis<'_> {
                 });
             }
         }
+        progress.include(distance, speed, self.max_accel);
+    }
+}
+
+#[derive(Default)]
+struct SharedProgress {
+    moving_axes: usize,
+    speed: Option<I>,
+    acceleration: Option<I>,
+}
+
+impl SharedProgress {
+    fn include(&mut self, distance: I, speed: I, accel: Option<f64>) {
+        fn tighten(bound: &mut Option<I>, next: I) {
+            *bound = Some(bound.map_or(next, |i| I::new(i.lo.min(next.lo), i.hi.min(next.hi))));
+        }
+
+        self.moving_axes += 1;
+        tighten(&mut self.speed, speed / distance);
+        if let Some(accel) = accel {
+            tighten(&mut self.acceleration, I::point(accel) / distance);
+        }
+    }
+
+    fn check(self, duration_s: f64) -> Option<LimitFinding> {
+        if self.moving_axes < 2 {
+            return None;
+        }
+        let reachable =
+            rest_to_rest_distance(I::point(duration_s), self.speed?, self.acceleration?);
+        exceeds(I::point(1.0), reachable)
+            .map(|evidence| LimitFinding::SynchronizedRestToRestTime { evidence })
     }
 }
 
@@ -115,6 +156,7 @@ fn rest_to_rest_distance(duration: I, speed: I, acceleration: I) -> I {
 pub(super) fn check(setup: &VerificationSetup<'_>, movement: &JointMove<'_>) -> Vec<LimitFinding> {
     let profile = setup.machine.profile();
     let mut findings = Vec::new();
+    let mut progress = SharedProgress::default();
     for (i, axis) in profile.linear.iter().enumerate() {
         Axis {
             name: &axis.name,
@@ -124,7 +166,7 @@ pub(super) fn check(setup: &VerificationSetup<'_>, movement: &JointMove<'_>) -> 
             from: movement.start.linear_mm[i],
             to: movement.end.linear_mm[i],
         }
-        .check(movement.duration_s, &mut findings);
+        .check(movement.duration_s, &mut findings, &mut progress);
     }
     for (i, axis) in profile.rotary.iter().enumerate() {
         Axis {
@@ -135,7 +177,7 @@ pub(super) fn check(setup: &VerificationSetup<'_>, movement: &JointMove<'_>) -> 
             from: movement.start.rotary_deg[i],
             to: movement.end.rotary_deg[i],
         }
-        .check(movement.duration_s, &mut findings);
+        .check(movement.duration_s, &mut findings, &mut progress);
         if axis.load.is_none() && setup.rotary_workpieces[i].is_none() {
             continue;
         }
@@ -161,6 +203,16 @@ pub(super) fn check(setup: &VerificationSetup<'_>, movement: &JointMove<'_>) -> 
                 error,
             }),
         }
+    }
+    if !findings.iter().any(|finding| {
+        matches!(
+            finding,
+            LimitFinding::MissingRate { .. }
+                | LimitFinding::Rate { .. }
+                | LimitFinding::RestToRestTime { .. }
+        )
+    }) {
+        findings.extend(progress.check(movement.duration_s));
     }
     findings
 }
