@@ -593,7 +593,7 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
             Ok((serde_json::to_value(hub.verify(&context.tenant)?)?, 0))
         }
         Request::Query(Query::State) => Ok((serde_json::to_value(hub.state(&context.tenant)?)?, 0)),
-        Request::Query(Query::Run(query)) => Ok((query.execute(&hub, &context.tenant)?, 0)),
+        Request::Query(Query::Run(query)) => Ok((query.execute(&hub, &context)?, 0)),
         Request::Query(Query::Practices {
             subject,
             conditions,

@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::artifact::{ArtifactStore, FsArtifactStore};
+use crate::canonical;
 use crate::error::{Error, Result};
 use crate::event::{EventKind, FsEventLog, RunLink, TenantLock};
 use crate::evidence::EvidenceContent;
@@ -44,13 +45,15 @@ pub struct Context {
     pub run: Option<RunLink>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "kind", content = "arguments", rename_all = "snake_case")]
 pub enum Command {
     CreatePart {
         part: PartId,
         name: String,
     },
     AddArtifact {
+        #[serde(serialize_with = "canonical::serialize_bytes_digest")]
         bytes: Vec<u8>,
         media_type: String,
         name: Option<String>,
@@ -147,7 +150,7 @@ macro_rules! command_kinds {
         pub(crate) fn is_known_kind(name: &str) -> bool {
             matches!(
                 name,
-                $($name)|+ | "decide_approval"
+                $($name)|+
             )
         }
 
@@ -181,6 +184,7 @@ impl Command {
         Self::Ledger(LedgerCommand::StartAttempt { .. }) => "start_attempt",
         Self::Ledger(LedgerCommand::FinishAttempt { .. }) => "finish_attempt",
         Self::Ledger(LedgerCommand::RecordDeviation { .. }) => "record_deviation",
+        Self::Ledger(LedgerCommand::DecideApproval { .. }) => "decide_approval",
         Self::Ledger(LedgerCommand::FinishRun { .. }) => "finish_run",
         Self::DeclareMachineProfile { .. } => "declare_machine_profile",
         Self::DeclarePriceBook { .. } => "declare_price_book",
@@ -190,6 +194,11 @@ impl Command {
         Self::GetQuote { .. } => "get_quote",
         Self::CompareQuotes { .. } => "compare_quotes",
         Self::GetCapabilities => "get_capabilities",
+    }
+
+    /// Canonical action digest of this command's kind and arguments.
+    pub fn digest(&self) -> Result<Digest> {
+        canonical::digest(self)
     }
 
     fn records_shop_bindings(&self) -> bool {
@@ -591,7 +600,12 @@ impl Hub {
         command: Command,
     ) -> Result<Plan> {
         if let Some(link) = &context.run {
-            state.ledger.check_link(link, command.kind())?;
+            if let Command::Ledger(LedgerCommand::DecideApproval { run, .. }) = &command {
+                state.ledger.check_approval_link(run, link)?;
+            } else {
+                state.ledger.check_link(link, command.kind())?;
+            }
+            state.ledger.check_action(&link.run, &command)?;
         }
         Ok(match command {
             Command::CreatePart { part, name } => {
