@@ -15,6 +15,14 @@ struct HarnessSmokeTest {
         try FileManager.default.copyItem(
             at: app.appendingPathComponent("Contents/Resources/plate_with_hole.step"), to: step
         )
+        let mislabeled = root.appendingPathComponent("sample part.stl")
+        try FileManager.default.copyItem(at: step, to: mislabeled)
+        do {
+            _ = try harness.inspect(mislabeled, stlUnit: .mm)
+            preconditionFailure("A STEP file labeled STL should be refused")
+        } catch let error as HarnessError {
+            precondition(error.localizedDescription.contains("Refused:"))
+        }
         let report = try harness.inspect(step, stlUnit: nil)
         precondition(report.passed && report.measurements != nil, "The packaged sample should pass")
         precondition(report.features.contains { $0.kind == "hole" && abs($0.diameter_mm - 20) < 1e-9 },

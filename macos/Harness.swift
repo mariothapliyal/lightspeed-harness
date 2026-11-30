@@ -57,16 +57,19 @@ struct Harness: Sendable {
 
     func inspect(_ file: URL, stlUnit: STLUnit?) throws -> Inspection {
         let format: String
+        let tenant: String
         let units: [String]
         switch file.pathExtension.lowercased() {
         case "step", "stp":
             format = "model/step"
+            tenant = "desktop-step"
             units = []
         case "stl":
             guard let stlUnit else {
                 throw HarnessError.message("Select the unit used to export the STL file.")
             }
             format = "model/stl"
+            tenant = "desktop-stl"
             units = ["--unit", "geometry=\(stlUnit.rawValue)"]
         default:
             throw HarnessError.message("Choose a STEP (.step or .stp) or STL (.stl) file.")
@@ -75,14 +78,14 @@ struct Harness: Sendable {
         try FileManager.default.createDirectory(at: storage, withIntermediateDirectories: true)
         let part = "part-\(UUID().uuidString.lowercased())"
         let fileName = file.lastPathComponent
-        let added: Reply<Empty> = try run(["add-artifact", file.path, "--media-type", format])
+        let added: Reply<Empty> = try run(["add-artifact", file.path, "--media-type", format], tenant: tenant)
         guard let artifact = added.artifacts.first else { throw unexpectedReply }
-        let _: Reply<Empty> = try run(["create-part", part, "--", fileName])
+        let _: Reply<Empty> = try run(["create-part", part, "--", fileName], tenant: tenant)
         let revision: Reply<Revision> = try run([
             "create-revision", part, "--artifact", "geometry=\(artifact)"
-        ] + units)
+        ] + units, tenant: tenant)
         guard let revisionID = revision.metadata?.revision else { throw unexpectedReply }
-        let reply: Reply<Inspection> = try run(["inspect-geometry", revisionID], inspection: true)
+        let reply: Reply<Inspection> = try run(["inspect-geometry", revisionID], tenant: tenant, inspection: true)
         guard var report = reply.metadata else { throw unexpectedReply }
         report.findings = reply.findings
         return report
@@ -93,14 +96,14 @@ struct Harness: Sendable {
     }
 
     private func run<Metadata: Decodable>(
-        _ arguments: [String], inspection: Bool = false
+        _ arguments: [String], tenant: String, inspection: Bool = false
     ) throws -> Reply<Metadata> {
         let process = Process()
         let output = Pipe()
         process.executableURL = executable
         process.currentDirectoryURL = storage
         process.environment = [:]
-        process.arguments = ["--root", storage.path, "--tenant", "desktop", "--actor", "local"] + arguments
+        process.arguments = ["--root", storage.path, "--tenant", tenant, "--actor", "local"] + arguments
         process.standardOutput = output
         process.standardError = output
         try process.run()
