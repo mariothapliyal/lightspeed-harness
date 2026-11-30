@@ -725,8 +725,29 @@ def thin_sections(report: Any) -> list[dict]:
     return sorted(parsed, key=lambda section: (section["thickness_mm"], section["id"]))
 
 
+def plane(points: list[list[float]], tol: float) -> tuple[list[float], float] | None:
+    """The unit normal (first non-zero component positive) and offset of the plane through `points`, if they share one."""
+    origin = points[0]
+    far = max(points, key=lambda p: math.dist(p, origin))
+    best, normal = 0.0, None
+    for point in points:
+        a, b = [far[i] - origin[i] for i in range(3)], [point[i] - origin[i] for i in range(3)]
+        cross = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+        if math.hypot(*cross) > best:
+            best, normal = math.hypot(*cross), cross
+    if normal is None or best <= tol * tol:
+        return None
+    normal = [c / best for c in normal]
+    lead = next(c for c in normal if abs(c) > 1e-9)
+    normal = [math.copysign(1.0, lead) * c + 0.0 for c in normal]
+    offset = sum(n * o for n, o in zip(normal, origin))
+    if any(abs(sum(n * c for n, c in zip(normal, p)) - offset) > tol for p in points):
+        return None
+    return normal, offset
+
+
 def flat_faces(body: Any) -> tuple[list[dict], float]:
-    """Faces whose corners lie in one axis-aligned plane, from FieldCraft's vertex names; and the body's size."""
+    """Faces whose corners lie in one plane, from FieldCraft's vertex names; and the body's size."""
     box = body.get("bbox") if isinstance(body, dict) else None
     if not (isinstance(box, list) and len(box) == 2 and all(isinstance(c, list) and len(c) == 3 for c in box)):
         raise FieldCraftError("FieldCraft returned a body without a bounding box")
@@ -741,24 +762,26 @@ def flat_faces(body: Any) -> tuple[list[dict], float]:
             corners.setdefault(face, []).append([number(c) for c in point])
     faces = []
     for face, points in sorted(corners.items()):
-        low = [min(p[a] for p in points) for a in range(3)]
-        high = [max(p[a] for p in points) for a in range(3)]
-        flat = [a for a in range(3) if high[a] - low[a] <= 1e-6 * size]
-        if len(points) >= 3 and len(flat) == 1:
-            faces.append({"face": face, "axis": flat[0], "at": low[flat[0]], "low": low, "high": high})
+        found = plane(points, 1e-6 * size) if len(points) >= 3 else None
+        if found is not None:
+            faces.append({"face": face, "normal": found[0], "offset": found[1],
+                          "low": [min(p[a] for p in points) for a in range(3)],
+                          "high": [max(p[a] for p in points) for a in range(3)]})
     return faces, size
 
 
 def loaded_face(faces: list[dict], section: dict, size: float) -> tuple[dict, int] | None:
     """The flat face on either side of a section that covers its centre, and which side it is on."""
-    normal, centre = section["normal"], section["centre_mm"]
-    axis = max(range(3), key=lambda a: abs(normal[a]))
+    length = math.hypot(*section["normal"])
+    normal = [c / length for c in section["normal"]]
     tol = 1e-6 * size
     for side in (1, -1):
-        height = centre[axis] + side * math.copysign(section["thickness_mm"] / 2, normal[axis])
+        point = [c + side * section["thickness_mm"] / 2 * n for c, n in zip(section["centre_mm"], normal)]
         for face in faces:
-            if (face["axis"] == axis and abs(face["at"] - height) <= tol
-                    and all(face["low"][a] - tol <= centre[a] <= face["high"][a] + tol for a in range(3) if a != axis)):
+            parallel = sum(a * b for a, b in zip(face["normal"], normal))
+            if (abs(parallel) >= 1 - 1e-6
+                    and abs(sum(n * c for n, c in zip(face["normal"], point)) - face["offset"]) <= tol
+                    and all(face["low"][a] - tol <= point[a] <= face["high"][a] + tol for a in range(3))):
                 return face, side
     return None
 
@@ -779,7 +802,8 @@ def dfm_session(binary: Path, step: Path, sections: list[dict], material: Materi
         name = _text("body name", body.get("name"))
         faces, size = flat_faces(body)
         base = number(body["bbox"][0][2])
-        held = [face["face"] for face in faces if face["axis"] == 2 and abs(face["at"] - base) <= 1e-6 * size]
+        held = [face["face"] for face in faces
+                if abs(face["normal"][2]) >= 1 - 1e-6 and abs(face["offset"] * face["normal"][2] - base) <= 1e-6 * size]
         if not held:
             raise FieldCraftError("the part has no flat face at its lowest Z to hold it by")
         worker.execute("mesh.tet.generate", {"order": "quadratic", "size": size_mm})

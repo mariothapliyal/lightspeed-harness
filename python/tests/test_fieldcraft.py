@@ -3,6 +3,7 @@
 import contextlib
 import io
 import json
+import math
 import os
 import sys
 import tempfile
@@ -12,8 +13,8 @@ from pathlib import Path
 
 from lightspeed_agent.fieldcraft import (
     ANALYSIS_COMMANDS, ALUMINIUM, DFM_COMMANDS, BlockSpec, FieldCraftError, Worker, bar_peak_stress,
-    cantilever_frequency, clamped_floor, cantilever_stress, cantilever_tip, check, dfm, file_digest, main,
-    material_from, record_simulation, thin_sections, wall_top,
+    cantilever_frequency, clamped_floor, cantilever_stress, cantilever_tip, check, dfm, file_digest, flat_faces,
+    loaded_face, main, material_from, record_simulation, thin_sections, wall_top,
 )
 from lightspeed_agent.hub import HubError
 from lightspeed_agent.research import RunnerError
@@ -345,6 +346,21 @@ class DfmCheck(unittest.TestCase):
         self.assertTrue(found["wall-9033f76a"]["converged"])
         self.assertTrue(found["wall-9033f76a"]["exceeds_tolerance"])
         self.assertEqual(report["skipped"], [])
+
+    def test_a_wall_turned_about_z_is_still_found_and_pushed_across(self):
+        turn = math.radians(30)
+
+        def rotate(point):
+            x, y, z = point
+            return [x * math.cos(turn) - y * math.sin(turn), x * math.sin(turn) + y * math.cos(turn), z]
+        points = [rotate(v["point"]) for v in L_BRACKET["vertices"]]
+        body = {"bbox": [[min(p[a] for p in points) for a in range(3)], [max(p[a] for p in points) for a in range(3)]],
+                "vertices": [{**v, "point": p} for v, p in zip(L_BRACKET["vertices"], points)]}
+        faces, size = flat_faces(body)
+        wall = {**L_SECTIONS[1], "centre_mm": rotate(L_SECTIONS[1]["centre_mm"]),
+                "normal": rotate(L_SECTIONS[1]["normal"])}
+        face, side = loaded_face(faces, wall, size)
+        self.assertEqual((face["face"], side), ("F1:face:3", 1))
 
     def test_a_section_that_moves_with_the_mesh_is_not_converged(self):
         report = self.run_check(k=0.5, p=1)
