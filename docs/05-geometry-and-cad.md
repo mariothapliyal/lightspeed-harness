@@ -1,7 +1,7 @@
 ---
 title: "Harness: geometry and CAD"
 status: Current
-last_updated_utc: "2026-11-27"
+last_updated_utc: "2026-11-30"
 ---
 
 # Geometry and CAD
@@ -33,7 +33,7 @@ last_updated_utc: "2026-11-27"
 
 **Proposal:** start with OCCT behind a worker boundary, through one adapter interface. Run CadQuery and build123d against the same fixture set and choose on results. Keep the interface narrow enough that a second kernel can be added and used as an independent check.
 
-This is not yet tested here: CadQuery was not installed in the review environment, so live STEP and PMI behaviour is unverified.
+The general kernel choice and PMI behaviour still need fixture-based qualification.
 
 ## Editing
 
@@ -43,6 +43,8 @@ Two styles, both supported through one command set:
 2. **Scripted CAD**: the agent writes a parametric script that a sandboxed worker runs. Best for new parts and families of parts. The script is stored as an artifact, so the part can be rebuilt.
 
 Either way, an edit produces a new revision plus a digest: bodies, volume, bounding box, face count and any failing features.
+
+The [opt-in SolidCraft prototype](../python/README.md#solidcraft-edit-prototype-opt-in) tests one native parameter edit against an independently checked STEP prediction. It produces a candidate for staff review, not a hub mutation or customer-facing edit command. It does not change the default geometry worker or establish general feature or tolerance preservation.
 
 ## Feature identity
 

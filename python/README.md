@@ -95,6 +95,38 @@ The JSON uses the first finished runs in start order (default 20) and the first 
 
 The JSON also reports `tier` for the tenant's `ledger-value` experiment. A hub-supported ledger arm is `gold` if the hub recorded at least 30% improvement on reconstruction time and `silver` otherwise. A concluded result that was not supported is `none`; a missing or unconcluded experiment yields `null`. If the conclusion has no recorded improvement percentage for the ledger arm, the command reports an error.
 
+## SolidCraft edit prototype (opt-in)
+
+For trusted, self-contained native `.sc` files on a local workstation only. This is not a sandbox or a customer MCP tool. It enlarges one isolated Z-axis through-hole or deepens one isolated rectangular pocket from the +Z face of a single simple solid. It does not edit imported STEP, preserve tolerances or PMI, or plan machining.
+
+Use the official Linux x86_64 `solidcraft-cli` from [SolidCraft v0.51.2](https://github.com/tangency-labs/solidcraft/releases/tag/v0.51.2); the worker checks the extracted executable's SHA-256 before running it. Use a separate Python environment for the independent checker:
+
+```sh
+python3.12 -m venv .cad-venv
+.cad-venv/bin/python -m pip install cadquery==2.7.0 cadquery-ocp==7.8.1.1.post1
+PYTHONPATH=python .cad-venv/bin/python -m lightspeed_agent.solidcraft \
+  --solidcraft /path/to/solidcraft-cli --tenant acme part.sc approved.step edit.json candidate
+```
+
+Example `edit.json` (coordinates and dimensions in mm, in the STEP coordinate system):
+
+```json
+{"kind":"through_hole_diameter","parameter":"left_diameter","x_mm":-25,"y_mm":-15,"from_mm":8,"to_mm":10}
+```
+
+For `rectangular_pocket_depth`, `from_mm` and `to_mm` are depths; also supply `width_mm` along X and `length_mm` along Y. Both edits require an explicit parameter name and the cut's center and starting dimensions. The prototype never searches for a nearby fit.
+
+CadQuery/OCCT compares the source export with the supplied baseline STEP, predicts the edit from the baseline, and rejects geometry outside the prediction by comparing material in both directions. A refusal does not publish a candidate. A successful run creates a new directory with `candidate.sc`, `candidate.step`, and `check.json` (input and output hashes, versions, and measured differences). It does not write to the hub.
+
+After review, check that the receipt hashes match the parent revision's native and geometry artifacts and the candidate files. In the same tenant, use `lsh add-artifact` to register the three files (respectively `application/octet-stream`, `model/step`, `application/json`), then `lsh create-revision` with the parent digest and the roles `native`, `geometry`, and `edit-check`. Carry forward applicable revision metadata and rerun the normal geometry and requirement checks. The receipt is local evidence, not authority to approve or release a part.
+
+To run the opt-in end-to-end tests after building `lsh`:
+
+```sh
+cd python
+LSH_SOLIDCRAFT_TEST_BIN=/path/to/solidcraft-cli ../.cad-venv/bin/python -m unittest tests.test_solidcraft -v
+```
+
 ## Tests
 
 ```sh
@@ -102,7 +134,7 @@ cargo build -p harness-cli
 cd python && python3 -m unittest discover -t . -s tests
 ```
 
-The tests run against the built `lsh` and fail if it is missing. It needs Python 3.10 or later and nothing outside the standard library.
+The default tests run against the built `lsh` and fail if it is missing. They need Python 3.10 or later and nothing outside the standard library.
 
 ## Not built
 
