@@ -1,7 +1,7 @@
 ---
 title: "Harness: roadmap"
 status: Current
-last_updated_utc: "2026-11-29"
+last_updated_utc: "2026-11-30"
 ---
 
 # Roadmap
@@ -35,7 +35,7 @@ Evaluation, security controls and the ratchet run through every phase.
 
 The [first three multi-axis engine steps](15-multi-axis-engine.md#build-order) are built as library components. Phase 4 still needs the job manifest, planner, post, decoder and export gate.
 
-The [R&D harness](16-rnd-harness.md) runs alongside the phases. Its records and verdict rule are built on phase 0. It gains simulated trials with the machining engine, measured trials from phase 5, and planners that read its practices from phase 4.
+The [R&D harness](16-rnd-harness.md) runs alongside the phases. Its records and verdict rule are built on phase 0. It gains simulated trials with the machining engine and, if Mario approves, part and fixture deflection from [FieldCraft](18-fieldcraft.md), measured trials from phase 5, and planners that read its practices from phase 4.
 
 ## Build, adopt or learn
 
@@ -54,6 +54,7 @@ The [R&D harness](16-rnd-harness.md) runs alongside the phases. Its records and 
 | Model runtime | **Adopt** providers and local runtimes behind slots | Swappable by rule |
 | Protocols | **Adopt** MCP, STEP AP242, MTConnect, OPC UA | Open standards at the edges |
 | Backplane, SolidCraft, Draftwright, FreeCAD CAM | **Learn** | Patterns, comparators; licence or maturity limits |
+| FieldCraft (FEA) | **Adopt as a simulated evidence source (proposed)**, agent side only | Pure Rust, MIT or Apache-2.0, verified against closed forms and benchmarks; no contact or chatter model yet, so never a gate |
 | Closed products in the landscape | **Watch** | No verifiable detail |
 
 ## Engineering practice
