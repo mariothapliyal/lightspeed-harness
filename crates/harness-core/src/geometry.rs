@@ -38,6 +38,10 @@ pub struct GeometryReport {
     pub findings: Vec<String>,
     pub measurements: Option<Measurements>,
     pub features: Vec<Feature>,
+    /// Walls and floors much thinner than they are wide. Reports stored
+    /// before these were found read back with none.
+    #[serde(default)]
+    pub thin_sections: Vec<ThinSection>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -70,6 +74,32 @@ pub struct Feature {
     pub through: Option<bool>,
     pub axis_origin_mm: [f64; 3],
     pub axis_direction: [f64; 3],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SectionKind {
+    /// Its faces are vertical: the material stands up like a wall.
+    Wall,
+    /// Its faces are horizontal, with Z up as the file is written.
+    Floor,
+}
+
+/// Material between two opposed parallel flat faces, at most a third as
+/// thick as the smaller extent of their overlap.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ThinSection {
+    /// Derived from the section's shape and position, like a feature's.
+    pub id: String,
+    pub kind: SectionKind,
+    pub thickness_mm: f64,
+    /// Extents of the overlap of the two faces, longer first. Measured on
+    /// the faces' bounding rectangles, so a face with cut-outs counts whole.
+    pub span_mm: [f64; 2],
+    /// Middle of the overlap, halfway through the material.
+    pub centre_mm: [f64; 3],
+    /// Unit normal across the thickness, with its first non-zero component positive.
+    pub normal: [f64; 3],
 }
 
 impl Measurements {

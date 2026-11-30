@@ -13,7 +13,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::f64::consts::TAU;
 
-use harness_core::geometry::{Feature, FeatureKind, Measurements};
+use harness_core::geometry::{Feature, FeatureKind, Measurements, SectionKind, ThinSection};
 use harness_core::{Digest, Error, LengthUnit, Result};
 
 use crate::step::{self, Entities, Entity, Value};
@@ -563,6 +563,7 @@ pub struct Inspection {
     pub findings: Vec<String>,
     pub measurements: Option<Measurements>,
     pub features: Vec<Feature>,
+    pub thin_sections: Vec<ThinSection>,
 }
 
 pub fn inspect(model: &Model) -> Inspection {
@@ -621,11 +622,13 @@ pub fn inspect(model: &Model) -> Inspection {
         None
     };
     let features = features(model);
+    let thin_sections = thin_sections(model);
     Inspection {
         valid,
         findings,
         measurements,
         features,
+        thin_sections,
     }
 }
 
@@ -800,6 +803,145 @@ fn has_floor(model: &Model, cylinder: &Cylinder) -> bool {
                 _ => false,
             })
     })
+}
+
+struct Flat {
+    solid: usize,
+    /// Outward unit normal.
+    normal: Vec3,
+    /// Signed distance of the plane from the origin along `normal`.
+    offset: f64,
+    /// Every loop point, for the bounding rectangle in a shared frame.
+    points: Vec<Vec3>,
+}
+
+/// Pairs each flat face with the nearest opposed flat face behind it in the
+/// same solid that it overlaps; a pair at most a third as thick as the
+/// smaller extent of its overlap is a thin section.
+fn thin_sections(model: &Model) -> Vec<ThinSection> {
+    let mut flats = Vec::new();
+    for (solid, faces) in model.solids.iter().enumerate() {
+        for face in faces {
+            let Surface::Plane { frame } = &face.surface else {
+                continue;
+            };
+            let normal = scale(frame.axis, if face.same_sense { 1.0 } else { -1.0 });
+            let points: Vec<Vec3> = face.loops.iter().flatten().map(|step| step.from).collect();
+            if points.is_empty() {
+                continue;
+            }
+            flats.push(Flat {
+                solid,
+                normal,
+                offset: dot(frame.origin, normal),
+                points,
+            });
+        }
+    }
+    let mut sections: BTreeMap<String, ThinSection> = BTreeMap::new();
+    for a in &flats {
+        let kind = if a.normal[2].abs() > 1.0 - 1e-9 {
+            SectionKind::Floor
+        } else if a.normal[2].abs() < 1e-9 {
+            SectionKind::Wall
+        } else {
+            continue;
+        };
+        let (u, v) = in_plane_axes(a.normal);
+        let mut nearest: Option<(f64, [f64; 2], [f64; 2])> = None;
+        for b in &flats {
+            if b.solid != a.solid || dot(a.normal, b.normal) > -1.0 + 1e-9 {
+                continue;
+            }
+            // `b` faces the other way; material lies between when `b` is behind `a`.
+            let thickness = a.offset + b.offset;
+            let size = thickness.abs().max(1.0);
+            if thickness <= 1e-9 * size {
+                continue;
+            }
+            let Some((low, high)) = overlap(rectangle(&a.points, u, v), rectangle(&b.points, u, v))
+            else {
+                continue;
+            };
+            if nearest.is_none_or(|(t, _, _)| thickness < t) {
+                nearest = Some((thickness, low, high));
+            }
+        }
+        let Some((thickness, low, high)) = nearest else {
+            continue;
+        };
+        let (du, dv) = (high[0] - low[0], high[1] - low[1]);
+        if 3.0 * thickness > du.min(dv) {
+            continue;
+        }
+        let normal = canonical_direction(a.normal).map(|c| c + 0.0);
+        let mid_plane = a.offset - 0.5 * thickness;
+        let centre = add(
+            scale(a.normal, mid_plane),
+            add(
+                scale(u, 0.5 * (low[0] + high[0])),
+                scale(v, 0.5 * (low[1] + high[1])),
+            ),
+        );
+        let name = match kind {
+            SectionKind::Wall => "wall",
+            SectionKind::Floor => "floor",
+        };
+        let key = format!(
+            "{name}|{}|{},{},{}|{},{},{}|{},{}",
+            tidy(thickness),
+            tidy(centre[0]),
+            tidy(centre[1]),
+            tidy(centre[2]),
+            tidy(normal[0]),
+            tidy(normal[1]),
+            tidy(normal[2]),
+            tidy(du.max(dv)),
+            tidy(du.min(dv)),
+        );
+        let id = format!("{name}-{}", &Digest::of(key.as_bytes()).as_str()[..8]);
+        sections.entry(id.clone()).or_insert(ThinSection {
+            id,
+            kind,
+            thickness_mm: thickness,
+            span_mm: [du.max(dv), du.min(dv)],
+            centre_mm: centre,
+            normal,
+        });
+    }
+    sections.into_values().collect()
+}
+
+/// Two in-plane axes for a normal, the same for a normal and its opposite.
+fn in_plane_axes(normal: Vec3) -> (Vec3, Vec3) {
+    let n = canonical_direction(normal);
+    let reference = if n[2].abs() > 0.9 {
+        [1.0, 0.0, 0.0]
+    } else {
+        [0.0, 0.0, 1.0]
+    };
+    let u = unit(cross(reference, n)).unwrap_or([1.0, 0.0, 0.0]);
+    (u, cross(n, u))
+}
+
+fn rectangle(points: &[Vec3], u: Vec3, v: Vec3) -> ([f64; 2], [f64; 2]) {
+    let mut low = [f64::INFINITY; 2];
+    let mut high = [f64::NEG_INFINITY; 2];
+    for &p in points {
+        for (axis, direction) in [u, v].into_iter().enumerate() {
+            let x = dot(p, direction);
+            low[axis] = low[axis].min(x);
+            high[axis] = high[axis].max(x);
+        }
+    }
+    (low, high)
+}
+
+fn overlap(a: ([f64; 2], [f64; 2]), b: ([f64; 2], [f64; 2])) -> Option<([f64; 2], [f64; 2])> {
+    let low = [a.0[0].max(b.0[0]), a.0[1].max(b.0[1])];
+    let high = [a.1[0].min(b.1[0]), a.1[1].min(b.1[1])];
+    let size = (high[0] - low[0]).abs().max(high[1] - low[1]).max(1.0);
+    (high[0] - low[0] > 1e-9 * size && high[1] - low[1] > 1e-9 * size).then_some((low, high))
 }
 
 /// Rounds to 0.1 um and removes negative zero, so equal positions give equal text.

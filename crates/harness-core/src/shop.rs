@@ -426,6 +426,7 @@ mod reach_tests {
                 bbox_max_mm: [20.0, 20.0, 10.0],
             }),
             features: vec![low, high, middle],
+            thin_sections: Vec::new(),
         };
         let shape = PartShape::from_report(&report).unwrap();
         let mut profile = MachineProfile {
