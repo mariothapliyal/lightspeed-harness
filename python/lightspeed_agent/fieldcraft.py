@@ -300,6 +300,32 @@ def wall_top(height=40.0, thickness=2.0, width=20.0, force=20.0, material=ALUMIN
                 lambda probe: mean(probe, "displacement", 0))
 
 
+def clamped_floor(side=100.0, thickness=2.0, pressure=0.01, material=ALUMINIUM, kind="hex20") -> Case:
+    """A square floor clamped on all four edges under uniform pressure, modelled as one quarter."""
+    rigidity = material.young_mpa * thickness**3 / (12 * (1 - material.poisson**2))
+    reference = -0.001265 * pressure * side**4 / rigidity
+    half = side / 2
+
+    def script(n: int):
+        faces = {"6": "edge_x", "3": "edge_y", "4": "sym_x", "5": "sym_y", "2": "top"}
+        return [box("Floor", half, half, thickness, [10 * n, 10 * n, n], faces, kind), *model("Floor", material),
+                *(face_set(name, "Floor", name) for name in faces.values()),
+                ("model.set.create", {"name": "edges", "geometry": [{"body": "Floor", "face": "edge_x"},
+                                                                   {"body": "Floor", "face": "edge_y"}]}),
+                ("model.boundary_condition.create", {"name": "clamp", "type": "fixed", "target": {"set": "edges"}}),
+                ("model.boundary_condition.create", {"name": "mid_x", "type": "symmetry",
+                                                     "target": {"set": "sym_x"}, "plane": "x"}),
+                ("model.boundary_condition.create", {"name": "mid_y", "type": "symmetry",
+                                                     "target": {"set": "sym_y"}, "plane": "y"}),
+                ("model.load.create", {"name": "press", "type": "pressure", "set": "top", "magnitude": pressure}),
+                *static(["clamp", "mid_x", "mid_y"], ["press"],
+                        {"at": [[half, half, 0.0], [half, half, thickness]]})]
+
+    return Case(f"clamped_floor_centre_deflection_{kind}", "centre deflection of a clamped square floor along z (mm)",
+                "Clamped square plate under uniform pressure: w = 0.001265 qa⁴/D (Timoshenko, plates and shells)",
+                reference, 0.02, script, lambda probe: mean(probe, "displacement", 2))
+
+
 def cantilever_frequency(length=200.0, width=10.0, height=10.0, material=ALUMINIUM, kind="hex20") -> Case:
     inertia = width * height**3 / 12
     area = width * height
@@ -396,7 +422,7 @@ def check(binary: Path, case: Case, *, sha256: str = FIELDCRAFT_SHA256, timeout_
             "passed": change is not None and change <= MAX_CONVERGENCE_CHANGE and error <= case.tolerance}
 
 
-ORACLE = (cantilever_tip, cantilever_stress, bar_peak_stress, wall_top, cantilever_frequency)
+ORACLE = (cantilever_tip, cantilever_stress, bar_peak_stress, wall_top, clamped_floor, cantilever_frequency)
 
 
 def oracle(binary: Path, *, sha256: str = FIELDCRAFT_SHA256, scratch: str | None = None) -> dict:
@@ -581,6 +607,10 @@ def simulate(binary: Path, spec: BlockSpec, *, sha256: str = FIELDCRAFT_SHA256,
             "measurements": measurements, "failed": failed}
 
 
+# Reported for reference only: peak stress at a fixed edge grows as the mesh is refined.
+UNCONVERGED = {"peak_von_mises_mpa"}
+
+
 def produced(spec: BlockSpec) -> set[str]:
     """The measurements a simulated trial of `spec` reports."""
     names = {"deflection_mm", "max_displacement_mm", "peak_von_mises_mpa", "mesh_change_percent"}
@@ -614,6 +644,10 @@ def record_simulation(hub: Hub, binary: Path, experiment: str, arm: str, spec: B
         raise RunnerError(f"experiment {experiment} is concluded; nothing was recorded")
     criterion = found["spec"]["criterion"]
     required = {criterion["primary"], *(limit["metric"] for limit in criterion.get("limits", ()))}
+    unconverged = sorted(required & UNCONVERGED)
+    if unconverged:
+        raise RunnerError(f"{', '.join(unconverged)} is not mesh-converged, so experiment {experiment} cannot use "
+                          "it as its primary metric or a limit; nothing was recorded")
     missing = sorted(required - produced(spec))
     if missing:
         raise RunnerError(f"a FieldCraft trial does not report {', '.join(missing)}, which experiment "
