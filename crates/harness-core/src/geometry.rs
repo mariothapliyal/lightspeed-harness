@@ -85,21 +85,31 @@ pub enum SectionKind {
     Floor,
 }
 
-/// Material between two opposed parallel flat faces, at most a third as
-/// thick as the smaller extent of their overlap.
+/// A rectangle of material between opposed parallel flat faces whose
+/// governing span is at least three thicknesses, or any at most 1 mm thick.
+/// The governing span is the extent away from the edge for a piece held on
+/// one edge, else the smaller extent.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ThinSection {
     /// Derived from the section's shape and position, like a feature's.
     pub id: String,
     pub kind: SectionKind,
+    /// The thinnest point of the rectangle.
     pub thickness_mm: f64,
-    /// Extents of the overlap of the two faces, longer first. Measured on
-    /// the faces' bounding rectangles, so a face with cut-outs counts whole.
+    /// Extents of the rectangle, longer first. A piece of another shape is
+    /// split into rectangles, largest first; small enclosed holes count as material.
     pub span_mm: [f64; 2],
-    /// Middle of the overlap, halfway through the material.
+    /// Middle of the rectangle (or the nearest material to it), halfway through.
     pub centre_mm: [f64; 3],
     /// Unit normal across the thickness, with its first non-zero component positive.
     pub normal: [f64; 3],
+    /// Unit directions of `span_mm`, in the same order.
+    #[serde(default)]
+    pub span_directions: [[f64; 3]; 2],
+    /// For each span direction, whether material carries on past its low
+    /// and its high edge. A piece held on one edge only is measured from it.
+    #[serde(default)]
+    pub attached: [[bool; 2]; 2],
 }
 
 impl Measurements {
