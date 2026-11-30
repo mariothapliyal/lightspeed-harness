@@ -67,6 +67,7 @@ impl GeometryWorker for LocalGeometryWorker {
                     findings: inspection.findings,
                     measurements: inspection.measurements,
                     features: inspection.features,
+                    thin_sections: inspection.thin_sections,
                 }
             }
             Format::Stl => {
@@ -82,6 +83,7 @@ impl GeometryWorker for LocalGeometryWorker {
                     findings,
                     measurements: Some(inspection.measurements),
                     features: Vec::new(),
+                    thin_sections: Vec::new(),
                 }
             }
         })

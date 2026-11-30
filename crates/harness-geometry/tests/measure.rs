@@ -7,7 +7,9 @@
 
 use std::f64::consts::PI;
 
-use harness_core::geometry::{FeatureKind, GeometryInput, GeometryReport, GeometryWorker};
+use harness_core::geometry::{
+    FeatureKind, GeometryInput, GeometryReport, GeometryWorker, SectionKind,
+};
 use harness_core::LengthUnit;
 use harness_geometry::LocalGeometryWorker;
 
@@ -353,4 +355,73 @@ fn renders_are_svg_drawings() {
         assert!(text.contains("<polyline"));
         assert!(text.contains("Isometric"));
     }
+}
+
+#[test]
+fn thin_walls_and_floors_are_found_between_opposed_flat_faces() {
+    let bracket = inspect("l_bracket.step", "model/step", None);
+    let found: Vec<_> = bracket
+        .thin_sections
+        .iter()
+        .map(|s| (s.kind, s.thickness_mm, s.span_mm, s.centre_mm, s.normal))
+        .collect();
+    // The base is 60 x 25 x 8 with the 8 mm upright standing on its first 8 mm,
+    // so the two faces of the base overlap over 52 x 25. The Y faces of the L
+    // profile are 25 apart over a 60 x 50 rectangle: too thick to count.
+    assert_eq!(
+        found,
+        vec![
+            (
+                SectionKind::Floor,
+                8.0,
+                [52.0, 25.0],
+                [34.0, 12.5, 4.0],
+                [0.0, 0.0, 1.0]
+            ),
+            (
+                SectionKind::Wall,
+                8.0,
+                [42.0, 25.0],
+                [4.0, 12.5, 29.0],
+                [1.0, 0.0, 0.0]
+            ),
+        ],
+        "{:?}",
+        bracket.thin_sections
+    );
+    let plate = inspect("plate_with_hole.step", "model/step", None);
+    assert_eq!(plate.thin_sections.len(), 1);
+    assert_eq!(plate.thin_sections[0].kind, SectionKind::Floor);
+    assert_eq!(plate.thin_sections[0].thickness_mm, 10.0);
+    assert_eq!(plate.thin_sections[0].span_mm, [100.0, 60.0]);
+    for name in ["block", "cylinder", "blind_hole", "two_blind_holes"] {
+        let report = inspect(&format!("{name}.step"), "model/step", None);
+        assert!(
+            report.thin_sections.is_empty(),
+            "{name}: {:?}",
+            report.thin_sections
+        );
+    }
+    assert!(
+        inspect("l_bracket.stl", "model/stl", Some(LengthUnit::Millimetre))
+            .thin_sections
+            .is_empty()
+    );
+    let again = inspect("l_bracket.step", "model/step", None);
+    assert_eq!(again.thin_sections, bracket.thin_sections);
+    assert!(bracket
+        .thin_sections
+        .iter()
+        .all(|s| s.id.starts_with(match s.kind {
+            SectionKind::Wall => "wall-",
+            SectionKind::Floor => "floor-",
+        })));
+}
+
+#[test]
+fn reports_stored_before_thin_sections_read_back_with_none() {
+    let mut stored = serde_json::to_value(inspect("block.step", "model/step", None)).unwrap();
+    stored.as_object_mut().unwrap().remove("thin_sections");
+    let report: GeometryReport = serde_json::from_value(stored).unwrap();
+    assert!(report.thin_sections.is_empty());
 }

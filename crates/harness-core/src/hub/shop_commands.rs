@@ -998,6 +998,7 @@ mod option_tests {
                 bbox_max_mm: [20.0, 20.0, 12.0],
             }),
             features: vec![pilot, counterbore],
+            thin_sections: Vec::new(),
         };
         let shape = PartShape::from_report(&geometry).unwrap();
         let profile = MachineProfile {
