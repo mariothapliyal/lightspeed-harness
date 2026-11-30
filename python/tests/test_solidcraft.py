@@ -65,12 +65,16 @@ class Contract(unittest.TestCase):
         with self.assertRaises(EditRefused):
             MachiningLimits.read({})
 
-    def test_staff_can_tighten_but_not_weaken_screening_limits(self):
+    def test_staff_limits_stay_within_separate_prototype_bounds(self):
         self.assertEqual(MachiningLimits.read(LIMITS).min_wall_mm, 1)
         tighter = LIMITS | {"min_wall_mm": 1.5, "min_floor_mm": 2,
                             "max_hole_depth_to_diameter": 2, "max_pocket_depth_to_diameter": 2.5}
         self.assertEqual(vars(MachiningLimits.read(tighter)), tighter)
+        deeper_hole = MachiningLimits.read(LIMITS | {"max_hole_depth_to_diameter": 5})
+        self.assertEqual(deeper_hole.max_hole_depth_to_diameter, 5)
+        self.assertEqual(deeper_hole.max_pocket_depth_to_diameter, 3)
         for key, rejected in (("min_wall_mm", 0.011), ("min_floor_mm", 0.999),
+                              ("max_hole_depth_to_diameter", 5.001),
                               ("max_hole_depth_to_diameter", 1000),
                               ("max_pocket_depth_to_diameter", 3.001)):
             with self.subTest(key=key), self.assertRaisesRegex(EditRefused, key):
@@ -119,17 +123,21 @@ class RealEngine(HubCase):
         self.engine = Path(ENGINE).resolve()
         self.design = self.folder / "source.sc"
         self.baseline = self.folder / "baseline.step"
+        self.build_fixture()
+
+    def build_fixture(self, *, height=10, left_diameter=8):
         steps = []
 
         def command(command_id, **params):
             steps.append({"command": command_id, "params": params})
 
-        for name, initial in (("left_diameter", 8), ("right_diameter", 8), ("pocket_depth", 3)):
+        for name, initial in (("left_diameter", left_diameter), ("right_diameter", 8), ("pocket_depth", 3)):
             command("parameters.add", name=name, expression=f"{initial} mm")
-        command("solid.box", length=100, width=60, height=10, center=[0, 0, 0], body_name="Plate")
-        command("solid.hole", position=[-25, -15, 5], diameter="left_diameter")
-        command("solid.hole", position=[-10, -15, 5], diameter="right_diameter")
-        command("sketch.create", plane="XY", offset=5, name="PocketProfile")
+        top = height / 2
+        command("solid.box", length=100, width=60, height=height, center=[0, 0, 0], body_name="Plate")
+        command("solid.hole", position=[-25, -15, top], diameter="left_diameter")
+        command("solid.hole", position=[-10, -15, top], diameter="right_diameter")
+        command("sketch.create", plane="XY", offset=top, name="PocketProfile")
         command("sketch.rectangle.rounded", p0=[-10, 3], p1=[10, 17], radius=2)
         command("sketch.finish")
         command("solid.extrude", distance="pocket_depth", direction="negative", operation="cut")
@@ -242,6 +250,21 @@ class RealEngine(HubCase):
         underside = cq.Solid.makeCylinder(1, 4.9, cq.Vector(0, 10, -5))
         with self.assertRaisesRegex(EditRefused, "minimum floor"):
             reference(cq, block.cut(top).cut(underside), Edit.read(POCKET), MachiningLimits.read(LIMITS))
+
+    def test_staff_can_raise_the_clearance_hole_cap_for_thicker_stock(self):
+        self.build_fixture(height=20, left_diameter=5)
+        edit = HOLE | {"from_mm": 5, "to_mm": 6}
+        out = self.folder / "deep-hole"
+        code, result = self.evaluate(edit, out)
+        self.assertEqual(code, 1, result)
+        self.assertIn("depth-to-diameter ratio", result["reason"])
+        self.assertFalse(out.exists())
+        code, receipt = self.evaluate(edit, out, limits=LIMITS | {"max_hole_depth_to_diameter": 4})
+        self.assertEqual(code, 0, receipt)
+        screen = receipt["machining_screen"]
+        self.assertAlmostEqual(screen["depth_to_diameter"], 20 / 6)
+        self.assertEqual(screen["limits"]["max_hole_depth_to_diameter"], 4)
+        self.assertEqual(screen["limits"]["max_pocket_depth_to_diameter"], 3)
 
     def test_floor_edge_is_checked_against_diagonal_cross_holes(self):
         cq = checker()

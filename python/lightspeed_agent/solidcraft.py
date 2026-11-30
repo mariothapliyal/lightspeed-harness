@@ -27,7 +27,8 @@ MAX_FILE_BYTES = 4 * 1024 * 1024
 MAX_SIZE_MM = 1000
 MIN_GAP_MM = 0.01
 MIN_SCREEN_THICKNESS_MM = 1
-MAX_SCREEN_DEPTH_TO_DIAMETER = 3
+MAX_SCREEN_HOLE_DEPTH_TO_DIAMETER = 5
+MAX_SCREEN_POCKET_DEPTH_TO_DIAMETER = 3
 LINEAR_TOL_MM = 0.00001
 VOLUME_TOL_MM3 = 0.001
 
@@ -60,8 +61,11 @@ class MachiningLimits:
             if key.endswith("_mm"):
                 if not MIN_SCREEN_THICKNESS_MM <= number <= MAX_SIZE_MM:
                     raise EditRefused(f"{key} must be between {MIN_SCREEN_THICKNESS_MM} and {MAX_SIZE_MM} mm")
-            elif not 0 < number <= MAX_SCREEN_DEPTH_TO_DIAMETER:
-                raise EditRefused(f"{key} must be positive and at most {MAX_SCREEN_DEPTH_TO_DIAMETER}")
+            else:
+                maximum = (MAX_SCREEN_HOLE_DEPTH_TO_DIAMETER if key == "max_hole_depth_to_diameter"
+                           else MAX_SCREEN_POCKET_DEPTH_TO_DIAMETER)
+                if not 0 < number <= maximum:
+                    raise EditRefused(f"{key} must be positive and at most {maximum}")
         return cls(**value)
 
 
