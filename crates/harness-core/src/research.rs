@@ -431,6 +431,23 @@ fn check_entries(what: &'static str, entries: &BTreeMap<String, String>) -> Resu
 impl ExperimentSpec {
     /// Checks that the experiment can be decided: a baseline, at least one
     /// other arm, and a pass rule that names declared metrics.
+    /// Refuses a new experiment decided by a metric that does not converge.
+    /// Checked when it is opened, not on replay, so experiments already in a
+    /// log still load.
+    pub fn check_decisive(&self) -> Result<()> {
+        let criterion = &self.criterion;
+        match std::iter::once(&criterion.primary)
+            .chain(criterion.limits.iter().map(|limit| &limit.metric))
+            .find(|metric| UNCONVERGED_METRICS.contains(&metric.as_str()))
+        {
+            Some(metric) => Err(Error::invalid(
+                "criterion",
+                format!("{metric} does not converge as the mesh is refined, so it cannot decide an experiment"),
+            )),
+            None => Ok(()),
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         check_text("experiment title", &self.title, MAX_VALUE_LEN)?;
         check_text("hypothesis", &self.hypothesis, MAX_TEXT_LEN)?;
@@ -477,15 +494,6 @@ impl ExperimentSpec {
             }
         }
         let criterion = &self.criterion;
-        if let Some(metric) = std::iter::once(&criterion.primary)
-            .chain(criterion.limits.iter().map(|limit| &limit.metric))
-            .find(|metric| UNCONVERGED_METRICS.contains(&metric.as_str()))
-        {
-            return Err(Error::invalid(
-                "criterion",
-                format!("{metric} does not converge as the mesh is refined, so it cannot decide an experiment"),
-            ));
-        }
         if !self.metrics.contains_key(&criterion.primary) {
             return Err(Error::invalid(
                 "primary metric",
@@ -1138,6 +1146,7 @@ impl ResearchState {
     pub fn plan(&self, command: ResearchCommand) -> Result<(ResearchEvent, ToolResult)> {
         Ok(match command {
             ResearchCommand::OpenExperiment { experiment, spec } => {
+                spec.check_decisive()?;
                 let result = ToolResult::success(format!(
                     "Opened experiment {experiment} with {} arms; each needs {} {} trials.",
                     spec.arms.len(),

@@ -9,8 +9,8 @@ use std::path::Path;
 
 use harness_core::hub::Clock;
 use harness_core::research::{
-    Better, Criterion, ExperimentSpec, Limit, Metric, Number, Outcome, ResearchCommand, Subject,
-    TruthKind, Verdict,
+    Better, Criterion, ExperimentSpec, Limit, Metric, Number, Outcome, ResearchCommand,
+    ResearchEvent, ResearchState, Subject, TruthKind, Verdict,
 };
 use harness_core::ToolResult;
 use harness_core::{
@@ -527,6 +527,26 @@ fn peak_stress_cannot_decide_an_experiment_when_it_is_opened() {
     // Reported alongside, it is accepted, and nothing was recorded by the refusals.
     let result = open(&hub, &ctx, "exp-peak", with_peak());
     assert!(result.ok, "{}", result.summary);
+}
+
+#[test]
+fn a_peak_stress_experiment_already_in_a_log_still_replays() {
+    let mut spec = spec();
+    spec.metrics.insert(
+        "peak_von_mises_mpa".into(),
+        Metric {
+            unit: "MPa".into(),
+            better: Better::Lower,
+        },
+    );
+    spec.criterion.primary = "peak_von_mises_mpa".into();
+    let opened = ResearchEvent::ExperimentOpened {
+        experiment: ExperimentId::parse("exp-old").unwrap(),
+        spec,
+    };
+    ResearchState::default()
+        .check(&opened, &BTreeMap::new())
+        .unwrap();
 }
 
 #[test]
