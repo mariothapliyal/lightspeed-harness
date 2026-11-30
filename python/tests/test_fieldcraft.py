@@ -11,13 +11,18 @@ import unittest
 from pathlib import Path
 
 from lightspeed_agent.fieldcraft import (
-    ANALYSIS_COMMANDS, FieldCraftError, Worker, cantilever_frequency, cantilever_tip, check, file_digest, main,
-    wall_top,
+    ANALYSIS_COMMANDS, BlockSpec, FieldCraftError, Worker, bar_peak_stress, cantilever_frequency,
+    cantilever_stress, cantilever_tip, check, file_digest, main, record_simulation, wall_top,
 )
+from lightspeed_agent.hub import HubError
+from lightspeed_agent.research import RunnerError
+
+from .support import HubCase
 
 ENGINE = os.environ.get("LSH_FIELDCRAFT_TEST_BIN")
 
-# A stand-in MCP server. Its probed deflection is reference × (1 − k / n^p) for mesh divisions n.
+# A stand-in MCP server. Every number it returns is reference × (1 − k / n^p) for the mesh's
+# smallest division count n.
 FAKE = textwrap.dedent('''\
     import json, sys, time
     MODE, COMMANDS, REFERENCE, K, P = {mode!r}, {commands!r}, {reference!r}, {k!r}, {p!r}
@@ -43,7 +48,9 @@ FAKE = textwrap.dedent('''\
             if arguments["command"] == "mesh.block":
                 n = min(arguments["params"]["divisions"])
             value = REFERENCE * (1 - K / n ** P)
-            reply(message["id"], {{"nodes": [{{"displacement": [0.0, 0.0, -value]}}]}})
+            reply(message["id"], {{"nodes": [{{"displacement": [value] * 3, "stress": [value] * 6}}],
+                                   "max_von_mises": {{"value": value}}, "max_displacement": {{"value": abs(value)}},
+                                   "frequencies": [value]}})
 ''')
 
 
@@ -86,7 +93,9 @@ class Contract(unittest.TestCase):
         self.assertIsNotNone(worker._process.poll())
 
     def test_closed_forms_match_hand_calculations(self):
-        self.assertAlmostEqual(cantilever_tip().reference, 0.058436, places=5)
+        self.assertAlmostEqual(cantilever_tip().reference, -0.058436, places=5)
+        self.assertAlmostEqual(cantilever_stress().reference, 3.0)
+        self.assertAlmostEqual(bar_peak_stress().reference, 10.0)
         self.assertAlmostEqual(wall_top().reference, 0.41326, places=4)
         self.assertAlmostEqual(cantilever_frequency().reference, 204.156, places=2)
 
@@ -100,6 +109,18 @@ class Contract(unittest.TestCase):
         self.assertFalse(result["passed"])
         wrong = Fake(self.folder, reference=case.reference * 1.05)
         self.assertFalse(check(wrong.path, case, sha256=wrong.sha256)["passed"])
+
+    def test_a_deflection_of_the_wrong_sign_fails(self):
+        case = cantilever_tip()
+        self.assertLess(case.reference, 0)
+        flipped = Fake(self.folder, reference=-case.reference)
+        self.assertFalse(check(flipped.path, case, sha256=flipped.sha256)["passed"])
+
+    def test_every_case_runs_on_tet10_as_well_as_hex20(self):
+        for make in (cantilever_tip, cantilever_stress, bar_peak_stress, wall_top, cantilever_frequency):
+            script = make(kind="tet10").script(2)
+            self.assertEqual(script[0][1]["kind"], "tet10")
+            self.assertEqual(make().script(2)[0][1]["kind"], "hex20")
 
     def test_a_zero_result_fails_the_case_and_still_reports(self):
         zero = Fake(self.folder, reference=0.0)
@@ -116,6 +137,153 @@ class Contract(unittest.TestCase):
         self.assertEqual(json.loads(printed.getvalue())["status"], "refused")
 
 
+WALL = {
+    "revision": "r1", "feature": "side wall", "size_mm": [2, 20, 40], "element": "tet10", "divisions": [2, 4, 20],
+    "material": {"young_mpa": 69000, "poisson": 0.33, "density_t_per_mm3": 2.7e-9},
+    "supports": [{"face": "zmin", "type": "fixed"}, {"face": "ymin", "type": "symmetry"},
+                 {"face": "ymax", "type": "symmetry"}],
+    "loads": [{"face": "zmax", "force_n": [20, 0, 0]}], "modes": 1,
+}
+PASSED = {"passed": True, "cases": []}
+
+
+def experiment(**criterion):
+    rule = {"primary": "deflection_mm", "min_improvement_percent": 30, "min_trials": 3,
+            "max_failed_trials": 0, "limits": [], "evidence": "simulated", **criterion}
+    return {"title": "Thin wall finishing", "hypothesis": "A 3 mm wall deflects 30% less than a 2 mm wall.",
+            "subject": "strategy", "conditions": {"material": "6061-t6"},
+            "metrics": {"deflection_mm": {"unit": "mm", "better": "lower"}},
+            "arms": {"wall_2mm": {"thickness": "2"}, "wall_3mm": {"thickness": "3"}}, "baseline": "wall_2mm",
+            "criterion": rule}
+
+
+class Specification(unittest.TestCase):
+    def test_refuses_what_it_would_have_to_guess(self):
+        def refused(**change):
+            raw = {**WALL, **change}
+            with self.assertRaises(FieldCraftError):
+                BlockSpec.parse({key: value for key, value in raw.items() if value is not None})
+        refused(material=None)
+        refused(extra=1)
+        refused(element="hex8")
+        refused(size_mm=[2, 20, 0])
+        refused(size_mm=[2, 20, float("nan")])
+        refused(divisions=[2, 4, 65])
+        refused(divisions=[2, 4, True])
+        refused(supports=[{"face": "left", "type": "fixed"}])
+        refused(supports=[{"face": "zmax", "type": "fixed"}])
+        refused(loads=[{"face": "zmax", "force_n": [0, 0, 0]}])
+        refused(modes=11)
+        refused(supports=[{"face": ["zmin"], "type": "fixed"}])
+        refused(loads=[{"face": {"zmax": 1}, "force_n": [20, 0, 0]}])
+
+    def test_the_command_reports_a_malformed_face_as_refused(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "fea.json"
+            path.write_text(json.dumps({**WALL, "supports": [{"face": ["zmin"], "type": "fixed"}]}))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = main(["--fieldcraft", "/nonexistent", "simulate", "--root", folder, "--tenant", "acme",
+                             "--actor", "agent-1", "--arm", "wall_2mm", "wall-1", str(path)])
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(out.getvalue())["status"], "refused")
+
+    def test_script_doubles_the_divisions_and_names_the_symmetry_plane(self):
+        spec = BlockSpec.parse(WALL)
+        coarse, fine = spec.script(1), spec.script(2)
+        self.assertEqual(coarse[0][1]["divisions"], [2, 4, 20])
+        self.assertEqual(fine[0][1]["divisions"], [4, 8, 40])
+        planes = [p.get("plane") for c, p in coarse if c == "model.boundary_condition.create"]
+        self.assertEqual(planes, [None, "y", "y"])
+        self.assertEqual(coarse[-1][0], "solve.frequency")
+
+
+class Recording(HubCase):
+    def setUp(self):
+        super().setUp()
+        self.hub.open_experiment("wall-1", experiment()).require()
+
+    def trials(self):
+        return self.hub.experiment("wall-1")["trials"]
+
+    def test_records_a_simulated_trial_with_its_evidence(self):
+        fake = Fake(self.folder, reference=0.41, k=0.01, p=2)
+        report = record_simulation(self.hub, fake.path, "wall-1", "wall_2mm", BlockSpec.parse(WALL),
+                                   sha256=fake.sha256, known_answers=lambda: PASSED)
+        self.assertEqual(report["attempt"], 1)
+        self.assertEqual(set(report["measurements"]), {"deflection_mm"})
+        [trial] = self.trials()
+        self.assertEqual(trial["truth"], "simulated")
+        self.assertEqual(trial["outcome"]["status"], "completed")
+        self.assertEqual(len(report["artifacts"]), 1)
+        again = record_simulation(self.hub, fake.path, "wall-1", "wall_2mm", BlockSpec.parse(WALL),
+                                  sha256=fake.sha256, known_answers=lambda: PASSED)
+        self.assertEqual(again["attempt"], 2)
+
+    def test_an_unconverged_mesh_is_a_failed_trial(self):
+        fake = Fake(self.folder, reference=0.41, k=0.5, p=1)
+        report = record_simulation(self.hub, fake.path, "wall-1", "wall_2mm", BlockSpec.parse(WALL),
+                                   sha256=fake.sha256, known_answers=lambda: PASSED)
+        self.assertIn("did not converge", report["failed"])
+        self.assertEqual(self.trials()[0]["outcome"]["status"], "failed")
+
+    def test_nothing_is_recorded_when_the_known_answers_fail(self):
+        fake = Fake(self.folder, reference=0.41)
+        failing = {"passed": False, "cases": [{"case": "wall_top_deflection_tet10", "passed": False}]}
+        with self.assertRaisesRegex(FieldCraftError, "wall_top_deflection_tet10"):
+            record_simulation(self.hub, fake.path, "wall-1", "wall_2mm", BlockSpec.parse(WALL),
+                              sha256=fake.sha256, known_answers=lambda: failing)
+        self.assertEqual(self.trials(), [])
+
+    def artifacts(self):
+        return sorted(path.name for path in self.root.rglob("*") if path.is_file())
+
+    def test_refuses_a_concluded_experiment_before_storing_evidence(self):
+        fake = Fake(self.folder, reference=0.41, k=0.01, p=2)
+        self.hub.conclude_experiment("wall-1").require()
+        before = self.artifacts()
+        with self.assertRaisesRegex(RunnerError, "concluded"):
+            record_simulation(self.hub, fake.path, "wall-1", "wall_2mm", BlockSpec.parse(WALL),
+                              sha256=fake.sha256, known_answers=lambda: PASSED)
+        self.assertEqual(self.artifacts(), before)
+
+    def test_refuses_an_experiment_needing_a_metric_it_does_not_report(self):
+        fake = Fake(self.folder, reference=0.41, k=0.01, p=2)
+        spec = experiment(limits=[{"metric": "roughness_ra_um", "max": 1.6}])
+        spec["metrics"]["roughness_ra_um"] = {"unit": "um", "better": "lower"}
+        self.hub.open_experiment("wall-2", spec).require()
+        before = self.artifacts()
+        with self.assertRaisesRegex(RunnerError, "roughness_ra_um"):
+            record_simulation(self.hub, fake.path, "wall-2", "wall_2mm", BlockSpec.parse(WALL),
+                              sha256=fake.sha256, known_answers=lambda: PASSED)
+        self.assertEqual(self.artifacts(), before)
+
+    def test_solver_folders_go_in_the_hub_scratch_folder(self):
+        fake = Fake(self.folder, reference=0.41, k=0.01, p=2)
+        inside = self.root / "tmp"
+        inside.mkdir(parents=True)
+        solved = []
+        saved = tempfile.tempdir
+        tempfile.tempdir = str(inside)
+        try:
+            with self.assertRaisesRegex(HubError, "inside the data directory"):
+                record_simulation(self.hub, fake.path, "wall-1", "wall_2mm", BlockSpec.parse(WALL),
+                                  sha256=fake.sha256, known_answers=lambda: solved.append(1) or PASSED)
+        finally:
+            tempfile.tempdir = saved
+        self.assertEqual(solved, [])
+        self.assertEqual(list(inside.iterdir()), [])
+
+    def test_refuses_an_unknown_arm_or_experiment(self):
+        fake = Fake(self.folder)
+        with self.assertRaisesRegex(RunnerError, "no arm"):
+            record_simulation(self.hub, fake.path, "wall-1", "wall_9mm", BlockSpec.parse(WALL),
+                              sha256=fake.sha256, known_answers=lambda: PASSED)
+        with self.assertRaisesRegex(RunnerError, "not open"):
+            record_simulation(self.hub, fake.path, "wall-2", "wall_2mm", BlockSpec.parse(WALL),
+                              sha256=fake.sha256, known_answers=lambda: PASSED)
+
+
 @unittest.skipUnless(ENGINE, "set LSH_FIELDCRAFT_TEST_BIN to the pinned release executable")
 class RealEngine(unittest.TestCase):
     def test_known_answer_cases_pass_and_converge(self):
@@ -125,8 +293,17 @@ class RealEngine(unittest.TestCase):
         report = json.loads(printed.getvalue())
         self.assertEqual(code, 0, report)
         self.assertEqual(report["evidence"], "simulated")
-        self.assertEqual([case["case"] for case in report["cases"]],
-                         ["cantilever_tip_deflection", "wall_top_deflection", "cantilever_first_frequency"])
+        self.assertEqual(len(report["cases"]), 10)
+        self.assertEqual({case["case"].rsplit("_", 1)[1] for case in report["cases"]}, {"hex20", "tet10"})
+
+
+@unittest.skipUnless(ENGINE, "set LSH_FIELDCRAFT_TEST_BIN to the pinned release executable")
+class RealEngineTrial(HubCase):
+    def test_a_thin_wall_trial_matches_the_plate_strip_answer(self):
+        self.hub.open_experiment("wall-1", experiment()).require()
+        report = record_simulation(self.hub, Path(ENGINE), "wall-1", "wall_2mm", BlockSpec.parse(WALL))
+        self.assertIsNone(report["failed"])
+        self.assertAlmostEqual(report["measurements"]["deflection_mm"] / wall_top(kind="tet10").reference, 1, delta=0.02)
 
 
 if __name__ == "__main__":

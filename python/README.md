@@ -156,15 +156,31 @@ The default tests run against the built `lsh` and fail if it is missing. They ne
 
 ## FieldCraft worker (opt-in)
 
-Step 1 of the [FieldCraft plan](../docs/18-fieldcraft.md). `lightspeed_agent.fieldcraft` runs the official Linux x86_64 `fieldcraft-cli` from [FieldCraft v0.9.0](https://github.com/tangency-labs/fieldcraft/releases/tag/v0.9.0) as an MCP server over stdio. It checks the executable's SHA-256 first, limits reads and writes to a temporary work folder, clears the environment, caps the solver size and kills the engine if a call takes longer than its timeout. Before running anything it checks that the pinned release has every command it needs. Results are simulated evidence; nothing here writes to the hub.
+Steps 1 and 2 of the [FieldCraft plan](../docs/18-fieldcraft.md). `lightspeed_agent.fieldcraft` runs the official Linux x86_64 `fieldcraft-cli` from [FieldCraft v0.9.0](https://github.com/tangency-labs/fieldcraft/releases/tag/v0.9.0) as an MCP server over stdio. It checks the executable's SHA-256 first, limits reads and writes to a temporary work folder, clears the environment, caps the solver size and kills the engine if a call takes longer than its timeout. Before running anything it checks that the pinned release has every command it needs.
 
-The known-answer check solves three closed-form cases (a slender cantilever's tip deflection, the top of a long thin wall and a cantilever's first frequency) at two mesh densities. A case passes only if the result changes by at most 1% between the meshes and is within 2% of the closed form:
+The known-answer check solves five closed-form cases, each on hex20 and tet10 meshes: a cantilever's tip deflection and its bending stress at mid-span, the peak von Mises stress of a bar in tension, the top of a long thin wall and a cantilever's first frequency. Results are signed, so a deflection the wrong way fails. A case passes only if the result changes by at most 1% between two mesh densities and is within 2% of the closed form:
 
 ```sh
 PYTHONPATH=python python3 -m lightspeed_agent.fieldcraft --fieldcraft /path/to/fieldcraft-cli oracle
 ```
 
-To run the opt-in real-engine test:
+`simulate` records one simulated trial of a declared block (a wall, floor or fixture member as a box) on an open experiment. It runs the known-answer check first and records nothing if a case fails. It then solves at the declared divisions and at twice them. The trial holds the measurements the experiment declares, from the fine mesh: `deflection_mm` (mean displacement of the loaded faces along the total force), `max_displacement_mm`, `peak_von_mises_mpa`, `first_frequency_hz` (when `modes` is above 0) and `mesh_change_percent`. The trial is recorded as failed if deflection or frequency changed by more than 1% between the meshes. Peak stress is reported but not held to that rule, because at a fixed edge it grows with refinement. The evidence file keeps the specification, both command scripts, FieldCraft's replies, the known-answer report and the engine's version and hash.
+
+```sh
+PYTHONPATH=python python3 -m lightspeed_agent.fieldcraft --fieldcraft /path/to/fieldcraft-cli \
+  simulate --root data --tenant acme --actor agent-1 --arm wall_2mm wall-1 wall.json
+```
+
+```json
+{"revision": "r1", "feature": "side wall", "size_mm": [2, 20, 40], "element": "tet10", "divisions": [2, 4, 20],
+ "material": {"young_mpa": 69000, "poisson": 0.33, "density_t_per_mm3": 2.7e-9},
+ "supports": [{"face": "zmin", "type": "fixed"}, {"face": "ymin", "type": "symmetry"}, {"face": "ymax", "type": "symmetry"}],
+ "loads": [{"face": "zmax", "force_n": [20, 0, 0]}], "modes": 1}
+```
+
+Faces are `xmin`, `xmax`, `ymin`, `ymax`, `zmin` and `zmax` of the box from the origin to `size_mm`. Every field is required: FieldCraft gets no guessed input.
+
+To run the opt-in real-engine tests:
 
 ```sh
 cd python

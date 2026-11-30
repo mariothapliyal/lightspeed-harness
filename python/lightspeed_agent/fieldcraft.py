@@ -1,6 +1,8 @@
-"""Agent-side FieldCraft worker: a pinned `fieldcraft-cli mcp` and its known-answer checks.
+"""Agent-side FieldCraft worker: a pinned `fieldcraft-cli mcp`, its known-answer checks and
+simulated R&D trials.
 
-Results are simulated evidence. Nothing here writes to the hub or approves a program.
+Results are simulated evidence. The worker never approves a program; `simulate` records a
+simulated trial through the hub only after the known-answer checks pass.
 """
 
 from __future__ import annotations
@@ -17,7 +19,10 @@ import tempfile
 import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Sequence
+from typing import Any, Callable, Mapping, Sequence
+
+from .hub import Hub, HubError, Refused
+from .research import Evidence, ExperimentRunner, RunnerError, TrialOutput
 
 FIELDCRAFT_VERSION = "0.9.0"
 # fieldcraft-cli inside the official fieldcraft-0.9.0-linux-x86_64.tar.gz.
@@ -184,15 +189,22 @@ class Case:
     reference: float
     tolerance: float
     script: Callable[[int], list[tuple[str, dict]]]
-    read: Callable[[object], float]
+    read: Callable[[Any], float]
 
 
 ALUMINIUM = Material()
 
 
-def box(body: str, x: float, y: float, z: float, divisions: list[int], faces: dict) -> tuple[str, dict]:
+
+ELEMENTS = ("hex20", "tet10")
+# Block faces, numbered as mesh.block numbers them.
+FACES = {"zmin": "1", "zmax": "2", "ymin": "3", "xmax": "4", "ymax": "5", "xmin": "6"}
+
+
+def box(body: str, x: float, y: float, z: float, divisions: list[int], faces: dict,
+        kind: str = "hex20") -> tuple[str, dict]:
     corners = [[0, 0, 0], [x, 0, 0], [x, y, 0], [0, y, 0], [0, 0, z], [x, 0, z], [x, y, z], [0, y, z]]
-    return ("mesh.block", {"body": body, "kind": "hex20", "corners": corners, "divisions": divisions,
+    return ("mesh.block", {"body": body, "kind": kind, "corners": corners, "divisions": divisions,
                            "faces": faces})
 
 
@@ -209,34 +221,70 @@ def face_set(name: str, body: str, face: str) -> tuple[str, dict]:
     return ("model.set.create", {"name": name, "geometry": [{"body": body, "face": face}]})
 
 
-def cantilever_tip(length=100.0, width=10.0, height=10.0, force=10.0, material=ALUMINIUM) -> Case:
-    inertia = width * height**3 / 12
-    area = width * height
-    reference = force * length**3 / (3 * material.young_mpa * inertia) + force * length / (5 / 6 * material.shear_mpa * area)
+def static(constraints: list[str], loads: list[str], probe: dict) -> list[tuple[str, dict]]:
+    return [("model.step.create", {"name": "Load", "procedure": {"type": "static"},
+                                   "boundary_conditions": constraints, "loads": loads}),
+            ("solve.static", {"step": "Load", "max_dofs": MAX_DOFS}),
+            ("solve.probe", {"step": "Load", **probe})]
 
+
+def cantilever(length: float, width: float, height: float, force: float, material: Material, kind: str,
+               probe: dict) -> Callable[[int], list[tuple[str, dict]]]:
     def script(n: int):
-        return [box("Beam", length, width, height, [10 * n, n, n], {"6": "root", "4": "tip"}),
+        return [box("Beam", length, width, height, [10 * n, n, n], {"6": "root", "4": "tip"}, kind),
                 *model("Beam", material), face_set("root", "Beam", "root"), face_set("tip", "Beam", "tip"),
                 ("model.boundary_condition.create", {"name": "clamp", "type": "fixed", "target": {"set": "root"}}),
                 ("model.load.create", {"name": "end", "type": "force", "target": {"set": "tip"},
                                        "vector": [0, 0, -force]}),
-                ("model.step.create", {"name": "Load", "procedure": {"type": "static"},
-                                       "boundary_conditions": ["clamp"], "loads": ["end"]}),
-                ("solve.static", {"step": "Load", "max_dofs": MAX_DOFS}),
-                ("solve.probe", {"step": "Load", "set": "tip"})]
-
-    return Case("cantilever_tip_deflection", "tip deflection (mm)",
-                "Timoshenko beam: PL³/3EI + PL/κGA, κ = 5/6", reference, 0.02, script,
-                lambda probe: mean_abs(probe, "displacement", 2))
+                *static(["clamp"], ["end"], probe)]
+    return script
 
 
-def wall_top(height=40.0, thickness=2.0, width=20.0, force=20.0, material=ALUMINIUM) -> Case:
+def cantilever_tip(length=100.0, width=10.0, height=10.0, force=10.0, material=ALUMINIUM, kind="hex20") -> Case:
+    inertia = width * height**3 / 12
+    area = width * height
+    reference = -(force * length**3 / (3 * material.young_mpa * inertia)
+                  + force * length / (5 / 6 * material.shear_mpa * area))
+    return Case(f"cantilever_tip_deflection_{kind}", "tip deflection along z (mm)",
+                "Timoshenko beam: PL³/3EI + PL/κGA, κ = 5/6", reference, 0.02,
+                cantilever(length, width, height, force, material, kind, {"set": "tip"}),
+                lambda probe: mean(probe, "displacement", 2))
+
+
+def cantilever_stress(length=100.0, width=10.0, height=10.0, force=10.0, material=ALUMINIUM, kind="hex20") -> Case:
+    reference = 6 * force * (length / 2) / (width * height**2)
+    at = [[length / 2, width / 2, height]]
+    return Case(f"cantilever_bending_stress_{kind}", "axial stress on the top face at mid-span (MPa)",
+                "Beam bending: σ = Mc/I = 6M/bh², M = PL/2", reference, 0.02,
+                cantilever(length, width, height, force, material, kind, {"at": at}),
+                lambda probe: mean(probe, "stress", 0))
+
+
+def bar_peak_stress(length=50.0, width=10.0, height=10.0, force=1000.0, material=ALUMINIUM, kind="hex20") -> Case:
+    reference = force / (width * height)
+
+    def script(n: int):
+        faces = {"6": "x0", "3": "y0", "1": "z0", "4": "end"}
+        return [box("Bar", length, width, height, [5 * n, n, n], faces, kind), *model("Bar", material),
+                *(face_set(name, "Bar", name) for name in faces.values()),
+                *(("model.boundary_condition.create", {"name": f"sym_{name}", "type": "symmetry",
+                                                       "target": {"set": name}, "plane": name[0]})
+                  for name in ("x0", "y0", "z0")),
+                ("model.load.create", {"name": "pull", "type": "force", "target": {"set": "end"},
+                                       "vector": [force, 0, 0]}),
+                *static(["sym_x0", "sym_y0", "sym_z0"], ["pull"], {"set": "all"})]
+
+    return Case(f"bar_peak_von_mises_{kind}", "peak von Mises stress (MPa)", "Uniaxial tension: σ = F/A",
+                reference, 0.02, script, peak_von_mises)
+
+
+def wall_top(height=40.0, thickness=2.0, width=20.0, force=20.0, material=ALUMINIUM, kind="hex20") -> Case:
     rigidity = material.young_mpa * thickness**3 / (12 * (1 - material.poisson**2))
     reference = force * height**3 / (3 * rigidity * width)
 
     def script(n: int):
         return [box("Wall", thickness, width, height, [n, n, 10 * n],
-                    {"1": "root", "2": "top", "3": "side_a", "5": "side_b"}),
+                    {"1": "root", "2": "top", "3": "side_a", "5": "side_b"}, kind),
                 *model("Wall", material), face_set("root", "Wall", "root"), face_set("top", "Wall", "top"),
                 ("model.set.create", {"name": "sides", "geometry": [{"body": "Wall", "face": "side_a"},
                                                                    {"body": "Wall", "face": "side_b"}]}),
@@ -245,41 +293,39 @@ def wall_top(height=40.0, thickness=2.0, width=20.0, force=20.0, material=ALUMIN
                                                      "target": {"set": "sides"}, "plane": "y"}),
                 ("model.load.create", {"name": "cut", "type": "force", "target": {"set": "top"},
                                        "vector": [force, 0, 0]}),
-                ("model.step.create", {"name": "Load", "procedure": {"type": "static"},
-                                       "boundary_conditions": ["clamp", "long_wall"], "loads": ["cut"]}),
-                ("solve.static", {"step": "Load", "max_dofs": MAX_DOFS}),
-                ("solve.probe", {"step": "Load", "set": "top"})]
+                *static(["clamp", "long_wall"], ["cut"], {"set": "top"})]
 
-    return Case("wall_top_deflection", "top deflection of a long thin wall (mm)",
+    return Case(f"wall_top_deflection_{kind}", "top deflection of a long thin wall along x (mm)",
                 "Cylindrical bending of a plate strip: PL³/3Db, D = Et³/12(1−ν²)", reference, 0.02, script,
-                lambda probe: mean_abs(probe, "displacement", 0))
+                lambda probe: mean(probe, "displacement", 0))
 
 
-def cantilever_frequency(length=200.0, width=10.0, height=10.0, material=ALUMINIUM) -> Case:
+def cantilever_frequency(length=200.0, width=10.0, height=10.0, material=ALUMINIUM, kind="hex20") -> Case:
     inertia = width * height**3 / 12
     area = width * height
     reference = 1.875104**2 / (2 * math.pi * length**2) * math.sqrt(material.young_mpa * inertia / (material.density * area))
 
     def script(n: int):
-        return [box("Beam", length, width, height, [20 * n, n, n], {"6": "root"}),
+        return [box("Beam", length, width, height, [20 * n, n, n], {"6": "root"}, kind),
                 *model("Beam", material), face_set("root", "Beam", "root"),
                 ("model.boundary_condition.create", {"name": "clamp", "type": "fixed", "target": {"set": "root"}}),
                 ("model.step.create", {"name": "Modes", "procedure": {"type": "frequency", "modes": 1},
                                        "boundary_conditions": ["clamp"]}),
                 ("solve.frequency", {"step": "Modes", "max_dofs": MAX_DOFS})]
 
-    return Case("cantilever_first_frequency", "first natural frequency (Hz)",
+    return Case(f"cantilever_first_frequency_{kind}", "first natural frequency (Hz)",
                 "Euler–Bernoulli cantilever: f₁ = (1.8751²/2πL²)√(EI/ρA)", reference, 0.02, script,
                 first_frequency)
 
 
-def numbers(value) -> list[float]:
+def number(value) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
         raise FieldCraftError("FieldCraft returned a non-numeric result")
-    return [float(value)]
+    return float(value)
 
 
-def mean_abs(probe, field: str, axis: int) -> float:
+def mean(probe, field: str, axis: int) -> float:
+    """The signed mean of one component over the probed nodes, so a result of the wrong sign fails."""
     nodes = probe.get("nodes") if isinstance(probe, dict) else None
     if not isinstance(nodes, list) or not nodes:
         raise FieldCraftError("FieldCraft returned no probed nodes")
@@ -288,39 +334,57 @@ def mean_abs(probe, field: str, axis: int) -> float:
         vector = node.get(field) if isinstance(node, dict) else None
         if not isinstance(vector, list) or len(vector) <= axis:
             raise FieldCraftError(f"FieldCraft returned no {field} at a probed node")
-        values += numbers(vector[axis])
-    return sum(abs(value) for value in values) / len(values)
+        values.append(number(vector[axis]))
+    return sum(values) / len(values)
 
 
-def first_frequency(result) -> float:
+def peak(reply, key: str) -> float:
+    found = reply.get(key) if isinstance(reply, dict) else None
+    if not isinstance(found, dict):
+        raise FieldCraftError(f"FieldCraft returned no {key}")
+    return number(found.get("value"))
+
+
+def peak_von_mises(probe) -> float:
+    return peak(probe, "max_von_mises")
+
+
+def frequencies(result) -> list[float]:
     modes = result.get("frequencies", result.get("modes")) if isinstance(result, dict) else None
     if not isinstance(modes, list) or not modes:
         raise FieldCraftError("FieldCraft returned no frequencies")
-    first = modes[0]
-    if isinstance(first, dict):
-        first = first.get("frequency", first.get("hz"))
-    return numbers(first)[0]
+    return [number(mode.get("frequency", mode.get("hz")) if isinstance(mode, dict) else mode) for mode in modes]
+
+
+def first_frequency(result) -> float:
+    return frequencies(result)[0]
 
 
 def relative_change(coarse: float, fine: float) -> float | None:
     return abs(fine - coarse) / abs(fine) if fine else None
 
 
-def run_case(binary: Path, case: Case, refinement: int, *, sha256: str = FIELDCRAFT_SHA256,
-             timeout_s: float = DEFAULT_TIMEOUT_S) -> float:
-    with tempfile.TemporaryDirectory(prefix=".lsh-fea-") as directory, \
+def run_script(binary: Path, script: list[tuple[str, dict]], *, sha256: str, timeout_s: float,
+               scratch: str | None = None) -> dict[str, Any]:
+    """Runs a command script in a fresh confined session; returns each command's reply by command id."""
+    with tempfile.TemporaryDirectory(prefix=".lsh-fea-", dir=scratch) as directory, \
             Worker(binary, Path(directory), sha256=sha256, timeout_s=timeout_s) as worker:
-        worker.require(*ANALYSIS_COMMANDS)
-        reply = None
-        for command, params in case.script(refinement):
-            reply = worker.execute(command, params)
-        return case.read(reply)
+        worker.require(*{command for command, _ in script})
+        return {command: worker.execute(command, params) for command, params in script}
 
 
-def check(binary: Path, case: Case, *, sha256: str = FIELDCRAFT_SHA256, timeout_s: float = DEFAULT_TIMEOUT_S) -> dict:
+def run_case(binary: Path, case: Case, refinement: int, *, sha256: str = FIELDCRAFT_SHA256,
+             timeout_s: float = DEFAULT_TIMEOUT_S, scratch: str | None = None) -> float:
+    script = case.script(refinement)
+    replies = run_script(binary, script, sha256=sha256, timeout_s=timeout_s, scratch=scratch)
+    return case.read(replies[script[-1][0]])
+
+
+def check(binary: Path, case: Case, *, sha256: str = FIELDCRAFT_SHA256, timeout_s: float = DEFAULT_TIMEOUT_S,
+          scratch: str | None = None) -> dict:
     """Solve at two mesh densities. Pass only if the result converged and matches the closed form."""
-    coarse = run_case(binary, case, COARSE, sha256=sha256, timeout_s=timeout_s)
-    fine = run_case(binary, case, FINE, sha256=sha256, timeout_s=timeout_s)
+    coarse = run_case(binary, case, COARSE, sha256=sha256, timeout_s=timeout_s, scratch=scratch)
+    fine = run_case(binary, case, FINE, sha256=sha256, timeout_s=timeout_s, scratch=scratch)
     if not (math.isfinite(coarse) and math.isfinite(fine)):
         raise FieldCraftError(f"{case.name}: FieldCraft returned a non-finite {case.quantity}")
     change = relative_change(coarse, fine)
@@ -332,27 +396,291 @@ def check(binary: Path, case: Case, *, sha256: str = FIELDCRAFT_SHA256, timeout_
             "passed": change is not None and change <= MAX_CONVERGENCE_CHANGE and error <= case.tolerance}
 
 
-ORACLE = (cantilever_tip, wall_top, cantilever_frequency)
+ORACLE = (cantilever_tip, cantilever_stress, bar_peak_stress, wall_top, cantilever_frequency)
 
 
-def oracle(binary: Path, *, sha256: str = FIELDCRAFT_SHA256) -> dict:
-    results = [check(binary, make(), sha256=sha256) for make in ORACLE]
-    return {"evidence": "simulated", "engine": {"name": "FieldCraft", "version": FIELDCRAFT_VERSION, "sha256": sha256},
-            "cases": results, "passed": all(result["passed"] for result in results)}
+def oracle(binary: Path, *, sha256: str = FIELDCRAFT_SHA256, scratch: str | None = None) -> dict:
+    results = [check(binary, make(kind=kind), sha256=sha256, scratch=scratch) for kind in ELEMENTS for make in ORACLE]
+    return {"evidence": "simulated", "engine": engine(sha256), "cases": results,
+            "passed": all(result["passed"] for result in results)}
+
+
+def engine(sha256: str) -> dict:
+    return {"name": "FieldCraft", "version": FIELDCRAFT_VERSION, "sha256": sha256}
+
+
+# Simulated R&D trials on a declared block: a wall, floor or fixture member as a box.
+SPEC_KEYS = {"revision", "feature", "size_mm", "element", "divisions", "material", "supports", "loads", "modes"}
+MAX_SPEC_BYTES = 64 * 1024
+MAX_SIZE_MM = 5000.0
+MAX_DIVISIONS = 64
+MAX_MODES = 10
+
+
+def _finite(what: str, value, *, positive: bool = False) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise FieldCraftError(f"{what} must be a finite number")
+    if positive and value <= 0:
+        raise FieldCraftError(f"{what} must be above zero")
+    return float(value)
+
+
+def _text(what: str, value) -> str:
+    if not isinstance(value, str) or not value.strip() or len(value) > 200:
+        raise FieldCraftError(f"{what} must be text of 1 to 200 characters")
+    return value
+
+
+@dataclass(frozen=True)
+class BlockSpec:
+    """What a simulated trial declares. Nothing has a default: FieldCraft gets no guessed input."""
+
+    revision: str
+    feature: str
+    size_mm: tuple[float, float, float]
+    element: str
+    divisions: tuple[int, int, int]
+    material: Material
+    supports: tuple[tuple[str, str], ...]
+    loads: tuple[tuple[str, tuple[float, float, float]], ...]
+    modes: int
+
+    @classmethod
+    def parse(cls, raw: Any) -> "BlockSpec":
+        if not isinstance(raw, dict) or set(raw) != SPEC_KEYS:
+            raise FieldCraftError(f"a FEA specification holds exactly {', '.join(sorted(SPEC_KEYS))}")
+        size = raw["size_mm"]
+        if not isinstance(size, list) or len(size) != 3:
+            raise FieldCraftError("size_mm is [x, y, z]")
+        size_mm = tuple(_finite("size_mm", value, positive=True) for value in size)
+        if max(size_mm) > MAX_SIZE_MM:
+            raise FieldCraftError(f"size_mm is at most {MAX_SIZE_MM:g} mm along each axis")
+        if raw["element"] not in ELEMENTS:
+            raise FieldCraftError(f"element is one of {', '.join(ELEMENTS)}")
+        divisions = raw["divisions"]
+        if (not isinstance(divisions, list) or len(divisions) != 3
+                or not all(isinstance(n, int) and not isinstance(n, bool) and 1 <= n <= MAX_DIVISIONS
+                           for n in divisions)):
+            raise FieldCraftError(f"divisions is three whole numbers from 1 to {MAX_DIVISIONS}")
+        material = raw["material"]
+        if not isinstance(material, dict) or set(material) != {"young_mpa", "poisson", "density_t_per_mm3"}:
+            raise FieldCraftError("material holds young_mpa, poisson and density_t_per_mm3")
+        poisson = _finite("poisson", material["poisson"])
+        if not 0 <= poisson < 0.5:
+            raise FieldCraftError("poisson is from 0 up to, not including, 0.5")
+        supports = raw["supports"]
+        if not isinstance(supports, list) or not supports:
+            raise FieldCraftError("supports lists at least one {face, type}")
+        parsed_supports = []
+        for support in supports:
+            if (not isinstance(support, dict) or set(support) != {"face", "type"}
+                    or not isinstance(support["face"], str) or support["face"] not in FACES or support["type"] not in ("fixed", "symmetry")):
+                raise FieldCraftError(f"a support is {{face, type}}: face one of {', '.join(FACES)}, "
+                                      "type fixed or symmetry")
+            parsed_supports.append((support["face"], support["type"]))
+        loads = raw["loads"]
+        if not isinstance(loads, list) or not loads:
+            raise FieldCraftError("loads lists at least one {face, force_n}")
+        parsed_loads = []
+        for load in loads:
+            if (not isinstance(load, dict) or set(load) != {"face", "force_n"}
+                    or not isinstance(load["face"], str) or load["face"] not in FACES
+                    or not isinstance(load["force_n"], list) or len(load["force_n"]) != 3):
+                raise FieldCraftError(f"a load is {{face, force_n: [x, y, z]}}, face one of {', '.join(FACES)}")
+            parsed_loads.append((load["face"], tuple(_finite("force_n", value) for value in load["force_n"])))
+        faces = [face for face, _ in parsed_supports] + [face for face, _ in parsed_loads]
+        if len(set(faces)) != len(faces):
+            raise FieldCraftError("each face takes at most one support or load")
+        modes = raw["modes"]
+        if isinstance(modes, bool) or not isinstance(modes, int) or not 0 <= modes <= MAX_MODES:
+            raise FieldCraftError(f"modes is a whole number from 0 to {MAX_MODES}")
+        spec = cls(_text("revision", raw["revision"]), _text("feature", raw["feature"]), size_mm,
+                   raw["element"], tuple(divisions),
+                   Material(_finite("young_mpa", material["young_mpa"], positive=True), poisson,
+                            _finite("density_t_per_mm3", material["density_t_per_mm3"], positive=True)),
+                   tuple(parsed_supports), tuple(parsed_loads), modes)
+        if math.hypot(*spec.total_force()) == 0:
+            raise FieldCraftError("the loads add up to no force")
+        return spec
+
+    def total_force(self) -> tuple[float, float, float]:
+        return tuple(sum(force[axis] for _, force in self.loads) for axis in range(3))
+
+    def script(self, refinement: int) -> list[tuple[str, dict]]:
+        faces = {FACES[face]: face for face, _ in (*self.supports, *self.loads)}
+        divisions = [n * refinement for n in self.divisions]
+        script = [box("Part", *self.size_mm, divisions, faces, self.element), *model("Part", self.material),
+                  *(face_set(face, "Part", face) for face in faces.values())]
+        for face, kind in self.supports:
+            params = {"name": f"support_{face}", "type": kind, "target": {"set": face}}
+            if kind == "symmetry":
+                params["plane"] = face[0]
+            script.append(("model.boundary_condition.create", params))
+        for face, force in self.loads:
+            script.append(("model.load.create", {"name": f"load_{face}", "type": "force",
+                                                 "target": {"set": face}, "vector": list(force)}))
+        constraints = [f"support_{face}" for face, _ in self.supports]
+        script += [("model.step.create", {"name": "Load", "procedure": {"type": "static"},
+                                          "boundary_conditions": constraints,
+                                          "loads": [f"load_{face}" for face, _ in self.loads]}),
+                   ("solve.static", {"step": "Load", "max_dofs": MAX_DOFS})]
+        script += [("solve.probe", {"step": "Load", "set": face}) for face, _ in self.loads]
+        if self.modes:
+            script += [("model.step.create", {"name": "Modes", "procedure": {"type": "frequency", "modes": self.modes},
+                                              "boundary_conditions": constraints}),
+                       ("solve.frequency", {"step": "Modes", "max_dofs": MAX_DOFS})]
+        return script
+
+
+def solve_block(binary: Path, spec: BlockSpec, refinement: int, *, sha256: str, timeout_s: float,
+                scratch: str | None = None) -> dict:
+    """One mesh density: the script, FieldCraft's solve replies and the numbers read from them."""
+    script = spec.script(refinement)
+    with tempfile.TemporaryDirectory(prefix=".lsh-fea-", dir=scratch) as directory, \
+            Worker(binary, Path(directory), sha256=sha256, timeout_s=timeout_s) as worker:
+        worker.require(*{command for command, _ in script})
+        replies = [worker.execute(command, params) for command, params in script]
+    by_command: dict[str, list] = {}
+    for (command, _), reply in zip(script, replies):
+        by_command.setdefault(command, []).append(reply)
+    total = spec.total_force()
+    length = math.hypot(*total)
+    along = [component / length for component in total]
+    deflections = [sum(mean(probe, "displacement", axis) * along[axis] for axis in range(3))
+                   for probe in by_command["solve.probe"]]
+    solved = by_command["solve.static"][0]
+    results = {"deflection_mm": sum(deflections) / len(deflections),
+               "max_displacement_mm": peak(solved, "max_displacement"),
+               "peak_von_mises_mpa": peak(solved, "max_von_mises")}
+    if spec.modes:
+        results["first_frequency_hz"] = first_frequency(by_command["solve.frequency"][0])
+    return {"refinement": refinement, "script": [{"command": c, "params": p} for c, p in script],
+            "static": solved, "frequency": by_command.get("solve.frequency", [None])[0], "results": results}
+
+
+def simulate(binary: Path, spec: BlockSpec, *, sha256: str = FIELDCRAFT_SHA256,
+             timeout_s: float = DEFAULT_TIMEOUT_S, scratch: str | None = None) -> dict:
+    """Solves the declared block at its divisions and at twice them; reports the fine mesh.
+
+    Deflection and frequency must change by at most 1% between the two meshes. Peak stress
+    is reported with its change but not held to it: at a fixed edge it grows with refinement.
+    """
+    coarse = solve_block(binary, spec, 1, sha256=sha256, timeout_s=timeout_s, scratch=scratch)
+    fine = solve_block(binary, spec, 2, sha256=sha256, timeout_s=timeout_s, scratch=scratch)
+    changes = {name: relative_change(coarse["results"][name], value) for name, value in fine["results"].items()}
+    held = ["deflection_mm"] + (["first_frequency_hz"] if spec.modes else [])
+    unconverged = [name for name in held if changes[name] is None or changes[name] > MAX_CONVERGENCE_CHANGE]
+    measurements = dict(fine["results"])
+    measurements["mesh_change_percent"] = 100 * max((changes[name] or 0.0) for name in held)
+    failed = None
+    if unconverged:
+        failed = (f"mesh did not converge: {', '.join(unconverged)} changed by more than "
+                  f"{100 * MAX_CONVERGENCE_CHANGE:g}% between {COARSE} and {FINE}x divisions")
+    return {"evidence": "simulated", "engine": engine(sha256), "spec": spec_json(spec),
+            "meshes": [coarse, fine], "mesh_change": changes, "max_mesh_change": MAX_CONVERGENCE_CHANGE,
+            "measurements": measurements, "failed": failed}
+
+
+def produced(spec: BlockSpec) -> set[str]:
+    """The measurements a simulated trial of `spec` reports."""
+    names = {"deflection_mm", "max_displacement_mm", "peak_von_mises_mpa", "mesh_change_percent"}
+    return names | ({"first_frequency_hz"} if spec.modes else set())
+
+
+def spec_json(spec: BlockSpec) -> dict:
+    return {"revision": spec.revision, "feature": spec.feature, "size_mm": list(spec.size_mm),
+            "element": spec.element, "divisions": list(spec.divisions),
+            "material": {"young_mpa": spec.material.young_mpa, "poisson": spec.material.poisson,
+                         "density_t_per_mm3": spec.material.density},
+            "supports": [{"face": f, "type": t} for f, t in spec.supports],
+            "loads": [{"face": f, "force_n": list(v)} for f, v in spec.loads], "modes": spec.modes}
+
+
+def record_simulation(hub: Hub, binary: Path, experiment: str, arm: str, spec: BlockSpec, *,
+                      sha256: str = FIELDCRAFT_SHA256, timeout_s: float = DEFAULT_TIMEOUT_S,
+                      known_answers: Callable[[], dict] | None = None) -> dict:
+    """Runs the known-answer checks, simulates the block and records one simulated trial on `arm`.
+
+    Only the measurements the experiment declares are recorded; the evidence file keeps them all.
+    """
+    found = hub.experiment(experiment)
+    if found is None:
+        raise RunnerError(f"experiment {experiment} is not open")
+    runner = ExperimentRunner(hub, experiment, found["spec"])
+    progress = runner.progress()
+    if arm not in progress:
+        raise RunnerError(f"experiment {experiment} has no arm {arm}")
+    if found.get("conclusion") is not None:
+        raise RunnerError(f"experiment {experiment} is concluded; nothing was recorded")
+    criterion = found["spec"]["criterion"]
+    required = {criterion["primary"], *(limit["metric"] for limit in criterion.get("limits", ()))}
+    missing = sorted(required - produced(spec))
+    if missing:
+        raise RunnerError(f"a FieldCraft trial does not report {', '.join(missing)}, which experiment "
+                          f"{experiment} requires; nothing was recorded")
+    scratch = hub.scratch()
+    checked = (known_answers or (lambda: oracle(binary, sha256=sha256, scratch=scratch)))()
+    if not checked["passed"]:
+        failing = [case["case"] for case in checked["cases"] if not case["passed"]]
+        raise FieldCraftError(f"the known-answer checks failed ({', '.join(failing)}); nothing was recorded")
+    report = simulate(binary, spec, sha256=sha256, timeout_s=timeout_s, scratch=scratch)
+    report["known_answers"] = checked
+    declared = found["spec"]["metrics"]
+    measurements = {name: value for name, value in report["measurements"].items() if name in declared}
+    with tempfile.TemporaryDirectory(prefix="lsh-fea-evidence-", dir=scratch) as folder:
+        path = Path(folder) / "fieldcraft-trial.json"
+        path.write_text(json.dumps(report, indent=2, allow_nan=False), encoding="utf-8")
+        result = runner.record(arm, TrialOutput(
+            truth="simulated", measurements=measurements, evidence=[Evidence(path, "application/json")],
+            failed=report["failed"],
+            note=f"FieldCraft {FIELDCRAFT_VERSION} {spec.element}, {spec.feature} at {spec.revision}",
+        ), attempt=progress[arm].attempts + 1)
+    return {"status": "recorded", "experiment": experiment, "arm": arm, "attempt": progress[arm].attempts + 1,
+            "measurements": measurements, "failed": report["failed"], "artifacts": list(result.artifacts),
+            "evidence": "simulated"}
+
+
+def read_spec(path: Path) -> BlockSpec:
+    with path.open("rb") as file:
+        data = file.read(MAX_SPEC_BYTES + 1)
+    if len(data) > MAX_SPEC_BYTES:
+        raise FieldCraftError(f"{path} is larger than {MAX_SPEC_BYTES} bytes")
+    try:
+        raw = json.loads(data)
+    except ValueError as error:
+        raise FieldCraftError(f"{path} is not JSON") from error
+    return BlockSpec.parse(raw)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--fieldcraft", type=Path, required=True, help="official Linux x86_64 fieldcraft-cli")
-    parser.add_argument("action", choices=["oracle"])
+    actions = parser.add_subparsers(dest="action", required=True)
+    actions.add_parser("oracle", help="run the known-answer checks")
+    trial = actions.add_parser("simulate", help="record a simulated trial of a declared block")
+    trial.add_argument("--root", required=True)
+    trial.add_argument("--tenant", required=True)
+    trial.add_argument("--actor", required=True)
+    trial.add_argument("--lsh", help="the lsh program (default LSH_BIN or lsh on the PATH)")
+    trial.add_argument("--arm", required=True)
+    trial.add_argument("experiment")
+    trial.add_argument("spec", type=Path)
     args = parser.parse_args(argv)
     try:
-        report = oracle(args.fieldcraft)
-    except (FieldCraftError, OSError) as error:
+        if args.action == "oracle":
+            report = oracle(args.fieldcraft)
+        else:
+            spec = read_spec(args.spec)
+            hub = Hub(args.root, args.tenant, args.actor, lsh=args.lsh)
+            report = record_simulation(hub, args.fieldcraft, args.experiment, args.arm, spec)
+    except Refused as refusal:
+        print(json.dumps({"status": "refused", "reason": refusal.result.summary}))
+        return 1
+    except (FieldCraftError, RunnerError, HubError, OSError) as error:
         print(json.dumps({"status": "refused", "reason": str(error)}))
         return 1
     print(json.dumps(report, indent=2, allow_nan=False))
-    return 0 if report["passed"] else 1
+    return 0 if report.get("passed", True) and not report.get("failed") else 1
 
 
 if __name__ == "__main__":
