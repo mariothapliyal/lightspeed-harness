@@ -6,7 +6,7 @@ last_updated_utc: "2026-12-01"
 
 # FieldCraft analysis
 
-**Status: approved by Mario on 2026-12-01, with the defaults below.** Mario's instruction: plan for FieldCraft as a mature, proven product by the time the X1 machines arrive (March 2027), not as a young tool. Nothing here is built in the harness. One spike was run by hand (below); everything else comes from reading FieldCraft's documentation and roadmap at commit `255ba9b` and its v0.9.0 release.
+**Status: approved by Mario on 2026-12-01, with the defaults below.** Mario's instruction: plan for FieldCraft as a mature, proven product by the time the X1 machines arrive (March 2027), not as a young tool. Step 1 (the worker and its known-answer cases) is built in `python/lightspeed_agent/fieldcraft.py`; the rest is design only. One spike was run by hand (below); everything else comes from reading FieldCraft's documentation and roadmap at commit `255ba9b` and its v0.9.0 release.
 
 [FieldCraft](https://github.com/tangency-labs/fieldcraft) is an open-source finite element, heat transfer and lattice Boltzmann flow application in pure Rust, from the team behind SolidCraft. It is MIT or Apache-2.0. It opens STEP, meshes it (tet4, tet10, hex), solves linear static, frequency, nonlinear static, buckling, heat and explicit dynamics with its own solvers, and is driven by the same commands from a CLI, scripts and an MCP server. Every solver capability is checked against closed forms and published benchmarks; its oracle reports 500 of 510 quantities passing in 120 cases ([oracle](https://github.com/tangency-labs/fieldcraft/blob/develop/docs/oracle.md)).
 
