@@ -10,8 +10,8 @@ last_updated_utc: "2026-11-30"
 
 You need a Mac with an Apple chip (M1 or newer) and macOS Ventura 13 or later. You don’t need Terminal, an AI account, or an API key.
 
-1. Sign in to GitHub and open the [Lightspeed Harness releases](https://github.com/mariothapliyal/lightspeed-harness/releases). Under **Assets**, download **Lightspeed-Harness.dmg** (not the source code). If someone shares a preview from GitHub Actions instead, double-click the downloaded ZIP to get the disk image inside.
-2. Double-click the download, then drag **Lightspeed Harness** into **Applications**. Open it from Applications in Finder.
+1. Sign in to GitHub and open the [Lightspeed Harness releases](https://github.com/mariothapliyal/lightspeed-harness/releases). Under **Assets**, download **Lightspeed-Harness.zip** (not the source code). If someone shares a preview from GitHub Actions instead, double-click the downloaded ZIP to get **Lightspeed-Harness.zip** inside.
+2. Double-click **Lightspeed-Harness.zip** to unpack it (Safari may already have done this). Drag **Lightspeed Harness** into **Applications**, then open it from Applications in Finder.
 3. The first time, macOS may stop it because Apple hasn’t verified the developer. If that happens and you trust where you got the app, dismiss the warning, then go to **System Settings → Privacy & Security**, scroll to **Security**, and click **Open Anyway**. Confirm by clicking **Open Anyway** (or **Open**) and enter your Mac administrator password if asked. On older macOS versions, you can also Control-click the app in Finder and choose **Open**.
 4. Click **Use Sample Part**, then **Run Inspection**. The sample should show **Inspection passed** and a through hole with a diameter of 20 mm. To try your own file, click **Choose Part…** and pick a STEP or STL file. For STL, select the unit used when the file was exported before you run the inspection.
 
