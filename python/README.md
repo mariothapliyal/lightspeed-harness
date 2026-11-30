@@ -117,7 +117,7 @@ Example `edit.json` (coordinates and dimensions in mm, in the STEP coordinate sy
 
 For `rectangular_pocket_depth`, `from_mm` and `to_mm` are depths; also supply `width_mm` along X, `length_mm` along Y, and `corner_radius_mm` (the same positive radius on all four corners). Both edits require an explicit parameter name and the cut's center and starting dimensions. The prototype never searches for a nearby fit. For holes, staff must confirm the intent; `thread`, `fit`, and missing intent are refused because the prototype cannot check those requirements.
 
-Pass a separate limits file chosen by staff for the material, tool and setup. The prototype requires wall and floor minima of 1–1000 mm and positive depth ratios no greater than 3. Staff may tighten these screening bounds (thicker minimums, smaller ratios); they are not defaults, validated machining limits, or a substitute for qualifying a setup. Example:
+Pass a separate limits file chosen by staff for the material, tool and setup. The prototype requires wall and floor minima of 1–1000 mm and positive depth ratios. Staff can raise the clearance-hole ratio up to 5:1 when needed; the pocket ratio remains capped at 3:1. These screening bounds are not defaults, validated machining limits, or a substitute for qualifying a setup. Example:
 
 ```json
 {"min_wall_mm":1,"min_floor_mm":1,"max_hole_depth_to_diameter":3,"max_pocket_depth_to_diameter":3}
