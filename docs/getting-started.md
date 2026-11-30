@@ -6,9 +6,22 @@ last_updated_utc: "2026-11-30"
 
 # Run the Lightspeed Harness on your laptop
 
-Today, you run it by typing commands in Terminal. There’s no app window or web page to open, and you don’t need to start a server. The sample below checks a 3D part on your laptop without a machine, an AI account or an API key.
+## Download and open the app
 
-## 1. Get the tools
+You need a Mac with an Apple chip (M1 or newer) and macOS Ventura 13 or later. You don’t need Terminal, an AI account, or an API key.
+
+1. Sign in to GitHub and open the [Lightspeed Harness releases](https://github.com/mariothapliyal/lightspeed-harness/releases). Under **Assets**, download **Lightspeed-Harness.zip** (not the source code). If someone shares a preview from GitHub Actions instead, double-click the downloaded ZIP to get **Lightspeed-Harness.zip** inside.
+2. Double-click **Lightspeed-Harness.zip** to unpack it (Safari may already have done this). Drag **Lightspeed Harness** into **Applications**, then open it from Applications in Finder.
+3. The first time, macOS may stop it because Apple hasn’t verified the developer. If that happens and you trust where you got the app, dismiss the warning, then go to **System Settings → Privacy & Security**, scroll to **Security**, and click **Open Anyway**. Confirm by clicking **Open Anyway** (or **Open**) and enter your Mac administrator password if asked. On older macOS versions, you can also Control-click the app in Finder and choose **Open**.
+4. Click **Use Sample Part**, then **Run Inspection**. The sample should show **Inspection passed** and a through hole with a diameter of 20 mm. To try your own file, click **Choose Part…** and pick a STEP or STL file. For STL, select the unit used when the file was exported before you run the inspection.
+
+The app measures the file locally. It doesn’t change your original file, connect to an X1, or send instructions to any machine.
+
+## Run from Terminal instead
+
+The steps below are for macOS or Linux users who want the command-line tools. The sample checks the same part on your laptop without starting a server.
+
+### 1. Get the tools
 
 On macOS or Linux, you’ll need access to the Lightspeed Harness repo on GitHub, [Git](https://git-scm.com/install/) to download the code, and [Rust](https://rustup.rs/) to build it. Install Rust with the default stable option. You’ll also need [Python 3](https://www.python.org/downloads/) for the sample to pass IDs between commands; there’s nothing to install with `pip`.
 
@@ -22,7 +35,7 @@ python3 --version
 
 You should see three version numbers. Cargo is the build tool that comes with Rust.
 
-## 2. Download and launch
+### 2. Download and launch
 
 ```sh
 git clone --branch main --single-branch https://github.com/mariothapliyal/lightspeed-harness
@@ -33,7 +46,7 @@ target/debug/lsh --help
 
 The first build downloads what it needs and can take a few minutes. Look for `Finished`, then `Lightspeed harness command line` and a list of commands. `lsh` is the harness program. Each command runs and returns you to the prompt. Next time, open Terminal in `lightspeed-harness` and run `target/debug/lsh --help` again; rebuild after updating the code.
 
-## 3. Try a sample part
+### 3. Try a sample part
 
 In the same Terminal, paste this whole block. It loads a 3D model of a plate with a hole, saves it as the first version of a part, and measures it. Each run uses a fresh demo folder in your home directory, separate from your other work.
 
@@ -55,7 +68,7 @@ In the same Terminal, paste this whole block. It loads a 3D model of a plate wit
 
 You should see a text report with `"passed": true` and a hole with a `"diameter_mm"` of `20.0`. The last line tells you where the harness saved the demo data. It hasn’t cut anything; those measurements came from the sample file.
 
-## If you get stuck
+### If you get stuck
 
 - **`cargo: command not found`:** Open a new Terminal after installing Rust and try again.
 - **GitHub says “Repository not found” or denies access:** Sign in using a GitHub account that can access the repo, then retry the download.
