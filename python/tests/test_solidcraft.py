@@ -63,6 +63,11 @@ class Contract(unittest.TestCase):
             self.assertEqual(design.read_bytes(), b"untouched source")
             self.assertEqual(baseline.read_bytes(), b"untouched baseline")
 
+    def test_minimum_increase_is_inclusive_and_not_rounded_up(self):
+        self.assertEqual(Edit.read(HOLE | {"to_mm": 8.01}).to_mm, 8.01)
+        with self.assertRaisesRegex(EditRefused, "enlarges a cut"):
+            Edit.read(HOLE | {"to_mm": 8.009999999999})
+
     def test_a_timed_out_engine_is_refused(self):
         with patch("lightspeed_agent.solidcraft.subprocess.run",
                    side_effect=subprocess.TimeoutExpired("solidcraft-cli", 30)):

@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import Path
 from typing import Sequence
 
@@ -74,7 +75,8 @@ class Edit:
             if key not in {"x_mm", "y_mm"} and number < MIN_GAP_MM:
                 raise EditRefused(f"{key} must be at least {MIN_GAP_MM} mm")
             numbers[key] = float(number)
-        if numbers["to_mm"] - numbers["from_mm"] < MIN_GAP_MM:
+        change = Decimal(str(numbers["to_mm"])) - Decimal(str(numbers["from_mm"]))
+        if change < Decimal(str(MIN_GAP_MM)):
             raise EditRefused(f"this prototype only enlarges a cut by at least {MIN_GAP_MM} mm")
         return cls(kind, parameter, **numbers)
 
