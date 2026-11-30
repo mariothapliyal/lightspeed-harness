@@ -790,6 +790,12 @@ def loaded_face(faces: list[dict], section: dict, size: float) -> tuple[dict, in
     return None
 
 
+def held_faces(faces: list[dict], base: float, size: float) -> list[str]:
+    """The flat faces lying wholly at the part's lowest Z, where a vise or fixture plate holds it."""
+    return [face["face"] for face in faces
+            if abs(face["normal"][2]) >= 1 - 1e-6 and face["high"][2] - base <= 1e-6 * size]
+
+
 def dfm_session(binary: Path, step: Path, sections: list[dict], material: Material, force_n: float,
                 size_mm: float, *, sha256: str, timeout_s: float, scratch: str | None) -> dict:
     """One mesh size: the part held on its base, each section loaded in its own step."""
@@ -806,8 +812,7 @@ def dfm_session(binary: Path, step: Path, sections: list[dict], material: Materi
         name = _text("body name", body.get("name"))
         faces, size = flat_faces(body)
         base = number(body["bbox"][0][2])
-        held = [face["face"] for face in faces
-                if abs(face["normal"][2]) >= 1 - 1e-6 and abs(face["offset"] * face["normal"][2] - base) <= 1e-6 * size]
+        held = held_faces(faces, base, size)
         if not held:
             raise FieldCraftError("the part has no flat face at its lowest Z to hold it by")
         worker.execute("mesh.tet.generate", {"order": "quadratic", "size": size_mm})

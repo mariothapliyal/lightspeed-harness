@@ -14,7 +14,7 @@ from pathlib import Path
 from lightspeed_agent.fieldcraft import (
     ANALYSIS_COMMANDS, ALUMINIUM, DFM_COMMANDS, BlockSpec, FieldCraftError, Worker, bar_peak_stress,
     cantilever_frequency, clamped_floor, cantilever_stress, cantilever_tip, check, dfm, file_digest, flat_faces,
-    loaded_face, main, material_from, record_simulation, thin_sections, wall_top,
+    held_faces, loaded_face, main, material_from, record_simulation, thin_sections, wall_top,
 )
 from lightspeed_agent.hub import HubError
 from lightspeed_agent.research import RunnerError
@@ -368,6 +368,13 @@ class DfmCheck(unittest.TestCase):
         faces = [face("F1:face:0", [0, 0, 8], [60, 25, 8]), face("F1:face:1", [20, 5, 8], [30, 15, 8])]
         island = {**L_SECTIONS[0], "centre_mm": [25.0, 10.0, 4.0]}
         self.assertEqual(loaded_face(faces, island, 60.0)[0]["face"], "F1:face:1")
+
+    def test_only_faces_lying_wholly_on_the_base_are_held(self):
+        tilt = 0.0005
+        relief = {"face": "F1:face:1", "normal": [0.0, -math.sin(tilt), math.cos(tilt)], "offset": 0.0,
+                  "low": [20, 0, 0], "high": [40, 25, 25 * math.sin(tilt)]}
+        foot = {"face": "F1:face:0", "normal": [0.0, 0.0, 1.0], "offset": 0.0, "low": [0, 0, 0], "high": [10, 25, 0]}
+        self.assertEqual(held_faces([foot, relief], 0.0, 60.0), ["F1:face:0"])
 
     def test_a_section_that_moves_with_the_mesh_is_not_converged(self):
         report = self.run_check(k=0.5, p=1)
