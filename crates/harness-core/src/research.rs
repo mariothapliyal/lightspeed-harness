@@ -41,6 +41,10 @@ pub const MAX_MAGNITUDE: f64 = 1.0e12;
 pub const MAX_REASONS: usize = 8;
 
 /// A finite number. Refuses NaN and infinities, so equality is total.
+/// Simulated metrics reported for reference only: peak stress at a fixed
+/// edge grows as the mesh is refined, so it cannot be a primary or a limit.
+pub const UNCONVERGED_METRICS: &[&str] = &["peak_von_mises_mpa"];
+
 #[derive(Clone, Copy, Debug, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(try_from = "f64", into = "f64")]
 pub struct Number(f64);
@@ -473,6 +477,15 @@ impl ExperimentSpec {
             }
         }
         let criterion = &self.criterion;
+        if let Some(metric) = std::iter::once(&criterion.primary)
+            .chain(criterion.limits.iter().map(|limit| &limit.metric))
+            .find(|metric| UNCONVERGED_METRICS.contains(&metric.as_str()))
+        {
+            return Err(Error::invalid(
+                "criterion",
+                format!("{metric} does not converge as the mesh is refined, so it cannot decide an experiment"),
+            ));
+        }
         if !self.metrics.contains_key(&criterion.primary) {
             return Err(Error::invalid(
                 "primary metric",
