@@ -62,6 +62,8 @@ FAKE = textwrap.dedent('''\
             time.sleep(60)
         elif MODE == "fail":
             reply(message["id"], "no such set", error=True)
+        elif MODE == "too_big" and arguments["command"] == "solve.static":
+            reply(message["id"], "the factorization needs more than max_factor_entries", error=True)
         else:
             if arguments["command"] == "mesh.block":
                 n = min(arguments["params"]["divisions"])
@@ -339,13 +341,19 @@ class DfmCheck(unittest.TestCase):
         found = {finding["id"]: finding for finding in report["findings"]}
         self.assertEqual(found["wall-9033f76a"]["loaded_face"], "F1:face:3")
         self.assertEqual(found["wall-9033f76a"]["force_direction"], [-1.0, 0.0, 0.0])
-        self.assertEqual(found["floor-ea651ad6"]["loaded_face"], "F1:face:2")
-        self.assertEqual(found["floor-ea651ad6"]["force_direction"], [0.0, 0.0, -1.0])
         # The stand-in moves every node by 1 mm on each axis, so the push direction reads -1 mm.
         self.assertAlmostEqual(found["wall-9033f76a"]["deflection_mm"], -1.0)
         self.assertTrue(found["wall-9033f76a"]["converged"])
         self.assertTrue(found["wall-9033f76a"]["exceeds_tolerance"])
-        self.assertEqual(report["skipped"], [])
+        # The floor's underside is the held base: the cut presses it into the support.
+        self.assertEqual(report["skipped"], [{"section": "floor-ea651ad6", "reason":
+                                              "it rests on the held base, so the cut presses it into the support"}])
+
+    def test_a_section_the_engine_cannot_solve_is_reported_not_checked(self):
+        report = self.run_check(mode="too_big")
+        self.assertEqual(report["findings"], [])
+        reasons = {entry["section"]: entry["reason"] for entry in report["skipped"]}
+        self.assertIn("max_factor_entries", reasons["wall-9033f76a"])
 
     def test_a_wall_turned_about_z_is_still_found_and_pushed_across(self):
         turn = math.radians(30)
@@ -378,7 +386,7 @@ class DfmCheck(unittest.TestCase):
 
     def test_a_section_that_moves_with_the_mesh_is_not_converged(self):
         report = self.run_check(k=0.5, p=1)
-        self.assertEqual([finding["converged"] for finding in report["findings"]], [False, False])
+        self.assertEqual([finding["converged"] for finding in report["findings"]], [False])
 
     def test_a_section_with_no_flat_face_on_either_side_is_skipped(self):
         floating = {**L_SECTIONS[1], "id": "wall-x", "centre_mm": [30.0, 12.5, 29.0]}
@@ -434,16 +442,23 @@ class RealEngine(unittest.TestCase):
 
 @unittest.skipUnless(ENGINE, "set LSH_FIELDCRAFT_TEST_BIN to the pinned release executable")
 class RealEngineTrial(HubCase):
-    def test_the_l_bracket_wall_bends_and_its_base_floor_does_not(self):
+    def test_the_l_bracket_wall_bends_and_its_base_floor_rests_on_the_support(self):
         report = dfm(Path(ENGINE), STEP_FIXTURES / "l_bracket.step", {"thin_sections": L_SECTIONS}, ALUMINIUM, 100.0)
         found = {finding["id"]: finding for finding in report["findings"]}
         self.assertTrue(report["known_answers"]["passed"])
         self.assertTrue(all(finding["converged"] for finding in report["findings"]), report["findings"])
         # 100 N spread over the 8 x 42 x 25 mm wall's face: about a quarter of the 0.034 mm tip deflection under
-        # a 100 N end load (F L^3 / 3 E I), and the floor rests on the held base.
+        # a 100 N end load (F L^3 / 3 E I); the floor rests on the held base.
         self.assertGreater(found["wall-9033f76a"]["deflection_mm"], 0.005)
         self.assertLess(found["wall-9033f76a"]["deflection_mm"], 0.012)
-        self.assertLess(abs(found["floor-ea651ad6"]["deflection_mm"]), 1e-4)
+        self.assertEqual([entry["section"] for entry in report["skipped"]], ["floor-ea651ad6"])
+
+    def test_a_plate_held_on_its_underside_is_not_solved(self):
+        plate = {"id": "floor-plate", "kind": "floor", "thickness_mm": 10.0, "centre_mm": [-35.0, 0.0, 0.0],
+                 "normal": [0.0, 0.0, 1.0]}
+        report = dfm(Path(ENGINE), STEP_FIXTURES / "plate_with_hole.step", {"thin_sections": [plate]},
+                     ALUMINIUM, 100.0)
+        self.assertEqual([entry["section"] for entry in report["skipped"]], ["floor-plate"], report["skipped"])
 
     def test_a_thin_wall_trial_matches_the_plate_strip_answer(self):
         self.hub.open_experiment("wall-1", experiment()).require()

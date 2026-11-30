@@ -675,10 +675,10 @@ def record_simulation(hub: Hub, binary: Path, experiment: str, arm: str, spec: B
 
 
 # Advisory DFM: the whole uploaded part under the cut, at each thin section the STEP reader found.
-DFM_CELLS = (4, 6)  # tet10 edges across the thinnest section: coarse, then fine
+DFM_CELLS = (4, 6)  # tet10 edges across each section: coarse, then fine
 MAX_SECTIONS = 8
 MAX_REPORT_BYTES = 4 * 1024 * 1024
-DFM_COMMANDS = ("geometry.open", "geometry.bodies", "mesh.tet.generate", "model.set.create",
+DFM_COMMANDS = ("geometry.open", "geometry.bodies", "mesh.size.set", "mesh.tet.generate", "model.set.create",
                 "model.material.create", "model.section.create", "model.boundary_condition.create",
                 "model.load.create", "model.step.create", "solve.static", "solve.probe")
 DFM_ASSUMPTIONS = (
@@ -770,7 +770,7 @@ def flat_faces(body: Any) -> tuple[list[dict], float]:
     return faces, size
 
 
-def loaded_face(faces: list[dict], section: dict, size: float) -> tuple[dict, int] | None:
+def loaded_face(faces: list[dict], section: dict, size: float, sides: tuple[int, ...] = (1, -1)) -> tuple[dict, int] | None:
     """The flat face on either side of a section that covers its centre, and which side it is on.
 
     Of coplanar faces whose corners surround the centre, the smallest is taken: a face standing in another's
@@ -779,7 +779,7 @@ def loaded_face(faces: list[dict], section: dict, size: float) -> tuple[dict, in
     length = math.hypot(*section["normal"])
     normal = [c / length for c in section["normal"]]
     tol = 1e-6 * size
-    for side in (1, -1):
+    for side in sides:
         point = [c + side * section["thickness_mm"] / 2 * n for c, n in zip(section["centre_mm"], normal)]
         covering = [face for face in faces
                     if abs(sum(a * b for a, b in zip(face["normal"], normal))) >= 1 - 1e-6
@@ -797,8 +797,8 @@ def held_faces(faces: list[dict], base: float, size: float) -> list[str]:
 
 
 def dfm_session(binary: Path, step: Path, sections: list[dict], material: Material, force_n: float,
-                size_mm: float, *, sha256: str, timeout_s: float, scratch: str | None) -> dict:
-    """One mesh size: the part held on its base, each section loaded in its own step."""
+                cells: int, *, sha256: str, timeout_s: float, scratch: str | None) -> dict:
+    """One mesh: the part held on its base, each section's faces refined and loaded in its own step."""
     with tempfile.TemporaryDirectory(prefix=".lsh-fea-", dir=scratch) as directory, \
             Worker(binary, Path(directory), sha256=sha256, timeout_s=timeout_s) as worker:
         worker.require(*DFM_COMMANDS)
@@ -811,22 +811,35 @@ def dfm_session(binary: Path, step: Path, sections: list[dict], material: Materi
         body = bodies[0]
         name = _text("body name", body.get("name"))
         faces, size = flat_faces(body)
-        base = number(body["bbox"][0][2])
-        held = held_faces(faces, base, size)
+        low, high = ([number(c) for c in corner] for corner in body["bbox"])
+        held = held_faces(faces, low[2], size)
         if not held:
             raise FieldCraftError("the part has no flat face at its lowest Z to hold it by")
-        worker.execute("mesh.tet.generate", {"order": "quadratic", "size": size_mm})
-        for command, params in model(name, material):
-            worker.execute(command, params)
-        worker.execute("model.set.create", {"name": "held", "geometry": [{"body": name, "face": f} for f in held]})
-        worker.execute("model.boundary_condition.create", {"name": "held", "type": "fixed", "target": {"set": "held"}})
-        results, skipped = {}, {}
+        results, skipped, loaded = {}, {}, []
         for index, section in enumerate(sections):
             found = loaded_face(faces, section, size)
             if found is None:
                 skipped[section["id"]] = "no flat face of the design lies on either side of it"
                 continue
             face, side = found
+            back = loaded_face(faces, section, size, sides=(-side,))
+            if back is not None and back[0]["face"] in held:
+                skipped[section["id"]] = "it rests on the held base, so the cut presses it into the support"
+                continue
+            on = [face["face"]] + ([back[0]["face"]] if back is not None else [])
+            worker.execute("mesh.size.set", {"name": f"section{index}", "size": section["thickness_mm"] / cells,
+                                             "faces": [{"body": name, "face": f} for f in on]})
+            loaded.append((index, section, face, side))
+        if not loaded:
+            return {"held": held, "results": results, "skipped": skipped}
+        # Away from the sections the part only carries the load to the base, so it is meshed coarser.
+        coarsest = max(math.dist(low, high) / (5 * cells), sections[0]["thickness_mm"] / cells)
+        worker.execute("mesh.tet.generate", {"order": "quadratic", "size": coarsest})
+        for command, params in model(name, material):
+            worker.execute(command, params)
+        worker.execute("model.set.create", {"name": "held", "geometry": [{"body": name, "face": f} for f in held]})
+        worker.execute("model.boundary_condition.create", {"name": "held", "type": "fixed", "target": {"set": "held"}})
+        for index, section, face, side in loaded:
             length = math.hypot(*section["normal"])
             direction = [-side * c / length + 0.0 for c in section["normal"]]
             worker.execute("model.set.create", {"name": f"cut{index}", "geometry": [{"body": name, "face": face["face"]}]})
@@ -834,7 +847,11 @@ def dfm_session(binary: Path, step: Path, sections: list[dict], material: Materi
                                                  "vector": [force_n * c for c in direction]})
             worker.execute("model.step.create", {"name": f"Cut{index}", "procedure": {"type": "static"},
                                                  "boundary_conditions": ["held"], "loads": [f"cut{index}"]})
-            worker.execute("solve.static", {"step": f"Cut{index}", "max_dofs": MAX_DOFS})
+            try:
+                worker.execute("solve.static", {"step": f"Cut{index}", "max_dofs": MAX_DOFS})
+            except FieldCraftError as error:
+                skipped[section["id"]] = f"FieldCraft did not solve it: {error}"
+                continue
             probe = worker.execute("solve.probe", {"step": f"Cut{index}", "set": f"cut{index}"})
             results[section["id"]] = {"face": face["face"], "direction": direction,
                                       "deflection_mm": sum(mean(probe, "displacement", a) * direction[a] for a in range(3))}
@@ -859,14 +876,17 @@ def dfm(binary: Path, step: Path, report: Any, material: Material, force_n: floa
     skipped = [{"section": s["id"], "reason": f"only the {MAX_SECTIONS} thinnest sections are solved"} for s in beyond]
     findings, held = [], []
     if checked:
-        thinnest = checked[0]["thickness_mm"]
-        coarse, fine = (dfm_session(binary, step, checked, material, force_n, thinnest / cells, sha256=sha256,
+        coarse, fine = (dfm_session(binary, step, checked, material, force_n, cells, sha256=sha256,
                                     timeout_s=timeout_s, scratch=scratch) for cells in DFM_CELLS)
         held = fine["held"]
         skipped += [{"section": key, "reason": reason} for key, reason in fine["skipped"].items()]
+        skipped += [{"section": key, "reason": f"coarse mesh: {reason}"} for key, reason in coarse["skipped"].items()
+                    if key not in fine["skipped"]]
         for section in checked:
             result = fine["results"].get(section["id"])
             if result is None:
+                continue
+            if section["id"] not in coarse["results"]:
                 continue
             change = relative_change(coarse["results"][section["id"]]["deflection_mm"], result["deflection_mm"])
             converged = change is not None and change <= MAX_CONVERGENCE_CHANGE
@@ -878,7 +898,7 @@ def dfm(binary: Path, step: Path, report: Any, material: Material, force_n: floa
             "force_n": force_n, "tolerance_mm": tolerance_mm,
             "material": {"young_mpa": material.young_mpa, "poisson": material.poisson,
                          "density_t_per_mm3": material.density},
-            "mesh_cells_across_thinnest": list(DFM_CELLS), "held_faces": held,
+            "mesh_cells_across_each_section": list(DFM_CELLS), "held_faces": held,
             "assumptions": list(DFM_ASSUMPTIONS), "not_checked": list(NOT_CHECKED),
             "findings": findings, "skipped": skipped, "known_answers": passed}
 

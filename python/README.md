@@ -180,7 +180,7 @@ PYTHONPATH=python python3 -m lightspeed_agent.fieldcraft --fieldcraft /path/to/f
 
 Faces are `xmin`, `xmax`, `ymin`, `ymax`, `zmin` and `zmax` of the box from the origin to `size_mm`. Every field is required: FieldCraft gets no guessed input.
 
-`dfm` is the advisory thin-section check. It takes the part's STEP file and its `inspect_geometry` result (or the stored report) with `thin_sections`, runs the known-answer check, then solves the whole part in FieldCraft: held rigidly on its lowest flat faces in the file's Z, with the declared peak force pushed across each section's face, one section at a time, on tet10 meshes of a quarter and a sixth of the thinnest section. The eight thinnest sections are solved; the rest are listed as skipped. Each finding gives `deflection_mm` (mean movement of the pushed face along the force), the change between the meshes, whether it converged within 1%, and with `--tolerance-mm`, whether it moves more than that. The report is simulated and advisory, and lists its assumptions and what it does not check. It records nothing in the hub.
+`dfm` is the advisory thin-section check. It takes the part's STEP file and its `inspect_geometry` result (or the stored report) with `thin_sections`, runs the known-answer check, then solves the whole part in FieldCraft: held rigidly on its lowest flat faces in the file's Z, with the declared peak force pushed across each section's face, one section at a time, on tet10 meshes of a quarter and a sixth of each section's thickness on its faces, coarser elsewhere. A section resting on the held base is skipped (the cut presses it into the support), as is one FieldCraft cannot solve within its limits. The eight thinnest sections are solved; the rest are listed as skipped. Each finding gives `deflection_mm` (mean movement of the pushed face along the force), the change between the meshes, whether it converged within 1%, and with `--tolerance-mm`, whether it moves more than that. The report is simulated and advisory, and lists its assumptions and what it does not check. It records nothing in the hub.
 
 ```sh
 PYTHONPATH=python python3 -m lightspeed_agent.fieldcraft --fieldcraft /path/to/fieldcraft-cli dfm \
@@ -188,7 +188,7 @@ PYTHONPATH=python python3 -m lightspeed_agent.fieldcraft --fieldcraft /path/to/f
   --material '{"young_mpa": 69000, "poisson": 0.33, "density_t_per_mm3": 2.7e-9}'
 ```
 
-On the L-bracket test part, 100 N across the 8 mm wall moves it 0.0078 mm; the 8 mm base floor, resting on the held face, moves less than 0.0001 mm.
+On the L-bracket test part, 100 N across the 8 mm wall moves it 0.0078 mm; the 8 mm base floor rests on the held face and is skipped.
 
 To run the opt-in real-engine tests:
 
