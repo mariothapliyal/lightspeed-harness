@@ -472,7 +472,7 @@ class BlockSpec:
         parsed_supports = []
         for support in supports:
             if (not isinstance(support, dict) or set(support) != {"face", "type"}
-                    or support["face"] not in FACES or support["type"] not in ("fixed", "symmetry")):
+                    or not isinstance(support["face"], str) or support["face"] not in FACES or support["type"] not in ("fixed", "symmetry")):
                 raise FieldCraftError(f"a support is {{face, type}}: face one of {', '.join(FACES)}, "
                                       "type fixed or symmetry")
             parsed_supports.append((support["face"], support["type"]))
@@ -481,7 +481,8 @@ class BlockSpec:
             raise FieldCraftError("loads lists at least one {face, force_n}")
         parsed_loads = []
         for load in loads:
-            if (not isinstance(load, dict) or set(load) != {"face", "force_n"} or load["face"] not in FACES
+            if (not isinstance(load, dict) or set(load) != {"face", "force_n"}
+                    or not isinstance(load["face"], str) or load["face"] not in FACES
                     or not isinstance(load["force_n"], list) or len(load["force_n"]) != 3):
                 raise FieldCraftError(f"a load is {{face, force_n: [x, y, z]}}, face one of {', '.join(FACES)}")
             parsed_loads.append((load["face"], tuple(_finite("force_n", value) for value in load["force_n"])))
