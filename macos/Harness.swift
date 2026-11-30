@@ -28,6 +28,13 @@ struct Inspection: Decodable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case passed, measurements, features
     }
+
+    static func formatMeasurement(_ value: Double) -> String {
+        if value != 0 && abs(value) < 0.001 {
+            return value.formatted(.number.precision(.significantDigits(1...4)))
+        }
+        return value.formatted(.number.precision(.fractionLength(0...3)))
+    }
 }
 
 enum HarnessError: LocalizedError {

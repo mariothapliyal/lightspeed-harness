@@ -90,13 +90,13 @@ private struct InspectionView: View {
                 .font(.title2.bold())
                 .foregroundStyle(report.passed ? Color.green : Color.orange)
             if let measurements = report.measurements {
-                Text("Volume: \(format(measurements.volume_mm3)) mm³")
-                Text("Surface area: \(format(measurements.area_mm2)) mm²")
+                Text("Volume: \(Inspection.formatMeasurement(measurements.volume_mm3)) mm³")
+                Text("Surface area: \(Inspection.formatMeasurement(measurements.area_mm2)) mm²")
             }
             if !report.features.isEmpty {
                 Text("Features").font(.headline)
                 ForEach(report.features) { feature in
-                    Text("\(featureName(feature)): ⌀ \(format(feature.diameter_mm)) mm")
+                    Text("\(featureName(feature)): ⌀ \(Inspection.formatMeasurement(feature.diameter_mm)) mm")
                 }
             }
             if !report.findings.isEmpty {
@@ -107,10 +107,6 @@ private struct InspectionView: View {
             }
         }
         .textSelection(.enabled)
-    }
-
-    private func format(_ value: Double) -> String {
-        value.formatted(.number.precision(.fractionLength(0...3)))
     }
 
     private func featureName(_ feature: Inspection.Feature) -> String {

@@ -3,6 +3,13 @@ import Foundation
 @main
 struct HarnessSmokeTest {
     static func main() throws {
+        let tinyVolume = 0.04 * 0.03 * 0.02
+        precondition(Inspection.formatMeasurement(tinyVolume) ==
+                     0.000024.formatted(.number.precision(.fractionLength(6))),
+                     "Tiny positive volumes must not round to zero")
+        precondition(Inspection.formatMeasurement(20) == 20.formatted(),
+                     "Ordinary feature dimensions should remain unchanged")
+
         let app = URL(fileURLWithPath: CommandLine.arguments[1])
         let root = URL(fileURLWithPath: CommandLine.arguments[2])
         let stlFixture = URL(fileURLWithPath: CommandLine.arguments[3])
