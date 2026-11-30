@@ -1,12 +1,12 @@
 ---
 title: "Harness: FieldCraft analysis"
-status: Direction agreed; details proposed
-last_updated_utc: "2026-11-30"
+status: Approved
+last_updated_utc: "2026-12-01"
 ---
 
 # FieldCraft analysis
 
-**Status: direction agreed by Mario on 2026-11-30; details proposed.** Mario's instruction: plan for FieldCraft as a mature, proven product by the time the X1 machines arrive (March 2027), not as a young tool. Nothing here is built in the harness. One spike was run by hand (below); everything else comes from reading FieldCraft's documentation and roadmap at commit `255ba9b` and its v0.9.0 release.
+**Status: approved by Mario on 2026-12-01, with the defaults below.** Mario's instruction: plan for FieldCraft as a mature, proven product by the time the X1 machines arrive (March 2027), not as a young tool. Nothing here is built in the harness. One spike was run by hand (below); everything else comes from reading FieldCraft's documentation and roadmap at commit `255ba9b` and its v0.9.0 release.
 
 [FieldCraft](https://github.com/tangency-labs/fieldcraft) is an open-source finite element, heat transfer and lattice Boltzmann flow application in pure Rust, from the team behind SolidCraft. It is MIT or Apache-2.0. It opens STEP, meshes it (tet4, tet10, hex), solves linear static, frequency, nonlinear static, buckling, heat and explicit dynamics with its own solvers, and is driven by the same commands from a CLI, scripts and an MCP server. Every solver capability is checked against closed forms and published benchmarks; its oracle reports 500 of 510 quantities passing in 120 cases ([oracle](https://github.com/tangency-labs/fieldcraft/blob/develop/docs/oracle.md)).
 
@@ -78,9 +78,9 @@ Each step is one pull request with tests, after the R&D work in flight, one sess
 5. **Planner inputs.** Step-down and stock-left limits per wall from the deflection limit; harmonic response when M16 ships.
 6. **Qualify on the X1** (March 2027). Cut and measure the phase 5 test part; checks that pass become blocking.
 
-## Decisions for Mario
+## Decisions
 
-| Question | Default if no answer |
+| Question | Decision |
 |---|---|
 | First experiment it serves | Thin-wall finishing (deflection against step-down and stock left) |
 | Pin policy | Pin a release; move it only through a pull request that re-runs the oracle cases |
