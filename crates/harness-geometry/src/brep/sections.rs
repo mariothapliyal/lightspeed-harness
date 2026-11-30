@@ -343,7 +343,7 @@ fn component_sections(
         else {
             break;
         };
-        if area < 0.05 * total {
+        if area < 0.005 * total {
             break;
         }
         for i in a0..=a1 {

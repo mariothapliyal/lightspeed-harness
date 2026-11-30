@@ -1162,6 +1162,29 @@ mod tests {
     }
 
     #[test]
+    fn a_small_tab_on_a_plate_is_checked_on_its_own() {
+        let plate = |z: f64, up: bool| {
+            let mut corners = vec![
+                [0.0, 0.0, z],
+                [100.0, 0.0, z],
+                [100.0, 40.0, z],
+                [120.0, 40.0, z],
+                [120.0, 45.0, z],
+                [100.0, 45.0, z],
+                [100.0, 100.0, z],
+                [0.0, 100.0, z],
+            ];
+            if !up {
+                corners.reverse();
+            }
+            flat(&corners, [0.0, 0.0, if up { 1.0 } else { -1.0 }])
+        };
+        let found = sections(vec![plate(2.0, true), plate(0.0, false)]);
+        let tab = found.iter().find(|s| s.span_mm == [20.0, 5.0]);
+        assert!(tab.is_some(), "{found:?}");
+    }
+
+    #[test]
     fn a_fin_is_measured_from_the_edge_it_stands_on() {
         // 2 mm thick, 5 mm wide, 40 mm tall, on a 40 mm thick base below z = 0.
         let fin = slab_x(0.0, 2.0, (0.0, 5.0), (0.0, 40.0));
