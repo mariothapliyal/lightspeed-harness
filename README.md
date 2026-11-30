@@ -29,7 +29,7 @@ Every link is a hash reference, so any finished part can be traced back to the r
 
 ## Documentation
 
-Start with the [documentation index](docs/README.md).
+To run it on your laptop, start with [Getting started](docs/getting-started.md). For the design, see the [documentation index](docs/README.md).
 
 | Topic | Document |
 |---|---|

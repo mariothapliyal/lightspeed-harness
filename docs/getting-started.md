@@ -1,0 +1,69 @@
+---
+title: "Getting started with the Lightspeed Harness"
+status: Current
+last_updated_utc: "2026-11-30"
+---
+
+# Run the Lightspeed Harness on your laptop
+
+Today, you run it by typing commands in Terminal. There’s no app window or web page to open, and you don’t need to start a server. The sample below checks a 3D part on your laptop without a machine, an AI account or an API key.
+
+## 1. Get the tools
+
+On macOS or Linux, you’ll need access to the Lightspeed Harness repo on GitHub, [Git](https://git-scm.com/install/) to download the code, and [Rust](https://rustup.rs/) to build it. Install Rust with the default stable option. You’ll also need [Python 3](https://www.python.org/downloads/) for the sample to pass IDs between commands; there’s nothing to install with `pip`.
+
+Open a new Terminal window and paste:
+
+```sh
+git --version
+cargo --version
+python3 --version
+```
+
+You should see three version numbers. Cargo is the build tool that comes with Rust.
+
+## 2. Download and launch
+
+```sh
+git clone --branch main --single-branch https://github.com/mariothapliyal/lightspeed-harness
+cd lightspeed-harness
+cargo build -p harness-cli --locked
+target/debug/lsh --help
+```
+
+The first build downloads what it needs and can take a few minutes. Look for `Finished`, then `Lightspeed harness command line` and a list of commands. `lsh` is the harness program. Each command runs and returns you to the prompt. Next time, open Terminal in `lightspeed-harness` and run `target/debug/lsh --help` again; rebuild after updating the code.
+
+## 3. Try a sample part
+
+In the same Terminal, paste this whole block. It loads a 3D model of a plate with a hole, saves it as the first version of a part, and measures it. Each run uses a fresh demo folder in your home directory, separate from your other work.
+
+```sh
+(
+  set -e
+  export LSH_ROOT="$(mktemp -d "$HOME/lsh-demo.XXXXXX")"
+  export LSH_TENANT=demo LSH_ACTOR=local
+  target/debug/lsh create-part demo-plate "Sample plate"
+  file_id=$(target/debug/lsh add-artifact \
+    crates/harness-geometry/tests/fixtures/plate_with_hole.step --media-type model/step \
+    | python3 -c 'import json, sys; print(json.load(sys.stdin)["artifacts"][0])')
+  revision=$(target/debug/lsh create-revision demo-plate --artifact "geometry=$file_id" \
+    | python3 -c 'import json, sys; print(json.load(sys.stdin)["metadata"]["revision"])')
+  target/debug/lsh inspect-geometry "$revision"
+  printf '\nDemo data saved in %s\n' "$LSH_ROOT"
+)
+```
+
+You should see a text report with `"passed": true` and a hole with a `"diameter_mm"` of `20.0`. The last line tells you where the harness saved the demo data. It hasn’t cut anything; those measurements came from the sample file.
+
+## If you get stuck
+
+- **`cargo: command not found`:** Open a new Terminal after installing Rust and try again.
+- **GitHub says “Repository not found” or denies access:** Sign in using a GitHub account that can access the repo, then retry the download.
+- **Rust can’t find a linker:** Install Apple’s Command Line Tools with `xcode-select --install` on macOS, or your distribution’s C build tools on Linux.
+- **`target/debug/lsh` isn’t found:** Check that you’re in `lightspeed-harness` and that the build printed `Finished`.
+
+## What can’t run yet
+
+The ToolDance X1 isn’t due until March 2027. Until it arrives, you can check files and run software-only trials, but you can’t confirm the X1’s real limits, verify machine instructions (G-code) on its controller, or cut and measure a test part. This demo does not connect to a machine.
+
+Connecting another program instead? See [customer server options](08-customer-agents.md#surfaces).
