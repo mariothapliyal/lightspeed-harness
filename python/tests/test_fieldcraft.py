@@ -14,6 +14,7 @@ from lightspeed_agent.fieldcraft import (
     ANALYSIS_COMMANDS, BlockSpec, FieldCraftError, Worker, bar_peak_stress, cantilever_frequency,
     cantilever_stress, cantilever_tip, check, file_digest, main, record_simulation, wall_top,
 )
+from lightspeed_agent.hub import HubError
 from lightspeed_agent.research import RunnerError
 
 from .support import HubCase
@@ -173,6 +174,19 @@ class Specification(unittest.TestCase):
         refused(supports=[{"face": "zmax", "type": "fixed"}])
         refused(loads=[{"face": "zmax", "force_n": [0, 0, 0]}])
         refused(modes=11)
+        refused(supports=[{"face": ["zmin"], "type": "fixed"}])
+        refused(loads=[{"face": {"zmax": 1}, "force_n": [20, 0, 0]}])
+
+    def test_the_command_reports_a_malformed_face_as_refused(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "fea.json"
+            path.write_text(json.dumps({**WALL, "supports": [{"face": ["zmin"], "type": "fixed"}]}))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = main(["--fieldcraft", "/nonexistent", "simulate", "--root", folder, "--tenant", "acme",
+                             "--actor", "agent-1", "--arm", "wall_2mm", "wall-1", str(path)])
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(out.getvalue())["status"], "refused")
 
     def test_script_doubles_the_divisions_and_names_the_symmetry_plane(self):
         spec = BlockSpec.parse(WALL)
@@ -220,6 +234,45 @@ class Recording(HubCase):
             record_simulation(self.hub, fake.path, "wall-1", "wall_2mm", BlockSpec.parse(WALL),
                               sha256=fake.sha256, known_answers=lambda: failing)
         self.assertEqual(self.trials(), [])
+
+    def artifacts(self):
+        return sorted(path.name for path in self.root.rglob("*") if path.is_file())
+
+    def test_refuses_a_concluded_experiment_before_storing_evidence(self):
+        fake = Fake(self.folder, reference=0.41, k=0.01, p=2)
+        self.hub.conclude_experiment("wall-1").require()
+        before = self.artifacts()
+        with self.assertRaisesRegex(RunnerError, "concluded"):
+            record_simulation(self.hub, fake.path, "wall-1", "wall_2mm", BlockSpec.parse(WALL),
+                              sha256=fake.sha256, known_answers=lambda: PASSED)
+        self.assertEqual(self.artifacts(), before)
+
+    def test_refuses_an_experiment_needing_a_metric_it_does_not_report(self):
+        fake = Fake(self.folder, reference=0.41, k=0.01, p=2)
+        spec = experiment(limits=[{"metric": "roughness_ra_um", "max": 1.6}])
+        spec["metrics"]["roughness_ra_um"] = {"unit": "um", "better": "lower"}
+        self.hub.open_experiment("wall-2", spec).require()
+        before = self.artifacts()
+        with self.assertRaisesRegex(RunnerError, "roughness_ra_um"):
+            record_simulation(self.hub, fake.path, "wall-2", "wall_2mm", BlockSpec.parse(WALL),
+                              sha256=fake.sha256, known_answers=lambda: PASSED)
+        self.assertEqual(self.artifacts(), before)
+
+    def test_solver_folders_go_in_the_hub_scratch_folder(self):
+        fake = Fake(self.folder, reference=0.41, k=0.01, p=2)
+        inside = self.root / "tmp"
+        inside.mkdir(parents=True)
+        solved = []
+        saved = tempfile.tempdir
+        tempfile.tempdir = str(inside)
+        try:
+            with self.assertRaisesRegex(HubError, "inside the data directory"):
+                record_simulation(self.hub, fake.path, "wall-1", "wall_2mm", BlockSpec.parse(WALL),
+                                  sha256=fake.sha256, known_answers=lambda: solved.append(1) or PASSED)
+        finally:
+            tempfile.tempdir = saved
+        self.assertEqual(solved, [])
+        self.assertEqual(list(inside.iterdir()), [])
 
     def test_refuses_an_unknown_arm_or_experiment(self):
         fake = Fake(self.folder)

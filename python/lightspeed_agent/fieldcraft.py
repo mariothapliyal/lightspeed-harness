@@ -364,25 +364,27 @@ def relative_change(coarse: float, fine: float) -> float | None:
     return abs(fine - coarse) / abs(fine) if fine else None
 
 
-def run_script(binary: Path, script: list[tuple[str, dict]], *, sha256: str, timeout_s: float) -> dict[str, Any]:
+def run_script(binary: Path, script: list[tuple[str, dict]], *, sha256: str, timeout_s: float,
+               scratch: str | None = None) -> dict[str, Any]:
     """Runs a command script in a fresh confined session; returns each command's reply by command id."""
-    with tempfile.TemporaryDirectory(prefix=".lsh-fea-") as directory, \
+    with tempfile.TemporaryDirectory(prefix=".lsh-fea-", dir=scratch) as directory, \
             Worker(binary, Path(directory), sha256=sha256, timeout_s=timeout_s) as worker:
         worker.require(*{command for command, _ in script})
         return {command: worker.execute(command, params) for command, params in script}
 
 
 def run_case(binary: Path, case: Case, refinement: int, *, sha256: str = FIELDCRAFT_SHA256,
-             timeout_s: float = DEFAULT_TIMEOUT_S) -> float:
+             timeout_s: float = DEFAULT_TIMEOUT_S, scratch: str | None = None) -> float:
     script = case.script(refinement)
-    replies = run_script(binary, script, sha256=sha256, timeout_s=timeout_s)
+    replies = run_script(binary, script, sha256=sha256, timeout_s=timeout_s, scratch=scratch)
     return case.read(replies[script[-1][0]])
 
 
-def check(binary: Path, case: Case, *, sha256: str = FIELDCRAFT_SHA256, timeout_s: float = DEFAULT_TIMEOUT_S) -> dict:
+def check(binary: Path, case: Case, *, sha256: str = FIELDCRAFT_SHA256, timeout_s: float = DEFAULT_TIMEOUT_S,
+          scratch: str | None = None) -> dict:
     """Solve at two mesh densities. Pass only if the result converged and matches the closed form."""
-    coarse = run_case(binary, case, COARSE, sha256=sha256, timeout_s=timeout_s)
-    fine = run_case(binary, case, FINE, sha256=sha256, timeout_s=timeout_s)
+    coarse = run_case(binary, case, COARSE, sha256=sha256, timeout_s=timeout_s, scratch=scratch)
+    fine = run_case(binary, case, FINE, sha256=sha256, timeout_s=timeout_s, scratch=scratch)
     if not (math.isfinite(coarse) and math.isfinite(fine)):
         raise FieldCraftError(f"{case.name}: FieldCraft returned a non-finite {case.quantity}")
     change = relative_change(coarse, fine)
@@ -397,8 +399,8 @@ def check(binary: Path, case: Case, *, sha256: str = FIELDCRAFT_SHA256, timeout_
 ORACLE = (cantilever_tip, cantilever_stress, bar_peak_stress, wall_top, cantilever_frequency)
 
 
-def oracle(binary: Path, *, sha256: str = FIELDCRAFT_SHA256) -> dict:
-    results = [check(binary, make(kind=kind), sha256=sha256) for kind in ELEMENTS for make in ORACLE]
+def oracle(binary: Path, *, sha256: str = FIELDCRAFT_SHA256, scratch: str | None = None) -> dict:
+    results = [check(binary, make(kind=kind), sha256=sha256, scratch=scratch) for kind in ELEMENTS for make in ORACLE]
     return {"evidence": "simulated", "engine": engine(sha256), "cases": results,
             "passed": all(result["passed"] for result in results)}
 
@@ -530,10 +532,11 @@ class BlockSpec:
         return script
 
 
-def solve_block(binary: Path, spec: BlockSpec, refinement: int, *, sha256: str, timeout_s: float) -> dict:
+def solve_block(binary: Path, spec: BlockSpec, refinement: int, *, sha256: str, timeout_s: float,
+                scratch: str | None = None) -> dict:
     """One mesh density: the script, FieldCraft's solve replies and the numbers read from them."""
     script = spec.script(refinement)
-    with tempfile.TemporaryDirectory(prefix=".lsh-fea-") as directory, \
+    with tempfile.TemporaryDirectory(prefix=".lsh-fea-", dir=scratch) as directory, \
             Worker(binary, Path(directory), sha256=sha256, timeout_s=timeout_s) as worker:
         worker.require(*{command for command, _ in script})
         replies = [worker.execute(command, params) for command, params in script]
@@ -556,14 +559,14 @@ def solve_block(binary: Path, spec: BlockSpec, refinement: int, *, sha256: str, 
 
 
 def simulate(binary: Path, spec: BlockSpec, *, sha256: str = FIELDCRAFT_SHA256,
-             timeout_s: float = DEFAULT_TIMEOUT_S) -> dict:
+             timeout_s: float = DEFAULT_TIMEOUT_S, scratch: str | None = None) -> dict:
     """Solves the declared block at its divisions and at twice them; reports the fine mesh.
 
     Deflection and frequency must change by at most 1% between the two meshes. Peak stress
     is reported with its change but not held to it: at a fixed edge it grows with refinement.
     """
-    coarse = solve_block(binary, spec, 1, sha256=sha256, timeout_s=timeout_s)
-    fine = solve_block(binary, spec, 2, sha256=sha256, timeout_s=timeout_s)
+    coarse = solve_block(binary, spec, 1, sha256=sha256, timeout_s=timeout_s, scratch=scratch)
+    fine = solve_block(binary, spec, 2, sha256=sha256, timeout_s=timeout_s, scratch=scratch)
     changes = {name: relative_change(coarse["results"][name], value) for name, value in fine["results"].items()}
     held = ["deflection_mm"] + (["first_frequency_hz"] if spec.modes else [])
     unconverged = [name for name in held if changes[name] is None or changes[name] > MAX_CONVERGENCE_CHANGE]
@@ -576,6 +579,12 @@ def simulate(binary: Path, spec: BlockSpec, *, sha256: str = FIELDCRAFT_SHA256,
     return {"evidence": "simulated", "engine": engine(sha256), "spec": spec_json(spec),
             "meshes": [coarse, fine], "mesh_change": changes, "max_mesh_change": MAX_CONVERGENCE_CHANGE,
             "measurements": measurements, "failed": failed}
+
+
+def produced(spec: BlockSpec) -> set[str]:
+    """The measurements a simulated trial of `spec` reports."""
+    names = {"deflection_mm", "max_displacement_mm", "peak_von_mises_mpa", "mesh_change_percent"}
+    return names | ({"first_frequency_hz"} if spec.modes else set())
 
 
 def spec_json(spec: BlockSpec) -> dict:
@@ -601,15 +610,24 @@ def record_simulation(hub: Hub, binary: Path, experiment: str, arm: str, spec: B
     progress = runner.progress()
     if arm not in progress:
         raise RunnerError(f"experiment {experiment} has no arm {arm}")
-    checked = (known_answers or (lambda: oracle(binary, sha256=sha256)))()
+    if found.get("conclusion") is not None:
+        raise RunnerError(f"experiment {experiment} is concluded; nothing was recorded")
+    criterion = found["spec"]["criterion"]
+    required = {criterion["primary"], *(limit["metric"] for limit in criterion.get("limits", ()))}
+    missing = sorted(required - produced(spec))
+    if missing:
+        raise RunnerError(f"a FieldCraft trial does not report {', '.join(missing)}, which experiment "
+                          f"{experiment} requires; nothing was recorded")
+    scratch = hub.scratch()
+    checked = (known_answers or (lambda: oracle(binary, sha256=sha256, scratch=scratch)))()
     if not checked["passed"]:
         failing = [case["case"] for case in checked["cases"] if not case["passed"]]
         raise FieldCraftError(f"the known-answer checks failed ({', '.join(failing)}); nothing was recorded")
-    report = simulate(binary, spec, sha256=sha256, timeout_s=timeout_s)
+    report = simulate(binary, spec, sha256=sha256, timeout_s=timeout_s, scratch=scratch)
     report["known_answers"] = checked
     declared = found["spec"]["metrics"]
     measurements = {name: value for name, value in report["measurements"].items() if name in declared}
-    with tempfile.TemporaryDirectory(prefix="lsh-fea-evidence-", dir=hub.scratch()) as folder:
+    with tempfile.TemporaryDirectory(prefix="lsh-fea-evidence-", dir=scratch) as folder:
         path = Path(folder) / "fieldcraft-trial.json"
         path.write_text(json.dumps(report, indent=2, allow_nan=False), encoding="utf-8")
         result = runner.record(arm, TrialOutput(
