@@ -6,7 +6,7 @@ last_updated_utc: "2026-12-01"
 
 # FieldCraft analysis
 
-**Status: approved by Mario on 2026-12-01, with the defaults below.** Mario's instruction: plan for FieldCraft as a mature, proven product by the time the X1 machines arrive (March 2027), not as a young tool. Step 1 (the worker and its known-answer cases) is built in `python/lightspeed_agent/fieldcraft.py`; the rest is design only. One spike was run by hand (below); everything else comes from reading FieldCraft's documentation and roadmap at commit `255ba9b` and its v0.9.0 release.
+**Status: approved by Mario on 2026-12-01, with the defaults below.** Mario's instruction: plan for FieldCraft as a mature, proven product by the time the X1 machines arrive (March 2027), not as a young tool. Steps 1 and 2 (the worker, its known-answer cases and simulated trials of a declared block) are built in `python/lightspeed_agent/fieldcraft.py`; the rest is design only. One spike was run by hand (below); everything else comes from reading FieldCraft's documentation and roadmap at commit `255ba9b` and its v0.9.0 release.
 
 [FieldCraft](https://github.com/tangency-labs/fieldcraft) is an open-source finite element, heat transfer and lattice Boltzmann flow application in pure Rust, from the team behind SolidCraft. It is MIT or Apache-2.0. It opens STEP, meshes it (tet4, tet10, hex), solves linear static, frequency, nonlinear static, buckling, heat and explicit dynamics with its own solvers, and is driven by the same commands from a CLI, scripts and an MCP server. Every solver capability is checked against closed forms and published benchmarks; its oracle reports 500 of 510 quantities passing in 120 cases ([oracle](https://github.com/tangency-labs/fieldcraft/blob/develop/docs/oracle.md)).
 
@@ -72,7 +72,7 @@ Not used: lattice Boltzmann flow, explicit impact and the Abaqus, Nastran and LS
 Each step is one pull request with tests, after the R&D work in flight, one session at a time. Steps 1–5 need no machine, so the harness is ready to qualify against X1 cuts when they arrive.
 
 1. **Worker and oracle.** Pinned, hash-checked `fieldcraft-cli` worker with a capability check; closed-form cases (cantilevered wall, clamped plate, a cantilever's first frequency) and a mesh-refinement check as tests.
-2. **Simulated R&D trial.** `lsh research simulate-fea <id> --arm <arm> <fea.json>`: declared revision, feature or fixture, material, force and supports in; deflection, peak von Mises and first frequencies recorded as a simulated trial.
+2. **Simulated R&D trial.** `python -m lightspeed_agent.fieldcraft simulate <id> --arm <arm> <fea.json>`: declared revision, feature or fixture (a box), material, force and supports in; deflection, peak von Mises and first frequency recorded as a simulated trial through the hub. It runs on the agent side because FieldCraft is not linked into the hub. Before it records results, the known-answer cases run on tet10 as well as hex20, check peak and bending stress, and compare signed deflections. A clamped thin-floor case is added before step 3.
 3. **DFM finding.** Thin walls and floors from the phase 1 reader checked against the peak force for the declared tool, advisory at first.
 4. **Workholding model.** Fixtures from the job manifest as supports now, as contact pairs with friction when FieldCraft ships M7.
 5. **Planner inputs.** Step-down and stock-left limits per wall from the deflection limit; harmonic response when M16 ships.
