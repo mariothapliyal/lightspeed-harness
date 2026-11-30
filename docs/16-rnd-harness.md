@@ -1,7 +1,7 @@
 ---
 title: "Harness: R&D harness"
 status: Current
-last_updated_utc: "2026-11-29"
+last_updated_utc: "2026-11-30"
 ---
 
 # R&D harness
@@ -175,6 +175,7 @@ These bounds depend on the supplied envelopes, tool and discretisation. The comm
 | An agent that designs experiments: proposes the arms, metrics and pass rule | The Python agent runtime and a live model |
 | Trials produced by the collision and limit verifier | Multi-axis engine step 3 |
 | Research commands over MCP and HTTP | The customer agent surface of phase 2 |
+| Simulated part and fixture deflection trials from [FieldCraft](18-fieldcraft.md) | The FieldCraft worker; no machine needed |
 | Measured trials from machine and inspection records | Phases 5 and 7 |
 | Planners that consult practices | Phase 4 |
 | Who may promote or retire a practice | Identity and permissions |

@@ -37,6 +37,7 @@ A model on its own only produces text. A harness is everything around it that tu
 | 15 | [Multi-axis machining engine](15-multi-axis-engine.md) | How are 4-axis, 3+2 and 5-axis planned and verified? |
 | 16 | [R&D harness](16-rnd-harness.md) | How are machining experiments run, judged and turned into practices? |
 | 17 | [Run ledger (proposed)](17-run-ledger.md) | How is what a run actually did recorded beside what it planned to do? |
+| 18 | [FieldCraft analysis](18-fieldcraft.md) | How does part and fixture analysis feed R&D, DFM, workholding and planning? |
 
 ## Research behind the design
 

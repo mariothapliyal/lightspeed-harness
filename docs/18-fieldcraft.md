@@ -1,0 +1,87 @@
+---
+title: "Harness: FieldCraft analysis"
+status: Approved
+last_updated_utc: "2026-12-01"
+---
+
+# FieldCraft analysis
+
+**Status: approved by Mario on 2026-12-01, with the defaults below.** Mario's instruction: plan for FieldCraft as a mature, proven product by the time the X1 machines arrive (March 2027), not as a young tool. Nothing here is built in the harness. One spike was run by hand (below); everything else comes from reading FieldCraft's documentation and roadmap at commit `255ba9b` and its v0.9.0 release.
+
+[FieldCraft](https://github.com/tangency-labs/fieldcraft) is an open-source finite element, heat transfer and lattice Boltzmann flow application in pure Rust, from the team behind SolidCraft. It is MIT or Apache-2.0. It opens STEP, meshes it (tet4, tet10, hex), solves linear static, frequency, nonlinear static, buckling, heat and explicit dynamics with its own solvers, and is driven by the same commands from a CLI, scripts and an MCP server. Every solver capability is checked against closed forms and published benchmarks; its oracle reports 500 of 510 quantities passing in 120 cases ([oracle](https://github.com/tangency-labs/fieldcraft/blob/develop/docs/oracle.md)).
+
+The harness has no structural analysis today. `crates/harness-cutting` estimates tool tip deflection with a stepped-cantilever formula; nothing estimates how the **part** or its **workholding** moves under the cut. FieldCraft fills that gap. It starts as simulated evidence and becomes a planning input and a gate once X1 cuts confirm it.
+
+## Use
+
+| Where | What FieldCraft computes | What it becomes in the harness |
+|---|---|---|
+| [R&D harness](16-rnd-harness.md) | Deflection, stress and natural frequencies of the part and fixture under the declared cut; later harmonic response, thermal growth and parameter studies | A **simulated** trial source beside `simulate-stock`, so experiments on wall finishing, step-down, stock left, tool choice and fixture layout run now, and are re-run as measured trials on the X1 |
+| DFM checks ([phase 2](08-customer-agents.md#phase-2-shop-data-and-quotes), then phase 4) | Thin-wall and thin-floor deflection under the peak cutting force from `harness-cutting`; frequency response near the tooth-passing frequency | A finding with its numbers. Advisory until qualified, then **blocking** when the predicted deflection exceeds the feature's tolerance |
+| Workholding in the job manifest ([phase 4](06-cam-and-verification.md)) | Vise and clamp contact with friction, clamping distortion, part slip and the stiffness at each fixture point | A checked fixture plan: clamp force, positions and the predicted distortion on release |
+| Machining engine planners ([multi-axis engine](15-multi-axis-engine.md)) | Allowed step-down and stock left per wall from the deflection limit; finishing order on thin features | Strategy parameters chosen from FieldCraft results instead of fixed rules of thumb |
+| Closing the loop (phase 7) | The same model with measured spindle load and inspection data | Measured versus predicted deflection recorded per job, feeding the R&D verdict rule |
+
+Every result is stored as a hashed artifact with the FieldCraft version, the binary's SHA-256, the mesh settings and the full command script, so a trial or finding can be replayed.
+
+## How it connects
+
+- **Agent side, not linked into the hub.** A Python worker in `python/lightspeed_agent` runs a pinned `fieldcraft-cli mcp` over stdio, as the [SolidCraft prototype](../python/README.md#solidcraft-edit-prototype-opt-in) runs `solidcraft-cli`: binary hash checked before running, `--automation-read-root` and `--automation-write-root` limited to the job folder, `max_dofs` lowered, a wall-clock timeout, no network. The Rust hub only stores and replays what the worker returns. This keeps FieldCraft's release cadence, GPU and UI dependencies and SolidCraft kernel out of the hub's build, and lets the pin move as new capabilities ship.
+- **Faces are chosen by geometry, not by name.** FieldCraft names imported STEP faces `F1:face:0`, `F1:face:1`, … in file order. These are not stable across revisions, so the worker picks faces from the harness's own feature records (normal and centroid) and checks them with `geometry.centre` before building sets.
+- **Loads come from the harness.** Cutting force from `harness-cutting`, material from the declared material record, supports from the job manifest's fixtures. FieldCraft gets no defaults.
+- **Our own oracle first.** Before any result is recorded, the worker passes harness test cases with closed-form answers (a cantilevered wall, a clamped plate, a cantilever's first frequency) and a mesh-refinement check that the reported number has converged.
+
+## FieldCraft capabilities we plan around
+
+The plan assumes these land upstream by March 2027. Each harness step that needs one is built behind a capability check: it runs when the pinned FieldCraft reports the command, and the work before it does not wait.
+
+| Capability | FieldCraft milestone | Harness use | Today |
+|---|---|---|---|
+| Linear static, frequency, buckling | M4, done | Wall and floor deflection, first modes | Available, used in the spike |
+| Nonlinear implicit core | M15, in progress | Large clamp loads, plastic clamping marks | Solids, plasticity done |
+| Contact and friction | M7, planned after M15 | Vise jaws, clamps, part slip | Explicit contact started; implicit planned |
+| Harmonic response and damping | M16, planned | Frequency response at the tooth-passing frequency, for chatter-prone walls | Complex solver started |
+| Steady and transient heat, thermal stress | done | Thermal growth during long cuts | Available |
+| Design studies (parameter sweeps) | M22, planned | Sweep wall thickness, clamp force or step-down in one call | First slice in progress |
+
+## Gates
+
+A FieldCraft result becomes a gate in two stages, following [the release gate](09-safety-and-release.md#the-release-gate) and the R&D verdict rule:
+
+1. **Advisory** until the phase 5 test part is cut on an X1 and measured.
+2. **Blocking** for a check once its measured deflections fall inside the stated tolerance of the prediction across the R&D experiment's trials. A check that fails qualification stays advisory.
+
+Customer agents see the findings and their numbers, never FieldCraft itself.
+
+## Spike (run by hand, not committed)
+
+FieldCraft v0.9.0 Linux CLI (`fieldcraft-0.9.0-linux-x86_64.tar.gz`, SHA-256 `f8b3b434…0693dd7`, checksum file verified), driven over MCP on the harness fixture [`l_bracket.step`](../crates/harness-geometry/tests/fixtures/l_bracket.step): 60 × 25 × 50 mm, 8 mm legs, 6061 aluminium (E 69 GPa, ν 0.33). Base underside fixed, 100 N along X on the top of the upright leg, tet10 with 2 mm target size (15,349 elements).
+
+| Quantity | FieldCraft | Hand estimate (rigid-root cantilever, 42 mm) |
+|---|---|---|
+| Maximum displacement | 0.0439 mm | 0.0346 mm (bending and shear) |
+| First natural frequency | 3,093 Hz | 3,702 Hz |
+| Reaction total | −100.000 N | −100 N |
+
+FieldCraft's leg is softer than the rigid-root estimate, as expected when the base flexes at the root. Mesh, static solve and frequency solve each took under 4 s. No convergence study was run, so these numbers are not a reference.
+
+Not used: lattice Boltzmann flow, explicit impact and the Abaqus, Nastran and LS-DYNA deck writers have no harness use.
+
+## Order
+
+Each step is one pull request with tests, after the R&D work in flight, one session at a time. Steps 1–5 need no machine, so the harness is ready to qualify against X1 cuts when they arrive.
+
+1. **Worker and oracle.** Pinned, hash-checked `fieldcraft-cli` worker with a capability check; closed-form cases (cantilevered wall, clamped plate, a cantilever's first frequency) and a mesh-refinement check as tests.
+2. **Simulated R&D trial.** `lsh research simulate-fea <id> --arm <arm> <fea.json>`: declared revision, feature or fixture, material, force and supports in; deflection, peak von Mises and first frequencies recorded as a simulated trial.
+3. **DFM finding.** Thin walls and floors from the phase 1 reader checked against the peak force for the declared tool, advisory at first.
+4. **Workholding model.** Fixtures from the job manifest as supports now, as contact pairs with friction when FieldCraft ships M7.
+5. **Planner inputs.** Step-down and stock-left limits per wall from the deflection limit; harmonic response when M16 ships.
+6. **Qualify on the X1** (March 2027). Cut and measure the phase 5 test part; checks that pass become blocking.
+
+## Decisions
+
+| Question | Decision |
+|---|---|
+| First experiment it serves | Thin-wall finishing (deflection against step-down and stock left) |
+| Pin policy | Pin a release; move it only through a pull request that re-runs the oracle cases |
+| Rust link instead of the CLI worker, once FieldCraft publishes its crates | Keep the worker; revisit at phase 5 |
