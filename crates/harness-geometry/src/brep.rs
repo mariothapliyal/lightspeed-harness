@@ -836,8 +836,9 @@ fn polygon(steps: &[Step]) -> Vec<Vec3> {
     points
 }
 
-/// Samples the overlap on a grid. When at least half of it is on both faces,
-/// returns the sample on both nearest the middle of the overlap.
+/// Samples the overlap at Halton points, which no regular hole pattern lines
+/// up with. When at least half of them are on both faces, returns the middle
+/// of the overlap if it is on both, else the sample on both nearest to it.
 fn material_site(
     a: &Flat,
     b: &Flat,
@@ -846,30 +847,43 @@ fn material_site(
     low: [f64; 2],
     high: [f64; 2],
 ) -> Option<[f64; 2]> {
-    const GRID: usize = 9;
+    const SAMPLES: usize = 128;
+    let on_both =
+        |point: [f64; 2]| contains(&a.loops, u, v, point) && contains(&b.loops, u, v, point);
     let middle = [0.5 * (low[0] + high[0]), 0.5 * (low[1] + high[1])];
-    let mut on_both = 0;
+    let mut count = 0;
     let mut site: Option<([f64; 2], f64)> = None;
-    for i in 0..GRID {
-        for j in 0..GRID {
-            let point = [
-                low[0] + (i as f64 + 0.5) / GRID as f64 * (high[0] - low[0]),
-                low[1] + (j as f64 + 0.5) / GRID as f64 * (high[1] - low[1]),
-            ];
-            if !contains(&a.loops, u, v, point) || !contains(&b.loops, u, v, point) {
-                continue;
-            }
-            on_both += 1;
-            let away = (point[0] - middle[0]).hypot(point[1] - middle[1]);
-            if site.is_none_or(|(_, best)| away < best) {
-                site = Some((point, away));
-            }
+    for i in 1..=SAMPLES {
+        let point = [
+            low[0] + halton(i, 2) * (high[0] - low[0]),
+            low[1] + halton(i, 3) * (high[1] - low[1]),
+        ];
+        if !on_both(point) {
+            continue;
+        }
+        count += 1;
+        let away = (point[0] - middle[0]).hypot(point[1] - middle[1]);
+        if site.is_none_or(|(_, best)| away < best) {
+            site = Some((point, away));
         }
     }
-    (2 * on_both >= GRID * GRID)
-        .then_some(site)
-        .flatten()
-        .map(|(point, _)| point)
+    if 2 * count < SAMPLES {
+        return None;
+    }
+    if on_both(middle) {
+        return Some(middle);
+    }
+    site.map(|(point, _)| point)
+}
+
+fn halton(mut index: usize, base: usize) -> f64 {
+    let (mut value, mut scale) = (0.0, 1.0);
+    while index > 0 {
+        scale /= base as f64;
+        value += scale * (index % base) as f64;
+        index /= base;
+    }
+    value
 }
 
 /// Even-odd test of a point against every loop of a face, in the plane (u, v).
@@ -1215,6 +1229,30 @@ mod tests {
             flat(&corners, [0.0, 0.0, if up { 1.0 } else { -1.0 }])
         };
         assert!(sections(vec![slot(2.0, true), slot(0.0, false)]).is_empty());
+    }
+
+    #[test]
+    fn a_perforated_plate_on_a_regular_pitch_is_still_a_floor() {
+        // 90 x 90 x 2 with 81 square 6 mm holes on a 10 mm pitch, centred at 5, 15, ...
+        let plate = |z: f64, up: bool| {
+            let mut face = rect(0.0, 90.0, 0.0, 90.0, z, up);
+            let mut holes = Vec::new();
+            for i in 0..9 {
+                for j in 0..9 {
+                    let (x, y) = (5.0 + 10.0 * i as f64, 5.0 + 10.0 * j as f64);
+                    let hole = rect(x - 3.0, x + 3.0, y - 3.0, y + 3.0, z, !up);
+                    holes.extend(hole.loops);
+                }
+            }
+            face.loops.extend(holes);
+            face
+        };
+        let found = sections(vec![plate(2.0, true), plate(0.0, false)]);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].span_mm, [90.0, 90.0]);
+        let [x, y, _] = found[0].centre_mm;
+        let in_hole = |c: f64| ((c - 5.0).rem_euclid(10.0) - 5.0).abs() > 2.0;
+        assert!(!(in_hole(x) && in_hole(y)), "{found:?}");
     }
 
     #[test]
