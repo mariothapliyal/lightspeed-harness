@@ -97,7 +97,7 @@ The JSON also reports `tier` for the tenant's `ledger-value` experiment. A hub-s
 
 ## SolidCraft edit prototype (opt-in)
 
-For trusted, self-contained native `.sc` files on a local workstation only. This is not a sandbox or a customer MCP tool. It enlarges one isolated Z-axis through-hole or deepens one isolated rectangular pocket from the +Z face of a single simple solid. It does not edit imported STEP, preserve tolerances or PMI, or plan machining.
+For trusted, self-contained native `.sc` files on a local workstation only. This is not a sandbox or a customer MCP tool. It enlarges one isolated Z-axis clearance hole through the full stock height or deepens one isolated, radiused rectangular pocket from the +Z face of a single simple solid. It does not edit imported STEP, preserve tolerances or PMI, or plan machining.
 
 Use the official Linux x86_64 `solidcraft-cli` from [SolidCraft v0.51.2](https://github.com/tangency-labs/solidcraft/releases/tag/v0.51.2); the worker checks the extracted executable's SHA-256 before running it. Use a separate Python environment for the independent checker:
 
@@ -105,18 +105,27 @@ Use the official Linux x86_64 `solidcraft-cli` from [SolidCraft v0.51.2](https:/
 python3.12 -m venv .cad-venv
 .cad-venv/bin/python -m pip install cadquery==2.7.0 cadquery-ocp==7.8.1.1.post1
 PYTHONPATH=python .cad-venv/bin/python -m lightspeed_agent.solidcraft \
-  --solidcraft /path/to/solidcraft-cli --tenant acme part.sc approved.step edit.json candidate
+  --solidcraft /path/to/solidcraft-cli --tenant acme --limits limits.json \
+  part.sc approved.step edit.json candidate
 ```
 
 Example `edit.json` (coordinates and dimensions in mm, in the STEP coordinate system):
 
 ```json
-{"kind":"through_hole_diameter","parameter":"left_diameter","x_mm":-25,"y_mm":-15,"from_mm":8,"to_mm":10}
+{"kind":"through_hole_diameter","parameter":"left_diameter","x_mm":-25,"y_mm":-15,"from_mm":8,"to_mm":10,"hole_intent":"clearance"}
 ```
 
-For `rectangular_pocket_depth`, `from_mm` and `to_mm` are depths; also supply `width_mm` along X and `length_mm` along Y. Both edits require an explicit parameter name and the cut's center and starting dimensions. The prototype never searches for a nearby fit.
+For `rectangular_pocket_depth`, `from_mm` and `to_mm` are depths; also supply `width_mm` along X, `length_mm` along Y, and `corner_radius_mm` (the same positive radius on all four corners). Both edits require an explicit parameter name and the cut's center and starting dimensions. The prototype never searches for a nearby fit. For holes, staff must confirm the intent; `thread`, `fit`, and missing intent are refused because the prototype cannot check those requirements.
 
-CadQuery/OCCT compares the source export with the supplied baseline STEP, predicts the edit from the baseline, and rejects geometry outside the prediction by comparing material in both directions. A refusal does not publish a candidate. A successful run creates a new directory with `candidate.sc`, `candidate.step`, and `check.json` (input and output hashes, versions, and measured differences). It does not write to the hub.
+Pass a separate limits file chosen by staff for the material, tool and setup. These values are only examples, not defaults or machining recommendations:
+
+```json
+{"min_wall_mm":1,"min_floor_mm":1,"max_hole_depth_to_diameter":3,"max_pocket_depth_to_diameter":3}
+```
+
+The screening rule requires continuous material for the declared wall around the edited feature and for the declared floor beneath a pocket, including where adjacent cuts or underside voids eat into those envelopes. The hole ratio uses the new bore diameter and full stock height. The pocket ratio uses the new depth divided by twice the corner radius, the largest possible cutter diameter at the corners; passing this check does not prove a real tool fits or reaches.
+
+CadQuery/OCCT compares the source export with the supplied baseline STEP, predicts the edit from the baseline, and rejects geometry outside the prediction by comparing material in both directions. It checks the wall and floor envelopes on the exported candidate as well. A refusal does not publish a candidate. A successful run creates a new directory with `candidate.sc`, `candidate.step`, and `check.json` (input and output hashes, versions, measured differences, and the local screening limits and result). It does not write to the hub.
 
 After review, check that the receipt hashes match the parent revision's native and geometry artifacts and the candidate files. In the same tenant, use `lsh add-artifact` to register the three files (respectively `application/octet-stream`, `model/step`, `application/json`), then `lsh create-revision` with the parent digest and the roles `native`, `geometry`, and `edit-check`. Carry forward applicable revision metadata and rerun the normal geometry and requirement checks. The receipt is local evidence, not authority to approve or release a part.
 

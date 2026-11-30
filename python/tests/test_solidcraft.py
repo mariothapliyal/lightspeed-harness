@@ -3,6 +3,7 @@
 import contextlib
 import io
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -11,22 +12,26 @@ import unittest
 from unittest.mock import patch
 
 from lightspeed_agent import Hub
-from lightspeed_agent.solidcraft import Edit, EditRefused, checker, file_digest, main, reference, run_engine
+from lightspeed_agent.solidcraft import (
+    Edit, EditRefused, MachiningLimits, checker, file_digest, main, reference, rounded_prism, run_engine,
+)
 
 from .support import HubCase
 
 HOLE = {"kind": "through_hole_diameter", "parameter": "left_diameter",
-        "x_mm": -25, "y_mm": -15, "from_mm": 8, "to_mm": 10}
+        "x_mm": -25, "y_mm": -15, "from_mm": 8, "to_mm": 10, "hole_intent": "clearance"}
 POCKET = {"kind": "rectangular_pocket_depth", "parameter": "pocket_depth",
-          "x_mm": 0, "y_mm": 10, "width_mm": 20, "length_mm": 14,
+          "x_mm": 0, "y_mm": 10, "width_mm": 20, "length_mm": 14, "corner_radius_mm": 2,
           "from_mm": 3, "to_mm": 5}
+LIMITS = {"min_wall_mm": 1, "min_floor_mm": 1,
+          "max_hole_depth_to_diameter": 3, "max_pocket_depth_to_diameter": 3}
 ENGINE = os.environ.get("LSH_SOLIDCRAFT_TEST_BIN")
 
 
-def invoke(binary, design, baseline, request, out):
+def invoke(binary, design, baseline, request, out, limits):
     printed = io.StringIO()
     with contextlib.redirect_stdout(printed):
-        code = main(["--solidcraft", str(binary), "--tenant", "acme",
+        code = main(["--solidcraft", str(binary), "--tenant", "acme", "--limits", str(limits),
                      str(design), str(baseline), str(request), str(out)])
     return code, json.loads(printed.getvalue())
 
@@ -41,6 +46,25 @@ class Contract(unittest.TestCase):
             with self.subTest(changes=changes), self.assertRaises(EditRefused):
                 Edit.read(HOLE | changes)
 
+    def test_requires_declared_clearance_intent_and_nonzero_pocket_radius(self):
+        for intent in (None, "unknown", "thread", "fit"):
+            with self.subTest(intent=intent), self.assertRaises(EditRefused):
+                Edit.read(HOLE | {"hole_intent": intent})
+        with self.assertRaises(EditRefused):
+            Edit.read({key: value for key, value in HOLE.items() if key != "hole_intent"})
+        for radius in (0, 7, 8):
+            with self.subTest(radius=radius), self.assertRaises(EditRefused):
+                Edit.read(POCKET | {"corner_radius_mm": radius})
+
+    def test_staff_limits_are_explicit_positive_and_finite(self):
+        self.assertEqual(MachiningLimits.read(LIMITS).min_floor_mm, 1)
+        for overrides in ({"min_wall_mm": 0.01}, {"min_floor_mm": False},
+                          {"max_hole_depth_to_diameter": 0}, {"max_pocket_depth_to_diameter": math.inf}):
+            with self.subTest(overrides=overrides), self.assertRaises(EditRefused):
+                MachiningLimits.read(LIMITS | overrides)
+        with self.assertRaises(EditRefused):
+            MachiningLimits.read({})
+
     def test_refuses_a_repeated_target_and_an_unpinned_executable(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -49,13 +73,15 @@ class Contract(unittest.TestCase):
             )
             design.write_bytes(b"untouched source")
             baseline.write_bytes(b"untouched baseline")
+            limits = root / "limits.json"
+            limits.write_text(json.dumps(LIMITS), encoding="utf-8")
             request.write_text(json.dumps(HOLE)[:-1] + ', "x_mm": 25}', encoding="utf-8")
-            code, refused = invoke(design, design, baseline, request, output)
+            code, refused = invoke(design, design, baseline, request, output, limits)
             self.assertEqual(code, 1)
             self.assertIn("repeats a field", refused["reason"])
             request.write_text(json.dumps(HOLE), encoding="utf-8")
             with patch("lightspeed_agent.solidcraft.subprocess.run") as run:
-                code, refused = invoke(design, design, baseline, request, output)
+                code, refused = invoke(design, design, baseline, request, output, limits)
                 self.assertEqual(code, 1)
                 self.assertIn("official Linux x86_64", refused["reason"])
                 run.assert_not_called()
@@ -93,7 +119,7 @@ class RealEngine(HubCase):
         command("solid.hole", position=[-25, -15, 5], diameter="left_diameter")
         command("solid.hole", position=[-10, -15, 5], diameter="right_diameter")
         command("sketch.create", plane="XY", offset=5, name="PocketProfile")
-        command("sketch.rectangle.center", center=[0, 10], corner=[10, 17])
+        command("sketch.rectangle.rounded", p0=[-10, 3], p1=[10, 17], radius=2)
         command("sketch.finish")
         command("solid.extrude", distance="pocket_depth", direction="negative", operation="cut")
         fixture = self.folder / "fixture.json"
@@ -101,10 +127,12 @@ class RealEngine(HubCase):
         subprocess.run([self.engine, "run", fixture, "--save", self.design, "--out", self.baseline,
                         "--param-check", "strict", "--quiet"], check=True, timeout=30)
 
-    def evaluate(self, edit, out, baseline=None):
+    def evaluate(self, edit, out, baseline=None, limits=LIMITS):
         request = self.folder / "edit.json"
         request.write_text(json.dumps(edit), encoding="utf-8")
-        return invoke(self.engine, self.design, baseline or self.baseline, request, out)
+        limits_path = self.folder / "limits.json"
+        limits_path.write_text(json.dumps(limits), encoding="utf-8")
+        return invoke(self.engine, self.design, baseline or self.baseline, request, out, limits_path)
 
     def store(self, path, media_type):
         result = self.hub.add_artifact(path, media_type)
@@ -127,7 +155,7 @@ class RealEngine(HubCase):
         self.assertTrue(self.hub._command(["create-part", "plate", "Plate"]).ok)
         parent = self.revision(self.design, self.baseline)
         original = self.hub.verify()
-        for name, edit, removed in (("hole", HOLE, 282.7433388), ("pocket", POCKET, 560)):
+        for name, edit, removed in (("hole", HOLE, 282.7433388), ("pocket", POCKET, 560 - 8 * (4 - math.pi))):
             out = self.folder / name
             code, receipt = self.evaluate(edit, out)
             self.assertEqual(code, 0, receipt)
@@ -135,6 +163,10 @@ class RealEngine(HubCase):
             self.assertEqual(receipt["tenant"], "acme")
             self.assertEqual(receipt, json.loads((out / "check.json").read_text()))
             self.assertAlmostEqual(receipt["check"]["removed_mm3"], removed, places=5)
+            screen = receipt["machining_screen"]
+            self.assertEqual(screen["limits"], LIMITS)
+            self.assertEqual(screen["limits_sha256"], file_digest(self.folder / "limits.json"))
+            self.assertAlmostEqual(screen["depth_to_diameter"], 1 if name == "hole" else 1.25)
             self.assertEqual(receipt["baseline_sha256"]["source.sc"], file_digest(self.design))
             for file, digest in receipt["candidate_sha256"].items():
                 self.assertEqual(file_digest(out / file), digest)
@@ -153,6 +185,9 @@ class RealEngine(HubCase):
 
     def test_refuses_ambiguous_targets_wrong_hole_and_stale_baseline(self):
         edits = [
+            # Geometry that previously passed despite an impractically thin ligament or floor.
+            (HOLE | {"to_mm": 21.97}, "minimum wall thickness"),
+            (POCKET | {"to_mm": 9.98}, "minimum floor thickness"),
             # The requested enlargement would merge the two holes.
             (HOLE | {"to_mm": 24}, "another opening"),
             # Same volume and bounds are not enough: this changes the other hole.
@@ -174,11 +209,41 @@ class RealEngine(HubCase):
         self.assertIn("does not match the baseline", result["reason"])
         self.assertFalse(out.exists())
 
+    def test_each_reach_rule_uses_its_own_diameter_and_limit(self):
+        out = self.folder / "refused"
+        for edit, limit, reason in (
+            (HOLE, "max_hole_depth_to_diameter", "depth-to-diameter"),
+            (POCKET, "max_pocket_depth_to_diameter", "depth-to-corner-diameter"),
+        ):
+            with self.subTest(edit=edit):
+                code, result = self.evaluate(edit, out, limits=LIMITS | {limit: 0.9})
+                self.assertEqual(code, 1, result)
+                self.assertIn(reason, result["reason"])
+                self.assertFalse(out.exists())
+        code, result = self.evaluate(HOLE, self.folder / "at-limit",
+                                     limits=LIMITS | {"max_hole_depth_to_diameter": 1})
+        self.assertEqual(code, 0, result)
+
+    def test_floor_is_checked_against_underside_voids_not_only_outline(self):
+        cq = checker()
+        block = cq.Solid.makeBox(100, 60, 10, cq.Vector(-50, -30, -5))
+        top = rounded_prism(cq, 0, 10, 2, 20, 14, 2, 3)
+        underside = cq.Solid.makeCylinder(1, 4.9, cq.Vector(0, 10, -5))
+        with self.assertRaisesRegex(EditRefused, "minimum floor"):
+            reference(cq, block.cut(top).cut(underside), Edit.read(POCKET), MachiningLimits.read(LIMITS))
+
+    def test_declared_radius_does_not_allow_sharp_profile(self):
+        cq = checker()
+        block = cq.Solid.makeBox(100, 60, 10, cq.Vector(-50, -30, -5))
+        sharp_top = cq.Solid.makeBox(20, 14, 3, cq.Vector(-10, 3, 2))
+        with self.assertRaisesRegex(EditRefused, "minimum wall"):
+            reference(cq, block.cut(sharp_top), Edit.read(POCKET), MachiningLimits.read(LIMITS))
+
     def test_rejects_neighbor_intersection_below_the_volume_tolerance(self):
         cq = checker()
         first = cq.Solid.makeCylinder(4, 0.1, cq.Vector(0, 0, 0))
         second = cq.Solid.makeCylinder(4, 0.1, cq.Vector(15, 0, 0))
         plate = cq.Solid.makeBox(50, 50, 0.1, cq.Vector(-25, -25, 0)).cut(first).cut(second)
         hole = Edit.read(HOLE | {"x_mm": 0, "y_mm": 0, "to_mm": 22.0004})
-        with self.assertRaisesRegex(EditRefused, "another opening"):
-            reference(cq, plate, hole)
+        with self.assertRaisesRegex(EditRefused, "another opening|minimum wall"):
+            reference(cq, plate, hole, MachiningLimits.read(LIMITS))
