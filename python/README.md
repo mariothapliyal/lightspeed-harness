@@ -153,3 +153,20 @@ The default tests run against the built `lsh` and fail if it is missing. They ne
 | Any real trial source | No simulator, machine or measurement reader is connected. `harness-measurements` is not called |
 | A transport other than `lsh` | Research commands over MCP and HTTP are a separate piece |
 | Retiring a practice from the runner | `Hub.retire_practice` exists; the runner does not decide when |
+
+## FieldCraft worker (opt-in)
+
+Step 1 of the [FieldCraft plan](../docs/18-fieldcraft.md). `lightspeed_agent.fieldcraft` runs the official Linux x86_64 `fieldcraft-cli` from [FieldCraft v0.9.0](https://github.com/tangency-labs/fieldcraft/releases/tag/v0.9.0) as an MCP server over stdio. It checks the executable's SHA-256 first, limits reads and writes to a temporary work folder, clears the environment, caps the solver size and kills the engine if a call takes longer than its timeout. Before running anything it checks that the pinned release has every command it needs. Results are simulated evidence; nothing here writes to the hub.
+
+The known-answer check solves three closed-form cases (a slender cantilever's tip deflection, the top of a long thin wall and a cantilever's first frequency) at two mesh densities. A case passes only if the result changes by at most 1% between the meshes and is within 2% of the closed form:
+
+```sh
+PYTHONPATH=python python3 -m lightspeed_agent.fieldcraft --fieldcraft /path/to/fieldcraft-cli oracle
+```
+
+To run the opt-in real-engine test:
+
+```sh
+cd python
+LSH_FIELDCRAFT_TEST_BIN=/path/to/fieldcraft-cli python3 -m unittest tests.test_fieldcraft -v
+```
