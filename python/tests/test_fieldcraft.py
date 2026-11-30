@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 
 from lightspeed_agent.fieldcraft import (
-    ANALYSIS_COMMANDS, BlockSpec, FieldCraftError, Worker, bar_peak_stress, cantilever_frequency,
+    ANALYSIS_COMMANDS, BlockSpec, FieldCraftError, Worker, bar_peak_stress, cantilever_frequency, clamped_floor,
     cantilever_stress, cantilever_tip, check, file_digest, main, record_simulation, wall_top,
 )
 from lightspeed_agent.hub import HubError
@@ -96,6 +96,8 @@ class Contract(unittest.TestCase):
         self.assertAlmostEqual(cantilever_tip().reference, -0.058436, places=5)
         self.assertAlmostEqual(cantilever_stress().reference, 3.0)
         self.assertAlmostEqual(bar_peak_stress().reference, 10.0)
+        # D = 69000 * 8 / (12 * (1 - 0.33^2)) for a 2 mm aluminium floor.
+        self.assertAlmostEqual(clamped_floor().reference, -0.001265 * 0.01 * 100**4 / 51621.6, places=6)
         self.assertAlmostEqual(wall_top().reference, 0.41326, places=4)
         self.assertAlmostEqual(cantilever_frequency().reference, 204.156, places=2)
 
@@ -117,7 +119,8 @@ class Contract(unittest.TestCase):
         self.assertFalse(check(flipped.path, case, sha256=flipped.sha256)["passed"])
 
     def test_every_case_runs_on_tet10_as_well_as_hex20(self):
-        for make in (cantilever_tip, cantilever_stress, bar_peak_stress, wall_top, cantilever_frequency):
+        for make in (cantilever_tip, cantilever_stress, bar_peak_stress, wall_top, clamped_floor,
+                     cantilever_frequency):
             script = make(kind="tet10").script(2)
             self.assertEqual(script[0][1]["kind"], "tet10")
             self.assertEqual(make().script(2)[0][1]["kind"], "hex20")
@@ -274,6 +277,17 @@ class Recording(HubCase):
         self.assertEqual(solved, [])
         self.assertEqual(list(inside.iterdir()), [])
 
+    def test_refuses_peak_stress_as_an_experiment_metric(self):
+        fake = Fake(self.folder, reference=0.41, k=0.01, p=2)
+        for name, spec in (("stress-primary", experiment(primary="peak_von_mises_mpa")),
+                           ("stress-limit", experiment(limits=[{"metric": "peak_von_mises_mpa", "max": 50}]))):
+            spec["metrics"]["peak_von_mises_mpa"] = {"unit": "MPa", "better": "lower"}
+            self.hub.open_experiment(name, spec).require()
+            with self.assertRaisesRegex(RunnerError, "not mesh-converged"):
+                record_simulation(self.hub, fake.path, name, "wall_2mm", BlockSpec.parse(WALL),
+                                  sha256=fake.sha256, known_answers=lambda: PASSED)
+            self.assertEqual(self.hub.experiment(name)["trials"], [])
+
     def test_refuses_an_unknown_arm_or_experiment(self):
         fake = Fake(self.folder)
         with self.assertRaisesRegex(RunnerError, "no arm"):
@@ -293,7 +307,7 @@ class RealEngine(unittest.TestCase):
         report = json.loads(printed.getvalue())
         self.assertEqual(code, 0, report)
         self.assertEqual(report["evidence"], "simulated")
-        self.assertEqual(len(report["cases"]), 10)
+        self.assertEqual(len(report["cases"]), 12)
         self.assertEqual({case["case"].rsplit("_", 1)[1] for case in report["cases"]}, {"hex20", "tet10"})
 
 
