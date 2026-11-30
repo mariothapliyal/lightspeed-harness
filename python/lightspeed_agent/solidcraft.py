@@ -26,6 +26,8 @@ CHECKER = {"cadquery": "2.7.0", "cadquery-ocp": "7.8.1.1.post1"}
 MAX_FILE_BYTES = 4 * 1024 * 1024
 MAX_SIZE_MM = 1000
 MIN_GAP_MM = 0.01
+MIN_SCREEN_THICKNESS_MM = 1
+MAX_SCREEN_DEPTH_TO_DIAMETER = 3
 LINEAR_TOL_MM = 0.00001
 VOLUME_TOL_MM3 = 0.001
 
@@ -53,9 +55,13 @@ class MachiningLimits:
         if not isinstance(value, dict) or value.keys() != cls.__annotations__.keys():
             raise EditRefused("provide all four staff-selected machining limits in a separate file")
         for key, number in value.items():
-            lower = MIN_GAP_MM if key.endswith("_mm") else 0
-            if type(number) not in (int, float) or not lower < number <= MAX_SIZE_MM:
-                raise EditRefused(f"{key} must be a finite number above {lower} and at most {MAX_SIZE_MM}")
+            if type(number) not in (int, float):
+                raise EditRefused(f"{key} must be a number")
+            if key.endswith("_mm"):
+                if not MIN_SCREEN_THICKNESS_MM <= number <= MAX_SIZE_MM:
+                    raise EditRefused(f"{key} must be between {MIN_SCREEN_THICKNESS_MM} and {MAX_SIZE_MM} mm")
+            elif not 0 < number <= MAX_SCREEN_DEPTH_TO_DIAMETER:
+                raise EditRefused(f"{key} must be positive and at most {MAX_SCREEN_DEPTH_TO_DIAMETER}")
         return cls(**value)
 
 
@@ -218,8 +224,10 @@ def reference(cq, before, edit: Edit, limits: MachiningLimits):
         base = zmax - depth
         old_void = rounded_prism(cq, x, y, zmax - edit.from_mm, width, length, radius, edit.from_mm)
         cutter = rounded_prism(cq, x, y, base, width, length, radius, depth)
-        envelope = rounded_prism(cq, x, y, base, width + 2 * wall, length + 2 * wall, radius + wall, depth)
-        floor = rounded_prism(cq, x, y, base - limits.min_floor_mm, width, length, radius, limits.min_floor_mm)
+        outer_profile = (width + 2 * wall, length + 2 * wall, radius + wall)
+        envelope = rounded_prism(cq, x, y, base, *outer_profile, depth)
+        # Carry the wall offset below the floor to protect its edge from diagonal voids.
+        floor = rounded_prism(cq, x, y, base - limits.min_floor_mm, *outer_profile, limits.min_floor_mm)
     if not close(before.intersect(old_void).Volume(), 0, VOLUME_TOL_MM3):
         raise EditRefused("the starting cut does not match the declared position and dimensions")
     if cutter.cut(old_void).cut(before).Solids():

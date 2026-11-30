@@ -65,6 +65,17 @@ class Contract(unittest.TestCase):
         with self.assertRaises(EditRefused):
             MachiningLimits.read({})
 
+    def test_staff_can_tighten_but_not_weaken_screening_limits(self):
+        self.assertEqual(MachiningLimits.read(LIMITS).min_wall_mm, 1)
+        tighter = LIMITS | {"min_wall_mm": 1.5, "min_floor_mm": 2,
+                            "max_hole_depth_to_diameter": 2, "max_pocket_depth_to_diameter": 2.5}
+        self.assertEqual(vars(MachiningLimits.read(tighter)), tighter)
+        for key, rejected in (("min_wall_mm", 0.011), ("min_floor_mm", 0.999),
+                              ("max_hole_depth_to_diameter", 1000),
+                              ("max_pocket_depth_to_diameter", 3.001)):
+            with self.subTest(key=key), self.assertRaisesRegex(EditRefused, key):
+                MachiningLimits.read(LIMITS | {key: rejected})
+
     def test_refuses_a_repeated_target_and_an_unpinned_executable(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -231,6 +242,31 @@ class RealEngine(HubCase):
         underside = cq.Solid.makeCylinder(1, 4.9, cq.Vector(0, 10, -5))
         with self.assertRaisesRegex(EditRefused, "minimum floor"):
             reference(cq, block.cut(top).cut(underside), Edit.read(POCKET), MachiningLimits.read(LIMITS))
+
+    def test_floor_edge_is_checked_against_diagonal_cross_holes(self):
+        cq = checker()
+        block = cq.Solid.makeBox(100, 60, 10, cq.Vector(-50, -30, -5))
+        before = block.cut(rounded_prism(cq, 0, 10, 2, 20, 14, 2, 3))
+        limits = MachiningLimits.read(LIMITS)
+        edit = Edit.read(POCKET | {"to_mm": 6})
+        expected, _, material = reference(cq, before, edit, limits)
+        # Edge of the finished floor is at y=17, z=-1. The bores are
+        # wholly beside and below that edge, but leave a thin diagonal web.
+        for radius, web in ((1.5, 0.69), (0.5, 0.28), (0.25, 0.15)):
+            with self.subTest(diameter=2 * radius):
+                offset = (radius + web) / math.sqrt(2)
+                bore = cq.Solid.makeCylinder(
+                    radius, 100, cq.Vector(-50, 17 + offset, -1 - offset), cq.Vector(1, 0, 0),
+                )
+                with self.assertRaisesRegex(EditRefused, "minimum floor"):
+                    reference(cq, before.cut(bore), edit, limits)
+                with self.assertRaisesRegex(EditRefused, "minimum floor"):
+                    material.require_candidate(expected.cut(bore))
+        outside = cq.Solid.makeCylinder(
+            1.5, 100, cq.Vector(-50, 19.5, -2.55), cq.Vector(1, 0, 0),
+        )
+        candidate, _, material = reference(cq, before.cut(outside), edit, limits)
+        material.require_candidate(candidate)
 
     def test_declared_radius_does_not_allow_sharp_profile(self):
         cq = checker()
