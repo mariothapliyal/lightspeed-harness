@@ -101,6 +101,13 @@ class Contract(unittest.TestCase):
         wrong = Fake(self.folder, reference=case.reference * 1.05)
         self.assertFalse(check(wrong.path, case, sha256=wrong.sha256)["passed"])
 
+    def test_a_zero_result_fails_the_case_and_still_reports(self):
+        zero = Fake(self.folder, reference=0.0)
+        result = check(zero.path, cantilever_tip(), sha256=zero.sha256)
+        self.assertIsNone(result["mesh_change"])
+        self.assertFalse(result["passed"])
+        json.dumps(result, allow_nan=False)
+
     def test_cli_refuses_an_unpinned_binary_with_json(self):
         fake = Fake(self.folder)
         printed = io.StringIO()

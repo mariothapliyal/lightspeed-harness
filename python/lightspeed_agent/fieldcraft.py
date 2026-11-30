@@ -302,8 +302,8 @@ def first_frequency(result) -> float:
     return numbers(first)[0]
 
 
-def relative_change(coarse: float, fine: float) -> float:
-    return abs(fine - coarse) / abs(fine) if fine else math.inf
+def relative_change(coarse: float, fine: float) -> float | None:
+    return abs(fine - coarse) / abs(fine) if fine else None
 
 
 def run_case(binary: Path, case: Case, refinement: int, *, sha256: str = FIELDCRAFT_SHA256,
@@ -321,13 +321,15 @@ def check(binary: Path, case: Case, *, sha256: str = FIELDCRAFT_SHA256, timeout_
     """Solve at two mesh densities. Pass only if the result converged and matches the closed form."""
     coarse = run_case(binary, case, COARSE, sha256=sha256, timeout_s=timeout_s)
     fine = run_case(binary, case, FINE, sha256=sha256, timeout_s=timeout_s)
+    if not (math.isfinite(coarse) and math.isfinite(fine)):
+        raise FieldCraftError(f"{case.name}: FieldCraft returned a non-finite {case.quantity}")
     change = relative_change(coarse, fine)
     error = abs(fine - case.reference) / abs(case.reference)
     return {"case": case.name, "quantity": case.quantity, "source": case.source,
             "reference": case.reference, "coarse": coarse, "fine": fine,
             "mesh_change": change, "max_mesh_change": MAX_CONVERGENCE_CHANGE,
             "relative_error": error, "tolerance": case.tolerance,
-            "passed": change <= MAX_CONVERGENCE_CHANGE and error <= case.tolerance}
+            "passed": change is not None and change <= MAX_CONVERGENCE_CHANGE and error <= case.tolerance}
 
 
 ORACLE = (cantilever_tip, wall_top, cantilever_frequency)
