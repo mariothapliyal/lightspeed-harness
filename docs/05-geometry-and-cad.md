@@ -44,7 +44,7 @@ Two styles, both supported through one command set:
 
 Either way, an edit produces a new revision plus a digest: bodies, volume, bounding box, face count and any failing features.
 
-The [opt-in SolidCraft prototype](../python/README.md#solidcraft-edit-prototype-opt-in) tests one native parameter edit against an independently checked STEP prediction. It produces a candidate for staff review, not a hub mutation or customer-facing edit command. It does not change the default geometry worker or establish general feature or tolerance preservation.
+The [opt-in SolidCraft prototype](../python/README.md#solidcraft-edit-prototype-opt-in) checks one native clearance-hole or radiused-pocket edit against a STEP prediction, then screens the edited feature against staff-supplied wall, floor and depth limits. It produces a candidate for staff review, not a hub mutation, customer-facing edit command or approval to generate toolpaths. It does not change the default geometry worker or establish general feature or tolerance preservation.
 
 ## Feature identity
 

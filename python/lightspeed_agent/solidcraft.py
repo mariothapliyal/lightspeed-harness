@@ -42,6 +42,24 @@ def unique_fields(pairs: list[tuple[str, object]]) -> dict:
 
 
 @dataclass(frozen=True)
+class MachiningLimits:
+    min_wall_mm: float
+    min_floor_mm: float
+    max_hole_depth_to_diameter: float
+    max_pocket_depth_to_diameter: float
+
+    @classmethod
+    def read(cls, value: object) -> MachiningLimits:
+        if not isinstance(value, dict) or value.keys() != cls.__annotations__.keys():
+            raise EditRefused("provide all four staff-selected machining limits in a separate file")
+        for key, number in value.items():
+            lower = MIN_GAP_MM if key.endswith("_mm") else 0
+            if type(number) not in (int, float) or not lower < number <= MAX_SIZE_MM:
+                raise EditRefused(f"{key} must be a finite number above {lower} and at most {MAX_SIZE_MM}")
+        return cls(**value)
+
+
+@dataclass(frozen=True)
 class Edit:
     kind: str
     parameter: str
@@ -51,13 +69,15 @@ class Edit:
     to_mm: float
     width_mm: float | None = None
     length_mm: float | None = None
+    corner_radius_mm: float | None = None
+    hole_intent: str | None = None
 
     @classmethod
     def read(cls, value: object) -> Edit:
         common = {"kind", "parameter", "x_mm", "y_mm", "from_mm", "to_mm"}
         fields = {
-            "through_hole_diameter": common,
-            "rectangular_pocket_depth": common | {"width_mm", "length_mm"},
+            "through_hole_diameter": common | {"hole_intent"},
+            "rectangular_pocket_depth": common | {"width_mm", "length_mm", "corner_radius_mm"},
         }
         if not isinstance(value, dict) or not isinstance(value.get("kind"), str):
             raise EditRefused("select one edit kind and give its exact dimensions in mm")
@@ -67,8 +87,14 @@ class Edit:
         parameter = value["parameter"]
         if not isinstance(parameter, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", parameter):
             raise EditRefused("name one SolidCraft parameter explicitly")
+        hole_intent = value.get("hole_intent")
+        if kind == "through_hole_diameter":
+            if hole_intent not in ("clearance", "thread", "fit"):
+                raise EditRefused("declare the hole intent as clearance, thread, or fit")
+            if hole_intent != "clearance":
+                raise EditRefused("threaded and fitted holes need separate requirement checks")
         numbers = {}
-        for key in fields[kind] - {"kind", "parameter"}:
+        for key in fields[kind] - {"kind", "parameter", "hole_intent"}:
             number = value[key]
             if type(number) not in (int, float) or not -MAX_SIZE_MM <= number <= MAX_SIZE_MM:
                 raise EditRefused(f"{key} must be a finite number within ±{MAX_SIZE_MM} mm")
@@ -78,7 +104,10 @@ class Edit:
         change = Decimal(str(numbers["to_mm"])) - Decimal(str(numbers["from_mm"]))
         if change < Decimal(str(MIN_GAP_MM)):
             raise EditRefused(f"this prototype only enlarges a cut by at least {MIN_GAP_MM} mm")
-        return cls(kind, parameter, **numbers)
+        if kind == "rectangular_pocket_depth":
+            if 2 * numbers["corner_radius_mm"] >= min(numbers["width_mm"], numbers["length_mm"]):
+                raise EditRefused("the pocket corner radius must be less than half its shorter side")
+        return cls(kind, parameter, hole_intent=hole_intent, **numbers)
 
 
 def file_digest(path: Path) -> str:
@@ -135,46 +164,75 @@ def bounds(solid) -> tuple[float, ...]:
     return b.xmin, b.ymin, b.zmin, b.xmax, b.ymax, b.zmax
 
 
-def reference(cq, before, edit: Edit):
+def rounded_prism(cq, x, y, z, width, length, radius, height):
+    return (cq.Workplane("XY", origin=(x, y, z)).rect(width, length).extrude(height)
+            .edges("|Z").fillet(radius).val())
+
+
+@dataclass(frozen=True)
+class MaterialCheck:
+    cut: object
+    walls: object
+    floor: object | None
+    depth_mm: float
+    diameter_mm: float
+    depth_to_diameter: float
+
+    def require_material(self, solid) -> None:
+        # A missing solid in the required envelope is not rounding noise
+        # that can be waived by the overall volume tolerance.
+        if self.walls.cut(solid).Solids():
+            raise EditRefused("the edit meets another opening or violates the minimum wall thickness")
+        if self.floor is not None and self.floor.cut(solid).Solids():
+            raise EditRefused("the edit violates the minimum floor thickness")
+
+    def require_candidate(self, solid) -> None:
+        if self.cut.intersect(solid).Solids():
+            raise EditRefused("the candidate leaves material inside the declared cut")
+        self.require_material(solid)
+
+
+def reference(cq, before, edit: Edit, limits: MachiningLimits):
     xmin, ymin, zmin, xmax, ymax, zmax = bounds(before)
     if not all(MIN_GAP_MM <= size <= MAX_SIZE_MM for size in (xmax - xmin, ymax - ymin, zmax - zmin)):
         raise EditRefused("part dimensions are outside the prototype's range")
 
     x, y = edit.x_mm, edit.y_mm
-    gap = MIN_GAP_MM
+    wall = limits.min_wall_mm
+    floor = None
     if edit.kind == "through_hole_diameter":
         old_radius, radius = edit.from_mm / 2, edit.to_mm / 2
-        old_void = cq.Solid.makeCylinder(old_radius, zmax - zmin, cq.Vector(x, y, zmin))
-        envelope = cq.Solid.makeCylinder(radius + gap, zmax - zmin, cq.Vector(x, y, zmin))
-        cutter = cq.Solid.makeCylinder(radius, zmax - zmin, cq.Vector(x, y, zmin))
-        half_x = half_y = radius + gap
+        depth = zmax - zmin
+        diameter = edit.to_mm
+        if depth - limits.max_hole_depth_to_diameter * diameter > LINEAR_TOL_MM:
+            raise EditRefused("the hole exceeds the maximum depth-to-diameter ratio")
+        origin = cq.Vector(x, y, zmin)
+        old_void = cq.Solid.makeCylinder(old_radius, depth, origin)
+        envelope = cq.Solid.makeCylinder(radius + wall, depth, origin)
+        cutter = cq.Solid.makeCylinder(radius, depth, origin)
     else:
-        width, length = edit.width_mm, edit.length_mm
-        half_x, half_y = width / 2 + gap, length / 2 + gap
-        if zmax - edit.to_mm - gap <= zmin:
-            raise EditRefused("the requested pocket would not leave a floor")
-        old_void = cq.Solid.makeBox(width, length, edit.from_mm,
-                                    cq.Vector(x - width / 2, y - length / 2, zmax - edit.from_mm))
-        cutter = cq.Solid.makeBox(width, length, edit.to_mm,
-                                  cq.Vector(x - width / 2, y - length / 2, zmax - edit.to_mm))
-        envelope = cq.Solid.makeBox(2 * half_x, 2 * half_y, edit.to_mm + gap,
-                                    cq.Vector(x - half_x, y - half_y, zmax - edit.to_mm - gap))
-    if not (xmin < x - half_x and x + half_x < xmax and ymin < y - half_y and y + half_y < ymax):
-        raise EditRefused("the target is not inside the stock outline")
+        width, length, radius = edit.width_mm, edit.length_mm, edit.corner_radius_mm
+        depth, diameter = edit.to_mm, 2 * radius
+        if depth - limits.max_pocket_depth_to_diameter * diameter > LINEAR_TOL_MM:
+            raise EditRefused("the pocket exceeds the maximum depth-to-corner-diameter ratio")
+        base = zmax - depth
+        old_void = rounded_prism(cq, x, y, zmax - edit.from_mm, width, length, radius, edit.from_mm)
+        cutter = rounded_prism(cq, x, y, base, width, length, radius, depth)
+        envelope = rounded_prism(cq, x, y, base, width + 2 * wall, length + 2 * wall, radius + wall, depth)
+        floor = rounded_prism(cq, x, y, base - limits.min_floor_mm, width, length, radius, limits.min_floor_mm)
     if not close(before.intersect(old_void).Volume(), 0, VOLUME_TOL_MM3):
         raise EditRefused("the starting cut does not match the declared position and dimensions")
-    surrounding = envelope.cut(old_void)
-    # Isolation is a topology check, not a volume measurement: even a tiny
-    # connected opening can merge the cut with a neighboring feature.
-    if surrounding.cut(before).Solids():
+    if cutter.cut(old_void).cut(before).Solids():
         raise EditRefused("the target is ambiguous or the edit meets another opening")
+    material = MaterialCheck(cutter, envelope.cut(cutter), floor, depth, diameter, depth / diameter)
+    material.require_material(before)
     expected = before.cut(cutter)
     if len(expected.Solids()) != 1 or not expected.isValid():
         raise EditRefused("the independent prediction is not one valid solid")
     removed = before.Volume() - expected.Volume()
     if not math.isfinite(removed) or removed <= VOLUME_TOL_MM3:
         raise EditRefused("the expected edit removes too little material to verify")
-    return expected, removed
+    return expected, removed, material
 
 
 def same_solid(actual, expected, reason: str) -> tuple[float, float]:
@@ -216,13 +274,18 @@ def publish(work: Path, output: Path) -> None:
         raise
 
 
-def propose(binary: Path, design: Path, baseline: Path, request: Path, output: Path, tenant: str) -> dict:
+def propose(
+    binary: Path, design: Path, baseline: Path, request: Path, output: Path, tenant: str, limits_path: Path
+) -> dict:
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", tenant):
         raise EditRefused("give a tenant label for the local receipt")
     if design.suffix != ".sc" or os.path.lexists(output):
         raise EditRefused("use a native .sc input and a new output directory")
     payload = json.loads(read_input(request), object_pairs_hook=unique_fields)
     edit = Edit.read(payload)
+    limits_bytes = read_input(limits_path)
+    limits_payload = json.loads(limits_bytes, object_pairs_hook=unique_fields)
+    limits = MachiningLimits.read(limits_payload)
     source = read_input(design)
     baseline_bytes = read_input(baseline)
     binary = binary.resolve(strict=True)
@@ -238,7 +301,7 @@ def propose(binary: Path, design: Path, baseline: Path, request: Path, output: P
             before = read_solid(cq, work / "baseline.step")
             base_extra, base_missing = same_solid(read_solid(cq, work / "before.step"), before,
                                                  "the native design does not match the baseline STEP")
-            expected, removed = reference(cq, before, edit)
+            expected, removed, material = reference(cq, before, edit, limits)
         except (ValueError, RuntimeError) as error:
             raise EditRefused("the independent checker could not establish the starting geometry") from error
         run_engine(binary, work, "--in", "source.sc", "--save", "candidate.sc",
@@ -248,6 +311,7 @@ def propose(binary: Path, design: Path, baseline: Path, request: Path, output: P
         try:
             actual = read_solid(cq, work / "candidate.step")
             extra, missing = same_solid(actual, expected, "the candidate does not match the requested edit")
+            material.require_candidate(actual)
         except (ValueError, RuntimeError) as error:
             raise EditRefused("the independent checker could not verify the candidate") from error
         report = {
@@ -258,6 +322,15 @@ def propose(binary: Path, design: Path, baseline: Path, request: Path, output: P
             "baseline_sha256": {"source.sc": hashlib.sha256(source).hexdigest(),
                                 "baseline.step": hashlib.sha256(baseline_bytes).hexdigest()},
             "edit": payload,
+            "machining_screen": {
+                "scope": "edited feature only; not approval to generate or run toolpaths",
+                "limits": limits_payload,
+                "limits_sha256": hashlib.sha256(limits_bytes).hexdigest(),
+                "depth_mm": material.depth_mm,
+                "diameter_mm": material.diameter_mm,
+                "diameter_basis": "through-hole diameter" if edit.hole_intent else "pocket corner diameter",
+                "depth_to_diameter": material.depth_to_diameter,
+            },
             "check": {"method": "CadQuery/OCCT solid difference", "removed_mm3": removed,
                       "baseline_extra_mm3": base_extra, "baseline_missing_mm3": base_missing,
                       "extra_mm3": extra, "missing_mm3": missing, "bounds_mm": bounds(actual),
@@ -274,13 +347,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--solidcraft", type=Path, required=True, help="official Linux x86_64 CLI binary")
     parser.add_argument("--tenant", required=True, help="label for the local receipt; not authentication")
+    parser.add_argument("--limits", type=Path, required=True, help="staff-selected machining limits JSON")
     parser.add_argument("design", type=Path)
     parser.add_argument("baseline", type=Path, help="approved matching STEP geometry")
     parser.add_argument("request", type=Path)
     parser.add_argument("output", type=Path)
     args = parser.parse_args(argv)
     try:
-        report = propose(args.solidcraft, args.design, args.baseline, args.request, args.output, args.tenant)
+        report = propose(args.solidcraft, args.design, args.baseline, args.request, args.output, args.tenant, args.limits)
     except (EditRefused, ValueError, OSError) as error:
         print(json.dumps({"status": "refused", "reason": str(error)}))
         return 1
