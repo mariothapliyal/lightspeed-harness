@@ -811,13 +811,93 @@ struct Flat {
     normal: Vec3,
     /// Signed distance of the plane from the origin along `normal`.
     offset: f64,
-    /// Every loop point, for the bounding rectangle in a shared frame.
-    points: Vec<Vec3>,
+    /// Each loop as a polygon, arcs walked in short chords.
+    loops: Vec<Vec<Vec3>>,
 }
 
+/// Chords per full turn when an arc is walked as a polygon.
+const ARC_CHORDS: f64 = 64.0;
+
+fn polygon(steps: &[Step]) -> Vec<Vec3> {
+    let mut points = Vec::new();
+    for step in steps {
+        points.push(step.from);
+        if let Curve::Circle { frame, radius } = &step.curve {
+            let start = frame.angle(step.from);
+            let swept = sweep(frame, step.from, step.to, step.with_curve);
+            let sense = if step.with_curve { 1.0 } else { -1.0 };
+            let chords = (ARC_CHORDS * swept / TAU).ceil().max(1.0) as usize;
+            for k in 1..chords {
+                let angle = start + sense * swept * k as f64 / chords as f64;
+                points.push(frame.at(angle, *radius));
+            }
+        }
+    }
+    points
+}
+
+/// Samples the overlap on a grid. When at least half of it is on both faces,
+/// returns the sample on both nearest the middle of the overlap.
+fn material_site(
+    a: &Flat,
+    b: &Flat,
+    u: Vec3,
+    v: Vec3,
+    low: [f64; 2],
+    high: [f64; 2],
+) -> Option<[f64; 2]> {
+    const GRID: usize = 9;
+    let middle = [0.5 * (low[0] + high[0]), 0.5 * (low[1] + high[1])];
+    let mut on_both = 0;
+    let mut site: Option<([f64; 2], f64)> = None;
+    for i in 0..GRID {
+        for j in 0..GRID {
+            let point = [
+                low[0] + (i as f64 + 0.5) / GRID as f64 * (high[0] - low[0]),
+                low[1] + (j as f64 + 0.5) / GRID as f64 * (high[1] - low[1]),
+            ];
+            if !contains(&a.loops, u, v, point) || !contains(&b.loops, u, v, point) {
+                continue;
+            }
+            on_both += 1;
+            let away = (point[0] - middle[0]).hypot(point[1] - middle[1]);
+            if site.is_none_or(|(_, best)| away < best) {
+                site = Some((point, away));
+            }
+        }
+    }
+    (2 * on_both >= GRID * GRID)
+        .then_some(site)
+        .flatten()
+        .map(|(point, _)| point)
+}
+
+/// Even-odd test of a point against every loop of a face, in the plane (u, v).
+fn contains(loops: &[Vec<Vec3>], u: Vec3, v: Vec3, point: [f64; 2]) -> bool {
+    let mut inside = false;
+    for ring in loops {
+        for (index, a) in ring.iter().enumerate() {
+            let b = ring[(index + 1) % ring.len()];
+            let (ax, ay) = (dot(*a, u), dot(*a, v));
+            let (bx, by) = (dot(b, u), dot(b, v));
+            if (ay > point[1]) != (by > point[1])
+                && point[0] < ax + (point[1] - ay) * (bx - ax) / (by - ay)
+            {
+                inside = !inside;
+            }
+        }
+    }
+    inside
+}
+
+/// Thickness, overlap low and high corners, and a point on both faces, in (u, v).
+type Pairing = (f64, [f64; 2], [f64; 2], [f64; 2]);
+
 /// Pairs each flat face with the nearest opposed flat face behind it in the
-/// same solid that it overlaps; a pair at most a third as thick as the
-/// smaller extent of its overlap is a thin section.
+/// same solid that it overlaps, where at least half of the overlap lies on
+/// both faces rather than in cut-outs; a pair at most a third as thick as the
+/// smaller extent of its overlap is a thin section. Equally near faces go to
+/// the widest overlap.
 fn thin_sections(model: &Model) -> Vec<ThinSection> {
     let mut flats = Vec::new();
     for (solid, faces) in model.solids.iter().enumerate() {
@@ -826,15 +906,20 @@ fn thin_sections(model: &Model) -> Vec<ThinSection> {
                 continue;
             };
             let normal = scale(frame.axis, if face.same_sense { 1.0 } else { -1.0 });
-            let points: Vec<Vec3> = face.loops.iter().flatten().map(|step| step.from).collect();
-            if points.is_empty() {
+            let loops: Vec<Vec<Vec3>> = face
+                .loops
+                .iter()
+                .map(|steps| polygon(steps))
+                .filter(|ring| !ring.is_empty())
+                .collect();
+            if loops.is_empty() {
                 continue;
             }
             flats.push(Flat {
                 solid,
                 normal,
                 offset: dot(frame.origin, normal),
-                points,
+                loops,
             });
         }
     }
@@ -848,7 +933,7 @@ fn thin_sections(model: &Model) -> Vec<ThinSection> {
             continue;
         };
         let (u, v) = in_plane_axes(a.normal);
-        let mut nearest: Option<(f64, [f64; 2], [f64; 2])> = None;
+        let mut nearest: Option<Pairing> = None;
         for b in &flats {
             if b.solid != a.solid || dot(a.normal, b.normal) > -1.0 + 1e-9 {
                 continue;
@@ -859,15 +944,24 @@ fn thin_sections(model: &Model) -> Vec<ThinSection> {
             if thickness <= 1e-9 * size {
                 continue;
             }
-            let Some((low, high)) = overlap(rectangle(&a.points, u, v), rectangle(&b.points, u, v))
+            let Some((low, high)) = overlap(rectangle(&a.loops, u, v), rectangle(&b.loops, u, v))
             else {
                 continue;
             };
-            if nearest.is_none_or(|(t, _, _)| thickness < t) {
-                nearest = Some((thickness, low, high));
+            let Some(site) = material_site(a, b, u, v, low, high) else {
+                continue;
+            };
+            let width = (high[0] - low[0]).min(high[1] - low[1]);
+            let better = nearest.is_none_or(|(t, l, h, _)| {
+                let tie = 1e-9 * size;
+                thickness < t - tie
+                    || (thickness <= t + tie && width > (h[0] - l[0]).min(h[1] - l[1]))
+            });
+            if better {
+                nearest = Some((thickness, low, high, site));
             }
         }
-        let Some((thickness, low, high)) = nearest else {
+        let Some((thickness, low, high, site)) = nearest else {
             continue;
         };
         let (du, dv) = (high[0] - low[0], high[1] - low[1]);
@@ -878,10 +972,7 @@ fn thin_sections(model: &Model) -> Vec<ThinSection> {
         let mid_plane = a.offset - 0.5 * thickness;
         let centre = add(
             scale(a.normal, mid_plane),
-            add(
-                scale(u, 0.5 * (low[0] + high[0])),
-                scale(v, 0.5 * (low[1] + high[1])),
-            ),
+            add(scale(u, site[0]), scale(v, site[1])),
         );
         let name = match kind {
             SectionKind::Wall => "wall",
@@ -924,10 +1015,10 @@ fn in_plane_axes(normal: Vec3) -> (Vec3, Vec3) {
     (u, cross(n, u))
 }
 
-fn rectangle(points: &[Vec3], u: Vec3, v: Vec3) -> ([f64; 2], [f64; 2]) {
+fn rectangle(loops: &[Vec<Vec3>], u: Vec3, v: Vec3) -> ([f64; 2], [f64; 2]) {
     let mut low = [f64::INFINITY; 2];
     let mut high = [f64::NEG_INFINITY; 2];
-    for &p in points {
+    for &p in loops.iter().flatten() {
         for (axis, direction) in [u, v].into_iter().enumerate() {
             let x = dot(p, direction);
             low[axis] = low[axis].min(x);
@@ -1000,4 +1091,141 @@ pub fn polylines(model: &Model) -> Vec<Vec<Vec3>> {
         }
     }
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    fn frame(origin: Vec3, axis: Vec3) -> Frame {
+        let (x, y) = in_plane_axes(axis);
+        Frame { origin, axis, x, y }
+    }
+
+    /// A flat face with its outward normal along `normal`, bounded by straight edges.
+    fn flat(corners: &[Vec3], normal: Vec3) -> Face {
+        let steps = (0..corners.len())
+            .map(|i| Step {
+                edge: 0,
+                from: corners[i],
+                to: corners[(i + 1) % corners.len()],
+                curve: Curve::Line {
+                    direction: [1.0, 0.0, 0.0],
+                },
+                with_curve: true,
+                forward: true,
+            })
+            .collect();
+        Face {
+            surface: Surface::Plane {
+                frame: frame(corners[0], normal),
+            },
+            same_sense: true,
+            loops: vec![steps],
+        }
+    }
+
+    fn rect(x0: f64, x1: f64, y0: f64, y1: f64, z: f64, up: bool) -> Face {
+        let n = if up { 1.0 } else { -1.0 };
+        flat(
+            &[[x0, y0, z], [x1, y0, z], [x1, y1, z], [x0, y1, z]],
+            [0.0, 0.0, n],
+        )
+    }
+
+    fn sections(faces: Vec<Face>) -> Vec<ThinSection> {
+        thin_sections(&Model {
+            unit: LengthUnit::Millimetre,
+            solids: vec![faces],
+        })
+    }
+
+    #[test]
+    fn a_round_plate_bounded_by_one_circular_edge_is_a_floor() {
+        let cap = |z: f64, up: bool| {
+            let axis = [0.0, 0.0, if up { 1.0 } else { -1.0 }];
+            let circle = frame([0.0, 0.0, z], axis);
+            let start = circle.at(0.0, 15.0);
+            Face {
+                surface: Surface::Plane { frame: circle },
+                same_sense: true,
+                loops: vec![vec![Step {
+                    edge: 0,
+                    from: start,
+                    to: start,
+                    curve: Curve::Circle {
+                        frame: circle,
+                        radius: 15.0,
+                    },
+                    with_curve: true,
+                    forward: true,
+                }]],
+            }
+        };
+        let found = sections(vec![cap(2.0, true), cap(0.0, false)]);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].kind, SectionKind::Floor);
+        assert!((found[0].thickness_mm - 2.0).abs() < 1e-12);
+        for span in found[0].span_mm {
+            assert!((span - 30.0).abs() < 0.01, "{found:?}");
+        }
+    }
+
+    #[test]
+    fn a_floor_beside_an_open_slot_is_centred_on_material() {
+        // A 2 mm U-shaped plate: 60 x 60 with a 20 mm slot from x = 20 to 40 up to y = 50.
+        let u = |z: f64, up: bool| {
+            let mut corners = vec![
+                [0.0, 0.0, z],
+                [20.0, 0.0, z],
+                [20.0, 50.0, z],
+                [40.0, 50.0, z],
+                [40.0, 0.0, z],
+                [60.0, 0.0, z],
+                [60.0, 60.0, z],
+                [0.0, 60.0, z],
+            ];
+            if !up {
+                corners.reverse();
+            }
+            flat(&corners, [0.0, 0.0, if up { 1.0 } else { -1.0 }])
+        };
+        let found = sections(vec![u(2.0, true), u(0.0, false)]);
+        assert_eq!(found.len(), 1, "{found:?}");
+        let [x, y, z] = found[0].centre_mm;
+        assert!(!(20.0..=40.0).contains(&x) || y > 50.0, "{found:?}");
+        assert_eq!(z, 1.0);
+        // Mostly slot: no floor.
+        let slot = |z: f64, up: bool| {
+            let mut corners = vec![
+                [0.0, 0.0, z],
+                [5.0, 0.0, z],
+                [5.0, 55.0, z],
+                [55.0, 55.0, z],
+                [55.0, 0.0, z],
+                [60.0, 0.0, z],
+                [60.0, 60.0, z],
+                [0.0, 60.0, z],
+            ];
+            if !up {
+                corners.reverse();
+            }
+            flat(&corners, [0.0, 0.0, if up { 1.0 } else { -1.0 }])
+        };
+        assert!(sections(vec![slot(2.0, true), slot(0.0, false)]).is_empty());
+    }
+
+    #[test]
+    fn equally_near_faces_pair_with_the_widest_overlap_whatever_their_order() {
+        let narrow = rect(0.0, 5.0, 0.0, 100.0, 0.0, false);
+        let wide = rect(5.0, 100.0, 0.0, 100.0, 0.0, false);
+        let top = rect(0.0, 100.0, 0.0, 100.0, 2.0, true);
+        let one = sections(vec![top.clone(), narrow.clone(), wide.clone()]);
+        let other = sections(vec![top, wide, narrow]);
+        assert_eq!(one, other);
+        assert_eq!(one.len(), 1, "{one:?}");
+        assert_eq!(one[0].span_mm, [100.0, 95.0]);
+    }
 }

@@ -69,7 +69,7 @@ Agents need to say "this hole" and have it mean the same hole after an edit. OCC
 DFM checks compare a revision with **declared** machine profiles and tool libraries, and return findings with locations:
 
 - Features no declared tool can reach (deep pockets, internal sharp corners, undercuts).
-- Walls and floors thinner than a material limit. The STEP reader reports them as thin sections: material between two opposed parallel flat faces, vertical (a wall) or horizontal (a floor), at most a third as thick as the smaller extent of the faces' overlap. The overlap is measured on each face's bounding rectangle, so cut-outs and inclined faces are not covered yet. [FieldCraft](18-fieldcraft.md) checks how far each one moves under the cut.
+- Walls and floors thinner than a material limit. The STEP reader reports them as thin sections: material between two opposed parallel flat faces, vertical (a wall) or horizontal (a floor), at most a third as thick as the smaller extent of the faces' overlap. The extents are those of the overlap of the faces' bounding rectangles, at least half of which must lie on both faces (not in holes or slots); the reported centre is a point on both. Inclined faces are not covered yet. [FieldCraft](18-fieldcraft.md) checks how far each one moves under the cut.
 - Tolerances tighter than a machine profile's demonstrated capability.
 - Number of setups and whether a fourth or fifth axis is needed.
 - Threads, holes and radii that do not match standard tooling.
