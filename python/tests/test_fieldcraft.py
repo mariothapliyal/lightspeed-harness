@@ -362,6 +362,13 @@ class DfmCheck(unittest.TestCase):
         face, side = loaded_face(faces, wall, size)
         self.assertEqual((face["face"], side), ("F1:face:3", 1))
 
+    def test_a_face_in_another_coplanar_faces_cutout_is_the_one_pushed(self):
+        def face(name, low, high):
+            return {"face": name, "normal": [0.0, 0.0, 1.0], "offset": 8.0, "low": low, "high": high}
+        faces = [face("F1:face:0", [0, 0, 8], [60, 25, 8]), face("F1:face:1", [20, 5, 8], [30, 15, 8])]
+        island = {**L_SECTIONS[0], "centre_mm": [25.0, 10.0, 4.0]}
+        self.assertEqual(loaded_face(faces, island, 60.0)[0]["face"], "F1:face:1")
+
     def test_a_section_that_moves_with_the_mesh_is_not_converged(self):
         report = self.run_check(k=0.5, p=1)
         self.assertEqual([finding["converged"] for finding in report["findings"]], [False, False])

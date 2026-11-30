@@ -771,18 +771,22 @@ def flat_faces(body: Any) -> tuple[list[dict], float]:
 
 
 def loaded_face(faces: list[dict], section: dict, size: float) -> tuple[dict, int] | None:
-    """The flat face on either side of a section that covers its centre, and which side it is on."""
+    """The flat face on either side of a section that covers its centre, and which side it is on.
+
+    Of coplanar faces whose corners surround the centre, the smallest is taken: a face standing in another's
+    cutout lies inside the other's box.
+    """
     length = math.hypot(*section["normal"])
     normal = [c / length for c in section["normal"]]
     tol = 1e-6 * size
     for side in (1, -1):
         point = [c + side * section["thickness_mm"] / 2 * n for c, n in zip(section["centre_mm"], normal)]
-        for face in faces:
-            parallel = sum(a * b for a, b in zip(face["normal"], normal))
-            if (abs(parallel) >= 1 - 1e-6
+        covering = [face for face in faces
+                    if abs(sum(a * b for a, b in zip(face["normal"], normal))) >= 1 - 1e-6
                     and abs(sum(n * c for n, c in zip(face["normal"], point)) - face["offset"]) <= tol
-                    and all(face["low"][a] - tol <= point[a] <= face["high"][a] + tol for a in range(3))):
-                return face, side
+                    and all(face["low"][a] - tol <= point[a] <= face["high"][a] + tol for a in range(3))]
+        if covering:
+            return min(covering, key=lambda face: sum(h - l for h, l in zip(face["high"], face["low"]))), side
     return None
 
 
