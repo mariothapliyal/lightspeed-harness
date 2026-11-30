@@ -1,10 +1,12 @@
 ---
 title: "Lightspeed engineering harness"
 status: Current
-last_updated_utc: "2026-11-29"
+last_updated_utc: "2026-11-30"
 ---
 
 # Design documentation
+
+Want to run the harness? Start with [Getting started](getting-started.md).
 
 These documents plan the engineering-agent harness for Lightspeed OS: the software that lets AI agents design, check, quote, plan and release machined parts, for our own R&D and for customers' agents.
 
