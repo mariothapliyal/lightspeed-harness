@@ -117,13 +117,13 @@ Example `edit.json` (coordinates and dimensions in mm, in the STEP coordinate sy
 
 For `rectangular_pocket_depth`, `from_mm` and `to_mm` are depths; also supply `width_mm` along X, `length_mm` along Y, and `corner_radius_mm` (the same positive radius on all four corners). Both edits require an explicit parameter name and the cut's center and starting dimensions. The prototype never searches for a nearby fit. For holes, staff must confirm the intent; `thread`, `fit`, and missing intent are refused because the prototype cannot check those requirements.
 
-Pass a separate limits file chosen by staff for the material, tool and setup. These values are only examples, not defaults or machining recommendations:
+Pass a separate limits file chosen by staff for the material, tool and setup. The prototype requires wall and floor minima of 1–1000 mm and positive depth ratios no greater than 3. Staff may tighten these screening bounds (thicker minimums, smaller ratios); they are not defaults, validated machining limits, or a substitute for qualifying a setup. Example:
 
 ```json
 {"min_wall_mm":1,"min_floor_mm":1,"max_hole_depth_to_diameter":3,"max_pocket_depth_to_diameter":3}
 ```
 
-The screening rule requires continuous material for the declared wall around the edited feature and for the declared floor beneath a pocket, including where adjacent cuts or underside voids eat into those envelopes. The hole ratio uses the new bore diameter and full stock height. The pocket ratio uses the new depth divided by twice the corner radius, the largest possible cutter diameter at the corners; passing this check does not prove a real tool fits or reaches.
+The screening rule requires continuous material for the declared wall around the edited feature and for the declared floor beneath a pocket. The floor check uses the widened wall outline, so it also refuses voids beside and below the pocket edge if they enter that volume. The hole ratio uses the new bore diameter and full stock height. The pocket ratio uses the new depth divided by twice the corner radius, the largest possible cutter diameter at the corners; passing this check does not prove a real tool fits or reaches.
 
 CadQuery/OCCT compares the source export with the supplied baseline STEP, predicts the edit from the baseline, and rejects geometry outside the prediction by comparing material in both directions. It checks the wall and floor envelopes on the exported candidate as well. A refusal does not publish a candidate. A successful run creates a new directory with `candidate.sc`, `candidate.step`, and `check.json` (input and output hashes, versions, measured differences, and the local screening limits and result). It does not write to the hub.
 
