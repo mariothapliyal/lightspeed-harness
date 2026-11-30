@@ -15,6 +15,8 @@ const SLENDER: f64 = 3.0;
 const ALWAYS_THIN_MM: f64 = 1.0;
 /// Grid lines per axis; finer outlines are sampled on a uniform grid instead.
 const MAX_LINES: usize = 129;
+/// Fewest cells across the faces of one direction, so slanted edges are sampled.
+const MIN_CELLS: usize = 32;
 /// Rectangles taken from one connected piece of material.
 const MAX_PIECES: usize = 16;
 /// Thicknesses joined into one piece differ by at most this factor: a shallow
@@ -112,7 +114,7 @@ fn bounds(loops: &[Vec<Vec3>], u: Vec3, v: Vec3) -> ([f64; 2], [f64; 2]) {
     (low, high)
 }
 
-/// Grid lines along one axis: every outline corner, or a uniform grid when there are too many.
+/// Grid lines along one axis: every outline corner, at least [`MIN_CELLS`] across.
 fn lines(flats: &[Flat], axis: Vec3, tol: f64) -> Vec<f64> {
     let mut values: Vec<f64> = flats
         .iter()
@@ -121,14 +123,51 @@ fn lines(flats: &[Flat], axis: Vec3, tol: f64) -> Vec<f64> {
         .collect();
     values.sort_by(f64::total_cmp);
     values.dedup_by(|a, b| (*a - *b).abs() <= tol);
-    if values.len() > MAX_LINES {
-        let (first, last) = (values[0], values[values.len() - 1]);
-        let steps = (MAX_LINES - 1) as f64;
-        values = (0..MAX_LINES)
-            .map(|k| first + (last - first) * k as f64 / steps)
-            .collect();
+    spread(values)
+}
+
+/// Thins sorted lines to at most [`MAX_LINES`], keeping isolated ones (the
+/// edges of a narrow lip) and dropping crowded ones (an arc's chords), then
+/// splits wide gaps so a slanted edge never meets a cell only at its centre.
+pub(super) fn spread(values: Vec<f64>) -> Vec<f64> {
+    let (Some(&first), Some(&last)) = (values.first(), values.last()) else {
+        return values;
+    };
+    let span = last - first;
+    let mut kept = values;
+    if kept.len() > MAX_LINES {
+        let gap = span / (MAX_LINES - 1) as f64;
+        let mut thinned: Vec<f64> = Vec::with_capacity(MAX_LINES);
+        for x in kept {
+            if thinned.last().is_none_or(|&k| x - k >= gap) {
+                thinned.push(x);
+            }
+        }
+        if thinned.last() != Some(&last) {
+            if thinned.len() > 1 {
+                thinned.pop();
+            }
+            thinned.push(last);
+        }
+        kept = thinned;
     }
-    values
+    let step = span / MIN_CELLS as f64;
+    let parts = |w: &[f64]| ((w[1] - w[0]) / step).ceil().max(1.0) as usize;
+    if step > 0.0 && kept.windows(2).map(parts).sum::<usize>() < MAX_LINES {
+        let mut fine = vec![first];
+        for w in kept.windows(2) {
+            let n = parts(w);
+            fine.extend((1..=n).map(|k| {
+                if k == n {
+                    w[1]
+                } else {
+                    w[0] + (w[1] - w[0]) * k as f64 / n as f64
+                }
+            }));
+        }
+        kept = fine;
+    }
+    kept
 }
 
 struct Grid {

@@ -1138,6 +1138,30 @@ mod tests {
     }
 
     #[test]
+    fn a_triangular_plate_is_sampled_inside_its_slanted_edge() {
+        let tri = |z: f64, up: bool| {
+            let mut corners = vec![[0.0, 0.0, z], [10.0, 0.0, z], [0.0, 10.0, z]];
+            if !up {
+                corners.reverse();
+            }
+            flat(&corners, [0.0, 0.0, if up { 1.0 } else { -1.0 }])
+        };
+        let found = sections(vec![tri(1.0, true), tri(0.0, false)]);
+        assert!(!found.is_empty(), "{found:?}");
+        assert!(found.iter().all(|s| s.thickness_mm == 1.0));
+    }
+
+    #[test]
+    fn crowded_grid_lines_are_thinned_but_isolated_ones_kept() {
+        let mut values: Vec<f64> = (0..300).map(|k| k as f64 / 30.0).collect();
+        values.extend([295.0, 300.0]);
+        let lines = sections::spread(values);
+        assert!(lines.len() <= 129, "{}", lines.len());
+        assert!(lines.contains(&295.0) && lines.contains(&300.0));
+        assert!(lines.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
     fn a_fin_is_measured_from_the_edge_it_stands_on() {
         // 2 mm thick, 5 mm wide, 40 mm tall, on a 40 mm thick base below z = 0.
         let fin = slab_x(0.0, 2.0, (0.0, 5.0), (0.0, 40.0));
