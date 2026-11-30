@@ -165,6 +165,9 @@ class Worker:
         if missing:
             raise FieldCraftError(f"FieldCraft {FIELDCRAFT_VERSION} lacks {', '.join(missing)}")
 
+    def alive(self) -> bool:
+        return self._process.poll() is None
+
     def execute(self, command: str, params: dict):
         return self.tool("execute", {"command": command, "params": params})
 
@@ -850,6 +853,8 @@ def dfm_session(binary: Path, step: Path, sections: list[dict], material: Materi
             try:
                 worker.execute("solve.static", {"step": f"Cut{index}", "max_dofs": MAX_DOFS})
             except FieldCraftError as error:
+                if not worker.alive():
+                    raise
                 skipped[section["id"]] = f"FieldCraft did not solve it: {error}"
                 continue
             probe = worker.execute("solve.probe", {"step": f"Cut{index}", "set": f"cut{index}"})

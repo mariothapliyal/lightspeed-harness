@@ -62,6 +62,8 @@ FAKE = textwrap.dedent('''\
             time.sleep(60)
         elif MODE == "fail":
             reply(message["id"], "no such set", error=True)
+        elif MODE == "hang_solve" and arguments["command"] == "solve.static":
+            time.sleep(60)
         elif MODE == "too_big" and arguments["command"] == "solve.static":
             reply(message["id"], "the factorization needs more than max_factor_entries", error=True)
         else:
@@ -387,6 +389,12 @@ class DfmCheck(unittest.TestCase):
     def test_a_section_that_moves_with_the_mesh_is_not_converged(self):
         report = self.run_check(k=0.5, p=1)
         self.assertEqual([finding["converged"] for finding in report["findings"]], [False])
+
+    def test_a_solve_that_times_out_stops_the_check_instead_of_reusing_the_dead_engine(self):
+        engine = Fake(self.folder, mode="hang_solve", commands=DFM_COMMANDS)
+        with self.assertRaisesRegex(FieldCraftError, "did not answer"):
+            dfm(engine.path, self.step, {"thin_sections": L_SECTIONS}, ALUMINIUM, 100.0, sha256=engine.sha256,
+                timeout_s=0.5, known_answers=lambda: PASSED)
 
     def test_a_section_with_no_flat_face_on_either_side_is_skipped(self):
         floating = {**L_SECTIONS[1], "id": "wall-x", "centre_mm": [30.0, 12.5, 29.0]}
