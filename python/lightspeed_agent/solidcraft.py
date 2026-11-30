@@ -162,7 +162,9 @@ def reference(cq, before, edit: Edit):
     if not close(before.intersect(old_void).Volume(), 0, VOLUME_TOL_MM3):
         raise EditRefused("the starting cut does not match the declared position and dimensions")
     surrounding = envelope.cut(old_void)
-    if not close(surrounding.cut(before).Volume(), 0, VOLUME_TOL_MM3):
+    # Isolation is a topology check, not a volume measurement: even a tiny
+    # connected opening can merge the cut with a neighboring feature.
+    if surrounding.cut(before).Solids():
         raise EditRefused("the target is ambiguous or the edit meets another opening")
     expected = before.cut(cutter)
     if len(expected.Solids()) != 1 or not expected.isValid():

@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from lightspeed_agent import Hub
-from lightspeed_agent.solidcraft import Edit, EditRefused, file_digest, main, run_engine
+from lightspeed_agent.solidcraft import Edit, EditRefused, checker, file_digest, main, reference, run_engine
 
 from .support import HubCase
 
@@ -168,3 +168,12 @@ class RealEngine(HubCase):
         self.assertEqual(code, 1, result)
         self.assertIn("does not match the baseline", result["reason"])
         self.assertFalse(out.exists())
+
+    def test_rejects_neighbor_intersection_below_the_volume_tolerance(self):
+        cq = checker()
+        first = cq.Solid.makeCylinder(4, 0.1, cq.Vector(0, 0, 0))
+        second = cq.Solid.makeCylinder(4, 0.1, cq.Vector(15, 0, 0))
+        plate = cq.Solid.makeBox(50, 50, 0.1, cq.Vector(-25, -25, 0)).cut(first).cut(second)
+        hole = Edit.read(HOLE | {"x_mm": 0, "y_mm": 0, "to_mm": 22.0004})
+        with self.assertRaisesRegex(EditRefused, "another opening"):
+            reference(cq, plate, hole)
