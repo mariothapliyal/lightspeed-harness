@@ -40,7 +40,7 @@ struct OverviewPage: View {
     }
 
     private var subtitle: String {
-        "\(Date().formatted(date: .complete, time: .omitted)) · Workspace \(store.tenant)"
+        "\(Date().formatted(date: .complete, time: .omitted)) · \(store.state.parts.count) parts in \(store.tenant)"
     }
 
     private var kpis: some View {
@@ -108,8 +108,6 @@ private struct WelcomeHero: View {
             ZStack {
                 RoundedRectangle(cornerRadius: Metric.radius, style: .continuous).fill(Palette.card)
                 BlueprintGrid().clipShape(RoundedRectangle(cornerRadius: Metric.radius, style: .continuous))
-                RadialGradient(colors: [accent.opacity(0.12), .clear], center: .trailing, startRadius: 0, endRadius: 520)
-                    .clipShape(RoundedRectangle(cornerRadius: Metric.radius, style: .continuous))
             }
         )
         .overlay(RoundedRectangle(cornerRadius: Metric.radius, style: .continuous).strokeBorder(Palette.hairline))

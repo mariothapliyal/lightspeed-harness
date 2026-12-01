@@ -4,18 +4,19 @@ import SwiftUI
 @main
 struct LightspeedHarnessApp: App {
     @StateObject private var store = WorkspaceStore()
-    @AppStorage(SettingsKey.accent) private var accent = Accent.lime.rawValue
-    @AppStorage(SettingsKey.appearance) private var appearance = Appearance.dark.rawValue
+    @AppStorage(SettingsKey.theme) private var themeRaw = InterfaceTheme.studio.rawValue
+    @AppStorage(SettingsKey.appearance) private var appearanceRaw = Appearance.system.rawValue
 
     var body: some Scene {
+        let spec = activate()
         Window("Lightspeed Harness", id: "main") {
             RootView()
+                .id("\(spec.theme.rawValue)-\(appearanceRaw)")
                 .environmentObject(store)
-                .environment(\.accent, currentAccent.color)
-                .tint(currentAccent.color)
-                .preferredColorScheme(currentAppearance.colorScheme)
-                .onAppear { NSApp.appearance = currentAppearance.nsAppearance }
-                .onChange(of: appearance) { _ in NSApp.appearance = currentAppearance.nsAppearance }
+                .environment(\.accent, spec.accent)
+                .tint(spec.accent)
+                .preferredColorScheme(spec.colorScheme)
+                .onAppear { NSApp.appearance = spec.nsAppearance }
         }
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1440, height: 900)
@@ -23,15 +24,23 @@ struct LightspeedHarnessApp: App {
 
         Settings {
             SettingsView()
+                .id("\(spec.theme.rawValue)-\(appearanceRaw)")
                 .environmentObject(store)
-                .environment(\.accent, currentAccent.color)
-                .tint(currentAccent.color)
-                .preferredColorScheme(currentAppearance.colorScheme)
+                .environment(\.accent, spec.accent)
+                .tint(spec.accent)
+                .preferredColorScheme(spec.colorScheme)
         }
     }
 
-    private var currentAccent: Accent { Accent(rawValue: accent) ?? .lime }
-    private var currentAppearance: Appearance { Appearance(rawValue: appearance) ?? .dark }
+    /// Resolves the chosen theme and makes it the one views draw with.
+    private func activate() -> ThemeSpec {
+        let theme = InterfaceTheme(rawValue: themeRaw) ?? .studio
+        let appearance = Appearance(rawValue: appearanceRaw) ?? .system
+        let spec = ThemeSpec.make(theme, appearance: appearance)
+        ThemeSpec.current = spec
+        NSApp?.appearance = spec.nsAppearance
+        return spec
+    }
 }
 
 struct HarnessCommands: Commands {
@@ -60,6 +69,15 @@ struct HarnessCommands: Commands {
             Button("Research") { store.route = .research }.keyboardShortcut("5")
             Button("Activity") { store.route = .activity }.keyboardShortcut("6")
             Divider()
+            Menu("Interface") {
+                ForEach(Array(InterfaceTheme.allCases.enumerated()), id: \.element) { index, theme in
+                    Button(theme.isPrimary ? "\(theme.title) (default)" : theme.title) {
+                        UserDefaults.standard.set(theme.rawValue, forKey: SettingsKey.theme)
+                    }
+                    .keyboardShortcut(KeyEquivalent(Character(String(index + 1))), modifiers: [.command, .option])
+                }
+            }
+            Divider()
         }
     }
 
@@ -73,29 +91,78 @@ struct HarnessCommands: Commands {
 
 struct RootView: View {
     @EnvironmentObject private var store: WorkspaceStore
+    private let spec = ThemeSpec.current
 
     var body: some View {
-        HStack(spacing: 0) {
-            Sidebar()
-                .frame(width: Metric.sidebarWidth)
-            Rectangle().fill(Palette.hairline).frame(width: 1)
-            VStack(spacing: 0) {
-                TopBar()
-                Rectangle().fill(Palette.hairline).frame(height: 1)
-                ZStack(alignment: .bottom) {
-                    page
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    BannerHost()
-                }
-            }
-            .background(Palette.canvas)
+        VStack(spacing: 0) {
+            shell
+            if spec.statusBar { StatusBar() }
         }
-        .background(Palette.canvas)
+        .background(background)
         .ignoresSafeArea()
         .frame(minWidth: 1080, minHeight: 680)
         .task { await store.start() }
         .sheet(item: $store.importRequest) { request in
             ImportSheet(request: request).environmentObject(store)
+        }
+    }
+
+    @ViewBuilder private var shell: some View {
+        switch spec.nav {
+        case .sidebar, .bracket:
+            HStack(spacing: 0) {
+                Sidebar().frame(width: Metric.sidebarWidth)
+                Rectangle().fill(Palette.hairline).frame(width: 1)
+                content(topBar: true)
+            }
+        case .glass:
+            HStack(spacing: 0) {
+                Sidebar().frame(width: Metric.sidebarWidth)
+                    .padding(.leading, 12).padding(.vertical, 12)
+                content(topBar: true)
+            }
+        case .rail:
+            HStack(spacing: 0) {
+                IconRail()
+                Rectangle().fill(Palette.hairline).frame(width: 1)
+                content(topBar: true)
+            }
+        case .topTabs:
+            VStack(spacing: 0) {
+                TopTabsBar()
+                content(topBar: false)
+            }
+        case .ribbon:
+            VStack(spacing: 0) {
+                RibbonBar()
+                HStack(spacing: 0) {
+                    ModelTree().frame(width: 264)
+                    Rectangle().fill(Palette.hairline).frame(width: 1)
+                    content(topBar: false)
+                }
+            }
+        }
+    }
+
+    private func content(topBar: Bool) -> some View {
+        VStack(spacing: 0) {
+            if topBar {
+                TopBar()
+                Rectangle().fill(spec.nav == .glass ? Color.clear : Palette.hairline).frame(height: 1)
+            }
+            ZStack(alignment: .bottom) {
+                page.frame(maxWidth: .infinity, maxHeight: .infinity)
+                BannerHost()
+            }
+        }
+    }
+
+    @ViewBuilder private var background: some View {
+        if spec.nav == .glass {
+            RadialGradient(colors: [Color(hex: 0x2C302B), Color(hex: 0x141614), Color(hex: 0x0E0F0E)],
+                           center: UnitPoint(x: 0.6, y: 0.35), startRadius: 0, endRadius: 1100)
+        } else {
+            Palette.canvas
         }
     }
 
@@ -146,10 +213,30 @@ struct Sidebar: View {
             Spacer(minLength: 0)
             footer
         }
-        .background(Palette.sidebar)
+        .background {
+            if ThemeSpec.current.cardStyle == .glass {
+                RoundedRectangle(cornerRadius: Metric.radius, style: .continuous).fill(.ultraThinMaterial)
+                    .overlay(RoundedRectangle(cornerRadius: Metric.radius, style: .continuous).fill(Palette.card))
+                    .overlay(RoundedRectangle(cornerRadius: Metric.radius, style: .continuous).strokeBorder(Palette.hairline))
+            } else {
+                Palette.sidebar
+            }
+        }
     }
 
-    private var brand: some View {
+    @ViewBuilder private var brand: some View {
+        if ThemeSpec.current.nav == .bracket {
+            HStack {
+                Text("[WORKSPACE]").font(Typeface.mono(15)).foregroundStyle(Palette.text)
+                Spacer()
+                Image(systemName: "chevron.left.2").font(.system(size: 12, weight: .bold)).foregroundStyle(Palette.accent)
+            }
+        } else {
+            standardBrand
+        }
+    }
+
+    private var standardBrand: some View {
         HStack(spacing: 9) {
             ZStack {
                 RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Palette.inverse)
@@ -334,7 +421,7 @@ struct NavRow: View {
                     .font(.system(size: 12, weight: .medium))
                     .frame(width: 16)
                     .foregroundStyle(selected ? accent : Palette.secondary)
-                Text(title).font(Typeface.ui(12.5, selected ? .semibold : .regular))
+                Text(ThemeSpec.current.uppercaseTitles ? title.uppercased() : title).font(Typeface.ui(12.5, selected ? .semibold : .regular))
                     .foregroundStyle(selected ? Palette.text : Palette.secondary)
                 Spacer(minLength: 0)
                 if let badge {
@@ -401,41 +488,30 @@ private struct PartTreeRow: View {
 
 struct TopBar: View {
     @EnvironmentObject private var store: WorkspaceStore
+    private let spec = ThemeSpec.current
 
     var body: some View {
         HStack(spacing: 10) {
-            breadcrumb
+            if spec.nav == .bracket { watchPath } else { breadcrumb }
             Spacer(minLength: 12)
-            if let message = store.busy.values.sorted().first {
-                HStack(spacing: 7) {
-                    Spinner()
-                    Text(message).font(Typeface.mono(10.5)).foregroundStyle(Palette.secondary).lineLimit(1)
-                }
-                .transition(.opacity)
-            }
-            ledgerPill
+            BusyIndicator()
+            LedgerButton()
             Button { Task { await store.refresh(); await store.refreshQuoteStatuses() } } label: {
                 Image(systemName: "arrow.clockwise").font(.system(size: 11.5, weight: .medium)).frame(width: 18, height: 16)
             }
             .buttonStyle(GhostButtonStyle(compact: true))
             .help("Refresh (⇧⌘R)")
             .accessibilityLabel("Refresh")
-            Button { store.importRequest = ImportRequest() } label: {
-                Label("Import part", systemImage: "plus").labelStyle(.titleAndIcon)
-            }
-            .buttonStyle(PrimaryButtonStyle())
-            .keyboardShortcut("i", modifiers: [.command, .shift])
-            .help("Import a STEP or STL file (⌘O)")
+            if spec.nav == .bracket { alertsButton }
+            ImportButton()
         }
         .padding(.horizontal, 20)
         .frame(height: 52)
-        .background(Palette.canvas)
-        .animation(.easeOut(duration: 0.15), value: store.busy.isEmpty)
+        .background(spec.nav == .glass ? Color.clear : Palette.canvas)
     }
 
     private var breadcrumb: some View {
         HStack(spacing: 8) {
-            Image(systemName: "square.split.2x1").font(.system(size: 11)).foregroundStyle(Palette.tertiary)
             MonoLabel(store.tenant)
             MonoLabel("/")
             if case .part(let id) = store.route {
@@ -448,32 +524,33 @@ struct TopBar: View {
         }
     }
 
-    private var ledgerPill: some View {
-        Button { Task { await store.verify() } } label: {
-            HStack(spacing: 6) {
-                Circle().fill(ledgerColor).frame(width: 6, height: 6)
-                Text(ledgerText).font(Typeface.mono(10.5, .medium))
-                Text("· \(store.state.seq) EVT").font(Typeface.mono(10.5)).foregroundStyle(Palette.tertiary)
+    private var watchPath: some View {
+        HStack(spacing: 0) {
+            Text("Lightspeed Harness/\(store.route.title)/").foregroundStyle(Palette.secondary)
+            if case .part(let id) = store.route {
+                Text(store.state.part(id)?.name ?? id).foregroundStyle(Palette.text)
             }
-            .foregroundStyle(Palette.secondary)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(Capsule().fill(Palette.raised))
-            .overlay(Capsule().strokeBorder(Palette.hairline))
+        }
+        .font(Typeface.mono(12.5))
+    }
+
+    private var alertCount: Int {
+        let state = store.state
+        let failing = state.parts.compactMap { state.latestRevision(of: $0) }.flatMap { revision in
+            ["geometry.inspect", "requirements.check", "dfm.check"].compactMap { state.latestEvidence($0, for: revision.id) }
+        }.filter { !$0.passed }.count
+        return failing + state.questions.filter { $0.answer == nil }.count + state.requirements.filter { !$0.isConfirmed }.count
+    }
+
+    private var alertsButton: some View {
+        Button { store.route = .activity } label: {
+            Label("ALERTS · \(alertCount)", systemImage: "bell.fill").font(Typeface.mono(11.5, .semibold))
+                .padding(.horizontal, 12).padding(.vertical, 7)
+                .foregroundStyle(Palette.onAccent)
+                .background(Rectangle().fill(Palette.accent))
         }
         .buttonStyle(.plain)
-        .help("Rebuild the state from the log and re-check every stored file")
-        .accessibilityLabel("Verify ledger")
-    }
-
-    private var ledgerText: String {
-        guard let result = store.verifyResult else { return "VERIFY LEDGER" }
-        return result.ok ? "LEDGER VERIFIED" : "LEDGER FAILED"
-    }
-
-    private var ledgerColor: Color {
-        guard let result = store.verifyResult else { return Palette.tertiary }
-        return result.ok ? Palette.positive : Palette.critical
+        .accessibilityLabel("\(alertCount) alerts")
     }
 }
 

@@ -33,7 +33,7 @@ enum SettingsKey {
     static let tenant = "tenant"
     static let actor = "actor"
     static let shop = "shopTenant"
-    static let accent = "accent"
+    static let theme = "interfaceTheme"
     static let appearance = "appearance"
     static let confirmDeclarations = "confirmDeclarations"
 }
@@ -570,7 +570,7 @@ enum PartStatus {
     var tone: Tone {
         switch self {
         case .draft: .neutral
-        case .inspected: .accent
+        case .inspected: .neutral
         case .attention: .warning
         case .quoted: .positive
         }

@@ -61,7 +61,8 @@ struct PartPage: View {
         return ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 PartHeader(part: part, revision: revision, inspection: inspection)
-                StepBar(step: $step, states: stepStates(part: part, revision: revision))
+                StepBar(step: $step, states: stepStates(part: part, revision: revision),
+                        subtitles: stepSubtitles(part: part, revision: revision))
                 HStack(alignment: .top, spacing: Metric.gutter) {
                     VStack(alignment: .leading, spacing: Metric.gutter) {
                         DrawingViewport(
@@ -124,6 +125,25 @@ struct PartPage: View {
             .inspect: evidenceState("geometry.inspect", busyKey: "inspect:\(revision.id)"),
             .requirements: evidenceState("requirements.check", busyKey: "requirements-check:\(revision.id)"),
             .manufacture: evidenceState("dfm.check", busyKey: "dfm:\(revision.id)"),
+            .quote: quote
+        ]
+    }
+
+    private func stepSubtitles(part: PartRecord, revision: RevisionRecord) -> [PartStep: String] {
+        let state = store.state
+        func line(_ check: String, pass: String, fail: String) -> String {
+            guard let evidence = state.latestEvidence(check, for: revision.id) else { return "Not run" }
+            return "\(evidence.passed ? pass : fail) · \(Format.short(evidence.id))"
+        }
+        var quote = "Not requested"
+        if let latest = state.quotes.first(where: { $0.revision == revision.id }) {
+            let status = store.quoteStatus[latest.id] ?? "checking"
+            quote = "\(status.capitalized) · \(Format.short(latest.id))"
+        }
+        return [
+            .inspect: line("geometry.inspect", pass: "Passed", fail: "Did not pass"),
+            .requirements: line("requirements.check", pass: "Met", fail: "Not met"),
+            .manufacture: line("dfm.check", pass: "Capable", fail: "Blocked"),
             .quote: quote
         ]
     }
@@ -239,62 +259,136 @@ private struct PartHeader: View {
 private struct StepBar: View {
     @Binding var step: PartStep
     let states: [PartStep: StepState]
-    @Environment(\.accent) private var accent
+    let subtitles: [PartStep: String]
+    private let spec = ThemeSpec.current
 
     var body: some View {
+        switch spec.steps {
+        case .rail: rail
+        case .strip: strip
+        case .pipeline: pipeline
+        case .tabs: tabs
+        }
+    }
+
+    // Studio: a progress rule with evidence beneath each step.
+    private var rail: some View {
+        HStack(alignment: .top, spacing: 0) {
+            ForEach(PartStep.allCases) { item in
+                let selected = item == step
+                Button { step = item } label: {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Rectangle().fill(selected ? Palette.accent : (states[item] == .passed ? Palette.text : Palette.hairlineStrong))
+                            .frame(height: 2)
+                        HStack(spacing: 8) {
+                            icon(item, selected: selected)
+                            Text(item.title).font(Typeface.ui(13, .semibold))
+                                .foregroundStyle(selected ? Palette.accent : Palette.text)
+                        }
+                        .padding(.top, 8)
+                        Text(subtitles[item] ?? "").font(Typeface.mono(11)).foregroundStyle(Palette.secondary)
+                            .padding(.leading, 26)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Step \(item.rawValue + 1), \(item.title), \(subtitles[item] ?? "")")
+            }
+        }
+    }
+
+    // Drawing sheet: boxed segments like a sheet index.
+    private var strip: some View {
+        HStack(spacing: 0) {
+            ForEach(PartStep.allCases) { item in
+                let selected = item == step
+                Button { step = item } label: {
+                    HStack(spacing: 10) {
+                        Text(String(format: "%02d", item.rawValue + 1)).font(Typeface.mono(12, .semibold))
+                        Text(item.title).font(Typeface.ui(12.5))
+                        Spacer()
+                        Text((subtitles[item] ?? "").split(separator: "·").first.map { String($0).uppercased() } ?? "")
+                            .font(Typeface.mono(10.5))
+                    }
+                    .foregroundStyle(selected ? Palette.onPrimary : Palette.text)
+                    .padding(.horizontal, 14).padding(.vertical, 10)
+                    .background(selected ? Palette.primary : Palette.card)
+                    .overlay(alignment: .trailing) { Rectangle().fill(Palette.text).frame(width: 1) }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .overlay(Rectangle().strokeBorder(Palette.text, lineWidth: 1))
+    }
+
+    // Watch station: monospaced pipeline cells.
+    private var pipeline: some View {
+        HStack(spacing: 4) {
+            ForEach(PartStep.allCases) { item in
+                let selected = item == step
+                Button { step = item } label: {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("\(String(format: "%02d", item.rawValue + 1)) \(item.title.uppercased())").font(Typeface.mono(11.5, .medium))
+                        Text((subtitles[item] ?? "").uppercased()).font(Typeface.mono(10)).opacity(0.75)
+                    }
+                    .foregroundStyle(selected ? Palette.onAccent : Palette.text)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 10).padding(.vertical, 8)
+                    .background(selected ? Palette.accent : Palette.card)
+                    .overlay(Rectangle().strokeBorder(selected ? Palette.accent : Palette.hairlineStrong))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    // Other themes: pill tabs.
+    private var tabs: some View {
         HStack(spacing: 6) {
             ForEach(PartStep.allCases) { item in
-                stepButton(item)
-                if item != PartStep.allCases.last {
-                    Rectangle().fill(Palette.hairlineStrong).frame(width: 18, height: 1)
+                let selected = item == step
+                Button { step = item } label: {
+                    HStack(spacing: 8) {
+                        icon(item, selected: selected)
+                        Text(item.title).font(Typeface.ui(12.5, selected ? .semibold : .medium))
+                            .foregroundStyle(selected ? Palette.text : Palette.secondary)
+                    }
+                    .padding(.leading, 6).padding(.trailing, 12).padding(.vertical, 6)
+                    .background(RoundedRectangle(cornerRadius: Metric.smallRadius, style: .continuous).fill(selected ? Palette.raised : .clear))
+                    .overlay(RoundedRectangle(cornerRadius: Metric.smallRadius, style: .continuous).strokeBorder(selected ? Palette.hairlineStrong : .clear))
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Step \(item.rawValue + 1), \(item.title)")
             }
             Spacer()
         }
         .padding(5)
-        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Palette.card))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Palette.hairline))
+        .card(padding: 0)
     }
 
-    private func stepButton(_ item: PartStep) -> some View {
-        let selected = item == step
+    @ViewBuilder private func icon(_ item: PartStep, selected: Bool) -> some View {
         let state = states[item] ?? .pending
-        return Button { step = item } label: {
-            HStack(spacing: 8) {
-                ZStack {
-                    Circle().fill(selected ? accent : Palette.raised).frame(width: 20, height: 20)
-                    stateIcon(state, index: item.rawValue + 1, selected: selected)
-                }
-                Text(item.title)
-                    .font(Typeface.ui(12.5, selected ? .semibold : .medium))
-                    .foregroundStyle(selected ? Palette.text : Palette.secondary)
+        ZStack {
+            switch state {
+            case .passed:
+                Circle().fill(selected ? Palette.accent : Palette.inverse).frame(width: 18, height: 18)
+                Image(systemName: "checkmark").font(.system(size: 8.5, weight: .bold))
+                    .foregroundStyle(selected ? Palette.onAccent : Palette.onInverse)
+            case .failed:
+                Circle().fill(Palette.warning).frame(width: 18, height: 18)
+                Image(systemName: "exclamationmark").font(.system(size: 8.5, weight: .bold)).foregroundStyle(Palette.canvas)
+            case .running:
+                Spinner(size: 12)
+            case .pending:
+                Circle().strokeBorder(selected ? Palette.accent : Palette.hairlineStrong, lineWidth: 1.4).frame(width: 18, height: 18)
+                Text("\(item.rawValue + 1)").font(Typeface.mono(9.5, .bold)).foregroundStyle(selected ? Palette.accent : Palette.secondary)
             }
-            .padding(.leading, 6)
-            .padding(.trailing, 12)
-            .padding(.vertical, 6)
-            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(selected ? Palette.raised : .clear))
-            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(selected ? Palette.hairlineStrong : .clear))
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Step \(item.rawValue + 1), \(item.title)")
-    }
-
-    @ViewBuilder
-    private func stateIcon(_ state: StepState, index: Int, selected: Bool) -> some View {
-        let foreground = selected ? Color(light: .white, dark: NSColor(hex: 0x0A0B0C)) : Palette.secondary
-        switch state {
-        case .passed:
-            Image(systemName: "checkmark").font(.system(size: 9, weight: .bold))
-                .foregroundStyle(selected ? foreground : Palette.positive)
-        case .failed:
-            Image(systemName: "exclamationmark").font(.system(size: 9, weight: .bold))
-                .foregroundStyle(selected ? foreground : Palette.warning)
-        case .running:
-            Spinner(size: 10)
-        case .pending:
-            Text("\(index)").font(Typeface.mono(10, .bold)).foregroundStyle(foreground)
-        }
+        .frame(width: 18, height: 18)
     }
 }
 
@@ -310,6 +404,8 @@ private struct PartRail: View {
     var body: some View {
         VStack(spacing: Metric.gutter) {
             summary
+            QuoteSummaryCard(part: part, revision: revision)
+            MachineFitCard(revision: revision, inspection: inspection)
             alerts
             evidenceTrail
         }

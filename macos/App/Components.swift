@@ -53,13 +53,18 @@ struct CardBackground: ViewModifier {
     var fill: Color = Palette.card
 
     func body(content: Content) -> some View {
+        let spec = ThemeSpec.current
+        let shape = RoundedRectangle(cornerRadius: Metric.radius, style: .continuous)
         content
             .padding(padding)
-            .background(RoundedRectangle(cornerRadius: Metric.radius, style: .continuous).fill(fill))
-            .overlay(
-                RoundedRectangle(cornerRadius: Metric.radius, style: .continuous)
-                    .strokeBorder(Palette.hairline, lineWidth: 1)
-            )
+            .background {
+                if spec.cardStyle == .glass {
+                    ZStack { shape.fill(.ultraThinMaterial); shape.fill(fill) }
+                } else {
+                    shape.fill(fill)
+                }
+            }
+            .overlay(shape.strokeBorder(spec.cardBorder, lineWidth: 1))
     }
 }
 
@@ -95,7 +100,8 @@ struct Panel<Content: View, Accessory: View>: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .center, spacing: 8) {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(title).font(Typeface.headline).foregroundStyle(Palette.text)
+                    Text(ThemeSpec.current.uppercaseTitles ? title.uppercased() : title)
+                        .font(Typeface.headline).foregroundStyle(Palette.text)
                     if let subtitle {
                         Text(subtitle).font(Typeface.caption).foregroundStyle(Palette.secondary)
                     }
@@ -160,7 +166,7 @@ enum Tone: Equatable {
         case .positive: Palette.positive
         case .warning: Palette.warning
         case .critical: Palette.critical
-        case .accent: Accent.lime.color
+        case .accent: Palette.accent
         }
     }
 }
@@ -203,7 +209,7 @@ struct Meter: View {
                 ZStack(alignment: .leading) {
                     Capsule().fill(Palette.well)
                     Capsule()
-                        .fill(fraction > 1 ? Palette.critical : (fraction > 0.85 ? Palette.warning : accent))
+                        .fill(fraction > 1 ? Palette.critical : (fraction > 0.85 ? Palette.warning : Palette.text.opacity(0.85)))
                         .frame(width: max(3, proxy.size.width * min(fraction, 1)))
                 }
             }
@@ -222,8 +228,8 @@ struct PrimaryButtonStyle: ButtonStyle {
             .font(Typeface.ui(12.5, .semibold))
             .padding(.horizontal, 13)
             .padding(.vertical, 7)
-            .foregroundStyle(Palette.onInverse)
-            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Palette.inverse))
+            .foregroundStyle(Palette.onPrimary)
+            .background(RoundedRectangle(cornerRadius: min(8, Metric.smallRadius + 1), style: .continuous).fill(Palette.primary))
             .opacity(isEnabled ? (configuration.isPressed ? 0.8 : 1) : 0.35)
             .contentShape(Rectangle())
     }
@@ -238,8 +244,8 @@ struct AccentButtonStyle: ButtonStyle {
             .font(Typeface.ui(12.5, .semibold))
             .padding(.horizontal, 13)
             .padding(.vertical, 7)
-            .foregroundStyle(Color(light: .white, dark: NSColor(hex: 0x0A0B0C)))
-            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(accent))
+            .foregroundStyle(Palette.onPrimary)
+            .background(RoundedRectangle(cornerRadius: min(8, Metric.smallRadius + 1), style: .continuous).fill(Palette.primary))
             .opacity(isEnabled ? (configuration.isPressed ? 0.8 : 1) : 0.35)
             .contentShape(Rectangle())
     }
@@ -256,10 +262,11 @@ struct GhostButtonStyle: ButtonStyle {
             .padding(.vertical, compact ? 5 : 7)
             .foregroundStyle(Palette.text)
             .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(configuration.isPressed ? Palette.hairlineStrong : Palette.raised)
+                RoundedRectangle(cornerRadius: min(8, Metric.smallRadius + 1), style: .continuous)
+                    .fill(configuration.isPressed ? Palette.hairlineStrong : Palette.card)
             )
-            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Palette.hairline))
+            .overlay(RoundedRectangle(cornerRadius: min(8, Metric.smallRadius + 1), style: .continuous)
+                .strokeBorder(ThemeSpec.current.cardStyle == .outlined ? Palette.text : Palette.hairlineStrong))
             .opacity(isEnabled ? 1 : 0.4)
             .contentShape(Rectangle())
     }

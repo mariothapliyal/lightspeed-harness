@@ -76,38 +76,38 @@ struct Drawing: Sendable, Equatable {
     func lines(_ view: View) -> Lines { views[view.rawValue] }
 }
 
-/// A large, dark, blueprint-style viewport showing one view or all four.
+/// The part viewport. Its look follows the theme: a drafting sheet, a CAD
+/// viewport, a field view or a point cloud, all drawn from the harness render.
 struct DrawingViewport: View {
     let drawing: Drawing?
     let inspection: InspectionReport?
     var placeholder: String = "No drawing yet"
     var isWorking = false
     @Binding var selectedFeature: String?
-    @State private var view: ViewChoice = .iso
+    @State private var view: ViewChoice = .initial
     @State private var zoom: CGFloat = 1
     @State private var pan: CGSize = .zero
     @State private var dragStart: CGSize = .zero
     @State private var pinchStart: CGFloat = 1
-    @Environment(\.accent) private var accent
+    private let spec = ThemeSpec.current
 
     enum ViewChoice: Hashable {
         case single(Drawing.View)
+        case sheet
         case quad
 
-        static let iso = ViewChoice.single(.iso)
+        /// Drafting themes open on the multi-view sheet; others on the isometric view.
+        static var initial: ViewChoice { ThemeSpec.current.viewport == .drawing ? .sheet : .single(.iso) }
     }
 
     var body: some View {
         ZStack(alignment: .topLeading) {
-            Palette.well
-            BlueprintGrid()
-            RadialGradient(colors: [accent.opacity(0.10), .clear], center: .center, startRadius: 10, endRadius: 420)
-                .allowsHitTesting(false)
+            ViewportBackground()
             content
             controls
         }
         .clipShape(RoundedRectangle(cornerRadius: Metric.radius, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: Metric.radius, style: .continuous).strokeBorder(Palette.hairline))
+        .overlay(RoundedRectangle(cornerRadius: Metric.radius, style: .continuous).strokeBorder(spec.cardBorder))
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Part drawing")
     }
@@ -122,7 +122,7 @@ struct DrawingViewport: View {
             VStack(spacing: 10) {
                 if isWorking {
                     Spinner(size: 16)
-                    MonoLabel("Rendering the drawing…")
+                    MonoLabel("Drawing the part…")
                 } else {
                     Image(systemName: "cube.transparent").font(.system(size: 30, weight: .thin)).foregroundStyle(Palette.tertiary)
                     MonoLabel(placeholder)
@@ -135,10 +135,29 @@ struct DrawingViewport: View {
     @ViewBuilder private func canvasArea(_ drawing: Drawing) -> some View {
         switch view {
         case .single(let single):
-            DrawingCanvas(
-                lines: drawing.lines(single), view: single, inspection: inspection,
-                selectedFeature: selectedFeature, accent: accent, zoom: zoom, pan: pan, detailed: true
-            )
+            PartCanvas(lines: drawing.lines(single), view: single, inspection: inspection,
+                       selectedFeature: selectedFeature, zoom: zoom, pan: pan, detailed: true)
+        case .sheet:
+            GeometryReader { proxy in
+                let height = proxy.size.height
+                let column = CGSize(width: proxy.size.width * 0.58, height: height)
+                // Top and front share one scale so they align, as on a drawing.
+                let shared = min(
+                    PartCanvas.fitScale(drawing.lines(.top), in: CGSize(width: column.width, height: height * 0.64), inset: 54),
+                    PartCanvas.fitScale(drawing.lines(.front), in: CGSize(width: column.width, height: height * 0.36), inset: 54)
+                )
+                HStack(spacing: 0) {
+                    VStack(spacing: 0) {
+                        labelled(drawing, .top, scale: shared).frame(height: height * 0.64)
+                        labelled(drawing, .front, scale: shared).frame(height: height * 0.36)
+                    }
+                    .frame(width: column.width)
+                    labelled(drawing, .iso, scale: nil).frame(width: proxy.size.width * 0.42, height: height * 0.64)
+                        .frame(maxHeight: .infinity, alignment: .top)
+                }
+            }
+            .padding(.top, 44)
+            .padding(.bottom, 26)
         case .quad:
             VStack(spacing: 1) {
                 HStack(spacing: 1) { quadCell(drawing, .top); quadCell(drawing, .front) }
@@ -148,29 +167,38 @@ struct DrawingViewport: View {
         }
     }
 
+    private func labelled(_ drawing: Drawing, _ single: Drawing.View, scale: CGFloat?) -> some View {
+        ZStack(alignment: .topLeading) {
+            PartCanvas(lines: drawing.lines(single), view: single, inspection: inspection,
+                       selectedFeature: selectedFeature, zoom: zoom, pan: pan, detailed: true, fixedScale: scale, inset: 54)
+            MonoLabel("\(single.title) · \(single.axes)").padding(.leading, 18)
+        }
+    }
+
     private func quadCell(_ drawing: Drawing, _ single: Drawing.View) -> some View {
         ZStack(alignment: .bottomLeading) {
-            Palette.well.opacity(0.6)
-            DrawingCanvas(
-                lines: drawing.lines(single), view: single, inspection: inspection,
-                selectedFeature: selectedFeature, accent: accent, zoom: zoom, pan: pan, detailed: false
-            )
+            ViewportBackground()
+            PartCanvas(lines: drawing.lines(single), view: single, inspection: inspection,
+                       selectedFeature: selectedFeature, zoom: zoom, pan: pan, detailed: false)
             MonoLabel(single.title).padding(10)
         }
         .contentShape(Rectangle())
         .onTapGesture(count: 2) { view = .single(single) }
     }
 
+    private var options: [(ViewChoice, String)] {
+        var list: [(ViewChoice, String)] = []
+        if spec.viewport == .drawing { list.append((.sheet, "SHEET")) }
+        list += [(.single(.iso), "ISO"), (.single(.top), "TOP"), (.single(.front), "FRONT"), (.single(.right), "RIGHT"), (.quad, "4-UP")]
+        return list
+    }
+
     private var controls: some View {
         VStack {
             HStack(alignment: .top) {
-                Segmented(
-                    options: [(ViewChoice.single(.iso), "ISO"), (.single(.top), "TOP"), (.single(.front), "FRONT"),
-                              (.single(.right), "RIGHT"), (.quad, "4-UP")],
-                    selection: $view
-                )
-                .disabled(drawing == nil)
+                Segmented(options: options, selection: $view).disabled(drawing == nil)
                 Spacer()
+                if spec.viewport == .cad { ViewCube().padding(.trailing, 6) }
                 HStack(spacing: 4) {
                     IconButton(systemImage: "minus.magnifyingglass", label: "Zoom out") { zoom = max(0.4, zoom / 1.25) }
                     IconButton(systemImage: "plus.magnifyingglass", label: "Zoom in") { zoom = min(8, zoom * 1.25) }
@@ -219,50 +247,144 @@ struct DrawingViewport: View {
     }
 }
 
-/// Draws one view's lines with a soft glow, corner brackets, envelope
-/// dimensions and hole callouts.
-private struct DrawingCanvas: View {
+/// The surface behind the drawing for the active theme.
+struct ViewportBackground: View {
+    private let spec = ThemeSpec.current
+
+    var body: some View {
+        ZStack {
+            switch spec.viewport {
+            case .drawing:
+                spec.paper
+                DotGrid(step: 16, radius: 0.6, color: spec.grid)
+            case .cad:
+                LinearGradient(colors: [spec.viewportTop, spec.viewportBottom], startPoint: .top, endPoint: .bottom)
+            case .field:
+                RadialGradient(colors: [spec.viewportTop, spec.viewportBottom], center: .center, startRadius: 0, endRadius: 520)
+                DotGrid(step: 48, radius: 0, color: spec.grid, lines: true)
+            case .stipple:
+                spec.paper
+                DotGrid(step: 22, radius: 0.7, color: spec.grid)
+            }
+        }
+        .allowsHitTesting(false)
+    }
+}
+
+struct DotGrid: View {
+    let step: CGFloat
+    let radius: CGFloat
+    let color: Color
+    var lines = false
+
+    var body: some View {
+        Canvas { context, size in
+            var path = Path()
+            if lines {
+                var x: CGFloat = 0
+                while x <= size.width { path.move(to: CGPoint(x: x, y: 0)); path.addLine(to: CGPoint(x: x, y: size.height)); x += step }
+                var y: CGFloat = 0
+                while y <= size.height { path.move(to: CGPoint(x: 0, y: y)); path.addLine(to: CGPoint(x: size.width, y: y)); y += step }
+                context.stroke(path, with: .color(color), lineWidth: 0.5)
+                return
+            }
+            var x: CGFloat = 0
+            while x <= size.width {
+                var y: CGFloat = 0
+                while y <= size.height {
+                    path.addEllipse(in: CGRect(x: x - radius, y: y - radius, width: radius * 2, height: radius * 2))
+                    y += step
+                }
+                x += step
+            }
+            context.fill(path, with: .color(color))
+        }
+    }
+}
+
+/// Draws one view in the theme's style, with dimensions and feature marks.
+private struct PartCanvas: View {
     let lines: Drawing.Lines
     let view: Drawing.View
     let inspection: InspectionReport?
     let selectedFeature: String?
-    let accent: Color
     let zoom: CGFloat
     let pan: CGSize
     let detailed: Bool
+    var fixedScale: CGFloat?
+    var inset: CGFloat?
+    private let spec = ThemeSpec.current
+
+    static func fitScale(_ lines: Drawing.Lines, in size: CGSize, inset: CGFloat) -> CGFloat {
+        guard !lines.bounds.isNull else { return 1 }
+        return max(0.01, min((size.width - inset * 2) / max(lines.bounds.width, 1),
+                             (size.height - inset * 2) / max(lines.bounds.height, 1)))
+    }
 
     var body: some View {
         Canvas { context, size in
             guard !lines.bounds.isNull, lines.bounds.width + lines.bounds.height > 0 else { return }
             let transform = fit(in: size)
-            var path = Path()
-            for line in lines.polylines {
-                guard let first = line.first else { continue }
-                path.move(to: first.applying(transform))
-                for point in line.dropFirst() { path.addLine(to: point.applying(transform)) }
+            let path = linePath(transform)
+            switch spec.viewport {
+            case .drawing:
+                context.stroke(path, with: .color(spec.ink), lineWidth: detailed ? 1.25 : 1)
+            case .cad:
+                context.stroke(path, with: .color(Color.black.opacity(0.35)), lineWidth: 2.6)
+                context.stroke(path, with: .color(spec.ink), lineWidth: 1.1)
+            case .field:
+                context.stroke(path, with: .color(spec.ink.opacity(0.85)), lineWidth: 1.1)
+            case .stipple:
+                drawStipple(context: context, transform: transform)
+                context.stroke(path, with: .color(spec.ink.opacity(0.22)), lineWidth: 0.6)
             }
-            context.drawLayer { glow in
-                glow.addFilter(.blur(radius: detailed ? 5 : 3))
-                glow.stroke(path, with: .color(accent.opacity(0.55)), lineWidth: detailed ? 3 : 2)
-            }
-            context.stroke(path, with: .color(accent), lineWidth: detailed ? 1.15 : 0.9)
-
             let box = lines.bounds.applying(transform)
-            drawBrackets(context: context, rect: box.insetBy(dx: -14, dy: -14))
+            if spec.viewport != .drawing { drawBrackets(context: context, rect: box.insetBy(dx: -14, dy: -14)) }
             if detailed, let inspection, let axes = view.modelAxes {
                 drawDimensions(context: context, box: box, inspection: inspection, axes: axes)
-                drawCallouts(context: context, transform: transform, inspection: inspection, axes: axes)
+                drawFeatures(context: context, transform: transform, inspection: inspection, axes: axes)
             }
         }
     }
 
-    /// Fits the view's own bounds into the canvas, then applies zoom and pan.
+    private func linePath(_ transform: CGAffineTransform) -> Path {
+        var path = Path()
+        for line in lines.polylines {
+            guard let first = line.first else { continue }
+            path.move(to: first.applying(transform))
+            for point in line.dropFirst() { path.addLine(to: point.applying(transform)) }
+        }
+        return path
+    }
+
+    /// Samples dots along every edge, so the part reads as a point cloud.
+    private func drawStipple(context: GraphicsContext, transform: CGAffineTransform) {
+        var dots = Path()
+        var seed: UInt64 = 0x9E3779B97F4A7C15
+        func jitter() -> CGFloat {
+            seed = seed &* 6364136223846793005 &+ 1442695040888963407
+            return CGFloat(Int64(bitPattern: seed >> 11) % 1000) / 1000 * 1.6
+        }
+        for line in lines.polylines {
+            for (a, b) in zip(line, line.dropFirst()) {
+                let p = a.applying(transform), q = b.applying(transform)
+                let length = hypot(q.x - p.x, q.y - p.y)
+                let count = max(1, Int(length / 2.6))
+                for step in 0...count {
+                    let t = CGFloat(step) / CGFloat(count)
+                    let x = p.x + (q.x - p.x) * t + jitter() - 0.8
+                    let y = p.y + (q.y - p.y) * t + jitter() - 0.8
+                    dots.addEllipse(in: CGRect(x: x - 0.9, y: y - 0.9, width: 1.8, height: 1.8))
+                }
+            }
+        }
+        context.fill(dots, with: .color(spec.ink.opacity(0.85)))
+    }
+
     private func fit(in size: CGSize) -> CGAffineTransform {
-        let inset: CGFloat = detailed ? 90 : 28
         let bounds = lines.bounds
-        let width = max(bounds.width, 1)
-        let height = max(bounds.height, 1)
-        let scale = min((size.width - inset * 2) / width, (size.height - inset * 2) / height) * zoom
+        let margin = inset ?? (detailed ? min(86, size.width * 0.12) : 28)
+        let scale = (fixedScale ?? Self.fitScale(lines, in: size, inset: margin)) * zoom
         let tx = size.width / 2 - bounds.midX * scale + pan.width
         let ty = size.height / 2 - bounds.midY * scale + pan.height
         return CGAffineTransform(a: scale, b: 0, c: 0, d: scale, tx: tx, ty: ty)
@@ -280,7 +402,16 @@ private struct DrawingCanvas: View {
             path.addLine(to: corner)
             path.addLine(to: CGPoint(x: corner.x, y: corner.y + dy * length))
         }
-        context.stroke(path, with: .color(Palette.secondary.opacity(0.7)), lineWidth: 1)
+        context.stroke(path, with: .color(spec.dimension.opacity(0.7)), lineWidth: 1)
+    }
+
+    private func arrow(_ path: inout Path, at point: CGPoint, toward other: CGPoint) {
+        let angle = atan2(other.y - point.y, other.x - point.x)
+        let size: CGFloat = 7
+        path.move(to: point)
+        path.addLine(to: CGPoint(x: point.x + cos(angle + 0.28) * size, y: point.y + sin(angle + 0.28) * size))
+        path.addLine(to: CGPoint(x: point.x + cos(angle - 0.28) * size, y: point.y + sin(angle - 0.28) * size))
+        path.closeSubpath()
     }
 
     private func drawDimensions(
@@ -288,38 +419,35 @@ private struct DrawingCanvas: View {
     ) {
         let size = inspection.size
         guard size.count == 3 else { return }
-        let color = Palette.secondary
-        var path = Path()
-        let y = box.maxY + 40
-        path.move(to: CGPoint(x: box.minX, y: y))
-        path.addLine(to: CGPoint(x: box.maxX, y: y))
-        for x in [box.minX, box.maxX] {
-            path.move(to: CGPoint(x: x, y: y - 5))
-            path.addLine(to: CGPoint(x: x, y: y + 5))
-        }
-        let x = box.maxX + 40
-        path.move(to: CGPoint(x: x, y: box.minY))
-        path.addLine(to: CGPoint(x: x, y: box.maxY))
-        for yy in [box.minY, box.maxY] {
-            path.move(to: CGPoint(x: x - 5, y: yy))
-            path.addLine(to: CGPoint(x: x + 5, y: yy))
-        }
-        context.stroke(path, with: .color(color.opacity(0.6)), style: StrokeStyle(lineWidth: 0.8, dash: [3, 3]))
-        let axisNames = ["X", "Y", "Z"]
-        let width = Text("\(axisNames[axes.right]) \(Format.mm(size[axes.right])) mm")
-            .font(Typeface.mono(10.5, .medium)).foregroundColor(color)
-        context.draw(width, at: CGPoint(x: box.midX, y: y + 13))
-        let height = Text("\(axisNames[axes.up]) \(Format.mm(size[axes.up])) mm")
-            .font(Typeface.mono(10.5, .medium)).foregroundColor(color)
+        let color = spec.dimension
+        var lines = Path()
+        var heads = Path()
+        let y = box.maxY + 34
+        lines.move(to: CGPoint(x: box.minX, y: box.maxY + 6)); lines.addLine(to: CGPoint(x: box.minX, y: y + 6))
+        lines.move(to: CGPoint(x: box.maxX, y: box.maxY + 6)); lines.addLine(to: CGPoint(x: box.maxX, y: y + 6))
+        lines.move(to: CGPoint(x: box.minX, y: y)); lines.addLine(to: CGPoint(x: box.maxX, y: y))
+        arrow(&heads, at: CGPoint(x: box.minX, y: y), toward: CGPoint(x: box.maxX, y: y))
+        arrow(&heads, at: CGPoint(x: box.maxX, y: y), toward: CGPoint(x: box.minX, y: y))
+        let x = box.maxX + 34
+        lines.move(to: CGPoint(x: box.maxX + 6, y: box.minY)); lines.addLine(to: CGPoint(x: x + 6, y: box.minY))
+        lines.move(to: CGPoint(x: box.maxX + 6, y: box.maxY)); lines.addLine(to: CGPoint(x: x + 6, y: box.maxY))
+        lines.move(to: CGPoint(x: x, y: box.minY)); lines.addLine(to: CGPoint(x: x, y: box.maxY))
+        arrow(&heads, at: CGPoint(x: x, y: box.minY), toward: CGPoint(x: x, y: box.maxY))
+        arrow(&heads, at: CGPoint(x: x, y: box.maxY), toward: CGPoint(x: x, y: box.minY))
+        context.stroke(lines, with: .color(color.opacity(0.85)), lineWidth: 0.7)
+        context.fill(heads, with: .color(color))
+        let width = Text(Format.mm(size[axes.right])).font(Typeface.mono(11, .medium)).foregroundColor(color)
+        context.draw(width, at: CGPoint(x: box.midX, y: y - 9))
+        let height = Text(Format.mm(size[axes.up])).font(Typeface.mono(11, .medium)).foregroundColor(color)
         var rotated = context
-        rotated.translateBy(x: x + 13, y: box.midY)
+        rotated.translateBy(x: x + 11, y: box.midY)
         rotated.rotate(by: .degrees(-90))
         rotated.draw(height, at: .zero)
     }
 
-    /// Circles holes whose axis runs along the view direction. The positions are
-    /// mapped from the inspected bounding box, so they are for display only.
-    private func drawCallouts(
+    /// Marks holes whose axis runs along the view direction. Positions are
+    /// mapped from the inspected bounding box and are for display only.
+    private func drawFeatures(
         context: GraphicsContext, transform: CGAffineTransform, inspection: InspectionReport,
         axes: (right: Int, up: Int, normal: Int)
     ) {
@@ -335,83 +463,114 @@ private struct DrawingCanvas: View {
         } else {
             return
         }
-        for feature in inspection.features where feature.axisOrigin.count == 3 && feature.axisDirection.count == 3 {
-            guard abs(abs(feature.axisDirection[axes.normal]) - 1) < 1e-6 else { continue }
+        var stacked: [String: Int] = [:]
+        for (index, feature) in inspection.features.enumerated()
+        where feature.axisOrigin.count == 3 && feature.axisDirection.count == 3 {
+            let selected = feature.id == selectedFeature
+            let along = abs(abs(feature.axisDirection[axes.normal]) - 1) < 1e-6
             let local = CGPoint(
                 x: bounds.minX + CGFloat(feature.axisOrigin[axes.right] - inspection.bboxMin[axes.right]) * fit,
                 y: bounds.minY + CGFloat(inspection.bboxMax[axes.up] - feature.axisOrigin[axes.up]) * fit
             )
             let centre = local.applying(transform)
             let radius = CGFloat(feature.diameter / 2) * fit * transform.a
-            let selected = feature.id == selectedFeature
-            let ring = Path(ellipseIn: CGRect(x: centre.x - radius - 5, y: centre.y - radius - 5,
-                                              width: (radius + 5) * 2, height: (radius + 5) * 2))
-            context.stroke(ring, with: .color(accent.opacity(selected ? 1 : 0.6)),
-                           style: StrokeStyle(lineWidth: selected ? 1.6 : 1, dash: selected ? [] : [4, 3]))
+            let mark = selected ? spec.accent : spec.dimension
+            if along {
+                var centreLines = Path()
+                centreLines.move(to: CGPoint(x: centre.x - radius - 12, y: centre.y))
+                centreLines.addLine(to: CGPoint(x: centre.x + radius + 12, y: centre.y))
+                centreLines.move(to: CGPoint(x: centre.x, y: centre.y - radius - 12))
+                centreLines.addLine(to: CGPoint(x: centre.x, y: centre.y + radius + 12))
+                context.stroke(centreLines, with: .color(spec.dimension.opacity(0.8)),
+                               style: StrokeStyle(lineWidth: 0.6, dash: [12, 3, 2, 3]))
+                if selected {
+                    let ring = Path(ellipseIn: CGRect(x: centre.x - radius, y: centre.y - radius, width: radius * 2, height: radius * 2))
+                    context.stroke(ring, with: .color(spec.accent), lineWidth: 1.8)
+                }
+                if spec.viewport == .stipple && selected {
+                    drawReticle(context: context, centre: centre, radius: radius)
+                }
+            }
+            guard along else { continue }
+            // Coaxial features share a centre in this view; stack their balloons.
+            let key = "\(Int(centre.x.rounded()))x\(Int(centre.y.rounded()))"
+            let stack = stacked[key, default: 0]
+            stacked[key] = stack + 1
+            let anchor = CGPoint(x: centre.x + radius * 0.72, y: centre.y - radius * 0.72)
+            let bubble = CGPoint(x: centre.x + radius + 30, y: centre.y - radius - 30 - CGFloat(stack) * 28)
             var leader = Path()
-            let elbow = CGPoint(x: centre.x + radius + 18, y: centre.y - radius - 18)
-            leader.move(to: CGPoint(x: centre.x + (radius + 5) * 0.707, y: centre.y - (radius + 5) * 0.707))
-            leader.addLine(to: elbow)
-            leader.addLine(to: CGPoint(x: elbow.x + 14, y: elbow.y))
-            context.stroke(leader, with: .color(accent.opacity(0.8)), lineWidth: 0.9)
-            let depth = feature.through == true ? "THRU" : feature.length.map { "↧\(Format.mm($0))" } ?? ""
-            let label = Text("⌀\(Format.mm(feature.diameter)) \(depth)")
-                .font(Typeface.mono(10.5, .semibold)).foregroundColor(accent)
-            context.draw(label, at: CGPoint(x: elbow.x + 18, y: elbow.y), anchor: .leading)
+            leader.move(to: anchor)
+            leader.addLine(to: bubble)
+            context.stroke(leader, with: .color(mark), lineWidth: 0.8)
+            if spec.viewport == .drawing {
+                let circle = Path(ellipseIn: CGRect(x: bubble.x - 11, y: bubble.y - 11, width: 22, height: 22))
+                context.fill(circle, with: .color(selected ? spec.accent : spec.paper))
+                context.stroke(circle, with: .color(mark), lineWidth: 1.2)
+                context.draw(Text("\(index + 1)").font(Typeface.mono(10.5, .semibold))
+                    .foregroundColor(selected ? spec.onAccent : spec.ink), at: bubble)
+                context.draw(Text("⌀\(Format.mm(feature.diameter)) \(feature.through == true ? "THRU" : "")")
+                    .font(Typeface.mono(10.5)).foregroundColor(spec.dimension),
+                             at: CGPoint(x: bubble.x + 16, y: bubble.y), anchor: .leading)
+            } else {
+                let label = Text("⌀\(Format.mm(feature.diameter)) \(feature.through == true ? "THRU" : "")")
+                    .font(Typeface.mono(10.5, .semibold)).foregroundColor(mark)
+                context.draw(label, at: CGPoint(x: bubble.x + 4, y: bubble.y), anchor: .leading)
+            }
         }
+    }
+
+    private func drawReticle(context: GraphicsContext, centre: CGPoint, radius: CGFloat) {
+        let side = radius + 26
+        let rect = CGRect(x: centre.x - side, y: centre.y - side, width: side * 2, height: side * 2)
+        var path = Path()
+        let arm: CGFloat = 14
+        for (corner, dx, dy) in [(CGPoint(x: rect.minX, y: rect.minY), 1.0, 1.0), (CGPoint(x: rect.maxX, y: rect.minY), -1.0, 1.0),
+                                 (CGPoint(x: rect.minX, y: rect.maxY), 1.0, -1.0), (CGPoint(x: rect.maxX, y: rect.maxY), -1.0, -1.0)] {
+            path.move(to: CGPoint(x: corner.x + dx * arm, y: corner.y))
+            path.addLine(to: corner)
+            path.addLine(to: CGPoint(x: corner.x, y: corner.y + dy * arm))
+        }
+        context.stroke(path, with: .color(spec.ink), lineWidth: 1)
+        let ring = Path(ellipseIn: CGRect(x: centre.x - radius - 10, y: centre.y - radius - 10,
+                                          width: (radius + 10) * 2, height: (radius + 10) * 2))
+        context.stroke(ring, with: .color(spec.ink.opacity(0.6)), style: StrokeStyle(lineWidth: 0.8, dash: [3, 4]))
     }
 }
 
-/// A fine dot grid with heavier lines every few cells.
-struct BlueprintGrid: View {
+/// A small shaded cube showing the view directions, as in CAD tools.
+private struct ViewCube: View {
     var body: some View {
-        Canvas { context, size in
-            let step: CGFloat = 24
-            var minor = Path()
-            var x: CGFloat = 0
-            while x <= size.width {
-                var y: CGFloat = 0
-                while y <= size.height {
-                    minor.addEllipse(in: CGRect(x: x - 0.6, y: y - 0.6, width: 1.2, height: 1.2))
-                    y += step
-                }
-                x += step
-            }
-            context.fill(minor, with: .color(Palette.grid))
-            var major = Path()
-            var gx: CGFloat = 0
-            while gx <= size.width {
-                major.move(to: CGPoint(x: gx, y: 0))
-                major.addLine(to: CGPoint(x: gx, y: size.height))
-                gx += step * 5
-            }
-            var gy: CGFloat = 0
-            while gy <= size.height {
-                major.move(to: CGPoint(x: 0, y: gy))
-                major.addLine(to: CGPoint(x: size.width, y: gy))
-                gy += step * 5
-            }
-            context.stroke(major, with: .color(Palette.grid.opacity(0.7)), lineWidth: 0.5)
+        Canvas { context, _ in
+            let top = Path { p in p.addLines([CGPoint(x: 30, y: 4), CGPoint(x: 56, y: 18), CGPoint(x: 30, y: 32), CGPoint(x: 4, y: 18)]); p.closeSubpath() }
+            let left = Path { p in p.addLines([CGPoint(x: 4, y: 18), CGPoint(x: 30, y: 32), CGPoint(x: 30, y: 58), CGPoint(x: 4, y: 44)]); p.closeSubpath() }
+            let right = Path { p in p.addLines([CGPoint(x: 30, y: 32), CGPoint(x: 56, y: 18), CGPoint(x: 56, y: 44), CGPoint(x: 30, y: 58)]); p.closeSubpath() }
+            context.fill(top, with: .color(Color(hex: 0xCFD3D8)))
+            context.fill(left, with: .color(Color(hex: 0x9EA3AA)))
+            context.fill(right, with: .color(Color(hex: 0x80858C)))
+            for face in [top, left, right] { context.stroke(face, with: .color(Color(hex: 0x1B1C1F)), lineWidth: 0.8) }
+            let ink = Color(hex: 0x1B1C1F)
+            context.draw(Text("TOP").font(.system(size: 7, weight: .semibold)).foregroundColor(ink), at: CGPoint(x: 30, y: 18))
+            context.draw(Text("FRONT").font(.system(size: 6, weight: .semibold)).foregroundColor(ink), at: CGPoint(x: 17, y: 39))
+            context.draw(Text("RIGHT").font(.system(size: 6, weight: .semibold)).foregroundColor(ink), at: CGPoint(x: 43, y: 39))
         }
-        .allowsHitTesting(false)
+        .frame(width: 60, height: 62)
+        .accessibilityHidden(true)
     }
 }
 
 private struct AxisGizmo: View {
     let view: Drawing.View
-    @Environment(\.accent) private var accent
 
     var body: some View {
         Canvas { context, size in
             let origin = CGPoint(x: 6, y: size.height - 6)
+            let x = Color(hex: 0xD9615A), y = Color(hex: 0x4F9A5C), z = Color(hex: 0x4C82E0)
             let axes: [(String, CGPoint, Color)]
             switch view {
-            case .top: axes = [("X", CGPoint(x: 24, y: 0), Palette.critical), ("Y", CGPoint(x: 0, y: -24), Palette.positive)]
-            case .front: axes = [("X", CGPoint(x: 24, y: 0), Palette.critical), ("Z", CGPoint(x: 0, y: -24), accent)]
-            case .right: axes = [("Y", CGPoint(x: 24, y: 0), Palette.positive), ("Z", CGPoint(x: 0, y: -24), accent)]
-            case .iso:
-                axes = [("X", CGPoint(x: 20, y: 11), Palette.critical), ("Y", CGPoint(x: -2, y: 14), Palette.positive),
-                        ("Z", CGPoint(x: 0, y: -24), accent)]
+            case .top: axes = [("X", CGPoint(x: 24, y: 0), x), ("Y", CGPoint(x: 0, y: -24), y)]
+            case .front: axes = [("X", CGPoint(x: 24, y: 0), x), ("Z", CGPoint(x: 0, y: -24), z)]
+            case .right: axes = [("Y", CGPoint(x: 24, y: 0), y), ("Z", CGPoint(x: 0, y: -24), z)]
+            case .iso: axes = [("X", CGPoint(x: 20, y: 11), x), ("Y", CGPoint(x: -2, y: 14), y), ("Z", CGPoint(x: 0, y: -24), z)]
             }
             for (name, vector, color) in axes {
                 var path = Path()
@@ -419,7 +578,7 @@ private struct AxisGizmo: View {
                 path.move(to: origin)
                 path.addLine(to: end)
                 context.stroke(path, with: .color(color), lineWidth: 1.4)
-                context.draw(Text(name).font(Typeface.mono(9, .bold)).foregroundColor(color),
+                context.draw(Text(name).font(.system(size: 9, weight: .bold, design: .monospaced)).foregroundColor(color),
                              at: CGPoint(x: end.x + vector.x * 0.25, y: end.y + vector.y * 0.25))
             }
         }
@@ -428,36 +587,34 @@ private struct AxisGizmo: View {
     }
 }
 
-/// A small, non-interactive iso thumbnail for part cards.
+/// A small, non-interactive isometric thumbnail for part cards.
 struct DrawingThumbnail: View {
     let drawing: Drawing?
-    @Environment(\.accent) private var accent
 
     var body: some View {
         ZStack {
-            Palette.well
-            BlueprintGrid().opacity(0.6)
+            ViewportBackground()
             if let drawing, !drawing.isEmpty {
-                ThumbCanvas(lines: drawing.lines(.iso), accent: accent)
+                ThumbCanvas(lines: drawing.lines(.iso))
             } else {
                 Image(systemName: "cube.transparent").font(.system(size: 22, weight: .thin)).foregroundStyle(Palette.tertiary)
             }
         }
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Palette.hairline))
+        .clipShape(RoundedRectangle(cornerRadius: Metric.smallRadius, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: Metric.smallRadius, style: .continuous).strokeBorder(Palette.hairline))
     }
 }
 
 private struct ThumbCanvas: View {
     let lines: Drawing.Lines
-    let accent: Color
+    private let spec = ThemeSpec.current
 
     var body: some View {
         Canvas { context, size in
             guard !lines.bounds.isNull else { return }
-            let inset: CGFloat = 16
-            let scale = min((size.width - inset * 2) / max(lines.bounds.width, 1),
-                            (size.height - inset * 2) / max(lines.bounds.height, 1))
+            let inset: CGFloat = 14
+            let scale = max(0.01, min((size.width - inset * 2) / max(lines.bounds.width, 1),
+                                      (size.height - inset * 2) / max(lines.bounds.height, 1)))
             let transform = CGAffineTransform(a: scale, b: 0, c: 0, d: scale,
                                               tx: size.width / 2 - lines.bounds.midX * scale,
                                               ty: size.height / 2 - lines.bounds.midY * scale)
@@ -467,11 +624,12 @@ private struct ThumbCanvas: View {
                 path.move(to: first.applying(transform))
                 for point in line.dropFirst() { path.addLine(to: point.applying(transform)) }
             }
-            context.drawLayer { glow in
-                glow.addFilter(.blur(radius: 3))
-                glow.stroke(path, with: .color(accent.opacity(0.5)), lineWidth: 2)
-            }
-            context.stroke(path, with: .color(accent), lineWidth: 0.9)
+            context.stroke(path, with: .color(spec.ink.opacity(0.9)), lineWidth: 0.9)
         }
     }
+}
+
+/// Kept for pages that draw a grid behind other content.
+struct BlueprintGrid: View {
+    var body: some View { DotGrid(step: 24, radius: 0.6, color: Palette.grid).allowsHitTesting(false) }
 }

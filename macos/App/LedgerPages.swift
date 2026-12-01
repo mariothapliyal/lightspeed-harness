@@ -288,7 +288,7 @@ struct SettingsView: View {
             AppearanceSettings().tabItem { Label("Appearance", systemImage: "paintpalette") }
             AdvancedSettings().tabItem { Label("Advanced", systemImage: "wrench.and.screwdriver") }
         }
-        .frame(width: 560, height: 420)
+        .frame(width: 600, height: 560)
     }
 }
 
@@ -343,35 +343,76 @@ private struct GeneralSettings: View {
 }
 
 private struct AppearanceSettings: View {
-    @AppStorage(SettingsKey.accent) private var accent = Accent.lime.rawValue
-    @AppStorage(SettingsKey.appearance) private var appearance = Appearance.dark.rawValue
+    @AppStorage(SettingsKey.theme) private var themeRaw = InterfaceTheme.studio.rawValue
+    @AppStorage(SettingsKey.appearance) private var appearanceRaw = Appearance.system.rawValue
+
+    private var theme: InterfaceTheme { InterfaceTheme(rawValue: themeRaw) ?? .studio }
 
     var body: some View {
         Form {
-            Section("Theme") {
-                Picker("Appearance", selection: $appearance) {
+            Section {
+                ForEach(Array(InterfaceTheme.allCases.enumerated()), id: \.element) { index, option in
+                    Button { themeRaw = option.rawValue } label: {
+                        HStack(spacing: 12) {
+                            ThemeSwatch(theme: option)
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(option.title).fontWeight(.medium)
+                                    if option.isPrimary {
+                                        Text("Default").font(.caption2.weight(.semibold))
+                                            .padding(.horizontal, 6).padding(.vertical, 1)
+                                            .background(Capsule().fill(Color.secondary.opacity(0.18)))
+                                    }
+                                }
+                                Text(option.summary).font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Text("⌥⌘\(index + 1)").font(.caption.monospaced()).foregroundStyle(.secondary)
+                            Image(systemName: theme == option ? "checkmark.circle.fill" : "circle")
+                                .foregroundStyle(theme == option ? Color.accentColor : .secondary)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("\(option.title) interface\(theme == option ? ", selected" : "")")
+                }
+            } header: {
+                Text("Interface")
+            } footer: {
+                Text("Studio is the primary interface and is kept current first. The others share its screens with a different look.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Section("Studio appearance") {
+                Picker("Appearance", selection: $appearanceRaw) {
                     ForEach(Appearance.allCases) { Text($0.title).tag($0.rawValue) }
                 }
                 .pickerStyle(.segmented)
-            }
-            Section("Accent") {
-                HStack(spacing: 14) {
-                    ForEach(Accent.allCases) { option in
-                        Button { accent = option.rawValue } label: {
-                            VStack(spacing: 6) {
-                                Circle().fill(option.color).frame(width: 26, height: 26)
-                                    .overlay(Circle().strokeBorder(Color.primary.opacity(accent == option.rawValue ? 0.9 : 0), lineWidth: 2).padding(-4))
-                                Text(option.title).font(.caption)
-                            }
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("\(option.title) accent")
-                    }
-                }
-                .padding(.vertical, 6)
+                .disabled(theme != .studio)
             }
         }
         .formStyle(.grouped)
+    }
+}
+
+/// A small preview of a theme's ground, ink and accent.
+private struct ThemeSwatch: View {
+    let theme: InterfaceTheme
+
+    var body: some View {
+        let spec = ThemeSpec.make(theme, appearance: theme == .studio ? .light : .system)
+        ZStack(alignment: .bottomTrailing) {
+            RoundedRectangle(cornerRadius: 6).fill(spec.canvas)
+            VStack(alignment: .leading, spacing: 3) {
+                RoundedRectangle(cornerRadius: 1).fill(spec.ink).frame(width: 22, height: 3)
+                RoundedRectangle(cornerRadius: 1).fill(spec.secondary).frame(width: 14, height: 3)
+            }
+            .padding(6)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            Circle().fill(spec.accent).frame(width: 9, height: 9).padding(5)
+        }
+        .frame(width: 44, height: 32)
+        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.primary.opacity(0.15)))
+        .accessibilityHidden(true)
     }
 }
 

@@ -14,10 +14,11 @@ struct InspectStep: View {
         if let inspection {
             VStack(alignment: .leading, spacing: Metric.gutter) {
                 if !inspection.valid { failure(inspection) }
-                stats(inspection)
+                if ThemeSpec.current.viewport != .drawing { stats(inspection) }
+                characteristics(inspection)
                 HStack(alignment: .top, spacing: Metric.gutter) {
-                    features(inspection).frame(maxWidth: .infinity)
-                    method(inspection).frame(width: 300)
+                    if !inspection.thinSections.isEmpty { thinSections(inspection).frame(maxWidth: .infinity) }
+                    method(inspection).frame(maxWidth: .infinity)
                 }
             }
         } else {
@@ -52,6 +53,49 @@ struct InspectStep: View {
             StatTile(label: "Features", value: "\(inspection.features.count)",
                      caption: inspection.thinSections.isEmpty ? "No thin sections" : "\(inspection.thinSections.count) thin sections",
                      icon: "circle.dashed")
+        }
+    }
+
+    private func characteristics(_ inspection: InspectionReport) -> some View {
+        let rows = Characteristic.rows(
+            inspection: inspection,
+            requirements: store.state.requirements(for: revision.part),
+            outcomes: store.requirementOutcomes(for: revision.id)
+        )
+        return Panel("Characteristics", subtitle: "Numbers match the balloons on the drawing. Select a feature to highlight it.", accessory: {
+            HStack(spacing: 8) {
+                if let evidence = store.state.latestEvidence("geometry.inspect", for: revision.id) {
+                    MonoLabel("Inspection \(Format.short(evidence.id))")
+                }
+            }
+        }) {
+            CharacteristicsTable(rows: rows, selectedFeature: $selectedFeature)
+            HStack(spacing: 22) {
+                summaryFigure("Volume", "\(Format.mm(inspection.volume)) mm³")
+                summaryFigure("Surface area", "\(Format.mm(inspection.area)) mm²")
+                summaryFigure("Closed solid", inspection.valid ? "Yes" : "No")
+            }
+            .padding(.top, 4)
+        }
+    }
+
+    private func summaryFigure(_ label: String, _ value: String) -> some View {
+        HStack(spacing: 6) {
+            Text(label).font(Typeface.caption).foregroundStyle(Palette.secondary)
+            Text(value).font(Typeface.mono(12)).foregroundStyle(Palette.text)
+        }
+    }
+
+    private func thinSections(_ inspection: InspectionReport) -> some View {
+        Panel("Thin sections") {
+            ForEach(inspection.thinSections) { section in
+                HStack {
+                    Text(section.kind.capitalized).font(Typeface.caption).foregroundStyle(Palette.text)
+                    Spacer()
+                    Text("\(Format.mm(section.thickness)) mm thick").font(Typeface.mono(11)).foregroundStyle(Palette.secondary)
+                    DigestLabel(digest: section.id, length: 14)
+                }
+            }
         }
     }
 
