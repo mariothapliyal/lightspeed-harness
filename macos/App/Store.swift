@@ -1,0 +1,596 @@
+import AppKit
+import CryptoKit
+import Foundation
+import SwiftUI
+
+enum Route: Hashable {
+    case overview, parts, part(String), quotes, shop, research, activity
+
+    var title: String {
+        switch self {
+        case .overview: "Overview"
+        case .parts, .part: "Parts"
+        case .quotes: "Quotes"
+        case .shop: "Shop"
+        case .research: "Research"
+        case .activity: "Activity"
+        }
+    }
+}
+
+struct Banner: Identifiable, Equatable {
+    enum Kind { case success, failure, info }
+
+    let id = UUID()
+    let kind: Kind
+    let title: String
+    var detail: String?
+}
+
+/// Keys for settings shared between the store and the Settings window.
+enum SettingsKey {
+    static let dataRoot = "dataRoot"
+    static let tenant = "tenant"
+    static let actor = "actor"
+    static let shop = "shopTenant"
+    static let accent = "accent"
+    static let appearance = "appearance"
+    static let confirmDeclarations = "confirmDeclarations"
+}
+
+enum Defaults {
+    static var dataRoot: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
+        return base.appendingPathComponent("Lightspeed Harness")
+    }
+
+    static var actor: String { Format.slug(NSUserName()) }
+    static let tenant = "workspace"
+    static let shop = "shop"
+}
+
+/// Everything read from disk in one refresh, built off the main thread.
+private struct Snapshot: Sendable {
+    let state: WorkspaceState
+    let shopState: WorkspaceState
+    let events: [LedgerEvent]
+    let profiles: [MachineProfile]
+    let priceBook: PriceBook?
+    let error: String?
+}
+
+@MainActor
+final class WorkspaceStore: ObservableObject {
+    @Published var route: Route = .overview
+    @Published private(set) var state = WorkspaceState.empty
+    @Published private(set) var shopState = WorkspaceState.empty
+    @Published private(set) var events: [LedgerEvent] = []
+    @Published private(set) var profiles: [MachineProfile] = []
+    @Published private(set) var priceBook: PriceBook?
+    @Published private(set) var verifyResult: VerifyResult?
+    @Published private(set) var quoteStatus: [String: String] = [:]
+    @Published private(set) var options: [String: [DesignOption]] = [:]
+    @Published private(set) var busy: [String: String] = [:]
+    @Published private(set) var loaded = false
+    @Published var banner: Banner?
+    @Published var importRequest: ImportRequest?
+    @Published var selectedRevision: [String: String] = [:]
+    @Published var harnessVersion = ""
+    @Published private var renderIndex: [String: String] = [:]
+
+    private var reportCache: [String: JSON] = [:]
+    private var drawingCache: [String: Drawing] = [:]
+    private var rendering: Set<String> = []
+
+    init() {
+        loadRenderIndex()
+    }
+
+    // MARK: Settings
+
+    private var defaults: UserDefaults { .standard }
+
+    var dataRoot: URL {
+        if let path = defaults.string(forKey: SettingsKey.dataRoot), !path.isEmpty {
+            return URL(fileURLWithPath: path, isDirectory: true)
+        }
+        return Defaults.dataRoot
+    }
+
+    var tenant: String { nonEmpty(defaults.string(forKey: SettingsKey.tenant)) ?? Defaults.tenant }
+    var actor: String { nonEmpty(defaults.string(forKey: SettingsKey.actor)) ?? Defaults.actor }
+    var shopTenant: String { nonEmpty(defaults.string(forKey: SettingsKey.shop)) ?? Defaults.shop }
+
+    private func nonEmpty(_ value: String?) -> String? {
+        guard let value = value?.trimmingCharacters(in: .whitespaces), !value.isEmpty else { return nil }
+        return value
+    }
+
+    var executable: URL? { Bundle.main.url(forAuxiliaryExecutable: "lsh") }
+
+    var client: HarnessClient? {
+        executable.map { HarnessClient(executable: $0, root: dataRoot, tenant: tenant, actor: actor, shop: shopTenant) }
+    }
+
+    var shopClient: HarnessClient? { client?.with(tenant: shopTenant) }
+
+    var isBusy: Bool { !busy.isEmpty }
+
+    func isBusy(_ key: String) -> Bool { busy[key] != nil }
+
+    // MARK: Loading
+
+    func start() async {
+        harnessVersion = await Task.detached { [executable] in
+            Self.version(executable)
+        }.value
+        await refresh()
+        await refreshQuoteStatuses()
+        loaded = true
+    }
+
+    /// Re-reads the workspace and shop state after settings change or a command runs.
+    func reloadForSettings() async {
+        reportCache.removeAll()
+        drawingCache.removeAll()
+        options.removeAll()
+        quoteStatus.removeAll()
+        verifyResult = nil
+        selectedRevision.removeAll()
+        loadRenderIndex()
+        await refresh()
+        await refreshQuoteStatuses()
+        if case .part(let id) = route, state.part(id) == nil { route = .parts }
+    }
+
+    func refresh() async {
+        guard let client, let shopClient else {
+            banner = Banner(kind: .failure, title: "This copy of the app is missing its bundled harness.")
+            return
+        }
+        let root = dataRoot
+        let snapshot = await Task.detached { () -> Snapshot in
+            Self.loadSnapshot(client: client, shopClient: shopClient, root: root)
+        }.value
+        state = snapshot.state
+        shopState = snapshot.shopState
+        events = snapshot.events
+        profiles = snapshot.profiles
+        priceBook = snapshot.priceBook
+        if let error = snapshot.error {
+            banner = Banner(kind: .failure, title: "Could not read the workspace", detail: error)
+        }
+    }
+
+    nonisolated private static func loadSnapshot(client: HarnessClient, shopClient: HarnessClient, root: URL) -> Snapshot {
+        var error: String?
+        var state = WorkspaceState.empty
+        var shopState = WorkspaceState.empty
+        do { state = WorkspaceState(json: try client.state()) } catch let failure { error = failure.localizedDescription }
+        do { shopState = WorkspaceState(json: try shopClient.state()) } catch {}
+        let events = LedgerEvent.read(from: root.appendingPathComponent(client.tenant).appendingPathComponent("events.jsonl"))
+        let decoder = JSONDecoder()
+        let profiles = shopState.machineProfiles.values.compactMap { digest -> MachineProfile? in
+            guard let data = readArtifact(root: root, tenant: shopClient.tenant, digest: digest) else { return nil }
+            return try? decoder.decode(MachineProfile.self, from: data)
+        }.sorted { $0.name < $1.name }
+        let book = shopState.priceBook
+            .flatMap { readArtifact(root: root, tenant: shopClient.tenant, digest: $0) }
+            .flatMap { try? decoder.decode(PriceBook.self, from: $0) }
+        return Snapshot(state: state, shopState: shopState, events: events, profiles: profiles, priceBook: book, error: error)
+    }
+
+    nonisolated private static func version(_ executable: URL?) -> String {
+        guard let executable else { return "" }
+        let process = Process()
+        let pipe = Pipe()
+        process.executableURL = executable
+        process.arguments = ["--version"]
+        process.environment = [:]
+        process.standardOutput = pipe
+        process.standardError = pipe
+        guard (try? process.run()) != nil else { return "" }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    // MARK: Stored files
+
+    /// Reads a stored file and checks that its bytes still hash to its name.
+    nonisolated static func readArtifact(root: URL, tenant: String, digest: String) -> Data? {
+        guard digest.count == 64 else { return nil }
+        let url = root.appendingPathComponent(tenant)
+            .appendingPathComponent("artifacts")
+            .appendingPathComponent(String(digest.prefix(2)))
+            .appendingPathComponent(digest)
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        let hash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        return hash == digest ? data : nil
+    }
+
+    func artifactURL(_ digest: String) -> URL {
+        dataRoot.appendingPathComponent(tenant).appendingPathComponent("artifacts")
+            .appendingPathComponent(String(digest.prefix(2))).appendingPathComponent(digest)
+    }
+
+    func report(_ digest: String?) -> JSON? {
+        guard let digest else { return nil }
+        if let cached = reportCache[digest] { return cached }
+        guard let data = Self.readArtifact(root: dataRoot, tenant: tenant, digest: digest),
+              let json = try? JSON.parse(data) else { return nil }
+        reportCache[digest] = json
+        return json
+    }
+
+    func inspection(for revision: String) -> InspectionReport? {
+        report(state.latestEvidence("geometry.inspect", for: revision)?.report).map(InspectionReport.init(json:))
+    }
+
+    func dfm(for revision: String) -> DFMReport? {
+        report(state.latestEvidence("dfm.check", for: revision)?.report).map(DFMReport.init(json:))
+    }
+
+    func requirementOutcomes(for revision: String) -> [JSON] {
+        report(state.latestEvidence("requirements.check", for: revision)?.report)?["outcomes"]?.array ?? []
+    }
+
+    // MARK: Drawings
+
+    private var renderIndexKey: String { "renderIndex.\(dataRoot.path).\(tenant)" }
+
+    private func loadRenderIndex() {
+        renderIndex = (defaults.dictionary(forKey: renderIndexKey) as? [String: String]) ?? [:]
+    }
+
+    /// The drawing of a revision's geometry, rendering it once if needed.
+    func drawing(for revision: RevisionRecord) -> Drawing? {
+        guard let geometry = revision.artifacts["geometry"] else { return nil }
+        if let cached = drawingCache[geometry] { return cached }
+        if let render = renderIndex[geometry],
+           let data = Self.readArtifact(root: dataRoot, tenant: tenant, digest: render) {
+            let drawing = Drawing(svg: data)
+            drawingCache[geometry] = drawing
+            return drawing
+        }
+        if !rendering.contains(geometry), state.latestEvidence("geometry.inspect", for: revision.id)?.passed == true {
+            rendering.insert(geometry)
+            Task { await self.render(revision, geometry: geometry) }
+        }
+        return nil
+    }
+
+    func isRendering(_ revision: RevisionRecord) -> Bool {
+        revision.artifacts["geometry"].map(rendering.contains) ?? false
+    }
+
+    private func render(_ revision: RevisionRecord, geometry: String) async {
+        guard let client else { return }
+        let id = revision.id
+        let result = await Task.detached { try? client.render(id) }.value
+        rendering.remove(geometry)
+        if let result {
+            renderIndex[geometry] = result
+            defaults.set(renderIndex, forKey: renderIndexKey)
+            await refresh()
+        }
+    }
+
+    // MARK: Running commands
+
+    @discardableResult
+    func perform<T: Sendable>(
+        _ key: String, _ message: String, success: String? = nil,
+        as identity: HarnessClient? = nil,
+        _ work: @escaping @Sendable (HarnessClient) throws -> T
+    ) async -> T? {
+        guard let runner = identity ?? client else {
+            banner = Banner(kind: .failure, title: "This copy of the app is missing its bundled harness.")
+            return nil
+        }
+        busy[key] = message
+        defer { busy[key] = nil }
+        do {
+            let value = try await Task.detached { try work(runner) }.value
+            if let success { banner = Banner(kind: .success, title: success) }
+            await refresh()
+            return value
+        } catch {
+            let hint = (error as? HarnessError)?.recoveryHint
+            banner = Banner(kind: .failure, title: error.localizedDescription, detail: hint)
+            await refresh()
+            return nil
+        }
+    }
+
+    // MARK: Parts
+
+    func importPart(_ request: ImportDraft) async {
+        let file = request.file
+        let existing = request.existingPart.flatMap { state.part($0) }
+        let parent = existing.flatMap { state.latestRevision(of: $0) }
+        let partID = existing?.id ?? request.partID
+        let name = request.name
+        let material = request.material
+        let quantity = request.quantity
+        let units = request.stlUnit.map { ["geometry": $0.rawValue] } ?? [:]
+        let isNew = existing == nil
+        let revision: String? = await perform("import", "Importing \(file.lastPathComponent)…") { client in
+            let kind = try GeometryKind(file: file)
+            let artifact = try client.addArtifact(file, mediaType: kind.mediaType)
+            if isNew { try client.createPart(partID, name: name) }
+            let revision = try client.createRevision(
+                part: partID, artifacts: ["geometry": artifact], parent: parent?.id,
+                material: material, quantity: quantity, units: units
+            )
+            _ = try client.inspect(revision)
+            return revision
+        }
+        guard let revision else { return }
+        selectedRevision[partID] = revision
+        route = .part(partID)
+        let passed = state.latestEvidence("geometry.inspect", for: revision)?.passed ?? false
+        banner = Banner(
+            kind: passed ? .success : .info,
+            title: passed ? "Imported and inspected \(name)" : "Imported \(name); the inspection did not pass",
+            detail: passed ? nil : "Open the Inspect step to see why."
+        )
+    }
+
+    func inspect(_ revision: String) async {
+        await perform("inspect:\(revision)", "Inspecting…", success: "Inspection recorded") { client in
+            try client.inspect(revision)
+        }
+    }
+
+    /// Adds a mesh export to a new revision and measures the part by both methods.
+    func crossCheck(_ revision: RevisionRecord, mesh: URL, unit: STLUnit) async {
+        let existing = revision.artifacts
+        var meshUnits = revision.units
+        meshUnits["mesh"] = unit.rawValue
+        let units = meshUnits
+        let parent = revision.id
+        let part = revision.part
+        let material = revision.material
+        let quantity = revision.quantity
+        let created: String? = await perform("inspect:\(revision.id)", "Cross-checking with \(mesh.lastPathComponent)…") { client in
+            var artifacts = existing
+            artifacts["mesh"] = try client.addArtifact(mesh, mediaType: "model/stl")
+            let next = try client.createRevision(
+                part: part, artifacts: artifacts, parent: parent, material: material, quantity: quantity, units: units
+            )
+            _ = try client.inspect(next, crossCheck: "mesh")
+            return next
+        }
+        if let created {
+            selectedRevision[part] = created
+            banner = Banner(kind: .success, title: "Created a revision with the mesh and cross-checked it")
+        }
+    }
+
+    /// Records a new revision with a different material, quantity or both, keeping the same files.
+    func revise(_ revision: RevisionRecord, material: String?, quantity: Int?) async {
+        let artifacts = revision.artifacts
+        let units = revision.units
+        let parent = revision.id
+        let part = revision.part
+        let created: String? = await perform("revise:\(revision.id)", "Creating a revision…") { client in
+            let next = try client.createRevision(
+                part: part, artifacts: artifacts, parent: parent, material: material, quantity: quantity, units: units
+            )
+            _ = try client.inspect(next)
+            return next
+        }
+        if let created {
+            selectedRevision[part] = created
+            banner = Banner(kind: .success, title: "Created revision \(Format.short(created))",
+                            detail: "Run the requirement and manufacturability checks on it before quoting.")
+        }
+    }
+
+    // MARK: Requirements
+
+    func addDimension(part: String, nominal: String, upper: String, lower: String,
+                      measure: String?, feature: String?, said: String) async {
+        await perform("requirements:\(part)", "Recording the dimension…",
+                      success: "Recorded the dimension. Confirm it to treat it as fact.") { client in
+            try client.addDimension(part: part, nominal: nominal, upper: upper, lower: lower,
+                                    measure: measure, feature: feature, said: said)
+        }
+    }
+
+    func confirm(_ requirement: RequirementRecord, feature: String?) async {
+        await perform("confirm:\(requirement.id)", "Confirming…", success: "Requirement confirmed") { client in
+            try client.confirmRequirement(requirement.id, feature: feature)
+        }
+    }
+
+    func answer(_ question: QuestionRecord, with text: String) async {
+        await perform("answer:\(question.id)", "Recording the answer…", success: "Answer recorded") { client in
+            try client.answerQuestion(question.id, answer: text)
+        }
+    }
+
+    func readIntake(part: String, file: URL) async {
+        let reply: Reply? = await perform("requirements:\(part)", "Reading \(file.lastPathComponent)…") { client in
+            let artifact = try client.addArtifact(file, mediaType: "text/plain")
+            return try client.readIntake(part: part, artifact: artifact)
+        }
+        if let reply { banner = Banner(kind: .success, title: reply.summary) }
+    }
+
+    func checkRequirements(_ revision: String) async {
+        let reply: Reply? = await perform("requirements-check:\(revision)", "Checking requirements…") { client in
+            try client.checkRequirements(revision)
+        }
+        if let reply {
+            banner = Banner(kind: reply.checkPassed ? .success : .info, title: reply.checkPassed
+                            ? "Every confirmed requirement is met" : "The requirements are not met yet",
+                            detail: reply.checkPassed ? nil : (reply.findings.first ?? reply.nextActions.first))
+        }
+    }
+
+    // MARK: Manufacturability and quotes
+
+    func checkDFM(_ revision: String) async {
+        let reply: Reply? = await perform("dfm:\(revision)", "Checking against the shop's machines…") { client in
+            try client.checkDFM(revision)
+        }
+        guard let reply else { return }
+        banner = Banner(kind: reply.checkPassed ? .success : .info, title: reply.summary)
+        if !reply.checkPassed { await proposeOptions(revision) }
+    }
+
+    func proposeOptions(_ revision: String) async {
+        let reply: Reply? = await perform("options:\(revision)", "Estimating changes…") { client in
+            try client.proposeOptions(revision)
+        }
+        if let reply {
+            options[revision] = (reply.metadata["options"]?.array ?? []).enumerated().map {
+                DesignOption(index: $0.offset, json: $0.element)
+            }
+        }
+    }
+
+    func requestQuote(_ revision: String, quantity: Int?) async {
+        let reply: Reply? = await perform("quote:\(revision)", "Pricing the job…") { client in
+            try client.requestQuote(revision, quantity: quantity)
+        }
+        if let reply, let id = reply.metadata["quote"]?.string {
+            quoteStatus[id] = reply.metadata["status"]?.string
+            banner = Banner(kind: .success, title: "Quote recorded", detail: reply.summary)
+        }
+    }
+
+    /// Asks the hub whether each quote is valid, expired or void.
+    func refreshQuoteStatuses() async {
+        guard let client, !state.quotes.isEmpty else { return }
+        let ids = state.quotes.map(\.id)
+        let statuses = await Task.detached { () -> [String: String] in
+            var result: [String: String] = [:]
+            for id in ids {
+                if let status = try? client.getQuote(id).metadata["status"]?.string { result[id] = status }
+            }
+            return result
+        }.value
+        quoteStatus.merge(statuses) { _, new in new }
+    }
+
+    // MARK: Shop
+
+    func declare(profile: MachineProfile) async {
+        guard let shopClient, let file = writeDeclaration(profile, name: "machine-profile") else { return }
+        await perform("shop", "Declaring \(profile.name)…", success: "Declared machine profile \(profile.name)",
+                      as: shopClient) { client in
+            try client.declareMachineProfile(file)
+        }
+        try? FileManager.default.removeItem(at: file)
+    }
+
+    func declare(priceBook: PriceBook) async {
+        guard let shopClient, let file = writeDeclaration(priceBook, name: "price-book") else { return }
+        await perform("shop", "Declaring the price book…", success: "Declared the price book", as: shopClient) { client in
+            try client.declarePriceBook(file)
+        }
+        try? FileManager.default.removeItem(at: file)
+    }
+
+    private func writeDeclaration<T: Encodable>(_ value: T, name: String) -> URL? {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("lightspeed-harness", isDirectory: true)
+        let file = folder.appendingPathComponent("\(name)-\(UUID().uuidString).json")
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            try encoder.encode(value).write(to: file)
+            return file
+        } catch {
+            banner = Banner(kind: .failure, title: "Could not prepare the declaration", detail: error.localizedDescription)
+            return nil
+        }
+    }
+
+    // MARK: Research and ledger
+
+    func openExperiment(id: String, spec: URL) async {
+        await perform("research", "Opening experiment \(id)…", success: "Opened experiment \(id)") { client in
+            try client.command(["research", "open", id, spec.path])
+        }
+    }
+
+    func verify() async {
+        let result: VerifyResult? = await perform("verify", "Verifying the log and stored files…") { client in
+            try client.verify()
+        }
+        if let result {
+            verifyResult = result
+            banner = Banner(kind: result.ok ? .success : .failure,
+                            title: result.ok ? "Ledger verified: \(result.eventCount) events" : "Verification failed",
+                            detail: result.ok ? nil : result.summary)
+        }
+    }
+
+    func revealDataFolder() {
+        try? FileManager.default.createDirectory(at: dataRoot, withIntermediateDirectories: true)
+        NSWorkspace.shared.activateFileViewerSelecting([dataRoot.appendingPathComponent(tenant)])
+    }
+
+    // MARK: Derived
+
+    func revision(for part: PartRecord) -> RevisionRecord? {
+        if let chosen = selectedRevision[part.id], let revision = state.revisions[chosen] { return revision }
+        return state.latestRevision(of: part)
+    }
+
+    func status(of part: PartRecord) -> PartStatus {
+        guard let revision = state.latestRevision(of: part) else { return .draft }
+        if state.quotes(for: part).contains(where: { quoteStatus[$0.id] == "valid" && $0.revision == revision.id }) {
+            return .quoted
+        }
+        guard let inspection = state.latestEvidence("geometry.inspect", for: revision.id) else { return .draft }
+        if !inspection.passed { return .attention }
+        if state.latestEvidence("dfm.check", for: revision.id)?.passed == false { return .attention }
+        return .inspected
+    }
+}
+
+enum PartStatus {
+    case draft, inspected, attention, quoted
+
+    var title: String {
+        switch self {
+        case .draft: "Draft"
+        case .inspected: "Inspected"
+        case .attention: "Needs attention"
+        case .quoted: "Quoted"
+        }
+    }
+
+    var tone: Tone {
+        switch self {
+        case .draft: .neutral
+        case .inspected: .accent
+        case .attention: .warning
+        case .quoted: .positive
+        }
+    }
+}
+
+/// What the import sheet hands back to the store.
+struct ImportDraft: Sendable {
+    var file: URL
+    var name: String
+    var partID: String
+    var material: String?
+    var quantity: Int?
+    var stlUnit: STLUnit?
+    var existingPart: String?
+}
+
+/// Opens the import sheet, optionally aimed at an existing part or a file.
+struct ImportRequest: Identifiable {
+    let id = UUID()
+    var file: URL?
+    var existingPart: String?
+}

@@ -78,6 +78,97 @@ struct HarnessSmokeTest {
         precondition(!openReport.passed && !openReport.findings.isEmpty,
                      "An open mesh should return a failed inspection report, not a refusal")
 
-        print("Packaged harness passed STEP, STL, refusal and failed-inspection smoke tests.")
+        try workspaceFlow(app: app, root: root, step: step)
+
+        print("Packaged harness passed STEP, STL, refusal, failed-inspection and workspace smoke tests.")
+    }
+
+    /// Drives the app's workspace path: shop declarations, a part, its checks and a quote.
+    static func workspaceFlow(app: URL, root: URL, step: URL) throws {
+        let data = root.appendingPathComponent("Workspace data")
+        let workspace = HarnessClient(
+            executable: app.appendingPathComponent("Contents/MacOS/lsh"),
+            root: data, tenant: "workspace", actor: "tester", shop: "shop"
+        )
+        let shop = workspace.with(tenant: "shop", actor: "staff")
+
+        let profile = MachineProfile(
+            name: "example-mill", travel_mm: [300, 200, 150], materials: ["6061-T6"],
+            tools: [.init(diameter_mm: 20, reach_mm: 15)]
+        )
+        let book = PriceBook(
+            materials: ["6061-T6": .init(density_kg_m3: 2700, price_per_kg_cents: 1000, removal_rate_mm3_min: 5000)],
+            machine_rate_cents_per_hour: ["example-mill": 6000], setup_cents: 250, per_hole_minutes: 0.25,
+            stock_allowance_mm_per_side: 1, gst_basis_points: 1500, validity_days: 2
+        )
+        let profileFile = root.appendingPathComponent("profile.json")
+        let bookFile = root.appendingPathComponent("book.json")
+        try JSONEncoder().encode(profile).write(to: profileFile)
+        try JSONEncoder().encode(book).write(to: bookFile)
+        let declared = try shop.declareMachineProfile(profileFile)
+        precondition(declared.ok, "The shop profile should be declared")
+        let priced = try shop.declarePriceBook(bookFile)
+        precondition(priced.ok, "The price book should be declared")
+        let shopState = WorkspaceState(json: try shop.state())
+        precondition(shopState.machineProfiles["example-mill"] != nil && shopState.priceBook != nil,
+                     "Shop state should list the declarations")
+
+        try workspace.createPart("plate", name: "Sample plate")
+        let file = try workspace.addArtifact(step, mediaType: "model/step")
+        let revision = try workspace.createRevision(
+            part: "plate", artifacts: ["geometry": file], material: "6061-T6", quantity: 4
+        )
+        let inspected = try workspace.inspect(revision)
+        precondition(inspected.checkPassed, "The sample should inspect cleanly")
+        let render = try workspace.render(revision)
+        precondition(render.count == 64, "A render should be stored by digest")
+
+        let unchecked = try workspace.checkRequirements(revision)
+        precondition(!unchecked.checkPassed, "A part with no requirements cannot pass its check")
+        do {
+            _ = try workspace.requestQuote(revision, quantity: 4)
+            preconditionFailure("A quote needs passing requirement and DFM checks")
+        } catch let error as HarnessError {
+            precondition(!(error.errorDescription ?? "").isEmpty)
+        }
+
+        var state = WorkspaceState(json: try workspace.state())
+        guard let inspection = state.latestEvidence("geometry.inspect", for: revision),
+              let hole = inspection.features.first else {
+            preconditionFailure("The inspection should be recorded with its features")
+        }
+        let requirement = try workspace.addDimension(
+            part: "plate", nominal: "20 mm", upper: "0.05 mm", lower: "0 mm",
+            measure: "diameter", feature: hole, said: "Bore 20 mm"
+        )
+        state = WorkspaceState(json: try workspace.state())
+        precondition(state.requirements(for: "plate").contains { $0.id == requirement && !$0.isConfirmed },
+                     "A stated dimension stays unconfirmed until a person confirms it")
+        _ = try workspace.confirmRequirement(requirement, feature: hole)
+        let checked = try workspace.checkRequirements(revision)
+        precondition(checked.checkPassed, "The bore is within tolerance")
+
+        let dfm = try workspace.checkDFM(revision)
+        precondition(dfm.checkPassed && DFMReport(json: dfm.metadata).capableProfiles == ["example-mill"],
+                     "The example mill should be able to make the plate")
+        let quote = try workspace.requestQuote(revision, quantity: 4)
+        guard let id = quote.metadata["quote"]?.string,
+              let price = PriceBreakdown(quote.metadata["record"]?["price"]),
+              let total = price.total else {
+            preconditionFailure("A quote should carry its price breakdown")
+        }
+        precondition(total.exGST + total.gst == total.inclGST && price.quantity == 4,
+                     "Totals show ex GST, GST and incl GST")
+        let fetched = try workspace.getQuote(id)
+        precondition(fetched.metadata["status"]?.string == "valid",
+                     "A fresh quote should be valid")
+
+        state = WorkspaceState(json: try workspace.state())
+        precondition(state.quotes.contains { $0.id == id }, "The quote should be in the workspace state")
+        let events = LedgerEvent.read(from: data.appendingPathComponent("workspace/events.jsonl"))
+        precondition(events.count == state.seq && events.last?.type == "quote_recorded",
+                     "The event log should match the state")
+        let verified = try workspace.verify()
+        precondition(verified.ok, "The workspace log and files should verify")
     }
 }
