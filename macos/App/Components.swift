@@ -31,10 +31,11 @@ struct Figure: View {
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 4) {
             Text(value)
-                .font(.system(size: size, weight: .medium))
+                .font(Typeface.ui(size, .medium))
                 .tracking(-0.6)
                 .foregroundStyle(Palette.text)
                 .monospacedDigit()
+                .rollingDigits()
             if let unit {
                 Text(unit)
                     .font(Typeface.ui(size * 0.42, .medium))
@@ -43,6 +44,7 @@ struct Figure: View {
         }
         .lineLimit(1)
         .minimumScaleFactor(0.6)
+        .animation(.easeOut(duration: 0.35), value: value)
     }
 }
 
@@ -220,55 +222,79 @@ struct Meter: View {
 
 // MARK: - Buttons
 
-struct PrimaryButtonStyle: ButtonStyle {
-    @Environment(\.isEnabled) private var isEnabled
+/// Shared chrome for the app's buttons: hover, press and disabled states with
+/// short easing. Motion is dropped when Reduce Motion is on.
+private struct ButtonChrome<Label: View>: View {
+    enum Kind { case primary, ghost }
 
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(Typeface.ui(12.5, .semibold))
-            .padding(.horizontal, 13)
-            .padding(.vertical, 7)
-            .foregroundStyle(Palette.onPrimary)
-            .background(RoundedRectangle(cornerRadius: min(8, Metric.smallRadius + 1), style: .continuous).fill(Palette.primary))
-            .opacity(isEnabled ? (configuration.isPressed ? 0.8 : 1) : 0.35)
-            .contentShape(Rectangle())
+    let label: Label
+    let kind: Kind
+    let compact: Bool
+    let isPressed: Bool
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hovering = false
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: min(8, Metric.smallRadius + 1), style: .continuous)
+        let live = isEnabled && hovering
+        label
+            .font(Typeface.ui(12.5, kind == .primary ? .semibold : .medium))
+            .padding(.horizontal, compact ? 8 : (kind == .primary ? 13 : 12))
+            .padding(.vertical, compact ? 5 : 7)
+            .foregroundStyle(kind == .primary ? Palette.onPrimary : Palette.text)
+            .background(shape.fill(fill(live: live)))
+            .overlay {
+                if kind == .primary {
+                    // A wash of the label colour lightens a dark button and darkens a light one.
+                    shape.fill(Palette.onPrimary.opacity(isPressed ? 0.16 : (live ? 0.09 : 0)))
+                }
+            }
+            .overlay(shape.strokeBorder(border(live: live), lineWidth: 1))
+            .shadow(color: .black.opacity(kind == .primary && live && !isPressed ? 0.14 : 0), radius: 3, y: 1)
+            .scaleEffect(isPressed && !reduceMotion ? 0.98 : 1)
+            .opacity(isEnabled ? 1 : 0.42)
+            .contentShape(shape)
+            .onHover { hovering = $0 }
+            .animation(.easeOut(duration: 0.12), value: live)
+            .animation(.easeOut(duration: 0.08), value: isPressed)
+    }
+
+    private func fill(live: Bool) -> Color {
+        switch kind {
+        case .primary: return Palette.primary
+        case .ghost: return isPressed ? Palette.hairlineStrong : (live ? Palette.raised : Palette.card)
+        }
+    }
+
+    private func border(live: Bool) -> Color {
+        switch kind {
+        case .primary: return .clear
+        case .ghost:
+            if ThemeSpec.current.cardStyle == .outlined { return Palette.text }
+            return live ? Palette.text.opacity(0.32) : Palette.hairlineStrong
+        }
     }
 }
 
-struct AccentButtonStyle: ButtonStyle {
-    @Environment(\.isEnabled) private var isEnabled
-    @Environment(\.accent) private var accent
-
+struct PrimaryButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(Typeface.ui(12.5, .semibold))
-            .padding(.horizontal, 13)
-            .padding(.vertical, 7)
-            .foregroundStyle(Palette.onPrimary)
-            .background(RoundedRectangle(cornerRadius: min(8, Metric.smallRadius + 1), style: .continuous).fill(Palette.primary))
-            .opacity(isEnabled ? (configuration.isPressed ? 0.8 : 1) : 0.35)
-            .contentShape(Rectangle())
+        ButtonChrome(label: configuration.label, kind: .primary, compact: false, isPressed: configuration.isPressed)
+    }
+}
+
+/// The emphasised action of a screen. Uses the theme's primary colour.
+struct AccentButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        ButtonChrome(label: configuration.label, kind: .primary, compact: false, isPressed: configuration.isPressed)
     }
 }
 
 struct GhostButtonStyle: ButtonStyle {
-    @Environment(\.isEnabled) private var isEnabled
     var compact = false
 
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(Typeface.ui(12.5, .medium))
-            .padding(.horizontal, compact ? 8 : 12)
-            .padding(.vertical, compact ? 5 : 7)
-            .foregroundStyle(Palette.text)
-            .background(
-                RoundedRectangle(cornerRadius: min(8, Metric.smallRadius + 1), style: .continuous)
-                    .fill(configuration.isPressed ? Palette.hairlineStrong : Palette.card)
-            )
-            .overlay(RoundedRectangle(cornerRadius: min(8, Metric.smallRadius + 1), style: .continuous)
-                .strokeBorder(ThemeSpec.current.cardStyle == .outlined ? Palette.text : Palette.hairlineStrong))
-            .opacity(isEnabled ? 1 : 0.4)
-            .contentShape(Rectangle())
+        ButtonChrome(label: configuration.label, kind: .ghost, compact: compact, isPressed: configuration.isPressed)
     }
 }
 
@@ -289,44 +315,92 @@ struct IconButton: View {
     }
 }
 
+/// A button label that swaps its icon for a spinner while its work runs.
+struct BusyLabel: View {
+    let title: String
+    let systemImage: String
+    var busy = false
+
+    var body: some View {
+        HStack(spacing: 6) {
+            ZStack {
+                Image(systemName: systemImage).opacity(busy ? 0 : 1)
+                if busy { Spinner(size: 11) }
+            }
+            .frame(width: 14)
+            Text(title)
+        }
+        .animation(.easeOut(duration: 0.15), value: busy)
+    }
+}
+
 // MARK: - Segmented controls
 
-/// Pill-shaped segmented control in the style of the dashboard references.
+/// Pill-shaped segmented control. The selection slides between options.
 struct Segmented<Value: Hashable>: View {
     let options: [(Value, String)]
     @Binding var selection: Value
+    @Namespace private var namespace
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         HStack(spacing: 2) {
             ForEach(options.indices, id: \.self) { index in
-                let option = options[index]
-                let selected = option.0 == selection
-                Button { selection = option.0 } label: {
-                    Text(option.1)
-                        .font(Typeface.mono(10.5, .medium))
-                        .tracking(0.6)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .foregroundStyle(selected ? Palette.text : Palette.secondary)
-                        .background(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .fill(selected ? Palette.raised : Color.clear)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .strokeBorder(selected ? Palette.hairlineStrong : Color.clear)
-                        )
-                        .contentShape(Rectangle())
+                SegmentButton(
+                    title: options[index].1,
+                    selected: options[index].0 == selection,
+                    namespace: namespace
+                ) {
+                    let value = options[index].0
+                    if reduceMotion {
+                        selection = value
+                    } else {
+                        withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) { selection = value }
+                    }
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(option.1)
-                .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
         .padding(3)
-        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Palette.well))
-        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Palette.hairline))
+        .background(RoundedRectangle(cornerRadius: Metric.smallRadius + 2, style: .continuous).fill(Palette.well))
+        .overlay(RoundedRectangle(cornerRadius: Metric.smallRadius + 2, style: .continuous).strokeBorder(Palette.hairline))
         .fixedSize()
+    }
+}
+
+private struct SegmentButton: View {
+    let title: String
+    let selected: Bool
+    let namespace: Namespace.ID
+    let action: () -> Void
+    @State private var hovering = false
+    @Environment(\.isEnabled) private var isEnabled
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: max(Metric.smallRadius - 1, 0), style: .continuous)
+        Button(action: action) {
+            Text(title)
+                .font(Typeface.mono(10.5, .medium))
+                .tracking(0.6)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .foregroundStyle(selected || (hovering && isEnabled) ? Palette.text : Palette.secondary)
+                .background {
+                    if selected {
+                        shape.fill(Palette.card)
+                            .overlay(shape.strokeBorder(Palette.hairlineStrong))
+                            .shadow(color: .black.opacity(0.06), radius: 1.5, y: 1)
+                            .matchedGeometryEffect(id: "selection", in: namespace)
+                    } else if hovering && isEnabled {
+                        shape.fill(Palette.hairline)
+                    }
+                }
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .animation(.easeOut(duration: 0.12), value: hovering)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 
@@ -437,38 +511,62 @@ struct Divided: View {
     var body: some View { Rectangle().fill(Palette.hairline).frame(height: 1) }
 }
 
-/// A digest shown short, with a copy-on-click affordance.
+/// A digest shown short. Clicking copies the full value and confirms it briefly.
 struct DigestLabel: View {
     let digest: String
     var length = 8
+    @State private var copied = false
+    @State private var hovering = false
 
     var body: some View {
         Button {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(digest, forType: .string)
+            copyToPasteboard(digest)
+            copied = true
+            Task {
+                try? await Task.sleep(nanoseconds: 1_300_000_000)
+                copied = false
+            }
         } label: {
             HStack(spacing: 4) {
-                Text(Format.short(digest, length)).font(Typeface.mono(10.5))
-                Image(systemName: "doc.on.doc").font(.system(size: 8.5))
+                Text(copied ? "Copied" : Format.short(digest, length)).font(Typeface.mono(10.5))
+                Image(systemName: copied ? "checkmark" : "doc.on.doc").font(.system(size: 8.5, weight: copied ? .bold : .regular))
             }
-            .foregroundStyle(Palette.secondary)
+            .foregroundStyle(copied ? Palette.positive : (hovering ? Palette.text : Palette.secondary))
+            .padding(.horizontal, 4)
+            .padding(.vertical, 1)
+            .background(RoundedRectangle(cornerRadius: 4).fill(hovering ? Palette.hairline : .clear))
+            .animation(.easeOut(duration: 0.12), value: hovering)
+            .animation(.easeOut(duration: 0.15), value: copied)
         }
         .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .pointerCursor()
         .help("Copy \(digest)")
-        .accessibilityLabel("Copy identifier \(Format.short(digest, length))")
+        .accessibilityLabel(copied ? "Copied" : "Copy identifier \(Format.short(digest, length))")
     }
 }
 
-/// Field styling shared by the forms.
+/// Field styling shared by the forms: the border darkens on hover and a ring
+/// in the accent colour shows keyboard focus.
 struct FieldStyle: ViewModifier {
+    @FocusState private var focused: Bool
+    @State private var hovering = false
+
     func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: max(Metric.smallRadius - 1, 0), style: .continuous)
         content
             .textFieldStyle(.plain)
             .font(Typeface.ui(12.5))
+            .focused($focused)
             .padding(.horizontal, 9)
             .padding(.vertical, 6)
-            .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Palette.well))
-            .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Palette.hairline))
+            .background(shape.fill(focused ? Palette.card : Palette.well))
+            .overlay(shape.strokeBorder(focused ? Palette.accent : (hovering ? Palette.hairlineStrong : Palette.hairline),
+                                        lineWidth: focused ? 1.2 : 1))
+            .background(shape.stroke(Palette.accent.opacity(focused ? 0.22 : 0), lineWidth: 4))
+            .onHover { hovering = $0 }
+            .animation(.easeOut(duration: 0.12), value: focused)
+            .animation(.easeOut(duration: 0.12), value: hovering)
     }
 }
 

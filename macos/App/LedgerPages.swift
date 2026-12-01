@@ -228,6 +228,7 @@ struct ActivityPage: View {
                             .padding(.horizontal, 16)
                             .padding(.vertical, 8)
                             .background(selected == event.seq ? Palette.raised : Color.clear)
+                            .rowHover(radius: 0, enabled: selected != event.seq)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)

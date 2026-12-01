@@ -35,6 +35,7 @@ struct PartPage: View {
     @EnvironmentObject private var store: WorkspaceStore
     @State private var step: PartStep = .inspect
     @State private var selectedFeature: String?
+    @State private var hoveredFeature: String?
     @State private var chosenStep = false
 
     var body: some View {
@@ -70,10 +71,13 @@ struct PartPage: View {
                             inspection: inspection,
                             placeholder: inspectionPlaceholder(revision),
                             isWorking: store.isRendering(revision) || store.isBusy("inspect:\(revision.id)"),
-                            selectedFeature: $selectedFeature
+                            selectedFeature: $selectedFeature,
+                            hoveredFeature: hoveredFeature
                         )
                         .frame(height: 470)
                         stepContent(part: part, revision: revision, inspection: inspection)
+                            .id(step)
+                            .transition(.opacity)
                     }
                     .frame(maxWidth: .infinity)
                     PartRail(part: part, revision: revision, inspection: inspection, selectedFeature: $selectedFeature)
@@ -84,6 +88,7 @@ struct PartPage: View {
             .frame(maxWidth: 1480, alignment: .leading)
             .frame(maxWidth: .infinity)
         }
+        .animation(.easeOut(duration: 0.16), value: step)
         .onAppear { if !chosenStep { step = suggestedStep(part: part, revision: revision) } }
     }
 
@@ -91,7 +96,7 @@ struct PartPage: View {
     private func stepContent(part: PartRecord, revision: RevisionRecord, inspection: InspectionReport?) -> some View {
         switch step {
         case .inspect:
-            InspectStep(revision: revision, inspection: inspection, selectedFeature: $selectedFeature)
+            InspectStep(revision: revision, inspection: inspection, selectedFeature: $selectedFeature, hoveredFeature: $hoveredFeature)
         case .requirements:
             RequirementsStep(part: part, revision: revision, inspection: inspection) { step = .manufacture }
         case .manufacture:
@@ -193,7 +198,7 @@ private struct PartHeader: View {
             Spacer()
             revisionMenu
             Button { Task { await store.inspect(revision.id) } } label: {
-                Label("Re-inspect", systemImage: "viewfinder")
+                BusyLabel(title: "Re-inspect", systemImage: "viewfinder", busy: store.isBusy("inspect:\(revision.id)"))
             }
             .buttonStyle(GhostButtonStyle())
             .disabled(store.isBusy("inspect:\(revision.id)"))
@@ -214,6 +219,8 @@ private struct PartHeader: View {
             .padding(.vertical, 3)
             .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Palette.raised))
             .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Palette.hairline))
+            .hoverWash()
+            .help("More actions")
             .accessibilityLabel("More actions")
         }
         .sheet(isPresented: $meshPrompt) {
@@ -244,6 +251,7 @@ private struct PartHeader: View {
         .padding(.vertical, 6)
         .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Palette.raised))
         .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Palette.hairline))
+        .hoverWash()
         .help(isLatest ? "Latest revision" : "An older revision; quotes need the latest")
         .accessibilityLabel("Revision")
     }
@@ -290,9 +298,12 @@ private struct StepBar: View {
                             .padding(.leading, 26)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.bottom, 6)
                     .contentShape(Rectangle())
+                    .rowHover(radius: 6, enabled: !selected)
                 }
                 .buttonStyle(.plain)
+                .help("\(item.title): \(subtitles[item] ?? "")")
                 .accessibilityLabel("Step \(item.rawValue + 1), \(item.title), \(subtitles[item] ?? "")")
             }
         }
@@ -314,6 +325,7 @@ private struct StepBar: View {
                     .foregroundStyle(selected ? Palette.onPrimary : Palette.text)
                     .padding(.horizontal, 14).padding(.vertical, 10)
                     .background(selected ? Palette.primary : Palette.card)
+                    .rowHover(radius: 0, enabled: !selected)
                     .overlay(alignment: .trailing) { Rectangle().fill(Palette.text).frame(width: 1) }
                     .contentShape(Rectangle())
                 }
@@ -337,6 +349,7 @@ private struct StepBar: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 10).padding(.vertical, 8)
                     .background(selected ? Palette.accent : Palette.card)
+                    .rowHover(radius: 0, enabled: !selected)
                     .overlay(Rectangle().strokeBorder(selected ? Palette.accent : Palette.hairlineStrong))
                     .contentShape(Rectangle())
                 }
@@ -359,6 +372,7 @@ private struct StepBar: View {
                     .padding(.leading, 6).padding(.trailing, 12).padding(.vertical, 6)
                     .background(RoundedRectangle(cornerRadius: Metric.smallRadius, style: .continuous).fill(selected ? Palette.raised : .clear))
                     .overlay(RoundedRectangle(cornerRadius: Metric.smallRadius, style: .continuous).strokeBorder(selected ? Palette.hairlineStrong : .clear))
+                    .rowHover(radius: Metric.smallRadius, enabled: !selected)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)

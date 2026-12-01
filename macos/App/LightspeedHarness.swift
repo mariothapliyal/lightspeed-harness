@@ -185,6 +185,7 @@ struct Sidebar: View {
     @EnvironmentObject private var store: WorkspaceStore
     @State private var search = ""
     @State private var partsExpanded = true
+    @FocusState private var searchFocused: Bool
     @Environment(\.accent) private var accent
 
     var body: some View {
@@ -252,24 +253,49 @@ struct Sidebar: View {
     }
 
     private var searchField: some View {
-        HStack(spacing: 7) {
-            Image(systemName: "magnifyingglass").font(.system(size: 11)).foregroundStyle(Palette.tertiary)
+        let shape = RoundedRectangle(cornerRadius: min(8, Metric.smallRadius + 1), style: .continuous)
+        return HStack(spacing: 7) {
+            Image(systemName: "magnifyingglass").font(.system(size: 11)).foregroundStyle(searchFocused ? Palette.text : Palette.tertiary)
             TextField("Search parts", text: $search)
                 .textFieldStyle(.plain)
                 .font(Typeface.ui(12.5))
+                .focused($searchFocused)
                 .onSubmit(openFirstMatch)
+                .onExitCommand {
+                    search = ""
+                    searchFocused = false
+                }
             if !search.isEmpty {
                 Button { search = "" } label: {
                     Image(systemName: "xmark.circle.fill").font(.system(size: 11)).foregroundStyle(Palette.tertiary)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Clear search")
+            } else if !searchFocused {
+                Text("⌘K")
+                    .font(Typeface.mono(10, .medium))
+                    .foregroundStyle(Palette.tertiary)
+                    .padding(.horizontal, 5).padding(.vertical, 1)
+                    .background(RoundedRectangle(cornerRadius: 4).strokeBorder(Palette.hairlineStrong))
+                    .accessibilityHidden(true)
             }
         }
         .padding(.horizontal, 9)
         .padding(.vertical, 6)
-        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Palette.well))
-        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Palette.hairline))
+        .background(shape.fill(searchFocused ? Palette.card : Palette.well))
+        .overlay(shape.strokeBorder(searchFocused ? Palette.accent : Palette.hairline, lineWidth: searchFocused ? 1.2 : 1))
+        .background(shape.stroke(Palette.accent.opacity(searchFocused ? 0.22 : 0), lineWidth: 4))
+        .animation(.easeOut(duration: 0.12), value: searchFocused)
+        .background {
+            Button("Search parts") { searchFocused = true }
+                .keyboardShortcut("k")
+                .opacity(0)
+                .accessibilityHidden(true)
+        }
+        .onAppear {
+            // Don't take keyboard focus at launch; ⌘K or a click brings it here.
+            DispatchQueue.main.async { searchFocused = false }
+        }
     }
 
     private var workspaceCard: some View {
@@ -294,6 +320,7 @@ struct Sidebar: View {
         .padding(8)
         .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Palette.raised))
         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Palette.hairline))
+        .hoverWash(radius: 10)
     }
 
     private var filteredParts: [PartRecord] {
@@ -338,6 +365,7 @@ struct Sidebar: View {
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
                     .contentShape(Rectangle())
+                    .rowHover(radius: 8)
             }
             Rectangle().fill(Palette.hairline).frame(height: 1).padding(.vertical, 8)
             HStack(spacing: 9) {
@@ -443,6 +471,7 @@ struct NavRow: View {
                 RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(selected ? Palette.hairline : .clear)
             )
             .contentShape(Rectangle())
+            .rowHover(radius: 8, enabled: !selected)
         }
         .buttonStyle(.plain)
         .accessibilityLabel(title)
@@ -478,6 +507,7 @@ private struct PartTreeRow: View {
             .padding(.vertical, 1)
             .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(selected ? Palette.raised : .clear))
             .contentShape(Rectangle())
+            .rowHover(radius: 7, enabled: !selected)
         }
         .buttonStyle(.plain)
         .accessibilityLabel("Part \(part.name), \(status.title)")
@@ -515,7 +545,7 @@ struct TopBar: View {
             MonoLabel(store.tenant)
             MonoLabel("/")
             if case .part(let id) = store.route {
-                Button { store.route = .parts } label: { MonoLabel("Parts") }.buttonStyle(.plain)
+                Button { store.route = .parts } label: { MonoLabel("Parts") }.buttonStyle(.plain).pointerCursor()
                 MonoLabel("/")
                 MonoLabel(store.state.part(id)?.name ?? id, color: Palette.text)
             } else {
@@ -558,15 +588,21 @@ struct TopBar: View {
 
 struct BannerHost: View {
     @EnvironmentObject private var store: WorkspaceStore
+    @State private var hovering = false
 
     var body: some View {
         Group {
             if let banner = store.banner {
                 BannerView(banner: banner) { store.banner = nil }
+                    .onHover { hovering = $0 }
                     .padding(.bottom, 18)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                     .task(id: banner.id) {
                         try? await Task.sleep(nanoseconds: banner.kind == .failure ? 9_000_000_000 : 4_500_000_000)
+                        // Hold the banner while the pointer rests on it.
+                        while hovering && !Task.isCancelled {
+                            try? await Task.sleep(nanoseconds: 400_000_000)
+                        }
                         if store.banner?.id == banner.id { store.banner = nil }
                     }
             }

@@ -84,6 +84,8 @@ struct DrawingViewport: View {
     var placeholder: String = "No drawing yet"
     var isWorking = false
     @Binding var selectedFeature: String?
+    /// A feature pointed at elsewhere (a table row); drawn as if selected while hovered.
+    var hoveredFeature: String?
     @State private var view: ViewChoice = .initial
     @State private var zoom: CGFloat = 1
     @State private var pan: CGSize = .zero
@@ -136,7 +138,7 @@ struct DrawingViewport: View {
         switch view {
         case .single(let single):
             PartCanvas(lines: drawing.lines(single), view: single, inspection: inspection,
-                       selectedFeature: selectedFeature, zoom: zoom, pan: pan, detailed: true)
+                       selectedFeature: hoveredFeature ?? selectedFeature, zoom: zoom, pan: pan, detailed: true)
         case .sheet:
             GeometryReader { proxy in
                 let height = proxy.size.height
@@ -170,7 +172,7 @@ struct DrawingViewport: View {
     private func labelled(_ drawing: Drawing, _ single: Drawing.View, scale: CGFloat?) -> some View {
         ZStack(alignment: .topLeading) {
             PartCanvas(lines: drawing.lines(single), view: single, inspection: inspection,
-                       selectedFeature: selectedFeature, zoom: zoom, pan: pan, detailed: true, fixedScale: scale, inset: 54)
+                       selectedFeature: hoveredFeature ?? selectedFeature, zoom: zoom, pan: pan, detailed: true, fixedScale: scale, inset: 54)
             MonoLabel("\(single.title) · \(single.axes)").padding(.leading, 18)
         }
     }
@@ -179,7 +181,7 @@ struct DrawingViewport: View {
         ZStack(alignment: .bottomLeading) {
             ViewportBackground()
             PartCanvas(lines: drawing.lines(single), view: single, inspection: inspection,
-                       selectedFeature: selectedFeature, zoom: zoom, pan: pan, detailed: false)
+                       selectedFeature: hoveredFeature ?? selectedFeature, zoom: zoom, pan: pan, detailed: false)
             MonoLabel(single.title).padding(10)
         }
         .contentShape(Rectangle())

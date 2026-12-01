@@ -8,6 +8,7 @@ struct InspectStep: View {
     let revision: RevisionRecord
     let inspection: InspectionReport?
     @Binding var selectedFeature: String?
+    @Binding var hoveredFeature: String?
     @EnvironmentObject private var store: WorkspaceStore
 
     var body: some View {
@@ -25,7 +26,7 @@ struct InspectStep: View {
             Panel("Inspection") {
                 EmptyState(icon: "viewfinder", title: "Not inspected yet",
                            message: "Inspection checks the solid is closed, measures it exactly and finds holes and bosses.") {
-                    Button { Task { await store.inspect(revision.id) } } label: { Label("Inspect now", systemImage: "viewfinder") }
+                    Button { Task { await store.inspect(revision.id) } } label: { BusyLabel(title: "Inspect now", systemImage: "viewfinder", busy: store.isBusy("inspect:\(revision.id)")) }
                         .buttonStyle(AccentButtonStyle())
                         .disabled(store.isBusy("inspect:\(revision.id)"))
                 }
@@ -69,7 +70,7 @@ struct InspectStep: View {
                 }
             }
         }) {
-            CharacteristicsTable(rows: rows, selectedFeature: $selectedFeature)
+            CharacteristicsTable(rows: rows, selectedFeature: $selectedFeature, hoveredFeature: $hoveredFeature)
             HStack(spacing: 22) {
                 summaryFigure("Volume", "\(Format.mm(inspection.volume)) mm³")
                 summaryFigure("Surface area", "\(Format.mm(inspection.area)) mm²")
@@ -221,7 +222,7 @@ struct RequirementsStep: View {
                         .help("Read a plain-text request into requirements and open questions")
                     Button {
                         Task { await store.checkRequirements(revision.id) }
-                    } label: { Label("Check requirements", systemImage: "checklist") }
+                    } label: { BusyLabel(title: "Check requirements", systemImage: "checklist", busy: store.isBusy("requirements-check:\(revision.id)")) }
                         .buttonStyle(AccentButtonStyle())
                         .disabled(store.isBusy("requirements-check:\(revision.id)"))
                 }
@@ -489,7 +490,7 @@ struct ManufactureStep: View {
         let evidence = store.state.latestEvidence("dfm.check", for: revision.id)
         VStack(alignment: .leading, spacing: Metric.gutter) {
             Panel("Manufacturability", subtitle: "Checks the part against the shop's declared machines: travel, material, and tool diameter and reach.", accessory: {
-                Button { Task { await store.checkDFM(revision.id) } } label: { Label("Run check", systemImage: "gearshape.2") }
+                Button { Task { await store.checkDFM(revision.id) } } label: { BusyLabel(title: "Run check", systemImage: "gearshape.2", busy: store.isBusy("dfm:\(revision.id)")) }
                     .buttonStyle(AccentButtonStyle())
                     .disabled(store.profiles.isEmpty || !stepModel || store.isBusy("dfm:\(revision.id)"))
             }) {
@@ -602,7 +603,7 @@ private struct OptionsPanel: View {
     var body: some View {
         let options = store.options[revision.id]
         Panel("Options", subtitle: "Estimated effects of changes. No CAD is edited and feasibility is not guaranteed.", accessory: {
-            Button { Task { await store.proposeOptions(revision.id) } } label: { Label("Estimate options", systemImage: "wand.and.stars") }
+            Button { Task { await store.proposeOptions(revision.id) } } label: { BusyLabel(title: "Estimate options", systemImage: "wand.and.stars", busy: store.isBusy("options:\(revision.id)")) }
                 .buttonStyle(GhostButtonStyle())
                 .disabled(store.isBusy("options:\(revision.id)"))
         }) {
@@ -741,7 +742,7 @@ struct QuoteStep: View {
                 Button {
                     Task { await store.requestQuote(revision.id, quantity: Int(quantity)) }
                 } label: {
-                    Label("Price this job", systemImage: "dollarsign.circle").frame(maxWidth: .infinity)
+                    BusyLabel(title: "Price this job", systemImage: "dollarsign.circle", busy: store.isBusy("quote:\(revision.id)")).frame(maxWidth: .infinity)
                 }
                 .buttonStyle(AccentButtonStyle())
                 .disabled((Int(quantity) ?? 0) <= 0 || store.isBusy("quote:\(revision.id)"))

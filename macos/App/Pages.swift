@@ -291,6 +291,7 @@ struct PartCard: View {
         }
         .buttonStyle(.plain)
         .onHover { hover = $0 }
+        .hoverLift()
         .accessibilityLabel("Open part \(part.name)")
     }
 }
@@ -562,6 +563,7 @@ struct QuotesPage: View {
             .foregroundStyle(Palette.text)
             .padding(.horizontal, 14).padding(.vertical, 10)
             .background(selected ? Palette.raised : Color.clear)
+            .rowHover(radius: 0, enabled: !selected)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

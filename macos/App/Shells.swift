@@ -41,6 +41,7 @@ struct TopTabsBar: View {
                             .font(Typeface.ui(13, selected ? .medium : .regular))
                             .foregroundStyle(selected ? Palette.text : Palette.secondary)
                             .padding(.vertical, 15)
+                            .contentShape(Rectangle())
                             .overlay(alignment: .bottom) {
                                 Rectangle().fill(selected ? Palette.text : .clear).frame(height: 2)
                             }
@@ -87,6 +88,7 @@ struct IconRail: View {
                     .frame(width: 64, height: 54)
                     .background(selected ? Palette.canvas : .clear)
                     .overlay(alignment: .leading) { Rectangle().fill(selected ? Palette.accent : .clear).frame(width: 2) }
+                    .rowHover(radius: 0, enabled: !selected)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -193,6 +195,7 @@ struct RibbonBar: View {
             .foregroundStyle(Palette.text)
             .frame(minWidth: 56)
             .padding(.vertical, 5)
+            .rowHover(radius: 4, enabled: enabled)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -333,6 +336,7 @@ struct ModelTree: View {
             .padding(.trailing, 10)
             .padding(.vertical, 4)
             .background(selected ? Palette.accent.opacity(0.28) : .clear)
+            .rowHover(radius: 0, enabled: !selected)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -395,21 +399,30 @@ struct ImportButton: View {
 
 struct LedgerButton: View {
     @EnvironmentObject private var store: WorkspaceStore
+    @State private var hovering = false
 
     var body: some View {
         Button { Task { await store.verify() } } label: {
             HStack(spacing: 6) {
-                Circle().fill(color).frame(width: 6, height: 6)
-                Text(text).font(Typeface.mono(10.5, .medium))
+                if store.isBusy("verify") {
+                    Spinner(size: 8)
+                } else {
+                    Circle().fill(color).frame(width: 6, height: 6)
+                }
+                Text(store.isBusy("verify") ? "VERIFYING" : text).font(Typeface.mono(10.5, .medium))
                 Text("· \(store.state.seq)").font(Typeface.mono(10.5)).foregroundStyle(Palette.tertiary)
             }
             .foregroundStyle(Palette.secondary)
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
             .background(RoundedRectangle(cornerRadius: max(Metric.smallRadius, 0) + 6).fill(Palette.raised))
-            .overlay(RoundedRectangle(cornerRadius: max(Metric.smallRadius, 0) + 6).strokeBorder(Palette.hairline))
+            .overlay(RoundedRectangle(cornerRadius: max(Metric.smallRadius, 0) + 6)
+                .strokeBorder(hovering ? Palette.hairlineStrong : Palette.hairline))
+            .onHover { hovering = $0 }
+            .animation(.easeOut(duration: 0.12), value: hovering)
         }
         .buttonStyle(.plain)
+        .disabled(store.isBusy("verify"))
         .help("Rebuild the state from the log and re-check every stored file")
         .accessibilityLabel("Verify ledger")
     }

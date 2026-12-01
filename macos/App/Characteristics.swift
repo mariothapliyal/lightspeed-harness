@@ -86,6 +86,7 @@ struct Characteristic: Identifiable {
 struct CharacteristicsTable: View {
     let rows: [Characteristic]
     @Binding var selectedFeature: String?
+    @Binding var hoveredFeature: String?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -94,6 +95,9 @@ struct CharacteristicsTable: View {
                 CharacteristicRow(row: row, selected: row.featureID != nil && row.featureID == selectedFeature) {
                     guard let feature = row.featureID else { return }
                     selectedFeature = selectedFeature == feature ? nil : feature
+                }
+                .onHover { inside in
+                    if inside { hoveredFeature = row.featureID } else if hoveredFeature == row.featureID { hoveredFeature = nil }
                 }
                 if row.id != rows.last?.id { Divided() }
             }
@@ -125,6 +129,7 @@ private struct CharacteristicRow: View {
         Button(action: action) {
             HStack(spacing: 10) {
                 Balloon(text: row.balloon, filled: selected).frame(width: 26, alignment: .leading)
+                    .help(row.featureID.map { "Feature \($0)" } ?? "Bounding box")
                 VStack(alignment: .leading, spacing: 2) {
                     Text(row.title).font(Typeface.ui(12.5, .medium)).foregroundStyle(Palette.text)
                     if let detail = row.detail {
@@ -144,6 +149,7 @@ private struct CharacteristicRow: View {
             .padding(.vertical, 9)
             .background(selected ? Palette.accent.opacity(0.08) : .clear)
             .overlay(alignment: .leading) { Rectangle().fill(selected ? Palette.accent : .clear).frame(width: 3) }
+            .rowHover(radius: 0, enabled: !selected && row.featureID != nil)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
