@@ -215,6 +215,7 @@ fn revise(hub: &Hub, parent: Option<Digest>, lines: Value) -> Digest {
             hub,
             "agent-1",
             ProductCommand::Revise {
+                change: None,
                 product: stand(),
                 parent,
                 lines: serde_json::from_value(lines).unwrap(),
@@ -635,6 +636,7 @@ fn a_study_stops_at_its_time_and_spend_and_refuses_what_it_cannot_judge() {
             &hub,
             "agent-1",
             ProductCommand::Revise {
+                change: None,
                 product: ProductId::parse("other").unwrap(),
                 parent: None,
                 lines: serde_json::from_value(design(1).lines).unwrap(),

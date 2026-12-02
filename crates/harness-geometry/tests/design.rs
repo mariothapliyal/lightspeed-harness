@@ -519,6 +519,7 @@ fn a_stand_in_agent_takes_a_brief_to_a_checked_candidate() {
     // It makes the product revision from the rebuilt parts only.
     let stand = digest(
         &product(&agent, ProductCommand::Revise {
+            change: None,
             product: ProductId::parse("stand").unwrap(),
             parent: None,
             lines: serde_json::from_value(json!([

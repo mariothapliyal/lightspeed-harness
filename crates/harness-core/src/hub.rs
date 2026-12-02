@@ -19,6 +19,7 @@ use crate::design::{DesignCommand, DesignWorker};
 use crate::error::{Error, Result};
 use crate::event::{EventKind, FsEventLog, RunLink, TenantLock};
 use crate::evidence::EvidenceContent;
+use crate::gate::GateCommand;
 use crate::geometry::{GeometryInput, GeometryReport, GeometryWorker};
 use crate::ids::{ActorId, Digest, PartId, TenantId};
 use crate::intake::{self, Proposal};
@@ -238,6 +239,11 @@ impl Command {
         Self::Product(ProductCommand::Study(StudyCommand::Conclude { .. })) => "study.conclude",
         Self::Product(ProductCommand::Study(StudyCommand::Choose { .. })) => "study.choose",
         Self::Product(ProductCommand::Study(StudyCommand::Show { .. })) => "study.show",
+        Self::Product(ProductCommand::Gate(GateCommand::Check { .. })) => "gate.check",
+        Self::Product(ProductCommand::Gate(GateCommand::Accept { .. })) => "gate.accept",
+        Self::Product(ProductCommand::Gate(GateCommand::Pass { .. })) => "gate.pass",
+        Self::Product(ProductCommand::Gate(GateCommand::Show { .. })) => "gate.show",
+        Self::Product(ProductCommand::Impact { .. }) => "product.impact",
         Self::Product(ProductCommand::Import { .. }) => "product.import",
         Self::Product(ProductCommand::Export { .. }) => "product.export",
         Self::Product(ProductCommand::Sourcing(SourcingCommand::AddCatalogueItem { .. })) => "catalogue.add",
@@ -282,6 +288,12 @@ impl Command {
                     | Self::Product(ProductCommand::Assembly(AssemblyCommand::Check { .. }))
                     | Self::Product(ProductCommand::Verify(_))
                     | Self::Product(ProductCommand::Study(_))
+                    | Self::Product(ProductCommand::Gate(_))
+                    | Self::Product(ProductCommand::Impact { .. })
+                    | Self::Product(ProductCommand::Revise { .. })
+                    | Self::Product(ProductCommand::Update { .. })
+                    | Self::Product(ProductCommand::Import { .. })
+                    | Self::Product(ProductCommand::Assembly(AssemblyCommand::ImportStep { .. }))
             )
     }
 }
@@ -605,6 +617,32 @@ impl Hub {
             "The shop declarations changed again while this command was being planned.",
             "Retry the command against the current shop declarations.",
         ))
+    }
+
+    /// What a product command may know besides the tenant's records: the
+    /// clock, the actor, and when asked, the quotes that are valid now.
+    pub(crate) fn product_env<'a>(
+        &self,
+        context: &'a Context,
+        state: &'a TenantState,
+        shop: Option<(&TenantId, &TenantState)>,
+        reads_quotes: bool,
+    ) -> Result<Env<'a>> {
+        let now_ms = self.clock.now_ms();
+        let mut valid_quotes = Vec::new();
+        if reads_quotes {
+            for (digest, quote) in &state.quotes {
+                if shop_commands::quote_status(state, shop, quote, now_ms)? == "valid" {
+                    valid_quotes.push((digest, quote));
+                }
+            }
+        }
+        Ok(Env {
+            now_ms,
+            actor: &context.actor,
+            run: context.run.as_ref().map(|link| &link.run),
+            valid_quotes,
+        })
     }
 
     fn commit_plan(
@@ -949,27 +987,19 @@ impl Hub {
                     }
                     other => other,
                 };
-                let now_ms = self.clock.now_ms();
-                let mut valid_quotes = Vec::new();
-                if matches!(
+                let reads_quotes = matches!(
                     command,
                     ProductCommand::Sourcing(SourcingCommand::RollUp { .. })
                         | ProductCommand::Export { .. }
                         | ProductCommand::Verify(_)
                         | ProductCommand::Study(_)
-                ) {
-                    for (digest, quote) in &state.quotes {
-                        if shop_commands::quote_status(state, shop, quote, now_ms)? == "valid" {
-                            valid_quotes.push((digest, quote));
-                        }
-                    }
-                }
-                let env = Env {
-                    now_ms,
-                    actor: &context.actor,
-                    run: context.run.as_ref().map(|link| &link.run),
-                    valid_quotes,
-                };
+                        | ProductCommand::Gate(_)
+                        | ProductCommand::Impact { .. }
+                        | ProductCommand::Revise { .. }
+                        | ProductCommand::Update { .. }
+                        | ProductCommand::Import { .. }
+                );
+                let env = self.product_env(context, state, shop, reads_quotes)?;
                 let command = match command {
                     ProductCommand::Study(study) => {
                         let (records, result, packet) =

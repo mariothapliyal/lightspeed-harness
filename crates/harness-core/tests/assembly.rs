@@ -365,6 +365,7 @@ fn check(
         &ok(product(
             hub,
             ProductCommand::Revise {
+                change: None,
                 product: ProductId::parse("box").unwrap(),
                 parent,
                 lines: serde_json::from_value(json!([
@@ -599,6 +600,7 @@ fn requirements_are_verified_from_the_assembly_check_of_the_exact_revision() {
         &ok(product(
             &hub,
             ProductCommand::Revise {
+                change: None,
                 product: ProductId::parse("box").unwrap(),
                 parent: Some(sunk),
                 lines: serde_json::from_value(json!([
@@ -637,6 +639,7 @@ fn a_step_assembly_imports_as_one_line_per_distinct_part() {
         assembly(
             &hub,
             AssemblyCommand::ImportStep {
+                change: None,
                 product: ProductId::parse("stack").unwrap(),
                 step: FileBytes(bytes.to_vec()),
             },
@@ -699,6 +702,7 @@ fn a_step_assembly_imports_as_one_line_per_distinct_part() {
         &assembly(
             &hub,
             AssemblyCommand::ImportStep {
+                change: None,
                 product: ProductId::parse("missing").unwrap(),
                 step: FileBytes(file),
             },
@@ -737,6 +741,7 @@ fn bad_interfaces_placements_and_worker_facts_are_refused_and_write_nothing() {
         product(
             &hub,
             ProductCommand::Revise {
+                change: None,
                 product: ProductId::parse("box").unwrap(),
                 parent: None,
                 lines: serde_json::from_value(json!([

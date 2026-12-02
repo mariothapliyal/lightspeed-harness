@@ -92,6 +92,7 @@ fn revise(hub: &Hub, parent: Option<Digest>, lines: Value) -> Digest {
             hub,
             "mario",
             ProductCommand::Revise {
+                change: None,
                 product: stand(),
                 parent,
                 lines: serde_json::from_value(lines).unwrap(),

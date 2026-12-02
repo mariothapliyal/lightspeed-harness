@@ -16,6 +16,7 @@ use harness_core::design::{
     DesignCommand, FileBytes, Parameter, Prediction, SourceInput, SubmitInput,
 };
 use harness_core::exchange::{self, Format};
+use harness_core::gate::{ChangeRequest, GateCommand, GateTarget, Level};
 use harness_core::lots::UnitCommand;
 use harness_core::product::{Item, Line, ProductCommand, Target};
 use harness_core::requirement::{Measure, RequirementContent, RequirementKind, Source};
@@ -156,6 +157,9 @@ enum Action {
     /// Compare many candidates for one question; the hub ranks them.
     #[command(subcommand)]
     Study(Study),
+    /// Check, accept findings of and pass a product revision's maturity gates.
+    #[command(subcommand)]
+    Gate(Gate),
     /// Hand in a design for the hub to rebuild and check.
     #[command(subcommand)]
     Design(Design),
@@ -276,9 +280,17 @@ enum Product {
         /// The product revision this one replaces. Required unless it is the product's first.
         #[arg(long)]
         parent: Option<String>,
+        #[command(flatten)]
+        change: ChangeArgs,
     },
     /// Record a product revision whose lines name the latest revision of each part and sub-assembly.
-    Update { product: String },
+    Update {
+        product: String,
+        #[command(flatten)]
+        change: ChangeArgs,
+    },
+    /// Show what a change from one product revision to another makes stale.
+    Impact { from: String, to: String },
     /// Show the engineering bill of materials of a product revision.
     Bom {
         revision: String,
@@ -293,6 +305,8 @@ enum Product {
         /// bom-toml, csv or markdown. Taken from the file name when left out.
         #[arg(long)]
         format: Option<String>,
+        #[command(flatten)]
+        change: ChangeArgs,
     },
     /// Write a product revision's bill of materials, or its cost, as text.
     Export {
@@ -334,6 +348,26 @@ enum Product {
         #[arg(long, group = "target")]
         artifact: Option<String>,
     },
+}
+
+/// Why a new revision of a baselined product is made, and what it closes.
+#[derive(Args)]
+struct ChangeArgs {
+    /// Why this change is made. Required once a revision of the product holds a gate level.
+    #[arg(long)]
+    reason: Option<String>,
+    /// A gate finding key, or a failed requirement, this change closes. May be given more than once.
+    #[arg(long = "closes", requires = "reason")]
+    closes: Vec<String>,
+}
+
+impl ChangeArgs {
+    fn request(self) -> Option<ChangeRequest> {
+        self.reason.map(|reason| ChangeRequest {
+            reason,
+            closes: self.closes,
+        })
+    }
 }
 
 /// One line of a build, named by its item. Give exactly one of the first three.
@@ -510,7 +544,12 @@ enum Assembly {
     /// Show the latest assembly check of a product revision.
     Show { revision: String },
     /// Make a product revision from a STEP assembly: one line per distinct part.
-    Import { product: String, step: PathBuf },
+    Import {
+        product: String,
+        step: PathBuf,
+        #[command(flatten)]
+        change: ChangeArgs,
+    },
 }
 
 fn assembly(action: Assembly) -> Result<Request, Error> {
@@ -524,9 +563,14 @@ fn assembly(action: Assembly) -> Result<Request, Error> {
         Assembly::Show { revision } => AssemblyCommand::Show {
             revision: Digest::parse(&revision)?,
         },
-        Assembly::Import { product, step } => AssemblyCommand::ImportStep {
+        Assembly::Import {
+            product,
+            step,
+            change,
+        } => AssemblyCommand::ImportStep {
             product: ProductId::parse(&product)?,
             step: FileBytes(read_bounded(&step, MAX_ARTIFACT_BYTES)?),
+            change: change.request(),
         },
     };
     Ok(Request::Command(Box::new(Command::Product(
@@ -601,6 +645,66 @@ fn study(action: Study) -> Result<Request, Error> {
         Study::Show { study } => StudyCommand::Show { study: id(&study)? },
     };
     Ok(Request::Command(Box::new(wrap(command))))
+}
+
+#[derive(Subcommand)]
+enum Gate {
+    /// List every condition of a gate for one exact revision: what is met and what is missing.
+    Check {
+        revision: String,
+        /// concept, prototype, pilot or production.
+        level: String,
+    },
+    /// Accept one missing finding the hub marks acceptable. Only a person named in the sourcing policy may.
+    Accept {
+        revision: String,
+        level: String,
+        /// The finding's key, as gate check lists it.
+        #[arg(long)]
+        finding: String,
+        #[arg(long)]
+        reason: String,
+    },
+    /// Record the gate as passed when nothing is missing. Only a person named in the sourcing policy may.
+    Pass { revision: String, level: String },
+    /// Show the levels a product's revisions hold, who passed them and when, and acceptances.
+    Show {
+        /// A product id, or one product revision.
+        target: String,
+    },
+}
+
+fn gate(action: Gate) -> Result<Request, Error> {
+    let command = match action {
+        Gate::Check { revision, level } => GateCommand::Check {
+            revision: Digest::parse(&revision)?,
+            level: Level::parse(&level)?,
+        },
+        Gate::Accept {
+            revision,
+            level,
+            finding,
+            reason,
+        } => GateCommand::Accept {
+            revision: Digest::parse(&revision)?,
+            level: Level::parse(&level)?,
+            key: finding,
+            reason,
+        },
+        Gate::Pass { revision, level } => GateCommand::Pass {
+            revision: Digest::parse(&revision)?,
+            level: Level::parse(&level)?,
+        },
+        Gate::Show { target } => GateCommand::Show {
+            target: match Digest::parse(&target) {
+                Ok(revision) => GateTarget::Revision(revision),
+                Err(_) => GateTarget::Product(ProductId::parse(&target)?),
+            },
+        },
+    };
+    Ok(Request::Command(Box::new(Command::Product(
+        ProductCommand::Gate(command),
+    ))))
 }
 
 #[derive(Subcommand)]
@@ -1264,6 +1368,7 @@ fn product(action: Product) -> Result<Request, Error> {
             product,
             file,
             format: stated,
+            change,
         } => {
             let stated = match stated {
                 Some(stated) => stated,
@@ -1280,6 +1385,7 @@ fn product(action: Product) -> Result<Request, Error> {
             ProductCommand::Import {
                 product: ProductId::parse(&product)?,
                 doc: exchange::parse(format(&stated)?, &text)?,
+                change: change.request(),
             }
         }
         Product::Export {
@@ -1320,13 +1426,20 @@ fn product(action: Product) -> Result<Request, Error> {
             product,
             lines,
             parent,
+            change,
         } => ProductCommand::Revise {
             product: ProductId::parse(&product)?,
             parent: parent.as_deref().map(Digest::parse).transpose()?,
             lines: serde_json::from_slice::<Vec<Line>>(&read_bounded(&lines, MAX_SPEC_BYTES)?)?,
+            change: change.request(),
         },
-        Product::Update { product } => ProductCommand::Update {
+        Product::Update { product, change } => ProductCommand::Update {
             product: ProductId::parse(&product)?,
+            change: change.request(),
+        },
+        Product::Impact { from, to } => ProductCommand::Impact {
+            from: Digest::parse(&from)?,
+            to: Digest::parse(&to)?,
         },
         Product::Bom { revision, flat } => ProductCommand::Bom {
             revision: Digest::parse(&revision)?,
@@ -1525,6 +1638,7 @@ fn request(action: Action, actor: &ActorId) -> Result<Request, Error> {
         Action::Build(action) => return build(action),
         Action::Design(action) => return design(action),
         Action::Study(action) => return study(action),
+        Action::Gate(action) => return gate(action),
         Action::Assembly(action) => return assembly(action),
         Action::Requirement(action) => return requirement(action),
         Action::Assume(action) => return assume(action),

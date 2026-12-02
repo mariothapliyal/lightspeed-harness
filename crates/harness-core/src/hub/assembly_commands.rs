@@ -14,6 +14,7 @@ use crate::assembly::{
 use crate::canonical;
 use crate::error::{Error, Result};
 use crate::event::EventKind;
+use crate::gate::ChangeRequest;
 use crate::ids::{Digest, PartId, ProductId, TenantId};
 use crate::product::{
     Decimal, Designator, Item, Line, ProductEvent, ProductRevisionContent, Quantity, Route, Unit,
@@ -154,9 +155,11 @@ impl Hub {
                 plan.result = result;
                 Ok(plan.event(event(AssemblyEvent::Checked { content })))
             }
-            AssemblyCommand::ImportStep { product, step } => {
-                self.plan_assembly_import(state, product, step.0)
-            }
+            AssemblyCommand::ImportStep {
+                product,
+                step,
+                change,
+            } => self.plan_assembly_import(context, state, shop, product, step.0, change),
         }
     }
 
@@ -565,9 +568,12 @@ impl Hub {
 
     fn plan_assembly_import(
         &self,
+        context: &Context,
         state: &TenantState,
+        shop: Option<(&TenantId, &TenantState)>,
         product: ProductId,
         step: Vec<u8>,
+        change: Option<ChangeRequest>,
     ) -> Result<Plan> {
         let record = state
             .products
@@ -677,8 +683,19 @@ impl Hub {
         .meta("product_revision", revision.as_str())
         .meta("lines", summary)
         .next("Run assembly.check on the new product revision.");
-        Ok(plan.event(EventKind::Product {
-            record: ProductEvent::RevisionCreated { revision, content },
-        }))
+        let env = self.product_env(context, state, shop, true)?;
+        let mut result = std::mem::replace(&mut plan.result, ToolResult::success(""));
+        let records = state.products.with_change(
+            vec![ProductEvent::RevisionCreated { revision, content }],
+            change,
+            &mut result,
+            state,
+            &env,
+        )?;
+        plan.result = result;
+        for record in records {
+            plan = plan.event(EventKind::Product { record });
+        }
+        Ok(plan)
     }
 }

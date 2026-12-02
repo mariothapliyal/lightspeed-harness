@@ -451,7 +451,11 @@ impl VerificationState {
     }
 
     /// The latest structural record for a product revision and a feature.
-    fn latest_structural(&self, revision: &Digest, feature: &str) -> Option<&StructuralRecord> {
+    pub(crate) fn latest_structural(
+        &self,
+        revision: &Digest,
+        feature: &str,
+    ) -> Option<&StructuralRecord> {
         self.structural.iter().rev().find(|record| {
             &record.content.product_revision == revision && record.content.feature == feature
         })

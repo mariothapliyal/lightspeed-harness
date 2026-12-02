@@ -742,3 +742,97 @@ fn a_stored_fieldcraft_report_verifies_a_structural_requirement_from_the_command
     assert_eq!(row["state"], "verified_by_analysis", "{row:#}");
     assert_eq!(row["result"]["content"]["truth"], "simulated");
 }
+
+#[test]
+fn a_product_passes_its_concept_gate_and_a_later_revision_needs_a_reason_from_the_command_line() {
+    let lsh = Lsh::new();
+    let write = |name: &str, value: Value| {
+        let path = lsh.root.path().join(name);
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        path.to_str().unwrap().to_owned()
+    };
+    let policy = write(
+        "policy.json",
+        serde_json::json!({ "offer_validity_days": 30, "gst_basis_points": 1500, "approvers": ["mario"] }),
+    );
+    lsh.ok(&["offer", "policy", &policy]);
+    lsh.ok(&["product", "create", "stand", "Stand"]);
+    let list = lsh.root.path().join("bom.csv");
+    std::fs::write(&list, "Name,Qty\nM5 screw,4\n").unwrap();
+    let imported = lsh.ok(&["product", "import", "stand", list.to_str().unwrap()]);
+    let revision = imported["metadata"]["product_revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let screw = imported["metadata"]["catalogue_items_added"][0]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Nothing confirmed yet: the check runs, lists what is missing and exits 3.
+    let (code, missing) = lsh.run(&["gate", "check", &revision, "concept"]);
+    assert_eq!(code, 3, "{missing:#}");
+    assert_eq!(missing["metadata"]["passed"], false);
+    assert_eq!(
+        missing["metadata"]["missing"][0]["key"],
+        "requirements:none_confirmed"
+    );
+    let (code, _) = lsh.run(&["gate", "pass", &revision, "concept"]);
+    assert_eq!(code, 1, "a gate with something missing is refused");
+
+    let requirement = write(
+        "requirement.json",
+        serde_json::json!({
+            "product": "stand", "statement": "At most three different items.", "source": "Brief",
+            "method": "analysis", "check": { "check": "distinct_items_at_most", "count": 3 }
+        }),
+    );
+    let id = lsh.ok(&["requirement", "add", &requirement])["metadata"]["requirement"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    lsh.ok(&["requirement", "confirm", &id]);
+    assert_eq!(
+        lsh.ok(&["gate", "check", &revision, "concept"])["metadata"]["passed"],
+        true
+    );
+    lsh.ok(&["gate", "pass", &revision, "concept"]);
+    let (code, prototype) = lsh.run(&["gate", "check", &revision, "prototype"]);
+    assert_eq!(code, 3, "{prototype:#}");
+    let shown = lsh.ok(&["gate", "show", "stand"]);
+    assert_eq!(shown["metadata"]["revisions"][0]["holds"], "concept");
+
+    // The product is baselined: a new revision needs a reason.
+    let lines = write(
+        "lines.json",
+        serde_json::json!([{ "designator": "B001", "item": { "catalogue": screw }, "quantity": { "value": 6, "unit": "each" }, "route": "buy" }]),
+    );
+    let (code, value) = lsh.run(&["product", "revise", "stand", &lines, "--parent", &revision]);
+    assert_eq!(code, 1, "{value:#}");
+    assert!(value["summary"]
+        .as_str()
+        .unwrap()
+        .contains("needs a reason"));
+    let changed = lsh.ok(&[
+        "product",
+        "revise",
+        "stand",
+        &lines,
+        "--parent",
+        &revision,
+        "--reason",
+        "Two more screws.",
+        "--closes",
+        "assembly:not_checked",
+    ]);
+    let second = changed["metadata"]["product_revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(changed["metadata"]["change"]["reason"], "Two more screws.");
+    let impact = lsh.ok(&["product", "impact", &revision, &second]);
+    assert_eq!(
+        impact["metadata"]["costs_void"],
+        serde_json::json!(["B001"])
+    );
+}

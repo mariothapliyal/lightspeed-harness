@@ -323,6 +323,9 @@ pub enum AssemblyCommand {
     ImportStep {
         product: ProductId,
         step: FileBytes,
+        /// Required once the product is baselined.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        change: Option<crate::gate::ChangeRequest>,
     },
 }
 
