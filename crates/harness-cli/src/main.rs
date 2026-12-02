@@ -255,7 +255,7 @@ enum Research {
     },
     /// List practices in force, narrowed by subject and conditions.
     Practices {
-        /// strategy, tool, material or setting.
+        /// strategy, tool, material, setting or design.
         #[arg(long)]
         subject: Option<String>,
         /// A condition as KEY=VALUE. May be given more than once.
@@ -462,6 +462,12 @@ enum Requirement {
     Record { result: PathBuf },
     /// Show each requirement's state for a product revision.
     Matrix { revision: String },
+    /// Have the hub read a stored FieldCraft report about a part of a product revision.
+    Structural {
+        product_revision: String,
+        /// Digest of the stored report, as the FieldCraft worker wrote it.
+        report: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1138,6 +1144,13 @@ fn requirement(action: Requirement) -> Result<Request, Error> {
         Requirement::Matrix { revision } => VerificationCommand::Matrix {
             revision: Digest::parse(&revision)?,
         },
+        Requirement::Structural {
+            product_revision,
+            report,
+        } => VerificationCommand::RecordStructural {
+            product_revision: Digest::parse(&product_revision)?,
+            report: Digest::parse(&report)?,
+        },
     })
 }
 
@@ -1794,6 +1807,7 @@ mod tests {
         .is_err());
         assert!(with(&["--truth", "simulated", "--failed", "tool broke"]).is_ok());
         assert!(parse(&["practices", "--subject", "colour"]).is_err());
+        assert!(parse(&["practices", "--subject", "design"]).is_ok());
         assert!(parse(&[
             "practices",
             "--subject",

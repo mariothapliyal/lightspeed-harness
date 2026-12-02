@@ -225,6 +225,7 @@ impl Command {
         Self::Product(ProductCommand::Verify(VerificationCommand::RestOn { .. })) => "assumption.rest_on",
         Self::Product(ProductCommand::Verify(VerificationCommand::AnswerAssumption { .. })) => "assumption.answer",
         Self::Product(ProductCommand::Verify(VerificationCommand::ListAssumptions { .. })) => "assumption.list",
+        Self::Product(ProductCommand::Verify(VerificationCommand::RecordStructural { .. })) => "verification.record_structural",
         Self::Product(ProductCommand::Design(DesignCommand::Submit(_))) => "design.submit",
         Self::Product(ProductCommand::Design(DesignCommand::Rebuild { .. })) => "design.rebuild",
         Self::Product(ProductCommand::Design(DesignCommand::Show { .. })) => "design.show",
@@ -926,6 +927,25 @@ impl Hub {
                     }
                     ProductCommand::Assembly(assembly) => {
                         return self.plan_assembly(context, state, shop, assembly);
+                    }
+                    ProductCommand::Verify(VerificationCommand::RecordStructural {
+                        product_revision,
+                        report,
+                    }) => {
+                        // The hub reads the stored report itself; the caller states nothing.
+                        if !state.artifacts.contains_key(&report) {
+                            return Err(Error::not_found("artifact", &report));
+                        }
+                        let bytes = self.artifacts.get(&context.tenant, &report)?;
+                        let (records, result) =
+                            state
+                                .products
+                                .plan_structural(product_revision, report, &bytes)?;
+                        let mut plan = Plan::new(result);
+                        for record in records {
+                            plan = plan.event(EventKind::Product { record });
+                        }
+                        return Ok(plan);
                     }
                     other => other,
                 };

@@ -674,6 +674,32 @@ def record_simulation(hub: Hub, binary: Path, experiment: str, arm: str, spec: B
             "evidence": "simulated"}
 
 
+def record_structure(hub: Hub, binary: Path, product_revision: str, spec: BlockSpec, *,
+                     sha256: str = FIELDCRAFT_SHA256, timeout_s: float = DEFAULT_TIMEOUT_S,
+                     known_answers: Callable[[], dict] | None = None) -> dict:
+    """Runs the known-answer checks, simulates the block and has the hub read the report.
+
+    `spec.revision` names the part revision, which must be an item of `product_revision`.
+    The hub decides from the stored report; an unconverged mesh is recorded and decides nothing.
+    """
+    scratch = hub.scratch()
+    checked = (known_answers or (lambda: oracle(binary, sha256=sha256, scratch=scratch)))()
+    if checked.get("passed") is not True:
+        failing = [case["case"] for case in checked.get("cases", ()) if not case.get("passed")]
+        raise FieldCraftError(f"the known-answer checks failed ({', '.join(failing)}); nothing was recorded")
+    report = simulate(binary, spec, sha256=sha256, timeout_s=timeout_s, scratch=scratch)
+    report["known_answers"] = checked
+    with tempfile.TemporaryDirectory(prefix="lsh-fea-structure-", dir=scratch) as folder:
+        path = Path(folder) / "fieldcraft-structure.json"
+        path.write_text(json.dumps(report, indent=2, allow_nan=False), encoding="utf-8")
+        stored = hub.add_artifact(path, "application/json").require()
+    [digest] = stored.artifacts
+    recorded = hub.record_structural(product_revision, digest).require()
+    return {"status": "recorded", "product_revision": product_revision, "part_revision": spec.revision,
+            "feature": spec.feature, "report": digest, "converged": recorded.metadata.get("converged"),
+            "measurements": report["measurements"], "failed": report["failed"], "evidence": "simulated"}
+
+
 def read_spec(path: Path) -> BlockSpec:
     with path.open("rb") as file:
         data = file.read(MAX_SPEC_BYTES + 1)
@@ -699,10 +725,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     trial.add_argument("--arm", required=True)
     trial.add_argument("experiment")
     trial.add_argument("spec", type=Path)
+    structure = actions.add_parser(
+        "structure", help="store a simulated report on a part of a product revision for the hub's structural checks")
+    structure.add_argument("--root", required=True)
+    structure.add_argument("--tenant", required=True)
+    structure.add_argument("--actor", required=True)
+    structure.add_argument("--lsh", help="the lsh program (default LSH_BIN or lsh on the PATH)")
+    structure.add_argument("product_revision")
+    structure.add_argument("spec", type=Path, help="the block; its revision is the part revision digest")
     args = parser.parse_args(argv)
     try:
         if args.action == "oracle":
             report = oracle(args.fieldcraft)
+        elif args.action == "structure":
+            spec = read_spec(args.spec)
+            hub = Hub(args.root, args.tenant, args.actor, lsh=args.lsh)
+            report = record_structure(hub, args.fieldcraft, args.product_revision, spec)
         else:
             spec = read_spec(args.spec)
             hub = Hub(args.root, args.tenant, args.actor, lsh=args.lsh)

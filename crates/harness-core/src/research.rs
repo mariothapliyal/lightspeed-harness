@@ -86,6 +86,8 @@ pub enum Subject {
     Tool,
     Material,
     Setting,
+    /// A product design variant: its arms may name a part or product revision.
+    Design,
 }
 
 /// How a trial's numbers were obtained. The two kinds are never mixed.

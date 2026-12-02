@@ -662,3 +662,83 @@ fn a_study_is_run_and_its_review_packet_written_from_the_command_line() {
         std::fs::write(copy, packet).unwrap();
     }
 }
+
+#[test]
+fn a_stored_fieldcraft_report_verifies_a_structural_requirement_from_the_command_line() {
+    let lsh = Lsh::new();
+    let write = |name: &str, value: Value| {
+        let path = lsh.root.path().join(name);
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        path.to_str().unwrap().to_owned()
+    };
+    let policy = write(
+        "policy.json",
+        serde_json::json!({ "offer_validity_days": 30, "gst_basis_points": 1500, "approvers": ["mario"] }),
+    );
+    lsh.ok(&["offer", "policy", &policy]);
+    lsh.ok(&["create-part", "bracket", "Bracket"]);
+    let model = lsh.add("block.step", "model/step");
+    let part = lsh.ok(&[
+        "create-revision",
+        "bracket",
+        "--artifact",
+        &format!("geometry={model}"),
+    ])["metadata"]["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    lsh.ok(&["product", "create", "stand", "Stand"]);
+    let lines = write(
+        "lines.json",
+        serde_json::json!([{ "designator": "A1", "item": { "part_revision": part }, "quantity": { "value": 1, "unit": "each" }, "route": "make" }]),
+    );
+    let revision = lsh.ok(&["product", "revise", "stand", &lines])["metadata"]["product_revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let mut report = serde_json::json!({
+        "evidence": "simulated",
+        "engine": { "name": "FieldCraft", "version": "0.9.0", "sha256": "28abc112ab2ac3085c19a60e9dfe16f9a5a3f360f093787e06eda5a595e00b30" },
+        "spec": { "revision": part, "feature": "side wall" },
+        "measurements": { "deflection_mm": -0.41, "max_displacement_mm": 0.45, "peak_von_mises_mpa": 41.5, "mesh_change_percent": 0.4 },
+        "failed": null,
+        "known_answers": { "passed": false, "cases": [] }
+    });
+    let store = |name: &str, value: &Value| {
+        let path = write(name, value.clone());
+        lsh.ok(&["add-artifact", &path, "--media-type", "application/json"])["artifacts"][0]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let failing = store("failing.json", &report);
+    let (code, refused) = lsh.run(&["requirement", "structural", &revision, &failing]);
+    assert_ne!(code, 0, "{refused:#}");
+    assert!(refused["summary"]
+        .as_str()
+        .unwrap()
+        .contains("known-answer checks did not pass"));
+    report["known_answers"]["passed"] = Value::Bool(true);
+    let passing = store("passing.json", &report);
+    let recorded = lsh.ok(&["requirement", "structural", &revision, &passing]);
+    assert_eq!(recorded["metadata"]["evidence"], "simulated");
+
+    let requirement = write(
+        "requirement.json",
+        serde_json::json!({
+            "product": "stand", "statement": "The side wall deflects at most 0.5 mm.", "source": "Brief",
+            "method": "analysis", "check": { "check": "deflection_at_most", "feature": "side wall", "mm": "0.5" }
+        }),
+    );
+    let id = lsh.ok(&["requirement", "add", &requirement])["metadata"]["requirement"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    lsh.ok(&["requirement", "confirm", &id]);
+    lsh.ok(&["requirement", "check", &revision]);
+    let matrix = lsh.ok(&["requirement", "matrix", &revision]);
+    let row = &matrix["metadata"]["requirements"][0];
+    assert_eq!(row["state"], "verified_by_analysis", "{row:#}");
+    assert_eq!(row["result"]["content"]["truth"], "simulated");
+}
