@@ -202,6 +202,7 @@ fn fixture(hub: &Hub) -> Fixture {
                 hub,
                 &me,
                 ProductCommand::Revise {
+                    change: None,
                     product: ProductId::parse(name).unwrap(),
                     parent: None,
                     lines: serde_json::from_value(lines).unwrap(),

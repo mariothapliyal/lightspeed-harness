@@ -15,6 +15,8 @@
 //! - [`design`]: design submissions and the worker that rebuilds them.
 //! - [`assembly`]: placements, interfaces and assembly checks.
 //! - [`study`]: design studies, ranking and the review packet.
+//! - [`gate`]: maturity gates and change impact.
+//! - [`autonomy`]: design classes, design autonomy levels and product task suite results.
 //! - [`hub`]: the only way to change anything, through typed commands.
 //! - [`units`]: lengths that always carry their unit.
 //! - [`requirement`]: requirements and open questions, each with its source.
@@ -26,6 +28,7 @@
 
 pub mod artifact;
 pub mod assembly;
+pub mod autonomy;
 pub mod build;
 pub mod canonical;
 pub mod design;
@@ -33,6 +36,7 @@ pub mod error;
 pub mod event;
 pub mod evidence;
 pub mod exchange;
+pub mod gate;
 pub mod geometry;
 pub mod hub;
 pub mod ids;
@@ -55,8 +59,8 @@ pub use error::{Error, Result};
 pub use event::RunLink;
 pub use hub::{Command, Context, Hub, Role};
 pub use ids::{
-    ActorId, BuildId, CatalogueId, Digest, ExperimentId, LotId, PartId, PracticeId, ProcedureId,
-    ProductId, RunId, SerialId, StepId, StudyId, TenantId,
+    ActorId, BuildId, CatalogueId, DesignClassId, Digest, ExperimentId, LotId, PartId, PracticeId,
+    ProcedureId, ProductId, RunId, SerialId, StepId, StudyId, TenantId,
 };
 pub use ledger::LedgerCommand;
 pub use product::ProductCommand;

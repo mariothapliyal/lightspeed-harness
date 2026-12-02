@@ -13,12 +13,14 @@ use serde_json::json;
 
 use crate::artifact::{ArtifactStore, FsArtifactStore};
 use crate::assembly::{AssemblyCommand, AssemblyWorker};
+use crate::autonomy::AutonomyCommand;
 use crate::build::BuildCommand;
 use crate::canonical;
 use crate::design::{DesignCommand, DesignWorker};
 use crate::error::{Error, Result};
 use crate::event::{EventKind, FsEventLog, RunLink, TenantLock};
 use crate::evidence::EvidenceContent;
+use crate::gate::GateCommand;
 use crate::geometry::{GeometryInput, GeometryReport, GeometryWorker};
 use crate::ids::{ActorId, Digest, PartId, TenantId};
 use crate::intake::{self, Proposal};
@@ -225,6 +227,7 @@ impl Command {
         Self::Product(ProductCommand::Verify(VerificationCommand::RestOn { .. })) => "assumption.rest_on",
         Self::Product(ProductCommand::Verify(VerificationCommand::AnswerAssumption { .. })) => "assumption.answer",
         Self::Product(ProductCommand::Verify(VerificationCommand::ListAssumptions { .. })) => "assumption.list",
+        Self::Product(ProductCommand::Verify(VerificationCommand::RecordStructural { .. })) => "verification.record_structural",
         Self::Product(ProductCommand::Design(DesignCommand::Submit(_))) => "design.submit",
         Self::Product(ProductCommand::Design(DesignCommand::Rebuild { .. })) => "design.rebuild",
         Self::Product(ProductCommand::Design(DesignCommand::Show { .. })) => "design.show",
@@ -237,6 +240,19 @@ impl Command {
         Self::Product(ProductCommand::Study(StudyCommand::Conclude { .. })) => "study.conclude",
         Self::Product(ProductCommand::Study(StudyCommand::Choose { .. })) => "study.choose",
         Self::Product(ProductCommand::Study(StudyCommand::Show { .. })) => "study.show",
+        Self::Product(ProductCommand::Gate(GateCommand::Check { .. })) => "gate.check",
+        Self::Product(ProductCommand::Gate(GateCommand::Accept { .. })) => "gate.accept",
+        Self::Product(ProductCommand::Gate(GateCommand::Pass { .. })) => "gate.pass",
+        Self::Product(ProductCommand::Gate(GateCommand::Show { .. })) => "gate.show",
+        Self::Product(ProductCommand::Autonomy(AutonomyCommand::DeclareClass { .. })) => "autonomy.declare_class",
+        Self::Product(ProductCommand::Autonomy(AutonomyCommand::Assign { .. })) => "autonomy.assign",
+        Self::Product(ProductCommand::Autonomy(AutonomyCommand::DeclareVersions { .. })) => "autonomy.declare_versions",
+        Self::Product(ProductCommand::Autonomy(AutonomyCommand::RecordSuiteRun { .. })) => "autonomy.record_suite_run",
+        Self::Product(ProductCommand::Autonomy(AutonomyCommand::SetLevel { .. })) => "autonomy.set_level",
+        Self::Product(ProductCommand::Autonomy(AutonomyCommand::RecordFinding { .. })) => "autonomy.record_finding",
+        Self::Product(ProductCommand::Autonomy(AutonomyCommand::SetCeiling { .. })) => "autonomy.set_ceiling",
+        Self::Product(ProductCommand::Autonomy(AutonomyCommand::Show)) => "autonomy.show",
+        Self::Product(ProductCommand::Impact { .. }) => "product.impact",
         Self::Product(ProductCommand::Import { .. }) => "product.import",
         Self::Product(ProductCommand::Export { .. }) => "product.export",
         Self::Product(ProductCommand::Sourcing(SourcingCommand::AddCatalogueItem { .. })) => "catalogue.add",
@@ -281,6 +297,12 @@ impl Command {
                     | Self::Product(ProductCommand::Assembly(AssemblyCommand::Check { .. }))
                     | Self::Product(ProductCommand::Verify(_))
                     | Self::Product(ProductCommand::Study(_))
+                    | Self::Product(ProductCommand::Gate(_))
+                    | Self::Product(ProductCommand::Impact { .. })
+                    | Self::Product(ProductCommand::Revise { .. })
+                    | Self::Product(ProductCommand::Update { .. })
+                    | Self::Product(ProductCommand::Import { .. })
+                    | Self::Product(ProductCommand::Assembly(AssemblyCommand::ImportStep { .. }))
             )
     }
 }
@@ -606,6 +628,32 @@ impl Hub {
         ))
     }
 
+    /// What a product command may know besides the tenant's records: the
+    /// clock, the actor, and when asked, the quotes that are valid now.
+    pub(crate) fn product_env<'a>(
+        &self,
+        context: &'a Context,
+        state: &'a TenantState,
+        shop: Option<(&TenantId, &TenantState)>,
+        reads_quotes: bool,
+    ) -> Result<Env<'a>> {
+        let now_ms = self.clock.now_ms();
+        let mut valid_quotes = Vec::new();
+        if reads_quotes {
+            for (digest, quote) in &state.quotes {
+                if shop_commands::quote_status(state, shop, quote, now_ms)? == "valid" {
+                    valid_quotes.push((digest, quote));
+                }
+            }
+        }
+        Ok(Env {
+            now_ms,
+            actor: &context.actor,
+            run: context.run.as_ref().map(|link| &link.run),
+            valid_quotes,
+        })
+    }
+
     fn commit_plan(
         &self,
         cached: &mut Option<TenantState>,
@@ -922,34 +970,66 @@ impl Hub {
                 }
                 let command = match command {
                     ProductCommand::Design(design) => {
+                        if let DesignCommand::Submit(input) = &design {
+                            // Refused before the worker runs: design autonomy D0.
+                            state.products.agent_may_submit(
+                                &context.actor,
+                                input.outputs.values(),
+                                state,
+                            )?;
+                        }
                         return self.plan_design(context, state, design);
+                    }
+                    ProductCommand::Autonomy(AutonomyCommand::RecordSuiteRun { report }) => {
+                        // The hub reads the stored report itself; the caller states nothing.
+                        if !state.artifacts.contains_key(&report) {
+                            return Err(Error::not_found("artifact", &report));
+                        }
+                        let bytes = self.artifacts.get(&context.tenant, &report)?;
+                        let (records, result) = state.products.plan_suite_run(report, &bytes)?;
+                        let mut plan = Plan::new(result);
+                        for record in records {
+                            plan = plan.event(EventKind::Product { record });
+                        }
+                        return Ok(plan);
                     }
                     ProductCommand::Assembly(assembly) => {
                         return self.plan_assembly(context, state, shop, assembly);
                     }
+                    ProductCommand::Verify(VerificationCommand::RecordStructural {
+                        product_revision,
+                        report,
+                    }) => {
+                        // The hub reads the stored report itself; the caller states nothing.
+                        if !state.artifacts.contains_key(&report) {
+                            return Err(Error::not_found("artifact", &report));
+                        }
+                        let bytes = self.artifacts.get(&context.tenant, &report)?;
+                        let (records, result) =
+                            state
+                                .products
+                                .plan_structural(product_revision, report, &bytes)?;
+                        let mut plan = Plan::new(result);
+                        for record in records {
+                            plan = plan.event(EventKind::Product { record });
+                        }
+                        return Ok(plan);
+                    }
                     other => other,
                 };
-                let now_ms = self.clock.now_ms();
-                let mut valid_quotes = Vec::new();
-                if matches!(
+                let reads_quotes = matches!(
                     command,
                     ProductCommand::Sourcing(SourcingCommand::RollUp { .. })
                         | ProductCommand::Export { .. }
                         | ProductCommand::Verify(_)
                         | ProductCommand::Study(_)
-                ) {
-                    for (digest, quote) in &state.quotes {
-                        if shop_commands::quote_status(state, shop, quote, now_ms)? == "valid" {
-                            valid_quotes.push((digest, quote));
-                        }
-                    }
-                }
-                let env = Env {
-                    now_ms,
-                    actor: &context.actor,
-                    run: context.run.as_ref().map(|link| &link.run),
-                    valid_quotes,
-                };
+                        | ProductCommand::Gate(_)
+                        | ProductCommand::Impact { .. }
+                        | ProductCommand::Revise { .. }
+                        | ProductCommand::Update { .. }
+                        | ProductCommand::Import { .. }
+                );
+                let env = self.product_env(context, state, shop, reads_quotes)?;
                 let command = match command {
                     ProductCommand::Study(study) => {
                         let (records, result, packet) =

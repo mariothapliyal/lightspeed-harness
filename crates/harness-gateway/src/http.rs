@@ -1,4 +1,5 @@
-//! Authenticated HTTP access to the customer tool registry.
+//! Authenticated HTTP access to the tool registry. Each bearer token names a
+//! tenant, an actor and, for staff, a role; nothing in a request can change them.
 
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -10,7 +11,7 @@ use std::time::{Duration, Instant};
 use harness_core::{ActorId, Digest, Error, Hub, TenantId, ToolResult};
 use serde_json::{json, Value};
 
-use crate::{call, tools, CallError, Identity, MAX_REQUEST_BYTES};
+use crate::{call, tools_for, CallError, Identity, MAX_REQUEST_BYTES};
 
 pub const DEFAULT_MAX_BODY_BYTES: u64 = MAX_REQUEST_BYTES;
 const MAX_WORKERS: usize = 16;
@@ -43,24 +44,40 @@ impl Credentials {
                         "bearer tokens must be nonempty and contain no whitespace",
                     ));
                 }
-                let Some((tenant, actor)) = identity
-                    .as_object()
-                    .filter(|object| object.len() == 2)
-                    .and_then(|object| {
-                        Some((
-                            object.get("tenant")?.as_str()?,
-                            object.get("actor")?.as_str()?,
-                        ))
-                    })
-                else {
-                    return Err(Error::invalid(
+                let shape = || {
+                    Error::invalid(
                         "credentials",
-                        "each token must map to exactly two strings, tenant and actor",
-                    ));
+                        "each token must map to tenant and actor strings, and optionally \"role\": \"staff\"",
+                    )
                 };
+                let object = identity.as_object().ok_or_else(shape)?;
+                let staff = match object.len() {
+                    2 => false,
+                    3 => match object.get("role").ok_or_else(shape)?.as_str() {
+                        Some("staff") => true,
+                        _ => {
+                            return Err(Error::invalid(
+                                "credentials",
+                                "the only role a token may name is \"staff\"; leave role out for a customer",
+                            ))
+                        }
+                    },
+                    _ => return Err(shape()),
+                };
+                let (Some(tenant), Some(actor)) = (
+                    object.get("tenant").and_then(Value::as_str),
+                    object.get("actor").and_then(Value::as_str),
+                ) else {
+                    return Err(shape());
+                };
+                let (tenant, actor) = (TenantId::parse(tenant)?, ActorId::parse(actor)?);
                 Ok((
                     Digest::of(token.as_bytes()),
-                    Identity::new(TenantId::parse(tenant)?, ActorId::parse(actor)?),
+                    if staff {
+                        Identity::staff(tenant, actor)
+                    } else {
+                        Identity::new(tenant, actor)
+                    },
                 ))
             })
             .collect::<harness_core::Result<_>>()?;
@@ -224,7 +241,7 @@ impl<'a> HttpServer<'a> {
             );
         };
         if method == "GET" && path == "/v1/tools" {
-            return (200, json!({"tools": tools()}));
+            return (200, json!({"tools": tools_for(identity.role())}));
         }
         let Some(name) = path
             .strip_prefix("/v1/tools/")

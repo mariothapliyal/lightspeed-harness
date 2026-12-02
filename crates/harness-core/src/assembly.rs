@@ -53,6 +53,11 @@ impl SignedDecimal {
     pub fn as_f64(self) -> f64 {
         self.0 as f64 / MICRO as f64
     }
+
+    /// The absolute value in millionths, exactly.
+    pub fn unsigned_abs_micro(self) -> u64 {
+        self.0.unsigned_abs()
+    }
 }
 
 impl fmt::Display for SignedDecimal {
@@ -318,6 +323,9 @@ pub enum AssemblyCommand {
     ImportStep {
         product: ProductId,
         step: FileBytes,
+        /// Required once the product is baselined.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        change: Option<crate::gate::ChangeRequest>,
     },
 }
 

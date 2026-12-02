@@ -63,6 +63,7 @@ fn import(hub: &Hub, ctx: &Context, id: &str, format: Format, text: &str) -> Too
         hub,
         ctx,
         ProductCommand::Import {
+            change: None,
             product: ProductId::parse(id).unwrap(),
             doc: parse(format, text).unwrap(),
         },

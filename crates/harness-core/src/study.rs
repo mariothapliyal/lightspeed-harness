@@ -19,7 +19,7 @@ use crate::product::{ProductEvent, ProductState};
 use crate::result::ToolResult;
 use crate::sourcing::Env;
 use crate::state::{TenantState, MAX_FIELD_LEN};
-use crate::verification::{Method, Outcome, ResultContent, Signed, Truth, VerificationEvent};
+use crate::verification::{Method, Outcome, ResultContent, Signed, VerificationEvent};
 
 /// Maximum number of measures a study ranks by.
 pub const MAX_MEASURES: usize = 8;
@@ -695,7 +695,7 @@ impl ProductState {
                     product_revision: revision.clone(),
                     method: Method::Analysis,
                     outcome,
-                    truth: Truth::Inferred,
+                    truth: check.truth(),
                     by_hub: true,
                     finding,
                     bound,
@@ -921,7 +921,7 @@ impl ProductState {
             "Every figure here is computed from records. A cost comes from supplier offers and shop quotes, not from money paid.".to_owned(),
             "Reported worker time and model spend are what callers stated; the hub did not observe them.".to_owned(),
             "No renders are included: the harness does not draw assemblies yet.".to_owned(),
-            "There is no earlier baseline to compare with: maturity gates are not built.".to_owned(),
+            "The packet is not compared with an earlier baseline: maturity gates do not feed the packet yet.".to_owned(),
         ];
         let mut sections = String::new();
         let mut questions: BTreeMap<String, String> = BTreeMap::new();

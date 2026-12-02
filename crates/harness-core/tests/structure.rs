@@ -1,0 +1,603 @@
+//! Product development step 8 proof: a simulated design experiment concludes
+//! and promotes a practice labelled simulated, and a stored FieldCraft report
+//! lets the hub decide structural requirements. See
+//! docs/19-product-development.md.
+
+#![allow(clippy::unwrap_used, clippy::panic)]
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use harness_core::hub::Clock;
+use harness_core::product::ProductCommand;
+use harness_core::research::{
+    ExperimentSpec, Number, Outcome, ResearchCommand, Subject, TruthKind, Verdict,
+};
+use harness_core::sourcing::SourcingCommand;
+use harness_core::study::{Spend, StudyCommand};
+use harness_core::verification::{Truth, VerificationCommand};
+use harness_core::{
+    ActorId, Command, Context, Digest, ExperimentId, Hub, PartId, PracticeId, ProductId, Role,
+    StudyId, TenantId, ToolResult,
+};
+use serde_json::{json, Value};
+
+struct FixedClock;
+
+impl Clock for FixedClock {
+    fn now_ms(&self) -> u64 {
+        1_797_000_000_000
+    }
+}
+
+fn open(root: &Path) -> Hub {
+    Hub::with_clock(root, Box::new(FixedClock))
+}
+
+fn actor(name: &str) -> Context {
+    Context {
+        tenant: TenantId::parse("lightspeed").unwrap(),
+        actor: ActorId::parse(name).unwrap(),
+        role: Role::Staff,
+        run: None,
+    }
+}
+
+fn ok(result: ToolResult) -> ToolResult {
+    assert!(result.ok, "{result:#?}");
+    result
+}
+
+fn refused(result: &ToolResult, needle: &str) {
+    assert!(!result.ok, "accepted: {result:#?}");
+    assert!(
+        result.summary.contains(needle),
+        "{:?} does not mention {needle:?}",
+        result.summary
+    );
+    assert!(result.recovery_hint.is_some());
+}
+
+fn seq(hub: &Hub) -> u64 {
+    hub.state(&actor("mario").tenant).unwrap().seq
+}
+
+fn product(hub: &Hub, who: &str, command: ProductCommand) -> ToolResult {
+    hub.execute(&actor(who), Command::Product(command))
+}
+
+fn verify(hub: &Hub, who: &str, command: VerificationCommand) -> ToolResult {
+    product(hub, who, ProductCommand::Verify(command))
+}
+
+fn digest(result: &ToolResult, key: &str) -> Digest {
+    Digest::parse(result.metadata[key].as_str().unwrap()).unwrap()
+}
+
+fn store(hub: &Hub, bytes: Vec<u8>, media_type: &str) -> Digest {
+    ok(hub.execute(
+        &actor("agent-1"),
+        Command::AddArtifact {
+            bytes,
+            media_type: media_type.into(),
+            name: None,
+        },
+    ))
+    .artifacts[0]
+        .clone()
+}
+
+/// A part revision whose only file is a made-up model.
+fn part_revision(hub: &Hub, part: &str, model: &str) -> Digest {
+    ok(hub.execute(
+        &actor("agent-1"),
+        Command::CreatePart {
+            part: PartId::parse(part).unwrap(),
+            name: part.into(),
+        },
+    ));
+    let file = store(hub, model.as_bytes().to_vec(), "model/step");
+    digest(
+        &ok(hub.execute(
+            &actor("agent-1"),
+            Command::CreateRevision {
+                part: PartId::parse(part).unwrap(),
+                parent: None,
+                artifacts: BTreeMap::from([("geometry".to_owned(), file)]),
+                material: Some("6061-T6".into()),
+                quantity: None,
+                units: BTreeMap::new(),
+            },
+        )),
+        "revision",
+    )
+}
+
+fn stand() -> ProductId {
+    ProductId::parse("stand").unwrap()
+}
+
+fn line(part: &Digest, count: u32) -> Value {
+    json!({ "designator": "A1", "item": { "part_revision": part }, "quantity": { "value": count, "unit": "each" }, "route": "make" })
+}
+
+fn revise(hub: &Hub, parent: Option<Digest>, lines: Value) -> Digest {
+    digest(
+        &ok(product(
+            hub,
+            "mario",
+            ProductCommand::Revise {
+                change: None,
+                product: stand(),
+                parent,
+                lines: serde_json::from_value(lines).unwrap(),
+            },
+        )),
+        "product_revision",
+    )
+}
+
+struct Fixture {
+    bracket: Digest,
+    other: Digest,
+    first: Digest,
+    second: Digest,
+}
+
+/// A stand of one bracket in two revisions, and a part that is on neither.
+fn fixture(hub: &Hub) -> Fixture {
+    ok(product(
+        hub,
+        "mario",
+        ProductCommand::Sourcing(SourcingCommand::DeclarePolicy {
+            content: serde_json::from_value(json!({ "offer_validity_days": 30, "gst_basis_points": 1500, "approvers": ["mario"] })).unwrap(),
+        }),
+    ));
+    let bracket = part_revision(hub, "bracket", "bracket model");
+    let other = part_revision(hub, "cover", "cover model");
+    ok(product(
+        hub,
+        "mario",
+        ProductCommand::Create {
+            product: stand(),
+            name: "Stand".into(),
+        },
+    ));
+    let first = revise(hub, None, json!([line(&bracket, 1)]));
+    let second = revise(hub, Some(first.clone()), json!([line(&bracket, 2)]));
+    Fixture {
+        bracket,
+        other,
+        first,
+        second,
+    }
+}
+
+/// A report shaped as `fieldcraft.simulate()` returns it, with its known answers.
+fn report(part: &Digest, deflection: f64, failed: Option<&str>) -> Value {
+    json!({
+        "evidence": "simulated",
+        "engine": { "name": "FieldCraft", "version": "0.9.0", "sha256": "28abc112ab2ac3085c19a60e9dfe16f9a5a3f360f093787e06eda5a595e00b30" },
+        "spec": { "revision": part, "feature": "side wall", "size_mm": [2, 20, 40], "element": "tet10" },
+        "meshes": [],
+        "mesh_change": { "deflection_mm": 0.004 },
+        "max_mesh_change": 0.01,
+        "measurements": {
+            "deflection_mm": deflection, "max_displacement_mm": deflection.abs() * 1.1,
+            "peak_von_mises_mpa": 41.5, "mesh_change_percent": 0.4, "first_frequency_hz": 204.156
+        },
+        "failed": failed,
+        "known_answers": { "passed": true, "cases": [] }
+    })
+}
+
+fn record(hub: &Hub, revision: &Digest, report: &Value) -> ToolResult {
+    let stored = store(hub, serde_json::to_vec(report).unwrap(), "application/json");
+    verify(
+        hub,
+        "agent-1",
+        VerificationCommand::RecordStructural {
+            product_revision: revision.clone(),
+            report: stored,
+        },
+    )
+}
+
+fn require(hub: &Hub, check: Value) -> Digest {
+    let added = ok(verify(
+        hub,
+        "agent-1",
+        VerificationCommand::AddRequirement {
+            content: serde_json::from_value(json!({
+                "product": "stand", "statement": format!("The side wall meets {check}."),
+                "source": "Brief, section 4", "method": "analysis", "check": check
+            }))
+            .unwrap(),
+        },
+    ));
+    let requirement = digest(&added, "requirement");
+    ok(verify(
+        hub,
+        "mario",
+        VerificationCommand::ConfirmRequirement {
+            requirement: requirement.clone(),
+        },
+    ));
+    requirement
+}
+
+/// Runs the hub checks, then returns the requirement's matrix row.
+fn checked(hub: &Hub, revision: &Digest, requirement: &Digest) -> Value {
+    ok(verify(
+        hub,
+        "agent-1",
+        VerificationCommand::RunChecks {
+            revision: revision.clone(),
+        },
+    ));
+    let matrix = ok(verify(
+        hub,
+        "agent-1",
+        VerificationCommand::Matrix {
+            revision: revision.clone(),
+        },
+    ));
+    matrix.metadata["requirements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["requirement"] == requirement.as_str())
+        .unwrap()
+        .clone()
+}
+
+#[test]
+fn a_stored_fieldcraft_report_decides_structural_requirements_as_simulated() {
+    let root = tempfile::tempdir().unwrap();
+    let hub = open(root.path());
+    let fix = fixture(&hub);
+    let stiff = require(
+        &hub,
+        json!({ "check": "deflection_at_most", "feature": "side wall", "mm": "0.5" }),
+    );
+    let lively = require(
+        &hub,
+        json!({ "check": "first_frequency_at_least", "feature": "side wall", "hz": "150" }),
+    );
+
+    // Nothing recorded: the check cannot decide, and says how to get a record.
+    let row = checked(&hub, &fix.first, &stiff);
+    assert_eq!(row["state"], "uncertain");
+    assert!(row["reason"]
+        .as_str()
+        .unwrap()
+        .contains("FieldCraft worker"));
+
+    // A converged report within the limit verifies both, as simulated analysis.
+    let recorded = ok(record(&hub, &fix.first, &report(&fix.bracket, -0.41, None)));
+    assert_eq!(recorded.metadata["converged"], true);
+    assert_eq!(recorded.metadata["evidence"], "simulated");
+    let row = checked(&hub, &fix.first, &stiff);
+    assert_eq!(row["state"], "verified_by_analysis", "{row:#}");
+    assert_eq!(row["result"]["content"]["truth"], "simulated");
+    let finding = row["result"]["content"]["finding"].as_str().unwrap();
+    assert!(finding.contains("FieldCraft 0.9.0"), "{finding}");
+    assert!(finding.contains("simulated"), "{finding}");
+    assert!(finding.contains("not yet qualified"), "{finding}");
+    assert!(finding.contains("-0.41 mm"), "{finding}");
+    let row = checked(&hub, &fix.first, &lively);
+    assert_eq!(row["state"], "verified_by_analysis", "{row:#}");
+    // A check computed from the parts list stays inferred.
+    let items = require(
+        &hub,
+        json!({ "check": "distinct_items_at_most", "count": 3 }),
+    );
+    let row = checked(&hub, &fix.first, &items);
+    assert_eq!(row["result"]["content"]["truth"], "inferred", "{row:#}");
+
+    // The record is for the first revision only.
+    let row = checked(&hub, &fix.second, &stiff);
+    assert_eq!(row["state"], "uncertain", "{row:#}");
+
+    // Over the limit fails; an unconverged mesh cannot decide.
+    ok(record(&hub, &fix.first, &report(&fix.bracket, -0.7, None)));
+    assert_eq!(checked(&hub, &fix.first, &stiff)["state"], "failed");
+    let unconverged = ok(record(
+        &hub,
+        &fix.first,
+        &report(
+            &fix.bracket,
+            -0.3,
+            Some("mesh did not converge: deflection_mm"),
+        ),
+    ));
+    assert_eq!(unconverged.metadata["converged"], false);
+    let row = checked(&hub, &fix.first, &stiff);
+    assert_eq!(row["state"], "uncertain");
+    assert!(row["reason"].as_str().unwrap().contains("did not converge"));
+
+    // Every record is kept exactly and replays from the log.
+    let state = hub.state(&actor("mario").tenant).unwrap();
+    assert_eq!(state.products.verification.structural.len(), 3);
+    assert_eq!(
+        state.products.verification.structural[0]
+            .content
+            .measurements
+            .deflection_mm
+            .to_string(),
+        "-0.41"
+    );
+    assert_eq!(hub.verify(&actor("mario").tenant).unwrap(), state);
+}
+
+#[test]
+fn a_report_the_hub_cannot_trust_is_refused_and_writes_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let hub = open(root.path());
+    let fix = fixture(&hub);
+
+    let mut failed = report(&fix.bracket, -0.41, None);
+    failed["known_answers"]["passed"] = json!(false);
+    let mut truthy = report(&fix.bracket, -0.41, None);
+    truthy["known_answers"]["passed"] = json!("yes");
+    let mut measured = report(&fix.bracket, -0.41, None);
+    measured["evidence"] = json!("measured");
+    let mut not_a_digest = report(&fix.bracket, -0.41, None);
+    not_a_digest["spec"]["revision"] = json!("r1");
+    let mut no_known = report(&fix.bracket, -0.41, None);
+    no_known.as_object_mut().unwrap().remove("known_answers");
+    let mut negative = report(&fix.bracket, -0.41, None);
+    negative["measurements"]["max_displacement_mm"] = json!(-1.0);
+    let cases = [
+        (
+            failed,
+            "known-answer checks did not pass; nothing is recorded",
+        ),
+        (truthy, "known-answer checks did not pass"),
+        (measured, "only a simulated FieldCraft report"),
+        (
+            report(&fix.other, -0.41, None),
+            "is not an item of product revision",
+        ),
+        (not_a_digest, "is not a part revision digest"),
+        (no_known, "is not a FieldCraft report"),
+        (negative, "max_displacement_mm"),
+    ];
+    for (bad, needle) in cases {
+        let stored = store(&hub, serde_json::to_vec(&bad).unwrap(), "application/json");
+        let before = seq(&hub);
+        let result = verify(
+            &hub,
+            "agent-1",
+            VerificationCommand::RecordStructural {
+                product_revision: fix.first.clone(),
+                report: stored,
+            },
+        );
+        refused(&result, needle);
+        assert_eq!(seq(&hub), before, "{needle}: something was written");
+    }
+
+    let text = store(&hub, b"not json".to_vec(), "text/plain");
+    refused(
+        &verify(
+            &hub,
+            "agent-1",
+            VerificationCommand::RecordStructural {
+                product_revision: fix.first.clone(),
+                report: text,
+            },
+        ),
+        "is not a FieldCraft report",
+    );
+    refused(
+        &verify(
+            &hub,
+            "agent-1",
+            VerificationCommand::RecordStructural {
+                product_revision: fix.first.clone(),
+                report: Digest::of(b"never stored"),
+            },
+        ),
+        "artifact",
+    );
+    let state = hub.state(&actor("mario").tenant).unwrap();
+    assert!(state.products.verification.structural.is_empty());
+    assert_eq!(hub.verify(&actor("mario").tenant).unwrap(), state);
+}
+
+#[test]
+fn a_study_gate_on_a_structural_check_records_a_simulated_result() {
+    let root = tempfile::tempdir().unwrap();
+    let hub = open(root.path());
+    let fix = fixture(&hub);
+    let stiff = require(
+        &hub,
+        json!({ "check": "deflection_at_most", "feature": "side wall", "mm": "0.5" }),
+    );
+    ok(record(&hub, &fix.first, &report(&fix.bracket, -0.41, None)));
+    let study = StudyId::parse("wall").unwrap();
+    ok(product(
+        &hub,
+        "agent-1",
+        ProductCommand::Study(StudyCommand::Open {
+            study: study.clone(),
+            content: serde_json::from_value(json!({
+                "product": "stand",
+                "question": "Which stand keeps the side wall stiff with the fewest items?",
+                "fixed": [stiff],
+                "measures": [{ "measure": "distinct_items", "better": "lower" }],
+                "budget": { "max_candidates": 5, "wall_minutes": 60 }
+            }))
+            .unwrap(),
+        }),
+    ));
+    ok(product(
+        &hub,
+        "agent-1",
+        ProductCommand::Study(StudyCommand::AddCandidate {
+            study,
+            revision: fix.first.clone(),
+            spend: Spend::default(),
+            note: None,
+        }),
+    ));
+    let state = hub.state(&actor("mario").tenant).unwrap();
+    let result = &state.products.verification.results.last().unwrap().content;
+    assert_eq!(result.requirement, stiff);
+    assert_eq!(result.truth, Truth::Simulated);
+    assert_eq!(hub.verify(&actor("mario").tenant).unwrap(), state);
+}
+
+fn exp(id: &str) -> ExperimentId {
+    ExperimentId::parse(id).unwrap()
+}
+
+fn design_spec(arms: Value) -> ExperimentSpec {
+    serde_json::from_value(json!({
+        "title": "Side wall thickness",
+        "hypothesis": "A 3 mm side wall deflects at least 30% less than a 2 mm wall under the same load.",
+        "subject": "design",
+        "conditions": { "material": "6061-t6", "load": "20n-at-top" },
+        "metrics": { "deflection_mm": { "unit": "mm", "better": "lower" } },
+        "arms": arms,
+        "baseline": "wall_2mm",
+        "criterion": {
+            "primary": "deflection_mm", "min_improvement_percent": 30, "min_trials": 3,
+            "max_failed_trials": 0, "limits": [], "evidence": "simulated"
+        }
+    }))
+    .unwrap()
+}
+
+fn simulated_trials(hub: &Hub, id: &str, arm: &str, values: &[f64]) {
+    for (n, value) in values.iter().enumerate() {
+        let evidence = store(
+            hub,
+            format!("made-up FieldCraft report {id} {arm} {value}").into_bytes(),
+            "application/json",
+        );
+        ok(hub.execute(
+            &actor("agent-1"),
+            Command::Research(ResearchCommand::RecordTrial {
+                experiment: exp(id),
+                arm: arm.into(),
+                attempt: n as u32 + 1,
+                truth: TruthKind::Simulated,
+                outcome: Outcome::Completed,
+                measurements: BTreeMap::from([(
+                    "deflection_mm".to_owned(),
+                    Number::new(*value).unwrap(),
+                )]),
+                evidence: vec![evidence],
+                note: None,
+            }),
+        ));
+    }
+}
+
+#[test]
+fn a_simulated_design_experiment_promotes_a_simulated_practice_found_by_lookup() {
+    let root = tempfile::tempdir().unwrap();
+    let hub = open(root.path());
+    let fix = fixture(&hub);
+    let thick = part_revision(&hub, "bracket-3mm", "thicker bracket model");
+    let tenant = actor("mario").tenant;
+
+    // An arm naming a revision the tenant does not hold is refused.
+    let before = seq(&hub);
+    let ghost = Digest::of(b"no such part revision");
+    for (arms, needle) in [
+        (
+            json!({ "wall_2mm": { "part_revision": fix.bracket }, "wall_3mm": { "part_revision": ghost } }),
+            "is not in this tenant",
+        ),
+        (
+            json!({ "wall_2mm": { "part_revision": fix.bracket }, "wall_3mm": { "product_revision": ghost } }),
+            "is not in this tenant",
+        ),
+        (
+            json!({ "wall_2mm": { "part_revision": fix.bracket }, "wall_3mm": { "part_revision": "thicker" } }),
+            "is not a digest",
+        ),
+    ] {
+        refused(
+            &hub.execute(
+                &actor("agent-1"),
+                Command::Research(ResearchCommand::OpenExperiment {
+                    experiment: exp("wall-ghost"),
+                    spec: design_spec(arms),
+                }),
+            ),
+            needle,
+        );
+    }
+    assert_eq!(seq(&hub), before);
+
+    // Arms naming held revisions, or none, are allowed.
+    ok(hub.execute(
+        &actor("agent-1"),
+        Command::Research(ResearchCommand::OpenExperiment {
+            experiment: exp("wall-1"),
+            spec: design_spec(json!({
+                "wall_2mm": { "part_revision": fix.bracket, "product_revision": fix.first },
+                "wall_3mm": { "part_revision": thick, "thickness_mm": "3" }
+            })),
+        }),
+    ));
+    simulated_trials(&hub, "wall-1", "wall_2mm", &[1.00, 1.01, 0.99]);
+    simulated_trials(&hub, "wall-1", "wall_3mm", &[0.60, 0.61, 0.59]);
+    ok(hub.execute(
+        &actor("agent-1"),
+        Command::Research(ResearchCommand::ConcludeExperiment {
+            experiment: exp("wall-1"),
+        }),
+    ));
+    let state = hub.state(&tenant).unwrap();
+    let conclusion = state.research.experiments[&exp("wall-1")]
+        .conclusion
+        .clone()
+        .unwrap();
+    assert_eq!(conclusion.evidence, TruthKind::Simulated);
+    assert_eq!(conclusion.candidates[0].verdict, Some(Verdict::Supported));
+
+    let practice = PracticeId::parse("wall-3mm-for-20n").unwrap();
+    ok(hub.execute(
+        &actor("agent-1"),
+        Command::Research(ResearchCommand::PromotePractice {
+            practice: practice.clone(),
+            experiment: exp("wall-1"),
+            arm: "wall_3mm".into(),
+            statement: "Use the 3 mm side wall where it carries 20 N at the top.".into(),
+        }),
+    ));
+    let state = hub.state(&tenant).unwrap();
+    let promoted = &state.research.practices[&practice];
+    assert_eq!(promoted.subject, Subject::Design);
+    assert_eq!(promoted.evidence, TruthKind::Simulated);
+    assert_eq!(promoted.parameters["part_revision"], thick.as_str());
+
+    let matching = BTreeMap::from([("material".to_owned(), "6061-t6".to_owned())]);
+    let found: Vec<_> = state
+        .research
+        .active_practices(Some(Subject::Design), &matching)
+        .map(|(id, _)| id.clone())
+        .collect();
+    assert_eq!(found, vec![practice.clone()]);
+    let other = BTreeMap::from([("material".to_owned(), "7075-t6".to_owned())]);
+    assert_eq!(
+        state
+            .research
+            .active_practices(Some(Subject::Design), &other)
+            .count(),
+        0
+    );
+    assert_eq!(
+        state
+            .research
+            .active_practices(Some(Subject::Strategy), &matching)
+            .count(),
+        0
+    );
+    assert_eq!(hub.verify(&tenant).unwrap(), state);
+}

@@ -178,6 +178,10 @@ class Hub:
 
     # Commands. Each returns the hub's result; a refusal has ok == False.
 
+    def command(self, args: Sequence[str]) -> ToolResult:
+        """Any `lsh` command, given as its arguments, answered in the result shape."""
+        return self._command(list(args))
+
     def register_procedure(self, content: Mapping[str, Any]) -> ToolResult:
         with tempfile.TemporaryDirectory(prefix="lsh-procedure-", dir=self.scratch()) as folder:
             path = Path(folder) / "procedure.json"
@@ -275,6 +279,11 @@ class Hub:
                 experiment,
             ]
         )
+
+    def record_structural(self, product_revision: str, report: str) -> ToolResult:
+        """Has the hub read a stored FieldCraft report about a part of a product revision.
+        The hub decides what the report says; nothing about the result is stated here."""
+        return self._command(["requirement", "structural", "--", product_revision, report])
 
     def retire_practice(self, practice: str, *, reason: str) -> ToolResult:
         return self._command(["research", "retire", f"--reason={reason}", "--", practice])

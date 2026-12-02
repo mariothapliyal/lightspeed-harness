@@ -1,10 +1,12 @@
-//! Customer access to the hub over a shared, allowlisted tool registry.
+//! Access to the hub over a shared, allowlisted tool registry. Customers see
+//! the customer tools; a staff credential also sees the product tools.
 
+mod product_tools;
 mod registry;
 
 pub mod http;
 pub mod mcp;
 
-pub use registry::{call, tools, CallError, Identity};
+pub use registry::{call, registered, tools, tools_for, CallError, Identity};
 
 const MAX_REQUEST_BYTES: u64 = 16 * 1024 * 1024;

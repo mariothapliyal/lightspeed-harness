@@ -94,6 +94,42 @@ pub struct TenantState {
 }
 
 impl TenantState {
+    /// A design experiment's arm that names a part or product revision must
+    /// name one this tenant holds.
+    fn check_design_arms(&self, record: &crate::research::ResearchEvent) -> Result<()> {
+        let crate::research::ResearchEvent::ExperimentOpened { spec, .. } = record else {
+            return Ok(());
+        };
+        if spec.subject != crate::research::Subject::Design {
+            return Ok(());
+        }
+        for (arm, parameters) in &spec.arms {
+            for (key, what) in [
+                ("part_revision", "part revision"),
+                ("product_revision", "product revision"),
+            ] {
+                let Some(text) = parameters.get(key) else {
+                    continue;
+                };
+                let revision = Digest::parse(text).map_err(|_| {
+                    Error::invalid("arm", format!("{arm}: {key} {text} is not a digest"))
+                })?;
+                let known = if key == "part_revision" {
+                    self.revisions.contains_key(&revision)
+                } else {
+                    self.products.revisions.contains_key(&revision)
+                };
+                if !known {
+                    return Err(Error::invalid(
+                        "arm",
+                        format!("{arm}: {what} {revision} is not in this tenant"),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn replay(events: &[Event]) -> Result<Self> {
         let mut state = Self::default();
         for event in events {
@@ -293,7 +329,10 @@ impl TenantState {
                     }
                 }
             }
-            EventKind::Research { record } => self.research.check(record, &self.artifacts)?,
+            EventKind::Research { record } => {
+                self.check_design_arms(record)?;
+                self.research.check(record, &self.artifacts)?;
+            }
             EventKind::Ledger { record } => self.ledger.check(record, &self.artifacts)?,
             EventKind::MachineProfileDeclared { name, profile } => {
                 if name.trim().is_empty() || self.machine_profiles.get(name) == Some(profile) {
@@ -473,6 +512,10 @@ impl TenantState {
         run: Option<&RunLink>,
         seq: u64,
     ) -> Result<()> {
+        if let EventKind::Product { record } = kind {
+            // Who signed it decides what an agent may do: design autonomy.
+            self.products.check_actor(record, actor, self)?;
+        }
         self.check(kind)?;
         if let EventKind::Ledger {
             record: LedgerEvent::ArtifactReferenced { .. },

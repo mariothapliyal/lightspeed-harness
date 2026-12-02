@@ -156,6 +156,7 @@ fn revise(
     hub.execute(
         ctx,
         Command::Product(ProductCommand::Revise {
+            change: None,
             product: product(id),
             parent,
             lines,
@@ -294,6 +295,7 @@ fn a_new_part_revision_shows_as_out_of_date_and_update_records_a_new_product_rev
         hub.execute(
             &ctx,
             Command::Product(ProductCommand::Update {
+                change: None,
                 product: product("stand"),
             }),
         )

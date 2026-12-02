@@ -11,11 +11,13 @@ use std::process::ExitCode;
 use clap::{Args, Parser, Subcommand};
 use harness_core::artifact::MAX_ARTIFACT_BYTES;
 use harness_core::assembly::AssemblyCommand;
+use harness_core::autonomy::{AutonomyCommand, ClassContent, DesignLevel, Versions};
 use harness_core::build::{BuildCommand, LineRef, Source as BuildSource};
 use harness_core::design::{
     DesignCommand, FileBytes, Parameter, Prediction, SourceInput, SubmitInput,
 };
 use harness_core::exchange::{self, Format};
+use harness_core::gate::{ChangeRequest, GateCommand, GateTarget, Level};
 use harness_core::lots::UnitCommand;
 use harness_core::product::{Item, Line, ProductCommand, Target};
 use harness_core::requirement::{Measure, RequirementContent, RequirementKind, Source};
@@ -25,8 +27,8 @@ use harness_core::sourcing::SourcingCommand;
 use harness_core::study::{Spend, StudyCommand};
 use harness_core::verification::VerificationCommand;
 use harness_core::{
-    ActorId, BuildId, CatalogueId, Command, Context, Digest, Error, ExperimentId, Hub, Length,
-    LengthUnit, PartId, PracticeId, ProductId, Role, StudyId, TenantId,
+    ActorId, BuildId, CatalogueId, Command, Context, DesignClassId, Digest, Error, ExperimentId,
+    Hub, Length, LengthUnit, PartId, PracticeId, ProductId, Role, StudyId, TenantId,
 };
 use harness_gateway::http::{Credentials, HttpServer, DEFAULT_MAX_BODY_BYTES};
 use harness_gateway::{mcp, Identity};
@@ -156,6 +158,12 @@ enum Action {
     /// Compare many candidates for one question; the hub ranks them.
     #[command(subcommand)]
     Study(Study),
+    /// Check, accept findings of and pass a product revision's maturity gates.
+    #[command(subcommand)]
+    Gate(Gate),
+    /// Design classes, autonomy levels, versions in force and suite runs.
+    #[command(subcommand)]
+    Autonomy(Autonomy),
     /// Hand in a design for the hub to rebuild and check.
     #[command(subcommand)]
     Design(Design),
@@ -181,13 +189,17 @@ enum Action {
     },
     /// Read a quote, including whether it is valid, expired, or void.
     GetQuote { quote: String },
-    /// Serve customer MCP tools over stdio for the configured tenant and actor.
-    ServeMcp,
-    /// Serve customer tools over HTTP; keep it on loopback or behind a TLS proxy.
+    /// Serve MCP tools over stdio for the configured tenant and actor, as a customer.
+    ServeMcp {
+        /// Serve as Lightspeed staff, which adds the product development tools.
+        #[arg(long)]
+        staff: bool,
+    },
+    /// Serve tools over HTTP; keep it on loopback or behind a TLS proxy.
     ServeHttp {
         #[arg(long, default_value = "127.0.0.1:8080")]
         bind: String,
-        /// JSON mapping of bearer tokens to tenant and actor.
+        /// JSON mapping of bearer tokens to tenant, actor and, for staff, "role": "staff".
         #[arg(long)]
         credentials: PathBuf,
         /// Maximum HTTP request body size, in bytes.
@@ -255,7 +267,7 @@ enum Research {
     },
     /// List practices in force, narrowed by subject and conditions.
     Practices {
-        /// strategy, tool, material or setting.
+        /// strategy, tool, material, setting or design.
         #[arg(long)]
         subject: Option<String>,
         /// A condition as KEY=VALUE. May be given more than once.
@@ -276,9 +288,17 @@ enum Product {
         /// The product revision this one replaces. Required unless it is the product's first.
         #[arg(long)]
         parent: Option<String>,
+        #[command(flatten)]
+        change: ChangeArgs,
     },
     /// Record a product revision whose lines name the latest revision of each part and sub-assembly.
-    Update { product: String },
+    Update {
+        product: String,
+        #[command(flatten)]
+        change: ChangeArgs,
+    },
+    /// Show what a change from one product revision to another makes stale.
+    Impact { from: String, to: String },
     /// Show the engineering bill of materials of a product revision.
     Bom {
         revision: String,
@@ -293,6 +313,8 @@ enum Product {
         /// bom-toml, csv or markdown. Taken from the file name when left out.
         #[arg(long)]
         format: Option<String>,
+        #[command(flatten)]
+        change: ChangeArgs,
     },
     /// Write a product revision's bill of materials, or its cost, as text.
     Export {
@@ -334,6 +356,26 @@ enum Product {
         #[arg(long, group = "target")]
         artifact: Option<String>,
     },
+}
+
+/// Why a new revision of a baselined product is made, and what it closes.
+#[derive(Args)]
+struct ChangeArgs {
+    /// Why this change is made. Required once a revision of the product holds a gate level.
+    #[arg(long)]
+    reason: Option<String>,
+    /// A gate finding key, or a failed requirement, this change closes. May be given more than once.
+    #[arg(long = "closes", requires = "reason")]
+    closes: Vec<String>,
+}
+
+impl ChangeArgs {
+    fn request(self) -> Option<ChangeRequest> {
+        self.reason.map(|reason| ChangeRequest {
+            reason,
+            closes: self.closes,
+        })
+    }
 }
 
 /// One line of a build, named by its item. Give exactly one of the first three.
@@ -462,6 +504,12 @@ enum Requirement {
     Record { result: PathBuf },
     /// Show each requirement's state for a product revision.
     Matrix { revision: String },
+    /// Have the hub read a stored FieldCraft report about a part of a product revision.
+    Structural {
+        product_revision: String,
+        /// Digest of the stored report, as the FieldCraft worker wrote it.
+        report: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -504,7 +552,12 @@ enum Assembly {
     /// Show the latest assembly check of a product revision.
     Show { revision: String },
     /// Make a product revision from a STEP assembly: one line per distinct part.
-    Import { product: String, step: PathBuf },
+    Import {
+        product: String,
+        step: PathBuf,
+        #[command(flatten)]
+        change: ChangeArgs,
+    },
 }
 
 fn assembly(action: Assembly) -> Result<Request, Error> {
@@ -518,9 +571,14 @@ fn assembly(action: Assembly) -> Result<Request, Error> {
         Assembly::Show { revision } => AssemblyCommand::Show {
             revision: Digest::parse(&revision)?,
         },
-        Assembly::Import { product, step } => AssemblyCommand::ImportStep {
+        Assembly::Import {
+            product,
+            step,
+            change,
+        } => AssemblyCommand::ImportStep {
             product: ProductId::parse(&product)?,
             step: FileBytes(read_bounded(&step, MAX_ARTIFACT_BYTES)?),
+            change: change.request(),
         },
     };
     Ok(Request::Command(Box::new(Command::Product(
@@ -595,6 +653,185 @@ fn study(action: Study) -> Result<Request, Error> {
         Study::Show { study } => StudyCommand::Show { study: id(&study)? },
     };
     Ok(Request::Command(Box::new(wrap(command))))
+}
+
+#[derive(Subcommand)]
+enum Gate {
+    /// List every condition of a gate for one exact revision: what is met and what is missing.
+    Check {
+        revision: String,
+        /// concept, prototype, pilot or production.
+        level: String,
+    },
+    /// Accept one missing finding the hub marks acceptable. Only a person named in the sourcing policy may.
+    Accept {
+        revision: String,
+        level: String,
+        /// The finding's key, as gate check lists it.
+        #[arg(long)]
+        finding: String,
+        #[arg(long)]
+        reason: String,
+    },
+    /// Record the gate as passed when nothing is missing. Only a person named in the sourcing policy may.
+    Pass { revision: String, level: String },
+    /// Show the levels a product's revisions hold, who passed them and when, and acceptances.
+    Show {
+        /// A product id, or one product revision.
+        target: String,
+    },
+}
+
+fn gate(action: Gate) -> Result<Request, Error> {
+    let command = match action {
+        Gate::Check { revision, level } => GateCommand::Check {
+            revision: Digest::parse(&revision)?,
+            level: Level::parse(&level)?,
+        },
+        Gate::Accept {
+            revision,
+            level,
+            finding,
+            reason,
+        } => GateCommand::Accept {
+            revision: Digest::parse(&revision)?,
+            level: Level::parse(&level)?,
+            key: finding,
+            reason,
+        },
+        Gate::Pass { revision, level } => GateCommand::Pass {
+            revision: Digest::parse(&revision)?,
+            level: Level::parse(&level)?,
+        },
+        Gate::Show { target } => GateCommand::Show {
+            target: match Digest::parse(&target) {
+                Ok(revision) => GateTarget::Revision(revision),
+                Err(_) => GateTarget::Product(ProductId::parse(&target)?),
+            },
+        },
+    };
+    Ok(Request::Command(Box::new(Command::Product(
+        ProductCommand::Gate(command),
+    ))))
+}
+
+#[derive(Subcommand)]
+enum Autonomy {
+    /// Declare a design class. It starts at D0 or D1. Only a person named in the sourcing policy may.
+    Class {
+        class: String,
+        /// What the class covers, for example "bolted assembly of up to ten parts".
+        #[arg(long)]
+        statement: String,
+        /// D0 or D1.
+        #[arg(long)]
+        level: String,
+    },
+    /// Assign a product to a design class, or move it to another. Only a named person may.
+    Assign { product: String, class: String },
+    /// Declare the model, harness and skills versions in force. Only a named person may.
+    Versions {
+        #[arg(long)]
+        model: String,
+        #[arg(long)]
+        harness: String,
+        #[arg(long)]
+        skills: String,
+    },
+    /// Record a suite run: the hub reads the stored suite report. Any staff actor may.
+    Run {
+        /// The digest of the stored suite report.
+        report: String,
+    },
+    /// Set a class's level. A raise names the suite run it rests on; a lowering gives a reason. Only a named person may.
+    Level {
+        class: String,
+        /// D0, D1, D2, D3 or D4.
+        level: String,
+        #[arg(long)]
+        run: Option<String>,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Record a serious finding against a class, on a product revision. Only a named person may.
+    Finding {
+        class: String,
+        revision: String,
+        #[arg(long)]
+        statement: String,
+    },
+    /// Set the highest level any class may reach. Above D2 needs a finished build of a product in a class. Only a named person may.
+    Ceiling {
+        /// D0, D1, D2, D3 or D4.
+        level: String,
+        #[arg(long)]
+        reason: String,
+    },
+    /// Show each class with its set and effective level, the evidence, products, runs and findings.
+    Show,
+}
+
+fn autonomy(action: Autonomy) -> Result<Request, Error> {
+    let class_id = |text: &str| DesignClassId::parse(text);
+    let command = match action {
+        Autonomy::Class {
+            class,
+            statement,
+            level,
+        } => AutonomyCommand::DeclareClass {
+            class: class_id(&class)?,
+            content: ClassContent {
+                statement,
+                level: DesignLevel::parse(&level)?,
+            },
+        },
+        Autonomy::Assign { product, class } => AutonomyCommand::Assign {
+            product: ProductId::parse(&product)?,
+            class: class_id(&class)?,
+        },
+        Autonomy::Versions {
+            model,
+            harness,
+            skills,
+        } => AutonomyCommand::DeclareVersions {
+            versions: Versions {
+                model,
+                harness,
+                skills,
+            },
+        },
+        Autonomy::Run { report } => AutonomyCommand::RecordSuiteRun {
+            report: Digest::parse(&report)?,
+        },
+        Autonomy::Level {
+            class,
+            level,
+            run,
+            reason,
+        } => AutonomyCommand::SetLevel {
+            class: class_id(&class)?,
+            level: DesignLevel::parse(&level)?,
+            run: run.as_deref().map(Digest::parse).transpose()?,
+            reason,
+        },
+        Autonomy::Finding {
+            class,
+            revision,
+            statement,
+        } => AutonomyCommand::RecordFinding {
+            class: class_id(&class)?,
+            product_revision: Digest::parse(&revision)?,
+            statement,
+        },
+        Autonomy::Ceiling { level, reason } => AutonomyCommand::SetCeiling {
+            level: DesignLevel::parse(&level)?,
+            reason,
+        },
+        Autonomy::Show => AutonomyCommand::Show,
+    };
+    Ok(Request::Command(Box::new(Command::Product(
+        ProductCommand::Autonomy(command),
+    ))))
 }
 
 #[derive(Subcommand)]
@@ -1138,6 +1375,13 @@ fn requirement(action: Requirement) -> Result<Request, Error> {
         Requirement::Matrix { revision } => VerificationCommand::Matrix {
             revision: Digest::parse(&revision)?,
         },
+        Requirement::Structural {
+            product_revision,
+            report,
+        } => VerificationCommand::RecordStructural {
+            product_revision: Digest::parse(&product_revision)?,
+            report: Digest::parse(&report)?,
+        },
     })
 }
 
@@ -1251,6 +1495,7 @@ fn product(action: Product) -> Result<Request, Error> {
             product,
             file,
             format: stated,
+            change,
         } => {
             let stated = match stated {
                 Some(stated) => stated,
@@ -1267,6 +1512,7 @@ fn product(action: Product) -> Result<Request, Error> {
             ProductCommand::Import {
                 product: ProductId::parse(&product)?,
                 doc: exchange::parse(format(&stated)?, &text)?,
+                change: change.request(),
             }
         }
         Product::Export {
@@ -1307,13 +1553,20 @@ fn product(action: Product) -> Result<Request, Error> {
             product,
             lines,
             parent,
+            change,
         } => ProductCommand::Revise {
             product: ProductId::parse(&product)?,
             parent: parent.as_deref().map(Digest::parse).transpose()?,
             lines: serde_json::from_slice::<Vec<Line>>(&read_bounded(&lines, MAX_SPEC_BYTES)?)?,
+            change: change.request(),
         },
-        Product::Update { product } => ProductCommand::Update {
+        Product::Update { product, change } => ProductCommand::Update {
             product: ProductId::parse(&product)?,
+            change: change.request(),
+        },
+        Product::Impact { from, to } => ProductCommand::Impact {
+            from: Digest::parse(&from)?,
+            to: Digest::parse(&to)?,
         },
         Product::Bom { revision, flat } => ProductCommand::Bom {
             revision: Digest::parse(&revision)?,
@@ -1500,7 +1753,7 @@ fn request(action: Action, actor: &ActorId) -> Result<Request, Error> {
         Action::GetQuote { quote } => Command::GetQuote {
             quote: Digest::parse(&quote)?,
         },
-        Action::ServeMcp | Action::ServeHttp { .. } => {
+        Action::ServeMcp { .. } | Action::ServeHttp { .. } => {
             return Err(Error::invalid(
                 "command",
                 "server actions are handled at startup",
@@ -1512,6 +1765,8 @@ fn request(action: Action, actor: &ActorId) -> Result<Request, Error> {
         Action::Build(action) => return build(action),
         Action::Design(action) => return design(action),
         Action::Study(action) => return study(action),
+        Action::Gate(action) => return gate(action),
+        Action::Autonomy(action) => return autonomy(action),
         Action::Assembly(action) => return assembly(action),
         Action::Requirement(action) => return requirement(action),
         Action::Assume(action) => return assume(action),
@@ -1533,7 +1788,12 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
         .as_deref()
         .map(run_ledger::parse_link)
         .transpose()?;
-    if link.is_some() && matches!(cli.action, Action::ServeMcp | Action::ServeHttp { .. }) {
+    if link.is_some()
+        && matches!(
+            cli.action,
+            Action::ServeMcp { .. } | Action::ServeHttp { .. }
+        )
+    {
         return Err(Error::invalid("run link", "cannot be set for a server"));
     }
     let hub = Hub::open(&cli.root).with_geometry(Box::new(LocalGeometryWorker));
@@ -1575,13 +1835,13 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
             .as_deref()
             .ok_or_else(|| Error::invalid("actor", "set --actor or LSH_ACTOR"))?,
     )?;
-    if matches!(cli.action, Action::ServeMcp) {
-        mcp::serve(
-            &hub,
-            &Identity::new(tenant, actor),
-            io::stdin().lock(),
-            io::stdout().lock(),
-        )?;
+    if let Action::ServeMcp { staff } = cli.action {
+        let identity = if staff {
+            Identity::staff(tenant, actor)
+        } else {
+            Identity::new(tenant, actor)
+        };
+        mcp::serve(&hub, &identity, io::stdin().lock(), io::stdout().lock())?;
         return Ok(None);
     }
     let context = Context {
@@ -1661,7 +1921,10 @@ fn refused(error: &Error) -> serde_json::Value {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let serving = matches!(cli.action, Action::ServeMcp | Action::ServeHttp { .. });
+    let serving = matches!(
+        cli.action,
+        Action::ServeMcp { .. } | Action::ServeHttp { .. }
+    );
     let (value, code) = match run(cli) {
         Ok(Some(output)) => output,
         Ok(None) => return ExitCode::SUCCESS,
@@ -1794,6 +2057,7 @@ mod tests {
         .is_err());
         assert!(with(&["--truth", "simulated", "--failed", "tool broke"]).is_ok());
         assert!(parse(&["practices", "--subject", "colour"]).is_err());
+        assert!(parse(&["practices", "--subject", "design"]).is_ok());
         assert!(parse(&[
             "practices",
             "--subject",

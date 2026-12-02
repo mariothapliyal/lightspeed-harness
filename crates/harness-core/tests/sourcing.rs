@@ -236,6 +236,7 @@ fn stand(hub: &Hub) -> (Digest, Digest) {
         ok(hub.execute(
             &ctx,
             Command::Product(ProductCommand::Revise {
+                change: None,
                 product: ProductId::parse("stand").unwrap(),
                 parent: None,
                 lines,

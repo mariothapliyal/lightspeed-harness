@@ -1,0 +1,1277 @@
+//! Product development step 9 proof: maturity gates and change impact.
+//!
+//! A gate refuses with an open assumption or stale evidence, and lists what
+//! is missing; levels pass in order and belong to one exact revision; a
+//! change marks exactly the dependent evidence stale, compared here with a
+//! hand calculation. The design and assembly workers are stand-ins. See
+//! docs/19-product-development.md.
+
+#![allow(clippy::unwrap_used, clippy::panic)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+
+use harness_core::assembly::{
+    AssemblyCommand, AssemblyFacts, AssemblyWorker, InstanceFacts, Overlap, PartFacts, PlacedPart,
+    TreePart,
+};
+use harness_core::build::{BuildCommand, LineRef, Source, Status};
+use harness_core::design::{
+    DesignCommand, DesignWorker, FileBytes, RebuildInput, SourceInput, SubmitInput, WorkerId,
+};
+use harness_core::event::{EventKind, FsEventLog};
+use harness_core::exchange::{self, Format};
+use harness_core::gate::{
+    AcceptanceContent, Basis, ChangeRequest, GateCommand, GateEvent, GateTarget, Level,
+};
+use harness_core::hub::Clock;
+use harness_core::product::{Item, ProductCommand, ProductEvent};
+use harness_core::sourcing::SourcingCommand;
+use harness_core::state::TenantState;
+use harness_core::verification::VerificationCommand;
+use harness_core::{
+    ActorId, BuildId, CatalogueId, Command, Context, Digest, Error, Hub, PartId, ProductId, Role,
+    TenantId, ToolResult,
+};
+use serde_json::{json, Value};
+
+const START: u64 = 1_796_000_000_000;
+const DAY: u64 = 86_400_000;
+
+struct ControlledClock(Arc<AtomicU64>);
+
+impl Clock for ControlledClock {
+    fn now_ms(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// Reads a box as `{"size": [x, y, z]}` and places it by its translation.
+struct Boxes;
+
+impl AssemblyWorker for Boxes {
+    fn id(&self) -> WorkerId {
+        WorkerId {
+            name: "box-stand-in".into(),
+            version: "1".into(),
+            sandboxed: true,
+        }
+    }
+
+    fn facts(&self, parts: &[PlacedPart<'_>]) -> Result<AssemblyFacts, Error> {
+        let mut facts = AssemblyFacts::default();
+        let mut boxes: Vec<([f64; 3], [f64; 3])> = Vec::new();
+        for (index, part) in parts.iter().enumerate() {
+            let shape: Value = serde_json::from_slice(part.step)
+                .map_err(|_| Error::invalid("assembly", "the stand-in cannot read this file"))?;
+            let size: Vec<f64> = shape["size"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_f64().unwrap())
+                .collect();
+            facts.parts.push(PartFacts {
+                valid: true,
+                volume_mm3: size[0] * size[1] * size[2],
+            });
+            for (number, placement) in part.placements.iter().enumerate() {
+                let at = [placement[0][3], placement[1][3], placement[2][3]];
+                boxes.push((
+                    [0, 1, 2].map(|axis| at[axis] - size[axis] / 2.0),
+                    [0, 1, 2].map(|axis| at[axis] + size[axis] / 2.0),
+                ));
+                facts.instances.push(InstanceFacts {
+                    part: index,
+                    placement: number,
+                    holes: Vec::new(),
+                });
+            }
+        }
+        for a in 0..boxes.len() {
+            for b in a + 1..boxes.len() {
+                let shared: f64 = (0..3)
+                    .map(|axis| {
+                        (boxes[a].1[axis].min(boxes[b].1[axis])
+                            - boxes[a].0[axis].max(boxes[b].0[axis]))
+                        .max(0.0)
+                    })
+                    .product();
+                if shared > 0.0 {
+                    facts.overlaps.push(Overlap {
+                        a,
+                        b,
+                        volume_mm3: shared,
+                    });
+                }
+            }
+        }
+        Ok(facts)
+    }
+
+    fn read_assembly(&self, _step: &[u8]) -> Result<Vec<TreePart>, Error> {
+        Err(Error::invalid("STEP assembly", "not used here"))
+    }
+}
+
+/// Builds one plate. When `drift` is set, the bytes differ, as an
+/// unrepeatable script's would.
+struct Designer {
+    drift: Arc<AtomicBool>,
+}
+
+impl DesignWorker for Designer {
+    fn id(&self) -> WorkerId {
+        WorkerId {
+            name: "plate-stand-in".into(),
+            version: "1".into(),
+            sandboxed: true,
+        }
+    }
+
+    fn rebuild(&self, _input: &RebuildInput<'_>) -> Result<BTreeMap<String, Vec<u8>>, Error> {
+        let mut bytes = serde_json::to_vec(&json!({ "size": [100.0, 60.0, 10.0] })).unwrap();
+        if self.drift.load(Ordering::Relaxed) {
+            bytes.push(b' ');
+        }
+        Ok(BTreeMap::from([("plate".to_owned(), bytes)]))
+    }
+}
+
+struct World {
+    hub: Hub,
+    clock: Arc<AtomicU64>,
+    drift: Arc<AtomicBool>,
+    root: tempfile::TempDir,
+}
+
+fn world() -> World {
+    let root = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START));
+    let drift = Arc::new(AtomicBool::new(false));
+    let hub = open(root.path(), &clock, &drift);
+    World {
+        hub,
+        clock,
+        drift,
+        root,
+    }
+}
+
+fn open(root: &Path, clock: &Arc<AtomicU64>, drift: &Arc<AtomicBool>) -> Hub {
+    Hub::with_clock(root, Box::new(ControlledClock(Arc::clone(clock))))
+        .with_shop(TenantId::parse("shop").unwrap())
+        .with_assembly_worker(Box::new(Boxes))
+        .with_design_worker(Box::new(Designer {
+            drift: Arc::clone(drift),
+        }))
+}
+
+fn actor(name: &str) -> Context {
+    Context {
+        tenant: TenantId::parse("lightspeed").unwrap(),
+        actor: ActorId::parse(name).unwrap(),
+        role: Role::Staff,
+        run: None,
+    }
+}
+
+fn ok(result: ToolResult) -> ToolResult {
+    assert!(result.ok, "{result:#?}");
+    result
+}
+
+fn refused(result: &ToolResult, needle: &str) {
+    assert!(!result.ok, "accepted: {result:#?}");
+    assert!(
+        result.summary.contains(needle),
+        "{:?} does not mention {needle:?}",
+        result.summary
+    );
+    assert!(result.recovery_hint.is_some());
+}
+
+fn product(hub: &Hub, who: &str, command: ProductCommand) -> ToolResult {
+    hub.execute(&actor(who), Command::Product(command))
+}
+
+fn gate(hub: &Hub, who: &str, command: GateCommand) -> ToolResult {
+    product(hub, who, ProductCommand::Gate(command))
+}
+
+fn check(hub: &Hub, revision: &Digest, level: Level) -> ToolResult {
+    ok(gate(
+        hub,
+        "agent-1",
+        GateCommand::Check {
+            revision: revision.clone(),
+            level,
+        },
+    ))
+}
+
+fn pass(hub: &Hub, who: &str, revision: &Digest, level: Level) -> ToolResult {
+    gate(
+        hub,
+        who,
+        GateCommand::Pass {
+            revision: revision.clone(),
+            level,
+        },
+    )
+}
+
+fn accept(hub: &Hub, who: &str, revision: &Digest, level: Level, key: &str) -> ToolResult {
+    gate(
+        hub,
+        who,
+        GateCommand::Accept {
+            revision: revision.clone(),
+            level,
+            key: key.to_owned(),
+            reason: "The cost is checked by analysis from offers; a unit cannot measure it."
+                .to_owned(),
+        },
+    )
+}
+
+fn keys(result: &ToolResult, which: &str) -> BTreeSet<String> {
+    result.metadata[which]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|condition| condition["key"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn set(items: &[&str]) -> BTreeSet<String> {
+    items.iter().map(|item| (*item).to_owned()).collect()
+}
+
+fn digest(result: &ToolResult, key: &str) -> Digest {
+    Digest::parse(result.metadata[key].as_str().unwrap()).unwrap()
+}
+
+fn box_id() -> ProductId {
+    ProductId::parse("box").unwrap()
+}
+
+fn seq(hub: &Hub) -> u64 {
+    hub.state(&actor("mario").tenant).unwrap().seq
+}
+
+struct Fixture {
+    plate: Digest,
+    submission: Digest,
+    plate_offer: Digest,
+    screw_offer: Digest,
+}
+
+fn offer(hub: &Hub, spec: Value, capture: &str) -> Digest {
+    digest(
+        &ok(product(
+            hub,
+            "agent-1",
+            ProductCommand::Sourcing(SourcingCommand::RecordOffer {
+                spec: serde_json::from_value(spec).unwrap(),
+                capture: capture.as_bytes().to_vec(),
+                capture_media_type: "text/html".into(),
+            }),
+        )),
+        "offer",
+    )
+}
+
+fn screw_offer(hub: &Hub, capture: &str) -> Digest {
+    offer(
+        hub,
+        json!({
+            "item": { "catalogue": "screw" }, "supplier": "fastener-co", "url": "https://example.com/screw",
+            "price": { "minor_units": 115, "currency": "NZD", "gst": "included" },
+            "pack": { "value": 10, "unit": "each" }, "lead_time_days": 3,
+            "attributes": { "thread": { "text": "M5" }, "length": { "value": 16, "unit": "mm" }, "mass": { "value": 2.5, "unit": "g" } }
+        }),
+        capture,
+    )
+}
+
+fn plate_offer(hub: &Hub, plate: &Digest, capture: &str) -> Digest {
+    offer(
+        hub,
+        json!({
+            "item": { "part_revision": plate }, "supplier": "cnc-co", "url": "https://example.com/plate",
+            "price": { "minor_units": 5000, "currency": "NZD", "gst": "excluded" },
+            "pack": { "value": 1, "unit": "each" }, "lead_time_days": 10
+        }),
+        capture,
+    )
+}
+
+/// A shop price book, a sourcing policy, a screw with an offer, a plate
+/// from a design submission with an offer to make it, and the product.
+fn fixture(hub: &Hub) -> Fixture {
+    ok(hub.execute(
+        &Context {
+            tenant: TenantId::parse("shop").unwrap(),
+            ..actor("mario")
+        },
+        Command::DeclarePriceBook {
+            content: serde_json::from_value(json!({
+                "materials": { "6061-T6": { "density_kg_m3": 2700.0, "price_per_kg_cents": 1000, "removal_rate_mm3_min": 5000.0 } },
+                "machine_rate_cents_per_hour": { "mill": 6000 }, "setup_cents": 250, "per_hole_minutes": 0.25,
+                "stock_allowance_mm_per_side": 1.0, "gst_basis_points": 1500, "validity_days": 2
+            }))
+            .unwrap(),
+        },
+    ));
+    ok(product(
+        hub,
+        "mario",
+        ProductCommand::Sourcing(SourcingCommand::DeclarePolicy {
+            content: serde_json::from_value(json!({ "offer_validity_days": 30, "gst_basis_points": 1500, "approvers": ["mario"] })).unwrap(),
+        }),
+    ));
+    ok(product(
+        hub,
+        "mario",
+        ProductCommand::Sourcing(SourcingCommand::AddCatalogueItem {
+            item: CatalogueId::parse("screw").unwrap(),
+            content: serde_json::from_value(json!({
+                "name": "M5 x 16 screw", "class": "screw",
+                "attributes": { "thread": { "text": "M5" }, "length": { "value": 16, "unit": "mm" }, "mass": { "value": 2.5, "unit": "g" } }
+            }))
+            .unwrap(),
+        }),
+    ));
+    let screw_offer = screw_offer(hub, "<html>screws</html>");
+    let submitted = ok(product(
+        hub,
+        "agent-1",
+        ProductCommand::Design(DesignCommand::Submit(Box::new(SubmitInput {
+            source: SourceInput::Script {
+                files: BTreeMap::from([(
+                    "plate.py".to_owned(),
+                    FileBytes(b"plate = box(100, 60, 10)".to_vec()),
+                )]),
+                entry: "plate.py".into(),
+            },
+            parameters: BTreeMap::new(),
+            outputs: BTreeMap::from([("plate".to_owned(), PartId::parse("plate").unwrap())]),
+            materials: BTreeMap::from([("plate".to_owned(), "6061-T6".to_owned())]),
+            predictions: BTreeMap::new(),
+            claimed: BTreeMap::new(),
+        }))),
+    ));
+    let plate = Digest::parse(
+        submitted.metadata["outputs"]["plate"]["revision"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let plate_offer = plate_offer(hub, &plate, "<html>plate</html>");
+    ok(product(
+        hub,
+        "mario",
+        ProductCommand::Create {
+            product: box_id(),
+            name: "Plate with screws".into(),
+        },
+    ));
+    Fixture {
+        submission: digest(&submitted, "submission"),
+        plate,
+        plate_offer,
+        screw_offer,
+    }
+}
+
+fn lines(plate: &Digest, screws: u64) -> Value {
+    json!([
+        { "designator": "F1", "item": { "catalogue": "screw" }, "quantity": { "value": screws, "unit": "each" }, "route": "buy" },
+        { "designator": "P1", "item": { "part_revision": plate }, "quantity": { "value": 1, "unit": "each" }, "route": "buy_custom", "placements": [{ "at": [0, 0, 0] }] }
+    ])
+}
+
+fn revise(
+    hub: &Hub,
+    parent: Option<&Digest>,
+    lines: Value,
+    change: Option<ChangeRequest>,
+) -> ToolResult {
+    product(
+        hub,
+        "agent-1",
+        ProductCommand::Revise {
+            product: box_id(),
+            parent: parent.cloned(),
+            lines: serde_json::from_value(lines).unwrap(),
+            change,
+        },
+    )
+}
+
+/// Proposes a requirement and has a named person confirm it.
+fn require(hub: &Hub, content: Value) -> Digest {
+    let requirement = digest(
+        &ok(product(
+            hub,
+            "agent-1",
+            ProductCommand::Verify(VerificationCommand::AddRequirement {
+                content: serde_json::from_value(content).unwrap(),
+            }),
+        )),
+        "requirement",
+    );
+    ok(product(
+        hub,
+        "mario",
+        ProductCommand::Verify(VerificationCommand::ConfirmRequirement {
+            requirement: requirement.clone(),
+        }),
+    ));
+    requirement
+}
+
+fn cost_requirement() -> Value {
+    json!({ "product": "box", "statement": "Costs at most $100.00 ex GST to buy one.", "source": "Brief",
+            "method": "analysis", "check": { "check": "cost_at_most", "build_quantity": 1, "cents_ex_gst": 10000 } })
+}
+
+fn flat_requirement() -> Value {
+    json!({ "product": "box", "statement": "The plate is flat within 0.1 mm.", "source": "Brief", "method": "inspection" })
+}
+
+fn assume(hub: &Hub, question: &str, revision: &Digest) -> Digest {
+    digest(
+        &ok(product(
+            hub,
+            "agent-1",
+            ProductCommand::Verify(VerificationCommand::RecordAssumption {
+                content: serde_json::from_value(
+                    json!({ "product": "box", "question": question, "assumed": "Yes." }),
+                )
+                .unwrap(),
+                revisions: vec![revision.clone()],
+            }),
+        )),
+        "assumption",
+    )
+}
+
+fn answer(hub: &Hub, assumption: &Digest, answer: Option<&str>) {
+    ok(product(
+        hub,
+        "mario",
+        ProductCommand::Verify(VerificationCommand::AnswerAssumption {
+            assumption: assumption.clone(),
+            answer: answer.map(str::to_owned),
+        }),
+    ));
+}
+
+fn rebuild(hub: &Hub, submission: &Digest) -> ToolResult {
+    ok(product(
+        hub,
+        "agent-1",
+        ProductCommand::Design(DesignCommand::Rebuild {
+            submission: submission.clone(),
+        }),
+    ))
+}
+
+fn assembly_check(hub: &Hub, revision: &Digest) -> ToolResult {
+    product(
+        hub,
+        "agent-1",
+        ProductCommand::Assembly(AssemblyCommand::Check {
+            revision: revision.clone(),
+        }),
+    )
+}
+
+fn line(item: Item) -> LineRef {
+    LineRef {
+        item,
+        unit: None,
+        route: None,
+    }
+}
+
+/// Builds one unit of a revision, every line received against an offer.
+fn build_one(hub: &Hub, id: &str, revision: &Digest, offers: &[(Item, &Digest)]) -> BuildId {
+    let build = BuildId::parse(id).unwrap();
+    ok(product(
+        hub,
+        "mario",
+        ProductCommand::Build(BuildCommand::Start {
+            build: build.clone(),
+            revision: revision.clone(),
+            quantity: 1,
+        }),
+    ));
+    for (item, offer) in offers {
+        ok(product(
+            hub,
+            "mario",
+            ProductCommand::Build(BuildCommand::SetStatus {
+                build: build.clone(),
+                line: line(item.clone()),
+                status: Status::Received,
+                source: Some(Source::Offer {
+                    offer: (*offer).clone(),
+                    order_reference: None,
+                }),
+            }),
+        ));
+    }
+    ok(product(
+        hub,
+        "mario",
+        ProductCommand::Build(BuildCommand::Finish {
+            build: build.clone(),
+        }),
+    ));
+    build
+}
+
+fn inspect(hub: &Hub, requirement: &Digest, revision: &Digest, build: &BuildId, passed: bool) {
+    let data = ok(hub.execute(
+        &actor("agent-1"),
+        Command::AddArtifact {
+            bytes: format!("flatness of {build}: passed {passed}").into_bytes(),
+            media_type: "text/csv".into(),
+            name: None,
+        },
+    ))
+    .artifacts[0]
+        .clone();
+    ok(product(
+        hub,
+        "agent-1",
+        ProductCommand::Verify(VerificationCommand::RecordResult {
+            content: serde_json::from_value(json!({
+                "requirement": requirement, "product_revision": revision, "passed": passed,
+                "finding": if passed { "0.04 mm across the face." } else { "0.30 mm across the face." },
+                "build": build, "artifact": data
+            }))
+            .unwrap(),
+        }),
+    ));
+}
+
+#[test]
+fn each_level_lists_what_is_missing_refuses_until_it_holds_and_passes_in_order() {
+    let w = world();
+    let hub = &w.hub;
+    let f = fixture(hub);
+    let first = digest(
+        &ok(revise(hub, None, lines(&f.plate, 4), None)),
+        "product_revision",
+    );
+    let plate = Item::PartRevision(f.plate.clone());
+    let screw = Item::Catalogue(CatalogueId::parse("screw").unwrap());
+
+    // Concept: no confirmed requirement. The rebuilt plate is met, and says how.
+    let concept = check(hub, &first, Level::Concept);
+    assert_eq!(concept.metadata["passed"], false);
+    assert_eq!(
+        keys(&concept, "missing"),
+        set(&["requirements:none_confirmed"])
+    );
+    assert!(keys(&concept, "met").contains(&format!("submission:{}:rebuilt", f.submission)));
+    let before = seq(hub);
+    refused(
+        &pass(hub, "mario", &first, Level::Concept),
+        "requirements:none_confirmed",
+    );
+    assert_eq!(seq(hub), before, "a refused pass writes nothing");
+
+    let cost = require(hub, cost_requirement());
+    let flat = require(hub, flat_requirement());
+
+    // Levels pass in order.
+    let early = check(hub, &first, Level::Prototype);
+    assert!(keys(&early, "missing").contains("level:concept:not_passed"));
+    refused(
+        &pass(hub, "mario", &first, Level::Prototype),
+        "level:concept:not_passed",
+    );
+
+    // A rebuild that gives different files is missing; a later one that matches is met.
+    w.drift.store(true, Ordering::Relaxed);
+    assert_eq!(rebuild(hub, &f.submission).metadata["passed"], false);
+    let differs = format!("submission:{}:rebuild_differs", f.submission);
+    assert_eq!(
+        keys(&check(hub, &first, Level::Concept), "missing"),
+        set(&[&differs])
+    );
+    refused(&pass(hub, "mario", &first, Level::Concept), &differs);
+    w.drift.store(false, Ordering::Relaxed);
+    rebuild(hub, &f.submission);
+
+    // An open assumption blocks every level until a named person answers it.
+    let indoor = assume(hub, "Indoor use only?", &first);
+    let open_key = format!("assumption:{indoor}:open");
+    assert_eq!(
+        keys(&check(hub, &first, Level::Concept), "missing"),
+        set(&[&open_key])
+    );
+    refused(&pass(hub, "mario", &first, Level::Concept), &open_key);
+    answer(hub, &indoor, None);
+
+    // Only a named person passes a gate.
+    let ready = check(hub, &first, Level::Concept);
+    assert_eq!(ready.metadata["passed"], true);
+    refused(
+        &pass(hub, "agent-1", &first, Level::Concept),
+        "not a declared approver",
+    );
+    let passed = ok(pass(hub, "mario", &first, Level::Concept));
+    let basis = &passed.metadata["basis"];
+    assert_eq!(basis["requirements"].as_array().unwrap().len(), 2);
+    assert_eq!(basis["submissions"], json!([f.submission]));
+    assert_eq!(basis["assumptions"], json!([indoor]));
+    refused(&pass(hub, "mario", &first, Level::Concept), "already holds");
+
+    // Prototype: one condition missing at a time.
+    assert_eq!(
+        keys(&check(hub, &first, Level::Prototype), "missing"),
+        set(&["assembly:not_checked"])
+    );
+    let checked = ok(assembly_check(hub, &first));
+    assert_eq!(checked.metadata["passed"], true, "{checked:#?}");
+    assert!(check(hub, &first, Level::Prototype).metadata["passed"] == true);
+
+    let vague = require(
+        hub,
+        json!({ "product": "box", "statement": "Looks tidy.", "source": "Mario" }),
+    );
+    let no_method = format!("requirement:{vague}:no_method");
+    assert_eq!(
+        keys(&check(hub, &first, Level::Prototype), "missing"),
+        set(&[&no_method])
+    );
+    ok(product(
+        hub,
+        "mario",
+        ProductCommand::Verify(VerificationCommand::WithdrawRequirement {
+            requirement: vague,
+            reason: "Not checkable as written.".into(),
+        }),
+    ));
+
+    let rain = assume(hub, "Is a light rain enough of a test?", &first);
+    assert_eq!(
+        keys(&check(hub, &first, Level::Prototype), "missing"),
+        set(&[&format!("assumption:{rain}:open")])
+    );
+    answer(hub, &rain, None);
+
+    // A line with no price: missing. An estimate is enough at prototype.
+    ok(product(
+        hub,
+        "mario",
+        ProductCommand::Sourcing(SourcingCommand::RejectOffer {
+            offer: f.screw_offer.clone(),
+            reason: "Out of stock.".into(),
+        }),
+    ));
+    assert_eq!(
+        keys(&check(hub, &first, Level::Prototype), "missing"),
+        set(&["cost:unpriced"])
+    );
+    ok(product(
+        hub,
+        "agent-1",
+        ProductCommand::Sourcing(SourcingCommand::RecordEstimate {
+            content: serde_json::from_value(json!({
+                "item": { "catalogue": "screw" }, "per": { "value": 1, "unit": "each" },
+                "cents_ex_gst": 20, "reason": "Typical M5 screw price."
+            }))
+            .unwrap(),
+        }),
+    ));
+    let estimated = check(hub, &first, Level::Prototype);
+    assert_eq!(estimated.metadata["passed"], true);
+    assert!(keys(&estimated, "met").contains("cost:estimated"));
+    ok(pass(hub, "mario", &first, Level::Prototype));
+
+    // Pilot: a build, a measured result for every requirement, and a complete cost.
+    let not_measured = |requirement: &Digest| format!("requirement:{requirement}:not_measured");
+    assert_eq!(
+        keys(&check(hub, &first, Level::Pilot), "missing"),
+        set(&[
+            "build:none_finished",
+            &not_measured(&cost),
+            &not_measured(&flat),
+            "cost:estimated"
+        ])
+    );
+    // A finding that is reported but not acceptable cannot be accepted.
+    refused(
+        &accept(hub, "mario", &first, Level::Pilot, "build:none_finished"),
+        "not a finding a person may accept",
+    );
+    // Nor one that is not reported, nor at another level, nor by an agent.
+    refused(
+        &accept(hub, "mario", &first, Level::Pilot, "requirement:nothing"),
+        "not a finding the hub reports",
+    );
+    refused(
+        &accept(hub, "mario", &first, Level::Prototype, &not_measured(&cost)),
+        "not a finding the hub reports",
+    );
+    refused(
+        &accept(hub, "agent-1", &first, Level::Pilot, &not_measured(&cost)),
+        "not a declared approver",
+    );
+
+    let screws = screw_offer(hub, "<html>screws, back in stock</html>");
+    let unit = build_one(
+        hub,
+        "unit-1",
+        &first,
+        &[(plate.clone(), &f.plate_offer), (screw.clone(), &screws)],
+    );
+    assert_eq!(
+        keys(&check(hub, &first, Level::Pilot), "missing"),
+        set(&[&not_measured(&cost), &not_measured(&flat)])
+    );
+
+    // A failed measurement is not acceptable; a later pass replaces it.
+    inspect(hub, &flat, &first, &unit, false);
+    let failed = format!("requirement:{flat}:failed");
+    assert_eq!(
+        keys(&check(hub, &first, Level::Pilot), "missing"),
+        set(&[&not_measured(&cost), &failed])
+    );
+    refused(
+        &accept(hub, "mario", &first, Level::Pilot, &not_measured(&flat)),
+        "not a finding the hub reports",
+    );
+    inspect(hub, &flat, &first, &unit, true);
+
+    // The cost requirement is verified by analysis only; a named person accepts it.
+    ok(product(
+        hub,
+        "agent-1",
+        ProductCommand::Verify(VerificationCommand::RunChecks {
+            revision: first.clone(),
+        }),
+    ));
+    let analysed = check(hub, &first, Level::Pilot);
+    assert_eq!(keys(&analysed, "missing"), set(&[&not_measured(&cost)]));
+    assert_eq!(analysed.metadata["missing"][0]["acceptable"], true);
+    let accepted = ok(accept(
+        hub,
+        "mario",
+        &first,
+        Level::Pilot,
+        &not_measured(&cost),
+    ));
+    refused(
+        &accept(hub, "mario", &first, Level::Pilot, &not_measured(&cost)),
+        "not a finding the hub reports",
+    );
+    let ready = check(hub, &first, Level::Pilot);
+    assert_eq!(ready.metadata["passed"], true);
+    assert_eq!(
+        ready.metadata["basis"]["acceptances"],
+        json!([accepted.metadata["acceptance"]])
+    );
+    assert_eq!(ready.metadata["basis"]["build"], "unit-1");
+    ok(pass(hub, "mario", &first, Level::Pilot));
+
+    // Production: stale offers refuse it.
+    let production = check(hub, &first, Level::Production);
+    assert_eq!(production.metadata["passed"], true, "{production:#?}");
+    w.clock.store(START + 31 * DAY, Ordering::Relaxed);
+    let stale = check(hub, &first, Level::Production);
+    assert_eq!(
+        keys(&stale, "missing"),
+        set(&[
+            "offer:screw:none_usable",
+            &format!("offer:{}:none_usable", f.plate)
+        ])
+    );
+    refused(
+        &pass(hub, "mario", &first, Level::Production),
+        "offer:screw:none_usable",
+    );
+    let fresh_screws = screw_offer(hub, "<html>screws, December</html>");
+    let fresh_plate = plate_offer(hub, &f.plate, "<html>plate, December</html>");
+    let released = ok(pass(hub, "mario", &first, Level::Production));
+    let mut offers: Vec<Value> = vec![json!(fresh_screws), json!(fresh_plate)];
+    offers.sort_by_key(|value| value.as_str().unwrap().to_owned());
+    assert_eq!(released.metadata["basis"]["offers"], json!(offers));
+
+    // The record shows each level, who passed it and when.
+    let shown = ok(gate(
+        hub,
+        "agent-1",
+        GateCommand::Show {
+            target: GateTarget::Product(box_id()),
+        },
+    ));
+    let row = &shown.metadata["revisions"][0];
+    assert_eq!(row["holds"], "production");
+    let levels: Vec<&str> = row["levels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|level| level["level"].as_str().unwrap())
+        .collect();
+    assert_eq!(levels, ["concept", "prototype", "pilot", "production"]);
+    assert!(row["levels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|level| level["by"] == "mario"));
+    assert_eq!(row["acceptances"].as_array().unwrap().len(), 1);
+
+    // All of it replays from the log, and every pass is checked again there.
+    let live = hub.state(&actor("mario").tenant).unwrap();
+    assert_eq!(live.products.gates.passes.len(), 4);
+    let reopened = open(w.root.path(), &w.clock, &w.drift);
+    assert_eq!(reopened.state(&actor("mario").tenant).unwrap(), live);
+    assert_eq!(reopened.verify(&actor("mario").tenant).unwrap(), live);
+}
+
+#[test]
+fn a_change_after_a_baseline_needs_a_reason_and_marks_exactly_the_dependent_evidence_stale() {
+    let w = world();
+    let hub = &w.hub;
+    let f = fixture(hub);
+    let first = digest(
+        &ok(revise(hub, None, lines(&f.plate, 4), None)),
+        "product_revision",
+    );
+    let cost = require(hub, cost_requirement());
+    let flat = require(hub, flat_requirement());
+    let distinct = require(
+        hub,
+        json!({ "product": "box", "statement": "At most three different items.", "source": "Brief",
+                "method": "analysis", "check": { "check": "distinct_items_at_most", "count": 3 } }),
+    );
+    let mass = require(
+        hub,
+        json!({ "product": "box", "statement": "Weighs at most 200 g.", "source": "Brief",
+                "method": "analysis", "check": { "check": "mass_at_most", "grams": 200 } }),
+    );
+    let witnessed = require(
+        hub,
+        json!({ "product": "box", "statement": "A person can fit it in two minutes.", "source": "Brief", "method": "demonstration" }),
+    );
+    // Before a baseline, a revision needs no reason.
+    let draft = digest(
+        &ok(revise(hub, Some(&first), lines(&f.plate, 8), None)),
+        "product_revision",
+    );
+    let first = digest(
+        &ok(revise(hub, Some(&draft), lines(&f.plate, 4), None)),
+        "product_revision",
+    );
+    ok(assembly_check(hub, &first));
+    ok(product(
+        hub,
+        "agent-1",
+        ProductCommand::Verify(VerificationCommand::RunChecks {
+            revision: first.clone(),
+        }),
+    ));
+    let screws = Item::Catalogue(CatalogueId::parse("screw").unwrap());
+    let unit = build_one(
+        hub,
+        "unit-1",
+        &first,
+        &[
+            (Item::PartRevision(f.plate.clone()), &f.plate_offer),
+            (screws, &f.screw_offer),
+        ],
+    );
+    inspect(hub, &flat, &first, &unit, true);
+    ok(pass(hub, "mario", &first, Level::Concept));
+    let open_question = assume(hub, "Is zinc plating enough outdoors?", &first);
+
+    // After the baseline, a new revision without a reason is refused and writes nothing.
+    let before = seq(hub);
+    refused(
+        &revise(hub, Some(&first), lines(&f.plate, 6), None),
+        "needs a reason",
+    );
+    refused(
+        &product(
+            hub,
+            "agent-1",
+            ProductCommand::Import {
+                product: box_id(),
+                doc: exchange::parse(Format::Csv, "Name,Qty\nM5 washer,4\n").unwrap(),
+                change: None,
+            },
+        ),
+        "needs a reason",
+    );
+    // A change may close only what the hub reports.
+    let reason = |closes: &[&str]| {
+        Some(ChangeRequest {
+            reason: "Two more screws hold the plate flat.".into(),
+            closes: closes.iter().map(|key| (*key).to_owned()).collect(),
+        })
+    };
+    refused(
+        &revise(
+            hub,
+            Some(&first),
+            lines(&f.plate, 6),
+            reason(&["assembly:made-up"]),
+        ),
+        "not a finding the hub reports",
+    );
+    assert_eq!(seq(hub), before);
+    let open_key = format!("assumption:{open_question}:open");
+    let changed = ok(revise(
+        hub,
+        Some(&first),
+        lines(&f.plate, 6),
+        reason(&[&open_key]),
+    ));
+    let second = digest(&changed, "product_revision");
+    assert_eq!(changed.metadata["change"]["from"], json!(first));
+    assert_eq!(changed.metadata["change"]["closes"], json!([open_key]));
+
+    // No level carries to the new revision.
+    let carried = check(hub, &second, Level::Prototype);
+    assert!(keys(&carried, "missing").contains("level:concept:not_passed"));
+    assert!(keys(&check(hub, &second, Level::Concept), "missing").contains(&open_key));
+
+    // The hub's impact, against a hand calculation. Only F1's quantity changed.
+    let impact = ok(product(
+        hub,
+        "agent-1",
+        ProductCommand::Impact {
+            from: first.clone(),
+            to: second.clone(),
+        },
+    ));
+    let m = &impact.metadata;
+    assert_eq!(m["lines"]["added"], json!([]));
+    assert_eq!(m["lines"]["removed"], json!([]));
+    assert_eq!(m["lines"]["changed"].as_array().unwrap().len(), 1);
+    assert_eq!(m["lines"]["changed"][0]["designator"], "F1");
+    assert_eq!(m["lines"]["changed"][0]["fields"], json!(["quantity"]));
+    assert_eq!(m["costs_void"], json!(["F1"]));
+    let expected: BTreeMap<String, (&str, Vec<&str>)> = BTreeMap::from([
+        // The cost rests on every line's item, quantity and route: F1 changed.
+        (
+            cost.to_string(),
+            ("basis_changed", vec!["line F1 (quantity)"]),
+        ),
+        // The set of items is the same.
+        (distinct.to_string(), ("basis_unchanged", vec![])),
+        // The mass rests on items, quantities and placements: F1 changed.
+        (
+            mass.to_string(),
+            ("basis_changed", vec!["line F1 (quantity)"]),
+        ),
+        // A measurement on a unit cannot be traced to lines.
+        (flat.to_string(), ("basis_unknown", vec![])),
+        // Nothing was recorded on the old revision.
+        (witnessed.to_string(), ("no_result", vec![])),
+    ]);
+    let found: BTreeMap<String, (&str, Vec<&str>)> = m["requirements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row["requirement"].as_str().unwrap().to_owned(),
+                (
+                    row["class"].as_str().unwrap(),
+                    row["causes"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|cause| cause.as_str().unwrap())
+                        .collect(),
+                ),
+            )
+        })
+        .collect();
+    assert_eq!(found, expected);
+    let unchanged = m["requirements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["requirement"] == json!(distinct))
+        .unwrap();
+    assert_eq!(
+        unchanged["reason"],
+        "Must be recorded again for the new revision; nothing it rests on changed."
+    );
+    assert!(m["requirements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|row| row["can_rely_on"] == false));
+    assert_eq!(m["builds_of_old_revision"][0]["build"], "unit-1");
+    assert_eq!(m["old_revision_levels"][0]["level"], "concept");
+    assert_eq!(
+        m["open_assumptions_on_old_revision"][0]["assumption"],
+        json!(open_question)
+    );
+    assert_eq!(
+        m["open_assumptions_on_old_revision"][0]["also_under_new_revision"],
+        true
+    );
+    assert_eq!(m["change"]["content"]["from"], json!(first));
+
+    // A placement-only change voids no cost and leaves the cost basis alone.
+    let mut moved = lines(&f.plate, 6);
+    moved[1]["placements"] = json!([{ "at": [0, 0, 5] }]);
+    let third = digest(
+        &ok(revise(
+            hub,
+            Some(&second),
+            moved,
+            None, // the new parent holds no level, and nor does the latest
+        )),
+        "product_revision",
+    );
+    let shifted = ok(product(
+        hub,
+        "agent-1",
+        ProductCommand::Impact {
+            from: second.clone(),
+            to: third,
+        },
+    ));
+    assert_eq!(shifted.metadata["costs_void"], json!([]));
+    assert_eq!(
+        shifted.metadata["lines"]["changed"][0]["fields"],
+        json!(["placement"])
+    );
+
+    // A made line is held to the part pipeline's own gates at production.
+    let made = json!([
+        { "designator": "F1", "item": { "catalogue": "screw" }, "quantity": { "value": 4, "unit": "each" }, "route": "buy" },
+        { "designator": "P1", "item": { "part_revision": f.plate }, "quantity": { "value": 1, "unit": "each" }, "route": "make", "placements": [{ "at": [0, 0, 0] }] }
+    ]);
+    let latest = hub.state(&actor("mario").tenant).unwrap().products.products[&box_id()]
+        .revisions
+        .last()
+        .cloned()
+        .unwrap();
+    let fourth = digest(
+        &ok(revise(hub, Some(&latest), made, None)),
+        "product_revision",
+    );
+    let production = check(hub, &fourth, Level::Production);
+    let missing = keys(&production, "missing");
+    for key in [
+        format!("part:{}:geometry.inspect:missing", f.plate),
+        format!("part:{}:dfm.check:missing", f.plate),
+        format!("part:{}:requirements.check:missing", f.plate),
+        format!("part:{}:no_quote", f.plate),
+    ] {
+        assert!(missing.contains(&key), "{key} not in {missing:?}");
+    }
+
+    // A different answer blocks every level of every revision that rests on it.
+    answer(hub, &open_question, Some("No, it needs stainless."));
+    assert!(keys(&check(hub, &second, Level::Concept), "missing")
+        .contains(&format!("assumption:{open_question}:answered_differently")));
+
+    let live = hub.state(&actor("mario").tenant).unwrap();
+    assert_eq!(live.products.gates.changes.len(), 1);
+    let reopened = open(w.root.path(), &w.clock, &w.drift);
+    assert_eq!(reopened.verify(&actor("mario").tenant).unwrap(), live);
+}
+
+#[test]
+fn a_forged_pass_whose_gate_was_not_met_fails_replay() {
+    let w = world();
+    let hub = &w.hub;
+    let f = fixture(hub);
+    let first = digest(
+        &ok(revise(hub, None, lines(&f.plate, 4), None)),
+        "product_revision",
+    );
+    let tenant = actor("mario").tenant;
+    let log = FsEventLog::new(w.root.path());
+    let mario = ActorId::parse("mario").unwrap();
+    let forge = |record: GateEvent| {
+        let mut events = log.read(&tenant).unwrap();
+        let mut forged = log
+            .append_all(
+                &tenant,
+                &mario,
+                START,
+                None,
+                vec![EventKind::Product {
+                    record: ProductEvent::Gate { record },
+                }],
+            )
+            .unwrap();
+        events.append(&mut forged);
+        events
+    };
+
+    // A concept pass with no confirmed requirement was never allowed.
+    let events = forge(GateEvent::Passed {
+        product_revision: first.clone(),
+        level: Level::Concept,
+        approver: mario.clone(),
+        basis: Box::new(Basis {
+            as_of_ms: START,
+            ..Basis::default()
+        }),
+    });
+    let error = TenantState::replay(&events).unwrap_err();
+    assert!(
+        error.to_string().contains("requirements:none_confirmed"),
+        "{error}"
+    );
+    assert!(hub.verify(&tenant).is_err());
+}
+
+#[test]
+fn a_tampered_basis_or_acceptance_fails_replay() {
+    let w = world();
+    let hub = &w.hub;
+    let f = fixture(hub);
+    let first = digest(
+        &ok(revise(hub, None, lines(&f.plate, 4), None)),
+        "product_revision",
+    );
+    require(hub, cost_requirement());
+    let tenant = actor("mario").tenant;
+    let mario = ActorId::parse("mario").unwrap();
+    let log = FsEventLog::new(w.root.path());
+    let honest = log.read(&tenant).unwrap();
+    // Each forged entry is written to the log after the honest ones and
+    // replayed on its own after them.
+    let with = |record: GateEvent| {
+        let mut events = honest.clone();
+        let mut forged = log
+            .append_all(
+                &tenant,
+                &mario,
+                START,
+                None,
+                vec![EventKind::Product {
+                    record: ProductEvent::Gate { record },
+                }],
+            )
+            .unwrap();
+        events.append(&mut forged);
+        events
+    };
+
+    // The conditions hold, but the basis names a build that is not there.
+    let error = TenantState::replay(&with(GateEvent::Passed {
+        product_revision: first.clone(),
+        level: Level::Concept,
+        approver: mario.clone(),
+        basis: Box::new(Basis {
+            as_of_ms: START,
+            build: Some(BuildId::parse("ghost").unwrap()),
+            ..Basis::default()
+        }),
+    }))
+    .unwrap_err();
+    assert!(error.to_string().contains("basis"), "{error}");
+
+    // An acceptance of a finding that is not acceptable.
+    let content = AcceptanceContent {
+        product_revision: first.clone(),
+        level: Level::Prototype,
+        key: "assembly:not_checked".into(),
+        reason: "Looks fine.".into(),
+    };
+    let error = TenantState::replay(&with(GateEvent::Accepted {
+        acceptance: content.id().unwrap(),
+        content,
+    }))
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("not a finding a person may accept"),
+        "{error}"
+    );
+
+    // A pass recorded by someone the policy does not name.
+    let error = TenantState::replay(&with(GateEvent::Passed {
+        product_revision: first,
+        level: Level::Concept,
+        approver: ActorId::parse("agent-1").unwrap(),
+        basis: Box::default(),
+    }))
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("not a declared approver"),
+        "{error}"
+    );
+}
+
+#[test]
+fn another_tenant_cannot_read_or_pass_a_gate() {
+    let w = world();
+    let hub = &w.hub;
+    let f = fixture(hub);
+    let first = digest(
+        &ok(revise(hub, None, lines(&f.plate, 4), None)),
+        "product_revision",
+    );
+    require(hub, cost_requirement());
+    let other = Context {
+        tenant: TenantId::parse("other").unwrap(),
+        ..actor("mario")
+    };
+    let run =
+        |command: GateCommand| hub.execute(&other, Command::Product(ProductCommand::Gate(command)));
+    refused(
+        &run(GateCommand::Check {
+            revision: first.clone(),
+            level: Level::Concept,
+        }),
+        "not found",
+    );
+    refused(
+        &run(GateCommand::Pass {
+            revision: first.clone(),
+            level: Level::Concept,
+        }),
+        "",
+    );
+    refused(
+        &run(GateCommand::Show {
+            target: GateTarget::Product(box_id()),
+        }),
+        "not found",
+    );
+    // A customer role is refused before anything is read.
+    let customer = Context {
+        role: Role::Customer,
+        ..actor("mario")
+    };
+    refused(
+        &hub.execute(
+            &customer,
+            Command::Product(ProductCommand::Gate(GateCommand::Check {
+                revision: first.clone(),
+                level: Level::Concept,
+            })),
+        ),
+        "staff only",
+    );
+    assert!(hub
+        .state(&actor("mario").tenant)
+        .unwrap()
+        .products
+        .gates
+        .passes
+        .is_empty());
+    ok(pass(hub, "mario", &first, Level::Concept));
+}
