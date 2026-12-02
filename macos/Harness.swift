@@ -329,3 +329,94 @@ struct VerifyResult: Sendable, Equatable {
     let summary: String
     let eventCount: Int
 }
+
+// MARK: - Products
+
+extension HarnessClient {
+    func createProduct(_ id: String, name: String) throws -> Reply {
+        try command(["product", "create", id, name])
+    }
+
+    /// Adds the rows of a bom.toml, CSV or Markdown parts list to a product.
+    func importPartsList(product: String, file: URL) throws -> Reply {
+        try command(["product", "import", product, file.path])
+    }
+
+    func updateProduct(_ id: String) throws -> Reply {
+        try command(["product", "update", id])
+    }
+
+    func productBOM(_ revision: String, flat: Bool) throws -> Reply {
+        try command(["product", "bom", revision] + (flat ? ["--flat"] : []))
+    }
+
+    func productCost(_ revision: String, quantity: Int) throws -> Reply {
+        try command(["product", "cost", revision, "--quantity", "\(quantity)"])
+    }
+
+    func exportProduct(_ revision: String, format: String, costQuantity: Int?, to file: URL) throws -> Reply {
+        var arguments = ["product", "export", revision, "--format", format, "--out", file.path]
+        if let costQuantity { arguments += ["--cost-quantity", "\(costQuantity)"] }
+        return try command(arguments)
+    }
+
+    func declareSourcingPolicy(_ file: URL) throws -> Reply {
+        try command(["offer", "policy", file.path])
+    }
+
+    func offers(for item: ItemRef) throws -> Reply {
+        guard let flags = item.flags() else { throw HarnessError.message("A sub-assembly is priced from its own lines.") }
+        return try command(["offer", "list"] + flags)
+    }
+
+    func recordOffer(spec: URL, capture: URL, mediaType: String) throws -> Reply {
+        try command(["offer", "record", spec.path, "--capture", capture.path, "--media-type", mediaType])
+    }
+
+    func approveOffer(_ offer: String) throws -> Reply {
+        try command(["offer", "approve", offer])
+    }
+
+    func rejectOffer(_ offer: String, reason: String) throws -> Reply {
+        try command(["offer", "reject", offer, "--reason", reason])
+    }
+
+    func startBuild(_ id: String, revision: String, quantity: Int) throws -> Reply {
+        try command(["build", "start", id, revision, "--quantity", "\(quantity)"])
+    }
+
+    func setBuildStatus(
+        _ build: String, item: ItemRef, unit: String, route: String, status: String, source: BuildSource?
+    ) throws -> Reply {
+        guard let flags = item.flags() else { throw HarnessError.message("That line cannot be set from here.") }
+        return try command(
+            ["build", "status", build, status] + flags + ["--unit", unit, "--route", route] + (source?.arguments ?? [])
+        )
+    }
+
+    func finishBuild(_ id: String) throws -> Reply {
+        try command(["build", "finish", id])
+    }
+
+    func asBuilt(_ id: String) throws -> Reply {
+        try command(["build", "as-built", id])
+    }
+
+    func requirementMatrix(_ revision: String) throws -> Reply {
+        try command(["requirement", "matrix", revision])
+    }
+
+    /// Runs the hub's own checks. Exit code 3 means they ran and not all passed.
+    func runProductChecks(_ revision: String) throws -> Reply {
+        try command(["requirement", "check", revision], allowFailedCheck: true)
+    }
+
+    func confirmProductRequirement(_ requirement: String) throws -> Reply {
+        try command(["requirement", "confirm", requirement])
+    }
+
+    /// Confirms an assumption, or records the different answer.
+    func answerAssumption(_ assumption: String, answer: String?) throws -> Reply {
+        try command(["assume", "answer", assumption] + (answer.map { ["--answer", $0] } ?? ["--confirm"]))
+    }
+}

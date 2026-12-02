@@ -309,11 +309,13 @@ struct WorkspaceState: Sendable, Equatable {
     let practices: JSON
     let machineProfiles: [String: String]
     let priceBook: String?
+    let products: ProductsModel
 
     static let empty = WorkspaceState(json: .object([:]))
 
     init(json: JSON) {
         seq = json["seq"]?.int ?? 0
+        products = ProductsModel(json: json["products"] ?? .null)
         parts = (json["parts"]?.object ?? [:]).map { id, value in
             PartRecord(id: id, name: value["name"]?.string ?? id, revisions: value["revisions"]?.strings ?? [])
         }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
@@ -590,6 +592,7 @@ struct LedgerEvent: Identifiable, Sendable, Equatable {
         case "evidence_recorded": .evidence
         case "requirement_added", "requirement_confirmed", "question_answered", "question_added": .requirements
         case "quote_recorded": .commercial
+        case "product": .design
         default: type.contains("machine") || type.contains("price") ? .shop : .other
         }
     }
@@ -616,8 +619,28 @@ struct LedgerEvent: Identifiable, Sendable, Equatable {
         case "requirement_added": return "Recorded a requirement on \(kind["content"]?["part"]?.string ?? "a part")"
         case "requirement_confirmed": return "Confirmed a requirement"
         case "quote_recorded": return "Recorded a quote on \(kind["content"]?["profile_name"]?.string ?? "the shop")"
+        case "product": return productTitle
         default: return type.replacingOccurrences(of: "_", with: " ").capitalized
         }
+    }
+
+    /// Product events nest their own kind one or two levels down.
+    private var productTitle: String {
+        let record = kind["record"] ?? .null
+        let name = record["product"]?.string ?? record["content"]?["product"]?.string
+        switch record["kind"]?.string {
+        case "created": return "Created product \(record["name"]?.string ?? name ?? "")"
+        case "revision_created": return "New revision of product \(name ?? "")"
+        default: break
+        }
+        var inner = record["record"] ?? .null
+        if let deeper = inner["record"], inner["build_event"]?.string == "units" { inner = deeper }
+        for tag in ["sourcing", "build_event", "unit_event", "verification", "design_event", "assembly_event", "study_event"] {
+            if let what = inner[tag]?.string {
+                return "Product: \(what.replacingOccurrences(of: "_", with: " "))"
+            }
+        }
+        return "Product record"
     }
 
     static func read(from url: URL) -> [LedgerEvent] {
@@ -654,5 +677,231 @@ enum Format {
         }
         while result.hasSuffix("-") { result.removeLast() }
         return result.isEmpty ? "part" : String(result.prefix(48))
+    }
+}
+
+// MARK: - Products
+
+/// The one thing a bill of materials line names.
+struct ItemRef: Hashable, Sendable {
+    let kind: String
+    let reference: String
+
+    init(kind: String, reference: String) {
+        self.kind = kind
+        self.reference = reference
+    }
+
+    init?(_ json: JSON?) {
+        guard let object = json?.object, let entry = object.first, let reference = entry.value.string else { return nil }
+        kind = entry.key
+        self.reference = reference
+    }
+
+    var key: String { "\(kind):\(reference)" }
+
+    /// The `lsh` option that names this item, for example `--catalogue m5x16`.
+    func flags(prefix: String = "") -> [String]? {
+        switch kind {
+        case "catalogue": ["--\(prefix)catalogue", reference]
+        case "part_revision": ["--\(prefix)part-revision", reference]
+        case "external": ["--\(prefix)artifact", reference]
+        default: nil
+        }
+    }
+
+    var kindTitle: String {
+        switch kind {
+        case "catalogue": "Bought item"
+        case "part_revision": "Made part"
+        case "product_revision": "Sub-assembly"
+        case "external": "Attached file"
+        default: kind
+        }
+    }
+}
+
+struct ProductLine: Identifiable, Sendable, Equatable {
+    let designator: String
+    let item: ItemRef
+    let quantity: String
+    let unit: String
+    let route: String
+    let note: String?
+    let placements: Int
+
+    var id: String { designator }
+
+    init?(json: JSON) {
+        guard let designator = json["designator"]?.string, let item = ItemRef(json["item"]) else { return nil }
+        self.designator = designator
+        self.item = item
+        quantity = json["quantity"]?["value"]?.string ?? ""
+        unit = json["quantity"]?["unit"]?.string ?? ""
+        route = json["route"]?.string ?? ""
+        note = json["note"]?.string
+        placements = json["placements"]?.array?.count ?? 0
+    }
+}
+
+struct ProductRevisionRecord: Identifiable, Sendable, Equatable {
+    let id: String
+    let product: String
+    let parent: String?
+    let lines: [ProductLine]
+}
+
+struct ProductRecord: Identifiable, Sendable, Equatable {
+    let id: String
+    let name: String
+    let revisions: [String]
+}
+
+struct CatalogueAttribute: Sendable, Equatable {
+    let key: String
+    let value: String
+}
+
+struct CatalogueEntry: Identifiable, Sendable, Equatable {
+    let id: String
+    let name: String
+    let itemClass: String
+    let standard: String?
+    let preferred: Bool
+    /// Each attribute as readable text, such as "16 mm".
+    let attributes: [CatalogueAttribute]
+
+    static func text(_ value: JSON) -> String {
+        if let text = value["text"]?.string { return text }
+        return "\(value["value"]?.string ?? "") \(value["unit"]?.string ?? "")".trimmingCharacters(in: .whitespaces)
+    }
+}
+
+struct BuildLineRecord: Identifiable, Sendable, Equatable {
+    let index: Int
+    let item: ItemRef
+    let unit: String
+    let route: String
+    let need: String
+    let status: String
+    let substituted: Bool
+
+    var id: Int { index }
+    var inHand: Bool { status == "received" || status == "made" }
+}
+
+struct BuildRecord: Identifiable, Sendable, Equatable {
+    let id: String
+    let productRevision: String
+    let quantity: Int
+    let startedBy: String
+    let startedAt: Date?
+    let finished: Bool
+    let lines: [BuildLineRecord]
+    let serials: [String]
+
+    var inHand: Int { lines.filter(\.inHand).count }
+}
+
+struct ProductRequirementRecord: Identifiable, Sendable, Equatable {
+    let id: String
+    let product: String
+    let statement: String
+    let method: String?
+    let confirmed: Bool
+    let withdrawn: Bool
+}
+
+/// Products and everything recorded about them, read tolerantly from the workspace state.
+struct ProductsModel: Sendable, Equatable {
+    let products: [ProductRecord]
+    let revisions: [String: ProductRevisionRecord]
+    let catalogue: [String: CatalogueEntry]
+    let offerCount: [String: Int]
+    let policy: JSON?
+    let builds: [BuildRecord]
+    let requirements: [ProductRequirementRecord]
+    let studies: Int
+
+    init(json: JSON) {
+        products = (json["products"]?.object ?? [:]).map { id, value in
+            ProductRecord(id: id, name: value["name"]?.string ?? id, revisions: value["revisions"]?.strings ?? [])
+        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        revisions = (json["revisions"]?.object ?? [:]).reduce(into: [:]) { result, entry in
+            result[entry.key] = ProductRevisionRecord(
+                id: entry.key, product: entry.value["product"]?.string ?? "",
+                parent: entry.value["parent"]?.string,
+                lines: (entry.value["lines"]?.array ?? []).compactMap(ProductLine.init(json:))
+            )
+        }
+        let sourcing = json["sourcing"] ?? .null
+        catalogue = (sourcing["catalogue"]?.object ?? [:]).reduce(into: [:]) { result, entry in
+            let content = entry.value["content"] ?? .null
+            result[entry.key] = CatalogueEntry(
+                id: entry.key, name: content["name"]?.string ?? entry.key,
+                itemClass: content["class"]?.string ?? "", standard: content["standard"]?.string,
+                preferred: entry.value["preferred"]?.bool ?? false,
+                attributes: (content["attributes"]?.object ?? [:]).sorted { $0.key < $1.key }
+                    .map { CatalogueAttribute(key: $0.key, value: CatalogueEntry.text($0.value)) }
+            )
+        }
+        var counts: [String: Int] = [:]
+        for offer in (sourcing["offers"]?.object ?? [:]).values {
+            if let item = ItemRef(offer["content"]?["spec"]?["item"]) { counts[item.key, default: 0] += 1 }
+        }
+        offerCount = counts
+        policy = sourcing["policy"].flatMap { $0.isNull ? nil : $0 }
+        builds = (json["builds"]?["builds"]?.object ?? [:]).map { id, value in
+            let lines = (value["lines"]?.array ?? []).enumerated().compactMap { index, line -> BuildLineRecord? in
+                guard let item = ItemRef(line["planned"]?["item"]) else { return nil }
+                return BuildLineRecord(
+                    index: index, item: item, unit: line["planned"]?["unit"]?.string ?? "",
+                    route: line["planned"]?["route"]?.string ?? "", need: line["planned"]?["need"]?.string ?? "",
+                    status: line["status"]?.string ?? "", substituted: !(line["substitution"]?.isNull ?? true)
+                )
+            }
+            return BuildRecord(
+                id: id, productRevision: value["product_revision"]?.string ?? "",
+                quantity: value["quantity"]?.int ?? 0, startedBy: value["started"]?["by"]?.string ?? "",
+                startedAt: value["started"]?["at_ms"]?.double.map { Date(timeIntervalSince1970: $0 / 1000) },
+                finished: !(value["finished"]?.isNull ?? true), lines: lines,
+                serials: value["serials"]?.strings ?? []
+            )
+        }.sorted { ($0.startedAt ?? .distantPast) > ($1.startedAt ?? .distantPast) }
+        requirements = (json["verification"]?["requirements"]?.object ?? [:]).map { id, value in
+            ProductRequirementRecord(
+                id: id, product: value["content"]?["product"]?.string ?? "",
+                statement: value["content"]?["statement"]?.string ?? "",
+                method: value["content"]?["method"]?.string,
+                confirmed: !(value["confirmed"]?.isNull ?? true), withdrawn: !(value["withdrawn"]?.isNull ?? true)
+            )
+        }.sorted { $0.statement < $1.statement }
+        studies = json["studies"]?["studies"]?.object?.count ?? 0
+    }
+
+    func product(_ id: String) -> ProductRecord? { products.first { $0.id == id } }
+
+    func latestRevision(of product: ProductRecord) -> ProductRevisionRecord? {
+        product.revisions.last.flatMap { revisions[$0] }
+    }
+
+    func builds(of product: ProductRecord) -> [BuildRecord] {
+        builds.filter { product.revisions.contains($0.productRevision) }
+    }
+}
+
+/// Where a build line's items came from, as the person states it.
+enum BuildSource: Sendable, Equatable {
+    case stock(String)
+    case offer(String, orderReference: String?)
+    case run(String)
+
+    var arguments: [String] {
+        switch self {
+        case .stock(let note): ["--stock", note]
+        case .offer(let offer, let reference):
+            ["--offer", offer] + (reference.map { ["--order-reference", $0] } ?? [])
+        case .run(let run): ["--run", run]
+        }
     }
 }

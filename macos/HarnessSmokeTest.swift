@@ -80,7 +80,7 @@ struct HarnessSmokeTest {
 
         try workspaceFlow(app: app, root: root, step: step)
 
-        print("Packaged harness passed STEP, STL, refusal, failed-inspection and workspace smoke tests.")
+        print("Packaged harness passed STEP, STL, refusal, failed-inspection, workspace and product smoke tests.")
     }
 
     /// Drives the app's workspace path: shop declarations, a part, its checks and a quote.
@@ -170,5 +170,69 @@ struct HarnessSmokeTest {
                      "The event log should match the state")
         let verified = try workspace.verify()
         precondition(verified.ok, "The workspace log and files should verify")
+
+        // Products: a parts list becomes a product, the hub costs it, and a unit is built.
+        let list = root.appendingPathComponent("parts.csv")
+        try Data("Name,Qty\nM5 screw,4\nZip ties,about 60\n".utf8).write(to: list)
+        _ = try workspace.createProduct("stand", name: "Stand")
+        let imported = try workspace.importPartsList(product: "stand", file: list)
+        guard let productRevision = imported.metadata["product_revision"]?.string else {
+            preconditionFailure("An import should record a product revision")
+        }
+        precondition(imported.metadata["refused"]?.array?.count == 1, "A quantity given as text is refused, not guessed")
+        state = WorkspaceState(json: try workspace.state())
+        precondition(state.products.product("stand")?.revisions == [productRevision]
+                     && state.products.catalogue["m5-screw"] != nil
+                     && state.products.revisions[productRevision]?.lines.first?.quantity == "4",
+                     "The product, its line and the catalogue item should be in the workspace state")
+        let bom = try workspace.productBOM(productRevision, flat: true)
+        precondition(bom.metadata["lines"]?.array?.count == 1 && bom.metadata["flat"]?.array?.count == 1,
+                     "The hub should return the bill of materials")
+        do {
+            _ = try workspace.productCost(productRevision, quantity: 1)
+            preconditionFailure("A cost needs a declared sourcing policy")
+        } catch let error as HarnessError {
+            precondition(!(error.errorDescription ?? "").isEmpty)
+        }
+        let policyFile = root.appendingPathComponent("policy.json")
+        let policy = JSON.object([
+            "offer_validity_days": .number(30), "gst_basis_points": .number(1500),
+            "approvers": .array([.string(workspace.actor)])
+        ])
+        try JSONEncoder().encode(policy).write(to: policyFile)
+        _ = try workspace.declareSourcingPolicy(policyFile)
+        let cost = try workspace.productCost(productRevision, quantity: 10)
+        precondition(cost.metadata["complete"]?.bool == false
+                     && cost.metadata["builds"]?.array?.first?["unpriced_lines"]?.int == 1,
+                     "A line with no offer makes the cost incomplete")
+        let listed = try workspace.offers(for: ItemRef(kind: "catalogue", reference: "m5-screw"))
+        precondition(listed.metadata["offers"]?.array?.isEmpty == true, "No offer is recorded yet")
+
+        _ = try workspace.startBuild("stand-b1", revision: productRevision, quantity: 2)
+        state = WorkspaceState(json: try workspace.state())
+        guard let build = state.products.builds.first, let buildLine = build.lines.first else {
+            preconditionFailure("The build and its frozen lines should be in the workspace state")
+        }
+        precondition(buildLine.need == "8" && buildLine.status == "to_get", "Two units need eight screws")
+        do {
+            _ = try workspace.setBuildStatus("stand-b1", item: buildLine.item, unit: buildLine.unit, route: buildLine.route,
+                                             status: "received", source: nil)
+            preconditionFailure("A line is in hand only with a source")
+        } catch let error as HarnessError {
+            precondition(!(error.errorDescription ?? "").isEmpty)
+        }
+        _ = try workspace.setBuildStatus("stand-b1", item: buildLine.item, unit: buildLine.unit, route: buildLine.route,
+                                         status: "received", source: .stock("Bin 12"))
+        _ = try workspace.finishBuild("stand-b1")
+        let built = try workspace.asBuilt("stand-b1")
+        precondition(built.metadata["all_lines_in_hand"]?.bool == true && built.metadata["differences"]?.array?.isEmpty == true,
+                     "The as-built view should show every line in hand")
+        let matrix = try workspace.requirementMatrix(productRevision)
+        precondition(matrix.metadata["all_verified"]?.bool == false, "A product with no requirement is not verified")
+        state = WorkspaceState(json: try workspace.state())
+        precondition(state.products.builds.first?.finished == true, "The finished build should be in the workspace state")
+        let productEvents = LedgerEvent.read(from: data.appendingPathComponent("workspace/events.jsonl"))
+        precondition(productEvents.count == state.seq && productEvents.contains { $0.title == "Created product Stand" },
+                     "Product events should read as sentences in the log")
     }
 }

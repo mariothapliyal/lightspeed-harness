@@ -11,6 +11,7 @@ struct NavItem: Identifiable {
     static let all: [NavItem] = [
         NavItem(route: .overview, title: "Overview", icon: "square.grid.2x2"),
         NavItem(route: .parts, title: "Parts", icon: "cube"),
+        NavItem(route: .products, title: "Products", icon: "shippingbox"),
         NavItem(route: .quotes, title: "Quotes", icon: "doc.text"),
         NavItem(route: .shop, title: "Shop", icon: "gearshape.2"),
         NavItem(route: .research, title: "Research", icon: "flask"),
@@ -20,6 +21,7 @@ struct NavItem: Identifiable {
     @MainActor
     func isSelected(in store: WorkspaceStore) -> Bool {
         if case .part = store.route { return route == .parts }
+        if case .product = store.route { return route == .products }
         return store.route == route
     }
 }
@@ -359,6 +361,7 @@ struct StatusBar: View {
             Text("seq \(store.state.seq)\(store.verifyResult?.ok == true ? " · verified" : "")")
             Spacer()
             if case .part(let id) = store.route { Text("part \(id)") }
+            if case .product(let id) = store.route { Text("product \(id)") }
             Text("units mm")
             Text(store.harnessVersion.isEmpty ? "lsh" : store.harnessVersion)
         }

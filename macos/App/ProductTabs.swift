@@ -1,0 +1,770 @@
+import AppKit
+import SwiftUI
+import UniformTypeIdentifiers
+
+/// Asks for one line of text, such as a reason.
+struct TextPromptSheet: View {
+    let title: String
+    let message: String
+    let placeholder: String
+    let action: String
+    let onSubmit: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var text = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text(title).font(Typeface.title).foregroundStyle(Palette.text)
+            Text(message).font(Typeface.caption).foregroundStyle(Palette.secondary).fixedSize(horizontal: false, vertical: true)
+            TextField(placeholder, text: $text).textFieldStyle(.plain).fieldStyle()
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }.buttonStyle(GhostButtonStyle()).keyboardShortcut(.cancelAction)
+                Button(action) {
+                    let value = text.trimmingCharacters(in: .whitespaces)
+                    dismiss()
+                    onSubmit(value)
+                }
+                .buttonStyle(AccentButtonStyle())
+                .keyboardShortcut(.defaultAction)
+                .disabled(text.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+        }
+        .padding(24)
+        .frame(width: 460)
+        .background(Palette.card)
+    }
+}
+
+private func money(_ amount: JSON?, _ field: String) -> String {
+    amount?[field]?.int.map(Amount.dollars) ?? "—"
+}
+
+// MARK: - Cost
+
+struct CostTab: View {
+    let revision: ProductRevisionRecord
+    let openSourcing: () -> Void
+    @EnvironmentObject private var store: WorkspaceStore
+    @State private var quantity = 1
+
+    private var answer: JSON? {
+        let id = revision.id
+        let count = quantity
+        return store.hubInfo("cost:\(id):\(count)") { try $0.productCost(id, quantity: count) }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Metric.gutter) {
+            HStack(spacing: 10) {
+                MonoLabel("Build quantity")
+                Segmented(options: [(1, "1"), (10, "10"), (100, "100")], selection: $quantity)
+                Spacer()
+                if store.state.products.policy == nil {
+                    Button("Set up sourcing", action: openSourcing).buttonStyle(GhostButtonStyle())
+                }
+            }
+            HubAnswer(answer: answer) { cost in
+                let build = cost["builds"]?.array?.first ?? .null
+                summary(build)
+                completeness(build)
+                HStack(alignment: .top, spacing: Metric.gutter) {
+                    lines(build["lines"]?.array ?? []).frame(maxWidth: .infinity)
+                    VStack(spacing: Metric.gutter) {
+                        subtotals(build)
+                        suppliers(build["by_supplier"]?.array ?? [])
+                    }
+                    .frame(width: 340)
+                }
+            }
+        }
+    }
+
+    private func summary(_ build: JSON) -> some View {
+        let complete = build["complete"]?.bool ?? false
+        let toBuy = build["priced_to_buy"]
+        let used = build["priced_consumed"]
+        let lead = build["lead_time"]?["longest_stated_days"]?.int
+        let unstated = build["lead_time"]?["not_stated"]?.array?.count ?? 0
+        return HStack(spacing: Metric.gutter) {
+            StatTile(label: complete ? "Cost to buy" : "Priced so far", value: money(toBuy, "ex_gst_cents"), unit: "ex GST",
+                     caption: "\(money(toBuy, "incl_gst_cents")) incl GST · whole packs", tone: complete ? .positive : .warning, icon: "cart")
+            StatTile(label: "Used by the build", value: money(used, "ex_gst_cents"), unit: "ex GST",
+                     caption: "\(money(used, "incl_gst_cents")) incl GST", icon: "shippingbox")
+            StatTile(label: "Lines without a price", value: "\(build["unpriced_lines"]?.int ?? 0)",
+                     caption: "\(build["estimated_lines"]?.int ?? 0) estimated · \(build["stale_lines"]?.int ?? 0) stale",
+                     tone: (build["unpriced_lines"]?.int ?? 0) > 0 ? .critical : .neutral, icon: "questionmark.circle")
+            StatTile(label: "Longest lead time", value: lead.map { "\($0)" } ?? "—", unit: lead == nil ? nil : "days",
+                     caption: unstated == 0 ? "Every line states one" : "\(unstated) line\(unstated == 1 ? "" : "s") state none",
+                     tone: unstated == 0 ? .neutral : .warning, icon: "clock")
+        }
+    }
+
+    @ViewBuilder private func completeness(_ build: JSON) -> some View {
+        let missing = build["missing"]?.strings ?? []
+        if build["complete"]?.bool == true {
+            AlertRow(text: "This cost is complete: every line has a quote or a current offer.", tone: .positive,
+                     detail: "From supplier offers and shop quotes, not money paid").card(padding: 12)
+        } else {
+            VStack(alignment: .leading, spacing: 8) {
+                AlertRow(text: "This cost is incomplete. The total counts only the lines that have a price.", tone: .warning)
+                ForEach(missing, id: \.self) { line in
+                    Text("· \(line)").font(Typeface.caption).foregroundStyle(Palette.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .card(padding: 12)
+        }
+    }
+
+    private func lines(_ lines: [JSON]) -> some View {
+        VStack(spacing: 0) {
+            TableHeader(columns: [
+                Column(title: "Item"), Column(title: "Need", width: 80, alignment: .trailing),
+                Column(title: "Basis", width: 90, alignment: .trailing), Column(title: "Buy ex GST", width: 96, alignment: .trailing),
+                Column(title: "Incl GST", width: 96, alignment: .trailing), Column(title: "Used ex GST", width: 96, alignment: .trailing)
+            ])
+            Divided()
+            ForEach(lines.indices, id: \.self) { index in
+                let line = lines[index]
+                let basis = line["basis"]?.string ?? "none"
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(line["name"]?.string ?? ItemRef(line["item"])?.reference ?? "").font(Typeface.ui(12.5, .semibold)).foregroundStyle(Palette.text).lineLimit(1)
+                        MonoLabel(line["missing"]?.string ?? line["source"]?["supplier"]?.string ?? line["source"]?["profile"]?.string ?? readable(line["route"]?.string ?? ""),
+                                  color: line["missing"] == nil ? Palette.tertiary : Palette.warning)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    Text("\(line["need"]?["value"]?.string ?? "") \(line["need"]?["unit"]?.string ?? "")").frame(width: 80, alignment: .trailing)
+                    HStack { Spacer(); StatusPill(text: (line["stale"]?.bool == true ? "stale" : basis).uppercased(), tone: line["stale"]?.bool == true ? .warning : .forBasis(basis)) }.frame(width: 90)
+                    Text(money(line["to_buy"], "ex_gst_cents")).frame(width: 96, alignment: .trailing)
+                    Text(money(line["to_buy"], "incl_gst_cents")).foregroundStyle(Palette.secondary).frame(width: 96, alignment: .trailing)
+                    Text(money(line["consumed"], "ex_gst_cents")).foregroundStyle(Palette.secondary).frame(width: 96, alignment: .trailing)
+                }
+                .font(Typeface.mono(11.5)).foregroundStyle(Palette.text)
+                .padding(.horizontal, 14).padding(.vertical, 10)
+                if index != lines.count - 1 { Divided() }
+            }
+        }
+        .card(padding: 0)
+    }
+
+    private func subtotals(_ build: JSON) -> some View {
+        Panel("By basis", subtitle: "Kinds of price are never added silently.") {
+            VStack(alignment: .leading, spacing: 10) {
+                let totals = build["subtotals_to_buy"]?.object ?? [:]
+                ForEach(totals.keys.sorted(), id: \.self) { basis in
+                    HStack {
+                        StatusPill(text: basis.uppercased(), tone: .forBasis(basis))
+                        Spacer()
+                        Text(money(totals[basis], "ex_gst_cents")).font(Typeface.mono(11.5)).foregroundStyle(Palette.text)
+                        Text(money(totals[basis], "incl_gst_cents")).font(Typeface.mono(11.5)).foregroundStyle(Palette.secondary)
+                    }
+                }
+                if totals.isEmpty {
+                    Text("No line has a price yet.").font(Typeface.caption).foregroundStyle(Palette.tertiary)
+                }
+                Divided()
+                MonoLabel("ex GST · incl GST")
+            }
+        }
+    }
+
+    private func suppliers(_ suppliers: [JSON]) -> some View {
+        Panel("By supplier") {
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(suppliers.indices, id: \.self) { index in
+                    let supplier = suppliers[index]
+                    KeyValueRow(key: "\(supplier["supplier"]?.string ?? "") · \(supplier["lines"]?.int ?? 0) line\(supplier["lines"]?.int == 1 ? "" : "s")",
+                                value: money(supplier["to_buy"], "ex_gst_cents"))
+                }
+                if suppliers.isEmpty {
+                    Text("No line is priced from an offer.").font(Typeface.caption).foregroundStyle(Palette.tertiary)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Sourcing
+
+struct SourcingTab: View {
+    let revision: ProductRevisionRecord
+    @EnvironmentObject private var store: WorkspaceStore
+    @State private var drafting: OfferDraft?
+    @State private var rejecting: String?
+
+    private var bought: [ProductLine] {
+        revision.lines.filter { $0.item.kind != "product_revision" && ($0.route != "make" || $0.item.kind == "catalogue") }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Metric.gutter) {
+            PolicyPanel()
+            if bought.isEmpty {
+                Panel("Nothing to buy") {
+                    Text("Every line of this revision is made in house or is a sub-assembly.").font(Typeface.caption).foregroundStyle(Palette.secondary)
+                }
+            }
+            ForEach(bought) { line in
+                offers(for: line)
+            }
+        }
+        .sheet(item: Binding(get: { drafting.map(DraftBox.init) }, set: { drafting = $0?.draft })) { box in
+            OfferSheet(draft: box.draft).environmentObject(store)
+        }
+        .sheet(item: Binding(get: { rejecting.map(IdentifiedText.init) }, set: { rejecting = $0?.text })) { offer in
+            TextPromptSheet(title: "Reject this offer", message: "The reason is recorded with your name. A rejected offer cannot be approved later.",
+                            placeholder: "Too long for the blind hole", action: "Reject") { reason in
+                Task { await store.rejectOffer(offer.text, reason: reason) }
+            }
+        }
+    }
+
+    private func name(of item: ItemRef) -> String {
+        switch item.kind {
+        case "catalogue": store.state.products.catalogue[item.reference]?.name ?? item.reference
+        case "part_revision": store.state.partID(forRevision: item.reference).flatMap { store.state.part($0)?.name } ?? "Part"
+        default: store.state.artifacts[item.reference]?.name ?? "Stored file"
+        }
+    }
+
+    private func offers(for line: ProductLine) -> some View {
+        let item = line.item
+        let answer = store.hubInfo("offers:\(item.key)") { try $0.offers(for: item) }
+        return Panel("\(line.designator) · \(name(of: item))", subtitle: "\(line.quantity) \(line.unit) per unit · \(item.kindTitle.lowercased())", accessory: {
+            Button { drafting = OfferDraft(item: item, packUnit: line.unit) } label: { Label("Record offer", systemImage: "plus") }
+                .buttonStyle(GhostButtonStyle(compact: true))
+                .disabled(store.state.products.policy == nil)
+        }) {
+            HubAnswer(answer: answer) { result in
+                let listed = result["offers"]?.array ?? []
+                VStack(alignment: .leading, spacing: 0) {
+                    if listed.isEmpty {
+                        Text("No offer is recorded. An agent or a person can record what a supplier's listing states, with a saved copy of the page.")
+                            .font(Typeface.caption).foregroundStyle(Palette.tertiary).fixedSize(horizontal: false, vertical: true)
+                    }
+                    ForEach(listed.indices, id: \.self) { index in
+                        offerRow(listed[index])
+                        if index != listed.count - 1 { Divided().padding(.vertical, 10) }
+                    }
+                }
+            }
+        }
+    }
+
+    private func standing(_ offer: JSON) -> (String, Tone) {
+        if offer["stale"]?.bool == true, offer["standing"]?.string != "rejected" { return ("STALE", .warning) }
+        switch offer["standing"]?.string {
+        case "match": return ("MATCH", .positive)
+        case "approved_alternate": return ("APPROVED ALTERNATE", .positive)
+        case "alternate_needs_approval": return ("NEEDS APPROVAL", .warning)
+        case "rejected": return ("REJECTED", .critical)
+        default: return ("UNKNOWN", .neutral)
+        }
+    }
+
+    private func offerRow(_ offer: JSON) -> some View {
+        let spec = offer["content"]?["spec"] ?? .null
+        let price = spec["price"]
+        let (label, tone) = standing(offer)
+        let id = offer["offer"]?.string ?? ""
+        let priceText = price?["minor_units"]?.int.map { "\(price?["currency"]?.string ?? "") \(String(format: "%.2f", Double($0) / 100)) \(price?["gst"]?.string == "included" ? "incl GST" : "ex GST")" } ?? "Price not stated"
+        let pack = spec["pack"].flatMap { $0.isNull ? nil : "pack of \($0["value"]?.string ?? "") \($0["unit"]?.string ?? "")" } ?? "pack size not stated"
+        let lead = spec["lead_time_days"]?.int.map { "\($0) days" } ?? "lead time not stated"
+        let comparison = (offer["comparison"]?.object ?? [:]).sorted { $0.key < $1.key }
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(spec["supplier"]?.string ?? "").font(Typeface.ui(12.5, .semibold)).foregroundStyle(Palette.text)
+                StatusPill(text: label, tone: tone)
+                Spacer()
+                Text(priceText).font(Typeface.mono(11.5)).foregroundStyle(Palette.text)
+            }
+            MonoLabel("\(pack) · \(lead) · seen by \(offer["recorded_by"]?.string ?? "")")
+            if !comparison.isEmpty {
+                HStack(spacing: 6) {
+                    ForEach(comparison, id: \.key) { entry in
+                        let verdict = entry.value.string ?? ""
+                        StatusPill(text: "\(readable(entry.key)) \(readable(verdict))".uppercased(),
+                                   tone: verdict == "match" ? .neutral : (verdict == "mismatch" ? .critical : .warning))
+                    }
+                }
+            }
+            if let reason = offer["rejected"]?["reason"]?.string {
+                Text("Rejected: \(reason)").font(Typeface.caption).foregroundStyle(Palette.secondary)
+            }
+            HStack(spacing: 8) {
+                if let link = spec["url"]?.string, let url = URL(string: link) {
+                    Button("Open listing") { NSWorkspace.shared.open(url) }.buttonStyle(GhostButtonStyle(compact: true)).help(link)
+                }
+                Button("Copy identifier") { copyToPasteboard(id) }.buttonStyle(GhostButtonStyle(compact: true))
+                Spacer()
+                if offer["standing"]?.string == "alternate_needs_approval" {
+                    Button("Reject…") { rejecting = id }.buttonStyle(GhostButtonStyle(compact: true))
+                    Button("Approve alternate") { Task { await store.approveOffer(id) } }.buttonStyle(PrimaryButtonStyle())
+                        .help("Only a person named in the sourcing policy, who did not record this offer")
+                }
+            }
+        }
+    }
+}
+
+private struct DraftBox: Identifiable {
+    let draft: OfferDraft
+    var id: String { draft.item.key }
+}
+
+struct IdentifiedText: Identifiable {
+    let text: String
+    var id: String { text }
+}
+
+/// Shows the declared sourcing policy, or the form to declare one.
+private struct PolicyPanel: View {
+    @EnvironmentObject private var store: WorkspaceStore
+    @State private var days = "30"
+    @State private var gst = "15"
+    @State private var approvers = ""
+
+    var body: some View {
+        if let policy = store.state.products.policy {
+            Panel("Sourcing policy", subtitle: "Nothing here has a default.") {
+                HStack(spacing: 28) {
+                    fact("Offers stay valid", "\(policy["offer_validity_days"]?.int ?? 0) days")
+                    fact("GST", "\((Double(policy["gst_basis_points"]?.int ?? 0) / 100).formatted())%")
+                    fact("May approve", (policy["approvers"]?.strings ?? []).joined(separator: ", "))
+                    Spacer()
+                }
+            }
+        } else {
+            Panel("Declare a sourcing policy", subtitle: "Offers and costs are refused until this is declared.") {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(alignment: .bottom, spacing: 12) {
+                        LabeledField(label: "Offers stay valid · days") { TextField("30", text: $days).textFieldStyle(.plain).fieldStyle().frame(width: 150) }
+                        LabeledField(label: "GST · percent") { TextField("15", text: $gst).textFieldStyle(.plain).fieldStyle().frame(width: 110) }
+                        LabeledField(label: "People who may approve · comma separated") {
+                            TextField(store.actor, text: $approvers).textFieldStyle(.plain).fieldStyle()
+                        }
+                        Button("Declare") { declare() }.buttonStyle(AccentButtonStyle()).disabled(Int(days) == nil || Double(gst) == nil)
+                    }
+                    Text("The people named here are the only ones who can approve a substitute, mark items received, confirm requirements or finish a build. The 30 and 15 shown are examples; type your own.")
+                        .font(Typeface.caption).foregroundStyle(Palette.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+
+    private func fact(_ label: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            MonoLabel(label)
+            Text(value).font(Typeface.mono(12.5, .medium)).foregroundStyle(Palette.text)
+        }
+    }
+
+    private func declare() {
+        guard let validity = Int(days), let percent = Double(gst) else { return }
+        let named = approvers.split(separator: ",").map { Format.slug(String($0)) }.filter { !$0.isEmpty }
+        let people = named.isEmpty ? [store.actor] : named
+        Task { await store.declareSourcingPolicy(validityDays: validity, gstPercent: percent, approvers: people) }
+    }
+}
+
+private struct OfferSheet: View {
+    @State var draft: OfferDraft
+    @EnvironmentObject private var store: WorkspaceStore
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Record an offer").font(Typeface.title).foregroundStyle(Palette.text)
+            Text("Enter only what the listing states. Leave a field empty if the listing does not state it; the harness records it as not stated.")
+                .font(Typeface.caption).foregroundStyle(Palette.secondary).fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 12) {
+                LabeledField(label: "Supplier") { TextField("fastener-co", text: $draft.supplier).textFieldStyle(.plain).fieldStyle() }
+                LabeledField(label: "Lead time · days") { TextField("", text: $draft.leadDays).textFieldStyle(.plain).fieldStyle().frame(width: 120) }
+            }
+            LabeledField(label: "Link to the listing") { TextField("https://", text: $draft.url).textFieldStyle(.plain).fieldStyle() }
+            HStack(alignment: .bottom, spacing: 12) {
+                LabeledField(label: "Price of one pack") { TextField("11.50", text: $draft.price).textFieldStyle(.plain).fieldStyle().frame(width: 110) }
+                LabeledField(label: "Currency") { TextField("NZD", text: $draft.currency).textFieldStyle(.plain).fieldStyle().frame(width: 70) }
+                LabeledField(label: "Price") { Segmented(options: [(true, "INCL GST"), (false, "EX GST")], selection: $draft.gstIncluded) }
+                LabeledField(label: "Pack holds · \(draft.packUnit)") { TextField("50", text: $draft.packSize).textFieldStyle(.plain).fieldStyle().frame(width: 100) }
+            }
+            LabeledField(label: "Saved copy of the listing · required") {
+                HStack {
+                    Text(draft.capture?.lastPathComponent ?? "None chosen").font(Typeface.mono(11.5)).foregroundStyle(Palette.text)
+                    Spacer()
+                    Button("Choose…", action: choose).buttonStyle(GhostButtonStyle())
+                }
+                .card(padding: 12, fill: Palette.well)
+            }
+            Text("The saved copy (a page saved as HTML or PDF, or a screenshot) is the evidence for the price. Specification attributes are compared by the hub; record those with the command line for now.")
+                .font(Typeface.caption).foregroundStyle(Palette.secondary).fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }.buttonStyle(GhostButtonStyle()).keyboardShortcut(.cancelAction)
+                Button("Record offer") {
+                    let ready = draft
+                    dismiss()
+                    Task { await store.recordOffer(ready) }
+                }
+                .buttonStyle(AccentButtonStyle())
+                .keyboardShortcut(.defaultAction)
+                .disabled(!draft.isReady)
+            }
+        }
+        .padding(24)
+        .frame(width: 600)
+        .background(Palette.card)
+    }
+
+    private func choose() {
+        let panel = NSOpenPanel()
+        panel.message = "Choose the saved copy of the listing."
+        if panel.runModal() == .OK { draft.capture = panel.url }
+    }
+}
+
+// MARK: - Build
+
+struct BuildTab: View {
+    let product: ProductRecord
+    let revision: ProductRevisionRecord
+    @EnvironmentObject private var store: WorkspaceStore
+    @State private var selected: String?
+    @State private var quantity = "1"
+    @State private var sourcing: SourceRequest?
+
+    private var builds: [BuildRecord] { store.state.products.builds(of: product) }
+    private var build: BuildRecord? { builds.first { $0.id == selected } ?? builds.first }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Metric.gutter) {
+            HStack(spacing: 10) {
+                if builds.count > 1 {
+                    Segmented(options: builds.map { ($0.id, $0.id.uppercased()) },
+                              selection: Binding(get: { build?.id ?? "" }, set: { selected = $0 }))
+                }
+                Spacer()
+                MonoLabel("Units")
+                TextField("1", text: $quantity).textFieldStyle(.plain).fieldStyle().frame(width: 60)
+                Button {
+                    guard let count = Int(quantity), count > 0 else { return }
+                    Task { selected = await store.startBuild(product: product, revision: revision.id, quantity: count) ?? selected }
+                } label: { BusyLabel(title: "Start a build", systemImage: "hammer", busy: store.isBusy("build")) }
+                .buttonStyle(builds.isEmpty ? AnyButtonStyle(AccentButtonStyle()) : AnyButtonStyle(GhostButtonStyle()))
+                .disabled((Int(quantity) ?? 0) < 1)
+                .help("Starts a build of the revision shown above")
+            }
+            if let build {
+                checklist(build)
+            } else {
+                Panel("No builds yet") {
+                    EmptyState(icon: "hammer", title: "Build one",
+                               message: "Starting a build freezes the list of everything it needs. Each line is then marked as ordered, received or made, with where it came from.")
+                }
+            }
+        }
+        .sheet(item: $sourcing) { request in
+            SourceSheet(request: request).environmentObject(store)
+        }
+    }
+
+    private func checklist(_ build: BuildRecord) -> some View {
+        let id = build.id
+        let answer = store.hubInfo("asbuilt:\(id)") { try $0.asBuilt(id) }
+        return HubAnswer(answer: answer) { built in
+            let lines = built["lines"]?.array ?? []
+            let differences = built["differences"]?.array ?? []
+            VStack(alignment: .leading, spacing: Metric.gutter) {
+                HStack(spacing: Metric.gutter) {
+                    StatTile(label: "Build", value: build.id, caption: "\(build.quantity) unit\(build.quantity == 1 ? "" : "s") · revision \(Format.short(build.productRevision))", icon: "hammer")
+                    StatTile(label: "In hand", value: "\(build.inHand)", unit: "of \(build.lines.count)", caption: build.finished ? "Finished" : "Lines received or made",
+                             tone: build.inHand == build.lines.count ? .positive : .neutral, icon: "checkmark.circle")
+                    StatTile(label: "Differences from design", value: "\(differences.count)", caption: "Substitutions, computed by the hub",
+                             tone: differences.isEmpty ? .neutral : .warning, icon: "arrow.left.arrow.right")
+                }
+                VStack(spacing: 0) {
+                    TableHeader(columns: [Column(title: "Item"), Column(title: "Need", width: 80, alignment: .trailing),
+                                          Column(title: "Status", width: 100, alignment: .trailing), Column(title: "Next", width: 250, alignment: .trailing)])
+                    Divided()
+                    ForEach(lines.indices, id: \.self) { index in
+                        lineRow(build, lines[index], record: build.lines.first { $0.index == index })
+                        if index != lines.count - 1 { Divided() }
+                    }
+                }
+                .card(padding: 0)
+                if !differences.isEmpty {
+                    Panel("Differences from the design") {
+                        VStack(alignment: .leading, spacing: 10) {
+                            ForEach(differences.indices, id: \.self) { index in
+                                let difference = differences[index]
+                                AlertRow(text: "\(difference["designed"]?["name"]?.string ?? "") was designed; \(difference["used"]?["name"]?.string ?? "another item") was used.",
+                                         tone: .warning, detail: "\(difference["reason"]?.string ?? "") · \(difference["by"]?.string ?? "")")
+                            }
+                        }
+                    }
+                }
+                HStack {
+                    Text("Deliveries by lot, serial numbers and substitutions are recorded with the command line for now.")
+                        .font(Typeface.caption).foregroundStyle(Palette.tertiary)
+                    Spacer()
+                    if build.finished {
+                        StatusPill(text: "FINISHED", tone: .positive)
+                    } else {
+                        Button { Task { await store.finishBuild(build.id) } } label: {
+                            BusyLabel(title: "Finish build", systemImage: "checkmark", busy: store.isBusy("build:\(build.id)"))
+                        }
+                        .buttonStyle(PrimaryButtonStyle())
+                        .disabled(build.inHand != build.lines.count)
+                    }
+                }
+            }
+        }
+    }
+
+    private func sourceText(_ source: JSON?) -> String {
+        guard let source, !source.isNull else { return "No source yet" }
+        switch source["from"]?.string {
+        case "offer": return "Offer \(Format.short(source["offer"]?.string ?? ""))\(source["order_reference"]?.string.map { " · \($0)" } ?? "")"
+        case "run": return "Run \(source["run"]?.string ?? "")"
+        case "stock": return "Stock · \(source["note"]?.string ?? "")"
+        default: return "Recorded"
+        }
+    }
+
+    private func lineRow(_ build: BuildRecord, _ line: JSON, record: BuildLineRecord?) -> some View {
+        let status = line["status"]?.string ?? ""
+        let made = line["route"]?.string == "make"
+        return HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(line["used"]?["name"]?.string ?? line["name"]?.string ?? "").font(Typeface.ui(12.5, .semibold)).foregroundStyle(Palette.text).lineLimit(1)
+                MonoLabel(line["as_designed"]?.bool == false ? "Substituted · \(sourceText(line["source"]))" : sourceText(line["source"]),
+                          color: line["as_designed"]?.bool == false ? Palette.warning : Palette.tertiary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Text("\(line["need"]?["value"]?.string ?? "") \(line["need"]?["unit"]?.string ?? "")").frame(width: 80, alignment: .trailing)
+            HStack { Spacer(); StatusPill(text: readable(status).uppercased(), tone: .forBuildStatus(status)) }.frame(width: 100)
+            HStack(spacing: 6) {
+                Spacer()
+                if let record, !build.finished {
+                    if status == "to_get" || status == "to_make" {
+                        Button(made ? "In work" : "Ordered") {
+                            Task { await store.setBuildStatus(build: build.id, line: record, status: made ? "in_work" : "ordered", source: nil) }
+                        }
+                        .buttonStyle(GhostButtonStyle(compact: true))
+                    }
+                    if !record.inHand {
+                        Button(made ? "Made…" : "Received…") {
+                            sourcing = SourceRequest(build: build.id, line: record, status: made ? "made" : "received")
+                        }
+                        .buttonStyle(GhostButtonStyle(compact: true))
+                    }
+                }
+            }
+            .frame(width: 250)
+        }
+        .font(Typeface.mono(11.5)).foregroundStyle(Palette.text)
+        .padding(.horizontal, 14).padding(.vertical, 10)
+    }
+}
+
+/// Lets one view choose between two button styles.
+struct AnyButtonStyle: ButtonStyle {
+    private let make: (Configuration) -> AnyView
+
+    init<S: ButtonStyle>(_ style: S) {
+        make = { AnyView(style.makeBody(configuration: $0)) }
+    }
+
+    func makeBody(configuration: Configuration) -> some View {
+        make(configuration)
+    }
+}
+
+struct SourceRequest: Identifiable {
+    let build: String
+    let line: BuildLineRecord
+    let status: String
+    var id: String { "\(build):\(line.index):\(status)" }
+}
+
+/// A line is in hand only with a source: the sheet asks where the items came from.
+private struct SourceSheet: View {
+    let request: SourceRequest
+    @EnvironmentObject private var store: WorkspaceStore
+    @Environment(\.dismiss) private var dismiss
+    @State private var kind = "stock"
+    @State private var note = ""
+    @State private var offer = ""
+    @State private var reference = ""
+
+    private var offers: [JSON] {
+        let item = request.line.item
+        let answer = store.hubInfo("offers:\(item.key)") { try $0.offers(for: item) }
+        return (answer?["metadata"]?["offers"]?.array ?? []).filter { $0["standing"]?.string != "rejected" }
+    }
+
+    private var source: BuildSource? {
+        switch kind {
+        case "offer": offer.isEmpty ? nil : .offer(offer, orderReference: reference.trimmingCharacters(in: .whitespaces).isEmpty ? nil : reference)
+        case "run": note.trimmingCharacters(in: .whitespaces).isEmpty ? nil : .run(note.trimmingCharacters(in: .whitespaces))
+        default: note.trimmingCharacters(in: .whitespaces).isEmpty ? nil : .stock(note.trimmingCharacters(in: .whitespaces))
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Where did these come from?").font(Typeface.title).foregroundStyle(Palette.text)
+            Text("A line is marked \(readable(request.status)) only with a source. Only a person named in the sourcing policy can do this.")
+                .font(Typeface.caption).foregroundStyle(Palette.secondary).fixedSize(horizontal: false, vertical: true)
+            Segmented(options: [("stock", "FROM STOCK"), ("offer", "FROM AN OFFER"), ("run", "FROM A RUN")], selection: $kind)
+            switch kind {
+            case "offer":
+                if offers.isEmpty {
+                    Text("No offer is recorded for this item. Record one on the Sourcing tab, or choose another source.")
+                        .font(Typeface.caption).foregroundStyle(Palette.warning)
+                } else {
+                    LabeledField(label: "Offer") {
+                        Picker("", selection: $offer) {
+                            Text("Choose…").tag("")
+                            ForEach(offers.indices, id: \.self) { index in
+                                let listed = offers[index]
+                                Text("\(listed["content"]?["spec"]?["supplier"]?.string ?? "") · \(Format.short(listed["offer"]?.string ?? ""))").tag(listed["offer"]?.string ?? "")
+                            }
+                        }
+                        .labelsHidden()
+                    }
+                    LabeledField(label: "Order number · optional") { TextField("PO-1001", text: $reference).textFieldStyle(.plain).fieldStyle() }
+                }
+            case "run":
+                LabeledField(label: "Run identifier") { TextField("run-1", text: $note).textFieldStyle(.plain).fieldStyle() }
+            default:
+                LabeledField(label: "Which stock") { TextField("Bin 12, March batch", text: $note).textFieldStyle(.plain).fieldStyle() }
+            }
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }.buttonStyle(GhostButtonStyle()).keyboardShortcut(.cancelAction)
+                Button("Mark \(readable(request.status))") {
+                    let chosen = source
+                    dismiss()
+                    Task { await store.setBuildStatus(build: request.build, line: request.line, status: request.status, source: chosen) }
+                }
+                .buttonStyle(AccentButtonStyle())
+                .keyboardShortcut(.defaultAction)
+                .disabled(source == nil)
+            }
+        }
+        .padding(24)
+        .frame(width: 500)
+        .background(Palette.card)
+    }
+}
+
+// MARK: - Requirements
+
+struct RequirementsTab: View {
+    let revision: ProductRevisionRecord
+    @EnvironmentObject private var store: WorkspaceStore
+    @State private var answering: String?
+
+    private var answer: JSON? {
+        let id = revision.id
+        return store.hubInfo("matrix:\(id)") { try $0.requirementMatrix(id) }
+    }
+
+    var body: some View {
+        HubAnswer(answer: answer) { matrix in
+            let rows = matrix["requirements"]?.array ?? []
+            let proposals = matrix["proposals"]?.array ?? []
+            let open = matrix["open_assumptions"]?.array ?? []
+            VStack(alignment: .leading, spacing: Metric.gutter) {
+                HStack {
+                    AlertRow(text: matrix["all_verified"]?.bool == true ? "Every confirmed requirement is verified for this exact revision."
+                             : (rows.isEmpty ? "This product has no confirmed requirement, so nothing is verified." : "Not every requirement is verified for this exact revision."),
+                             tone: matrix["all_verified"]?.bool == true ? .positive : .warning,
+                             detail: "A result counts only for the revision it was recorded on")
+                    Button { Task { await store.runProductChecks(revision.id) } } label: {
+                        BusyLabel(title: "Run the hub's checks", systemImage: "play", busy: store.isBusy("checks:\(revision.id)"))
+                    }
+                    .buttonStyle(PrimaryButtonStyle())
+                    .disabled(rows.isEmpty)
+                }
+                .card(padding: 12)
+                if !rows.isEmpty { table(rows) }
+                if !proposals.isEmpty { proposalPanel(proposals) }
+                if !open.isEmpty { assumptionPanel(open) }
+                if rows.isEmpty && proposals.isEmpty {
+                    Panel("No requirements yet") {
+                        Text("A requirement says what the product must meet and how that is checked, for example \"costs at most $12 ex GST to buy\". Add them with the command line; they appear here to confirm and check.")
+                            .font(Typeface.caption).foregroundStyle(Palette.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+        }
+        .sheet(item: Binding(get: { answering.map(IdentifiedText.init) }, set: { answering = $0?.text })) { assumption in
+            TextPromptSheet(title: "Give the real answer", message: "Everything that rested on this assumption is marked stale, so it is checked again.",
+                            placeholder: "Concrete block", action: "Record answer") { text in
+                Task { await store.answerAssumption(assumption.text, answer: text) }
+            }
+        }
+    }
+
+    private func table(_ rows: [JSON]) -> some View {
+        VStack(spacing: 0) {
+            TableHeader(columns: [Column(title: "Requirement"), Column(title: "Checked by", width: 110, alignment: .trailing), Column(title: "State", width: 190, alignment: .trailing)])
+            Divided()
+            ForEach(rows.indices, id: \.self) { index in
+                let row = rows[index]
+                let state = row["state"]?.string ?? ""
+                HStack(alignment: .top, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(row["statement"]?.string ?? "").font(Typeface.ui(12.5, .semibold)).foregroundStyle(Palette.text).fixedSize(horizontal: false, vertical: true)
+                        Text(row["reason"]?.string ?? "").font(Typeface.caption).foregroundStyle(Palette.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    Text(row["method"]?.string ?? "none").font(Typeface.mono(11.5)).foregroundStyle(Palette.secondary).frame(width: 110, alignment: .trailing)
+                    HStack { Spacer(); StatusPill(text: readable(state).uppercased(), tone: .forRequirement(state)) }.frame(width: 190)
+                }
+                .padding(.horizontal, 14).padding(.vertical, 10)
+                if index != rows.count - 1 { Divided() }
+            }
+        }
+        .card(padding: 0)
+    }
+
+    private func proposalPanel(_ proposals: [JSON]) -> some View {
+        Panel("Proposed, not yet counted", subtitle: "A requirement counts only once a named person confirms it.") {
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(proposals.indices, id: \.self) { index in
+                    let proposal = proposals[index]
+                    HStack {
+                        Text(proposal["statement"]?.string ?? "").font(Typeface.caption).foregroundStyle(Palette.text).fixedSize(horizontal: false, vertical: true)
+                        Spacer()
+                        Button("Confirm") { Task { await store.confirmProductRequirement(proposal["requirement"]?.string ?? "") } }
+                            .buttonStyle(GhostButtonStyle(compact: true))
+                    }
+                }
+            }
+        }
+    }
+
+    private func assumptionPanel(_ open: [JSON]) -> some View {
+        Panel("Open assumptions", subtitle: "Work continued on these. Confirm each, or give the real answer.") {
+            VStack(alignment: .leading, spacing: 12) {
+                ForEach(open.indices, id: \.self) { index in
+                    let assumption = open[index]
+                    let id = assumption["assumption"]?.string ?? ""
+                    HStack(alignment: .top) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(assumption["question"]?.string ?? "").font(Typeface.ui(12.5, .semibold)).foregroundStyle(Palette.text)
+                            Text("Assumed: \(assumption["assumed"]?.string ?? "")").font(Typeface.caption).foregroundStyle(Palette.secondary)
+                        }
+                        Spacer()
+                        Button("That's right") { Task { await store.answerAssumption(id, answer: nil) } }.buttonStyle(GhostButtonStyle(compact: true))
+                        Button("Answer differently…") { answering = id }.buttonStyle(GhostButtonStyle(compact: true))
+                    }
+                }
+            }
+        }
+    }
+}

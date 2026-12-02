@@ -4,12 +4,13 @@ import Foundation
 import SwiftUI
 
 enum Route: Hashable {
-    case overview, parts, part(String), quotes, shop, research, activity
+    case overview, parts, part(String), products, product(String), quotes, shop, research, activity
 
     var title: String {
         switch self {
         case .overview: "Overview"
         case .parts, .part: "Parts"
+        case .products, .product: "Products"
         case .quotes: "Quotes"
         case .shop: "Shop"
         case .research: "Research"
@@ -78,6 +79,11 @@ final class WorkspaceStore: ObservableObject {
     @Published var selectedRevision: [String: String] = [:]
     @Published var harnessVersion = ""
     @Published private var renderIndex: [String: String] = [:]
+    /// What the hub computed for the Products screens, by request.
+    @Published var productInfo: [String: JSON] = [:]
+    /// The last answers, shown while a fresh one loads.
+    var productInfoStale: [String: JSON] = [:]
+    var productLoading: Set<String> = []
 
     private var reportCache: [String: JSON] = [:]
     private var drawingCache: [String: Drawing] = [:]
@@ -138,10 +144,13 @@ final class WorkspaceStore: ObservableObject {
         quoteStatus.removeAll()
         verifyResult = nil
         selectedRevision.removeAll()
+        productInfo.removeAll()
+        productInfoStale.removeAll()
         loadRenderIndex()
         await refresh()
         await refreshQuoteStatuses()
         if case .part(let id) = route, state.part(id) == nil { route = .parts }
+        if case .product(let id) = route, state.products.product(id) == nil { route = .products }
     }
 
     func refresh() async {
@@ -153,6 +162,9 @@ final class WorkspaceStore: ObservableObject {
         let snapshot = await Task.detached { () -> Snapshot in
             Self.loadSnapshot(client: client, shopClient: shopClient, root: root)
         }.value
+        if snapshot.state.seq != state.seq || snapshot.shopState.seq != shopState.seq {
+            invalidateProductInfo()
+        }
         state = snapshot.state
         shopState = snapshot.shopState
         events = snapshot.events

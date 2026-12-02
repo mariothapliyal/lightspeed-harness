@@ -64,10 +64,11 @@ struct HarnessCommands: Commands {
         CommandGroup(after: .sidebar) {
             Button("Overview") { store.route = .overview }.keyboardShortcut("1")
             Button("Parts") { store.route = .parts }.keyboardShortcut("2")
-            Button("Quotes") { store.route = .quotes }.keyboardShortcut("3")
-            Button("Shop") { store.route = .shop }.keyboardShortcut("4")
-            Button("Research") { store.route = .research }.keyboardShortcut("5")
-            Button("Activity") { store.route = .activity }.keyboardShortcut("6")
+            Button("Products") { store.route = .products }.keyboardShortcut("3")
+            Button("Quotes") { store.route = .quotes }.keyboardShortcut("4")
+            Button("Shop") { store.route = .shop }.keyboardShortcut("5")
+            Button("Research") { store.route = .research }.keyboardShortcut("6")
+            Button("Activity") { store.route = .activity }.keyboardShortcut("7")
             Divider()
             Menu("Interface") {
                 ForEach(Array(InterfaceTheme.allCases.enumerated()), id: \.element) { index, theme in
@@ -171,6 +172,8 @@ struct RootView: View {
         case .overview: OverviewPage()
         case .parts: PartsPage()
         case .part(let id): PartPage(partID: id).id(id)
+        case .products: ProductsPage()
+        case .product(let id): ProductPage(productID: id).id(id)
         case .quotes: QuotesPage()
         case .shop: ShopPage()
         case .research: ResearchPage()
@@ -204,6 +207,8 @@ struct Sidebar: View {
                 VStack(alignment: .leading, spacing: 2) {
                     NavRow(icon: "square.grid.2x2", title: "Overview", route: .overview)
                     partsSection
+                    NavRow(icon: "shippingbox", title: "Products", route: .products,
+                           badge: store.state.products.products.isEmpty ? nil : "\(store.state.products.products.count)")
                     NavRow(icon: "doc.text", title: "Quotes", route: .quotes, badge: quoteBadge)
                     NavRow(icon: "gearshape.2", title: "Shop", route: .shop, badge: shopBadge)
                     NavRow(icon: "flask", title: "Research", route: .research)
@@ -438,6 +443,7 @@ struct NavRow: View {
     private var selected: Bool {
         switch (store.route, route) {
         case (.part, .parts): return false
+        case (.product, .products): return true
         default: return store.route == route
         }
     }
@@ -548,6 +554,10 @@ struct TopBar: View {
                 Button { store.route = .parts } label: { MonoLabel("Parts") }.buttonStyle(.plain).pointerCursor()
                 MonoLabel("/")
                 MonoLabel(store.state.part(id)?.name ?? id, color: Palette.text)
+            } else if case .product(let id) = store.route {
+                Button { store.route = .products } label: { MonoLabel("Products") }.buttonStyle(.plain).pointerCursor()
+                MonoLabel("/")
+                MonoLabel(store.state.products.product(id)?.name ?? id, color: Palette.text)
             } else {
                 MonoLabel(store.route.title, color: Palette.text)
             }
@@ -559,6 +569,9 @@ struct TopBar: View {
             Text("Lightspeed Harness/\(store.route.title)/").foregroundStyle(Palette.secondary)
             if case .part(let id) = store.route {
                 Text(store.state.part(id)?.name ?? id).foregroundStyle(Palette.text)
+            }
+            if case .product(let id) = store.route {
+                Text(store.state.products.product(id)?.name ?? id).foregroundStyle(Palette.text)
             }
         }
         .font(Typeface.mono(12.5))
