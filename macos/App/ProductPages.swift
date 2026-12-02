@@ -256,7 +256,7 @@ struct ProductPage: View {
                 (ProductTab.bom, "BOM"), (.cost, "COST"), (.sourcing, "SOURCING"), (.build, "BUILD"), (.requirements, "REQUIREMENTS")
             ], selection: $tab)
             switch tab {
-            case .bom: BOMTab(product: product, revision: revision, isLatest: isLatest)
+            case .bom: BOMTab(product: product, revision: revision, isLatest: isLatest).id(revision.id)
             case .cost: CostTab(revision: revision, openSourcing: { tab = .sourcing })
             case .sourcing: SourcingTab(revision: revision)
             case .build: BuildTab(product: product, revision: revision)

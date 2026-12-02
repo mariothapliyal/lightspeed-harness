@@ -784,9 +784,13 @@ struct BuildLineRecord: Identifiable, Sendable, Equatable {
     let route: String
     let need: String
     let status: String
-    let substituted: Bool
+    /// What was used in place of the designed item, when a substitution is recorded.
+    let substitute: ItemRef?
 
     var id: Int { index }
+    var substituted: Bool { substitute != nil }
+    /// The item a source must be for. Commands still name the designed item.
+    var usedItem: ItemRef { substitute ?? item }
     var inHand: Bool { status == "received" || status == "made" }
 }
 
@@ -857,7 +861,7 @@ struct ProductsModel: Sendable, Equatable {
                 return BuildLineRecord(
                     index: index, item: item, unit: line["planned"]?["unit"]?.string ?? "",
                     route: line["planned"]?["route"]?.string ?? "", need: line["planned"]?["need"]?.string ?? "",
-                    status: line["status"]?.string ?? "", substituted: !(line["substitution"]?.isNull ?? true)
+                    status: line["status"]?.string ?? "", substitute: ItemRef(line["substitution"]?["item"])
                 )
             }
             return BuildRecord(

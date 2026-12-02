@@ -17,8 +17,10 @@ struct OfferDraft: Sendable {
 
     /// The price in the currency's smallest unit, when one is entered.
     var minorUnits: Int? {
-        guard let value = Decimal(string: price.trimmingCharacters(in: .whitespaces)), value > 0 else { return nil }
-        return NSDecimalNumber(decimal: value * 100).intValue
+        let text = price.trimmingCharacters(in: .whitespaces)
+        guard text.wholeMatch(of: /[0-9]+(\.[0-9]{1,2})?/) != nil, let value = Decimal(string: text) else { return nil }
+        let cents = NSDecimalNumber(decimal: value * 100).intValue
+        return cents > 0 ? cents : nil
     }
 
     var isReady: Bool {
@@ -33,9 +35,14 @@ extension WorkspaceStore {
     /// Something the hub computes for the Products screens. The app shows the
     /// hub's answer as it is; it works nothing out itself.
     func hubInfo(_ key: String, _ work: @escaping @Sendable (HarnessClient) throws -> Reply) -> JSON? {
-        if let cached = productInfo[key] { return cached }
+        if let cached = productInfo[key] {
+            // An answer can depend on the clock (an offer expires), and a failure may be passing.
+            let age = Date().timeIntervalSince(productInfoAt[key] ?? .distantPast)
+            if age < (cached["ok"]?.bool == true ? 120 : 5) { return cached }
+        }
         if !productLoading.contains(key), let client {
             productLoading.insert(key)
+            let generation = productGeneration
             Task {
                 let answer: JSON = await Task.detached {
                     do {
@@ -52,15 +59,23 @@ extension WorkspaceStore {
                     }
                 }.value
                 self.productLoading.remove(key)
-                self.productInfo[key] = answer
+                if generation == self.productGeneration {
+                    self.productInfoAt[key] = Date()
+                    self.productInfo[key] = answer
+                } else {
+                    // The log moved on while this was loading; ask again.
+                    _ = self.hubInfo(key, work)
+                }
             }
         }
-        return productInfoStale[key]
+        return productInfo[key] ?? productInfoStale[key]
     }
 
     /// Keeps the last answers on screen while fresh ones load.
     func invalidateProductInfo() {
+        productGeneration += 1
         productInfoStale.merge(productInfo) { _, new in new }
+        productInfoAt.removeAll()
         productInfo.removeAll()
     }
 
@@ -134,11 +149,12 @@ extension WorkspaceStore {
     // MARK: Sourcing
 
     func declareSourcingPolicy(validityDays: Int, gstPercent: Double, approvers: [String]) async {
-        let policy = JSON.object([
-            "offer_validity_days": .number(Double(validityDays)),
-            "gst_basis_points": .number((gstPercent * 100).rounded()),
-            "approvers": .array(approvers.map(JSON.string))
-        ])
+        // A change keeps what this form does not show, such as declared exchange rates.
+        var fields = state.products.policy?.object ?? [:]
+        fields["offer_validity_days"] = .number(Double(validityDays))
+        fields["gst_basis_points"] = .number((gstPercent * 100).rounded())
+        fields["approvers"] = .array(approvers.map(JSON.string))
+        let policy = JSON.object(fields)
         guard let file = writeJSON(policy, name: "sourcing-policy") else { return }
         await perform("sourcing", "Declaring the sourcing policy…", success: "Declared the sourcing policy") { client in
             try client.declareSourcingPolicy(file)

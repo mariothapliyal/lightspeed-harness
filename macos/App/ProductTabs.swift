@@ -321,22 +321,40 @@ struct IdentifiedText: Identifiable {
 /// Shows the declared sourcing policy, or the form to declare one.
 private struct PolicyPanel: View {
     @EnvironmentObject private var store: WorkspaceStore
-    @State private var days = "30"
-    @State private var gst = "15"
+    @State private var days = ""
+    @State private var gst = ""
     @State private var approvers = ""
+    @State private var changing = false
+
+    /// The approvers as typed, or nil when one is not a valid actor name.
+    private var people: [String]? {
+        let named = approvers.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces).lowercased() }.filter { !$0.isEmpty }
+        guard named.allSatisfy({ $0.wholeMatch(of: /[a-z0-9_-]{1,64}/) != nil }) else { return nil }
+        return named.isEmpty ? [store.actor] : named
+    }
 
     var body: some View {
-        if let policy = store.state.products.policy {
+        if let policy = store.state.products.policy, !changing {
             Panel("Sourcing policy", subtitle: "Nothing here has a default.") {
                 HStack(spacing: 28) {
                     fact("Offers stay valid", "\(policy["offer_validity_days"]?.int ?? 0) days")
                     fact("GST", "\((Double(policy["gst_basis_points"]?.int ?? 0) / 100).formatted())%")
                     fact("May approve", (policy["approvers"]?.strings ?? []).joined(separator: ", "))
                     Spacer()
+                    Button("Change…") {
+                        days = "\(policy["offer_validity_days"]?.int ?? 0)"
+                        gst = (Double(policy["gst_basis_points"]?.int ?? 0) / 100).formatted()
+                        approvers = (policy["approvers"]?.strings ?? []).joined(separator: ", ")
+                        changing = true
+                    }
+                    .buttonStyle(GhostButtonStyle())
                 }
             }
         } else {
-            Panel("Declare a sourcing policy", subtitle: "Offers and costs are refused until this is declared.") {
+            Panel(
+                changing ? "Change the sourcing policy" : "Declare a sourcing policy",
+                subtitle: changing ? "The new policy replaces the old one from now on." : "Offers and costs are refused until this is declared."
+            ) {
                 VStack(alignment: .leading, spacing: 12) {
                     HStack(alignment: .bottom, spacing: 12) {
                         LabeledField(label: "Offers stay valid · days") { TextField("30", text: $days).textFieldStyle(.plain).fieldStyle().frame(width: 150) }
@@ -344,7 +362,12 @@ private struct PolicyPanel: View {
                         LabeledField(label: "People who may approve · comma separated") {
                             TextField(store.actor, text: $approvers).textFieldStyle(.plain).fieldStyle()
                         }
-                        Button("Declare") { declare() }.buttonStyle(AccentButtonStyle()).disabled(Int(days) == nil || Double(gst) == nil)
+                        if changing { Button("Cancel") { changing = false }.buttonStyle(GhostButtonStyle()) }
+                        Button("Declare") { declare() }.buttonStyle(AccentButtonStyle()).disabled(Int(days) == nil || Double(gst) == nil || people == nil)
+                    }
+                    if people == nil {
+                        Text("A name may use only a to z, 0 to 9, - and _, up to 64 characters. It must be exactly the name the person acts under.")
+                            .font(Typeface.caption).foregroundStyle(Palette.warning).fixedSize(horizontal: false, vertical: true)
                     }
                     Text("The people named here are the only ones who can approve a substitute, mark items received, confirm requirements or finish a build. The 30 and 15 shown are examples; type your own.")
                         .font(Typeface.caption).foregroundStyle(Palette.secondary).fixedSize(horizontal: false, vertical: true)
@@ -361,9 +384,8 @@ private struct PolicyPanel: View {
     }
 
     private func declare() {
-        guard let validity = Int(days), let percent = Double(gst) else { return }
-        let named = approvers.split(separator: ",").map { Format.slug(String($0)) }.filter { !$0.isEmpty }
-        let people = named.isEmpty ? [store.actor] : named
+        guard let validity = Int(days), let percent = Double(gst), let people else { return }
+        changing = false
         Task { await store.declareSourcingPolicy(validityDays: validity, gstPercent: percent, approvers: people) }
     }
 }
@@ -599,7 +621,7 @@ private struct SourceSheet: View {
     @State private var reference = ""
 
     private var offers: [JSON] {
-        let item = request.line.item
+        let item = request.line.usedItem
         let answer = store.hubInfo("offers:\(item.key)") { try $0.offers(for: item) }
         return (answer?["metadata"]?["offers"]?.array ?? []).filter { $0["standing"]?.string != "rejected" }
     }

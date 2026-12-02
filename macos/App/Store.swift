@@ -84,6 +84,9 @@ final class WorkspaceStore: ObservableObject {
     /// The last answers, shown while a fresh one loads.
     var productInfoStale: [String: JSON] = [:]
     var productLoading: Set<String> = []
+    var productInfoAt: [String: Date] = [:]
+    /// Rises with every change to the log, so an answer that was loading across one is dropped.
+    var productGeneration = 0
 
     private var reportCache: [String: JSON] = [:]
     private var drawingCache: [String: Drawing] = [:]
@@ -144,7 +147,9 @@ final class WorkspaceStore: ObservableObject {
         quoteStatus.removeAll()
         verifyResult = nil
         selectedRevision.removeAll()
+        productGeneration += 1
         productInfo.removeAll()
+        productInfoAt.removeAll()
         productInfoStale.removeAll()
         loadRenderIndex()
         await refresh()
