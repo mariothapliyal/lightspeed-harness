@@ -14,10 +14,11 @@ use harness_core::research::{
     ExperimentSpec, Number, Outcome, ResearchCommand, Subject, TruthKind, Verdict,
 };
 use harness_core::sourcing::SourcingCommand;
-use harness_core::verification::VerificationCommand;
+use harness_core::study::{Spend, StudyCommand};
+use harness_core::verification::{Truth, VerificationCommand};
 use harness_core::{
     ActorId, Command, Context, Digest, ExperimentId, Hub, PartId, PracticeId, ProductId, Role,
-    TenantId, ToolResult,
+    StudyId, TenantId, ToolResult,
 };
 use serde_json::{json, Value};
 
@@ -401,6 +402,49 @@ fn a_report_the_hub_cannot_trust_is_refused_and_writes_nothing() {
     );
     let state = hub.state(&actor("mario").tenant).unwrap();
     assert!(state.products.verification.structural.is_empty());
+    assert_eq!(hub.verify(&actor("mario").tenant).unwrap(), state);
+}
+
+#[test]
+fn a_study_gate_on_a_structural_check_records_a_simulated_result() {
+    let root = tempfile::tempdir().unwrap();
+    let hub = open(root.path());
+    let fix = fixture(&hub);
+    let stiff = require(
+        &hub,
+        json!({ "check": "deflection_at_most", "feature": "side wall", "mm": "0.5" }),
+    );
+    ok(record(&hub, &fix.first, &report(&fix.bracket, -0.41, None)));
+    let study = StudyId::parse("wall").unwrap();
+    ok(product(
+        &hub,
+        "agent-1",
+        ProductCommand::Study(StudyCommand::Open {
+            study: study.clone(),
+            content: serde_json::from_value(json!({
+                "product": "stand",
+                "question": "Which stand keeps the side wall stiff with the fewest items?",
+                "fixed": [stiff],
+                "measures": [{ "measure": "distinct_items", "better": "lower" }],
+                "budget": { "max_candidates": 5, "wall_minutes": 60 }
+            }))
+            .unwrap(),
+        }),
+    ));
+    ok(product(
+        &hub,
+        "agent-1",
+        ProductCommand::Study(StudyCommand::AddCandidate {
+            study,
+            revision: fix.first.clone(),
+            spend: Spend::default(),
+            note: None,
+        }),
+    ));
+    let state = hub.state(&actor("mario").tenant).unwrap();
+    let result = &state.products.verification.results.last().unwrap().content;
+    assert_eq!(result.requirement, stiff);
+    assert_eq!(result.truth, Truth::Simulated);
     assert_eq!(hub.verify(&actor("mario").tenant).unwrap(), state);
 }
 
