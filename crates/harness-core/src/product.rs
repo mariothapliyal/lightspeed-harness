@@ -19,6 +19,7 @@ use crate::ids::{ActorId, CatalogueId, Digest, PartId, ProductId};
 use crate::result::ToolResult;
 use crate::sourcing::{Env, SourcingCommand, SourcingEvent, SourcingState};
 use crate::state::{TenantState, MAX_FIELD_LEN};
+use crate::verification::{VerificationCommand, VerificationEvent, VerificationState};
 
 /// Maximum number of lines in one product revision.
 pub const MAX_LINES: usize = 1024;
@@ -283,6 +284,10 @@ pub enum ProductEvent {
     Build {
         record: BuildEvent,
     },
+    /// A product requirement, a result or an assumption.
+    Verification {
+        record: VerificationEvent,
+    },
 }
 
 impl ProductEvent {
@@ -300,6 +305,7 @@ impl ProductEvent {
                 .collect(),
             Self::Sourcing { record } => record.artifact().into_iter().collect(),
             Self::Build { .. } => Vec::new(),
+            Self::Verification { record } => record.artifact().into_iter().collect(),
         }
     }
 }
@@ -348,6 +354,8 @@ pub enum ProductCommand {
     Sourcing(SourcingCommand),
     /// A build, line status, substitution or as-built command.
     Build(BuildCommand),
+    /// A product requirement, verification or assumption command.
+    Verify(VerificationCommand),
     /// Adds the rows of a parts list to a product.
     Import {
         product: ProductId,
@@ -389,6 +397,9 @@ pub struct ProductState {
     /// Built units and what went into them.
     #[serde(default, skip_serializing_if = "BuildState::is_empty")]
     pub builds: BuildState,
+    /// Product requirements, results and assumptions.
+    #[serde(default, skip_serializing_if = "VerificationState::is_empty")]
+    pub verification: VerificationState,
 }
 
 impl ProductState {
@@ -397,6 +408,7 @@ impl ProductState {
             && self.revisions.is_empty()
             && self.sourcing.is_empty()
             && self.builds.is_empty()
+            && self.verification.is_empty()
     }
 
     pub fn check_limits(record: &ProductEvent) -> Result<()> {
@@ -412,7 +424,9 @@ impl ProductState {
         };
         match record {
             ProductEvent::Created { name, .. } => too_long("product name", name),
-            ProductEvent::Sourcing { .. } | ProductEvent::Build { .. } => Ok(()),
+            ProductEvent::Sourcing { .. }
+            | ProductEvent::Build { .. }
+            | ProductEvent::Verification { .. } => Ok(()),
             ProductEvent::RevisionCreated { content, .. } => {
                 if content.lines.len() > MAX_LINES {
                     return Err(Error::invalid(
@@ -449,6 +463,7 @@ impl ProductState {
             }
             ProductEvent::Sourcing { record } => self.sourcing.check(record, self, tenant),
             ProductEvent::Build { record } => self.builds.check(record, self, tenant),
+            ProductEvent::Verification { record } => self.verification.check(record, self, tenant),
         }
     }
 
@@ -599,6 +614,9 @@ impl ProductState {
         match record {
             ProductEvent::Sourcing { record } => self.sourcing.apply(record, actor, at_ms),
             ProductEvent::Build { record } => self.builds.apply(record, actor, at_ms),
+            ProductEvent::Verification { record } => {
+                self.verification.apply(record, actor, at_ms);
+            }
             ProductEvent::Created { product, name } => {
                 self.products.insert(
                     product.clone(),
@@ -804,6 +822,7 @@ impl ProductState {
     ) -> Result<(Vec<ProductEvent>, ToolResult)> {
         match command {
             ProductCommand::Import { product, doc } => self.plan_import(product, doc, tenant),
+            ProductCommand::Verify(command) => self.plan_verification(command, tenant, env),
             ProductCommand::Export {
                 revision,
                 format,
@@ -826,7 +845,9 @@ impl ProductState {
         env: &Env<'_>,
     ) -> Result<(Option<ProductEvent>, ToolResult)> {
         match command {
-            ProductCommand::Import { .. } | ProductCommand::Export { .. } => Err(Error::invalid(
+            ProductCommand::Import { .. }
+            | ProductCommand::Export { .. }
+            | ProductCommand::Verify(_) => Err(Error::invalid(
                 "product command",
                 "import and export are planned separately",
             )),

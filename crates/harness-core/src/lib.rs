@@ -10,6 +10,7 @@
 //! - [`sourcing`]: catalogue items, supplier offers and product cost.
 //! - [`exchange`]: bill of materials import and export as `bom.toml`, CSV and Markdown.
 //! - [`build`]: built units, line status and the as-built bill of materials.
+//! - [`verification`]: product requirements, the verification matrix and assumptions.
 //! - [`hub`]: the only way to change anything, through typed commands.
 //! - [`units`]: lengths that always carry their unit.
 //! - [`requirement`]: requirements and open questions, each with its source.
@@ -40,6 +41,7 @@ pub mod shop;
 pub mod sourcing;
 pub mod state;
 pub mod units;
+pub mod verification;
 
 pub use error::{Error, Result};
 pub use event::RunLink;

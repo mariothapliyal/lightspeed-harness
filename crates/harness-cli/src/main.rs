@@ -16,6 +16,7 @@ use harness_core::requirement::{Measure, RequirementContent, RequirementKind, So
 use harness_core::research::stock_model::{record_stock_trial, StockTrialSpec};
 use harness_core::research::{Number, Outcome, ResearchCommand, Subject, TruthKind};
 use harness_core::sourcing::SourcingCommand;
+use harness_core::verification::VerificationCommand;
 use harness_core::{
     ActorId, BuildId, CatalogueId, Command, Context, Digest, Error, ExperimentId, Hub, Length,
     LengthUnit, PartId, PracticeId, ProductId, Role, TenantId,
@@ -130,6 +131,12 @@ enum Action {
     /// Record a built unit: what was ordered, received, made and substituted.
     #[command(subcommand)]
     Build(Build),
+    /// Record product requirements and how each is verified.
+    #[command(subcommand)]
+    Requirement(Requirement),
+    /// Record what work assumes, and a person's answers.
+    #[command(subcommand)]
+    Assume(Assume),
     /// Record what bought-in items must be.
     #[command(subcommand)]
     Catalogue(Catalogue),
@@ -373,6 +380,57 @@ enum Build {
     AsBuilt { build: String },
     /// Draft an assembly procedure for the run ledger from a product revision.
     DraftProcedure { revision: String },
+}
+
+#[derive(Subcommand)]
+enum Requirement {
+    /// Propose a product requirement from a JSON file: product, statement, source, and optionally method and check.
+    Add { requirement: PathBuf },
+    /// Confirm a proposed requirement. Only a person named in the sourcing policy may.
+    Confirm { requirement: String },
+    /// Withdraw a requirement, with the reason.
+    Withdraw {
+        requirement: String,
+        #[arg(long)]
+        reason: String,
+    },
+    /// Run every hub check of the product's confirmed requirements on a product revision.
+    Check { revision: String },
+    /// Record an inspection, test, demonstration or outside analysis from a JSON file.
+    Record { result: PathBuf },
+    /// Show each requirement's state for a product revision.
+    Matrix { revision: String },
+}
+
+#[derive(Subcommand)]
+enum Assume {
+    /// Record an assumption from a JSON file: product, question and assumed answer.
+    Record {
+        assumption: PathBuf,
+        /// A product revision that rests on it. May be given more than once.
+        #[arg(long = "revision")]
+        revisions: Vec<String>,
+    },
+    /// Record that a product revision rests on an assumption.
+    RestOn {
+        assumption: String,
+        revision: String,
+    },
+    /// Answer an assumption: confirm it, or give the different answer.
+    Answer {
+        assumption: String,
+        #[arg(long, group = "reply", required = true)]
+        confirm: bool,
+        #[arg(long, group = "reply")]
+        answer: Option<String>,
+    },
+    /// List a product's assumptions: the questions waiting for a person.
+    List {
+        product: String,
+        /// Only those nobody has answered.
+        #[arg(long)]
+        open: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -673,6 +731,73 @@ fn build(action: Build) -> Result<Request, Error> {
     Ok(Request::Command(Box::new(Command::Product(
         ProductCommand::Build(command),
     ))))
+}
+
+fn verification(command: VerificationCommand) -> Result<Request, Error> {
+    Ok(Request::Command(Box::new(Command::Product(
+        ProductCommand::Verify(command),
+    ))))
+}
+
+fn requirement(action: Requirement) -> Result<Request, Error> {
+    verification(match action {
+        Requirement::Add { requirement } => VerificationCommand::AddRequirement {
+            content: spec_file(&requirement)?,
+        },
+        Requirement::Confirm { requirement } => VerificationCommand::ConfirmRequirement {
+            requirement: Digest::parse(&requirement)?,
+        },
+        Requirement::Withdraw {
+            requirement,
+            reason,
+        } => VerificationCommand::WithdrawRequirement {
+            requirement: Digest::parse(&requirement)?,
+            reason,
+        },
+        Requirement::Check { revision } => VerificationCommand::RunChecks {
+            revision: Digest::parse(&revision)?,
+        },
+        Requirement::Record { result } => VerificationCommand::RecordResult {
+            content: spec_file(&result)?,
+        },
+        Requirement::Matrix { revision } => VerificationCommand::Matrix {
+            revision: Digest::parse(&revision)?,
+        },
+    })
+}
+
+fn assume(action: Assume) -> Result<Request, Error> {
+    verification(match action {
+        Assume::Record {
+            assumption,
+            revisions,
+        } => VerificationCommand::RecordAssumption {
+            content: spec_file(&assumption)?,
+            revisions: revisions
+                .iter()
+                .map(|revision| Digest::parse(revision))
+                .collect::<Result<_, _>>()?,
+        },
+        Assume::RestOn {
+            assumption,
+            revision,
+        } => VerificationCommand::RestOn {
+            assumption: Digest::parse(&assumption)?,
+            revision: Digest::parse(&revision)?,
+        },
+        Assume::Answer {
+            assumption,
+            confirm: _,
+            answer,
+        } => VerificationCommand::AnswerAssumption {
+            assumption: Digest::parse(&assumption)?,
+            answer,
+        },
+        Assume::List { product, open } => VerificationCommand::ListAssumptions {
+            product: ProductId::parse(&product)?,
+            open_only: open,
+        },
+    })
 }
 
 fn catalogue(action: Catalogue) -> Result<Request, Error> {
@@ -1010,6 +1135,8 @@ fn request(action: Action, actor: &ActorId) -> Result<Request, Error> {
         Action::Run(action) => return run_ledger::request(action),
         Action::Product(action) => return product(action),
         Action::Build(action) => return build(action),
+        Action::Requirement(action) => return requirement(action),
+        Action::Assume(action) => return assume(action),
         Action::Catalogue(action) => return catalogue(action),
         Action::Offer(action) => return offer(action),
         Action::State => return Ok(Request::Query(Query::State)),
