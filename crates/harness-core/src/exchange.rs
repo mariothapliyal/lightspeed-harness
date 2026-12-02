@@ -17,7 +17,7 @@ use crate::product::{
     ProductState, Quantity, Route, Unit, MAX_LINES,
 };
 use crate::result::ToolResult;
-use crate::sourcing::{AttrValue, CatalogueItem, Env, Gst, SourcingEvent, BASE_CURRENCY};
+use crate::sourcing::{dollars, AttrValue, CatalogueItem, Env, Gst, SourcingEvent, BASE_CURRENCY};
 use crate::state::TenantState;
 
 /// Unit suffixes a `bom.toml` spec key may end in, such as `bore_mm`.
@@ -388,10 +388,6 @@ fn toml_string(text: &str) -> String {
     }
     out.push('"');
     out
-}
-
-fn dollars(cents: u64) -> String {
-    format!("{}.{:02}", cents / 100, cents % 100)
 }
 
 fn kind_and_reference(item: &Item) -> (&'static str, String) {

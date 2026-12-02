@@ -295,12 +295,12 @@ fn a_requirement_is_verified_only_for_the_exact_revision_and_goes_stale_on_a_cha
     assert_eq!(state_of(&empty, &load), "not_verified");
     assert_eq!(state_of(&empty, &vague), "no_method");
 
-    // The hub runs its own check: one pack is 1000 cents ex GST, under the 1200 limit.
+    // The hub runs its own check: one pack is $10.00 ex GST, under the $12.00 limit.
     let ran = ok(run_checks(&hub, &first));
     assert_eq!(ran.metadata["passed"], true);
     assert_eq!(
         ran.metadata["checks"][0]["finding"],
-        "Cost to buy 1 is 1000 cents ex GST; the limit is 1200."
+        "Cost to buy 1 is $10.00 ex GST; the limit is $12.00 ex GST."
     );
     // A measured result names the built unit and the stored data.
     ok(test_result(&hub, &load, &first, "unit-1", true));
