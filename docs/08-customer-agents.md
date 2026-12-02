@@ -1,7 +1,7 @@
 ---
 title: "Harness: customer agents"
 status: Current
-last_updated_utc: "2026-12-02T00:00:00Z"
+last_updated_utc: "2026-12-02T10:58:40Z"
 ---
 
 # Customer agents
