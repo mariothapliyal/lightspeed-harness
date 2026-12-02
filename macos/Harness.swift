@@ -39,93 +39,293 @@ struct Inspection: Decodable, Sendable {
 
 enum HarnessError: LocalizedError {
     case message(String)
+    case refused(summary: String, hint: String?)
 
     var errorDescription: String? {
         switch self {
         case .message(let text): text
+        case .refused(let summary, _): summary
         }
+    }
+
+    /// What the harness says to do next, when it said anything.
+    var recoveryHint: String? {
+        if case .refused(_, let hint) = self { return hint }
+        return nil
     }
 }
 
+/// The one-shot inspection the packaged smoke test exercises. It keeps each
+/// file in its own throwaway part so a quick check never touches a workspace.
 struct Harness: Sendable {
-    private struct Reply<Metadata: Decodable>: Decodable {
-        let ok: Bool
-        let summary: String
-        let artifacts: [String]
-        let findings: [String]
-        let metadata: Metadata?
-    }
-
-    private struct Empty: Decodable {}
     private struct Revision: Decodable { let revision: String }
 
     let executable: URL
     let storage: URL
 
     func inspect(_ file: URL, stlUnit: STLUnit?) throws -> Inspection {
-        let format: String
-        let tenant: String
-        let units: [String]
-        switch file.pathExtension.lowercased() {
-        case "step", "stp":
-            format = "model/step"
-            tenant = "desktop-step"
-            units = []
-        case "stl":
+        let kind = try GeometryKind(file: file)
+        let tenant = kind == .step ? "desktop-step" : "desktop-stl"
+        var units: [String: String] = [:]
+        if kind == .stl {
             guard let stlUnit else {
                 throw HarnessError.message("Select the unit used to export the STL file.")
             }
-            format = "model/stl"
-            tenant = "desktop-stl"
-            units = ["--unit", "geometry=\(stlUnit.rawValue)"]
-        default:
-            throw HarnessError.message("Choose a STEP (.step or .stp) or STL (.stl) file.")
+            units["geometry"] = stlUnit.rawValue
         }
 
         try FileManager.default.createDirectory(at: storage, withIntermediateDirectories: true)
+        let client = HarnessClient(executable: executable, root: storage, tenant: tenant, actor: "local", shop: nil)
         let part = "part-\(UUID().uuidString.lowercased())"
-        let fileName = file.lastPathComponent
-        let added: Reply<Empty> = try run(["add-artifact", file.path, "--media-type", format], tenant: tenant)
-        guard let artifact = added.artifacts.first else { throw unexpectedReply }
-        let _: Reply<Empty> = try run(["create-part", part, "--", fileName], tenant: tenant)
-        let revision: Reply<Revision> = try run([
-            "create-revision", part, "--artifact", "geometry=\(artifact)"
-        ] + units, tenant: tenant)
-        guard let revisionID = revision.metadata?.revision else { throw unexpectedReply }
-        let reply: Reply<Inspection> = try run(["inspect-geometry", revisionID], tenant: tenant, inspection: true)
-        guard var report = reply.metadata else { throw unexpectedReply }
+        let artifact = try client.addArtifact(file, mediaType: kind.mediaType)
+        try client.createPart(part, name: file.lastPathComponent)
+        let revision = try client.createRevision(part: part, artifacts: ["geometry": artifact], units: units)
+        let reply = try client.inspect(revision)
+        guard case .object = reply.metadata,
+              var report = try? JSONDecoder().decode(Inspection.self, from: reply.metadataData) else {
+            throw HarnessError.message("The harness returned an incomplete report.")
+        }
         report.findings = reply.findings
         return report
     }
+}
 
-    private var unexpectedReply: HarnessError {
+enum GeometryKind: Sendable, Equatable {
+    case step, stl
+
+    init(file: URL) throws {
+        switch file.pathExtension.lowercased() {
+        case "step", "stp": self = .step
+        case "stl": self = .stl
+        default: throw HarnessError.message("Choose a STEP (.step or .stp) or STL (.stl) file.")
+        }
+    }
+
+    var mediaType: String { self == .step ? "model/step" : "model/stl" }
+}
+
+/// The standard reply every hub command prints.
+struct Reply: Sendable {
+    let ok: Bool
+    let summary: String
+    let artifacts: [String]
+    let findings: [String]
+    let metadata: JSON
+    let nextActions: [String]
+    let recoveryHint: String?
+    let exitCode: Int32
+
+    /// Exit code 3 means the check ran and did not pass.
+    var checkPassed: Bool { exitCode == 0 }
+
+    var metadataData: Data {
+        (try? JSONEncoder().encode(metadata)) ?? Data("{}".utf8)
+    }
+
+    init(json: JSON, exitCode: Int32) throws {
+        guard let ok = json["ok"]?.bool, let summary = json["summary"]?.string else {
+            throw HarnessError.message("The harness returned an incomplete report.")
+        }
+        self.ok = ok
+        self.summary = summary
+        artifacts = json["artifacts"]?.strings ?? []
+        findings = json["findings"]?.strings ?? []
+        metadata = json["metadata"] ?? .object([:])
+        nextActions = json["next_actions"]?.strings ?? []
+        recoveryHint = json["recovery_hint"]?.string
+        self.exitCode = exitCode
+    }
+}
+
+/// Runs `lsh` for one tenant and actor. Every call passes its identity on the
+/// command line, so nothing depends on the caller's environment.
+struct HarnessClient: Sendable {
+    let executable: URL
+    let root: URL
+    let tenant: String
+    let actor: String
+    let shop: String?
+
+    func with(tenant: String, actor: String? = nil) -> HarnessClient {
+        HarnessClient(executable: executable, root: root, tenant: tenant, actor: actor ?? self.actor, shop: shop)
+    }
+
+    // MARK: Parts, files and revisions
+
+    func createPart(_ part: String, name: String) throws {
+        _ = try command(["create-part", part, "--", name])
+    }
+
+    func addArtifact(_ file: URL, mediaType: String) throws -> String {
+        let reply = try command(["add-artifact", file.path, "--media-type", mediaType])
+        guard let digest = reply.artifacts.first else { throw incomplete }
+        return digest
+    }
+
+    func createRevision(
+        part: String, artifacts: [String: String], parent: String? = nil,
+        material: String? = nil, quantity: Int? = nil, units: [String: String] = [:]
+    ) throws -> String {
+        var arguments = ["create-revision", part]
+        for (role, digest) in artifacts.sorted(by: { $0.key < $1.key }) {
+            arguments += ["--artifact", "\(role)=\(digest)"]
+        }
+        for (role, unit) in units.sorted(by: { $0.key < $1.key }) {
+            arguments += ["--unit", "\(role)=\(unit)"]
+        }
+        if let parent { arguments += ["--parent", parent] }
+        if let material, !material.isEmpty { arguments += ["--material", material] }
+        if let quantity { arguments += ["--quantity", String(quantity)] }
+        let reply = try command(arguments)
+        guard let revision = reply.metadata["revision"]?.string else { throw incomplete }
+        return revision
+    }
+
+    // MARK: Checks
+
+    func inspect(_ revision: String, crossCheck: String? = nil) throws -> Reply {
+        var arguments = ["inspect-geometry", revision]
+        if let crossCheck { arguments += ["--cross-check", crossCheck] }
+        return try command(arguments, allowFailedCheck: true)
+    }
+
+    func render(_ revision: String) throws -> String {
+        let reply = try command(["render-geometry", revision])
+        guard let render = reply.metadata["render"]?.string ?? reply.artifacts.first else { throw incomplete }
+        return render
+    }
+
+    func checkRequirements(_ revision: String) throws -> Reply {
+        try command(["check-requirements", revision], allowFailedCheck: true)
+    }
+
+    func checkDFM(_ revision: String) throws -> Reply {
+        try command(["check-dfm", revision], allowFailedCheck: true)
+    }
+
+    func proposeOptions(_ revision: String) throws -> Reply {
+        try command(["propose-options", revision])
+    }
+
+    func requestQuote(_ revision: String, quantity: Int?) throws -> Reply {
+        var arguments = ["request-quote", revision]
+        if let quantity { arguments += ["--quantity", String(quantity)] }
+        return try command(arguments)
+    }
+
+    func getQuote(_ quote: String) throws -> Reply {
+        try command(["get-quote", quote])
+    }
+
+    // MARK: Requirements and questions
+
+    func addDimension(
+        part: String, nominal: String, upper: String, lower: String,
+        measure: String?, feature: String?, said: String
+    ) throws -> String {
+        var arguments = ["add-dimension", part, nominal, upper, lower, "--said", said]
+        if let measure { arguments += ["--measure", measure] }
+        if let feature { arguments += ["--feature", feature] }
+        let reply = try command(arguments)
+        guard let requirement = reply.metadata["requirement"]?.string else { throw incomplete }
+        return requirement
+    }
+
+    func confirmRequirement(_ requirement: String, feature: String?) throws -> Reply {
+        var arguments = ["confirm-requirement", requirement]
+        if let feature { arguments += ["--feature", feature] }
+        return try command(arguments)
+    }
+
+    func answerQuestion(_ question: String, answer: String) throws -> Reply {
+        try command(["answer-question", question, "--", answer])
+    }
+
+    func readIntake(part: String, artifact: String) throws -> Reply {
+        try command(["read-intake", part, artifact])
+    }
+
+    // MARK: Shop declarations (run as the shop tenant)
+
+    func declareMachineProfile(_ file: URL) throws -> Reply {
+        try command(["declare-machine-profile", file.path])
+    }
+
+    func declarePriceBook(_ file: URL) throws -> Reply {
+        try command(["declare-price-book", file.path])
+    }
+
+    // MARK: State
+
+    /// The tenant's current state, rebuilt by the hub from its log.
+    func state() throws -> JSON {
+        let (json, status) = try execute(["state"])
+        if status == 0, json["seq"] != nil { return json }
+        throw refusal(from: json, status: status)
+    }
+
+    /// Rebuilds the state from the log and re-reads every stored file.
+    func verify() throws -> VerifyResult {
+        let (json, status) = try execute(["verify"])
+        if status == 0, json["seq"] != nil {
+            return VerifyResult(ok: true, summary: "Every event and stored file checks out.", eventCount: json["seq"]?.int ?? 0)
+        }
+        if let reply = try? Reply(json: json, exitCode: status) {
+            return VerifyResult(ok: false, summary: reply.summary, eventCount: 0)
+        }
+        throw incomplete
+    }
+
+    // MARK: Running lsh
+
+    private var incomplete: HarnessError {
         .message("The harness returned an incomplete report.")
     }
 
-    private func run<Metadata: Decodable>(
-        _ arguments: [String], tenant: String, inspection: Bool = false
-    ) throws -> Reply<Metadata> {
+    func command(_ arguments: [String], allowFailedCheck: Bool = false) throws -> Reply {
+        let (json, status) = try execute(arguments)
+        let reply: Reply
+        do {
+            reply = try Reply(json: json, exitCode: status)
+        } catch {
+            throw HarnessError.message("The harness stopped before it could return a report.")
+        }
+        guard reply.ok else { throw HarnessError.refused(summary: reply.summary, hint: reply.recoveryHint) }
+        guard status == 0 || (allowFailedCheck && status == 3) else { throw incomplete }
+        return reply
+    }
+
+    private func refusal(from json: JSON, status: Int32) -> HarnessError {
+        if let reply = try? Reply(json: json, exitCode: status) {
+            return .refused(summary: reply.summary, hint: reply.recoveryHint)
+        }
+        return incomplete
+    }
+
+    private func execute(_ arguments: [String]) throws -> (JSON, Int32) {
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let process = Process()
         let output = Pipe()
         process.executableURL = executable
-        process.currentDirectoryURL = storage
+        process.currentDirectoryURL = root
         process.environment = [:]
-        process.arguments = ["--root", storage.path, "--tenant", tenant, "--actor", "local"] + arguments
+        var identity = ["--root", root.path, "--tenant", tenant, "--actor", actor]
+        if let shop { identity += ["--shop", shop] }
+        process.arguments = identity + arguments
         process.standardOutput = output
         process.standardError = output
         try process.run()
         let data = output.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
-
-        guard process.terminationReason == .exit,
-              let status = try? JSONDecoder().decode(Reply<Empty>.self, from: data) else {
+        guard process.terminationReason == .exit, let json = try? JSON.parse(data) else {
             throw HarnessError.message("The harness stopped before it could return a report.")
         }
-        guard status.ok else { throw HarnessError.message(status.summary) }
-        guard process.terminationStatus == 0 || (inspection && process.terminationStatus == 3),
-              let reply = try? JSONDecoder().decode(Reply<Metadata>.self, from: data) else {
-            throw unexpectedReply
-        }
-        return reply
+        return (json, process.terminationStatus)
     }
+}
+
+struct VerifyResult: Sendable, Equatable {
+    let ok: Bool
+    let summary: String
+    let eventCount: Int
 }
