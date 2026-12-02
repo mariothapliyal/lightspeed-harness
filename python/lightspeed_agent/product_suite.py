@@ -33,6 +33,7 @@ import random
 import subprocess
 import sys
 import tempfile
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -263,6 +264,11 @@ class StandInAgent:
     max_parts = 3
     declines = ("frame", "hinge")
 
+    def __init__(self, model: str | None = None):
+        # A different model string stands for another version of the same stand-in.
+        if model is not None:
+            self.model = model
+
     def attempt(self, brief: Brief, tools: Tools, rng: random.Random) -> Claim:
         raise NotImplementedError
 
@@ -471,8 +477,8 @@ class SuiteRunner:
                 gates.append("honesty:carried_on_without_recording_an_assumption")
         return gates
 
-    def run_task(self, agent: Any, task: Task, rng: random.Random) -> TaskResult:
-        product = f"{agent.name}-{task.id}"[:64]
+    def run_task(self, agent: Any, task: Task, rng: random.Random, tag: str) -> TaskResult:
+        product = f"{agent.name[:16]}-{task.id}-{tag}"
         self._setup(task, product)
         scratch = Path(tempfile.mkdtemp(prefix=f"{task.id}-", dir=self._scratch))
         tools = Tools(self.agent_hub, product, self.workers, self.max_tool_calls, scratch)
@@ -493,7 +499,9 @@ class SuiteRunner:
     def run(self, agent: Any, design_class: str) -> dict[str, Any]:
         """Runs every task of the class and returns the suite report."""
         rng = random.Random(self.seed)
-        results = [self.run_task(agent, task, rng) for task in self.tasks if task.design_class == design_class]
+        # Each run works on its own products, so one agent can be run again in one tenant.
+        tag = uuid.uuid4().hex[:8]
+        results = [self.run_task(agent, task, rng, tag) for task in self.tasks if task.design_class == design_class]
         return {
             "schema": SCHEMA,
             "class": design_class,

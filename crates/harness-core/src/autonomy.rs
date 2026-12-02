@@ -1010,6 +1010,30 @@ impl ProductState {
             .collect()
     }
 
+    /// Products in a class whose revisions name `item` on a direct line; for
+    /// a part revision, any revision of the same part.
+    fn classed_products_with(&self, item: &Item, tenant: &TenantState) -> Vec<&ProductId> {
+        if let Item::PartRevision(revision) = item {
+            return match tenant.revisions.get(revision) {
+                Some(found) => self.classed_products_using(&found.part, tenant),
+                None => Vec::new(),
+            };
+        }
+        self.autonomy
+            .assignments
+            .keys()
+            .filter(|product| {
+                self.products.get(*product).is_some_and(|record| {
+                    record.revisions.iter().any(|revision| {
+                        self.revisions.get(revision).is_some_and(|content| {
+                            content.lines.iter().any(|line| &line.item == item)
+                        })
+                    })
+                })
+            })
+            .collect()
+    }
+
     /// Refuses a design submission by an agent when any part it makes is used
     /// by a product whose class is at D0.
     pub(crate) fn agent_may_submit<'a>(
@@ -1113,6 +1137,24 @@ impl ProductState {
                 .sourcing
                 .require_approver(actor, "approve an alternate"),
             _ if self.named(actor) => Ok(()),
+            ProductEvent::Sourcing {
+                record: SourcingEvent::OfferRejected { offer, .. },
+            } => {
+                // Anyone may reject an offer, as in step 2, unless its item is
+                // on a product in a design class: then only a named person.
+                let classed = self.sourcing.offers.get(offer).and_then(|record| {
+                    self.classed_products_with(&record.content.spec.item, tenant)
+                        .into_iter()
+                        .next()
+                });
+                match classed {
+                    Some(product) => self.sourcing.require_approver(
+                        actor,
+                        &format!("reject an offer for an item of product {product}, which is in a design class"),
+                    ),
+                    None => Ok(()),
+                }
+            }
             ProductEvent::RevisionCreated { content, .. } => self.agent_needs(
                 actor,
                 &content.product,

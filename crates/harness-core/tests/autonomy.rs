@@ -1270,11 +1270,56 @@ fn at_d4_an_agent_still_cannot_do_what_needs_a_person() {
         &product(
             hub,
             "agent-1",
-            ProductCommand::Sourcing(SourcingCommand::ApproveAlternate { offer: alternate }),
+            ProductCommand::Sourcing(SourcingCommand::ApproveAlternate {
+                offer: alternate.clone(),
+            }),
         ),
         "not a declared approver",
         before,
     );
+    // Rejecting an offer for an item of a classed product.
+    refused_writes_nothing(
+        hub,
+        &product(
+            hub,
+            "agent-1",
+            ProductCommand::Sourcing(SourcingCommand::RejectOffer {
+                offer: alternate.clone(),
+                reason: "Too dear.".into(),
+            }),
+        ),
+        "which is in a design class",
+        before,
+    );
+    // An offer for an item on no classed product: anyone may still reject it, as in step 2.
+    ok(product(
+        hub,
+        "mario",
+        ProductCommand::Sourcing(SourcingCommand::AddCatalogueItem {
+            item: CatalogueId::parse("washer").unwrap(),
+            content: serde_json::from_value(
+                json!({ "name": "M5 washer", "class": "washer", "attributes": {} }),
+            )
+            .unwrap(),
+        }),
+    ));
+    let washer = offer(
+        hub,
+        json!({
+            "item": { "catalogue": "washer" }, "supplier": "fastener-co", "url": "https://example.com/washer",
+            "price": { "minor_units": 10, "currency": "NZD", "gst": "included" },
+            "pack": { "value": 10, "unit": "each" }
+        }),
+        "<html>washers</html>",
+    );
+    ok(product(
+        hub,
+        "agent-1",
+        ProductCommand::Sourcing(SourcingCommand::RejectOffer {
+            offer: washer,
+            reason: "Not needed.".into(),
+        }),
+    ));
     // Choosing a finalist.
     ok(open_study(hub, "agent-1", "s"));
     ok(add_candidate(hub, "agent-1", "s", &f.first));

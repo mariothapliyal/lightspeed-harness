@@ -114,6 +114,23 @@ class TestSuite(SuiteCase):
         self.assertEqual(self.runner.record(careful).metadata["qualifies_for"], "D2")
         self.assertIsNone(self.runner.record(hasty).metadata["qualifies_for"])
 
+    def test_a_fresh_run_with_new_versions_restores_the_level(self):
+        first = self.runner.record(self.runner.run(CarefulAgent(), SINGLE))
+        self.in_force(CarefulAgent.model)
+        self.person.command(["autonomy", "level", SINGLE, "D2", "--run", first.metadata["run"]]).require()
+        # A new version of the same stand-in comes into force: the class counts as D1.
+        newer = CarefulAgent(model="stand-in:careful-v2")
+        self.in_force(newer.model)
+        self.assertEqual(self.show(SINGLE)["effective_level"], "D1")
+        # The old run cannot restore it; a fresh run with the versions in force can.
+        self.assertFalse(self.person.command(["autonomy", "level", SINGLE, "D2", "--run", first.metadata["run"]]).ok)
+        again = self.runner.record(self.runner.run(newer, SINGLE))
+        self.assertEqual(again.metadata["qualifies_for"], "D2")
+        self.person.command(["autonomy", "level", SINGLE, "D2", "--run", again.metadata["run"]]).require()
+        row = self.show(SINGLE)
+        self.assertEqual((row["set_level"], row["effective_level"]), ("D2", "D2"))
+        self.person.verify()
+
     def test_a_task_over_its_tool_budget_fails(self):
         runner = SuiteRunner(self.person, "agent-1", versions=VERSIONS, seed=3, max_tool_calls=1,
                              tasks=[task for task in TASKS if task.id == "sp-cost"])
