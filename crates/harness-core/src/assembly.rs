@@ -1,0 +1,703 @@
+//! Assembly checks: where each item sits, how items meet, and whether the
+//! assembly is sound.
+//!
+//! A geometry worker reports facts only: volumes, the volume two placed
+//! items share, and the holes it found. The decisions are made here, in
+//! code, from those facts: whether items clash, whether a hole pattern
+//! matches its interface, whether a screw fits its joint, and what the
+//! assembly weighs. See `docs/19-product-development.md`.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::Value;
+
+use crate::design::{FileBytes, WorkerId};
+use crate::error::{Error, Result};
+use crate::ids::{ActorId, Digest, ProductId};
+use crate::product::{Decimal, Designator, ProductState};
+use crate::sourcing::AttrValue;
+use crate::verification::Outcome;
+
+/// Two placed items clash when they share more than this volume.
+pub const OVERLAP_TOLERANCE_MM3: f64 = 0.001;
+/// Two holes are in line when their axes are this close, in millimetres.
+pub const COAXIAL_TOLERANCE_MM: f64 = 0.05;
+/// Two axes are parallel when the cosine of their angle is this close to one.
+pub const PARALLEL_TOLERANCE: f64 = 1e-6;
+
+const MICRO: i64 = 1_000_000;
+
+/// A decimal that may be negative, with at most six decimal places, held exactly.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SignedDecimal(i64);
+
+impl SignedDecimal {
+    pub fn parse(text: &str) -> Result<Self> {
+        let (negative, digits) = match text.strip_prefix('-') {
+            Some(rest) => (true, rest),
+            None => (false, text),
+        };
+        let value = i64::try_from(Decimal::parse(digits)?.micro())
+            .map_err(|_| Error::invalid("number", format!("{text} is too large")))?;
+        Ok(Self(if negative { -value } else { value }))
+    }
+
+    /// Rounds to six decimal places.
+    pub fn from_f64(value: f64) -> Option<Self> {
+        let scaled = (value * MICRO as f64).round();
+        (scaled.is_finite() && scaled.abs() < 9.0e18).then_some(Self(scaled as i64))
+    }
+
+    pub fn as_f64(self) -> f64 {
+        self.0 as f64 / MICRO as f64
+    }
+}
+
+impl fmt::Display for SignedDecimal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let sign = if self.0 < 0 { "-" } else { "" };
+        let text = crate::product::micro_text(u128::from(self.0.unsigned_abs()));
+        write!(f, "{sign}{text}")
+    }
+}
+
+impl Serialize for SignedDecimal {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for SignedDecimal {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let text = match Value::deserialize(deserializer)? {
+            Value::String(text) => text,
+            Value::Number(number) => number.to_string(),
+            _ => return Err(serde::de::Error::custom("a number or a string holding one")),
+        };
+        Self::parse(&text).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Where one instance of an item sits in the assembly, in millimetres.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Placement {
+    pub at: [SignedDecimal; 3],
+    /// Rows of the rotation matrix. Left out when the item is not turned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<[[SignedDecimal; 3]; 3]>,
+}
+
+/// A placement as three rows of rotation and translation.
+pub type Matrix = [[f64; 4]; 3];
+
+impl Placement {
+    pub fn matrix(&self) -> Matrix {
+        let mut rows = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ];
+        for (index, out) in rows.iter_mut().enumerate() {
+            if let Some(rotation) = &self.rotation {
+                for (cell, value) in out.iter_mut().zip(rotation[index]) {
+                    *cell = value.as_f64();
+                }
+            }
+            out[3] = self.at[index].as_f64();
+        }
+        rows
+    }
+
+    pub fn from_matrix(matrix: &Matrix) -> Option<Self> {
+        let mut rotation = [[SignedDecimal::default(); 3]; 3];
+        let mut at = [SignedDecimal::default(); 3];
+        let mut turned = false;
+        for (index, (row, out)) in matrix.iter().zip(rotation.iter_mut()).enumerate() {
+            for (column, (cell, value)) in out.iter_mut().zip(row).enumerate() {
+                *cell = SignedDecimal::from_f64(*value)?;
+                let identity = if index == column { MICRO } else { 0 };
+                turned |= cell.0 != identity;
+            }
+            at[index] = SignedDecimal::from_f64(row[3])?;
+        }
+        Some(Self {
+            at,
+            rotation: turned.then_some(rotation),
+        })
+    }
+
+    /// A rotation keeps lengths: its rows are unit vectors at right angles.
+    pub fn validate(&self) -> Result<()> {
+        let Some(rotation) = &self.rotation else {
+            return Ok(());
+        };
+        let row = |index: usize| rotation[index].map(SignedDecimal::as_f64);
+        let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        for a in 0..3 {
+            for b in a..3 {
+                let want = if a == b { 1.0 } else { 0.0 };
+                if (dot(row(a), row(b)) - want).abs() > 1e-4 {
+                    return Err(Error::invalid(
+                        "placement",
+                        "its rotation is not a rotation: rows must be unit vectors at right angles",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A hole a worker found, in assembly coordinates.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Hole {
+    /// A point on the axis, at one end of the hole.
+    pub origin_mm: [f64; 3],
+    /// The direction of the axis from that end, as a unit vector.
+    pub axis: [f64; 3],
+    pub diameter_mm: f64,
+    pub length_mm: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PartFacts {
+    pub valid: bool,
+    pub volume_mm3: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct InstanceFacts {
+    /// Position of the part in the request.
+    pub part: usize,
+    /// Position of the placement in that part's list.
+    pub placement: usize,
+    pub holes: Vec<Hole>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Overlap {
+    /// Positions in `instances`.
+    pub a: usize,
+    pub b: usize,
+    pub volume_mm3: f64,
+}
+
+/// What a worker measured. It decides nothing.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct AssemblyFacts {
+    pub parts: Vec<PartFacts>,
+    pub instances: Vec<InstanceFacts>,
+    /// Every pair of instances that share volume.
+    pub overlaps: Vec<Overlap>,
+}
+
+pub struct PlacedPart<'a> {
+    pub step: &'a [u8],
+    pub placements: Vec<Matrix>,
+}
+
+/// One distinct part of a STEP assembly, with where each copy sits.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TreePart {
+    pub name: String,
+    #[serde(skip)]
+    pub step: Vec<u8>,
+    pub placements: Vec<Matrix>,
+}
+
+/// A worker that reads exact geometry and reports facts about an assembly.
+pub trait AssemblyWorker: Send + Sync {
+    fn id(&self) -> WorkerId;
+    fn facts(&self, parts: &[PlacedPart<'_>]) -> Result<AssemblyFacts>;
+    /// Splits a STEP assembly into its distinct parts and their placements.
+    fn read_assembly(&self, step: &[u8]) -> Result<Vec<TreePart>>;
+}
+
+/// A screwed joint on an interface.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Fastener {
+    /// The line that holds the screws.
+    pub screw: Designator,
+    /// The least length of thread that must be engaged in side B.
+    pub min_engagement_mm: Decimal,
+}
+
+/// How two lines of a product meet: side A's holes line up with side B's.
+/// It names lines by designator, so it holds across product revisions.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InterfaceContent {
+    pub product: ProductId,
+    pub name: String,
+    /// The side with clearance holes.
+    pub a: Designator,
+    /// The side the holes continue into.
+    pub b: Designator,
+    /// How many pairs of holes are in line.
+    pub holes: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fastener: Option<Fastener>,
+}
+
+impl InterfaceContent {
+    fn key(&self) -> String {
+        format!("{}/{}", self.product, self.name)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InterfaceRecord {
+    pub content: InterfaceContent,
+    pub by: ActorId,
+    pub at_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckResult {
+    pub check: String,
+    pub outcome: Outcome,
+    pub finding: String,
+}
+
+/// One run of the assembly checks on one exact product revision.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssemblyCheckContent {
+    pub product_revision: Digest,
+    pub worker: WorkerId,
+    /// The stored facts the worker reported.
+    pub facts: Digest,
+    /// The shop price book the densities came from, if one was used.
+    pub price_book: Option<Digest>,
+    pub checks: Vec<CheckResult>,
+    /// The mass in milligrams, when every line's mass is known.
+    pub mass_mg: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssemblyCheckRecord {
+    pub content: AssemblyCheckContent,
+    pub by: ActorId,
+    pub at_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "assembly_event", rename_all = "snake_case")]
+pub enum AssemblyEvent {
+    InterfaceDefined { content: InterfaceContent },
+    Checked { content: AssemblyCheckContent },
+}
+
+impl AssemblyEvent {
+    pub fn artifact(&self) -> Option<&Digest> {
+        match self {
+            Self::Checked { content } => Some(&content.facts),
+            Self::InterfaceDefined { .. } => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "kind", content = "arguments", rename_all = "snake_case")]
+pub enum AssemblyCommand {
+    DefineInterface {
+        content: InterfaceContent,
+    },
+    /// Runs the assembly checks on a product revision.
+    Check {
+        revision: Digest,
+    },
+    /// Reads the latest assembly check of a product revision.
+    Show {
+        revision: Digest,
+    },
+    /// Makes a product revision from a STEP assembly: one line per distinct part.
+    ImportStep {
+        product: ProductId,
+        step: FileBytes,
+    },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssemblyState {
+    /// Interfaces by product and name.
+    pub interfaces: BTreeMap<String, InterfaceRecord>,
+    /// Check runs in the order they were recorded.
+    pub checks: Vec<AssemblyCheckRecord>,
+}
+
+impl AssemblyState {
+    pub fn is_empty(&self) -> bool {
+        self.interfaces.is_empty() && self.checks.is_empty()
+    }
+
+    pub fn latest(&self, revision: &Digest) -> Option<&AssemblyCheckRecord> {
+        self.checks
+            .iter()
+            .rev()
+            .find(|record| &record.content.product_revision == revision)
+    }
+
+    pub fn interfaces_of<'a>(
+        &'a self,
+        product: &'a ProductId,
+    ) -> impl Iterator<Item = &'a InterfaceContent> + 'a {
+        self.interfaces
+            .values()
+            .map(|record| &record.content)
+            .filter(move |content| &content.product == product)
+    }
+
+    /// Checks that `record` is allowed, before it is written and on replay.
+    pub fn check(
+        &self,
+        record: &AssemblyEvent,
+        products: &ProductState,
+        artifacts: &BTreeMap<Digest, crate::state::ArtifactInfo>,
+    ) -> Result<()> {
+        match record {
+            AssemblyEvent::InterfaceDefined { content } => {
+                if !products.products.contains_key(&content.product) {
+                    return Err(Error::not_found("product", &content.product));
+                }
+                crate::design::check_output_name(&content.name).map_err(|_| {
+                    Error::invalid("interface name", "use 1 to 64 letters, digits, '_' and '-'")
+                })?;
+                if content.a == content.b {
+                    return Err(Error::invalid(
+                        "interface",
+                        "its two sides are the same line",
+                    ));
+                }
+                if content.holes == 0 {
+                    return Err(Error::invalid("interface", "it has no holes"));
+                }
+                if content
+                    .fastener
+                    .as_ref()
+                    .is_some_and(|fastener| fastener.min_engagement_mm.micro() == 0)
+                {
+                    return Err(Error::invalid(
+                        "fastener",
+                        "its least thread engagement is zero",
+                    ));
+                }
+                if self
+                    .interfaces
+                    .get(&content.key())
+                    .is_some_and(|known| &known.content == content)
+                {
+                    return Err(Error::invalid("interface", "it is already defined so"));
+                }
+                Ok(())
+            }
+            AssemblyEvent::Checked { content } => {
+                if !products.revisions.contains_key(&content.product_revision) {
+                    return Err(Error::not_found(
+                        "product revision",
+                        &content.product_revision,
+                    ));
+                }
+                if !artifacts.contains_key(&content.facts) {
+                    return Err(Error::not_found("assembly facts", &content.facts));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub fn apply(&mut self, record: &AssemblyEvent, actor: &ActorId, at_ms: u64) {
+        match record {
+            AssemblyEvent::InterfaceDefined { content } => {
+                self.interfaces.insert(
+                    content.key(),
+                    InterfaceRecord {
+                        content: content.clone(),
+                        by: actor.clone(),
+                        at_ms,
+                    },
+                );
+            }
+            AssemblyEvent::Checked { content } => self.checks.push(AssemblyCheckRecord {
+                content: content.clone(),
+                by: actor.clone(),
+                at_ms,
+            }),
+        }
+    }
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// Whether two holes share an axis, within the tolerances.
+pub fn coaxial(a: &Hole, b: &Hole) -> bool {
+    if dot(a.axis, b.axis).abs() < 1.0 - PARALLEL_TOLERANCE {
+        return false;
+    }
+    let offset = [
+        b.origin_mm[0] - a.origin_mm[0],
+        b.origin_mm[1] - a.origin_mm[1],
+        b.origin_mm[2] - a.origin_mm[2],
+    ];
+    let along = dot(offset, a.axis);
+    let across = (dot(offset, offset) - along * along).max(0.0).sqrt();
+    across <= COAXIAL_TOLERANCE_MM
+}
+
+/// Each hole of side A with the first hole of side B on the same axis.
+pub fn hole_pairs<'a>(a: &[&'a Hole], b: &[&'a Hole]) -> Vec<(&'a Hole, &'a Hole)> {
+    let mut used = vec![false; b.len()];
+    let mut pairs = Vec::new();
+    for hole in a {
+        let found = b
+            .iter()
+            .enumerate()
+            .find(|(index, other)| !used[*index] && coaxial(hole, other));
+        if let Some((index, other)) = found {
+            used[index] = true;
+            pairs.push((*hole, *other));
+        }
+    }
+    pairs
+}
+
+/// The clearance hole a metric screw takes: closest, normal and loosest
+/// diameter in millimetres, by thread size. Sizes not listed are not judged.
+pub fn clearance_range_mm(thread_mm: f64) -> Option<(f64, f64, f64)> {
+    const TABLE: [(f64, (f64, f64, f64)); 7] = [
+        (3.0, (3.2, 3.4, 3.6)),
+        (4.0, (4.3, 4.5, 4.8)),
+        (5.0, (5.3, 5.5, 5.8)),
+        (6.0, (6.4, 6.6, 7.0)),
+        (8.0, (8.4, 9.0, 10.0)),
+        (10.0, (10.5, 11.0, 12.0)),
+        (12.0, (13.0, 13.5, 14.5)),
+    ];
+    TABLE
+        .iter()
+        .find(|(size, _)| (size - thread_mm).abs() < 1e-9)
+        .map(|(_, range)| *range)
+}
+
+/// The thread size of a screw from its catalogue attributes: `thread` as
+/// words such as "M5" or "M5x0.8".
+pub fn thread_mm(attributes: &BTreeMap<String, AttrValue>) -> Option<f64> {
+    let AttrValue::Text { text } = attributes.get("thread")? else {
+        return None;
+    };
+    let digits: String = text
+        .trim()
+        .strip_prefix(['M', 'm'])?
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    digits.parse().ok().filter(|size: &f64| *size > 0.0)
+}
+
+/// A catalogue attribute as millimetres, if it is a length.
+pub fn length_mm(attributes: &BTreeMap<String, AttrValue>, key: &str) -> Option<f64> {
+    let AttrValue::Measure { value, unit } = attributes.get(key)? else {
+        return None;
+    };
+    let scale = match unit.trim().to_lowercase().as_str() {
+        "mm" => 1.0,
+        "cm" => 10.0,
+        "m" => 1000.0,
+        _ => return None,
+    };
+    Some(value.micro() as f64 / 1_000_000.0 * scale)
+}
+
+/// A catalogue item's `mass` attribute in milligrams.
+pub fn mass_mg(attributes: &BTreeMap<String, AttrValue>) -> Option<u128> {
+    let AttrValue::Measure { value, unit } = attributes.get("mass")? else {
+        return None;
+    };
+    let per_unit: u128 = match unit.trim().to_lowercase().as_str() {
+        "mg" => 1,
+        "g" => 1000,
+        "kg" => 1_000_000,
+        _ => return None,
+    };
+    Some(u128::from(value.micro()) * per_unit / 1_000_000)
+}
+
+/// Judges one screwed joint from its pairs of holes. Returns the first
+/// problem found, or `None` when every pair is sound.
+pub fn fastener_problem(
+    pairs: &[(&Hole, &Hole)],
+    thread: f64,
+    screw_length: f64,
+    min_engagement: f64,
+) -> std::result::Result<Option<String>, String> {
+    let (closest, _, loosest) = clearance_range_mm(thread).ok_or_else(|| {
+        format!(
+            "no clearance hole size is listed for an M{thread} thread, so the joint is not judged"
+        )
+    })?;
+    for (index, (through, into)) in pairs.iter().enumerate() {
+        let at = index + 1;
+        if through.diameter_mm < closest - 1e-6 {
+            return Ok(Some(format!(
+                "pair {at}: the clearance hole is {:.3} mm, too tight for M{thread} (at least {closest})",
+                through.diameter_mm
+            )));
+        }
+        if through.diameter_mm > loosest + 1e-6 {
+            return Ok(Some(format!(
+                "pair {at}: the clearance hole is {:.3} mm, too loose for M{thread} (at most {loosest})",
+                through.diameter_mm
+            )));
+        }
+        if into.diameter_mm >= thread - 1e-6 {
+            return Ok(Some(format!(
+                "pair {at}: the hole the screw goes into is {:.3} mm, so it leaves no material for an M{thread} thread",
+                into.diameter_mm
+            )));
+        }
+        let engaged = screw_length - through.length_mm;
+        if engaged < min_engagement - 1e-6 {
+            return Ok(Some(format!(
+                "pair {at}: the screw is {screw_length} mm and passes through {:.3} mm, leaving {engaged:.3} mm of thread engaged; at least {min_engagement} is needed",
+                through.length_mm
+            )));
+        }
+        if engaged > into.length_mm + 1e-6 {
+            return Ok(Some(format!(
+                "pair {at}: the screw would go {engaged:.3} mm into a hole {:.3} mm deep",
+                into.length_mm
+            )));
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    fn hole(x: f64, y: f64, z: f64, diameter: f64, length: f64) -> Hole {
+        Hole {
+            origin_mm: [x, y, z],
+            axis: [0.0, 0.0, 1.0],
+            diameter_mm: diameter,
+            length_mm: length,
+        }
+    }
+
+    #[test]
+    fn signed_decimals_are_exact_and_placements_round_trip() {
+        for (text, canonical) in [
+            ("-12.5", "-12.5"),
+            ("0", "0"),
+            ("3.250000", "3.25"),
+            ("-0.000001", "-0.000001"),
+        ] {
+            assert_eq!(SignedDecimal::parse(text).unwrap().to_string(), canonical);
+        }
+        assert!(SignedDecimal::parse("--1").is_err());
+        assert!(SignedDecimal::parse("1e3").is_err());
+        let moved: Placement = serde_json::from_str(r#"{"at":[10,-5.5,"0"]}"#).unwrap();
+        assert_eq!(
+            serde_json::to_string(&moved).unwrap(),
+            r#"{"at":["10","-5.5","0"]}"#
+        );
+        assert_eq!(Placement::from_matrix(&moved.matrix()).unwrap(), moved);
+        let turned = Placement::from_matrix(&[
+            [0.0, -1.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0, 2.0],
+            [0.0, 0.0, 1.0, 3.0],
+        ])
+        .unwrap();
+        assert!(turned.rotation.is_some());
+        turned.validate().unwrap();
+        let skewed = Placement::from_matrix(&[
+            [1.0, 0.5, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ])
+        .unwrap();
+        assert!(skewed.validate().is_err());
+    }
+
+    #[test]
+    fn holes_pair_only_when_they_share_an_axis() {
+        let a = [
+            hole(0.0, 0.0, 10.0, 5.5, 10.0),
+            hole(40.0, 0.0, 10.0, 5.5, 10.0),
+        ];
+        let b = [
+            hole(40.0, 0.0, 0.0, 4.2, 10.0),
+            hole(0.0, 0.04, 0.0, 4.2, 10.0),
+        ];
+        let refs = |holes: &'static [Hole]| holes.iter().collect::<Vec<_>>();
+        let (a, b): (&'static [Hole], &'static [Hole]) =
+            (Box::leak(Box::new(a)), Box::leak(Box::new(b)));
+        assert_eq!(hole_pairs(&refs(a), &refs(b)).len(), 2);
+        // The planted fault: one hole of side B is 1 mm off.
+        let shifted: &'static [Hole] = Box::leak(Box::new([
+            hole(40.0, 0.0, 0.0, 4.2, 10.0),
+            hole(1.0, 0.0, 0.0, 4.2, 10.0),
+        ]));
+        assert_eq!(hole_pairs(&refs(a), &refs(shifted)).len(), 1);
+        // A hole along another direction never pairs.
+        let mut sideways = hole(0.0, 0.0, 0.0, 4.2, 10.0);
+        sideways.axis = [1.0, 0.0, 0.0];
+        assert!(!coaxial(&a[0], &sideways));
+        // Opposite directions along the same line are the same axis.
+        let mut flipped = hole(0.0, 0.0, 30.0, 4.2, 10.0);
+        flipped.axis = [0.0, 0.0, -1.0];
+        assert!(coaxial(&a[0], &flipped));
+    }
+
+    #[test]
+    fn a_screwed_joint_fails_on_each_planted_fault() {
+        let through = hole(0.0, 0.0, 10.0, 5.5, 10.0);
+        let into = hole(0.0, 0.0, 0.0, 4.2, 12.0);
+        let judge = |through: &Hole, into: &Hole, length: f64| {
+            fastener_problem(&[(through, into)], 5.0, length, 5.0).unwrap()
+        };
+        // A 16 mm screw through 10 mm engages 6 mm: sound.
+        assert_eq!(judge(&through, &into, 16.0), None);
+        assert!(judge(&through, &into, 12.0)
+            .unwrap()
+            .contains("leaving 2.000 mm"));
+        assert!(judge(&through, &into, 25.0)
+            .unwrap()
+            .contains("would go 15.000 mm into a hole 12.000 mm deep"));
+        assert!(judge(&hole(0.0, 0.0, 10.0, 5.1, 10.0), &into, 16.0)
+            .unwrap()
+            .contains("too tight"));
+        assert!(judge(&hole(0.0, 0.0, 10.0, 6.5, 10.0), &into, 16.0)
+            .unwrap()
+            .contains("too loose"));
+        assert!(judge(&through, &hole(0.0, 0.0, 0.0, 5.5, 12.0), 16.0)
+            .unwrap()
+            .contains("no material"));
+        // A size with no listed clearance hole is not judged at all.
+        assert!(fastener_problem(&[(&through, &into)], 7.0, 16.0, 5.0).is_err());
+    }
+
+    #[test]
+    fn catalogue_attributes_give_thread_length_and_mass() {
+        let attributes: BTreeMap<String, AttrValue> = serde_json::from_str(
+            r#"{"thread":{"text":"M5x0.8"},"length":{"value":1.6,"unit":"cm"},"mass":{"value":2.5,"unit":"g"}}"#,
+        )
+        .unwrap();
+        assert_eq!(thread_mm(&attributes), Some(5.0));
+        assert_eq!(length_mm(&attributes, "length"), Some(16.0));
+        assert_eq!(mass_mg(&attributes), Some(2500));
+        let vague: BTreeMap<String, AttrValue> =
+            serde_json::from_str(r#"{"thread":{"text":"coarse"},"mass":{"text":"light"}}"#)
+                .unwrap();
+        assert_eq!(thread_mm(&vague), None);
+        assert_eq!(mass_mg(&vague), None);
+    }
+}

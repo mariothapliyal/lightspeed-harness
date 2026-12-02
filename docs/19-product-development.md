@@ -1,6 +1,6 @@
 ---
 title: "Harness: product development"
-status: Steps 1 to 5 and 3b built; the rest proposed
+status: Steps 1 to 6 and 3b built; the rest proposed
 last_updated_utc: "2026-12-02"
 ---
 
@@ -10,7 +10,7 @@ Product development is where agents and people take a whole product from an idea
 
 It is a module of this repository, not a separate product. It uses the same hub, event log, artifact store, tenant boundary and result shape as everything else.
 
-**Status: build steps 1 to 5 and 3b are built and tested. Everything else on this page is proposed.** [Built so far](#built-so-far) says exactly what exists. The page was written on 2026-12-02 from reading the documents and code at commit `a3e8ea5`. No design decision here is final until Mario approves it. Each [decision below](#decisions-for-mario) has a default that holds until Mario says otherwise.
+**Status: build steps 1 to 6 and 3b are built and tested. Everything else on this page is proposed.** [Built so far](#built-so-far) says exactly what exists. The page was written on 2026-12-02 from reading the documents and code at commit `a3e8ea5`. No design decision here is final until Mario approves it. Each [decision below](#decisions-for-mario) has a default that holds until Mario says otherwise.
 
 Mario's instructions of 2026-12-02, which this page is designed around:
 
@@ -520,7 +520,7 @@ Names are indicative. Every command returns the standard [result shape](04-tools
 | Offer | `sourcing.declare_policy`, `offer.record`, `offer.approve_alternate`, `offer.reject`, `offer.show`, `offer.list` | No capture stored; no validity period declared; the approver is not named in the policy or recorded the offer |
 | Cost | `cost.roll_up`, `cost.estimate` | No sourcing policy is declared, or no build quantity is given. Otherwise it returns complete or incomplete with what is missing |
 | Design | `design.submit`, `design.rebuild`, `design.show` | The rebuild does not produce exactly the declared outputs; an output sent with the submission differs from the rebuild; an output is not a valid solid; a script with no design worker configured; a parameter outside its range or with no unit |
-| Interface | `interface.define`, `interface.check` | A side names geometry that does not exist |
+| Assembly | `interface.define`, `assembly.check`, `assembly.show`, `assembly.import_step` | An interface whose two sides are one line, or with no holes; a line with placements that do not number its quantity, or a rotation that is not one; no assembly worker configured; a worker whose facts do not cover every instance |
 | Study | `study.open`, `study.add_candidate`, `study.conclude`, `study.choose` | No budget; budget spent; `choose` by an agent below the level that allows it |
 | Requirements | `product.requirement.add`, `product.requirement.confirm`, `product.requirement.withdraw`, `verification.check`, `verification.record`, `verification.matrix` | A requirement confirmed by an actor the sourcing policy does not name; a result for a proposal, for another product's revision, or typed in for a hub check; an inspection or test without a built unit of that exact revision and its stored data |
 | Assumptions | `assumption.record`, `assumption.rest_on`, `assumption.answer`, `assumption.list` | An answer from an actor the policy does not name; a second answer |
@@ -552,7 +552,7 @@ Ordered by dependency. Each step ends with a proof, not a date. Steps 1 to 4 and
 | 3b (built) | Units and lots: a serial number per built unit and a lot per received delivery, so the record says which unit holds which lot; part deliveries, with a received quantity per line; an assembly procedure in a stated order, with the tool for each step | Step 3 | A two-unit build receives one line in two deliveries from two lots. The as-built view names the lot in each unit, and a lookup from a lot finds both the units and the build. A line is in hand only when its received quantity reaches its need. The drafted procedure lists steps in the order a person confirms, each with its tool |
 | 4 (built) | Product requirements, verification matrix, assumptions and batched questions | Step 1 | A requirement shows verified only with evidence for the exact hashes, and goes stale on a change. A different answer to an assumption marks its dependents stale |
 | 5 (built; the product task suite is one stand-in task) | Design submissions: sandboxed rebuild, parameters, predictions, source kinds. First product tasks in the suite | Roadmap phase 3 worker | The same source and versions give the same digests. A submission whose outputs differ from the rebuild is refused. A stand-in agent takes a brief to a checked candidate |
-| 6 | Interfaces, assembly checks and STEP assembly import | Step 5, an exact-geometry worker | Fixture assemblies with a known clash, a wrong hole pattern, a short screw and a known mass each give the expected result, and each check fails on its planted fault. A STEP assembly imports with the right lines and quantities |
+| 6 (built: five checks; clearance, envelope, tolerance stack, motion and access are not) | Interfaces, assembly checks and STEP assembly import | Step 5, an exact-geometry worker | Fixture assemblies with a known clash, a wrong hole pattern, a short screw and a known mass each give the expected result, and each check fails on its planted fault. A STEP assembly imports with the right lines and quantities |
 | 7 | Design studies, ranking, budgets, review packet | Steps 4 and 6 | A stand-in agent submits 50 candidates. The hub ranks them, gives the failed ones zero, stops at the budget and produces a packet that lists what is not proven |
 | 8 | Structural checks through FieldCraft; design experiments and practices | Step 6, FieldCraft steps, R&D harness | A simulated design experiment concludes and promotes a practice labelled simulated. A lookup returns it for matching conditions |
 | 9 | Maturity gates and change impact | Steps 3, 4 and 7 | A gate refuses with an open assumption or stale evidence. A change marks exactly the dependent evidence stale |
@@ -677,7 +677,7 @@ The matrix gives each confirmed requirement one state:
 
 A product revision rests on an assumption if it, or any revision it replaced, was recorded as resting on it. So a revision made after the assumption carries it forward, and a different answer makes that revision stale too.
 
-Step 5 is in `crates/harness-core/src/design.rs` and `crates/harness-core/src/hub/design_commands.rs`, with the process runner in `crates/harness-cli/src/design_worker.rs` and a build123d worker in `python/workers/build123d_worker.py`. Its proof is in `crates/harness-geometry/tests/design.rs` (a stand-in worker and the real geometry worker) and `crates/harness-cli/tests/design.rs` (a worker run as a process, and the macOS sandbox).
+Step 5 is in `crates/harness-core/src/design.rs` and `crates/harness-core/src/hub/design_commands.rs`, with the process runner in `crates/harness-cli/src/worker.rs` and a build123d worker in `python/workers/build123d_worker.py`. Its proof is in `crates/harness-geometry/tests/design.rs` (a stand-in worker and the real geometry worker) and `crates/harness-cli/tests/design.rs` (a worker run as a process, and the macOS sandbox).
 
 | Command | `lsh` form | What it does |
 |---|---|---|
@@ -693,6 +693,52 @@ The spec file names `entry`, `parameters` (each with a value, a unit and an opti
 **The sandbox built is macOS `sandbox-exec`:** no network, and writes only inside the work area. A worker declared with `"sandbox": "none"` still runs, and every submission it makes records that and carries a finding.
 
 What was run by hand on 2026-12-02, on one Mac, with build123d 0.11.1 from a local environment: a two-part script was rebuilt inside the sandbox; the harness's own geometry worker measured the plate at 56,858.407 mm3 and 100 by 60 by 10 mm, matching the prediction and the closed-form answer; a second rebuild gave byte-identical files; and a script that tried to write a file outside its work area and open a network connection was refused both. The build123d worker fixes the export time in the STEP header, which is what makes the bytes repeat. This is not in the automated tests, because the test machines have no build123d.
+
+Step 6 is in `crates/harness-core/src/assembly.rs` and `crates/harness-core/src/hub/assembly_commands.rs`, with the process runner in `crates/harness-cli/src/worker.rs` and a build123d worker in `python/workers/assembly_worker.py`. Its proof is in `crates/harness-core/tests/assembly.rs` (a stand-in worker that understands boxes with holes), `crates/harness-cli/tests/design.rs` (a worker run as a process) and `python/tests/test_assembly_worker.py` (the real worker, skipped where build123d is not installed).
+
+**The worker reports facts; the hub decides.** An assembly worker returns each part's volume and validity, the holes of each placed instance (a point on the axis, its direction, diameter and length), and the volume each pair of instances shares. It gives no verdict. Every pass or fail is computed in the hub from those facts, and the facts are stored as the evidence of the run.
+
+A line may now carry `placements`: one per item, each a position in millimetres and an optional rotation. Leaving them out is allowed and changes no existing hash.
+
+| Command | `lsh` form | What it does |
+|---|---|---|
+| `interface.define` | `lsh assembly interface <interface.json>` | Declares how two lines meet: side `a` has clearance holes, side `b` has the holes they continue into, and `holes` says how many pairs line up. An optional fastener names the screw line and the least thread engagement. It names lines by designator, so it holds across product revisions |
+| `assembly.check` | `lsh --assembly-worker <worker.json> --shop <tenant> assembly check <revision>` | Runs the checks below on one product revision and records each result. Exit code 3 when not all pass |
+| `assembly.show` | `lsh assembly show <revision>` | The latest check run of a revision |
+| `assembly.import_step` | `lsh --assembly-worker <worker.json> assembly import <product> <file.step>` | Makes a product revision from a STEP assembly: one line per distinct part, the quantity from the number of copies, and a placement for each copy. Parts are matched by geometry, so copies under different names are one line, and geometry already recorded is the same part again |
+
+| Check | Passes when | Uncertain when |
+|---|---|---|
+| `completeness` | Every part line is exact geometry and has a placement per item | A line is not placed, is not STEP geometry, or is a sub-assembly (sub-assemblies are not opened) |
+| `interference` | No two placed instances share more than 0.001 mm3, and every part is a valid solid | Nothing clashes among the placed items but some line was not checked |
+| `interface:<name>` | The number of hole pairs in line between the two sides equals what the interface declares. Two holes are in line when their axes are parallel and within 0.05 mm | A side is missing from the revision or is not placed |
+| `fastener:<name>` | For every pair: the clearance hole is within the listed range for the thread, the hole it enters is smaller than the thread, the engaged length is at least the declared minimum and no more than that hole's depth; and the screw line has enough screws | The hole pattern did not match; the screw has no `thread` or `length` attribute; the thread size has no listed clearance hole |
+| `mass` | Every line's mass is known: part volume times the density the shop price book declares for the revision's material, and each catalogue item's `mass` attribute | A part has no material or no declared density, a catalogue item has no mass, or a line is not a whole count |
+
+Three more requirement checks read the latest assembly run of the exact revision: `no_interference`, `interfaces_match` and `mass_at_most`. With no run recorded for that revision they are uncertain.
+
+A design submission may now state a material per output, so a rebuilt part can be weighed.
+
+What was run by hand on 2026-12-02, on one Mac, through `lsh` with both workers in the macOS sandbox and build123d 0.11.1: a base and a cover written as one build123d script, with four M5 screws.
+
+| Case | Result |
+|---|---|
+| Sound: cover resting on the base, M5 x 16 screws | All five checks passed. Mass 362.338 g, the hand answer for the two volumes at 2,700 kg/m3 plus four 2.5 g screws |
+| Planted clash: cover sunk 2 mm | `interference` failed: 11,809.934 mm3 shared, the hand answer for 2 mm of the plate less four holes |
+| Planted short screw: M5 x 12 | `fastener` failed: 2 mm engaged where 5 is needed |
+| Planted wrong pattern: base holes 2 mm closer | `interface` failed: 0 of 4 pairs in line. `fastener` was uncertain, not passed |
+| A STEP assembly of one base and three stacked covers | Imported as two lines, quantities 1 and 3, and passed `completeness` and `interference` |
+
+Limits of steps 1 to 6:
+
+- **Assembly checks not built:** declared clearances between named items, envelope, tolerance stack, motion through a joint's range, and tool access to fasteners. Press fits are not excepted, so an intended interference shows as a clash.
+- **One level only.** A sub-assembly line is reported as not opened; its parts are not placed or checked.
+- **Bought items have no geometry.** A screw is judged from its catalogue attributes and the holes; it is not placed, so it cannot clash and a head that does not seat is not caught.
+- **The clearance hole sizes** for M3 to M12 are in the code as a closest, normal and loosest diameter. They were entered from memory of the usual metric table and not checked against the standard's text. Other sizes are not judged.
+- **An interface is hole pairs in line.** It does not check that the two faces touch, the fit class, or a keep-out volume. Nobody confirms an interface yet.
+- **Mass uses the shop's price book for density**, so it needs `--shop`. A catalogue item's mass is whatever its attribute says.
+- **Parts are matched by exported bytes.** Two parts modelled separately to the same shape may export differently and import as two lines. A part rebuilt by a design submission and the same part read from a STEP assembly are not recognised as one.
+- **The real worker was tried on boxes with round holes.** Its hole finder reads cylindrical faces only: a tapered, counterbored or slotted hole is seen as its cylindrical parts or not at all.
 
 Limits of steps 1 to 5:
 
@@ -734,7 +780,8 @@ Limits of steps 1 to 4:
 
 | Proven | Not proven |
 |---|---|
-| Step 1, by tests: a product replays from the log and stays in its tenant; the same lines give the same hash; a refused command writes nothing; a product cannot contain itself; flattened totals match a hand calculation; where-used finds direct and nested uses | Steps 6 to 13, which are a proposal |
+| Step 1, by tests: a product replays from the log and stays in its tenant; the same lines give the same hash; a refused command writes nothing; a product cannot contain itself; flattened totals match a hand calculation; where-used finds direct and nested uses | Steps 7 to 13, which are a proposal |
+| Step 6, by tests: a sound assembly passes; a clash, a wrong hole pattern and a short screw each fail the right check and only that check; a known mass comes out; an unplaced line, an unlisted thread and a revision nobody checked are uncertain, not passed; a STEP assembly imports as one line per distinct part with the right quantities and placements; a worker whose facts do not cover every instance is not believed. By hand: the same cases with real geometry (above) | The real worker on anything but boxes with round holes. The clearance table against the standard. Checks on a real product |
 | Step 5, by tests: the same source and worker give the same files, and the same submission; a changed parameter gives a new candidate whose revision names the old one; an output sent with a submission that differs from the rebuild is refused; what is declared must be exactly what is produced; a prediction that misses is a finding; a worker whose output drifts is caught by a rebuild; a failing, slow or misdeclared worker is refused with its reason; on macOS the sandbox keeps a worker inside its work area | That any live model can write source this contract accepts. Repeatable bytes for real designs. The sandbox against a determined attacker: it was tried with one script, not audited |
 | Step 3b, by tests: a two-unit build takes one line in two deliveries from two lots and is in hand only at the second; the as-built view names the lot in each unit; a lookup from a lot finds the build and both units; an install cannot exceed what a lot delivered or what a unit takes; the drafted procedure follows the confirmed order with a tool per step | Use on a real build. Whether people keep installs up to date by hand |
 | Step 4, by tests: a requirement counts only when a named person confirms it; it is verified only by a result for the exact product revision; a new revision, an expired offer or a different answer to an assumption makes it stale; a test result needs a built unit of that revision and its stored data | That the three hub checks are the useful ones. The matrix on a real product |

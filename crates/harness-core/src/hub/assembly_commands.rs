@@ -1,0 +1,684 @@
+//! Assembly checks and STEP assembly import. A worker reports geometry
+//! facts; the hub decides from them and records the result.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde_json::json;
+
+use super::{Context, Hub, Plan};
+use crate::assembly::{
+    fastener_problem, hole_pairs, length_mm, mass_mg, thread_mm, AssemblyCheckContent,
+    AssemblyCommand, AssemblyEvent, AssemblyFacts, AssemblyWorker, CheckResult, Hole,
+    InterfaceContent, PlacedPart, Placement, OVERLAP_TOLERANCE_MM3,
+};
+use crate::canonical;
+use crate::error::{Error, Result};
+use crate::event::EventKind;
+use crate::ids::{Digest, PartId, ProductId, TenantId};
+use crate::product::{
+    Decimal, Designator, Item, Line, ProductEvent, ProductRevisionContent, Quantity, Route, Unit,
+    MAX_LINES,
+};
+use crate::result::ToolResult;
+use crate::revision::RevisionContent;
+use crate::state::TenantState;
+use crate::verification::Outcome;
+
+const STEP_MEDIA_TYPE: &str = "model/step";
+
+fn result(check: impl Into<String>, outcome: Outcome, finding: impl Into<String>) -> CheckResult {
+    CheckResult {
+        check: check.into(),
+        outcome,
+        finding: finding.into(),
+    }
+}
+
+fn list(names: &[String]) -> String {
+    names.join(", ")
+}
+
+/// A part id made from any name: lowercase letters, digits and dashes.
+fn part_id(name: &str, taken: &BTreeSet<PartId>) -> Result<PartId> {
+    let mut slug = String::new();
+    for c in name.chars() {
+        if c.is_ascii_alphanumeric() {
+            slug.push(c.to_ascii_lowercase());
+        } else if !slug.is_empty() && !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    let slug = slug.trim_end_matches('-');
+    let base = match slug.get(..slug.len().min(56)) {
+        Some(base) if !base.is_empty() => base.trim_end_matches('-').to_owned(),
+        _ => "part".to_owned(),
+    };
+    let mut candidate = PartId::parse(&base)?;
+    let mut number = 2;
+    while taken.contains(&candidate) {
+        candidate = PartId::parse(&format!("{base}-{number}"))?;
+        number += 1;
+    }
+    Ok(candidate)
+}
+
+impl Hub {
+    fn assembly_worker(&self) -> Result<&dyn AssemblyWorker> {
+        self.assembly.as_deref().ok_or_else(|| {
+            Error::invalid(
+                "hub",
+                "it has no assembly worker, so it cannot read exact geometry; configure one",
+            )
+        })
+    }
+
+    pub(super) fn plan_assembly(
+        &self,
+        context: &Context,
+        state: &TenantState,
+        shop: Option<(&TenantId, &TenantState)>,
+        command: AssemblyCommand,
+    ) -> Result<Plan> {
+        let event = |record| EventKind::Product {
+            record: ProductEvent::Assembly { record },
+        };
+        match command {
+            AssemblyCommand::DefineInterface { content } => {
+                let result = ToolResult::success(format!(
+                    "Defined interface {} of product {}: {} pair(s) of holes between {} and {}.",
+                    content.name, content.product, content.holes, content.a, content.b
+                ))
+                .next("Run assembly.check on a product revision to check both sides against it.");
+                Ok(Plan::new(result).event(event(AssemblyEvent::InterfaceDefined { content })))
+            }
+            AssemblyCommand::Show { revision } => {
+                if !state.products.revisions.contains_key(&revision) {
+                    return Err(Error::not_found("product revision", &revision));
+                }
+                let record = state.products.assembly.latest(&revision).ok_or_else(|| {
+                    Error::invalid(
+                        "assembly check",
+                        format!(
+                            "none is recorded for product revision {revision}; run assembly.check"
+                        ),
+                    )
+                })?;
+                Ok(Plan::new(
+                    ToolResult::success(format!(
+                        "The latest assembly check of product revision {revision} ran {} check(s).",
+                        record.content.checks.len()
+                    ))
+                    .meta("record", serde_json::to_value(record)?),
+                ))
+            }
+            AssemblyCommand::Check { revision } => {
+                let (content, facts) = self.check_assembly(context, state, shop, &revision)?;
+                let mut plan = Plan::new(ToolResult::success(""));
+                let stored =
+                    plan.add_artifact(state, facts, "application/json", "assembly-facts.json");
+                let content = AssemblyCheckContent {
+                    facts: stored.clone(),
+                    ..content
+                };
+                let passed = content
+                    .checks
+                    .iter()
+                    .all(|check| check.outcome == Outcome::Passed);
+                let mut result = ToolResult::success(format!(
+                    "Ran {} assembly check(s) on product revision {revision}: {}.",
+                    content.checks.len(),
+                    if passed {
+                        "all passed"
+                    } else {
+                        "not all passed"
+                    }
+                ))
+                .artifact(stored)
+                .meta("product_revision", revision.as_str())
+                .meta("passed", passed)
+                .meta("checks", json!(content.checks))
+                .meta(
+                    "mass_g",
+                    json!(content.mass_mg.map(|mg| mg as f64 / 1000.0)),
+                )
+                .meta("worker", json!(content.worker));
+                for check in content
+                    .checks
+                    .iter()
+                    .filter(|check| check.outcome != Outcome::Passed)
+                {
+                    result
+                        .findings
+                        .push(format!("{}: {}", check.check, check.finding));
+                }
+                plan.result = result;
+                Ok(plan.event(event(AssemblyEvent::Checked { content })))
+            }
+            AssemblyCommand::ImportStep { product, step } => {
+                self.plan_assembly_import(state, product, step.0)
+            }
+        }
+    }
+
+    /// Runs the worker and judges its facts. Returns the result with a
+    /// placeholder facts digest, and the facts as bytes to store.
+    fn check_assembly(
+        &self,
+        context: &Context,
+        state: &TenantState,
+        shop: Option<(&TenantId, &TenantState)>,
+        revision: &Digest,
+    ) -> Result<(AssemblyCheckContent, Vec<u8>)> {
+        let content = state
+            .products
+            .revisions
+            .get(revision)
+            .ok_or_else(|| Error::not_found("product revision", revision))?;
+        let worker = self.assembly_worker()?;
+        let lines = &content.lines;
+
+        let mut files: Vec<Vec<u8>> = Vec::new();
+        let mut part_of_line: BTreeMap<usize, usize> = BTreeMap::new();
+        let (mut unplaced, mut not_exact, mut nested) = (Vec::new(), Vec::new(), Vec::new());
+        for (index, line) in lines.iter().enumerate() {
+            match &line.item {
+                Item::PartRevision(part_revision) => {
+                    let geometry = state
+                        .revisions
+                        .get(part_revision)
+                        .and_then(|revision| revision.artifacts.get("geometry"))
+                        .filter(|digest| {
+                            state
+                                .artifacts
+                                .get(*digest)
+                                .is_some_and(|info| info.media_type.to_lowercase().contains("step"))
+                        });
+                    let Some(geometry) = geometry else {
+                        not_exact.push(line.designator.to_string());
+                        continue;
+                    };
+                    part_of_line.insert(index, files.len());
+                    files.push(self.artifacts.get(&context.tenant, geometry)?);
+                    if line.placements.is_empty() {
+                        unplaced.push(line.designator.to_string());
+                    }
+                }
+                Item::ProductRevision(_) => nested.push(line.designator.to_string()),
+                Item::Catalogue(_) | Item::External(_) => {}
+            }
+        }
+        let parts: Vec<PlacedPart<'_>> = part_of_line
+            .iter()
+            .map(|(line, part)| PlacedPart {
+                step: &files[*part],
+                placements: lines[*line]
+                    .placements
+                    .iter()
+                    .map(Placement::matrix)
+                    .collect(),
+            })
+            .collect();
+        let facts = worker.facts(&parts)?;
+        Self::check_facts_shape(&facts, &parts)?;
+
+        let line_of_part: BTreeMap<usize, usize> = part_of_line
+            .iter()
+            .map(|(line, part)| (*part, *line))
+            .collect();
+        let label = |instance: usize| -> String {
+            let found = &facts.instances[instance];
+            let line = line_of_part
+                .get(&found.part)
+                .map_or("?".to_owned(), |line| lines[*line].designator.to_string());
+            format!("{line}#{}", found.placement + 1)
+        };
+        let holes_of = |line: usize| -> Vec<&Hole> {
+            let part = part_of_line.get(&line);
+            facts
+                .instances
+                .iter()
+                .filter(|instance| Some(&instance.part) == part)
+                .flat_map(|instance| &instance.holes)
+                .collect()
+        };
+        let line_by =
+            |designator: &Designator| lines.iter().position(|line| &line.designator == designator);
+        let mut unchecked = Vec::new();
+        for (what, names) in [
+            ("not placed", &unplaced),
+            ("not exact geometry", &not_exact),
+            ("sub-assemblies, not opened", &nested),
+        ] {
+            if !names.is_empty() {
+                unchecked.push(format!("{} ({what})", list(names)));
+            }
+        }
+        let mut checks = Vec::new();
+
+        // Completeness: every part line sits somewhere, as exact geometry.
+        checks.push(if unchecked.is_empty() {
+            result(
+                "completeness",
+                Outcome::Passed,
+                format!(
+                    "All {} part line(s) are placed: {} instance(s).",
+                    parts.len(),
+                    facts.instances.len()
+                ),
+            )
+        } else {
+            result(
+                "completeness",
+                Outcome::Uncertain,
+                format!("Not checked: {}.", unchecked.join("; ")),
+            )
+        });
+
+        // Interference: no two placed items share volume.
+        let invalid: Vec<String> = facts
+            .parts
+            .iter()
+            .enumerate()
+            .filter(|(_, part)| !part.valid)
+            .filter_map(|(part, _)| {
+                line_of_part
+                    .get(&part)
+                    .map(|line| lines[*line].designator.to_string())
+            })
+            .collect();
+        let clashes: Vec<String> = facts
+            .overlaps
+            .iter()
+            .filter(|overlap| overlap.volume_mm3 > OVERLAP_TOLERANCE_MM3)
+            .map(|overlap| {
+                format!(
+                    "{} and {} share {:.3} mm3",
+                    label(overlap.a),
+                    label(overlap.b),
+                    overlap.volume_mm3
+                )
+            })
+            .collect();
+        checks.push(if !invalid.is_empty() {
+            result(
+                "interference",
+                Outcome::Failed,
+                format!("Not valid solids: {}.", list(&invalid)),
+            )
+        } else if !clashes.is_empty() {
+            result(
+                "interference",
+                Outcome::Failed,
+                format!("{}.", clashes.join("; ")),
+            )
+        } else if !unchecked.is_empty() {
+            result(
+                "interference",
+                Outcome::Uncertain,
+                format!(
+                    "No clash among the placed items, but not checked: {}.",
+                    unchecked.join("; ")
+                ),
+            )
+        } else {
+            result(
+                "interference",
+                Outcome::Passed,
+                "No two placed items share volume.",
+            )
+        });
+
+        // Interfaces, and the screwed joint on each.
+        for interface in state.products.assembly.interfaces_of(&content.product) {
+            let name = format!("interface:{}", interface.name);
+            let sides = (line_by(&interface.a), line_by(&interface.b));
+            let (Some(a), Some(b)) = sides else {
+                checks.push(result(
+                    name,
+                    Outcome::Uncertain,
+                    format!(
+                        "Line {} or {} is not in this product revision.",
+                        interface.a, interface.b
+                    ),
+                ));
+                continue;
+            };
+            let placed = |line: usize| {
+                part_of_line.contains_key(&line) && !lines[line].placements.is_empty()
+            };
+            if !placed(a) || !placed(b) {
+                checks.push(result(
+                    name,
+                    Outcome::Uncertain,
+                    format!(
+                        "Line {} or {} is not a placed part with exact geometry.",
+                        interface.a, interface.b
+                    ),
+                ));
+                continue;
+            }
+            let (holes_a, holes_b) = (holes_of(a), holes_of(b));
+            let pairs = hole_pairs(&holes_a, &holes_b);
+            let matched = pairs.len() == interface.holes as usize;
+            checks.push(result(
+                name,
+                if matched {
+                    Outcome::Passed
+                } else {
+                    Outcome::Failed
+                },
+                format!(
+                    "{} pair(s) of holes are in line between {} and {}; the interface declares {}.",
+                    pairs.len(),
+                    interface.a,
+                    interface.b,
+                    interface.holes
+                ),
+            ));
+            if interface.fastener.is_some() {
+                checks.push(Self::check_fastener(
+                    state, interface, lines, matched, &pairs,
+                ));
+            }
+        }
+
+        // Mass: part volume times declared density, and catalogue masses.
+        let book = match shop {
+            Some((tenant, shop_state)) => match &shop_state.price_book {
+                Some(digest) => Some((digest.clone(), self.price_book(tenant, digest)?)),
+                None => None,
+            },
+            None => None,
+        };
+        let mut total_mg: u128 = 0;
+        let mut unknown = Vec::new();
+        for (index, line) in lines.iter().enumerate() {
+            let count = (line.quantity.unit == Unit::Each)
+                .then(|| line.quantity.value.whole())
+                .flatten();
+            let each_mg: Option<u128> = match &line.item {
+                Item::PartRevision(part_revision) => part_of_line.get(&index).and_then(|part| {
+                    let material = state.revisions.get(part_revision)?.material.as_ref()?;
+                    let density = book.as_ref()?.1.materials.get(material)?.density_kg_m3;
+                    let mg = facts.parts[*part].volume_mm3 * density * 1e-3;
+                    (mg.is_finite() && mg >= 0.0).then_some(mg.round() as u128)
+                }),
+                Item::Catalogue(id) => state
+                    .products
+                    .sourcing
+                    .catalogue
+                    .get(id)
+                    .and_then(|record| mass_mg(&record.content.attributes)),
+                Item::ProductRevision(_) | Item::External(_) => None,
+            };
+            match (each_mg, count) {
+                (Some(each), Some(count)) => total_mg += each * u128::from(count),
+                _ => unknown.push(line.designator.to_string()),
+            }
+        }
+        let mass = unknown
+            .is_empty()
+            .then(|| u64::try_from(total_mg).ok())
+            .flatten();
+        checks.push(match mass {
+            Some(mg) => result("mass", Outcome::Passed, format!("The assembly weighs {:.3} g.", mg as f64 / 1000.0)),
+            None => result(
+                "mass",
+                Outcome::Uncertain,
+                format!(
+                    "No mass for line(s) {}: a part needs a material with a declared density in the shop price book, a catalogue item needs a mass attribute, and each needs a whole count.",
+                    list(&unknown)
+                ),
+            ),
+        });
+
+        let bytes = canonical::to_bytes(&facts)?;
+        Ok((
+            AssemblyCheckContent {
+                product_revision: revision.clone(),
+                worker: worker.id(),
+                facts: Digest::of(&bytes),
+                price_book: book.map(|(digest, _)| digest),
+                checks,
+                mass_mg: mass,
+            },
+            bytes,
+        ))
+    }
+
+    fn check_facts_shape(facts: &AssemblyFacts, parts: &[PlacedPart<'_>]) -> Result<()> {
+        let bad = |reason: &str| {
+            Error::invalid(
+                "assembly worker",
+                format!("its facts are malformed: {reason}"),
+            )
+        };
+        if facts.parts.len() != parts.len() {
+            return Err(bad("the number of parts differs from the request"));
+        }
+        let wanted: usize = parts.iter().map(|part| part.placements.len()).sum();
+        let mut seen = BTreeSet::new();
+        for instance in &facts.instances {
+            let known = parts
+                .get(instance.part)
+                .is_some_and(|part| instance.placement < part.placements.len());
+            if !known || !seen.insert((instance.part, instance.placement)) {
+                return Err(bad("an instance is unknown or reported twice"));
+            }
+            if instance
+                .holes
+                .iter()
+                .any(|hole| !(hole.diameter_mm > 0.0 && hole.length_mm >= 0.0))
+            {
+                return Err(bad("a hole has no size"));
+            }
+        }
+        if seen.len() != wanted {
+            return Err(bad("an instance is missing"));
+        }
+        if facts
+            .overlaps
+            .iter()
+            .any(|overlap| overlap.a >= facts.instances.len() || overlap.b >= facts.instances.len())
+        {
+            return Err(bad("an overlap names an unknown instance"));
+        }
+        Ok(())
+    }
+
+    fn check_fastener(
+        state: &TenantState,
+        interface: &InterfaceContent,
+        lines: &[Line],
+        matched: bool,
+        pairs: &[(&Hole, &Hole)],
+    ) -> CheckResult {
+        let name = format!("fastener:{}", interface.name);
+        let Some(fastener) = &interface.fastener else {
+            return result(
+                name,
+                Outcome::Uncertain,
+                "The interface declares no fastener.",
+            );
+        };
+        if !matched {
+            return result(
+                name,
+                Outcome::Uncertain,
+                "The hole pattern does not match, so the joint is not judged.",
+            );
+        }
+        let screw_line = lines.iter().find(|line| line.designator == fastener.screw);
+        let attributes = screw_line.and_then(|line| match &line.item {
+            Item::Catalogue(id) => state
+                .products
+                .sourcing
+                .catalogue
+                .get(id)
+                .map(|record| &record.content.attributes),
+            _ => None,
+        });
+        let (Some(line), Some(attributes)) = (screw_line, attributes) else {
+            return result(
+                name,
+                Outcome::Uncertain,
+                format!(
+                    "Line {} is not a catalogue item in this product revision.",
+                    fastener.screw
+                ),
+            );
+        };
+        let (Some(thread), Some(length)) = (thread_mm(attributes), length_mm(attributes, "length"))
+        else {
+            return result(
+                name,
+                Outcome::Uncertain,
+                format!("The screw on line {} needs a thread attribute such as M5 and a length attribute in mm.", fastener.screw),
+            );
+        };
+        let count = (line.quantity.unit == Unit::Each)
+            .then(|| line.quantity.value.whole())
+            .flatten()
+            .unwrap_or(0);
+        if count < pairs.len() as u64 {
+            return result(
+                name,
+                Outcome::Failed,
+                format!(
+                    "Line {} has {count} screw(s) for {} hole pair(s).",
+                    fastener.screw,
+                    pairs.len()
+                ),
+            );
+        }
+        let engagement = fastener.min_engagement_mm.micro() as f64 / 1_000_000.0;
+        match fastener_problem(pairs, thread, length, engagement) {
+            Err(reason) => result(name, Outcome::Uncertain, reason),
+            Ok(Some(problem)) => result(name, Outcome::Failed, format!("{problem}.")),
+            Ok(None) => result(
+                name,
+                Outcome::Passed,
+                format!("{} M{thread} x {length} screw(s) clear side {}, and engage side {} by at least {engagement} mm without bottoming out.", pairs.len(), interface.a, interface.b),
+            ),
+        }
+    }
+
+    fn plan_assembly_import(
+        &self,
+        state: &TenantState,
+        product: ProductId,
+        step: Vec<u8>,
+    ) -> Result<Plan> {
+        let record = state
+            .products
+            .products
+            .get(&product)
+            .ok_or_else(|| Error::not_found("product", &product))?;
+        let tree = self.assembly_worker()?.read_assembly(&step)?;
+        if tree.is_empty() || tree.len() > MAX_LINES {
+            return Err(Error::invalid(
+                "STEP assembly",
+                format!(
+                    "it has {} distinct part(s); 1 to {MAX_LINES} can be imported",
+                    tree.len()
+                ),
+            ));
+        }
+        let mut plan = Plan::new(ToolResult::success(""));
+        let source = plan.add_artifact(state, step, STEP_MEDIA_TYPE, "assembly.step");
+        let mut taken: BTreeSet<PartId> = state.parts.keys().cloned().collect();
+        let mut lines = Vec::new();
+        let mut summary = Vec::new();
+        for (index, part) in tree.into_iter().enumerate() {
+            if part.placements.is_empty() {
+                return Err(Error::invalid(
+                    "STEP assembly",
+                    format!("part {} has no instance", part.name),
+                ));
+            }
+            let geometry = plan.add_artifact(
+                state,
+                part.step,
+                STEP_MEDIA_TYPE,
+                &format!("{}.step", part.name),
+            );
+            // The same geometry already recorded is the same part, whatever it is called here.
+            let known = state
+                .revisions
+                .iter()
+                .find(|(_, content)| content.artifacts.get("geometry") == Some(&geometry));
+            let (revision, part_id, reused) = match known {
+                Some((revision, content)) => (revision.clone(), content.part.clone(), true),
+                None => {
+                    let id = part_id(&part.name, &taken)?;
+                    taken.insert(id.clone());
+                    let content = RevisionContent {
+                        part: id.clone(),
+                        parent: None,
+                        artifacts: BTreeMap::from([
+                            ("geometry".to_owned(), geometry.clone()),
+                            ("assembly_source".to_owned(), source.clone()),
+                        ]),
+                        material: None,
+                        quantity: None,
+                        units: BTreeMap::new(),
+                    };
+                    let revision = content.id()?;
+                    plan.kinds.push(EventKind::PartCreated {
+                        part: id.clone(),
+                        name: part.name.clone(),
+                    });
+                    plan.kinds.push(EventKind::RevisionCreated {
+                        revision: revision.clone(),
+                        content,
+                    });
+                    (revision, id, false)
+                }
+            };
+            let placements = part
+                .placements
+                .iter()
+                .map(|matrix| {
+                    Placement::from_matrix(matrix).ok_or_else(|| {
+                        Error::invalid(
+                            "STEP assembly",
+                            format!("part {} has a placement that is not a number", part.name),
+                        )
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let count = Decimal::from_whole(placements.len() as u64)
+                .ok_or_else(|| Error::invalid("STEP assembly", "a part has too many instances"))?;
+            let designator = Designator::parse(&format!("A{:03}", index + 1))?;
+            summary.push(json!({ "designator": designator, "part": part_id, "name": part.name, "quantity": placements.len(), "part_revision": revision, "reused": reused }));
+            lines.push(Line {
+                designator,
+                item: Item::PartRevision(revision),
+                quantity: Quantity {
+                    value: count,
+                    unit: Unit::Each,
+                },
+                route: Route::Make,
+                note: None,
+                placements,
+            });
+        }
+        let content = ProductRevisionContent {
+            product: product.clone(),
+            parent: record.revisions.last().cloned(),
+            lines,
+        };
+        let revision = content.id()?;
+        plan.result = ToolResult::success(format!(
+            "Imported a STEP assembly into product {product} as revision {revision}: {} line(s), one per distinct part.",
+            content.lines.len()
+        ))
+        .meta("product", product.as_str())
+        .meta("product_revision", revision.as_str())
+        .meta("lines", summary)
+        .next("Run assembly.check on the new product revision.");
+        Ok(plan.event(EventKind::Product {
+            record: ProductEvent::RevisionCreated { revision, content },
+        }))
+    }
+}

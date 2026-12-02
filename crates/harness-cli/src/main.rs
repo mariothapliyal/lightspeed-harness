@@ -1,7 +1,7 @@
 //! `lsh`: a command-line client for the harness hub. Prints each result as JSON.
 
-mod design_worker;
 mod run_ledger;
+mod worker;
 
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
@@ -10,6 +10,7 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 use harness_core::artifact::MAX_ARTIFACT_BYTES;
+use harness_core::assembly::AssemblyCommand;
 use harness_core::build::{BuildCommand, LineRef, Source as BuildSource};
 use harness_core::design::{
     DesignCommand, FileBytes, Parameter, Prediction, SourceInput, SubmitInput,
@@ -48,6 +49,9 @@ struct Cli {
     /// The design worker's declaration file, for rebuilding submitted design source.
     #[arg(long, env = "LSH_DESIGN_WORKER", global = true)]
     design_worker: Option<PathBuf>,
+    /// The assembly worker's declaration file, for reading exact geometry.
+    #[arg(long, env = "LSH_ASSEMBLY_WORKER", global = true)]
+    assembly_worker: Option<PathBuf>,
     /// Link a hub command to an open attempt as RUN/STEP/ATTEMPT.
     #[arg(long, global = true, value_name = "RUN/STEP/ATTEMPT")]
     link: Option<String>,
@@ -145,6 +149,9 @@ enum Action {
     /// Record what work assumes, and a person's answers.
     #[command(subcommand)]
     Assume(Assume),
+    /// Check how a product's items fit together, and import STEP assemblies.
+    #[command(subcommand)]
+    Assembly(Assembly),
     /// Hand in a design for the hub to rebuild and check.
     #[command(subcommand)]
     Design(Design),
@@ -485,6 +492,39 @@ enum Assume {
 }
 
 #[derive(Subcommand)]
+enum Assembly {
+    /// Define how two lines of a product meet, from a JSON file.
+    Interface { interface: PathBuf },
+    /// Run the assembly checks on a product revision.
+    Check { revision: String },
+    /// Show the latest assembly check of a product revision.
+    Show { revision: String },
+    /// Make a product revision from a STEP assembly: one line per distinct part.
+    Import { product: String, step: PathBuf },
+}
+
+fn assembly(action: Assembly) -> Result<Request, Error> {
+    let command = match action {
+        Assembly::Interface { interface } => AssemblyCommand::DefineInterface {
+            content: spec_file(&interface)?,
+        },
+        Assembly::Check { revision } => AssemblyCommand::Check {
+            revision: Digest::parse(&revision)?,
+        },
+        Assembly::Show { revision } => AssemblyCommand::Show {
+            revision: Digest::parse(&revision)?,
+        },
+        Assembly::Import { product, step } => AssemblyCommand::ImportStep {
+            product: ProductId::parse(&product)?,
+            step: FileBytes(read_bounded(&step, MAX_ARTIFACT_BYTES)?),
+        },
+    };
+    Ok(Request::Command(Box::new(Command::Product(
+        ProductCommand::Assembly(command),
+    ))))
+}
+
+#[derive(Subcommand)]
 enum Design {
     /// Submit a design from a JSON file: outputs, and optionally entry, parameters and predictions.
     Submit {
@@ -516,6 +556,9 @@ struct DesignSpec {
     parameters: BTreeMap<String, Parameter>,
     /// Each output name and the part it is a revision of.
     outputs: BTreeMap<String, String>,
+    /// The material of an output, by output name.
+    #[serde(default)]
+    materials: BTreeMap<String, String>,
     #[serde(default)]
     predictions: BTreeMap<String, Prediction>,
 }
@@ -606,6 +649,7 @@ fn design(action: Design) -> Result<Request, Error> {
                 source,
                 parameters: spec.parameters,
                 outputs,
+                materials: spec.materials,
                 predictions: spec.predictions,
                 claimed: claims,
             }))
@@ -1394,6 +1438,7 @@ fn request(action: Action, actor: &ActorId) -> Result<Request, Error> {
         Action::Product(action) => return product(action),
         Action::Build(action) => return build(action),
         Action::Design(action) => return design(action),
+        Action::Assembly(action) => return assembly(action),
         Action::Requirement(action) => return requirement(action),
         Action::Assume(action) => return assume(action),
         Action::Catalogue(action) => return catalogue(action),
@@ -1423,9 +1468,17 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
         None => hub,
     };
     let hub = match &cli.design_worker {
-        Some(declaration) => hub.with_design_worker(Box::new(
-            design_worker::ProcessDesignWorker::load(declaration)?,
-        )),
+        Some(declaration) => hub.with_design_worker(Box::new(worker::ProcessWorker::load(
+            "design worker",
+            declaration,
+        )?)),
+        None => hub,
+    };
+    let hub = match &cli.assembly_worker {
+        Some(declaration) => hub.with_assembly_worker(Box::new(worker::ProcessWorker::load(
+            "assembly worker",
+            declaration,
+        )?)),
         None => hub,
     };
     if let Action::ServeHttp {

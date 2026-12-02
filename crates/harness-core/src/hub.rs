@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::artifact::{ArtifactStore, FsArtifactStore};
+use crate::assembly::{AssemblyCommand, AssemblyWorker};
 use crate::build::BuildCommand;
 use crate::canonical;
 use crate::design::{DesignCommand, DesignWorker};
@@ -34,6 +35,7 @@ use crate::state::TenantState;
 use crate::units::LengthUnit;
 use crate::verification::VerificationCommand;
 
+mod assembly_commands;
 mod design_commands;
 mod shop_commands;
 
@@ -225,6 +227,10 @@ impl Command {
         Self::Product(ProductCommand::Design(DesignCommand::Submit(_))) => "design.submit",
         Self::Product(ProductCommand::Design(DesignCommand::Rebuild { .. })) => "design.rebuild",
         Self::Product(ProductCommand::Design(DesignCommand::Show { .. })) => "design.show",
+        Self::Product(ProductCommand::Assembly(AssemblyCommand::DefineInterface { .. })) => "interface.define",
+        Self::Product(ProductCommand::Assembly(AssemblyCommand::Check { .. })) => "assembly.check",
+        Self::Product(ProductCommand::Assembly(AssemblyCommand::Show { .. })) => "assembly.show",
+        Self::Product(ProductCommand::Assembly(AssemblyCommand::ImportStep { .. })) => "assembly.import_step",
         Self::Product(ProductCommand::Import { .. }) => "product.import",
         Self::Product(ProductCommand::Export { .. }) => "product.export",
         Self::Product(ProductCommand::Sourcing(SourcingCommand::AddCatalogueItem { .. })) => "catalogue.add",
@@ -266,6 +272,7 @@ impl Command {
                     | Self::GetCapabilities
                     | Self::Product(ProductCommand::Sourcing(SourcingCommand::RollUp { .. }))
                     | Self::Product(ProductCommand::Export { .. })
+                    | Self::Product(ProductCommand::Assembly(AssemblyCommand::Check { .. }))
                     | Self::Product(ProductCommand::Verify(_))
             )
     }
@@ -376,6 +383,7 @@ pub struct Hub {
     clock: Box<dyn Clock>,
     geometry: Option<Box<dyn GeometryWorker>>,
     design: Option<Box<dyn DesignWorker>>,
+    assembly: Option<Box<dyn AssemblyWorker>>,
     shop: Option<TenantId>,
     /// Each tenant's cached state behind its own lock, so a stalled tenant holds up no other.
     states: Mutex<HashMap<TenantId, Arc<Mutex<Option<TenantState>>>>>,
@@ -394,6 +402,7 @@ impl Hub {
             clock,
             geometry: None,
             design: None,
+            assembly: None,
             shop: None,
             states: Mutex::new(HashMap::new()),
         }
@@ -408,6 +417,12 @@ impl Hub {
     /// Gives the hub a design worker, which rebuilds submitted design source.
     pub fn with_design_worker(mut self, worker: Box<dyn DesignWorker>) -> Self {
         self.design = Some(worker);
+        self
+    }
+
+    /// Gives the hub an assembly worker, which reads exact geometry for assembly checks.
+    pub fn with_assembly_worker(mut self, worker: Box<dyn AssemblyWorker>) -> Self {
+        self.assembly = Some(worker);
         self
     }
 
@@ -901,6 +916,9 @@ impl Hub {
                 let command = match command {
                     ProductCommand::Design(design) => {
                         return self.plan_design(context, state, design);
+                    }
+                    ProductCommand::Assembly(assembly) => {
+                        return self.plan_assembly(context, state, shop, assembly);
                     }
                     other => other,
                 };

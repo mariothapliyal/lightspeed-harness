@@ -13,6 +13,7 @@
 //! - [`verification`]: product requirements, the verification matrix and assumptions.
 //! - [`lots`]: deliveries, lots, serial numbers and the order of assembly.
 //! - [`design`]: design submissions and the worker that rebuilds them.
+//! - [`assembly`]: placements, interfaces and assembly checks.
 //! - [`hub`]: the only way to change anything, through typed commands.
 //! - [`units`]: lengths that always carry their unit.
 //! - [`requirement`]: requirements and open questions, each with its source.
@@ -23,6 +24,7 @@
 //! Every record belongs to one tenant. Nothing is edited in place.
 
 pub mod artifact;
+pub mod assembly;
 pub mod build;
 pub mod canonical;
 pub mod design;

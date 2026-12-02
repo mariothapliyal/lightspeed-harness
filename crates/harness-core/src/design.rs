@@ -100,6 +100,8 @@ pub struct SubmitInput {
     pub parameters: BTreeMap<String, Parameter>,
     /// Each output the source produces, and the part it is a revision of.
     pub outputs: BTreeMap<String, PartId>,
+    /// The material of an output, where the design states one.
+    pub materials: BTreeMap<String, String>,
     pub predictions: BTreeMap<String, Prediction>,
     /// Digests of the agent's own outputs, if it sends any. They must equal the rebuild.
     pub claimed: BTreeMap<String, Digest>,

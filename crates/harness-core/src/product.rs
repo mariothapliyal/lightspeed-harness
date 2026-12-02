@@ -11,6 +11,7 @@ use std::fmt;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{json, Value};
 
+use crate::assembly::{AssemblyCommand, AssemblyEvent, AssemblyState, Placement};
 use crate::build::{BuildCommand, BuildEvent, BuildState};
 use crate::canonical;
 use crate::design::{DesignCommand, DesignEvent, DesignState};
@@ -241,6 +242,9 @@ pub struct Line {
     /// Free text. Data, never an instruction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Where each instance sits in the assembly. Left out when not placed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub placements: Vec<Placement>,
 }
 
 /// One exact state of a product.
@@ -293,6 +297,10 @@ pub enum ProductEvent {
     Design {
         record: DesignEvent,
     },
+    /// An interface or an assembly check.
+    Assembly {
+        record: AssemblyEvent,
+    },
 }
 
 impl ProductEvent {
@@ -312,6 +320,7 @@ impl ProductEvent {
             Self::Build { .. } => Vec::new(),
             Self::Verification { record } => record.artifact().into_iter().collect(),
             Self::Design { .. } => Vec::new(),
+            Self::Assembly { record } => record.artifact().into_iter().collect(),
         }
     }
 }
@@ -364,6 +373,8 @@ pub enum ProductCommand {
     Verify(VerificationCommand),
     /// A design submission command. The hub plans these with its design worker.
     Design(DesignCommand),
+    /// An interface or assembly check command. The hub plans these with its assembly worker.
+    Assembly(AssemblyCommand),
     /// Adds the rows of a parts list to a product.
     Import {
         product: ProductId,
@@ -411,6 +422,9 @@ pub struct ProductState {
     /// Design submissions and their rebuild checks.
     #[serde(default, skip_serializing_if = "DesignState::is_empty")]
     pub designs: DesignState,
+    /// Interfaces and assembly check runs.
+    #[serde(default, skip_serializing_if = "AssemblyState::is_empty")]
+    pub assembly: AssemblyState,
 }
 
 impl ProductState {
@@ -421,6 +435,7 @@ impl ProductState {
             && self.builds.is_empty()
             && self.verification.is_empty()
             && self.designs.is_empty()
+            && self.assembly.is_empty()
     }
 
     pub fn check_limits(record: &ProductEvent) -> Result<()> {
@@ -439,7 +454,8 @@ impl ProductState {
             ProductEvent::Sourcing { .. }
             | ProductEvent::Build { .. }
             | ProductEvent::Verification { .. }
-            | ProductEvent::Design { .. } => Ok(()),
+            | ProductEvent::Design { .. }
+            | ProductEvent::Assembly { .. } => Ok(()),
             ProductEvent::RevisionCreated { content, .. } => {
                 if content.lines.len() > MAX_LINES {
                     return Err(Error::invalid(
@@ -480,6 +496,9 @@ impl ProductState {
             ProductEvent::Design { record } => {
                 self.designs
                     .check(record, &tenant.revisions, &tenant.artifacts)
+            }
+            ProductEvent::Assembly { record } => {
+                self.assembly.check(record, self, &tenant.artifacts)
             }
         }
     }
@@ -568,6 +587,20 @@ impl ProductState {
                 format!("line {at} has an empty note; leave it out"),
             ));
         }
+        if !line.placements.is_empty() {
+            let count = (line.quantity.unit == Unit::Each)
+                .then(|| line.quantity.value.whole())
+                .flatten();
+            if count != Some(line.placements.len() as u64) {
+                return Err(Error::invalid(
+                    "placement",
+                    format!("line {at} has {} placement(s) for a quantity of {} {}; give one per item or none", line.placements.len(), line.quantity.value, line.quantity.unit.as_str()),
+                ));
+            }
+            for placement in &line.placements {
+                placement.validate()?;
+            }
+        }
         match &line.item {
             Item::PartRevision(revision) => {
                 if !tenant.revisions.contains_key(revision) {
@@ -635,6 +668,7 @@ impl ProductState {
                 self.verification.apply(record, actor, at_ms);
             }
             ProductEvent::Design { record } => self.designs.apply(record, actor, at_ms),
+            ProductEvent::Assembly { record } => self.assembly.apply(record, actor, at_ms),
             ProductEvent::Created { product, name } => {
                 self.products.insert(
                     product.clone(),
@@ -866,6 +900,7 @@ impl ProductState {
             ProductCommand::Import { .. }
             | ProductCommand::Export { .. }
             | ProductCommand::Design(_)
+            | ProductCommand::Assembly(_)
             | ProductCommand::Verify(_) => Err(Error::invalid(
                 "product command",
                 "import and export are planned separately",
