@@ -677,14 +677,6 @@ fn bad_sourcing_records_are_refused_and_write_nothing() {
     let cases = [
         (sourcing(hub, "mario", screw()), "already exists"),
         (
-            sourcing(
-                hub,
-                "mario",
-                json!({ "do": "add", "item": "bare", "content": { "name": "Bare", "class": "screw", "attributes": {} } }),
-            ),
-            "no attributes",
-        ),
-        (
             offer(&|s| s["item"] = json!({ "catalogue": "missing" })),
             "not found",
         ),

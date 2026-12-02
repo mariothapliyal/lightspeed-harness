@@ -1,0 +1,473 @@
+//! Import and export of a product's bill of materials: cad-to-bom's
+//! `bom.toml`, CSV and Markdown. An import reports what it refused and never
+//! fills a value in; an export reads back as the same lines.
+
+#![allow(clippy::unwrap_used, clippy::panic)]
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use harness_core::exchange::{parse, Format};
+use harness_core::hub::Clock;
+use harness_core::product::{Item, ProductCommand};
+use harness_core::sourcing::SourcingCommand;
+use harness_core::{
+    ActorId, CatalogueId, Command, Context, Digest, Hub, PartId, ProductId, Role, TenantId,
+    ToolResult,
+};
+use serde_json::{json, Value};
+
+struct FixedClock;
+
+impl Clock for FixedClock {
+    fn now_ms(&self) -> u64 {
+        1_796_000_000_000
+    }
+}
+
+fn hub(root: &Path) -> Hub {
+    Hub::with_clock(root, Box::new(FixedClock))
+}
+
+fn ctx(tenant: &str, actor: &str) -> Context {
+    Context {
+        tenant: TenantId::parse(tenant).unwrap(),
+        actor: ActorId::parse(actor).unwrap(),
+        role: Role::Staff,
+        run: None,
+    }
+}
+
+fn ok(result: ToolResult) -> ToolResult {
+    assert!(result.ok, "{result:#?}");
+    result
+}
+
+fn product(hub: &Hub, ctx: &Context, command: ProductCommand) -> ToolResult {
+    hub.execute(ctx, Command::Product(command))
+}
+
+fn create(hub: &Hub, ctx: &Context, id: &str) {
+    ok(product(
+        hub,
+        ctx,
+        ProductCommand::Create {
+            product: ProductId::parse(id).unwrap(),
+            name: format!("Product {id}"),
+        },
+    ));
+}
+
+fn import(hub: &Hub, ctx: &Context, id: &str, format: Format, text: &str) -> ToolResult {
+    product(
+        hub,
+        ctx,
+        ProductCommand::Import {
+            product: ProductId::parse(id).unwrap(),
+            doc: parse(format, text).unwrap(),
+        },
+    )
+}
+
+fn export(
+    hub: &Hub,
+    ctx: &Context,
+    revision: &Digest,
+    format: Format,
+    cost_at: Option<u32>,
+) -> ToolResult {
+    product(
+        hub,
+        ctx,
+        ProductCommand::Export {
+            revision: revision.clone(),
+            format,
+            cost_at,
+        },
+    )
+}
+
+fn revision_of(result: &ToolResult) -> Digest {
+    Digest::parse(result.metadata["product_revision"].as_str().unwrap()).unwrap()
+}
+
+fn text_of(result: ToolResult) -> String {
+    ok(result).metadata["text"].as_str().unwrap().to_owned()
+}
+
+const BOM_TOML: &str = r#"
+title = "Snow blower"
+currency = "CAD"
+
+[[parts]]
+section = "drive"
+name = "608-2RS bearing"
+qty = 2
+notes = "one each side"
+specs = { bore_mm = 8, od_mm = 22, seal = "2RS" }
+
+[[parts.links]]
+market = "amazon.ca"
+url = "https://example.com/bearing"
+price = 9.99
+
+[[parts]]
+section = "drive"
+name = "GT2 belt"
+qty = "1 m"
+
+[[parts]]
+name = "Zip ties"
+qty = "~60"
+
+[[printed]]
+paths = ["STL/*.stl"]
+material = "PETG"
+"#;
+
+/// What a product revision's lines say, without designators or hashes of the revision itself.
+fn lines(hub: &Hub, ctx: &Context, revision: &Digest) -> Vec<Value> {
+    let state = hub.state(&ctx.tenant).unwrap();
+    state.products.revisions[revision]
+        .lines
+        .iter()
+        .map(|line| json!({ "item": line.item, "quantity": line.quantity, "route": line.route, "note": line.note }))
+        .collect()
+}
+
+#[test]
+fn a_bom_toml_imports_what_it_can_and_reports_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let me = ctx("lightspeed", "mario");
+    create(&hub, &me, "blower");
+    let result = ok(import(&hub, &me, "blower", Format::BomToml, BOM_TOML));
+
+    assert_eq!(result.metadata["imported"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        result.metadata["catalogue_items_added"],
+        json!(["608-2rs-bearing", "gt2-belt"])
+    );
+    // Text is never turned into a number.
+    assert_eq!(result.metadata["refused"][0]["name"], "Zip ties");
+    assert!(result.metadata["refused"][0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("~60"));
+    // A link has no capture, so it is not an offer. A printed part is a file.
+    assert_eq!(
+        result.metadata["links_not_imported"][0]["url"],
+        "https://example.com/bearing"
+    );
+    assert_eq!(result.metadata["not_imported"].as_array().unwrap().len(), 1);
+    assert_eq!(result.findings.len(), 3);
+
+    let revision = revision_of(&result);
+    assert_eq!(
+        lines(&hub, &me, &revision),
+        vec![
+            json!({ "item": { "catalogue": "608-2rs-bearing" }, "quantity": { "value": "2", "unit": "each" }, "route": "buy", "note": "one each side" }),
+            json!({ "item": { "catalogue": "gt2-belt" }, "quantity": { "value": "1000", "unit": "mm" }, "route": "buy", "note": null }),
+        ]
+    );
+    let state = hub.state(&me.tenant).unwrap();
+    let bearing =
+        &state.products.sourcing.catalogue[&CatalogueId::parse("608-2rs-bearing").unwrap()].content;
+    assert_eq!(bearing.class, "drive");
+    assert_eq!(
+        serde_json::to_value(&bearing.attributes).unwrap(),
+        json!({ "bore": { "value": "8", "unit": "mm" }, "od": { "value": "22", "unit": "mm" }, "seal": { "text": "2RS" } })
+    );
+    assert!(state.products.sourcing.offers.is_empty());
+
+    // The same file again adds nothing, and says why.
+    let seq = state.seq;
+    let again = import(&hub, &me, "blower", Format::BomToml, BOM_TOML);
+    assert!(!again.ok);
+    assert!(
+        again.summary.contains("already line B001"),
+        "{}",
+        again.summary
+    );
+    assert_eq!(hub.state(&me.tenant).unwrap().seq, seq);
+
+    // An item with no attributes gives code nothing to compare: any offer for it waits for a person.
+    ok(product(
+        &hub,
+        &me,
+        ProductCommand::Sourcing(SourcingCommand::DeclarePolicy {
+            content: serde_json::from_value(json!({ "offer_validity_days": 30, "gst_basis_points": 1500, "approvers": ["priya"] })).unwrap(),
+        }),
+    ));
+    let offer = ok(product(
+        &hub,
+        &me,
+        ProductCommand::Sourcing(SourcingCommand::RecordOffer {
+            spec: serde_json::from_value(json!({
+                "item": { "catalogue": "gt2-belt" }, "supplier": "belt-co", "url": "https://example.com/belt",
+                "price": { "minor_units": 1150, "currency": "NZD", "gst": "included" },
+                "pack": { "value": 1000, "unit": "mm" }
+            }))
+            .unwrap(),
+            capture: b"<html>belt</html>".to_vec(),
+            capture_media_type: "text/html".into(),
+        }),
+    ));
+    assert_eq!(offer.metadata["standing"], "alternate_needs_approval");
+}
+
+#[test]
+fn an_export_reads_back_as_the_same_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let me = ctx("lightspeed", "mario");
+    // A made part beside the bought items.
+    let part = PartId::parse("bracket").unwrap();
+    ok(hub.execute(
+        &me,
+        Command::CreatePart {
+            part: part.clone(),
+            name: "Bracket, \"left\"".into(),
+        },
+    ));
+    let geometry = ok(hub.execute(
+        &me,
+        Command::AddArtifact {
+            bytes: b"step".to_vec(),
+            media_type: "model/step".into(),
+            name: None,
+        },
+    ))
+    .artifacts[0]
+        .clone();
+    let bracket = ok(hub.execute(
+        &me,
+        Command::CreateRevision {
+            part,
+            parent: None,
+            artifacts: BTreeMap::from([("geometry".to_owned(), geometry)]),
+            material: None,
+            quantity: None,
+            units: BTreeMap::new(),
+        },
+    ))
+    .metadata["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    create(&hub, &me, "blower");
+    let first = revision_of(&ok(import(&hub, &me, "blower", Format::BomToml, BOM_TOML)));
+    let with_part = format!("Designator,Kind,Reference,Name,Quantity,Unit,Route\nA1,part_revision,{bracket},Bracket,2,each,make\n");
+    let original = revision_of(&ok(import(&hub, &me, "blower", Format::Csv, &with_part)));
+    assert_eq!(
+        hub.state(&me.tenant).unwrap().products.revisions[&original].parent,
+        Some(first)
+    );
+    let wanted = lines(&hub, &me, &original);
+    assert_eq!(wanted.len(), 3);
+
+    // CSV and Markdown carry every line by kind and reference, into the same tenant.
+    for (format, name) in [
+        (Format::Csv, "from-csv"),
+        (Format::Markdown, "from-markdown"),
+    ] {
+        let text = text_of(export(&hub, &me, &original, format, None));
+        assert!(text.contains("Designator"));
+        assert!(text.contains(&bracket));
+        create(&hub, &me, name);
+        let back = ok(import(&hub, &me, name, format, &text));
+        assert!(
+            back.metadata["refused"].as_array().unwrap().is_empty(),
+            "{back:#?}"
+        );
+        assert_eq!(back.metadata["catalogue_items_added"], json!([]));
+        assert_eq!(lines(&hub, &me, &revision_of(&back)), wanted, "{format:?}");
+        let state = hub.state(&me.tenant).unwrap();
+        let designators: Vec<_> = state.products.revisions[&revision_of(&back)]
+            .lines
+            .iter()
+            .map(|l| l.designator.to_string())
+            .collect();
+        assert_eq!(designators, ["A1", "B001", "B002"]);
+    }
+
+    // bom.toml carries the bought items with their specifications, into a tenant that has none of them.
+    let toml = text_of(export(&hub, &me, &original, Format::BomToml, None));
+    assert!(toml.contains("# A1 part_revision"), "{toml}");
+    let them = ctx("other", "sam");
+    create(&hub, &them, "copy");
+    let copied = ok(import(&hub, &them, "copy", Format::BomToml, &toml));
+    assert!(
+        copied.metadata["refused"].as_array().unwrap().is_empty(),
+        "{copied:#?}"
+    );
+    let bought: Vec<_> = wanted
+        .iter()
+        .filter(|line| line["route"] == "buy")
+        .cloned()
+        .collect();
+    assert_eq!(lines(&hub, &them, &revision_of(&copied)), bought);
+    let ours = hub.state(&me.tenant).unwrap().products.sourcing.catalogue;
+    let theirs = hub.state(&them.tenant).unwrap().products.sourcing.catalogue;
+    assert_eq!(theirs, ours);
+}
+
+#[test]
+fn a_cost_export_shows_dollars_and_says_when_it_is_incomplete() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let me = ctx("lightspeed", "mario");
+    create(&hub, &me, "blower");
+    let revision = revision_of(&ok(import(
+        &hub,
+        &me,
+        "blower",
+        Format::Markdown,
+        "| Qty | Part | Notes |\n|---|---|---|\n| 4 | M5 screw | zinc |\n| 1 | Motor | |\n",
+    )));
+    ok(product(
+        &hub,
+        &me,
+        ProductCommand::Sourcing(SourcingCommand::DeclarePolicy {
+            content: serde_json::from_value(json!({ "offer_validity_days": 30, "gst_basis_points": 1500, "approvers": ["priya"] })).unwrap(),
+        }),
+    ));
+    let offer = ok(product(
+        &hub,
+        &me,
+        ProductCommand::Sourcing(SourcingCommand::RecordOffer {
+            spec: serde_json::from_value(json!({
+                "item": { "catalogue": "m5-screw" }, "supplier": "fastener-co", "url": "https://example.com/m5",
+                "price": { "minor_units": 1150, "currency": "NZD", "gst": "included" },
+                "pack": { "value": 50, "unit": "each" }
+            }))
+            .unwrap(),
+            capture: b"<html>50 for $11.50</html>".to_vec(),
+            capture_media_type: "text/html".into(),
+        }),
+    ));
+    let offer = Digest::parse(offer.metadata["offer"].as_str().unwrap()).unwrap();
+    ok(product(
+        &hub,
+        &ctx("lightspeed", "priya"),
+        ProductCommand::Sourcing(SourcingCommand::ApproveAlternate { offer }),
+    ));
+
+    let csv = text_of(export(&hub, &me, &revision, Format::Csv, Some(1)));
+    let rows: Vec<&str> = csv.lines().collect();
+    assert!(rows[0].starts_with(
+        "Name,Kind,Reference,Route,Need,Unit,Basis,To buy ex GST (NZD),To buy GST,To buy incl GST,"
+    ));
+    let screw = rows
+        .iter()
+        .find(|row| row.starts_with("M5 screw,"))
+        .unwrap();
+    // One pack: $10.00 + $1.50 GST = $11.50. Four of fifty used: $0.80 + $0.12 = $0.92.
+    assert!(
+        screw.contains(",offered,10.00,1.50,11.50,0.80,0.12,0.92,fastener-co,no,"),
+        "{screw}"
+    );
+    let motor = rows.iter().find(|row| row.starts_with("Motor,")).unwrap();
+    assert!(
+        motor.contains(",none,,,,,,,,no,no offer is recorded"),
+        "{motor}"
+    );
+    let total = rows.last().unwrap();
+    assert!(total.starts_with("Priced total (INCOMPLETE),"), "{total}");
+    assert!(
+        total.contains(",10.00,1.50,11.50,0.80,0.12,0.92,"),
+        "{total}"
+    );
+    assert!(
+        total.ends_with("\"1 unpriced, 0 estimated, 0 stale\""),
+        "{total}"
+    );
+
+    let markdown = text_of(export(&hub, &me, &revision, Format::Markdown, Some(1)));
+    assert!(markdown.starts_with("| Name | Kind |"));
+    assert!(markdown.contains("| Priced total (INCOMPLETE) |"));
+
+    let refused = export(&hub, &me, &revision, Format::BomToml, Some(1));
+    assert!(!refused.ok && refused.summary.contains("not a cost"));
+    assert!(!export(&hub, &me, &Digest::of(b"missing"), Format::Csv, None).ok);
+}
+
+#[test]
+fn rows_that_cannot_be_trusted_are_refused_one_by_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let me = ctx("lightspeed", "mario");
+    create(&hub, &me, "blower");
+    ok(import(
+        &hub,
+        &me,
+        "blower",
+        Format::Csv,
+        "Name,Qty,Class\nM5 screw,4,screw\n",
+    ));
+    let before = hub.state(&me.tenant).unwrap();
+
+    let unknown = Digest::of(b"never stored");
+    let csv = format!(
+        "Designator,Kind,Reference,Name,Quantity,Unit,Route,Class\n\
+         ,,,Washer,10,,,\n\
+         ,,,M5 screw,2,,,bolt\n\
+         ,part_revision,{unknown},Ghost,1,each,make,\n\
+         ,part_revision,not-a-hash,Ghost,1,each,make,\n\
+         ,widget,abc,Thing,1,each,,\n\
+         B001,,,Spring,1,each,,\n\
+         ,,,Tube,1.5,,,\n\
+         ,,,Cable,2,furlongs,,\n\
+         ,,,Nut,3,each,sideways,\n\
+         ,,,,5,each,,\n"
+    );
+    let result = ok(import(&hub, &me, "blower", Format::Csv, &csv));
+    assert_eq!(result.metadata["imported"].as_array().unwrap().len(), 1);
+    assert_eq!(result.metadata["catalogue_items_added"], json!(["washer"]));
+    let reasons: Vec<&str> = result.metadata["refused"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["reason"].as_str().unwrap())
+        .collect();
+    for (reason, needle) in reasons.iter().zip([
+        "different specification",
+        "was not found",
+        "not a hash",
+        "not known",
+        "already used",
+        "fraction of an item",
+        "not a number with a unit",
+        "not make, buy or buy_custom",
+        "no name",
+    ]) {
+        assert!(
+            reason.contains(needle),
+            "{reason:?} does not mention {needle:?}"
+        );
+    }
+    assert_eq!(reasons.len(), 9);
+    let after = hub.state(&me.tenant).unwrap();
+    assert_eq!(
+        after.products.sourcing.catalogue.len(),
+        before.products.sourcing.catalogue.len() + 1
+    );
+    assert_eq!(
+        after.seq,
+        before.seq + 2,
+        "one catalogue item and one product revision"
+    );
+
+    // A file with nothing usable writes nothing.
+    for text in ["Name,Qty\nZip ties,~60\n", "Name,Qty\n"] {
+        let refused = import(&hub, &me, "blower", Format::Csv, text);
+        assert!(
+            !refused.ok && refused.recovery_hint.is_some(),
+            "{refused:#?}"
+        );
+    }
+    assert!(!import(&hub, &me, "missing", Format::Csv, "Name,Qty\nNut,1\n").ok);
+    assert_eq!(hub.state(&me.tenant).unwrap(), after);
+    assert_eq!(hub.verify(&me.tenant).unwrap(), after);
+    let _ = Item::External(unknown);
+}

@@ -268,3 +268,60 @@ fn a_bought_item_is_catalogued_offered_and_costed_from_the_command_line() {
     let (code, _) = lsh.run(&["product", "cost", &revision]);
     assert_ne!(code, 0, "a cost needs at least one build quantity");
 }
+
+#[test]
+fn a_parts_list_is_imported_from_a_file_and_exported_to_one() {
+    let lsh = Lsh::new();
+    lsh.ok(&["product", "create", "blower", "Snow blower"]);
+    let list = lsh.root.path().join("BOM.md");
+    std::fs::write(
+        &list,
+        "| Qty | Part |\n|---|---|\n| 4 | M5 screw |\n| ~60 | Zip ties |\n| 1 m | GT2 belt |\n",
+    )
+    .unwrap();
+    // The format comes from the file name.
+    let imported = lsh.ok(&["product", "import", "blower", list.to_str().unwrap()]);
+    assert_eq!(
+        imported["metadata"]["imported"].as_array().unwrap().len(),
+        2
+    );
+    assert_eq!(imported["metadata"]["refused"][0]["name"], "Zip ties");
+    let revision = imported["metadata"]["product_revision"].as_str().unwrap();
+
+    let out = lsh.root.path().join("bom.toml");
+    let exported = lsh.ok(&[
+        "product",
+        "export",
+        revision,
+        "--format",
+        "bom-toml",
+        "--out",
+        out.to_str().unwrap(),
+    ]);
+    assert!(exported["metadata"].get("text").is_none());
+    assert_eq!(exported["metadata"]["written_to"], out.to_str().unwrap());
+    let written = std::fs::read_to_string(&out).unwrap();
+    assert!(
+        written.contains("name = \"M5 screw\"\nqty = 4\n"),
+        "{written}"
+    );
+    assert!(written.contains("qty = \"1000 mm\""), "{written}");
+
+    let inline = lsh.ok(&["product", "export", revision, "--format", "csv"]);
+    assert!(inline["metadata"]["text"]
+        .as_str()
+        .unwrap()
+        .starts_with("Designator,Kind,"));
+
+    let (code, _) = lsh.run(&[
+        "product",
+        "import",
+        "blower",
+        list.to_str().unwrap(),
+        "--format",
+        "xlsx",
+    ]);
+    assert_eq!(code, 1);
+    let (code, _) = lsh.run(&["product", "import", "blower", list.to_str().unwrap()]);
+    assert_eq!(code, 1, "the same list again adds nothing");
+}

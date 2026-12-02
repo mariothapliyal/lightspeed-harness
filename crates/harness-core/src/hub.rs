@@ -195,6 +195,8 @@ impl Command {
         Self::Product(ProductCommand::Update { .. }) => "product.update",
         Self::Product(ProductCommand::Bom { .. }) => "product.bom",
         Self::Product(ProductCommand::WhereUsed { .. }) => "product.where_used",
+        Self::Product(ProductCommand::Import { .. }) => "product.import",
+        Self::Product(ProductCommand::Export { .. }) => "product.export",
         Self::Product(ProductCommand::Sourcing(SourcingCommand::AddCatalogueItem { .. })) => "catalogue.add",
         Self::Product(ProductCommand::Sourcing(SourcingCommand::Prefer { .. })) => "catalogue.prefer",
         Self::Product(ProductCommand::Sourcing(SourcingCommand::DeclarePolicy { .. })) => "sourcing.declare_policy",
@@ -233,6 +235,7 @@ impl Command {
                     | Self::CompareQuotes { .. }
                     | Self::GetCapabilities
                     | Self::Product(ProductCommand::Sourcing(SourcingCommand::RollUp { .. }))
+                    | Self::Product(ProductCommand::Export { .. })
             )
     }
 }
@@ -861,6 +864,7 @@ impl Hub {
                 if matches!(
                     command,
                     ProductCommand::Sourcing(SourcingCommand::RollUp { .. })
+                        | ProductCommand::Export { .. }
                 ) {
                     for (digest, quote) in &state.quotes {
                         if shop_commands::quote_status(state, shop, quote, now_ms)? == "valid" {
@@ -881,10 +885,10 @@ impl Hub {
                 if let Some((bytes, media_type)) = capture {
                     plan.add_artifact(state, bytes, &media_type, "listing-capture");
                 }
-                match record {
-                    Some(record) => plan.event(EventKind::Product { record }),
-                    None => plan,
+                for record in record {
+                    plan = plan.event(EventKind::Product { record });
                 }
+                plan
             }
             Command::DeclareMachineProfile { content } => {
                 self.plan_declare_profile(context, state, content)?

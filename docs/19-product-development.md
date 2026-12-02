@@ -1,6 +1,6 @@
 ---
 title: "Harness: product development"
-status: Steps 1 and 2 built except import and export; the rest proposed
+status: Steps 1 and 2 built; the rest proposed
 last_updated_utc: "2026-12-02"
 ---
 
@@ -10,7 +10,7 @@ Product development is where agents and people take a whole product from an idea
 
 It is a module of this repository, not a separate product. It uses the same hub, event log, artifact store, tenant boundary and result shape as everything else.
 
-**Status: build steps 1 and 2 are built and tested, except import and export. Everything else on this page is proposed.** [Built so far](#built-so-far) says exactly what exists. The page was written on 2026-12-02 from reading the documents and code at commit `a3e8ea5`. No design decision here is final until Mario approves it. Each [decision below](#decisions-for-mario) has a default that holds until Mario says otherwise.
+**Status: build steps 1 and 2 are built and tested. Everything else on this page is proposed.** [Built so far](#built-so-far) says exactly what exists. The page was written on 2026-12-02 from reading the documents and code at commit `a3e8ea5`. No design decision here is final until Mario approves it. Each [decision below](#decisions-for-mario) has a default that holds until Mario says otherwise.
 
 Mario's instructions of 2026-12-02, which this page is designed around:
 
@@ -546,7 +546,7 @@ Ordered by dependency. Each step ends with a proof, not a date. Steps 1 to 4 nee
 | Step | Build | Depends on | Exit proof |
 |---|---|---|---|
 | 1 (built) | Products, product revisions, lines, nesting, where-used, engineering BOM | Phase 0 | A product of imported parts replays from the log. A new part revision shows the product as out of date, and `product.update` records a new product revision. Where-used finds every product that uses a part |
-| 2 (built, except import and export) | Catalogue items, offers with captures, attribute comparison, alternates, costed and sourcing BOM, import and export | Step 1, phase 2 quotes | A roll-up matches a hand calculation, ex GST and incl GST. A line with no price makes the total incomplete. An expired offer is flagged. An agent's attempt to approve an alternate is refused |
+| 2 (built) | Catalogue items, offers with captures, attribute comparison, alternates, costed and sourcing BOM, import and export | Step 1, phase 2 quotes | A roll-up matches a hand calculation, ex GST and incl GST. A line with no price makes the total incomplete. An expired offer is flagged. An agent's attempt to approve an alternate is refused |
 | 3 | Builds, line status, as-built BOM, assembly procedure through the run ledger | Step 2, run ledger | One unit is built on paper from fixtures: every line has a recorded source, a substitution appears as a deviation, and the hub computes the difference from the engineering BOM |
 | 4 | Product requirements, verification matrix, assumptions and batched questions | Step 1 | A requirement shows verified only with evidence for the exact hashes, and goes stale on a change. A different answer to an assumption marks its dependents stale |
 | 5 | Design submissions: sandboxed rebuild, parameters, predictions, source kinds. First product tasks in the suite | Roadmap phase 3 worker | The same source and versions give the same digests. A submission whose outputs differ from the rebuild is refused. A stand-in agent takes a brief to a checked candidate |
@@ -587,6 +587,21 @@ Step 2 is in `crates/harness-core/src/sourcing.rs`, with its proof in `crates/ha
 | `cost.estimate` | `lsh product estimate <estimate.json>` | Records a provisional cost for an item, with its reasoning |
 | `cost.roll_up` | `lsh product cost <revision> --quantity <n> ...` | Costs the flattened product at each build quantity |
 
+| `product.import` | `lsh product import <id> <file> [--format bom-toml\|csv\|markdown]` | Adds a file's rows to the product's latest revision as one new revision, and adds the catalogue items that do not exist yet. The reply lists every row it refused, with the reason |
+| `product.export` | `lsh product export <revision> --format csv\|markdown\|bom-toml [--cost-quantity <n>] [--out <file>]` | Writes the bill of materials, or the cost at one build quantity in dollars, as text |
+
+Import and export are in `crates/harness-core/src/exchange.rs`, with their proof in `crates/harness-core/tests/exchange.rs`. Rules:
+
+- **A quantity is a count or a number with a known unit.** A bare whole number counts items. `1 m`, `2.5 kg` and the like are converted exactly to `mm`, `g` or `ml`. Text such as `~60` or `4 + 2` refuses that row; the other rows still import.
+- **A supplier link in a file is not an offer**, because it has no capture of the listing. Links are listed in the reply so each can be recorded with `offer.record`.
+- **Printed parts in a `bom.toml` are not imported.** They are files; each is added as a part revision.
+- **A `bom.toml` spec key with a unit suffix** (`bore_mm = 8`) becomes a number with that unit. Any other value is kept as the words written, so no unit is invented.
+- **A catalogue item may have no attributes**, as most rows of a plain table do. Code then has nothing to compare, so every offer for it is an alternate that waits for a named approver.
+- **An existing catalogue item with a different specification refuses the row.** Nothing is overwritten.
+- **Designators** come from the file when it has them; otherwise new lines are numbered `B001`, `B002` and so on.
+- **CSV and Markdown exports carry every line by kind and reference**, and read back as the same lines. A `bom.toml` export carries the bought items with their specifications and current usable offers as links; other lines are written as comments, because the format has no place for them.
+- The `bom.toml` reader and writer follow the schema as read from cad-to-bom's documentation through a summarising fetch. They were tested against each other, not against cad-to-bom itself.
+
 How a line is costed:
 
 | Route | Basis | Rule |
@@ -601,7 +616,6 @@ Each build quantity reports every line, a subtotal per basis, the priced total t
 Limits of steps 1 and 2:
 
 - **The hub cannot yet tell a person from an agent.** It enforces two things: the approver is named in the sourcing policy, and the approver did not record the offer. Whoever can declare the policy can name an approver, so this is only as strong as who holds staff access. Real identity belongs to the gateway and is not built ([security](12-security-tenancy-observability.md)).
-- **Import and export are not built:** no `bom.toml`, CSV or Markdown yet.
 - A cost is computed on request and bound to hashes in its reply. It is not yet stored as evidence.
 - Only the mills have a process profile, so only machined parts can be `quoted`.
 - Freight and duty are not costed. GST is added to an offer priced without it at the declared rate.
@@ -617,8 +631,9 @@ Limits of steps 1 and 2:
 
 | Proven | Not proven |
 |---|---|
-| Step 1, by tests: a product replays from the log and stays in its tenant; the same lines give the same hash; a refused command writes nothing; a product cannot contain itself; flattened totals match a hand calculation; where-used finds direct and nested uses | Steps 3 to 13, and import and export, which are a proposal |
+| Step 1, by tests: a product replays from the log and stays in its tenant; the same lines give the same hash; a refused command writes nothing; a product cannot contain itself; flattened totals match a hand calculation; where-used finds direct and nested uses | Steps 3 to 13, which are a proposal |
 | Step 2, by tests: a roll-up matches a hand calculation ex GST and incl GST, with pack rounding and a foreign-currency offer; a line with no price or only an estimate makes the total incomplete; an offer past its validity period is flagged; an alternate prices nothing until an approver who did not record it accepts it; a made line uses only a valid quote for the exact quantity | Costs against what was actually paid. The approver rule against a real identity system |
+| Import and export, by tests: a `bom.toml`, a CSV and a Markdown table import what they can and report each refused row; an export reads back as the same lines; a cost export shows dollars and says when it is incomplete | That a `bom.toml` written here opens in cad-to-bom, or that every file cad-to-bom writes reads here |
 | The records it reuses are built and tested: parts, revisions, artifacts, requirements, evidence, quotes, experiments, practices, procedures and runs | That those records carry product work without change |
 | | That any current model can do the design work this page plans for |
 | | That assembly checks on vendor models predict what real bought parts do |

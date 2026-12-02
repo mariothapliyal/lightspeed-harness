@@ -10,7 +10,7 @@ Want to run the harness? Start with [Getting started](getting-started.md).
 
 These documents plan the engineering-agent harness for Lightspeed OS: the software that lets AI agents design, check, quote, plan and release machined parts, and develop whole products, for our own R&D and for customers' agents.
 
-**Status: phases 0–2, multi-axis engine steps 1–3, the R&D harness records and product development steps 1–2 (without import and export) are built.** No design decision here is final until Mario approves it.
+**Status: phases 0–2, multi-axis engine steps 1–3, the R&D harness records and product development steps 1–2 are built.** No design decision here is final until Mario approves it.
 
 ## What a harness is
 
