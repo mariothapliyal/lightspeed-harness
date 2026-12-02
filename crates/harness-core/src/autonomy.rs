@@ -1231,6 +1231,15 @@ impl ProductState {
             } => self
                 .sourcing
                 .require_approver(actor, "approve an alternate"),
+            // The first policy bootstraps the approvers and is open to any
+            // staff actor. After that only a named person in the current
+            // policy may change it, so an agent cannot name itself. The new
+            // policy names at least one approver: `SourcingPolicy::validate`.
+            ProductEvent::Sourcing {
+                record: SourcingEvent::PolicyDeclared { .. },
+            } if self.sourcing.policy.is_some() => self
+                .sourcing
+                .require_approver(actor, "change the sourcing policy"),
             _ if self.named(actor) => Ok(()),
             ProductEvent::Sourcing {
                 record: SourcingEvent::OfferRejected { offer, .. },

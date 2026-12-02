@@ -1717,3 +1717,60 @@ fn a_forged_level_above_the_ceiling_fails_replay() {
     .unwrap_err();
     assert!(error.to_string().contains("autonomy ceiling"), "{error}");
 }
+
+fn declare_policy(hub: &Hub, who: &str, approvers: &[&str]) -> ToolResult {
+    product(
+        hub,
+        who,
+        ProductCommand::Sourcing(SourcingCommand::DeclarePolicy {
+            content: serde_json::from_value(
+                json!({ "offer_validity_days": 30, "gst_basis_points": 1500, "approvers": approvers }),
+            )
+            .unwrap(),
+        }),
+    )
+}
+
+#[test]
+fn only_a_current_approver_changes_the_sourcing_policy() {
+    let w = world();
+    let hub = &w.hub;
+    // The first declaration is open to any staff actor: it names the approvers.
+    ok(declare_policy(hub, "agent-1", &["mario"]));
+    // After that an agent cannot name itself.
+    let before = seq(hub);
+    refused_writes_nothing(
+        hub,
+        &declare_policy(hub, "agent-1", &["mario", "agent-1"]),
+        "change the sourcing policy",
+        before,
+    );
+    // A current approver can, and the new approvers take over.
+    ok(declare_policy(hub, "mario", &["priya"]));
+    refused(
+        &declare_policy(hub, "mario", &["mario"]),
+        "change the sourcing policy",
+    );
+    ok(declare_policy(hub, "priya", &["priya", "mario"]));
+    // A policy that names nobody is refused.
+    refused(&declare_policy(hub, "priya", &[]), "approvers");
+    hub.verify(&actor("mario").tenant).unwrap();
+
+    // A forged redeclaration by a non-approver fails replay.
+    let error = forge(
+        &w,
+        "agent-1",
+        ProductEvent::Sourcing {
+            record: serde_json::from_value(json!({
+                "sourcing": "policy_declared",
+                "content": { "offer_validity_days": 30, "gst_basis_points": 1500, "approvers": ["agent-1"] }
+            }))
+            .unwrap(),
+        },
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("change the sourcing policy"),
+        "{error}"
+    );
+}
