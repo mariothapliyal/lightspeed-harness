@@ -1,7 +1,7 @@
 ---
 title: "Harness: open questions"
 status: Current
-last_updated_utc: "2026-11-27"
+last_updated_utc: "2026-12-02"
 ---
 
 # Open questions
@@ -18,6 +18,7 @@ Items that need Mario's decision, outside advice or more evidence. Nothing here 
 | The harness runs first, the job is costed from its output, then everything is scheduled. | [Roadmap](13-roadmap.md) |
 | It is proprietary for now. Open sourcing will be considered later. | This page |
 | Rust for the hub, gates and machining engine; Python for the agent side. | [Architecture](02-architecture.md) |
+| The harness is also an internal tool for developing Lightspeed's own products, with text-to-CAD. It is designed for models far better at text-to-CAD than today's, and it covers every stage of product R&D (2026-12-02). | [Product development](19-product-development.md) |
 
 ## For Mario
 
@@ -29,6 +30,7 @@ Items that need Mario's decision, outside advice or more evidence. Nothing here 
 | 3a | Who may promote or retire an [R&D practice](16-rnd-harness.md): any actor, or only a person other than the one who ran the trials? | Today any actor may; there is no permission check yet |
 | 3b | May a practice proven only by simulated trials be used by planners, or must it be measured first? | Today it may be promoted and stays labelled simulated |
 | 3c | Is the R&D verdict rule acceptable: at least 3 trials per arm, the declared improvement, and a difference above two standard errors? | Sets how easily a new strategy, tool, material or setting is accepted |
+| 3e | The twelve [product development decisions](19-product-development.md#decisions-for-mario): scope, customer access, first product, processes, suppliers, listing captures, who approves, top autonomy level, ordering, retention, electronics, build order | Each has a default; none is built until the spec is approved |
 | 3d | The six [run ledger decisions](17-run-ledger.md#decisions-for-mario): first workflow, ad-hoc runs, logging refusals, who approves, retention, closing incomplete runs | Each has a default; none is built until the spec is approved |
 
 ## Needs evidence
@@ -43,6 +45,7 @@ Items that need Mario's decision, outside advice or more evidence. Nothing here 
 | 8 | How stable feature references are across edits in OCCT | A fixture set of edits |
 | 9 | Which models are good enough for each slot | The agent task suite |
 | 10 | Real cost per verified part | Measure once phase 3 runs |
+| 10a | How well current models design a whole product: single parts, assemblies, mechanisms | The [product task suite](19-product-development.md#evaluation), run on two models |
 | 11 | The fifth article shown in the archive screenshots (@ByteMohit) | Not confirmed. AgentForge's README links a write-up that may be it; that page was not opened. |
 | 12 | Full contents of the Rownd5X data sheet in the archive | The PDF text extraction tool was not available here |
 
@@ -55,6 +58,8 @@ Items that need Mario's decision, outside advice or more evidence. Nothing here 
 | 15 | Customer data terms: ownership, deletion, training opt-in | Lawyer |
 | 16 | Export or defence rules for certain parts | Lawyer |
 | 17 | Liability when an agent-suggested design change causes a part to fail in use | Lawyer and insurer |
+| 18 | Product safety, electrical safety and standards duties for products of our own that are sold | Lawyer and a compliance professional |
+| 19 | Whether a capture of a supplier's listing may be stored as private evidence of a price | Lawyer |
 
 ## Limits of this research
 

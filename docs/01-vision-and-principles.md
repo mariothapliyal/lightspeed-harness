@@ -1,7 +1,7 @@
 ---
 title: "Harness: vision and principles"
 status: Current
-last_updated_utc: "2026-11-27"
+last_updated_utc: "2026-12-02"
 ---
 
 # Vision and principles
@@ -10,7 +10,7 @@ last_updated_utc: "2026-11-27"
 
 One harness that takes a part from intent to an inspected, delivered component, used by three kinds of caller on equal terms:
 
-1. Lightspeed's own engineers and their agents, for in-house component R&D.
+1. Lightspeed's own engineers and their agents, for in-house R&D. This has two sides: developing whole products of our own, from a written idea through text-to-CAD design, sourcing and cost to a built and tested unit ([product development](19-product-development.md), proposed), and running machining experiments ([R&D harness](16-rnd-harness.md)).
 2. Customers' agents, for ordering and optimising CNC parts. The harness is customer-agnostic: the same contracts serve anyone from a hobbyist to an industry professional.
 3. Lightspeed OS itself. The harness runs first; job costing works from its output, and scheduling follows.
 
@@ -44,7 +44,7 @@ Each principle names the evidence it came from.
 ## What the harness is not
 
 - Not a chat window on top of a CAD program.
-- Not a text-to-3D generator. Generated meshes are concept input only.
+- Not a mesh generator. Generated meshes are concept input only. Text-to-CAD in the harness means an agent producing exact, rebuildable geometry that the harness's own workers rebuild and check.
 - Not a machine controller. It hands verified programs to a controller through an adapter and a gate.
 - Not a replacement for an engineer's sign-off on release, until evidence says a class of job can be released without one.
 

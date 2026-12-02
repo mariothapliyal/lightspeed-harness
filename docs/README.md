@@ -1,14 +1,14 @@
 ---
 title: "Lightspeed engineering harness"
 status: Current
-last_updated_utc: "2026-11-30"
+last_updated_utc: "2026-12-02"
 ---
 
 # Design documentation
 
 Want to run the harness? Start with [Getting started](getting-started.md).
 
-These documents plan the engineering-agent harness for Lightspeed OS: the software that lets AI agents design, check, quote, plan and release machined parts, for our own R&D and for customers' agents.
+These documents plan the engineering-agent harness for Lightspeed OS: the software that lets AI agents design, check, quote, plan and release machined parts, and develop whole products, for our own R&D and for customers' agents.
 
 **Status: phases 0–2, multi-axis engine steps 1–3 and the R&D harness records are built.** No design decision here is final until Mario approves it.
 
@@ -38,6 +38,7 @@ A model on its own only produces text. A harness is everything around it that tu
 | 16 | [R&D harness](16-rnd-harness.md) | How are machining experiments run, judged and turned into practices? |
 | 17 | [Run ledger (proposed)](17-run-ledger.md) | How is what a run actually did recorded beside what it planned to do? |
 | 18 | [FieldCraft analysis](18-fieldcraft.md) | How does part and fixture analysis feed R&D, DFM, workholding and planning? |
+| 19 | [Product development (proposed)](19-product-development.md) | How does a whole product go from an idea, through text-to-CAD, sourcing and cost, to a built and tested unit? |
 
 ## Research behind the design
 

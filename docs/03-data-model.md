@@ -1,7 +1,7 @@
 ---
 title: "Harness: data model"
 status: Current
-last_updated_utc: "2026-11-27"
+last_updated_utc: "2026-12-02"
 ---
 
 # Data model
@@ -28,6 +28,8 @@ The data model is the product. Models and machines will change; the record of wh
 | **Event** | Anything that happened. | Append-only. |
 
 The Quoting-engine already has `Claim` and `PartRecord` with source and conflict handling. These records extend that idea from quoting to the whole job.
+
+Every record above is about one part. Records for a product made of several items (product revision, line, catalogue item, offer, interface, build) are proposed in [product development](19-product-development.md#records).
 
 ## The chain
 
