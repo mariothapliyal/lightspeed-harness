@@ -418,3 +418,71 @@ fn a_build_is_tracked_from_the_command_line() {
     );
     assert_eq!(built["metadata"]["lines"][0]["need"]["value"], "2");
 }
+
+#[test]
+fn a_product_requirement_is_checked_and_an_assumption_answered_from_the_command_line() {
+    let lsh = Lsh::new();
+    let write = |name: &str, value: Value| {
+        let path = lsh.root.path().join(name);
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        path.to_str().unwrap().to_owned()
+    };
+    let policy = write(
+        "policy.json",
+        serde_json::json!({ "offer_validity_days": 30, "gst_basis_points": 1500, "approvers": ["mario"] }),
+    );
+    lsh.ok(&["offer", "policy", &policy]);
+    lsh.ok(&["product", "create", "stand", "Stand"]);
+    let list = lsh.root.path().join("bom.csv");
+    std::fs::write(&list, "Name,Qty\nM5 screw,4\n").unwrap();
+    let revision = lsh.ok(&["product", "import", "stand", list.to_str().unwrap()])["metadata"]
+        ["product_revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let requirement = write(
+        "requirement.json",
+        serde_json::json!({
+            "product": "stand", "statement": "At most three different items.", "source": "Brief",
+            "method": "analysis", "check": { "check": "distinct_items_at_most", "count": 3 }
+        }),
+    );
+    let id = lsh.ok(&["requirement", "add", &requirement])["metadata"]["requirement"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    lsh.ok(&["requirement", "confirm", &id]);
+    lsh.ok(&["requirement", "check", &revision]);
+    let matrix = lsh.ok(&["requirement", "matrix", &revision]);
+    assert_eq!(matrix["metadata"]["all_verified"], true);
+
+    let assumption = write(
+        "assumption.json",
+        serde_json::json!({ "product": "stand", "question": "Indoor use only?", "assumed": "Yes." }),
+    );
+    let assumed = lsh.ok(&["assume", "record", &assumption, "--revision", &revision])["metadata"]
+        ["assumption"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        lsh.ok(&["assume", "list", "stand", "--open"])["metadata"]["assumptions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let (code, _) = lsh.run(&["assume", "answer", &assumed]);
+    assert_ne!(code, 0, "an answer is --confirm or --answer");
+    lsh.ok(&[
+        "assume",
+        "answer",
+        &assumed,
+        "--answer",
+        "No, it goes outside.",
+    ]);
+    let stale = lsh.ok(&["requirement", "matrix", &revision]);
+    assert_eq!(stale["metadata"]["all_verified"], false);
+    assert_eq!(stale["metadata"]["requirements"][0]["state"], "stale");
+}

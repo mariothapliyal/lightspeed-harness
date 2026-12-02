@@ -1,6 +1,6 @@
 ---
 title: "Harness: product development"
-status: Steps 1 to 3 built; the rest proposed
+status: Steps 1 to 4 built; the rest proposed
 last_updated_utc: "2026-12-02"
 ---
 
@@ -10,7 +10,7 @@ Product development is where agents and people take a whole product from an idea
 
 It is a module of this repository, not a separate product. It uses the same hub, event log, artifact store, tenant boundary and result shape as everything else.
 
-**Status: build steps 1 to 3 are built and tested. Everything else on this page is proposed.** [Built so far](#built-so-far) says exactly what exists. The page was written on 2026-12-02 from reading the documents and code at commit `a3e8ea5`. No design decision here is final until Mario approves it. Each [decision below](#decisions-for-mario) has a default that holds until Mario says otherwise.
+**Status: build steps 1 to 4 are built and tested. Everything else on this page is proposed.** [Built so far](#built-so-far) says exactly what exists. The page was written on 2026-12-02 from reading the documents and code at commit `a3e8ea5`. No design decision here is final until Mario approves it. Each [decision below](#decisions-for-mario) has a default that holds until Mario says otherwise.
 
 Mario's instructions of 2026-12-02, which this page is designed around:
 
@@ -522,7 +522,8 @@ Names are indicative. Every command returns the standard [result shape](04-tools
 | Design | `design.submit`, `design.rebuild`, `design.check` | The rebuild differs from declared outputs; the source kind is undeclared; the worker is not pinned |
 | Interface | `interface.define`, `interface.check` | A side names geometry that does not exist |
 | Study | `study.open`, `study.add_candidate`, `study.conclude`, `study.choose` | No budget; budget spent; `choose` by an agent below the level that allows it |
-| Requirements | `requirement.add` and `requirement.confirm` on a product; `verification.matrix` | As today |
+| Requirements | `product.requirement.add`, `product.requirement.confirm`, `product.requirement.withdraw`, `verification.check`, `verification.record`, `verification.matrix` | A requirement confirmed by an actor the sourcing policy does not name; a result for a proposal, for another product's revision, or typed in for a hub check; an inspection or test without a built unit of that exact revision and its stored data |
+| Assumptions | `assumption.record`, `assumption.rest_on`, `assumption.answer`, `assumption.list` | An answer from an actor the policy does not name; a second answer |
 | Build | `build.start`, `build.set_status`, `build.substitute`, `build.finish`, `build.as_built`, `build.draft_procedure` | A status that cannot follow the current one; `received` or `made` without a source, or by an actor the sourcing policy does not name; a source for a different item; `finish` with a line still open. Later: the product revision is below `prototype` |
 | Gate | `gate.check`, `gate.decide` | Evidence missing or stale; an open assumption; `decide` without a named person where one is required |
 | Exchange | `product.import`, `product.export` | An imported quantity is not a number with a unit |
@@ -541,14 +542,15 @@ Names are indicative. Every command returns the standard [result shape](04-tools
 
 ## Build order
 
-Ordered by dependency. Each step ends with a proof, not a date. Steps 1 to 4 need only what is built today, so they do not wait for roadmap phase 3.
+Ordered by dependency. Each step ends with a proof, not a date. Steps 1 to 4 and 3b need only what was built before this page, so they do not wait for roadmap phase 3.
 
 | Step | Build | Depends on | Exit proof |
 |---|---|---|---|
 | 1 (built) | Products, product revisions, lines, nesting, where-used, engineering BOM | Phase 0 | A product of imported parts replays from the log. A new part revision shows the product as out of date, and `product.update` records a new product revision. Where-used finds every product that uses a part |
 | 2 (built) | Catalogue items, offers with captures, attribute comparison, alternates, costed and sourcing BOM, import and export | Step 1, phase 2 quotes | A roll-up matches a hand calculation, ex GST and incl GST. A line with no price makes the total incomplete. An expired offer is flagged. An agent's attempt to approve an alternate is refused |
 | 3 (built) | Builds, line status, as-built BOM, assembly procedure through the run ledger | Step 2, run ledger | One unit is built on paper from fixtures: every line has a recorded source, a substitution appears as a deviation, and the hub computes the difference from the engineering BOM |
-| 4 | Product requirements, verification matrix, assumptions and batched questions | Step 1 | A requirement shows verified only with evidence for the exact hashes, and goes stale on a change. A different answer to an assumption marks its dependents stale |
+| 3b | Units and lots: a serial number per built unit and a lot per received delivery, so the record says which unit holds which lot; part deliveries, with a received quantity per line; an assembly procedure in a stated order, with the tool for each step | Step 3 | A two-unit build receives one line in two deliveries from two lots. The as-built view names the lot in each unit, and a lookup from a lot finds both the units and the build. A line is in hand only when its received quantity reaches its need. The drafted procedure lists steps in the order a person confirms, each with its tool |
+| 4 (built) | Product requirements, verification matrix, assumptions and batched questions | Step 1 | A requirement shows verified only with evidence for the exact hashes, and goes stale on a change. A different answer to an assumption marks its dependents stale |
 | 5 | Design submissions: sandboxed rebuild, parameters, predictions, source kinds. First product tasks in the suite | Roadmap phase 3 worker | The same source and versions give the same digests. A submission whose outputs differ from the rebuild is refused. A stand-in agent takes a brief to a checked candidate |
 | 6 | Interfaces, assembly checks and STEP assembly import | Step 5, an exact-geometry worker | Fixture assemblies with a known clash, a wrong hole pattern, a short screw and a known mass each give the expected result, and each check fails on its planted fault. A STEP assembly imports with the right lines and quantities |
 | 7 | Design studies, ranking, budgets, review packet | Steps 4 and 6 | A stand-in agent submits 50 candidates. The hub ranks them, gives the failed ones zero, stops at the budget and produces a packet that lists what is not proven |
@@ -633,13 +635,47 @@ Rules the hub enforces:
 - **A status moves forward**, or back one step when an order or a job is cancelled. A line in hand does not go back.
 - **Run under a run ledger attempt**, each build command is linked to that run by the hub like any other command, and a build started that way records its run.
 
-Limits of steps 1 to 3:
+Step 4 is in `crates/harness-core/src/verification.rs`, with its proof in `crates/harness-core/tests/verification.rs` and one test in `crates/harness-cli/tests/cli.rs`.
+
+| Command | `lsh` form | What it does |
+|---|---|---|
+| `product.requirement.add` | `lsh requirement add <requirement.json>` | Proposes a product requirement: statement, source, and optionally a method and a hub check. Anyone may propose |
+| `product.requirement.confirm`, `.withdraw` | `lsh requirement confirm <id>`, `lsh requirement withdraw <id> --reason <text>` | A person named in the sourcing policy makes a proposal count, or withdraws a requirement |
+| `verification.check` | `lsh requirement check <revision>` | Runs every hub check of the product's confirmed requirements on that revision and records each result with the hashes it used |
+| `verification.record` | `lsh requirement record <result.json>` | Records an inspection or test (with the built unit and the stored data), a demonstration (a named person), or an outside analysis (with its stored report) |
+| `verification.matrix` | `lsh requirement matrix <revision>` | Each confirmed requirement's state for that exact revision, with the proposals and the open assumptions |
+| `assumption.record`, `assumption.rest_on` | `lsh assume record <assumption.json> [--revision <revision>]`, `lsh assume rest-on <id> <revision>` | Records a question with the answer assumed, and which product revisions rest on it |
+| `assumption.answer` | `lsh assume answer <id> --confirm` or `--answer <text>` | A named person confirms the assumption, or gives a different answer |
+| `assumption.list` | `lsh assume list <product> [--open]` | The batch of questions for a person |
+
+Hub checks built so far: `cost_at_most` (the complete cost to buy at a build quantity), `lead_time_at_most` (when every line states one) and `distinct_items_at_most`. A cost that is incomplete, or a lead time some line does not state, is `uncertain`, which blocks like a failure.
+
+The matrix gives each confirmed requirement one state:
+
+| State | Meaning |
+|---|---|
+| `not_verified` | No result is recorded |
+| `no_method` | The requirement names no way to verify it. An open item |
+| `verified_by_analysis` | The latest result for this revision passed, inferred or simulated |
+| `verified_by_measurement` | The latest result for this revision passed, measured on a built unit of this revision |
+| `verified_by_demonstration` | A named person witnessed it. Labelled reported |
+| `failed`, `uncertain` | The latest result for this revision did not pass, or could not decide |
+| `stale` | The only results are for another revision; or the offers, quotes or policy a hub check used have changed or expired; or the revision or the result rests on an assumption that was answered differently |
+
+A product revision rests on an assumption if it, or any revision it replaced, was recorded as resting on it. So a revision made after the assumption carries it forward, and a different answer makes that revision stale too.
+
+Limits of steps 1 to 4:
+
+- Three hub checks exist. Mass, envelope, interference and the other assembly checks need geometry workers (step 6).
+- A hub check's result is recorded in the event log with the hashes it used. It is not also stored as a report artifact.
+- A requirement is not allocated to items, and a risk is not yet a record.
+- No gate reads the matrix yet (step 9), so "no gate passes with an open assumption" is reported, not enforced.
 
 - A build does not yet check the product revision's maturity, because gates are step 9.
 - A substitution is a build record. It is not also written as a run ledger deviation.
-- A build counts units. It has no serial numbers or lots, and it does not record which unit received which item.
-- Receiving is all or nothing per line. There is no part-received quantity.
-- The drafted procedure has one step per line. It does not order the assembly or name tools.
+- A build counts units. It has no serial numbers or lots, and it does not record which unit received which item. Planned as step 3b.
+- Receiving is all or nothing per line. There is no part-received quantity. Planned as step 3b.
+- The drafted procedure has one step per line. It does not order the assembly or name tools. Planned as step 3b.
 
 - **The hub cannot yet tell a person from an agent.** It enforces two things: the approver is named in the sourcing policy, and the approver did not record the offer. Whoever can declare the policy can name an approver, so this is only as strong as who holds staff access. Real identity belongs to the gateway and is not built ([security](12-security-tenancy-observability.md)).
 - A cost is computed on request and bound to hashes in its reply. It is not yet stored as evidence.
@@ -657,7 +693,8 @@ Limits of steps 1 to 3:
 
 | Proven | Not proven |
 |---|---|
-| Step 1, by tests: a product replays from the log and stays in its tenant; the same lines give the same hash; a refused command writes nothing; a product cannot contain itself; flattened totals match a hand calculation; where-used finds direct and nested uses | Steps 4 to 13, which are a proposal |
+| Step 1, by tests: a product replays from the log and stays in its tenant; the same lines give the same hash; a refused command writes nothing; a product cannot contain itself; flattened totals match a hand calculation; where-used finds direct and nested uses | Steps 3b and 5 to 13, which are a proposal |
+| Step 4, by tests: a requirement counts only when a named person confirms it; it is verified only by a result for the exact product revision; a new revision, an expired offer or a different answer to an assumption makes it stale; a test result needs a built unit of that revision and its stored data | That the three hub checks are the useful ones. The matrix on a real product |
 | Step 3, by tests: a unit is built on paper under a run; every line ends with a recorded source; a substitution shows as a computed difference from the design; an unnamed actor cannot mark a line in hand; a finished build takes no changes; the run holds the linked events | A real build of a real product. Whether the drafted procedure is one a person can follow |
 | Step 2, by tests: a roll-up matches a hand calculation ex GST and incl GST, with pack rounding and a foreign-currency offer; a line with no price or only an estimate makes the total incomplete; an offer past its validity period is flagged; an alternate prices nothing until an approver who did not record it accepts it; a made line uses only a valid quote for the exact quantity | Costs against what was actually paid. The approver rule against a real identity system |
 | Import and export, by tests: a `bom.toml`, a CSV and a Markdown table import what they can and report each refused row; an export reads back as the same lines; a cost export shows dollars and says when it is incomplete | That a `bom.toml` written here opens in cad-to-bom, or that every file cad-to-bom writes reads here |
