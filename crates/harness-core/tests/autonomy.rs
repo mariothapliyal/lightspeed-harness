@@ -21,6 +21,7 @@ use harness_core::assembly::{
     TreePart,
 };
 use harness_core::autonomy::{AutonomyCommand, DesignLevel, Versions};
+use harness_core::build::{BuildCommand, LineRef, Source, Status};
 use harness_core::design::{
     DesignCommand, DesignWorker, FileBytes, RebuildInput, SourceInput, SubmitInput, WorkerId,
 };
@@ -508,6 +509,67 @@ const WEAK: &[(&str, &str, bool)] = &[
 ];
 
 /// A class at `level` with a qualifying run in force, and the box in it.
+/// Finishes a build of the box's latest revision, on paper, as a named person.
+fn finish_build(hub: &Hub, name: &str) {
+    let state = hub.state(&actor("mario").tenant).unwrap();
+    let revision = state.products.products[&box_id()]
+        .revisions
+        .last()
+        .unwrap()
+        .clone();
+    let items: Vec<_> = state
+        .products
+        .flatten(&revision)
+        .unwrap()
+        .into_iter()
+        .map(|(item, _, _)| item)
+        .collect();
+    let build = harness_core::BuildId::parse(name).unwrap();
+    let run = |command| ok(product(hub, "mario", ProductCommand::Build(command)));
+    run(BuildCommand::Start {
+        build: build.clone(),
+        revision,
+        quantity: 1,
+    });
+    for item in items {
+        run(BuildCommand::SetStatus {
+            build: build.clone(),
+            line: LineRef {
+                item,
+                unit: None,
+                route: None,
+            },
+            status: Status::Received,
+            source: Some(Source::Stock {
+                note: "Shelf B2.".into(),
+            }),
+        });
+    }
+    run(BuildCommand::Finish { build });
+}
+
+fn ceiling(hub: &Hub, who: &str, level: DesignLevel) -> ToolResult {
+    autonomy(
+        hub,
+        who,
+        AutonomyCommand::SetCeiling {
+            level,
+            reason: "Decision recorded by Mario.".into(),
+        },
+    )
+}
+
+/// Assigns the box to `bolted` if needed, finishes a build of it and raises
+/// the ceiling to D4.
+fn open_ceiling(hub: &Hub) {
+    let state = hub.state(&actor("mario").tenant).unwrap();
+    if !state.products.autonomy.assignments.contains_key(&box_id()) {
+        ok(assign(hub, "box", "bolted"));
+    }
+    finish_build(hub, "unit-1");
+    ok(ceiling(hub, "mario", DesignLevel::D4));
+}
+
 fn class_at(hub: &Hub, level: DesignLevel) -> Digest {
     ok(declare(hub, "bolted", "D1"));
     ok(assign(hub, "box", "bolted"));
@@ -520,6 +582,9 @@ fn class_at(hub: &Hub, level: DesignLevel) -> Digest {
         )),
         "run",
     );
+    if level >= DesignLevel::D3 {
+        open_ceiling(hub);
+    }
     let mut at = DesignLevel::D1;
     for step in [DesignLevel::D2, DesignLevel::D3] {
         if step > level {
@@ -803,6 +868,7 @@ fn a_level_is_raised_only_one_step_on_a_qualifying_run_by_a_named_person() {
         )),
         "run",
     );
+    open_ceiling(hub);
     let before = seq(hub);
     refused_writes_nothing(
         hub,
@@ -1173,6 +1239,7 @@ fn an_agent_passes_concept_and_prototype_only_at_d3_and_the_pass_replays() {
         "pass the concept gate only at D3 Iterate",
         before,
     );
+    open_ceiling(hub);
     ok(set_level(
         hub,
         "mario",
@@ -1549,4 +1616,104 @@ fn unclassed_products_behave_as_before_and_tenants_are_kept_apart() {
         )
         .ok
     );
+}
+
+#[test]
+fn the_ceiling_holds_classes_at_d2_until_a_classed_product_is_built_and_a_person_decides() {
+    let w = world();
+    let hub = &w.hub;
+    let f = fixture(hub);
+    let run = class_at(hub, DesignLevel::D2);
+    let shown = ok(autonomy(hub, "agent-1", AutonomyCommand::Show));
+    assert_eq!(shown.metadata["ceiling"], "D2");
+    // A qualifying run is not enough above the default ceiling.
+    let before = seq(hub);
+    refused_writes_nothing(
+        hub,
+        &set_level(hub, "mario", "bolted", DesignLevel::D3, Some(&run)),
+        "above the tenant's autonomy ceiling of D2",
+        before,
+    );
+    // The ceiling rises above D2 only after a finished build of a classed product, by a named person.
+    refused_writes_nothing(
+        hub,
+        &ceiling(hub, "mario", DesignLevel::D3),
+        "needs a finished build",
+        before,
+    );
+    finish_build(hub, "unit-1");
+    let before = seq(hub);
+    refused_writes_nothing(
+        hub,
+        &ceiling(hub, "agent-1", DesignLevel::D3),
+        "not a declared approver",
+        before,
+    );
+    refused(
+        &autonomy(
+            hub,
+            "mario",
+            AutonomyCommand::SetCeiling {
+                level: DesignLevel::D3,
+                reason: " ".into(),
+            },
+        ),
+        "empty",
+    );
+    ok(ceiling(hub, "mario", DesignLevel::D3));
+    ok(set_level(
+        hub,
+        "mario",
+        "bolted",
+        DesignLevel::D3,
+        Some(&run),
+    ));
+    assert_eq!(shown_class(hub)["effective_level"], "D3");
+    // Lowering the ceiling caps the effective level, and says why.
+    ok(ceiling(hub, "mario", DesignLevel::D1));
+    let row = shown_class(hub);
+    assert_eq!(
+        (row["set_level"].as_str(), row["effective_level"].as_str()),
+        (Some("D3"), Some("D1"))
+    );
+    assert!(
+        row["reason"].as_str().unwrap().contains("ceiling is D1"),
+        "{row:#}"
+    );
+    refused(
+        &pass(hub, "agent-1", &f.first, Level::Concept),
+        "effective level D1",
+    );
+    let all = ok(autonomy(hub, "agent-1", AutonomyCommand::Show));
+    assert_eq!(
+        all.metadata["ceiling_record"]["reason"],
+        "Decision recorded by Mario."
+    );
+    assert_eq!(all.metadata["ceiling_record"]["set"]["by"], "mario");
+    hub.verify(&actor("mario").tenant).unwrap();
+}
+
+fn shown_class(hub: &Hub) -> Value {
+    let all = ok(autonomy(hub, "agent-1", AutonomyCommand::Show));
+    all.metadata["classes"][0].clone()
+}
+
+#[test]
+fn a_forged_level_above_the_ceiling_fails_replay() {
+    let w = world();
+    let hub = &w.hub;
+    fixture(hub);
+    let run = class_at(hub, DesignLevel::D2);
+    let error = forge(
+        &w,
+        "mario",
+        ProductEvent::Autonomy {
+            record: serde_json::from_value(json!({
+                "autonomy_event": "level_set", "class": "bolted", "level": "D3", "run": run
+            }))
+            .unwrap(),
+        },
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("autonomy ceiling"), "{error}");
 }

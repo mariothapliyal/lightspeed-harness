@@ -756,6 +756,13 @@ enum Autonomy {
         #[arg(long)]
         statement: String,
     },
+    /// Set the highest level any class may reach. Above D2 needs a finished build of a product in a class. Only a named person may.
+    Ceiling {
+        /// D0, D1, D2, D3 or D4.
+        level: String,
+        #[arg(long)]
+        reason: String,
+    },
     /// Show each class with its set and effective level, the evidence, products, runs and findings.
     Show,
 }
@@ -811,6 +818,10 @@ fn autonomy(action: Autonomy) -> Result<Request, Error> {
             class: class_id(&class)?,
             product_revision: Digest::parse(&revision)?,
             statement,
+        },
+        Autonomy::Ceiling { level, reason } => AutonomyCommand::SetCeiling {
+            level: DesignLevel::parse(&level)?,
+            reason,
         },
         Autonomy::Show => AutonomyCommand::Show,
     };

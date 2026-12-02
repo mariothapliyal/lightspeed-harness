@@ -908,6 +908,30 @@ fn a_design_class_is_raised_on_a_suite_run_and_drops_when_versions_change_from_t
     lsh.ok(&["autonomy", "level", "bolted", "D2", "--run", &digest]);
     let shown = lsh.ok(&["autonomy", "show"]);
     assert_eq!(shown["metadata"]["classes"][0]["effective_level"], "D2");
+    // D2 is the ceiling until a product in a class has a finished build.
+    assert_eq!(shown["metadata"]["ceiling"], "D2");
+    let (code, value) = lsh.run(&["autonomy", "ceiling", "D3", "--reason", "Mario decided."]);
+    assert_eq!(code, 1, "{value:#}");
+    assert!(value["summary"]
+        .as_str()
+        .unwrap()
+        .contains("finished build"));
+    lsh.ok(&[
+        "autonomy",
+        "ceiling",
+        "D1",
+        "--reason",
+        "Hold every class at D1 for now.",
+    ]);
+    let shown = lsh.ok(&["autonomy", "show"]);
+    assert_eq!(shown["metadata"]["classes"][0]["effective_level"], "D1");
+    lsh.ok(&[
+        "autonomy",
+        "ceiling",
+        "D2",
+        "--reason",
+        "Back to the default.",
+    ]);
 
     // New versions in force: the class counts as D1, with the reason.
     lsh.ok(&[

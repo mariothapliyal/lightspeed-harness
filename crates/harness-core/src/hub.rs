@@ -250,6 +250,7 @@ impl Command {
         Self::Product(ProductCommand::Autonomy(AutonomyCommand::RecordSuiteRun { .. })) => "autonomy.record_suite_run",
         Self::Product(ProductCommand::Autonomy(AutonomyCommand::SetLevel { .. })) => "autonomy.set_level",
         Self::Product(ProductCommand::Autonomy(AutonomyCommand::RecordFinding { .. })) => "autonomy.record_finding",
+        Self::Product(ProductCommand::Autonomy(AutonomyCommand::SetCeiling { .. })) => "autonomy.set_ceiling",
         Self::Product(ProductCommand::Autonomy(AutonomyCommand::Show)) => "autonomy.show",
         Self::Product(ProductCommand::Impact { .. }) => "product.impact",
         Self::Product(ProductCommand::Import { .. }) => "product.import",

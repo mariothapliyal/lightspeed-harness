@@ -351,6 +351,11 @@ pub enum AutonomyEvent {
         product_revision: Digest,
         statement: String,
     },
+    /// A named person sets the highest level any class may reach.
+    CeilingSet {
+        level: DesignLevel,
+        reason: String,
+    },
 }
 
 impl AutonomyEvent {
@@ -370,6 +375,7 @@ impl AutonomyEvent {
             Self::VersionsDeclared { .. } => Some("declare the versions in force"),
             Self::LevelSet { .. } => Some("set a design class's level"),
             Self::FindingRecorded { .. } => Some("record a serious finding"),
+            Self::CeilingSet { .. } => Some("set the autonomy ceiling"),
         }
     }
 }
@@ -402,6 +408,10 @@ pub enum AutonomyCommand {
         class: DesignClassId,
         product_revision: Digest,
         statement: String,
+    },
+    SetCeiling {
+        level: DesignLevel,
+        reason: String,
     },
     Show,
 }
@@ -459,6 +469,16 @@ pub struct VersionsRecord {
     pub declared: Signed,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CeilingRecord {
+    pub level: DesignLevel,
+    pub reason: String,
+    pub set: Signed,
+}
+
+/// The ceiling when none is recorded: decision 8's default.
+pub const DEFAULT_CEILING: DesignLevel = DesignLevel::D2;
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AutonomyState {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -479,6 +499,9 @@ pub struct AutonomyState {
     /// How many runs and findings have been recorded.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub order: u64,
+    /// The highest level any class may reach. D2 when none is recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ceiling: Option<CeilingRecord>,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -505,6 +528,14 @@ impl AutonomyState {
             && self.runs.is_empty()
             && self.findings.is_empty()
             && self.order == 0
+            && self.ceiling.is_none()
+    }
+
+    /// The highest level any class may reach now.
+    pub fn ceiling(&self) -> DesignLevel {
+        self.ceiling
+            .as_ref()
+            .map_or(DEFAULT_CEILING, |record| record.level)
     }
 
     fn class(&self, class: &DesignClassId) -> Result<&ClassRecord> {
@@ -524,6 +555,27 @@ impl AutonomyState {
     /// versions in force differ from the run it rests on, or a serious
     /// finding was recorded after that run.
     pub fn effective(&self, class: &DesignClassId) -> Option<Effective> {
+        let mut found = self.effective_before_ceiling(class)?;
+        let ceiling = self.ceiling();
+        if found.effective > ceiling {
+            found.effective = ceiling;
+            found.reason = Some(match &self.ceiling {
+                Some(record) => format!(
+                    "the tenant's autonomy ceiling is {}, set by {}: {}",
+                    ceiling.as_str(),
+                    record.set.by,
+                    record.reason
+                ),
+                None => format!(
+                    "the tenant's autonomy ceiling is {} (decision 8's default until real builds exist)",
+                    ceiling.as_str()
+                ),
+            });
+        }
+        Some(found)
+    }
+
+    fn effective_before_ceiling(&self, class: &DesignClassId) -> Option<Effective> {
         let record = self.classes.get(class)?;
         let set = record.level;
         if set <= DesignLevel::D1 {
@@ -661,7 +713,41 @@ impl AutonomyState {
                 level,
                 run,
                 reason,
-            } => self.check_level(class, *level, run.as_ref(), reason.as_deref()),
+            } => {
+                let ceiling = self.ceiling();
+                if *level > ceiling {
+                    return Err(Error::invalid(
+                        "design level",
+                        format!("{} is above the tenant's autonomy ceiling of {}; a named person raises the ceiling with autonomy.set_ceiling", level.as_str(), ceiling.as_str()),
+                    ));
+                }
+                self.check_level(class, *level, run.as_ref(), reason.as_deref())
+            }
+            AutonomyEvent::CeilingSet { level, reason } => {
+                statement("reason", reason)?;
+                let current = self.ceiling();
+                if *level == current {
+                    return Err(Error::invalid(
+                        "autonomy ceiling",
+                        format!("the ceiling is already {}", level.as_str()),
+                    ));
+                }
+                if *level > current && *level > DEFAULT_CEILING {
+                    let built = products.builds.builds.values().any(|build| {
+                        build.finished.is_some()
+                            && products.revisions.get(&build.product_revision).is_some_and(
+                                |content| self.assignments.contains_key(&content.product),
+                            )
+                    });
+                    if !built {
+                        return Err(Error::invalid(
+                            "autonomy ceiling",
+                            format!("raising the ceiling above {} needs a finished build of a product in a design class (decision 8: D2 until real builds exist)", DEFAULT_CEILING.as_str()),
+                        ));
+                    }
+                }
+                Ok(())
+            }
             AutonomyEvent::FindingRecorded {
                 class,
                 product_revision,
@@ -858,6 +944,13 @@ impl AutonomyState {
                     });
                 }
             }
+            AutonomyEvent::CeilingSet { level, reason } => {
+                self.ceiling = Some(CeilingRecord {
+                    level: *level,
+                    reason: reason.clone(),
+                    set: signed(),
+                });
+            }
             AutonomyEvent::FindingRecorded {
                 class,
                 product_revision,
@@ -939,6 +1032,8 @@ impl AutonomyState {
         ))
         .meta("classes", classes)
         .meta("versions_in_force", json!(self.versions))
+        .meta("ceiling", self.ceiling().as_str())
+        .meta("ceiling_record", json!(self.ceiling))
         .meta("assignment_history", json!(self.assignment_history));
         result.findings.push("The hub cannot tell a person from an agent: an actor who is not named in the sourcing policy is treated as an agent.".to_owned());
         result
@@ -1205,6 +1300,15 @@ impl ProductState {
         let event = |record| vec![ProductEvent::Autonomy { record }];
         Ok(match command {
             AutonomyCommand::Show => (Vec::new(), self.autonomy.show()),
+            AutonomyCommand::SetCeiling { level, reason } => {
+                let result = ToolResult::success(format!(
+                    "The autonomy ceiling is now {}: no class counts above it.",
+                    level.label()
+                ))
+                .meta("ceiling", level.as_str())
+                .next("Read each class's effective level with autonomy.show.");
+                (event(AutonomyEvent::CeilingSet { level, reason }), result)
+            }
             AutonomyCommand::RecordSuiteRun { .. } => {
                 return Err(Error::invalid(
                     "autonomy command",
