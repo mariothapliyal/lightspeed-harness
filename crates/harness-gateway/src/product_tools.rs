@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 
 use harness_core::assembly::AssemblyCommand;
+use harness_core::autonomy::AutonomyCommand;
 use harness_core::build::{BuildCommand, Status};
 use harness_core::design::{DesignCommand, FileBytes, SourceInput, SubmitInput};
 use harness_core::exchange::{self, Format};
@@ -902,6 +903,14 @@ pub(crate) fn tools() -> Vec<Tool> {
                 ("level", json!({"enum": GATEWAY_LEVELS}), true),
             ],
             |a, _| pass(a),
+        ),
+        // Autonomy: reading only. Every other autonomy command is a named
+        // person's decision, or the evidence such a decision rests on.
+        staff(
+            "autonomy.show",
+            "Show each design class with its set and effective level and why they differ, the versions in force and the ceiling.",
+            &[],
+            |_, _| product(ProductCommand::Autonomy(AutonomyCommand::Show)),
         ),
     ]
 }

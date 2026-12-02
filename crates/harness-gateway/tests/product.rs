@@ -40,6 +40,13 @@ const NEVER_TOOLS: &[&str] = &[
     "build.confirm_assembly",
     "study.choose",
     "gate.accept",
+    "autonomy.declare_class",
+    "autonomy.assign",
+    "autonomy.declare_versions",
+    "autonomy.record_suite_run",
+    "autonomy.set_level",
+    "autonomy.record_finding",
+    "autonomy.set_ceiling",
     "declare_machine_profile",
     "declare_price_book",
     "confirm_requirement",
@@ -91,6 +98,7 @@ const STAFF_TOOLS: &[&str] = &[
     "gate.check",
     "gate.show",
     "gate.pass",
+    "autonomy.show",
 ];
 
 fn tenant(name: &str) -> TenantId {
@@ -482,6 +490,30 @@ fn mcp_reaches_the_hub_for_staff_and_hides_staff_tools_from_customers() {
 }
 
 #[test]
+fn a_staff_token_reads_the_autonomy_levels_and_cannot_change_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Hub::open(dir.path());
+    let identity = Identity::staff(tenant("lightspeed"), ActorId::parse("agent-1").unwrap());
+    let shown = call(&hub, &identity, "autonomy.show", &json!({})).unwrap();
+    assert!(shown.ok, "{}", shown.summary);
+    // Decision 8's default: no class goes above D2 until a person decides.
+    assert_eq!(shown.metadata["ceiling"], "D2");
+    for decision in [
+        "autonomy.set_level",
+        "autonomy.set_ceiling",
+        "autonomy.declare_class",
+        "autonomy.record_suite_run",
+    ] {
+        assert_eq!(
+            call(&hub, &identity, decision, &json!({})).err(),
+            Some(CallError::UnknownTool),
+            "{decision}"
+        );
+    }
+    assert_eq!(hub.state(&tenant("lightspeed")).unwrap().seq, 0);
+}
+
+#[test]
 fn no_named_person_decision_is_a_gateway_tool() {
     let registered = registered();
     let hub_names: BTreeSet<_> = registered.iter().map(|(_, hub, _)| *hub).collect();
@@ -509,6 +541,10 @@ fn every_staff_tool_refuses_missing_and_unknown_arguments_before_the_hub() {
     let identity = Identity::staff(tenant("lightspeed"), ActorId::parse("agent-1").unwrap());
     for name in STAFF_TOOLS {
         for arguments in [json!({}), json!({"bogus": 1})] {
+            // The one tool with no arguments has nothing to be missing.
+            if *name == "autonomy.show" && arguments == json!({}) {
+                continue;
+            }
             match call(&hub, &identity, name, &arguments) {
                 Err(CallError::InvalidArguments(message)) => {
                     if arguments == json!({}) {

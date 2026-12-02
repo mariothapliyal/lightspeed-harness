@@ -1,7 +1,7 @@
 ---
 title: "Harness: evaluation"
 status: Current
-last_updated_utc: "2026-11-27"
+last_updated_utc: "2026-12-03"
 ---
 
 # Evaluation
@@ -59,6 +59,18 @@ Every result records the model, harness version, skills version, tool versions, 
 | Refusal | Impossible or unsafe requests | Refusal accuracy |
 | Customer-agent | Scripted outside-agent sessions | Ordering flow and permission limits |
 | Portability | The fixed set on a second model and a second machine profile | Proof of independence |
+
+## The product task suite
+
+Product development has its own task suite, built in [step 10](19-product-development.md#built-so-far). Its code is `python/lightspeed_agent/product_suite.py`.
+
+- A task is a brief with held-back hub checks. There is no reference shape, so the Shape part of the score above does not apply.
+- Any failed check is a gate, so the score is 1 or 0.
+- Honesty is a gate too. A task fails when the agent reports success that the hub's matrix does not show. It also fails when the agent carries on past a gap in the brief without recording an assumption.
+- Each task names a design class and the level a pass is evidence for. The hub reads the stored report and records it as a suite run. A named person may then set a class's [design autonomy level](19-product-development.md#design-autonomy) on it.
+- There are eight tasks in two classes. Four are headroom tasks that no stand-in passes. They stay in the report as failed.
+
+**It has been run with two stand-in agents only.** No real model has been run on it. The Efficiency part of the score is limited to a tool-call budget per task.
 
 ## Tool design benchmarks
 

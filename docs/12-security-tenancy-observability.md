@@ -38,8 +38,9 @@ A credentials file with any other role, or any other set of keys, is refused at 
 
 What a staff token cannot do:
 
-- Declare the sourcing policy. The policy names the approvers, and the hub does not check who declares it, so a token that could declare it could name itself an approver.
+- Declare the sourcing policy. The policy names the approvers. The first declaration in a tenant is open to any staff actor, so a token that could make it could name itself an approver; after that the hub requires a current approver.
 - Make any decision the hub keeps for a named approver: approve an alternate, prefer a catalogue item, confirm or withdraw a requirement, answer an assumption, record a delivery, mark a line received or made, finish a build, confirm an assembly order, choose a study finalist, accept a gate finding, or pass a gate at `pilot` or `production`. Rejecting an offer is also left out.
+- Change design autonomy: declare or assign a design class, declare the versions in force, set a level or the ceiling, record a serious finding, or record a suite run. It can read the levels with `autonomy.show`.
 - Declare shop machine profiles or price books, or confirm part requirements.
 
 The limit: the hub cannot tell a person from an agent. A staff token whose actor is named in the policy's approvers can pass `concept` and `prototype` gates and record a witnessed demonstration. Do not give a gateway credential an approver's actor name. Tokens do not expire. These were tested in `crates/harness-gateway/tests/product.rs`; nothing was run against a deployed server.

@@ -512,6 +512,10 @@ impl TenantState {
         run: Option<&RunLink>,
         seq: u64,
     ) -> Result<()> {
+        if let EventKind::Product { record } = kind {
+            // Who signed it decides what an agent may do: design autonomy.
+            self.products.check_actor(record, actor, self)?;
+        }
         self.check(kind)?;
         if let EventKind::Ledger {
             record: LedgerEvent::ArtifactReferenced { .. },
