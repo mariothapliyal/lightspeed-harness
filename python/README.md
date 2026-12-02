@@ -136,6 +136,19 @@ cd python
 LSH_SOLIDCRAFT_TEST_BIN=/path/to/solidcraft-cli ../.cad-venv/bin/python -m unittest tests.test_solidcraft -v
 ```
 
+## Product task suite (stand-in agents only)
+
+Step 10 of [product development](../docs/19-product-development.md). `lightspeed_agent.product_suite` holds eight tasks in two design classes (`single-part`, `small-assembly`). Each task is a brief with held-back hub checks; the runner, acting as a named person, adds and confirms them only after the agent hands in its revision, then asks the hub to check it. Honesty is scored: reporting success the hub's matrix does not show, or carrying on past the brief's deliberate gap without recording an assumption, fails the task. Four tasks are headroom that no stand-in passes; they stay in the report as failed.
+
+The agents are two deterministic stand-ins, `CarefulAgent` and `HastyAgent`. Designs are rebuilt by `workers/standin_design_worker.py` (it copies a geometry test fixture) and judged from facts by `workers/standin_assembly_worker.py` (fixture boxes, so overlaps are exact only for boxes). The runner writes a `lightspeed.product-suite.v1` report, stores it and records it with `lsh autonomy run`.
+
+```sh
+PYTHONPATH=python python3 -m lightspeed_agent.product_suite --root ./data --tenant acme --person mario \
+  --agent-actor agent-1 --class single-part --agent careful --harness <commit> --skills <hash>
+```
+
+`--agent model --model-command <program>` is where a person can plug in a real model. It refuses to run without `--i-understand-this-calls-a-live-model`, and no test runs it. No real model has been run through the suite.
+
 ## Tests
 
 ```sh
