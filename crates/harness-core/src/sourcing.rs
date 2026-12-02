@@ -1,0 +1,1325 @@
+//! Sourcing and cost: what a bought-in item must be, what suppliers offer,
+//! and what a product revision costs.
+//!
+//! An offer records only what a listing states, with a stored capture of the
+//! listing as its evidence. Code compares its attributes with the catalogue
+//! item's. A cost never hides a missing or provisional price. See
+//! `docs/19-product-development.md`.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::canonical;
+use crate::error::{Error, Result};
+use crate::ids::{ActorId, CatalogueId, Digest};
+use crate::product::{Decimal, Item, ProductState, Quantity, Route, Unit};
+use crate::result::ToolResult;
+use crate::shop::QuoteContent;
+use crate::state::{TenantState, MAX_FIELD_LEN};
+
+const MICRO: u128 = 1_000_000;
+const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+/// The currency every cost is reported in.
+pub const BASE_CURRENCY: &str = "NZD";
+/// Maximum number of attributes on a catalogue item or an offer.
+pub const MAX_ATTRIBUTES: usize = 64;
+/// Maximum number of build quantities in one cost roll-up.
+pub const MAX_BUILD_QUANTITIES: usize = 16;
+
+/// One stated property: words, or a number that always carries its unit.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum AttrValue {
+    Measure { value: Decimal, unit: String },
+    Text { text: String },
+}
+
+impl AttrValue {
+    fn validate(&self, key: &str) -> Result<()> {
+        let empty = match self {
+            Self::Measure { unit, .. } => unit.trim().is_empty(),
+            Self::Text { text } => text.trim().is_empty(),
+        };
+        if empty {
+            return Err(Error::invalid(
+                "attribute",
+                format!("{key} has an empty unit or text"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Words compare without regard to case or spacing. Numbers compare
+    /// exactly, in the same unit.
+    fn matches(&self, stated: &Self) -> bool {
+        let tidy = |text: &str| {
+            text.split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase()
+        };
+        match (self, stated) {
+            (Self::Text { text: a }, Self::Text { text: b }) => tidy(a) == tidy(b),
+            (Self::Measure { value: a, unit: x }, Self::Measure { value: b, unit: y }) => {
+                a == b && tidy(x) == tidy(y)
+            }
+            _ => false,
+        }
+    }
+}
+
+fn check_attributes(attributes: &BTreeMap<String, AttrValue>) -> Result<()> {
+    if attributes.len() > MAX_ATTRIBUTES {
+        return Err(Error::invalid(
+            "attributes",
+            format!("more than {MAX_ATTRIBUTES} are given"),
+        ));
+    }
+    for (key, value) in attributes {
+        if key.trim().is_empty() {
+            return Err(Error::invalid("attribute", "a name is empty"));
+        }
+        value.validate(key)?;
+    }
+    Ok(())
+}
+
+fn check_text(what: &'static str, value: &str) -> Result<()> {
+    if value.trim().is_empty() {
+        return Err(Error::invalid(what, "it is empty"));
+    }
+    if value.len() > MAX_FIELD_LEN {
+        return Err(Error::invalid(
+            what,
+            format!("exceeds maximum length of {MAX_FIELD_LEN} bytes"),
+        ));
+    }
+    Ok(())
+}
+
+/// What a bought-in item must be. It says what is needed, not where to buy it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CatalogueItem {
+    pub name: String,
+    /// The kind of item, such as `screw` or `bearing`.
+    pub class: String,
+    /// A standard it is made to, such as `ISO 4762`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standard: Option<String>,
+    pub attributes: BTreeMap<String, AttrValue>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogueRecord {
+    pub content: CatalogueItem,
+    /// Chosen over an equivalent. Only an approver sets it.
+    pub preferred: bool,
+}
+
+/// An exchange rate, as a claim with its source and date.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FxRate {
+    pub nzd_per_unit: Decimal,
+    pub source: String,
+    pub as_of: String,
+}
+
+/// The tenant's declared rules for sourcing. Nothing here has a default.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourcingPolicy {
+    /// How long a recorded offer may be used before it is stale.
+    pub offer_validity_days: u32,
+    pub gst_basis_points: u32,
+    /// The people who may approve an alternate or mark an item preferred.
+    pub approvers: BTreeSet<ActorId>,
+    /// Rates for offers priced in another currency, by currency code.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fx: BTreeMap<String, FxRate>,
+}
+
+impl SourcingPolicy {
+    pub fn id(&self) -> Result<Digest> {
+        canonical::digest(self)
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.offer_validity_days == 0 {
+            return Err(Error::invalid("offer validity", "it is zero days"));
+        }
+        if self.gst_basis_points > 10_000 {
+            return Err(Error::invalid("GST rate", "it is more than 100%"));
+        }
+        if self.approvers.is_empty() {
+            return Err(Error::invalid(
+                "approvers",
+                "name at least one person who may approve alternates",
+            ));
+        }
+        for (currency, rate) in &self.fx {
+            check_currency(currency)?;
+            if currency == BASE_CURRENCY || rate.nzd_per_unit.micro() == 0 {
+                return Err(Error::invalid(
+                    "exchange rate",
+                    format!("{currency} needs a rate above zero and is not {BASE_CURRENCY}"),
+                ));
+            }
+            check_text("exchange rate source", &rate.source)?;
+            check_text("exchange rate date", &rate.as_of)?;
+        }
+        Ok(())
+    }
+}
+
+fn check_currency(code: &str) -> Result<()> {
+    if code.len() == 3 && code.bytes().all(|b| b.is_ascii_uppercase()) {
+        Ok(())
+    } else {
+        Err(Error::invalid(
+            "currency",
+            format!("{code} is not a three-letter code such as NZD"),
+        ))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Gst {
+    Included,
+    Excluded,
+}
+
+/// A price as the listing states it, in the smallest unit of its currency.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Price {
+    pub minor_units: u64,
+    pub currency: String,
+    pub gst: Gst,
+}
+
+/// What the caller states about a listing. Anything the listing does not
+/// state is left out, never filled in.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OfferSpec {
+    pub item: Item,
+    pub supplier: String,
+    pub url: String,
+    /// The price of one pack.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price: Option<Price>,
+    /// How much one pack holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pack: Option<Quantity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_time_days: Option<u32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub attributes: BTreeMap<String, AttrValue>,
+}
+
+/// An offer with the capture of its listing. Its identifier is its hash, so a
+/// changed link, price or attribute is a new offer and no approval carries over.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OfferContent {
+    pub spec: OfferSpec,
+    /// The stored copy of the listing as it was seen.
+    pub capture: Digest,
+}
+
+impl OfferContent {
+    pub fn id(&self) -> Result<Digest> {
+        canonical::digest(self)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rejection {
+    pub by: ActorId,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OfferRecord {
+    pub content: OfferContent,
+    pub recorded_by: ActorId,
+    pub recorded_at_ms: u64,
+    /// Who approved it as an alternate.
+    pub approved_by: Option<ActorId>,
+    pub rejected: Option<Rejection>,
+}
+
+/// A provisional cost from a person or agent, with its reasoning.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Estimate {
+    pub item: Item,
+    /// The amount the cost is for, such as one item or 1000 mm.
+    pub per: Quantity,
+    pub cents_ex_gst: u64,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EstimateRecord {
+    pub content: Estimate,
+    pub by: ActorId,
+    pub at_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "sourcing", rename_all = "snake_case")]
+pub enum SourcingEvent {
+    CatalogueItemAdded {
+        item: CatalogueId,
+        content: CatalogueItem,
+    },
+    CataloguePreferenceSet {
+        item: CatalogueId,
+        preferred: bool,
+    },
+    PolicyDeclared {
+        content: SourcingPolicy,
+    },
+    OfferRecorded {
+        offer: Digest,
+        content: OfferContent,
+    },
+    AlternateApproved {
+        offer: Digest,
+    },
+    OfferRejected {
+        offer: Digest,
+        reason: String,
+    },
+    EstimateRecorded {
+        content: Estimate,
+    },
+}
+
+impl SourcingEvent {
+    /// The stored file this record relies on.
+    pub fn artifact(&self) -> Option<&Digest> {
+        match self {
+            Self::OfferRecorded { content, .. } => Some(&content.capture),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "kind", content = "arguments", rename_all = "snake_case")]
+pub enum SourcingCommand {
+    AddCatalogueItem {
+        item: CatalogueId,
+        content: CatalogueItem,
+    },
+    /// Marks or unmarks a catalogue item as preferred.
+    Prefer {
+        item: CatalogueId,
+        preferred: bool,
+    },
+    DeclarePolicy {
+        content: SourcingPolicy,
+    },
+    /// Records a supplier's listing together with a capture of it.
+    RecordOffer {
+        spec: OfferSpec,
+        #[serde(serialize_with = "canonical::serialize_bytes_digest")]
+        capture: Vec<u8>,
+        capture_media_type: String,
+    },
+    /// A named approver accepts an offer that does not fully match.
+    ApproveAlternate {
+        offer: Digest,
+    },
+    RejectOffer {
+        offer: Digest,
+        reason: String,
+    },
+    /// Reads one offer with its attribute comparison and status.
+    ShowOffer {
+        offer: Digest,
+    },
+    /// Lists every offer recorded for an item.
+    ListOffers {
+        item: Item,
+    },
+    RecordEstimate {
+        content: Estimate,
+    },
+    /// Costs a product revision at each build quantity.
+    RollUp {
+        revision: Digest,
+        quantities: Vec<u32>,
+    },
+}
+
+/// What a command may know besides the tenant's records.
+pub struct Env<'a> {
+    pub now_ms: u64,
+    pub actor: &'a ActorId,
+    /// Quotes that are valid now, by identifier.
+    pub valid_quotes: Vec<(&'a Digest, &'a QuoteContent)>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourcingState {
+    pub catalogue: BTreeMap<CatalogueId, CatalogueRecord>,
+    pub policy: Option<SourcingPolicy>,
+    pub offers: BTreeMap<Digest, OfferRecord>,
+    /// The latest estimate for each item.
+    pub estimates: Vec<EstimateRecord>,
+}
+
+/// An amount in NZD cents: ex GST first, with GST and incl GST alongside.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Amount {
+    pub ex_gst_cents: u64,
+    pub gst_cents: u64,
+    pub incl_gst_cents: u64,
+}
+
+impl Amount {
+    fn add(self, other: Self) -> Option<Self> {
+        Some(Self {
+            ex_gst_cents: self.ex_gst_cents.checked_add(other.ex_gst_cents)?,
+            gst_cents: self.gst_cents.checked_add(other.gst_cents)?,
+            incl_gst_cents: self.incl_gst_cents.checked_add(other.incl_gst_cents)?,
+        })
+    }
+}
+
+fn round_ratio(num: u128, denom: u128) -> Option<u128> {
+    num.checked_add(denom / 2)?.checked_div(denom)
+}
+
+/// Splits an NZD amount into ex GST, GST and incl GST at `basis_points`.
+fn amount(nzd_cents: u128, gst: Gst, basis_points: u32) -> Option<Amount> {
+    let rate = u128::from(basis_points);
+    let (ex, incl) = match gst {
+        Gst::Included => (
+            round_ratio(nzd_cents.checked_mul(10_000)?, 10_000 + rate)?,
+            nzd_cents,
+        ),
+        Gst::Excluded => {
+            let tax = round_ratio(nzd_cents.checked_mul(rate)?, 10_000)?;
+            (nzd_cents, nzd_cents.checked_add(tax)?)
+        }
+    };
+    Some(Amount {
+        ex_gst_cents: u64::try_from(ex).ok()?,
+        gst_cents: u64::try_from(incl.checked_sub(ex)?).ok()?,
+        incl_gst_cents: u64::try_from(incl).ok()?,
+    })
+}
+
+/// How one attribute of an offer compares with the catalogue item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    Match,
+    Mismatch,
+    NotStated,
+}
+
+/// What one flattened line costs at one build quantity.
+struct LineCost {
+    basis: &'static str,
+    to_buy: Option<Amount>,
+    consumed: Option<Amount>,
+    stale: bool,
+    supplier: Option<String>,
+    lead_time_days: Option<u32>,
+    detail: Value,
+    missing: Option<String>,
+}
+
+impl LineCost {
+    fn none(reason: String) -> Self {
+        Self {
+            basis: "none",
+            to_buy: None,
+            consumed: None,
+            stale: false,
+            supplier: None,
+            lead_time_days: None,
+            detail: Value::Null,
+            missing: Some(reason),
+        }
+    }
+}
+
+impl SourcingState {
+    pub fn is_empty(&self) -> bool {
+        self.catalogue.is_empty()
+            && self.policy.is_none()
+            && self.offers.is_empty()
+            && self.estimates.is_empty()
+    }
+
+    fn policy(&self) -> Result<&SourcingPolicy> {
+        self.policy.as_ref().ok_or_else(|| {
+            Error::invalid(
+                "sourcing policy",
+                "none is declared; declare the offer validity period, GST rate and approvers first",
+            )
+        })
+    }
+
+    fn offer(&self, offer: &Digest) -> Result<&OfferRecord> {
+        self.offers
+            .get(offer)
+            .ok_or_else(|| Error::not_found("offer", offer))
+    }
+
+    /// An offer or estimate is for something that exists and can be bought.
+    fn check_item(&self, item: &Item, products: &ProductState, tenant: &TenantState) -> Result<()> {
+        match item {
+            Item::Catalogue(id) => self
+                .catalogue
+                .contains_key(id)
+                .then_some(())
+                .ok_or_else(|| Error::not_found("catalogue item", id)),
+            Item::PartRevision(revision) => tenant
+                .revisions
+                .contains_key(revision)
+                .then_some(())
+                .ok_or_else(|| Error::not_found("part revision", revision)),
+            Item::External(artifact) => tenant
+                .artifacts
+                .contains_key(artifact)
+                .then_some(())
+                .ok_or_else(|| Error::not_found("artifact", artifact)),
+            Item::ProductRevision(revision) => {
+                products
+                    .revisions
+                    .contains_key(revision)
+                    .then_some(())
+                    .ok_or_else(|| Error::not_found("product revision", revision))?;
+                Err(Error::invalid(
+                    "item",
+                    "a sub-assembly is costed from its own lines; price those instead",
+                ))
+            }
+        }
+    }
+
+    /// Checks that `record` is allowed, before it is written and on replay.
+    pub fn check(
+        &self,
+        record: &SourcingEvent,
+        products: &ProductState,
+        tenant: &TenantState,
+    ) -> Result<()> {
+        match record {
+            SourcingEvent::CatalogueItemAdded { item, content } => {
+                if self.catalogue.contains_key(item) {
+                    return Err(Error::invalid(
+                        "catalogue id",
+                        format!("catalogue item {item} already exists; a changed specification is a new item"),
+                    ));
+                }
+                check_text("catalogue item name", &content.name)?;
+                check_text("catalogue item class", &content.class)?;
+                if let Some(standard) = &content.standard {
+                    check_text("standard", standard)?;
+                }
+                if content.attributes.is_empty() {
+                    return Err(Error::invalid(
+                        "catalogue item",
+                        "it has no attributes, so no offer could be compared with it",
+                    ));
+                }
+                check_attributes(&content.attributes)
+            }
+            SourcingEvent::CataloguePreferenceSet { item, preferred } => {
+                let record = self
+                    .catalogue
+                    .get(item)
+                    .ok_or_else(|| Error::not_found("catalogue item", item))?;
+                if record.preferred == *preferred {
+                    return Err(Error::invalid(
+                        "catalogue item",
+                        format!("{item} already has that preference"),
+                    ));
+                }
+                Ok(())
+            }
+            SourcingEvent::PolicyDeclared { content } => {
+                if self.policy.as_ref() == Some(content) {
+                    return Err(Error::invalid("sourcing policy", "already current"));
+                }
+                content.validate()
+            }
+            SourcingEvent::OfferRecorded { offer, content } => {
+                if &content.id()? != offer {
+                    return Err(Error::invalid(
+                        "offer",
+                        "its identifier is not the hash of its contents",
+                    ));
+                }
+                if self.offers.contains_key(offer) {
+                    return Err(Error::invalid(
+                        "offer",
+                        format!("an identical offer {offer} is already recorded"),
+                    ));
+                }
+                self.policy()?;
+                let spec = &content.spec;
+                self.check_item(&spec.item, products, tenant)?;
+                if !tenant.artifacts.contains_key(&content.capture) {
+                    return Err(Error::not_found("listing capture", &content.capture));
+                }
+                check_text("supplier", &spec.supplier)?;
+                check_text("offer link", &spec.url)?;
+                if !(spec.url.starts_with("https://") || spec.url.starts_with("http://")) {
+                    return Err(Error::invalid(
+                        "offer link",
+                        "it must start with https:// or http://",
+                    ));
+                }
+                if let Some(price) = &spec.price {
+                    check_currency(&price.currency)?;
+                    if price.minor_units == 0 {
+                        return Err(Error::invalid(
+                            "price",
+                            "it is zero; leave the price out if the listing does not state one",
+                        ));
+                    }
+                }
+                if let Some(pack) = &spec.pack {
+                    if pack.value.micro() == 0 {
+                        return Err(Error::invalid(
+                            "pack size",
+                            "it is zero; leave it out if the listing does not state one",
+                        ));
+                    }
+                }
+                check_attributes(&spec.attributes)
+            }
+            SourcingEvent::AlternateApproved { offer } => {
+                let record = self.offer(offer)?;
+                if record.rejected.is_some() {
+                    return Err(Error::invalid("offer", format!("{offer} was rejected")));
+                }
+                if record.approved_by.is_some() {
+                    return Err(Error::invalid(
+                        "offer",
+                        format!("{offer} is already approved"),
+                    ));
+                }
+                if self.full_match(&record.content.spec) {
+                    return Err(Error::invalid(
+                        "offer",
+                        format!("{offer} matches its catalogue item fully and needs no approval"),
+                    ));
+                }
+                Ok(())
+            }
+            SourcingEvent::OfferRejected { offer, reason } => {
+                if self.offer(offer)?.rejected.is_some() {
+                    return Err(Error::invalid(
+                        "offer",
+                        format!("{offer} is already rejected"),
+                    ));
+                }
+                check_text("reason", reason)
+            }
+            SourcingEvent::EstimateRecorded { content } => {
+                self.check_item(&content.item, products, tenant)?;
+                if content.per.value.micro() == 0 {
+                    return Err(Error::invalid("estimate", "the amount it is for is zero"));
+                }
+                check_text("estimate reason", &content.reason)
+            }
+        }
+    }
+
+    pub fn apply(&mut self, record: &SourcingEvent, actor: &ActorId, at_ms: u64) {
+        match record {
+            SourcingEvent::CatalogueItemAdded { item, content } => {
+                self.catalogue.insert(
+                    item.clone(),
+                    CatalogueRecord {
+                        content: content.clone(),
+                        preferred: false,
+                    },
+                );
+            }
+            SourcingEvent::CataloguePreferenceSet { item, preferred } => {
+                if let Some(record) = self.catalogue.get_mut(item) {
+                    record.preferred = *preferred;
+                }
+            }
+            SourcingEvent::PolicyDeclared { content } => self.policy = Some(content.clone()),
+            SourcingEvent::OfferRecorded { offer, content } => {
+                self.offers.insert(
+                    offer.clone(),
+                    OfferRecord {
+                        content: content.clone(),
+                        recorded_by: actor.clone(),
+                        recorded_at_ms: at_ms,
+                        approved_by: None,
+                        rejected: None,
+                    },
+                );
+            }
+            SourcingEvent::AlternateApproved { offer } => {
+                if let Some(record) = self.offers.get_mut(offer) {
+                    record.approved_by = Some(actor.clone());
+                }
+            }
+            SourcingEvent::OfferRejected { offer, reason } => {
+                if let Some(record) = self.offers.get_mut(offer) {
+                    record.rejected = Some(Rejection {
+                        by: actor.clone(),
+                        reason: reason.clone(),
+                    });
+                }
+            }
+            SourcingEvent::EstimateRecorded { content } => {
+                self.estimates
+                    .retain(|record| record.content.item != content.item);
+                self.estimates.push(EstimateRecord {
+                    content: content.clone(),
+                    by: actor.clone(),
+                    at_ms,
+                });
+            }
+        }
+    }
+
+    /// Each wanted attribute against what the offer states. An offer for an
+    /// exact part revision or file has nothing to compare.
+    pub fn compare(&self, spec: &OfferSpec) -> BTreeMap<String, Verdict> {
+        let Item::Catalogue(id) = &spec.item else {
+            return BTreeMap::new();
+        };
+        let Some(wanted) = self.catalogue.get(id) else {
+            return BTreeMap::new();
+        };
+        wanted
+            .content
+            .attributes
+            .iter()
+            .map(|(key, want)| {
+                let verdict = match spec.attributes.get(key) {
+                    None => Verdict::NotStated,
+                    Some(stated) if want.matches(stated) => Verdict::Match,
+                    Some(_) => Verdict::Mismatch,
+                };
+                (key.clone(), verdict)
+            })
+            .collect()
+    }
+
+    fn full_match(&self, spec: &OfferSpec) -> bool {
+        self.compare(spec)
+            .values()
+            .all(|verdict| *verdict == Verdict::Match)
+    }
+
+    fn expires_at_ms(&self, record: &OfferRecord) -> Option<u64> {
+        let days = u64::from(self.policy.as_ref()?.offer_validity_days);
+        record.recorded_at_ms.checked_add(days.checked_mul(DAY_MS)?)
+    }
+
+    fn is_stale(&self, record: &OfferRecord, now_ms: u64) -> bool {
+        self.expires_at_ms(record)
+            .is_none_or(|expires| now_ms >= expires)
+    }
+
+    /// An offer's standing: rejected, usable as a match, usable as an approved
+    /// alternate, or waiting for a named approver.
+    fn standing(&self, record: &OfferRecord) -> &'static str {
+        if record.rejected.is_some() {
+            "rejected"
+        } else if self.full_match(&record.content.spec) {
+            "match"
+        } else if record.approved_by.is_some() {
+            "approved_alternate"
+        } else {
+            "alternate_needs_approval"
+        }
+    }
+
+    fn offer_view(&self, offer: &Digest, record: &OfferRecord, now_ms: u64) -> Value {
+        json!({
+            "offer": offer,
+            "content": record.content,
+            "recorded_by": record.recorded_by,
+            "recorded_at_ms": record.recorded_at_ms,
+            "expires_at_ms": self.expires_at_ms(record),
+            "stale": self.is_stale(record, now_ms),
+            "comparison": self.compare(&record.content.spec),
+            "standing": self.standing(record),
+            "approved_by": record.approved_by,
+            "rejected": record.rejected,
+        })
+    }
+
+    fn require_approver(&self, actor: &ActorId, action: &str) -> Result<()> {
+        if self.policy()?.approvers.contains(actor) {
+            Ok(())
+        } else {
+            Err(Error::invalid(
+                "approver",
+                format!("{actor} is not a declared approver, so cannot {action}; ask a person named in the sourcing policy"),
+            ))
+        }
+    }
+
+    /// Works out what a command will record and what it replies.
+    pub fn plan(
+        &self,
+        command: SourcingCommand,
+        products: &ProductState,
+        tenant: &TenantState,
+        env: &Env<'_>,
+    ) -> Result<(Option<SourcingEvent>, ToolResult)> {
+        match command {
+            SourcingCommand::AddCatalogueItem { item, content } => {
+                let result = ToolResult::success(format!("Added catalogue item {item}."))
+                    .meta("catalogue_item", item.as_str())
+                    .next("Use it as a line item, and record offers for it with offer.record.");
+                Ok((
+                    Some(SourcingEvent::CatalogueItemAdded { item, content }),
+                    result,
+                ))
+            }
+            SourcingCommand::Prefer { item, preferred } => {
+                self.require_approver(env.actor, "set a preferred item")?;
+                let result = ToolResult::success(format!(
+                    "Catalogue item {item} is {} preferred.",
+                    if preferred { "now" } else { "no longer" }
+                ));
+                Ok((
+                    Some(SourcingEvent::CataloguePreferenceSet { item, preferred }),
+                    result,
+                ))
+            }
+            SourcingCommand::DeclarePolicy { content } => {
+                let result = ToolResult::success("Declared the sourcing policy.")
+                    .meta("policy", content.id()?.as_str());
+                Ok((Some(SourcingEvent::PolicyDeclared { content }), result))
+            }
+            SourcingCommand::RecordOffer { spec, capture, .. } => {
+                let content = OfferContent {
+                    spec,
+                    capture: Digest::of(&capture),
+                };
+                let offer = content.id()?;
+                let comparison = self.compare(&content.spec);
+                let full = comparison
+                    .values()
+                    .all(|verdict| *verdict == Verdict::Match);
+                let mut result = ToolResult::success(format!(
+                    "Recorded offer {offer} from {}: {}.",
+                    content.spec.supplier,
+                    if full {
+                        "it matches and may be used"
+                    } else {
+                        "it is an alternate and is left out of every cost until a named approver accepts it"
+                    }
+                ))
+                .artifact(content.capture.clone())
+                .meta("offer", offer.as_str())
+                .meta("comparison", json!(comparison))
+                .meta("standing", if full { "match" } else { "alternate_needs_approval" });
+                for (what, stated) in [
+                    ("price", content.spec.price.is_some()),
+                    ("pack size", content.spec.pack.is_some()),
+                    ("lead time", content.spec.lead_time_days.is_some()),
+                ] {
+                    if !stated {
+                        result
+                            .findings
+                            .push(format!("The listing's {what} is not stated."));
+                    }
+                }
+                if !full {
+                    result = result.next(
+                        "A named approver other than the recorder may accept it with offer.approve_alternate, or anyone may reject it with a reason.",
+                    );
+                }
+                Ok((
+                    Some(SourcingEvent::OfferRecorded { offer, content }),
+                    result,
+                ))
+            }
+            SourcingCommand::ApproveAlternate { offer } => {
+                let record = self.offer(&offer)?;
+                self.require_approver(env.actor, "approve an alternate")?;
+                if &record.recorded_by == env.actor {
+                    return Err(Error::invalid(
+                        "approver",
+                        format!("{} recorded this offer and cannot approve it; another named approver must", env.actor),
+                    ));
+                }
+                let result =
+                    ToolResult::success(format!("Approved offer {offer} as an alternate."))
+                        .meta("offer", offer.as_str());
+                Ok((Some(SourcingEvent::AlternateApproved { offer }), result))
+            }
+            SourcingCommand::RejectOffer { offer, reason } => {
+                let result = ToolResult::success(format!("Rejected offer {offer}."))
+                    .meta("offer", offer.as_str());
+                Ok((Some(SourcingEvent::OfferRejected { offer, reason }), result))
+            }
+            SourcingCommand::ShowOffer { offer } => {
+                let record = self.offer(&offer)?;
+                let view = self.offer_view(&offer, record, env.now_ms);
+                let mut result = ToolResult::success(format!(
+                    "Offer {offer} from {} is {}.",
+                    record.content.spec.supplier,
+                    self.standing(record)
+                ));
+                if let Value::Object(fields) = view {
+                    result.metadata.extend(fields);
+                }
+                Ok((None, result))
+            }
+            SourcingCommand::ListOffers { item } => {
+                let offers: Vec<Value> = self
+                    .offers
+                    .iter()
+                    .filter(|(_, record)| record.content.spec.item == item)
+                    .map(|(offer, record)| self.offer_view(offer, record, env.now_ms))
+                    .collect();
+                Ok((
+                    None,
+                    ToolResult::success(format!("Found {} offer(s) for the item.", offers.len()))
+                        .meta("item", json!(item))
+                        .meta("offers", offers),
+                ))
+            }
+            SourcingCommand::RecordEstimate { content } => {
+                let result = ToolResult::success(
+                    "Recorded the estimate. A cost that uses it is labelled estimated and is not complete.",
+                );
+                Ok((Some(SourcingEvent::EstimateRecorded { content }), result))
+            }
+            SourcingCommand::RollUp {
+                revision,
+                quantities,
+            } => Ok((
+                None,
+                self.roll_up(&revision, &quantities, products, tenant, env)?,
+            )),
+        }
+    }
+
+    /// The offer to cost a line from: not rejected, a match or an approved
+    /// alternate, with a price and a pack size in the line's unit. A current
+    /// offer beats a stale one; then the lowest cost to buy wins.
+    fn offered(
+        &self,
+        item: &Item,
+        need_micro: u128,
+        unit: Unit,
+        policy: &SourcingPolicy,
+        now_ms: u64,
+    ) -> std::result::Result<LineCost, String> {
+        let mut best: Option<(bool, u64, &Digest, LineCost)> = None;
+        let mut reasons = BTreeSet::new();
+        for (offer, record) in &self.offers {
+            let spec = &record.content.spec;
+            if &spec.item != item {
+                continue;
+            }
+            match self.standing(record) {
+                "rejected" => {
+                    reasons.insert("an offer was rejected".to_owned());
+                    continue;
+                }
+                "alternate_needs_approval" => {
+                    reasons.insert("an alternate waits for a named approver".to_owned());
+                    continue;
+                }
+                _ => {}
+            }
+            let (Some(price), Some(pack)) = (&spec.price, &spec.pack) else {
+                reasons.insert("an offer states no price or no pack size".to_owned());
+                continue;
+            };
+            if pack.unit != unit {
+                reasons.insert(format!(
+                    "an offer's pack is in {}, not {}",
+                    pack.unit.as_str(),
+                    unit.as_str()
+                ));
+                continue;
+            }
+            let rate = if price.currency == BASE_CURRENCY {
+                MICRO
+            } else if let Some(rate) = policy.fx.get(&price.currency) {
+                u128::from(rate.nzd_per_unit.micro())
+            } else {
+                reasons.insert(format!(
+                    "no exchange rate is declared for {}",
+                    price.currency
+                ));
+                continue;
+            };
+            let pack_micro = u128::from(pack.value.micro());
+            let packs = need_micro.div_ceil(pack_micro);
+            let unit_price = u128::from(price.minor_units);
+            let nzd = |minor: Option<u128>| {
+                amount(
+                    round_ratio(minor?.checked_mul(rate)?, MICRO)?,
+                    price.gst,
+                    policy.gst_basis_points,
+                )
+            };
+            let to_buy = nzd(packs.checked_mul(unit_price));
+            let consumed = nzd(unit_price
+                .checked_mul(need_micro)
+                .and_then(|total| round_ratio(total, pack_micro)));
+            let (Some(to_buy), Some(consumed)) = (to_buy, consumed) else {
+                reasons.insert("an offer's cost is too large to hold".to_owned());
+                continue;
+            };
+            let stale = self.is_stale(record, now_ms);
+            let rank = (stale, to_buy.ex_gst_cents, offer);
+            if best
+                .as_ref()
+                .is_none_or(|(s, cost, digest, _)| rank < (*s, *cost, *digest))
+            {
+                let cost = LineCost {
+                    basis: "offered",
+                    to_buy: Some(to_buy),
+                    consumed: Some(consumed),
+                    stale,
+                    supplier: Some(spec.supplier.clone()),
+                    lead_time_days: spec.lead_time_days,
+                    detail: json!({
+                        "offer": offer,
+                        "supplier": spec.supplier,
+                        "standing": self.standing(record),
+                        "packs": u64::try_from(packs).ok(),
+                        "pack": pack,
+                        "pack_price": price,
+                        "nzd_per_unit": (price.currency != BASE_CURRENCY)
+                            .then(|| policy.fx.get(&price.currency)),
+                    }),
+                    missing: stale
+                        .then(|| "its offer is past the declared validity period".to_owned()),
+                };
+                best = Some((stale, to_buy.ex_gst_cents, offer, cost));
+            }
+        }
+        best.map(|(_, _, _, cost)| cost).ok_or_else(|| {
+            if reasons.is_empty() {
+                "no offer is recorded".to_owned()
+            } else {
+                reasons.into_iter().collect::<Vec<_>>().join("; ")
+            }
+        })
+    }
+
+    fn quoted(
+        item: &Item,
+        need_micro: u128,
+        unit: Unit,
+        env: &Env<'_>,
+    ) -> std::result::Result<LineCost, String> {
+        let Item::PartRevision(revision) = item else {
+            return Err("only a part revision can be made in house".to_owned());
+        };
+        let count = (unit == Unit::Each && need_micro.is_multiple_of(MICRO))
+            .then(|| u32::try_from(need_micro / MICRO).ok())
+            .flatten()
+            .ok_or("a made part is quoted as a whole number of items")?;
+        let best = env
+            .valid_quotes
+            .iter()
+            .filter(|(_, quote)| &quote.revision == revision && quote.price.quantity == count)
+            .min_by_key(|(digest, quote)| (quote.price.total.ex_gst_cents, *digest));
+        let Some((digest, quote)) = best else {
+            return Err(format!(
+                "no valid quote for a quantity of {count}; run request_quote for this revision with --quantity {count}"
+            ));
+        };
+        let total = quote.price.total;
+        let cents = |value: i64| {
+            u64::try_from(value).map_err(|_| "its quote holds a negative amount".to_owned())
+        };
+        let cost = Amount {
+            ex_gst_cents: cents(total.ex_gst_cents)?,
+            gst_cents: cents(total.gst_cents)?,
+            incl_gst_cents: cents(total.incl_gst_cents)?,
+        };
+        Ok(LineCost {
+            basis: "quoted",
+            to_buy: Some(cost),
+            consumed: Some(cost),
+            stale: false,
+            supplier: None,
+            lead_time_days: None,
+            detail: json!({
+                "quote": digest,
+                "profile": quote.profile_name,
+                "price_book": quote.price_book,
+                "expires_at_ms": quote.expires_at_ms,
+            }),
+            missing: None,
+        })
+    }
+
+    fn estimated(
+        &self,
+        item: &Item,
+        need_micro: u128,
+        unit: Unit,
+        policy: &SourcingPolicy,
+    ) -> Option<LineCost> {
+        let record = self
+            .estimates
+            .iter()
+            .find(|record| &record.content.item == item && record.content.per.unit == unit)?;
+        let per = u128::from(record.content.per.value.micro());
+        let cents = round_ratio(
+            u128::from(record.content.cents_ex_gst).checked_mul(need_micro)?,
+            per,
+        )?;
+        let cost = amount(cents, Gst::Excluded, policy.gst_basis_points)?;
+        Some(LineCost {
+            basis: "estimated",
+            to_buy: Some(cost),
+            consumed: Some(cost),
+            stale: false,
+            supplier: None,
+            lead_time_days: None,
+            detail: json!({ "estimate": record }),
+            missing: Some("its cost is an estimate, not a quote or an offer".to_owned()),
+        })
+    }
+
+    fn line_cost(
+        &self,
+        item: &Item,
+        route: Route,
+        need_micro: u128,
+        unit: Unit,
+        policy: &SourcingPolicy,
+        env: &Env<'_>,
+    ) -> LineCost {
+        let firm = match route {
+            Route::Make => Self::quoted(item, need_micro, unit, env),
+            Route::Buy | Route::BuyCustom => {
+                self.offered(item, need_micro, unit, policy, env.now_ms)
+            }
+        };
+        match firm {
+            Ok(cost) => cost,
+            Err(reason) => self
+                .estimated(item, need_micro, unit, policy)
+                .unwrap_or_else(|| LineCost::none(reason)),
+        }
+    }
+
+    fn roll_up(
+        &self,
+        revision: &Digest,
+        quantities: &[u32],
+        products: &ProductState,
+        tenant: &TenantState,
+        env: &Env<'_>,
+    ) -> Result<ToolResult> {
+        let policy = self.policy()?;
+        if quantities.is_empty()
+            || quantities.len() > MAX_BUILD_QUANTITIES
+            || quantities.contains(&0)
+        {
+            return Err(Error::invalid(
+                "build quantities",
+                format!("give 1 to {MAX_BUILD_QUANTITIES} quantities, each above zero"),
+            ));
+        }
+        let content = products
+            .revisions
+            .get(revision)
+            .ok_or_else(|| Error::not_found("product revision", revision))?;
+        let flat = products.flatten(revision)?;
+        let too_large = || Error::invalid("cost", "a total is too large to hold");
+        let mut builds = Vec::new();
+        let mut all_complete = true;
+        let mut offers_used = BTreeSet::new();
+        let mut quotes_used = BTreeSet::new();
+        for &build in quantities {
+            let mut lines = Vec::new();
+            let mut subtotals: BTreeMap<&str, Amount> = BTreeMap::new();
+            let mut to_buy = Amount::default();
+            let mut consumed = Amount::default();
+            let mut missing = Vec::new();
+            let (mut unpriced, mut stale, mut estimated) = (0u32, 0u32, 0u32);
+            let mut suppliers: BTreeMap<String, (u32, Amount)> = BTreeMap::new();
+            let mut longest: Option<u32> = None;
+            let mut lead_not_stated = Vec::new();
+            for (item, route, quantity) in &flat {
+                let need = u128::from(quantity.value.micro())
+                    .checked_mul(u128::from(build))
+                    .ok_or_else(too_large)?;
+                let cost = self.line_cost(item, *route, need, quantity.unit, policy, env);
+                let mut entry = products.describe(item, tenant);
+                let label = entry["name"]
+                    .as_str()
+                    .map_or_else(|| item.reference(), str::to_owned);
+                entry["route"] = json!(route);
+                entry["need"] =
+                    json!({ "value": crate::product::micro_text(need), "unit": quantity.unit });
+                entry["basis"] = json!(cost.basis);
+                entry["to_buy"] = json!(cost.to_buy);
+                entry["consumed"] = json!(cost.consumed);
+                entry["stale"] = json!(cost.stale);
+                entry["lead_time_days"] = json!(cost.lead_time_days);
+                entry["source"] = cost.detail.clone();
+                if let Some(reason) = &cost.missing {
+                    entry["missing"] = json!(reason);
+                    missing.push(format!("{label}: {reason}"));
+                }
+                match cost.basis {
+                    "none" => unpriced += 1,
+                    "estimated" => estimated += 1,
+                    _ => {}
+                }
+                if cost.stale {
+                    stale += 1;
+                }
+                if let (Some(buy), Some(used)) = (cost.to_buy, cost.consumed) {
+                    let slot = subtotals.entry(cost.basis).or_default();
+                    *slot = slot.add(buy).ok_or_else(too_large)?;
+                    to_buy = to_buy.add(buy).ok_or_else(too_large)?;
+                    consumed = consumed.add(used).ok_or_else(too_large)?;
+                    if let Some(supplier) = &cost.supplier {
+                        let slot = suppliers.entry(supplier.clone()).or_default();
+                        slot.0 += 1;
+                        slot.1 = slot.1.add(buy).ok_or_else(too_large)?;
+                    }
+                }
+                match cost.lead_time_days {
+                    Some(days) => longest = Some(longest.map_or(days, |known| known.max(days))),
+                    None => lead_not_stated.push(label),
+                }
+                if let Some(offer) = cost.detail.get("offer").and_then(Value::as_str) {
+                    offers_used.insert(offer.to_owned());
+                }
+                if let Some(quote) = cost.detail.get("quote").and_then(Value::as_str) {
+                    quotes_used.insert(quote.to_owned());
+                }
+                lines.push(entry);
+            }
+            let complete = unpriced == 0 && estimated == 0 && stale == 0;
+            all_complete &= complete;
+            builds.push(json!({
+                "build_quantity": build,
+                "complete": complete,
+                "lines": lines,
+                "subtotals_to_buy": subtotals,
+                "priced_to_buy": to_buy,
+                "priced_consumed": consumed,
+                "unpriced_lines": unpriced,
+                "estimated_lines": estimated,
+                "stale_lines": stale,
+                "missing": missing,
+                "by_supplier": suppliers
+                    .into_iter()
+                    .map(|(supplier, (lines, to_buy))| json!({ "supplier": supplier, "lines": lines, "to_buy": to_buy }))
+                    .collect::<Vec<_>>(),
+                "lead_time": { "longest_stated_days": longest, "not_stated": lead_not_stated },
+            }));
+        }
+        let mut result = ToolResult::success(format!(
+            "Costed product {} revision {revision} at {} build quantit{}: {}.",
+            content.product,
+            quantities.len(),
+            if quantities.len() == 1 { "y" } else { "ies" },
+            if all_complete {
+                "every total is complete"
+            } else {
+                "at least one total is incomplete"
+            }
+        ))
+        .meta("product", content.product.as_str())
+        .meta("product_revision", revision.as_str())
+        .meta("currency", BASE_CURRENCY)
+        .meta("complete", all_complete)
+        .meta("builds", builds)
+        .meta(
+            "bound_to",
+            json!({
+                "product_revision": revision,
+                "sourcing_policy": policy.id()?,
+                "offers": offers_used,
+                "quotes": quotes_used,
+            }),
+        )
+        .meta(
+            "assumptions",
+            json!([
+                "Amounts are NZD cents: ex GST first, then GST and incl GST.",
+                "A priced total sums only the lines that have a price; it is the product's cost only when complete is true.",
+                "To buy counts whole packs. Consumed counts only what the build uses.",
+                "An offer priced without GST has GST added at the declared rate. Freight and duty are not included unless they are lines.",
+            ]),
+        );
+        if !all_complete {
+            result.findings.push(
+                "At least one total is incomplete: a line has no price, an estimate or a stale offer."
+                    .to_owned(),
+            );
+            result = result.next("Read each build's missing list, then record offers, request quotes or get an alternate approved.");
+        }
+        Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn gst_is_split_out_of_an_inclusive_price_and_added_to_an_exclusive_one() {
+        // $11.50 including 15% GST is $10.00 plus $1.50.
+        assert_eq!(
+            amount(1150, Gst::Included, 1500).unwrap(),
+            Amount {
+                ex_gst_cents: 1000,
+                gst_cents: 150,
+                incl_gst_cents: 1150
+            }
+        );
+        assert_eq!(
+            amount(1000, Gst::Excluded, 1500).unwrap(),
+            Amount {
+                ex_gst_cents: 1000,
+                gst_cents: 150,
+                incl_gst_cents: 1150
+            }
+        );
+        // Rounded to the nearest cent: 999 / 1.15 = 868.69...
+        assert_eq!(amount(999, Gst::Included, 1500).unwrap().ex_gst_cents, 869);
+    }
+
+    #[test]
+    fn a_number_needs_a_unit_and_words_compare_loosely() {
+        assert!(serde_json::from_str::<AttrValue>(r#"{"value":"5"}"#).is_err());
+        let five_mm: AttrValue = serde_json::from_str(r#"{"value":5,"unit":"mm"}"#).unwrap();
+        let five_mm_text: AttrValue =
+            serde_json::from_str(r#"{"value":"5.0","unit":"MM"}"#).unwrap();
+        let five_in: AttrValue = serde_json::from_str(r#"{"value":5,"unit":"in"}"#).unwrap();
+        assert!(five_mm.matches(&five_mm_text));
+        assert!(!five_mm.matches(&five_in));
+        let a2: AttrValue = serde_json::from_str(r#"{"text":"A2-70"}"#).unwrap();
+        let spaced: AttrValue = serde_json::from_str(r#"{"text":"  a2-70 "}"#).unwrap();
+        assert!(a2.matches(&spaced));
+        assert!(!a2.matches(&five_mm));
+    }
+}

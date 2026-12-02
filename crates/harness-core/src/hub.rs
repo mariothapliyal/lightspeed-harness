@@ -26,6 +26,7 @@ use crate::research::ResearchCommand;
 use crate::result::ToolResult;
 use crate::revision::RevisionContent;
 use crate::shop::{MachineProfile, PriceBook};
+use crate::sourcing::{Env, SourcingCommand};
 use crate::state::TenantState;
 use crate::units::LengthUnit;
 
@@ -194,6 +195,16 @@ impl Command {
         Self::Product(ProductCommand::Update { .. }) => "product.update",
         Self::Product(ProductCommand::Bom { .. }) => "product.bom",
         Self::Product(ProductCommand::WhereUsed { .. }) => "product.where_used",
+        Self::Product(ProductCommand::Sourcing(SourcingCommand::AddCatalogueItem { .. })) => "catalogue.add",
+        Self::Product(ProductCommand::Sourcing(SourcingCommand::Prefer { .. })) => "catalogue.prefer",
+        Self::Product(ProductCommand::Sourcing(SourcingCommand::DeclarePolicy { .. })) => "sourcing.declare_policy",
+        Self::Product(ProductCommand::Sourcing(SourcingCommand::RecordOffer { .. })) => "offer.record",
+        Self::Product(ProductCommand::Sourcing(SourcingCommand::ApproveAlternate { .. })) => "offer.approve_alternate",
+        Self::Product(ProductCommand::Sourcing(SourcingCommand::RejectOffer { .. })) => "offer.reject",
+        Self::Product(ProductCommand::Sourcing(SourcingCommand::ShowOffer { .. })) => "offer.show",
+        Self::Product(ProductCommand::Sourcing(SourcingCommand::ListOffers { .. })) => "offer.list",
+        Self::Product(ProductCommand::Sourcing(SourcingCommand::RecordEstimate { .. })) => "cost.estimate",
+        Self::Product(ProductCommand::Sourcing(SourcingCommand::RollUp { .. })) => "cost.roll_up",
         Self::DeclareMachineProfile { .. } => "declare_machine_profile",
         Self::DeclarePriceBook { .. } => "declare_price_book",
         Self::CheckDfm { .. } => "check_dfm",
@@ -221,6 +232,7 @@ impl Command {
                     | Self::GetQuote { .. }
                     | Self::CompareQuotes { .. }
                     | Self::GetCapabilities
+                    | Self::Product(ProductCommand::Sourcing(SourcingCommand::RollUp { .. }))
             )
     }
 }
@@ -844,8 +856,31 @@ impl Hub {
                         "product development is open to staff only",
                     ));
                 }
-                let (record, result) = state.products.plan(command, state)?;
-                let plan = Plan::new(result);
+                let now_ms = self.clock.now_ms();
+                let mut valid_quotes = Vec::new();
+                if matches!(
+                    command,
+                    ProductCommand::Sourcing(SourcingCommand::RollUp { .. })
+                ) {
+                    for (digest, quote) in &state.quotes {
+                        if shop_commands::quote_status(state, shop, quote, now_ms)? == "valid" {
+                            valid_quotes.push((digest, quote));
+                        }
+                    }
+                }
+                let env = Env {
+                    now_ms,
+                    actor: &context.actor,
+                    valid_quotes,
+                };
+                let capture = command
+                    .capture()
+                    .map(|(bytes, media_type)| (bytes.to_vec(), media_type.to_owned()));
+                let (record, result) = state.products.plan(command, state, &env)?;
+                let mut plan = Plan::new(result);
+                if let Some((bytes, media_type)) = capture {
+                    plan.add_artifact(state, bytes, &media_type, "listing-capture");
+                }
                 match record {
                     Some(record) => plan.event(EventKind::Product { record }),
                     None => plan,

@@ -13,8 +13,9 @@ use serde_json::{json, Value};
 
 use crate::canonical;
 use crate::error::{Error, Result};
-use crate::ids::{Digest, PartId, ProductId};
+use crate::ids::{ActorId, CatalogueId, Digest, PartId, ProductId};
 use crate::result::ToolResult;
+use crate::sourcing::{Env, SourcingCommand, SourcingEvent, SourcingState};
 use crate::state::{TenantState, MAX_FIELD_LEN};
 
 /// Maximum number of lines in one product revision.
@@ -73,7 +74,7 @@ impl Decimal {
 }
 
 /// Writes millionths as a decimal with no trailing zeros.
-fn micro_text(micro: u128) -> String {
+pub(crate) fn micro_text(micro: u128) -> String {
     let unit = u128::from(MICRO);
     let whole = micro / unit;
     let fraction = micro % unit;
@@ -198,20 +199,24 @@ pub enum Item {
     /// A stored file the harness does not yet understand, such as a circuit
     /// board package or a firmware image.
     External(Digest),
+    /// A bought-in item, by its catalogue specification.
+    Catalogue(CatalogueId),
 }
 
 impl Item {
-    fn digest(&self) -> &Digest {
+    /// The hash or catalogue id the item is named by.
+    pub fn reference(&self) -> String {
         match self {
             Self::PartRevision(digest) | Self::ProductRevision(digest) | Self::External(digest) => {
-                digest
+                digest.to_string()
             }
+            Self::Catalogue(id) => id.to_string(),
         }
     }
 }
 
 /// How a line is supplied.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Route {
     /// Made in house on a declared process.
@@ -268,19 +273,27 @@ pub enum ProductEvent {
         revision: Digest,
         content: ProductRevisionContent,
     },
+    /// A catalogue, offer, policy or estimate record.
+    Sourcing {
+        record: SourcingEvent,
+    },
 }
 
 impl ProductEvent {
     /// Stored files this record relies on.
-    pub fn artifacts(&self) -> impl Iterator<Item = &Digest> {
-        let lines: &[Line] = match self {
-            Self::Created { .. } => &[],
-            Self::RevisionCreated { content, .. } => &content.lines,
-        };
-        lines.iter().filter_map(|line| match &line.item {
-            Item::External(artifact) => Some(artifact),
-            Item::PartRevision(_) | Item::ProductRevision(_) => None,
-        })
+    pub fn artifacts(&self) -> Vec<&Digest> {
+        match self {
+            Self::Created { .. } => Vec::new(),
+            Self::RevisionCreated { content, .. } => content
+                .lines
+                .iter()
+                .filter_map(|line| match &line.item {
+                    Item::External(artifact) => Some(artifact),
+                    _ => None,
+                })
+                .collect(),
+            Self::Sourcing { record } => record.artifact().into_iter().collect(),
+        }
     }
 }
 
@@ -324,20 +337,39 @@ pub enum ProductCommand {
     WhereUsed {
         target: Target,
     },
+    /// A catalogue, offer, policy, estimate or cost command.
+    Sourcing(SourcingCommand),
+}
+
+impl ProductCommand {
+    /// A listing capture the command brings with it, and its media type.
+    pub fn capture(&self) -> Option<(&[u8], &str)> {
+        match self {
+            Self::Sourcing(SourcingCommand::RecordOffer {
+                capture,
+                capture_media_type,
+                ..
+            }) => Some((capture, capture_media_type)),
+            _ => None,
+        }
+    }
 }
 
 /// A line's total in one flattened bill of materials.
-type Flat = BTreeMap<(Item, Unit), u128>;
+type Flat = BTreeMap<(Item, Unit, Route), u128>;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProductState {
     pub products: BTreeMap<ProductId, Product>,
     pub revisions: BTreeMap<Digest, ProductRevisionContent>,
+    /// Catalogue items, offers, the sourcing policy and estimates.
+    #[serde(default, skip_serializing_if = "SourcingState::is_empty")]
+    pub sourcing: SourcingState,
 }
 
 impl ProductState {
     pub fn is_empty(&self) -> bool {
-        self.products.is_empty() && self.revisions.is_empty()
+        self.products.is_empty() && self.revisions.is_empty() && self.sourcing.is_empty()
     }
 
     pub fn check_limits(record: &ProductEvent) -> Result<()> {
@@ -353,6 +385,7 @@ impl ProductState {
         };
         match record {
             ProductEvent::Created { name, .. } => too_long("product name", name),
+            ProductEvent::Sourcing { .. } => Ok(()),
             ProductEvent::RevisionCreated { content, .. } => {
                 if content.lines.len() > MAX_LINES {
                     return Err(Error::invalid(
@@ -387,6 +420,7 @@ impl ProductState {
             ProductEvent::RevisionCreated { revision, content } => {
                 self.check_revision(revision, content, tenant)
             }
+            ProductEvent::Sourcing { record } => self.sourcing.check(record, self, tenant),
         }
     }
 
@@ -485,6 +519,11 @@ impl ProductState {
                     return Err(Error::not_found("artifact", artifact));
                 }
             }
+            Item::Catalogue(id) => {
+                if !self.sourcing.catalogue.contains_key(id) {
+                    return Err(Error::not_found("catalogue item", id));
+                }
+            }
             Item::ProductRevision(child) => {
                 if !self.revisions.contains_key(child) {
                     return Err(Error::not_found("product revision", child));
@@ -522,14 +561,15 @@ impl ProductState {
             }
             stack.extend(content.lines.iter().filter_map(|line| match &line.item {
                 Item::ProductRevision(child) => Some(child),
-                Item::PartRevision(_) | Item::External(_) => None,
+                _ => None,
             }));
         }
         false
     }
 
-    pub fn apply(&mut self, record: &ProductEvent) {
+    pub fn apply(&mut self, record: &ProductEvent, actor: &ActorId, at_ms: u64) {
         match record {
+            ProductEvent::Sourcing { record } => self.sourcing.apply(record, actor, at_ms),
             ProductEvent::Created { product, name } => {
                 self.products.insert(
                     product.clone(),
@@ -576,7 +616,7 @@ impl ProductState {
                 let product = &self.revisions.get(revision)?.product;
                 Item::ProductRevision(self.latest(product)?.clone())
             }
-            Item::External(_) => return None,
+            Item::External(_) | Item::Catalogue(_) => return None,
         };
         (&newest != item).then_some(newest)
     }
@@ -619,7 +659,7 @@ impl ProductState {
     }
 
     /// Every item that is not a sub-assembly, totalled through all levels.
-    pub fn flatten(&self, root: &Digest) -> Result<Vec<(Item, Quantity)>> {
+    pub fn flatten(&self, root: &Digest) -> Result<Vec<(Item, Route, Quantity)>> {
         let too_large = || Error::invalid("quantity", "a flattened total is too large to hold");
         let flat: Flat = self.fold_nested(root, |content, done: &BTreeMap<Digest, Flat>| {
             let mut total = Flat::new();
@@ -634,7 +674,9 @@ impl ProductState {
                         }
                     }
                     item => {
-                        let slot = total.entry((item.clone(), line.quantity.unit)).or_default();
+                        let slot = total
+                            .entry((item.clone(), line.quantity.unit, line.route))
+                            .or_default();
                         *slot = slot
                             .checked_add(u128::from(line.quantity.value.micro()))
                             .ok_or_else(too_large)?;
@@ -644,10 +686,11 @@ impl ProductState {
             Ok(total)
         })?;
         flat.into_iter()
-            .map(|((item, unit), micro)| {
+            .map(|((item, unit, route), micro)| {
                 let value = u64::try_from(micro).map_err(|_| too_large())?;
                 Ok((
                     item,
+                    route,
                     Quantity {
                         value: Decimal(value),
                         unit,
@@ -688,7 +731,7 @@ impl ProductState {
         found
     }
 
-    fn describe(&self, item: &Item, tenant: &TenantState) -> Value {
+    pub(crate) fn describe(&self, item: &Item, tenant: &TenantState) -> Value {
         let mut value = json!({ "item": item });
         match item {
             Item::PartRevision(revision) => {
@@ -706,6 +749,13 @@ impl ProductState {
                         .map(|product| &product.name));
                 }
             }
+            Item::Catalogue(id) => {
+                if let Some(record) = self.sourcing.catalogue.get(id) {
+                    value["name"] = json!(record.content.name);
+                    value["class"] = json!(record.content.class);
+                    value["preferred"] = json!(record.preferred);
+                }
+            }
             Item::External(artifact) => {
                 value["name"] = json!(tenant
                     .artifacts
@@ -721,8 +771,16 @@ impl ProductState {
         &self,
         command: ProductCommand,
         tenant: &TenantState,
+        env: &Env<'_>,
     ) -> Result<(Option<ProductEvent>, ToolResult)> {
         match command {
+            ProductCommand::Sourcing(command) => {
+                let (record, result) = self.sourcing.plan(command, self, tenant, env)?;
+                Ok((
+                    record.map(|record| ProductEvent::Sourcing { record }),
+                    result,
+                ))
+            }
             ProductCommand::Create { product, name } => {
                 let result = ToolResult::success(format!("Created product {product}."))
                     .meta("product", product.as_str())
@@ -814,7 +872,7 @@ impl ProductState {
             let newer = self.newer(&line.item, tenant);
             entry["current"] = json!(newer.is_none());
             if let Some(newer) = &newer {
-                entry["latest"] = json!(newer.digest());
+                entry["latest"] = json!(newer.reference());
                 out_of_date.push(line.designator.to_string());
             }
             if let Item::ProductRevision(child) = &line.item {
@@ -845,8 +903,9 @@ impl ProductState {
             let flat: Vec<Value> = self
                 .flatten(revision)?
                 .into_iter()
-                .map(|(item, quantity)| {
+                .map(|(item, route, quantity)| {
                     let mut entry = self.describe(&item, tenant);
+                    entry["route"] = json!(route);
                     entry["quantity"] = json!(quantity);
                     entry
                 })
@@ -879,9 +938,10 @@ impl ProductState {
                     Item::PartRevision(revision) => tenant.revisions.contains_key(revision),
                     Item::ProductRevision(revision) => self.revisions.contains_key(revision),
                     Item::External(artifact) => tenant.artifacts.contains_key(artifact),
+                    Item::Catalogue(id) => self.sourcing.catalogue.contains_key(id),
                 };
                 if !known {
-                    return Err(Error::not_found("item", item.digest()));
+                    return Err(Error::not_found("item", item.reference()));
                 }
                 vec![item.clone()]
             }

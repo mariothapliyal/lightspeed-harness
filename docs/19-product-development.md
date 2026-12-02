@@ -1,6 +1,6 @@
 ---
 title: "Harness: product development"
-status: Step 1 built; the rest proposed
+status: Steps 1 and 2 built except import and export; the rest proposed
 last_updated_utc: "2026-12-02"
 ---
 
@@ -10,7 +10,7 @@ Product development is where agents and people take a whole product from an idea
 
 It is a module of this repository, not a separate product. It uses the same hub, event log, artifact store, tenant boundary and result shape as everything else.
 
-**Status: build step 1 is built and tested. Everything else on this page is proposed.** [Built so far](#built-so-far) says exactly what exists. The page was written on 2026-12-02 from reading the documents and code at commit `a3e8ea5`. No design decision here is final until Mario approves it. Each [decision below](#decisions-for-mario) has a default that holds until Mario says otherwise.
+**Status: build steps 1 and 2 are built and tested, except import and export. Everything else on this page is proposed.** [Built so far](#built-so-far) says exactly what exists. The page was written on 2026-12-02 from reading the documents and code at commit `a3e8ea5`. No design decision here is final until Mario approves it. Each [decision below](#decisions-for-mario) has a default that holds until Mario says otherwise.
 
 Mario's instructions of 2026-12-02, which this page is designed around:
 
@@ -215,7 +215,7 @@ One product revision gives four views. Each is computed by the hub from the log.
 
 **Where-used** works in the other direction: from a part revision, catalogue item, offer or supplier to every product revision and build that uses it.
 
-A product revision example, as designed. Step 1 stores `product`, `parent` and `lines`, with part revisions, product revisions and external artifacts as items; catalogue items, interfaces and source come with later steps. A quantity value may be written as a number or a string; it is stored as an exact decimal string with at most six decimal places, so it hashes the same everywhere.
+A product revision example, as designed. Steps 1 and 2 store `product`, `parent` and `lines`, with part revisions, product revisions, catalogue items and external artifacts as items; interfaces and source come with later steps. A quantity value may be written as a number or a string; it is stored as an exact decimal string with at most six decimal places, so it hashes the same everywhere.
 
 ```json
 {
@@ -517,8 +517,8 @@ Names are indicative. Every command returns the standard [result shape](04-tools
 |---|---|---|
 | Product | `product.create`, `product.revise`, `product.update`, `product.bom`, `product.where_used` | A line has no unit, an unknown item or a duplicate designator; the product contains itself; `update` when nothing is out of date |
 | Catalogue | `catalogue.add`, `catalogue.prefer` | An attribute has no unit; `prefer` is called by an agent |
-| Offer | `offer.record`, `offer.approve_alternate`, `offer.compare` | No capture stored; no validity period declared; an agent approves |
-| Cost | `cost.roll_up` | Never refused; returns complete or incomplete with what is missing |
+| Offer | `sourcing.declare_policy`, `offer.record`, `offer.approve_alternate`, `offer.reject`, `offer.show`, `offer.list` | No capture stored; no validity period declared; the approver is not named in the policy or recorded the offer |
+| Cost | `cost.roll_up`, `cost.estimate` | No sourcing policy is declared, or no build quantity is given. Otherwise it returns complete or incomplete with what is missing |
 | Design | `design.submit`, `design.rebuild`, `design.check` | The rebuild differs from declared outputs; the source kind is undeclared; the worker is not pinned |
 | Interface | `interface.define`, `interface.check` | A side names geometry that does not exist |
 | Study | `study.open`, `study.add_candidate`, `study.conclude`, `study.choose` | No budget; budget spent; `choose` by an agent below the level that allows it |
@@ -546,7 +546,7 @@ Ordered by dependency. Each step ends with a proof, not a date. Steps 1 to 4 nee
 | Step | Build | Depends on | Exit proof |
 |---|---|---|---|
 | 1 (built) | Products, product revisions, lines, nesting, where-used, engineering BOM | Phase 0 | A product of imported parts replays from the log. A new part revision shows the product as out of date, and `product.update` records a new product revision. Where-used finds every product that uses a part |
-| 2 | Catalogue items, offers with captures, attribute comparison, alternates, costed and sourcing BOM, import and export | Step 1, phase 2 quotes | A roll-up matches a hand calculation, ex GST and incl GST. A line with no price makes the total incomplete. An expired offer is flagged. An agent's attempt to approve an alternate is refused |
+| 2 (built, except import and export) | Catalogue items, offers with captures, attribute comparison, alternates, costed and sourcing BOM, import and export | Step 1, phase 2 quotes | A roll-up matches a hand calculation, ex GST and incl GST. A line with no price makes the total incomplete. An expired offer is flagged. An agent's attempt to approve an alternate is refused |
 | 3 | Builds, line status, as-built BOM, assembly procedure through the run ledger | Step 2, run ledger | One unit is built on paper from fixtures: every line has a recorded source, a substitution appears as a deviation, and the hub computes the difference from the engineering BOM |
 | 4 | Product requirements, verification matrix, assumptions and batched questions | Step 1 | A requirement shows verified only with evidence for the exact hashes, and goes stale on a change. A different answer to an assumption marks its dependents stale |
 | 5 | Design submissions: sandboxed rebuild, parameters, predictions, source kinds. First product tasks in the suite | Roadmap phase 3 worker | The same source and versions give the same digests. A submission whose outputs differ from the rebuild is refused. A stand-in agent takes a brief to a checked candidate |
@@ -573,9 +573,40 @@ Step 1 is in `crates/harness-core/src/product.rs`, with its proof in `crates/har
 | `product.bom` | `lsh product bom <revision> [--flat]` | Reads the engineering BOM. `--flat` totals every item through all sub-assemblies, exactly |
 | `product.where_used` | `lsh product where-used --part <id>` (or `--product`, `--part-revision`, `--product-revision`, `--artifact`) | Lists direct uses, and the product revisions that hold one through a sub-assembly |
 
-Limits of step 1:
+Step 2 is in `crates/harness-core/src/sourcing.rs`, with its proof in `crates/harness-core/tests/sourcing.rs`, one test in `crates/harness-geometry/tests/phase2.rs` (a made line costed from a real quote) and one in `crates/harness-cli/tests/cli.rs`.
 
-- Items are part revisions, product revisions and external artifacts. There are no catalogue items yet, so an off-the-shelf item cannot be a line until step 2.
+| Command | `lsh` form | What it does |
+|---|---|---|
+| `sourcing.declare_policy` | `lsh offer policy <policy.json>` | Declares the offer validity period, the GST rate, the named approvers and any exchange rates, each with its source and date. Nothing has a default |
+| `catalogue.add` | `lsh catalogue add <id> <spec.json>` | Adds a catalogue item: name, class, optional standard and typed attributes. A number must carry a unit. A changed specification is a new item |
+| `catalogue.prefer` | `lsh catalogue prefer <id> [--clear]` | Marks an item preferred. Approvers only |
+| `offer.record` | `lsh offer record <offer.json> --capture <file>` | Records what a listing states and stores the capture as an artifact. The reply compares each attribute and says whether the offer is a match or an alternate, and which of price, pack size and lead time are not stated |
+| `offer.approve_alternate` | `lsh offer approve <offer>` | A named approver who did not record the offer accepts an alternate |
+| `offer.reject` | `lsh offer reject <offer> --reason <text>` | Anyone rejects an offer, with a reason. A rejected offer cannot be approved |
+| `offer.show`, `offer.list` | `lsh offer show <offer>`, `lsh offer list --catalogue <id>` | Reads offers with comparison, standing, expiry and whether stale |
+| `cost.estimate` | `lsh product estimate <estimate.json>` | Records a provisional cost for an item, with its reasoning |
+| `cost.roll_up` | `lsh product cost <revision> --quantity <n> ...` | Costs the flattened product at each build quantity |
+
+How a line is costed:
+
+| Route | Basis | Rule |
+|---|---|---|
+| `make` | `quoted` | A valid [quote](08-customer-agents.md#phase-2-shop-data-and-quotes) for that exact part revision and exactly the number needed. A quote for another quantity is never scaled; the reply gives the `request_quote` call to make |
+| `buy`, `buy_custom` | `offered` | An offer that is a match or an approved alternate, with a price and a pack size in the line's unit. A current offer beats a stale one, then the lowest cost to buy wins. A stale offer's figure is shown and labelled, and the total is incomplete |
+| any | `estimated` | Used only when there is no quote or usable offer. Never complete |
+| any | `none` | The line is listed under `missing` with the reason |
+
+Each build quantity reports every line, a subtotal per basis, the priced total to buy (whole packs) and consumed, counts of unpriced, estimated and stale lines, `complete`, a per-supplier view and the longest stated lead time with the lines that state none. The reply names the product revision, sourcing policy, offers and quotes it used. A priced total sums only the lines that have a price, and is the product's cost only when `complete` is true.
+
+Limits of steps 1 and 2:
+
+- **The hub cannot yet tell a person from an agent.** It enforces two things: the approver is named in the sourcing policy, and the approver did not record the offer. Whoever can declare the policy can name an approver, so this is only as strong as who holds staff access. Real identity belongs to the gateway and is not built ([security](12-security-tenancy-observability.md)).
+- **Import and export are not built:** no `bom.toml`, CSV or Markdown yet.
+- A cost is computed on request and bound to hashes in its reply. It is not yet stored as evidence.
+- Only the mills have a process profile, so only machined parts can be `quoted`.
+- Freight and duty are not costed. GST is added to an offer priced without it at the declared rate.
+- An exchange rate is declared in the policy with its source and date. Nothing fetches rates.
+- Attributes compare exactly: text without regard to case or spacing, numbers in the same unit. There is no unit conversion and no tolerance.
 - Lines have no placement, and a product revision has no interfaces or design source.
 - Units are `each`, `mm`, `g` and `ml`. A sub-assembly is counted in `each`.
 - A product revision holds at most 1,024 lines.
@@ -586,7 +617,8 @@ Limits of step 1:
 
 | Proven | Not proven |
 |---|---|
-| Step 1, by tests: a product replays from the log and stays in its tenant; the same lines give the same hash; a refused command writes nothing; a product cannot contain itself; flattened totals match a hand calculation; where-used finds direct and nested uses | Steps 2 to 13, which are a proposal |
+| Step 1, by tests: a product replays from the log and stays in its tenant; the same lines give the same hash; a refused command writes nothing; a product cannot contain itself; flattened totals match a hand calculation; where-used finds direct and nested uses | Steps 3 to 13, and import and export, which are a proposal |
+| Step 2, by tests: a roll-up matches a hand calculation ex GST and incl GST, with pack rounding and a foreign-currency offer; a line with no price or only an estimate makes the total incomplete; an offer past its validity period is flagged; an alternate prices nothing until an approver who did not record it accepts it; a made line uses only a valid quote for the exact quantity | Costs against what was actually paid. The approver rule against a real identity system |
 | The records it reuses are built and tested: parts, revisions, artifacts, requirements, evidence, quotes, experiments, practices, procedures and runs | That those records carry product work without change |
 | | That any current model can do the design work this page plans for |
 | | That assembly checks on vendor models predict what real bought parts do |

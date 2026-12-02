@@ -7,6 +7,7 @@
 //! - [`research`]: the R&D harness: experiments, trials, verdicts and promoted practices.
 //! - [`ledger`]: versioned workflow procedures.
 //! - [`product`]: products, their revisions and bills of materials.
+//! - [`sourcing`]: catalogue items, supplier offers and product cost.
 //! - [`hub`]: the only way to change anything, through typed commands.
 //! - [`units`]: lengths that always carry their unit.
 //! - [`requirement`]: requirements and open questions, each with its source.
@@ -32,6 +33,7 @@ pub mod research;
 pub mod result;
 pub mod revision;
 pub mod shop;
+pub mod sourcing;
 pub mod state;
 pub mod units;
 
@@ -39,13 +41,14 @@ pub use error::{Error, Result};
 pub use event::RunLink;
 pub use hub::{Command, Context, Hub, Role};
 pub use ids::{
-    ActorId, Digest, ExperimentId, PartId, PracticeId, ProcedureId, ProductId, RunId, StepId,
-    TenantId,
+    ActorId, CatalogueId, Digest, ExperimentId, PartId, PracticeId, ProcedureId, ProductId, RunId,
+    StepId, TenantId,
 };
 pub use ledger::LedgerCommand;
 pub use product::ProductCommand;
 pub use research::ResearchCommand;
 pub use result::ToolResult;
+pub use sourcing::SourcingCommand;
 pub use units::{Length, LengthUnit};
 
 /// Git commit that built this harness, with `-dirty` for changed tracked files.
