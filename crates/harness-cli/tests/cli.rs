@@ -121,3 +121,73 @@ fn a_check_that_does_not_pass_exits_3() {
     assert_eq!(value["metadata"]["passed"], Value::Bool(false), "{value:#}");
     assert_eq!(code, 3);
 }
+
+#[test]
+fn a_product_is_recorded_read_back_and_found_by_where_used() {
+    let lsh = Lsh::new();
+    lsh.ok(&["create-part", "block", "Block"]);
+    let mesh = lsh.add("block.stl", "model/stl");
+    let revision = lsh.ok(&[
+        "create-revision",
+        "block",
+        "--artifact",
+        &format!("geometry={mesh}"),
+        "--unit",
+        "geometry=mm",
+    ])["metadata"]["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    lsh.ok(&["product", "create", "stand", "Stand"]);
+
+    let write = |name: &str, lines: Value| {
+        let path = lsh.root.path().join(name);
+        std::fs::write(&path, serde_json::to_vec(&lines).unwrap()).unwrap();
+        path.to_str().unwrap().to_owned()
+    };
+    let line = |quantity: Value| {
+        serde_json::json!([{
+            "designator": "A1",
+            "item": { "part_revision": revision },
+            "quantity": quantity,
+            "route": "make"
+        }])
+    };
+
+    // A quantity is a number with a unit. Text and a missing unit never reach the hub.
+    for (name, quantity) in [
+        (
+            "text.json",
+            serde_json::json!({ "value": "about 60", "unit": "each" }),
+        ),
+        ("no-unit.json", serde_json::json!({ "value": 4 })),
+    ] {
+        let (code, refused) =
+            lsh.run(&["product", "revise", "stand", &write(name, line(quantity))]);
+        assert_eq!(code, 1, "{refused:#}");
+        assert_eq!(refused["ok"], false);
+    }
+
+    let lines = write(
+        "lines.json",
+        line(serde_json::json!({ "value": 4, "unit": "each" })),
+    );
+    let recorded = lsh.ok(&["product", "revise", "stand", &lines]);
+    let product_revision = recorded["metadata"]["product_revision"].as_str().unwrap();
+
+    let bom = lsh.ok(&["product", "bom", product_revision, "--flat"]);
+    assert_eq!(bom["metadata"]["lines"][0]["part"], "block");
+    assert_eq!(bom["metadata"]["flat"][0]["quantity"]["value"], "4");
+
+    let used = lsh.ok(&["product", "where-used", "--part", "block"]);
+    assert_eq!(used["metadata"]["direct"][0]["product"], "stand");
+    assert_eq!(
+        used["metadata"]["direct"][0]["product_revision"],
+        product_revision
+    );
+
+    let (code, _) = lsh.run(&["product", "where-used"]);
+    assert_eq!(code, 1);
+    let (code, _) = lsh.run(&["product", "update", "stand"]);
+    assert_eq!(code, 1, "nothing is out of date, so update is refused");
+}

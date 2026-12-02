@@ -9,12 +9,13 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use harness_core::artifact::MAX_ARTIFACT_BYTES;
+use harness_core::product::{Item, Line, ProductCommand, Target};
 use harness_core::requirement::{Measure, RequirementContent, RequirementKind, Source};
 use harness_core::research::stock_model::{record_stock_trial, StockTrialSpec};
 use harness_core::research::{Number, Outcome, ResearchCommand, Subject, TruthKind};
 use harness_core::{
     ActorId, Command, Context, Digest, Error, ExperimentId, Hub, Length, LengthUnit, PartId,
-    PracticeId, Role, TenantId,
+    PracticeId, ProductId, Role, TenantId,
 };
 use harness_gateway::http::{Credentials, HttpServer, DEFAULT_MAX_BODY_BYTES};
 use harness_gateway::{mcp, Identity};
@@ -120,6 +121,9 @@ enum Action {
     /// Record and inspect as-run workflows.
     #[command(subcommand)]
     Run(run_ledger::Action),
+    /// Record products, their bills of materials and where items are used.
+    #[command(subcommand)]
+    Product(Product),
     /// Declare a shop machine profile from its JSON file.
     DeclareMachineProfile { file: PathBuf },
     /// Declare the shop price book from its JSON file.
@@ -216,6 +220,48 @@ enum Research {
         /// A condition as KEY=VALUE. May be given more than once.
         #[arg(long = "condition")]
         conditions: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum Product {
+    /// Create a product.
+    Create { product: String, name: String },
+    /// Record a product revision from a JSON list of lines.
+    Revise {
+        product: String,
+        /// A JSON file holding a list of lines, each with designator, item, quantity and route.
+        lines: PathBuf,
+        /// The product revision this one replaces. Required unless it is the product's first.
+        #[arg(long)]
+        parent: Option<String>,
+    },
+    /// Record a product revision whose lines name the latest revision of each part and sub-assembly.
+    Update { product: String },
+    /// Show the engineering bill of materials of a product revision.
+    Bom {
+        revision: String,
+        /// Also total every item through all sub-assemblies.
+        #[arg(long)]
+        flat: bool,
+    },
+    /// Find every product revision that uses an item. Give exactly one option.
+    WhereUsed {
+        /// Any revision of this part.
+        #[arg(long, group = "target")]
+        part: Option<String>,
+        /// Any revision of this product.
+        #[arg(long, group = "target")]
+        product: Option<String>,
+        /// One exact part revision.
+        #[arg(long, group = "target")]
+        part_revision: Option<String>,
+        /// One exact product revision.
+        #[arg(long, group = "target")]
+        product_revision: Option<String>,
+        /// One stored file used as an external item.
+        #[arg(long, group = "target")]
+        artifact: Option<String>,
     },
 }
 
@@ -348,6 +394,58 @@ fn research(action: Research) -> Result<Request, Error> {
         }
     };
     Ok(Request::Command(Box::new(Command::Research(command))))
+}
+
+fn product(action: Product) -> Result<Request, Error> {
+    let command = match action {
+        Product::Create { product, name } => ProductCommand::Create {
+            product: ProductId::parse(&product)?,
+            name,
+        },
+        Product::Revise {
+            product,
+            lines,
+            parent,
+        } => ProductCommand::Revise {
+            product: ProductId::parse(&product)?,
+            parent: parent.as_deref().map(Digest::parse).transpose()?,
+            lines: serde_json::from_slice::<Vec<Line>>(&read_bounded(&lines, MAX_SPEC_BYTES)?)?,
+        },
+        Product::Update { product } => ProductCommand::Update {
+            product: ProductId::parse(&product)?,
+        },
+        Product::Bom { revision, flat } => ProductCommand::Bom {
+            revision: Digest::parse(&revision)?,
+            flatten: flat,
+        },
+        Product::WhereUsed {
+            part,
+            product,
+            part_revision,
+            product_revision,
+            artifact,
+        } => {
+            let digest = |text: &str| Digest::parse(text);
+            let target = if let Some(part) = part {
+                Target::Part(PartId::parse(&part)?)
+            } else if let Some(product) = product {
+                Target::Product(ProductId::parse(&product)?)
+            } else if let Some(revision) = part_revision {
+                Target::Item(Item::PartRevision(digest(&revision)?))
+            } else if let Some(revision) = product_revision {
+                Target::Item(Item::ProductRevision(digest(&revision)?))
+            } else if let Some(artifact) = artifact {
+                Target::Item(Item::External(digest(&artifact)?))
+            } else {
+                return Err(Error::invalid(
+                    "where-used",
+                    "give one of --part, --product, --part-revision, --product-revision or --artifact",
+                ));
+            };
+            ProductCommand::WhereUsed { target }
+        }
+    };
+    Ok(Request::Command(Box::new(Command::Product(command))))
 }
 
 /// Largest JSON specification file accepted.
@@ -509,6 +607,7 @@ fn request(action: Action, actor: &ActorId) -> Result<Request, Error> {
         }
         Action::Research(action) => return research(action),
         Action::Run(action) => return run_ledger::request(action),
+        Action::Product(action) => return product(action),
         Action::State => return Ok(Request::Query(Query::State)),
         Action::Verify => return Ok(Request::Query(Query::Verify)),
     })))

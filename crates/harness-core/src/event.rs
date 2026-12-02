@@ -16,6 +16,7 @@ use crate::error::{Error, Result};
 use crate::evidence::EvidenceContent;
 use crate::ids::{ActorId, Digest, PartId, RunId, StepId, TenantId};
 use crate::ledger::LedgerEvent;
+use crate::product::ProductEvent;
 use crate::requirement::{QuestionContent, RequirementContent};
 use crate::research::ResearchEvent;
 use crate::revision::RevisionContent;
@@ -82,6 +83,10 @@ pub enum EventKind {
     QuoteRecorded {
         quote: Digest,
         content: Box<QuoteContent>,
+    },
+    /// A record of product development.
+    Product {
+        record: ProductEvent,
     },
 }
 

@@ -159,6 +159,11 @@ name_id!(
 );
 name_id!(PartId, "part id", "A part, unique within its tenant.");
 name_id!(
+    ProductId,
+    "product id",
+    "A product, unique within its tenant."
+);
+name_id!(
     ExperimentId,
     "experiment id",
     "An R&D experiment, unique within its tenant."
