@@ -32,6 +32,7 @@ use crate::revision::RevisionContent;
 use crate::shop::{MachineProfile, PriceBook};
 use crate::sourcing::{Env, SourcingCommand};
 use crate::state::TenantState;
+use crate::study::StudyCommand;
 use crate::units::LengthUnit;
 use crate::verification::VerificationCommand;
 
@@ -231,6 +232,11 @@ impl Command {
         Self::Product(ProductCommand::Assembly(AssemblyCommand::Check { .. })) => "assembly.check",
         Self::Product(ProductCommand::Assembly(AssemblyCommand::Show { .. })) => "assembly.show",
         Self::Product(ProductCommand::Assembly(AssemblyCommand::ImportStep { .. })) => "assembly.import_step",
+        Self::Product(ProductCommand::Study(StudyCommand::Open { .. })) => "study.open",
+        Self::Product(ProductCommand::Study(StudyCommand::AddCandidate { .. })) => "study.add_candidate",
+        Self::Product(ProductCommand::Study(StudyCommand::Conclude { .. })) => "study.conclude",
+        Self::Product(ProductCommand::Study(StudyCommand::Choose { .. })) => "study.choose",
+        Self::Product(ProductCommand::Study(StudyCommand::Show { .. })) => "study.show",
         Self::Product(ProductCommand::Import { .. }) => "product.import",
         Self::Product(ProductCommand::Export { .. }) => "product.export",
         Self::Product(ProductCommand::Sourcing(SourcingCommand::AddCatalogueItem { .. })) => "catalogue.add",
@@ -274,6 +280,7 @@ impl Command {
                     | Self::Product(ProductCommand::Export { .. })
                     | Self::Product(ProductCommand::Assembly(AssemblyCommand::Check { .. }))
                     | Self::Product(ProductCommand::Verify(_))
+                    | Self::Product(ProductCommand::Study(_))
             )
     }
 }
@@ -929,6 +936,7 @@ impl Hub {
                     ProductCommand::Sourcing(SourcingCommand::RollUp { .. })
                         | ProductCommand::Export { .. }
                         | ProductCommand::Verify(_)
+                        | ProductCommand::Study(_)
                 ) {
                     for (digest, quote) in &state.quotes {
                         if shop_commands::quote_status(state, shop, quote, now_ms)? == "valid" {
@@ -941,6 +949,21 @@ impl Hub {
                     actor: &context.actor,
                     run: context.run.as_ref().map(|link| &link.run),
                     valid_quotes,
+                };
+                let command = match command {
+                    ProductCommand::Study(study) => {
+                        let (records, result, packet) =
+                            state.products.plan_study(study, state, &env)?;
+                        let mut plan = Plan::new(result);
+                        if let Some(bytes) = packet {
+                            plan.add_artifact(state, bytes, "text/markdown", "review-packet.md");
+                        }
+                        for record in records {
+                            plan = plan.event(EventKind::Product { record });
+                        }
+                        return Ok(plan);
+                    }
+                    other => other,
                 };
                 let capture = command
                     .capture()

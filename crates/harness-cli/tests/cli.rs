@@ -583,3 +583,82 @@ fn deliveries_lots_and_serial_numbers_are_recorded_from_the_command_line() {
         "lot-a"
     );
 }
+
+#[test]
+fn a_study_is_run_and_its_review_packet_written_from_the_command_line() {
+    let lsh = Lsh::new();
+    let write = |name: &str, value: Value| {
+        let path = lsh.root.path().join(name);
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        path.to_str().unwrap().to_owned()
+    };
+    let policy = write(
+        "policy.json",
+        serde_json::json!({ "offer_validity_days": 30, "gst_basis_points": 1500, "approvers": ["mario"] }),
+    );
+    lsh.ok(&["offer", "policy", &policy]);
+    lsh.ok(&["product", "create", "stand", "Stand"]);
+    let candidate = |name: &str, rows: &str| {
+        let list = lsh.root.path().join(name);
+        std::fs::write(&list, format!("Name,Qty\n{rows}")).unwrap();
+        lsh.ok(&["product", "import", "stand", list.to_str().unwrap()])["metadata"]
+            ["product_revision"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let small = candidate("a.csv", "M5 screw,4\n");
+    let large = candidate("b.csv", "M5 washer,4\nM5 nut,4\n");
+
+    let requirement = write(
+        "requirement.json",
+        serde_json::json!({
+            "product": "stand", "statement": "At most two different items.", "source": "Brief",
+            "method": "analysis", "check": { "check": "distinct_items_at_most", "count": 2 }
+        }),
+    );
+    let id = lsh.ok(&["requirement", "add", &requirement])["metadata"]["requirement"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    lsh.ok(&["requirement", "confirm", &id]);
+    let study = write(
+        "study.json",
+        serde_json::json!({
+            "product": "stand", "question": "How few items will do?", "fixed": [id],
+            "measures": [{ "measure": "distinct_items", "better": "lower" }],
+            "budget": { "max_candidates": 2, "wall_minutes": 30 }
+        }),
+    );
+    lsh.ok(&["study", "open", "items", &study]);
+    assert_eq!(
+        lsh.ok(&["study", "add", "items", &small, "--note", "screws only"])["metadata"]["ranked"],
+        true
+    );
+    assert_eq!(
+        lsh.ok(&["study", "add", "items", &large, "--model-cents", "12"])["metadata"]["ranked"],
+        false
+    );
+    let (code, _) = lsh.run(&["study", "add", "items", &small]);
+    assert_eq!(code, 1, "the budget of two is spent");
+
+    let out = lsh.root.path().join("packet.md");
+    let concluded = lsh.ok(&["study", "conclude", "items", "--out", out.to_str().unwrap()]);
+    assert!(concluded["metadata"].get("text").is_none());
+    assert_eq!(
+        concluded["metadata"]["finalists"],
+        serde_json::json!([small])
+    );
+    let packet = std::fs::read_to_string(&out).unwrap();
+    assert!(packet.starts_with("# Review packet: study items"));
+    assert!(packet.contains("## What is not proven"));
+    assert!(packet.contains("screws only"));
+    lsh.ok(&["study", "choose", "items", &small]);
+    assert_eq!(
+        lsh.ok(&["study", "show", "items"])["metadata"]["record"]["choice"][0],
+        small
+    );
+    if let Ok(copy) = std::env::var("LSH_KEEP_PACKET") {
+        std::fs::write(copy, packet).unwrap();
+    }
+}

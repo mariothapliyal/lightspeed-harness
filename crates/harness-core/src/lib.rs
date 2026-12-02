@@ -14,6 +14,7 @@
 //! - [`lots`]: deliveries, lots, serial numbers and the order of assembly.
 //! - [`design`]: design submissions and the worker that rebuilds them.
 //! - [`assembly`]: placements, interfaces and assembly checks.
+//! - [`study`]: design studies, ranking and the review packet.
 //! - [`hub`]: the only way to change anything, through typed commands.
 //! - [`units`]: lengths that always carry their unit.
 //! - [`requirement`]: requirements and open questions, each with its source.
@@ -46,6 +47,7 @@ pub mod revision;
 pub mod shop;
 pub mod sourcing;
 pub mod state;
+pub mod study;
 pub mod units;
 pub mod verification;
 
@@ -54,7 +56,7 @@ pub use event::RunLink;
 pub use hub::{Command, Context, Hub, Role};
 pub use ids::{
     ActorId, BuildId, CatalogueId, Digest, ExperimentId, LotId, PartId, PracticeId, ProcedureId,
-    ProductId, RunId, SerialId, StepId, TenantId,
+    ProductId, RunId, SerialId, StepId, StudyId, TenantId,
 };
 pub use ledger::LedgerCommand;
 pub use product::ProductCommand;

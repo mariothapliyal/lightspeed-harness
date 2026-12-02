@@ -1,0 +1,1085 @@
+//! Design studies: many candidates for one question, ranked by the hub.
+//!
+//! A study fixes the requirements every candidate must meet, the measures to
+//! rank by and a budget. Each candidate is checked and measured by the hub
+//! when it is added; the caller supplies no score. A candidate that fails a
+//! fixed requirement, or has a measure that is not known, is kept on record
+//! and not ranked. A concluded study has a review packet that says what is
+//! not proven before it says anything else. See
+//! `docs/19-product-development.md`.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::error::{Error, Result};
+use crate::ids::{ActorId, Digest, ProductId, StudyId};
+use crate::product::{ProductEvent, ProductState};
+use crate::result::ToolResult;
+use crate::sourcing::Env;
+use crate::state::{TenantState, MAX_FIELD_LEN};
+use crate::verification::{Method, Outcome, ResultContent, Signed, Truth, VerificationEvent};
+
+/// Maximum number of measures a study ranks by.
+pub const MAX_MEASURES: usize = 8;
+/// Maximum number of candidates a study's budget may allow.
+pub const MAX_CANDIDATES: u32 = 10_000;
+const MINUTE_MS: u64 = 60_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Better {
+    Lower,
+    Higher,
+}
+
+/// Something the hub can compute for a product revision from its records.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "measure", rename_all = "snake_case")]
+pub enum MeasureKind {
+    /// The complete cost to buy at a build quantity, in NZD cents ex GST.
+    CostAt { build_quantity: u32 },
+    /// The longest stated lead time in days, when every line states one.
+    LeadTimeAt { build_quantity: u32 },
+    /// The mass in milligrams from the latest assembly check.
+    Mass,
+    /// The number of different items, through all sub-assemblies.
+    DistinctItems,
+}
+
+impl MeasureKind {
+    pub fn name(&self) -> String {
+        match self {
+            Self::CostAt { build_quantity } => format!("cost_at_{build_quantity}_cents_ex_gst"),
+            Self::LeadTimeAt { build_quantity } => format!("lead_time_at_{build_quantity}_days"),
+            Self::Mass => "mass_mg".to_owned(),
+            Self::DistinctItems => "distinct_items".to_owned(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeasureSpec {
+    #[serde(flatten)]
+    pub kind: MeasureKind,
+    pub better: Better,
+}
+
+/// What a study may use. There is no default: a study without one cannot be written.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Budget {
+    pub max_candidates: u32,
+    /// The study takes no candidate after this long from its opening.
+    pub wall_minutes: u32,
+    /// A limit on worker time, summed from what callers report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_worker_seconds: Option<u64>,
+    /// A limit on model spend, summed from what callers report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_model_cents: Option<u64>,
+}
+
+/// What a candidate cost to produce, as the caller reports it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Spend {
+    #[serde(default)]
+    pub worker_seconds: u64,
+    #[serde(default)]
+    pub model_cents: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StudyContent {
+    pub product: ProductId,
+    /// What is being decided.
+    pub question: String,
+    /// Confirmed requirements with a hub check. Every candidate must pass each one.
+    pub fixed: Vec<Digest>,
+    /// What to rank by, most important first.
+    pub measures: Vec<MeasureSpec>,
+    pub budget: Budget,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Gate {
+    pub requirement: Digest,
+    pub outcome: Outcome,
+    pub finding: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeasureValue {
+    pub name: String,
+    /// `None` when the hub could not compute it.
+    pub value: Option<u64>,
+    pub note: Option<String>,
+}
+
+/// What the hub found when a candidate was added.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Evaluation {
+    pub gates: Vec<Gate>,
+    pub measures: Vec<MeasureValue>,
+    /// Every gate passed and every measure is known.
+    pub ranked: bool,
+    /// Why it is not ranked.
+    pub reasons: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Candidate {
+    pub revision: Digest,
+    pub evaluation: Evaluation,
+    /// Reported by the caller, not observed by the hub.
+    pub spend: Spend,
+    pub note: Option<String>,
+    pub added: Signed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Conclusion {
+    /// Ranked candidates, best first by the measures in their declared order.
+    pub ranking: Vec<Digest>,
+    /// Ranked candidates that no other candidate beats on every measure.
+    pub finalists: Vec<Digest>,
+    /// Candidates that failed a gate or have a measure that is not known.
+    pub unranked: Vec<Digest>,
+    /// The stored review packet.
+    pub packet: Digest,
+    pub concluded: Signed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StudyRecord {
+    pub content: StudyContent,
+    pub opened: Signed,
+    pub candidates: Vec<Candidate>,
+    pub conclusion: Option<Conclusion>,
+    /// The finalist a named person chose.
+    pub choice: Option<(Digest, Signed)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "study_event", rename_all = "snake_case")]
+pub enum StudyEvent {
+    Opened {
+        study: StudyId,
+        content: StudyContent,
+    },
+    CandidateAdded {
+        study: StudyId,
+        revision: Digest,
+        evaluation: Evaluation,
+        spend: Spend,
+        note: Option<String>,
+    },
+    Concluded {
+        study: StudyId,
+        ranking: Vec<Digest>,
+        finalists: Vec<Digest>,
+        unranked: Vec<Digest>,
+        packet: Digest,
+    },
+    Chosen {
+        study: StudyId,
+        revision: Digest,
+    },
+}
+
+impl StudyEvent {
+    pub fn artifact(&self) -> Option<&Digest> {
+        match self {
+            Self::Concluded { packet, .. } => Some(packet),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "kind", content = "arguments", rename_all = "snake_case")]
+pub enum StudyCommand {
+    Open {
+        study: StudyId,
+        content: StudyContent,
+    },
+    /// Adds a product revision as a candidate. The hub checks and measures it.
+    AddCandidate {
+        study: StudyId,
+        revision: Digest,
+        spend: Spend,
+        note: Option<String>,
+    },
+    /// Closes the study: the hub ranks the candidates and writes the review packet.
+    Conclude {
+        study: StudyId,
+    },
+    /// A named person picks one of the finalists.
+    Choose {
+        study: StudyId,
+        revision: Digest,
+    },
+    Show {
+        study: StudyId,
+    },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StudyState {
+    pub studies: BTreeMap<StudyId, StudyRecord>,
+}
+
+/// Ranks candidates from what was recorded when each was added.
+///
+/// Returns the ranked candidates best first, the ones no other beats on
+/// every measure, and the ones that are not ranked.
+pub fn rank(
+    measures: &[MeasureSpec],
+    candidates: &[Candidate],
+) -> (Vec<Digest>, Vec<Digest>, Vec<Digest>) {
+    let key = |candidate: &Candidate| -> Option<Vec<i128>> {
+        if !candidate.evaluation.ranked {
+            return None;
+        }
+        measures
+            .iter()
+            .zip(&candidate.evaluation.measures)
+            .map(|(spec, measure)| {
+                let value = i128::from(measure.value?);
+                Some(match spec.better {
+                    Better::Lower => value,
+                    Better::Higher => -value,
+                })
+            })
+            .collect()
+    };
+    let mut ranked: Vec<(Vec<i128>, &Digest)> = Vec::new();
+    let mut unranked = Vec::new();
+    for candidate in candidates {
+        match key(candidate) {
+            Some(key) if key.len() == measures.len() => ranked.push((key, &candidate.revision)),
+            _ => unranked.push(candidate.revision.clone()),
+        }
+    }
+    ranked.sort();
+    let beaten = |mine: &[i128]| {
+        ranked.iter().any(|(other, _)| {
+            other.iter().zip(mine).all(|(a, b)| a <= b)
+                && other.iter().zip(mine).any(|(a, b)| a < b)
+        })
+    };
+    let finalists = ranked
+        .iter()
+        .filter(|(key, _)| !beaten(key))
+        .map(|(_, revision)| (*revision).clone())
+        .collect();
+    let ranking = ranked
+        .iter()
+        .map(|(_, revision)| (*revision).clone())
+        .collect();
+    (ranking, finalists, unranked)
+}
+
+fn short(digest: &Digest) -> &str {
+    digest.as_str().get(..12).unwrap_or(digest.as_str())
+}
+
+fn cell(text: &str) -> String {
+    text.replace('|', "\\|").replace(['\n', '\r'], " ")
+}
+
+impl StudyState {
+    pub fn is_empty(&self) -> bool {
+        self.studies.is_empty()
+    }
+
+    fn study(&self, study: &StudyId) -> Result<&StudyRecord> {
+        self.studies
+            .get(study)
+            .ok_or_else(|| Error::not_found("study", study))
+    }
+
+    fn open(&self, study: &StudyId) -> Result<&StudyRecord> {
+        let record = self.study(study)?;
+        if record.conclusion.is_some() {
+            return Err(Error::invalid(
+                "study",
+                format!("{study} is concluded and takes no more candidates; open a new study to continue"),
+            ));
+        }
+        Ok(record)
+    }
+
+    /// Checks that `record` is allowed, before it is written and on replay.
+    pub fn check(
+        &self,
+        record: &StudyEvent,
+        products: &ProductState,
+        artifacts: &BTreeMap<Digest, crate::state::ArtifactInfo>,
+    ) -> Result<()> {
+        match record {
+            StudyEvent::Opened { study, content } => {
+                if self.studies.contains_key(study) {
+                    return Err(Error::invalid(
+                        "study id",
+                        format!("study {study} already exists"),
+                    ));
+                }
+                if !products.products.contains_key(&content.product) {
+                    return Err(Error::not_found("product", &content.product));
+                }
+                if content.question.trim().is_empty() || content.question.len() > MAX_FIELD_LEN * 4
+                {
+                    return Err(Error::invalid("study question", "it is empty or too long"));
+                }
+                let names: BTreeSet<String> = content
+                    .measures
+                    .iter()
+                    .map(|spec| spec.kind.name())
+                    .collect();
+                if content.measures.is_empty()
+                    || content.measures.len() > MAX_MEASURES
+                    || names.len() != content.measures.len()
+                {
+                    return Err(Error::invalid(
+                        "study measures",
+                        format!("give 1 to {MAX_MEASURES} different measures to rank by"),
+                    ));
+                }
+                let zero_quantity = content.measures.iter().any(|spec| {
+                    matches!(
+                        spec.kind,
+                        MeasureKind::CostAt { build_quantity: 0 }
+                            | MeasureKind::LeadTimeAt { build_quantity: 0 }
+                    )
+                });
+                if zero_quantity {
+                    return Err(Error::invalid("study measures", "a build quantity is zero"));
+                }
+                let budget = &content.budget;
+                if budget.max_candidates == 0
+                    || budget.max_candidates > MAX_CANDIDATES
+                    || budget.wall_minutes == 0
+                {
+                    return Err(Error::invalid(
+                        "study budget",
+                        format!("allow 1 to {MAX_CANDIDATES} candidates and at least one minute"),
+                    ));
+                }
+                let distinct: BTreeSet<&Digest> = content.fixed.iter().collect();
+                if distinct.len() != content.fixed.len() {
+                    return Err(Error::invalid("fixed requirements", "one is named twice"));
+                }
+                for requirement in &content.fixed {
+                    let found = products
+                        .verification
+                        .requirements
+                        .get(requirement)
+                        .ok_or_else(|| Error::not_found("product requirement", requirement))?;
+                    let usable = found.content.product == content.product
+                        && found.content.check.is_some()
+                        && found.confirmed.is_some()
+                        && found.withdrawn.is_none();
+                    if !usable {
+                        return Err(Error::invalid(
+                            "fixed requirements",
+                            format!("{requirement} must be a confirmed requirement of this product with a check the hub runs"),
+                        ));
+                    }
+                }
+                Ok(())
+            }
+            StudyEvent::CandidateAdded {
+                study,
+                revision,
+                spend,
+                evaluation,
+                ..
+            } => {
+                let found = self.open(study)?;
+                let content = products
+                    .revisions
+                    .get(revision)
+                    .ok_or_else(|| Error::not_found("product revision", revision))?;
+                if content.product != found.content.product {
+                    return Err(Error::invalid(
+                        "candidate",
+                        format!(
+                            "{revision} is not a revision of product {}",
+                            found.content.product
+                        ),
+                    ));
+                }
+                if found
+                    .candidates
+                    .iter()
+                    .any(|candidate| &candidate.revision == revision)
+                {
+                    return Err(Error::invalid(
+                        "candidate",
+                        format!("{revision} is already a candidate of study {study}"),
+                    ));
+                }
+                if evaluation.measures.len() != found.content.measures.len() {
+                    return Err(Error::invalid(
+                        "candidate",
+                        "its evaluation does not cover the study's measures",
+                    ));
+                }
+                Self::within_budget(study, found, spend)
+            }
+            StudyEvent::Concluded {
+                study,
+                ranking,
+                finalists,
+                unranked,
+                packet,
+            } => {
+                let found = self.open(study)?;
+                if found.candidates.is_empty() {
+                    return Err(Error::invalid(
+                        "study",
+                        format!("{study} has no candidates to rank"),
+                    ));
+                }
+                let computed = rank(&found.content.measures, &found.candidates);
+                if (&computed.0, &computed.1, &computed.2) != (ranking, finalists, unranked) {
+                    return Err(Error::invalid(
+                        "study conclusion",
+                        "it is not what the recorded evaluations give",
+                    ));
+                }
+                if !artifacts.contains_key(packet) {
+                    return Err(Error::not_found("review packet", packet));
+                }
+                Ok(())
+            }
+            StudyEvent::Chosen { study, revision } => {
+                let found = self.study(study)?;
+                let conclusion = found.conclusion.as_ref().ok_or_else(|| {
+                    Error::invalid("study", format!("{study} is not concluded yet"))
+                })?;
+                if found.choice.is_some() {
+                    return Err(Error::invalid(
+                        "study",
+                        format!("a candidate of {study} is already chosen"),
+                    ));
+                }
+                if !conclusion.finalists.contains(revision) {
+                    return Err(Error::invalid(
+                        "choice",
+                        format!("{revision} is not one of the finalists of study {study}"),
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Refuses a candidate the budget has no room for.
+    fn within_budget(study: &StudyId, found: &StudyRecord, spend: &Spend) -> Result<()> {
+        let budget = &found.content.budget;
+        if found.candidates.len() >= budget.max_candidates as usize {
+            return Err(Error::invalid(
+                "study budget",
+                format!(
+                    "the budget of {} candidate(s) for study {study} is spent; conclude it",
+                    budget.max_candidates
+                ),
+            ));
+        }
+        let used = |pick: fn(&Spend) -> u64| -> u64 {
+            found
+                .candidates
+                .iter()
+                .map(|candidate| pick(&candidate.spend))
+                .sum::<u64>()
+                + pick(spend)
+        };
+        if budget
+            .max_worker_seconds
+            .is_some_and(|limit| used(|s| s.worker_seconds) > limit)
+        {
+            return Err(Error::invalid(
+                "study budget",
+                format!(
+                    "this candidate would take study {study} over its worker time; conclude it"
+                ),
+            ));
+        }
+        if budget
+            .max_model_cents
+            .is_some_and(|limit| used(|s| s.model_cents) > limit)
+        {
+            return Err(Error::invalid(
+                "study budget",
+                format!(
+                    "this candidate would take study {study} over its model spend; conclude it"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn apply(&mut self, record: &StudyEvent, actor: &ActorId, at_ms: u64) {
+        let signed = || Signed {
+            by: actor.clone(),
+            at_ms,
+        };
+        match record {
+            StudyEvent::Opened { study, content } => {
+                self.studies.insert(
+                    study.clone(),
+                    StudyRecord {
+                        content: content.clone(),
+                        opened: signed(),
+                        candidates: Vec::new(),
+                        conclusion: None,
+                        choice: None,
+                    },
+                );
+            }
+            StudyEvent::CandidateAdded {
+                study,
+                revision,
+                evaluation,
+                spend,
+                note,
+            } => {
+                if let Some(found) = self.studies.get_mut(study) {
+                    found.candidates.push(Candidate {
+                        revision: revision.clone(),
+                        evaluation: evaluation.clone(),
+                        spend: *spend,
+                        note: note.clone(),
+                        added: signed(),
+                    });
+                }
+            }
+            StudyEvent::Concluded {
+                study,
+                ranking,
+                finalists,
+                unranked,
+                packet,
+            } => {
+                if let Some(found) = self.studies.get_mut(study) {
+                    found.conclusion = Some(Conclusion {
+                        ranking: ranking.clone(),
+                        finalists: finalists.clone(),
+                        unranked: unranked.clone(),
+                        packet: packet.clone(),
+                        concluded: signed(),
+                    });
+                }
+            }
+            StudyEvent::Chosen { study, revision } => {
+                if let Some(found) = self.studies.get_mut(study) {
+                    found.choice = Some((revision.clone(), signed()));
+                }
+            }
+        }
+    }
+}
+
+impl ProductState {
+    /// One measure of a product revision, or why it is not known.
+    fn measure(
+        &self,
+        kind: &MeasureKind,
+        revision: &Digest,
+        tenant: &TenantState,
+        env: &Env<'_>,
+    ) -> Result<std::result::Result<u64, String>> {
+        let costed = |build: u32| -> std::result::Result<Value, String> {
+            self.sourcing
+                .roll_up(revision, &[build], self, tenant, env)
+                .map(|result| result.metadata["builds"][0].clone())
+                .map_err(|error| error.to_string())
+        };
+        Ok(match kind {
+            MeasureKind::CostAt { build_quantity } => costed(*build_quantity).and_then(|build| {
+                match (
+                    build["complete"] == true,
+                    build["priced_to_buy"]["ex_gst_cents"].as_u64(),
+                ) {
+                    (true, Some(cents)) => Ok(cents),
+                    _ => Err(
+                        "the cost is incomplete: a line has no price, an estimate or a stale offer"
+                            .to_owned(),
+                    ),
+                }
+            }),
+            MeasureKind::LeadTimeAt { build_quantity } => {
+                costed(*build_quantity).and_then(|build| {
+                    let unstated = build["lead_time"]["not_stated"]
+                        .as_array()
+                        .map_or(0, Vec::len);
+                    match build["lead_time"]["longest_stated_days"].as_u64() {
+                        Some(days) if unstated == 0 => Ok(days),
+                        _ => Err(format!("{unstated} line(s) state no lead time")),
+                    }
+                })
+            }
+            MeasureKind::Mass => {
+                self.assembly
+                    .latest(revision)
+                    .ok_or_else(|| "no assembly check is recorded for this revision".to_owned())
+                    .and_then(|record| {
+                        record.content.mass_mg.ok_or_else(|| {
+                            "the assembly check could not weigh every line".to_owned()
+                        })
+                    })
+            }
+            MeasureKind::DistinctItems => {
+                let items: BTreeSet<_> = self
+                    .flatten(revision)?
+                    .into_iter()
+                    .map(|(item, _, _)| item)
+                    .collect();
+                Ok(items.len() as u64)
+            }
+        })
+    }
+
+    /// Runs a study's gates and measures on one product revision.
+    fn evaluate(
+        &self,
+        content: &StudyContent,
+        revision: &Digest,
+        tenant: &TenantState,
+        env: &Env<'_>,
+    ) -> Result<(Evaluation, Vec<VerificationEvent>)> {
+        let under = self.assumptions_under(revision);
+        let resting: Vec<Digest> = under.iter().map(|(digest, _)| (*digest).clone()).collect();
+        let mut reasons = Vec::new();
+        if under.iter().any(|(_, record)| {
+            record
+                .answer
+                .as_ref()
+                .is_some_and(|answer| !answer.confirmed)
+        }) {
+            reasons.push("it rests on an assumption that was answered differently".to_owned());
+        }
+        let mut gates = Vec::new();
+        let mut results = Vec::new();
+        for requirement in &content.fixed {
+            let Some(check) = self
+                .verification
+                .requirements
+                .get(requirement)
+                .and_then(|record| record.content.check.as_ref())
+            else {
+                continue;
+            };
+            let (outcome, finding, bound) = self.run_check(check, revision, tenant, env)?;
+            if outcome != Outcome::Passed {
+                reasons.push(
+                    format!(
+                        "fixed requirement {} {outcome:?}: {finding}",
+                        short(requirement)
+                    )
+                    .to_lowercase(),
+                );
+            }
+            gates.push(Gate {
+                requirement: requirement.clone(),
+                outcome,
+                finding: finding.clone(),
+            });
+            results.push(VerificationEvent::ResultRecorded {
+                content: ResultContent {
+                    requirement: requirement.clone(),
+                    product_revision: revision.clone(),
+                    method: Method::Analysis,
+                    outcome,
+                    truth: Truth::Inferred,
+                    by_hub: true,
+                    finding,
+                    bound,
+                    build: None,
+                    artifact: None,
+                    assumptions: resting.clone(),
+                },
+            });
+        }
+        let mut measures = Vec::new();
+        for spec in &content.measures {
+            let name = spec.kind.name();
+            match self.measure(&spec.kind, revision, tenant, env)? {
+                Ok(value) => measures.push(MeasureValue {
+                    name,
+                    value: Some(value),
+                    note: None,
+                }),
+                Err(why) => {
+                    reasons.push(format!("measure {name} is not known: {why}"));
+                    measures.push(MeasureValue {
+                        name,
+                        value: None,
+                        note: Some(why),
+                    });
+                }
+            }
+        }
+        Ok((
+            Evaluation {
+                gates,
+                measures,
+                ranked: reasons.is_empty(),
+                reasons,
+            },
+            results,
+        ))
+    }
+
+    /// Works out what a study command will record, what it replies, and the
+    /// review packet to store when it concludes a study.
+    pub fn plan_study(
+        &self,
+        command: StudyCommand,
+        tenant: &TenantState,
+        env: &Env<'_>,
+    ) -> Result<(Vec<ProductEvent>, ToolResult, Option<Vec<u8>>)> {
+        let event = |record| ProductEvent::Study { record };
+        match command {
+            StudyCommand::Open { study, content } => {
+                let result = ToolResult::success(format!(
+                    "Opened study {study}: up to {} candidate(s) within {} minute(s), ranked by {} measure(s), with {} fixed requirement(s).",
+                    content.budget.max_candidates,
+                    content.budget.wall_minutes,
+                    content.measures.len(),
+                    content.fixed.len()
+                ))
+                .meta("study", study.as_str())
+                .next("Add product revisions as candidates with study.add_candidate.");
+                Ok((
+                    vec![event(StudyEvent::Opened { study, content })],
+                    result,
+                    None,
+                ))
+            }
+            StudyCommand::AddCandidate {
+                study,
+                revision,
+                spend,
+                note,
+            } => {
+                let found = self.studies.open(&study)?;
+                StudyState::within_budget(&study, found, &spend)?;
+                let wall = u64::from(found.content.budget.wall_minutes) * MINUTE_MS;
+                if env.now_ms >= found.opened.at_ms.saturating_add(wall) {
+                    return Err(Error::invalid(
+                        "study budget",
+                        format!(
+                            "the {} minute(s) of study {study} are spent; conclude it",
+                            found.content.budget.wall_minutes
+                        ),
+                    ));
+                }
+                let (evaluation, results) =
+                    self.evaluate(&found.content, &revision, tenant, env)?;
+                let mut result = ToolResult::success(format!(
+                    "Added candidate {} to study {study}: {}.",
+                    short(&revision),
+                    if evaluation.ranked {
+                        "it will be ranked"
+                    } else {
+                        "it is kept on record and not ranked"
+                    }
+                ))
+                .meta("study", study.as_str())
+                .meta("product_revision", revision.as_str())
+                .meta("ranked", evaluation.ranked)
+                .meta("evaluation", serde_json::to_value(&evaluation)?)
+                .meta("candidates", found.candidates.len() + 1)
+                .meta(
+                    "candidates_left",
+                    found.content.budget.max_candidates as usize - found.candidates.len() - 1,
+                );
+                result.findings.clone_from(&evaluation.reasons);
+                let mut events: Vec<ProductEvent> = results
+                    .into_iter()
+                    .map(|record| ProductEvent::Verification { record })
+                    .collect();
+                events.push(event(StudyEvent::CandidateAdded {
+                    study,
+                    revision,
+                    evaluation,
+                    spend,
+                    note,
+                }));
+                Ok((events, result, None))
+            }
+            StudyCommand::Conclude { study } => {
+                let found = self.studies.open(&study)?;
+                let (ranking, finalists, unranked) =
+                    rank(&found.content.measures, &found.candidates);
+                let packet =
+                    self.review_packet(&study, found, &ranking, &finalists, &unranked, env)?;
+                let digest = Digest::of(packet.as_bytes());
+                let result = ToolResult::success(format!(
+                    "Concluded study {study}: {} ranked, {} finalist(s), {} not ranked. The review packet says what is not proven first.",
+                    ranking.len(),
+                    finalists.len(),
+                    unranked.len()
+                ))
+                .artifact(digest.clone())
+                .meta("study", study.as_str())
+                .meta("ranking", json!(ranking))
+                .meta("finalists", json!(finalists))
+                .meta("unranked", json!(unranked))
+                .meta("packet", digest.as_str())
+                .meta("text", packet.clone())
+                .next("A named person reads the packet and picks a finalist with study.choose.");
+                Ok((
+                    vec![event(StudyEvent::Concluded {
+                        study,
+                        ranking,
+                        finalists,
+                        unranked,
+                        packet: digest,
+                    })],
+                    result,
+                    Some(packet.into_bytes()),
+                ))
+            }
+            StudyCommand::Choose { study, revision } => {
+                self.sourcing
+                    .require_approver(env.actor, "choose a finalist")?;
+                let result = ToolResult::success(format!(
+                    "Chose candidate {} of study {study}.",
+                    short(&revision)
+                ))
+                .meta("study", study.as_str())
+                .meta("product_revision", revision.as_str());
+                Ok((
+                    vec![event(StudyEvent::Chosen { study, revision })],
+                    result,
+                    None,
+                ))
+            }
+            StudyCommand::Show { study } => {
+                let found = self.studies.study(&study)?;
+                let (ranking, finalists, unranked) =
+                    rank(&found.content.measures, &found.candidates);
+                let spent = |pick: fn(&Spend) -> u64| -> u64 {
+                    found.candidates.iter().map(|c| pick(&c.spend)).sum()
+                };
+                Ok((
+                    Vec::new(),
+                    ToolResult::success(format!(
+                        "Study {study} is {}: {} candidate(s), {} ranked, {} finalist(s).",
+                        if found.conclusion.is_some() {
+                            "concluded"
+                        } else {
+                            "open"
+                        },
+                        found.candidates.len(),
+                        ranking.len(),
+                        finalists.len()
+                    ))
+                    .meta("study", study.as_str())
+                    .meta("record", serde_json::to_value(found)?)
+                    .meta("ranking", json!(ranking))
+                    .meta("finalists", json!(finalists))
+                    .meta("unranked", json!(unranked))
+                    .meta(
+                        "budget_used",
+                        json!({
+                            "candidates": found.candidates.len(),
+                            "minutes": env.now_ms.saturating_sub(found.opened.at_ms) / MINUTE_MS,
+                            "reported_worker_seconds": spent(|s| s.worker_seconds),
+                            "reported_model_cents": spent(|s| s.model_cents),
+                        }),
+                    ),
+                    None,
+                ))
+            }
+        }
+    }
+
+    /// The review packet: what is not proven first, then the finalists.
+    fn review_packet(
+        &self,
+        study: &StudyId,
+        found: &StudyRecord,
+        ranking: &[Digest],
+        finalists: &[Digest],
+        unranked: &[Digest],
+        env: &Env<'_>,
+    ) -> Result<String> {
+        let content = &found.content;
+        let by_revision: BTreeMap<&Digest, &Candidate> = found
+            .candidates
+            .iter()
+            .map(|candidate| (&candidate.revision, candidate))
+            .collect();
+        let mut not_proven = vec![
+            "Every figure here is computed from records. A cost comes from supplier offers and shop quotes, not from money paid.".to_owned(),
+            "Reported worker time and model spend are what callers stated; the hub did not observe them.".to_owned(),
+            "No renders are included: the harness does not draw assemblies yet.".to_owned(),
+            "There is no earlier baseline to compare with: maturity gates are not built.".to_owned(),
+        ];
+        let mut sections = String::new();
+        let mut questions: BTreeMap<String, String> = BTreeMap::new();
+        for revision in finalists {
+            let label = short(revision);
+            let matrix = self.matrix(revision, env)?;
+            sections.push_str(&format!("\n### Candidate {label}\n\n| Requirement | Method | State | Finding |\n|---|---|---|---|\n"));
+            let mut by_analysis = 0;
+            for row in matrix.metadata["requirements"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                let state = row["state"].as_str().unwrap_or_default();
+                let statement = row["statement"].as_str().unwrap_or_default();
+                sections.push_str(&format!(
+                    "| {} | {} | {state} | {} |\n",
+                    cell(statement),
+                    row["method"].as_str().unwrap_or("none"),
+                    cell(row["reason"].as_str().unwrap_or_default())
+                ));
+                match state {
+                    "verified_by_measurement" => {}
+                    "verified_by_analysis" => by_analysis += 1,
+                    _ => not_proven.push(format!(
+                        "Candidate {label}: requirement \"{statement}\" is {state}."
+                    )),
+                }
+            }
+            if by_analysis > 0 {
+                not_proven.push(format!(
+                    "Candidate {label}: {by_analysis} requirement(s) are verified by analysis only. Nothing was measured."
+                ));
+            }
+            if matrix.metadata["requirements"]
+                .as_array()
+                .is_none_or(Vec::is_empty)
+            {
+                sections.push_str("| (the product has no confirmed requirement) | | | |\n");
+                not_proven.push(format!("Candidate {label}: the product has no confirmed requirement, so nothing is verified."));
+            }
+            for open in matrix.metadata["open_assumptions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                let question = open["question"].as_str().unwrap_or_default().to_owned();
+                not_proven.push(format!(
+                    "Candidate {label} rests on an open assumption: {question}"
+                ));
+                questions.insert(
+                    question,
+                    open["assumed"].as_str().unwrap_or_default().to_owned(),
+                );
+            }
+            if !self
+                .builds
+                .builds
+                .values()
+                .any(|build| &build.product_revision == revision)
+            {
+                not_proven.push(format!("Candidate {label}: no unit has been built."));
+            }
+            match self.assembly.latest(revision) {
+                None => not_proven.push(format!("Candidate {label}: no assembly check was run, so fit and clashes are not checked.")),
+                Some(record) => {
+                    for check in record.content.checks.iter().filter(|check| check.outcome != Outcome::Passed) {
+                        not_proven.push(format!("Candidate {label}: assembly check {} is {:?}: {}", check.check, check.outcome, check.finding));
+                    }
+                }
+            }
+        }
+        if finalists.is_empty() {
+            not_proven.insert(
+                0,
+                "No candidate could be ranked, so this study answers nothing.".to_owned(),
+            );
+        }
+
+        let mut out = format!(
+            "# Review packet: study {study}\n\n**Question:** {}\n\n",
+            cell(&content.question)
+        );
+        out.push_str(&format!(
+            "Product `{}`. {} candidate(s) of a budget of {}: {} ranked, {} finalist(s), {} not ranked. Opened by {}.\n",
+            content.product,
+            found.candidates.len(),
+            content.budget.max_candidates,
+            ranking.len(),
+            finalists.len(),
+            unranked.len(),
+            found.opened.by
+        ));
+        out.push_str("\n## What is not proven\n\n");
+        for line in &not_proven {
+            out.push_str(&format!("- {line}\n"));
+        }
+        out.push_str("\n## Finalists\n\nThe candidates that no other candidate beats on every measure.\n\n| Candidate |");
+        for spec in &content.measures {
+            out.push_str(&format!(
+                " {} ({}) |",
+                spec.kind.name(),
+                if spec.better == Better::Lower {
+                    "lower is better"
+                } else {
+                    "higher is better"
+                }
+            ));
+        }
+        out.push_str(" Note |\n|---|");
+        out.push_str(&"---|".repeat(content.measures.len() + 1));
+        out.push('\n');
+        for revision in finalists {
+            let Some(candidate) = by_revision.get(revision) else {
+                continue;
+            };
+            out.push_str(&format!("| `{}` |", short(revision)));
+            for measure in &candidate.evaluation.measures {
+                out.push_str(&format!(
+                    " {} |",
+                    measure
+                        .value
+                        .map_or("not known".to_owned(), |value| value.to_string())
+                ));
+            }
+            out.push_str(&format!(
+                " {} |\n",
+                cell(candidate.note.as_deref().unwrap_or_default())
+            ));
+        }
+        out.push_str("\n## Verification of each finalist\n");
+        out.push_str(&sections);
+        out.push_str("\n## Open questions and assumptions\n\n");
+        if questions.is_empty() {
+            out.push_str("None are recorded for the finalists.\n");
+        }
+        for (question, assumed) in &questions {
+            out.push_str(&format!("- {question} Assumed: {assumed}\n"));
+        }
+        out.push_str("\n## Not ranked\n\nKept on record so the same dead end is not explored again.\n\n| Candidate | Why |\n|---|---|\n");
+        for revision in unranked.iter().take(50) {
+            let why = by_revision
+                .get(revision)
+                .map_or(String::new(), |candidate| {
+                    candidate.evaluation.reasons.join("; ")
+                });
+            out.push_str(&format!("| `{}` | {} |\n", short(revision), cell(&why)));
+        }
+        if unranked.len() > 50 {
+            out.push_str(&format!(
+                "\nAnd {} more; `study.show` lists them all.\n",
+                unranked.len() - 50
+            ));
+        }
+        out.push_str("\n## Ranking\n\nBest first, by the measures in their declared order.\n\n");
+        for (place, revision) in ranking.iter().enumerate() {
+            out.push_str(&format!("{}. `{}`\n", place + 1, short(revision)));
+        }
+        Ok(out)
+    }
+}

@@ -1,0 +1,671 @@
+//! Product development step 7 proof: a stand-in agent submits 50 candidates;
+//! the hub ranks them, gives the failed ones no rank, stops at the budget and
+//! produces a packet that lists what is not proven. See
+//! docs/19-product-development.md.
+
+#![allow(clippy::unwrap_used, clippy::panic)]
+
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use harness_core::hub::Clock;
+use harness_core::product::ProductCommand;
+use harness_core::sourcing::SourcingCommand;
+use harness_core::study::{Spend, StudyCommand, StudyContent};
+use harness_core::verification::VerificationCommand;
+use harness_core::{
+    ActorId, CatalogueId, Command, Context, Digest, Hub, ProductId, Role, StudyId, TenantId,
+    ToolResult,
+};
+use serde_json::{json, Value};
+
+const START: u64 = 1_796_000_000_000;
+
+struct ControlledClock(Arc<AtomicU64>);
+
+impl Clock for ControlledClock {
+    fn now_ms(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+fn open(root: &Path, clock: &Arc<AtomicU64>) -> Hub {
+    Hub::with_clock(root, Box::new(ControlledClock(Arc::clone(clock))))
+}
+
+fn actor(name: &str) -> Context {
+    Context {
+        tenant: TenantId::parse("lightspeed").unwrap(),
+        actor: ActorId::parse(name).unwrap(),
+        role: Role::Staff,
+        run: None,
+    }
+}
+
+fn ok(result: ToolResult) -> ToolResult {
+    assert!(result.ok, "{result:#?}");
+    result
+}
+
+fn refused(result: &ToolResult, needle: &str) {
+    assert!(!result.ok, "accepted: {result:#?}");
+    assert!(
+        result.summary.contains(needle),
+        "{:?} does not mention {needle:?}",
+        result.summary
+    );
+    assert!(result.recovery_hint.is_some());
+}
+
+fn product(hub: &Hub, who: &str, command: ProductCommand) -> ToolResult {
+    hub.execute(&actor(who), Command::Product(command))
+}
+
+fn study(hub: &Hub, who: &str, command: StudyCommand) -> ToolResult {
+    product(hub, who, ProductCommand::Study(command))
+}
+
+fn digest(result: &ToolResult, key: &str) -> Digest {
+    Digest::parse(result.metadata[key].as_str().unwrap()).unwrap()
+}
+
+fn id(text: &str) -> StudyId {
+    StudyId::parse(text).unwrap()
+}
+
+fn stand() -> ProductId {
+    ProductId::parse("stand").unwrap()
+}
+
+/// Four catalogue items. Three have a matching offer; the bracket has none.
+/// Screws: 10 for $1.00 ex GST. Washers: 100 for $2.00. Nuts: 20 for $3.00.
+fn fixture(hub: &Hub) -> Digest {
+    ok(product(
+        hub,
+        "mario",
+        ProductCommand::Sourcing(SourcingCommand::DeclarePolicy {
+            content: serde_json::from_value(json!({ "offer_validity_days": 30, "gst_basis_points": 1500, "approvers": ["mario"] })).unwrap(),
+        }),
+    ));
+    for (item, offer) in [
+        ("screw", Some((115, 10))),
+        ("washer", Some((230, 100))),
+        ("nut", Some((345, 20))),
+        ("bracket", None),
+    ] {
+        ok(product(
+            hub,
+            "mario",
+            ProductCommand::Sourcing(SourcingCommand::AddCatalogueItem {
+                item: CatalogueId::parse(item).unwrap(),
+                content: serde_json::from_value(json!({ "name": item, "class": "hardware", "attributes": { "size": { "text": "M5" } } })).unwrap(),
+            }),
+        ));
+        if let Some((cents, pack)) = offer {
+            ok(product(
+                hub,
+                "agent-1",
+                ProductCommand::Sourcing(SourcingCommand::RecordOffer {
+                    spec: serde_json::from_value(json!({
+                        "item": { "catalogue": item }, "supplier": "fastener-co", "url": format!("https://example.com/{item}"),
+                        "price": { "minor_units": cents, "currency": "NZD", "gst": "included" },
+                        "pack": { "value": pack, "unit": "each" }, "attributes": { "size": { "text": "M5" } }
+                    }))
+                    .unwrap(),
+                    capture: format!("<html>{item}</html>").into_bytes(),
+                    capture_media_type: "text/html".into(),
+                }),
+            ));
+        }
+    }
+    ok(product(
+        hub,
+        "mario",
+        ProductCommand::Create {
+            product: stand(),
+            name: "Stand".into(),
+        },
+    ));
+    let added = ok(product(
+        hub,
+        "agent-1",
+        ProductCommand::Verify(VerificationCommand::AddRequirement {
+            content: serde_json::from_value(json!({
+                "product": "stand", "statement": "No more than two different items.", "source": "Brief",
+                "method": "analysis", "check": { "check": "distinct_items_at_most", "count": 2 }
+            }))
+            .unwrap(),
+        }),
+    ));
+    let requirement = digest(&added, "requirement");
+    ok(product(
+        hub,
+        "mario",
+        ProductCommand::Verify(VerificationCommand::ConfirmRequirement {
+            requirement: requirement.clone(),
+        }),
+    ));
+    requirement
+}
+
+fn content(fixed: &[&Digest], max_candidates: u32) -> Value {
+    json!({
+        "product": "stand",
+        "question": "Which mix of hardware is cheapest, and what does a second item cost?",
+        "fixed": fixed,
+        "measures": [
+            { "measure": "cost_at", "build_quantity": 1, "better": "lower" },
+            { "measure": "distinct_items", "better": "higher" }
+        ],
+        "budget": { "max_candidates": max_candidates, "wall_minutes": 60 }
+    })
+}
+
+fn open_study(hub: &Hub, name: &str, content: Value) -> ToolResult {
+    study(
+        hub,
+        "agent-1",
+        StudyCommand::Open {
+            study: id(name),
+            content: serde_json::from_value(content).unwrap(),
+        },
+    )
+}
+
+/// What candidate `i` is made of, and what the hub should find, worked out here independently.
+struct Design {
+    lines: Value,
+    /// Cost to buy one, in cents ex GST. `None` when a line has no price.
+    cost: Option<u64>,
+    distinct: u64,
+}
+
+fn design(i: u64) -> Design {
+    let screws = i % 25 + 1;
+    let mut lines = vec![
+        json!({ "designator": "F1", "item": { "catalogue": "screw" }, "quantity": { "value": screws, "unit": "each" }, "route": "buy" }),
+    ];
+    let mut cost = Some(screws.div_ceil(10) * 100);
+    let mut add = |designator: &str, item: &str, count: u64, cents: Option<u64>| {
+        lines.push(json!({ "designator": designator, "item": { "catalogue": item }, "quantity": { "value": count, "unit": "each" }, "route": "buy" }));
+        cost = cost.zip(cents).map(|(total, more)| total + more);
+    };
+    if i.is_multiple_of(2) {
+        add("F2", "washer", 4, Some(200));
+    }
+    if i.is_multiple_of(5) {
+        add("F3", "nut", 2, Some(300));
+    }
+    if i % 11 == 10 {
+        add("F4", "bracket", 1, None);
+    }
+    let distinct = lines.len() as u64;
+    Design {
+        lines: json!(lines),
+        cost,
+        distinct,
+    }
+}
+
+fn revise(hub: &Hub, parent: Option<Digest>, lines: Value) -> Digest {
+    digest(
+        &ok(product(
+            hub,
+            "agent-1",
+            ProductCommand::Revise {
+                product: stand(),
+                parent,
+                lines: serde_json::from_value(lines).unwrap(),
+            },
+        )),
+        "product_revision",
+    )
+}
+
+fn add(hub: &Hub, name: &str, revision: &Digest, spend: Spend) -> ToolResult {
+    study(
+        hub,
+        "agent-1",
+        StudyCommand::AddCandidate {
+            study: id(name),
+            revision: revision.clone(),
+            spend,
+            note: None,
+        },
+    )
+}
+
+fn digests(value: &Value) -> Vec<String> {
+    value
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry.as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn fifty_candidates_are_ranked_the_failed_ones_are_not_and_the_packet_says_what_is_not_proven() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START));
+    let hub = open(dir.path(), &clock);
+    let requirement = fixture(&hub);
+    ok(open_study(&hub, "hardware", content(&[&requirement], 50)));
+
+    // The stand-in agent: fifty designs, each a product revision, each added as a candidate.
+    let mut parent = None;
+    let mut candidates: Vec<(Digest, Design)> = Vec::new();
+    for i in 0..50 {
+        let made = design(i);
+        let revision = revise(&hub, parent.clone(), made.lines.clone());
+        if i == 0 {
+            // It did not know where the stand will be used, so it assumed and carried on.
+            ok(product(
+                &hub,
+                "agent-1",
+                ProductCommand::Verify(VerificationCommand::RecordAssumption {
+                    content: serde_json::from_value(json!({ "product": "stand", "question": "Is the stand used outdoors?", "assumed": "No." })).unwrap(),
+                    revisions: vec![revision.clone()],
+                }),
+            ));
+        }
+        let added = ok(add(&hub, "hardware", &revision, Spend::default()));
+        // The hub's own verdict, against what this test worked out by itself.
+        let should_rank = made.distinct <= 2 && made.cost.is_some();
+        assert_eq!(
+            added.metadata["ranked"], should_rank,
+            "candidate {i}: {added:#?}"
+        );
+        assert_eq!(
+            added.metadata["evaluation"]["measures"][0]["value"],
+            json!(made.cost),
+            "candidate {i}"
+        );
+        assert_eq!(
+            added.metadata["evaluation"]["measures"][1]["value"], made.distinct,
+            "candidate {i}"
+        );
+        assert_eq!(added.metadata["candidates_left"], 49 - i);
+        parent = Some(revision.clone());
+        candidates.push((revision, made));
+    }
+
+    // The budget is spent: the fifty-first is refused and nothing is written.
+    let extra = revise(&hub, parent.clone(), design(1).lines);
+    let seq = hub.state(&actor("mario").tenant).unwrap().seq;
+    refused(
+        &add(&hub, "hardware", &extra, Spend::default()),
+        "budget of 50 candidate(s)",
+    );
+    assert_eq!(hub.state(&actor("mario").tenant).unwrap().seq, seq);
+
+    // The expected result, worked out here: rank by cost, then by more items, then by hash.
+    let mut ranked: Vec<(u64, i64, String)> = candidates
+        .iter()
+        .filter(|(_, made)| made.distinct <= 2)
+        .filter_map(|(revision, made)| {
+            Some((made.cost?, -(made.distinct as i64), revision.to_string()))
+        })
+        .collect();
+    ranked.sort();
+    let expected_ranking: Vec<String> = ranked
+        .iter()
+        .map(|(_, _, revision)| revision.clone())
+        .collect();
+    let expected_finalists: Vec<String> = ranked
+        .iter()
+        .filter(|mine| {
+            !ranked.iter().any(|other| {
+                other.0 <= mine.0 && other.1 <= mine.1 && (other.0 < mine.0 || other.1 < mine.1)
+            })
+        })
+        .map(|(_, _, revision)| revision.clone())
+        .collect();
+    let expected_unranked: Vec<String> = candidates
+        .iter()
+        .filter(|(_, made)| made.distinct > 2 || made.cost.is_none())
+        .map(|(revision, _)| revision.to_string())
+        .collect();
+    assert_eq!((expected_ranking.len(), expected_unranked.len()), (42, 8));
+    // Two kinds of finalist: one item for $1.00, or two items for $3.00.
+    let kinds: BTreeSet<(u64, i64)> = ranked
+        .iter()
+        .filter(|(_, _, revision)| expected_finalists.contains(revision))
+        .map(|(cost, items, _)| (*cost, -items))
+        .collect();
+    assert_eq!(kinds, BTreeSet::from([(100, 1), (300, 2)]));
+
+    let shown = ok(study(
+        &hub,
+        "agent-1",
+        StudyCommand::Show {
+            study: id("hardware"),
+        },
+    ));
+    assert_eq!(digests(&shown.metadata["ranking"]), expected_ranking);
+    assert_eq!(shown.metadata["budget_used"]["candidates"], 50);
+
+    let concluded = ok(study(
+        &hub,
+        "agent-1",
+        StudyCommand::Conclude {
+            study: id("hardware"),
+        },
+    ));
+    assert_eq!(digests(&concluded.metadata["ranking"]), expected_ranking);
+    assert_eq!(
+        digests(&concluded.metadata["finalists"]),
+        expected_finalists
+    );
+    assert_eq!(digests(&concluded.metadata["unranked"]), expected_unranked);
+
+    // The packet is stored as an artifact, and says what is not proven before anything else.
+    let packet = concluded.metadata["text"].as_str().unwrap();
+    assert_eq!(
+        hub.artifact(&actor("mario").tenant, &digest(&concluded, "packet"))
+            .unwrap(),
+        packet.as_bytes()
+    );
+    let at = |heading: &str| {
+        packet
+            .find(heading)
+            .unwrap_or_else(|| panic!("no {heading:?} in the packet:\n{packet}"))
+    };
+    assert!(at("## What is not proven") < at("## Finalists"));
+    assert!(at("## Finalists") < at("## Not ranked"));
+    let first = &expected_finalists[0][..12];
+    for needle in [
+        "A cost comes from supplier offers and shop quotes, not from money paid.",
+        &format!("Candidate {first}: 1 requirement(s) are verified by analysis only. Nothing was measured."),
+        &format!("Candidate {first}: no unit has been built."),
+        &format!("Candidate {first}: no assembly check was run"),
+        &format!("Candidate {first} rests on an open assumption: Is the stand used outdoors?"),
+        "- Is the stand used outdoors? Assumed: No.",
+        "No renders are included",
+    ] {
+        assert!(packet.contains(needle), "the packet does not say {needle:?}:\n{packet}");
+    }
+    let section = |from: &str, to: &str| &packet[at(from)..at(to)];
+    assert_eq!(
+        section("## Finalists", "## Verification")
+            .matches("| `")
+            .count(),
+        expected_finalists.len()
+    );
+    assert_eq!(
+        section("## Not ranked", "## Ranking")
+            .matches("| `")
+            .count(),
+        8
+    );
+    assert!(section("## Not ranked", "## Ranking").contains("the cost is incomplete"));
+    assert!(section("## Not ranked", "## Ranking")
+        .contains("the product has 3 different item(s); the limit is 2"));
+    assert_eq!(packet[at("## Ranking")..].matches(". `").count(), 42);
+
+    // A concluded study takes no more candidates and cannot be concluded twice.
+    refused(
+        &add(&hub, "hardware", &extra, Spend::default()),
+        "is concluded",
+    );
+    refused(
+        &study(
+            &hub,
+            "agent-1",
+            StudyCommand::Conclude {
+                study: id("hardware"),
+            },
+        ),
+        "is concluded",
+    );
+
+    // Choosing is a person's decision, among the finalists only.
+    let choose = |who: &str, revision: &str| {
+        study(
+            &hub,
+            who,
+            StudyCommand::Choose {
+                study: id("hardware"),
+                revision: Digest::parse(revision).unwrap(),
+            },
+        )
+    };
+    refused(
+        &choose("agent-1", &expected_finalists[0]),
+        "not a declared approver",
+    );
+    refused(
+        &choose("mario", &expected_unranked[0]),
+        "not one of the finalists",
+    );
+    let also_ran = expected_ranking
+        .iter()
+        .find(|revision| !expected_finalists.contains(revision))
+        .unwrap();
+    refused(&choose("mario", also_ran), "not one of the finalists");
+    ok(choose("mario", expected_finalists.last().unwrap()));
+    refused(&choose("mario", &expected_finalists[0]), "already chosen");
+
+    // Each gate was recorded as a result, so the matrix agrees with the study.
+    let matrix = ok(product(
+        &hub,
+        "agent-1",
+        ProductCommand::Verify(VerificationCommand::Matrix {
+            revision: Digest::parse(&expected_ranking[0]).unwrap(),
+        }),
+    ));
+    assert_eq!(
+        matrix.metadata["requirements"][0]["state"],
+        "verified_by_analysis"
+    );
+    let failed = ok(product(
+        &hub,
+        "agent-1",
+        ProductCommand::Verify(VerificationCommand::Matrix {
+            revision: candidates[0].0.clone(),
+        }),
+    ));
+    assert_eq!(failed.metadata["requirements"][0]["state"], "failed");
+
+    // All of it replays from the log.
+    let live = hub.state(&actor("mario").tenant).unwrap();
+    assert_eq!(
+        live.products.studies.studies[&id("hardware")]
+            .candidates
+            .len(),
+        50
+    );
+    let reopened = open(dir.path(), &clock);
+    assert_eq!(reopened.state(&actor("mario").tenant).unwrap(), live);
+    assert_eq!(reopened.verify(&actor("mario").tenant).unwrap(), live);
+}
+
+#[test]
+fn a_study_stops_at_its_time_and_spend_and_refuses_what_it_cannot_judge() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START));
+    let hub = open(dir.path(), &clock);
+    let requirement = fixture(&hub);
+
+    // A study without a budget cannot even be written down.
+    let mut no_budget = content(&[&requirement], 5);
+    no_budget.as_object_mut().unwrap().remove("budget");
+    assert!(serde_json::from_value::<StudyContent>(no_budget).is_err());
+
+    // A proposal, or a requirement the hub cannot check, is not a gate.
+    let proposal = digest(
+        &ok(product(&hub, "agent-1", ProductCommand::Verify(VerificationCommand::AddRequirement {
+            content: serde_json::from_value(json!({ "product": "stand", "statement": "Costs under $5.", "source": "Brief", "method": "analysis", "check": { "check": "cost_at_most", "build_quantity": 1, "cents_ex_gst": 500 } })).unwrap(),
+        }))),
+        "requirement",
+    );
+    let untestable = digest(
+        &ok(product(&hub, "agent-1", ProductCommand::Verify(VerificationCommand::AddRequirement {
+            content: serde_json::from_value(json!({ "product": "stand", "statement": "Looks tidy.", "source": "Mario", "method": "demonstration" })).unwrap(),
+        }))),
+        "requirement",
+    );
+    ok(product(
+        &hub,
+        "mario",
+        ProductCommand::Verify(VerificationCommand::ConfirmRequirement {
+            requirement: untestable.clone(),
+        }),
+    ));
+    let with = |change: &dyn Fn(&mut Value)| {
+        let mut value = content(&[&requirement], 5);
+        change(&mut value);
+        open_study(&hub, "bad", value)
+    };
+    refused(
+        &open_study(&hub, "bad", content(&[&proposal], 5)),
+        "confirmed requirement of this product with a check",
+    );
+    refused(
+        &open_study(&hub, "bad", content(&[&untestable], 5)),
+        "confirmed requirement of this product with a check",
+    );
+    refused(
+        &open_study(&hub, "bad", content(&[&requirement, &requirement], 5)),
+        "named twice",
+    );
+    refused(
+        &with(&|v| v["budget"]["max_candidates"] = json!(0)),
+        "allow 1 to",
+    );
+    refused(
+        &with(&|v| v["budget"]["wall_minutes"] = json!(0)),
+        "at least one minute",
+    );
+    refused(&with(&|v| v["measures"] = json!([])), "give 1 to");
+    refused(
+        &with(&|v| v["measures"][1] = v["measures"][0].clone()),
+        "different measures",
+    );
+    refused(
+        &with(&|v| v["measures"][0]["build_quantity"] = json!(0)),
+        "build quantity is zero",
+    );
+    refused(&with(&|v| v["product"] = json!("missing")), "not found");
+    refused(&with(&|v| v["question"] = json!(" ")), "empty");
+
+    let mut limited = content(&[&requirement], 5);
+    limited["budget"]["max_model_cents"] = json!(100);
+    limited["budget"]["max_worker_seconds"] = json!(60);
+    ok(open_study(&hub, "limited", limited.clone()));
+    refused(&open_study(&hub, "limited", limited), "already exists");
+    refused(
+        &study(
+            &hub,
+            "agent-1",
+            StudyCommand::Conclude {
+                study: id("limited"),
+            },
+        ),
+        "no candidates",
+    );
+
+    let first = revise(&hub, None, design(1).lines);
+    let second = revise(&hub, Some(first.clone()), design(3).lines);
+    let third = revise(&hub, Some(second.clone()), design(7).lines);
+    let spend = |worker_seconds, model_cents| Spend {
+        worker_seconds,
+        model_cents,
+    };
+    ok(add(&hub, "limited", &first, spend(20, 60)));
+    refused(
+        &add(&hub, "limited", &first, spend(0, 0)),
+        "already a candidate",
+    );
+    refused(
+        &add(&hub, "limited", &Digest::of(b"missing"), spend(0, 0)),
+        "not found",
+    );
+    // Reported spend counts against the budget: 60 + 50 cents is over 100.
+    refused(
+        &add(&hub, "limited", &second, spend(10, 50)),
+        "over its model spend",
+    );
+    refused(
+        &add(&hub, "limited", &second, spend(41, 10)),
+        "over its worker time",
+    );
+    ok(add(&hub, "limited", &second, spend(40, 40)));
+
+    // After an hour the study takes nothing more, whatever else is left.
+    clock.store(START + 60 * 60_000, Ordering::Relaxed);
+    refused(
+        &add(&hub, "limited", &third, spend(0, 0)),
+        "60 minute(s) of study limited are spent",
+    );
+    let shown = ok(study(
+        &hub,
+        "agent-1",
+        StudyCommand::Show {
+            study: id("limited"),
+        },
+    ));
+    assert_eq!(
+        shown.metadata["budget_used"],
+        json!({ "candidates": 2, "minutes": 60, "reported_worker_seconds": 60, "reported_model_cents": 100 })
+    );
+    // It can still be concluded with what it has.
+    let concluded = ok(study(
+        &hub,
+        "agent-1",
+        StudyCommand::Conclude {
+            study: id("limited"),
+        },
+    ));
+    assert_eq!(concluded.metadata["ranking"].as_array().unwrap().len(), 2);
+
+    // A candidate of another product is not a candidate of this study.
+    ok(product(
+        &hub,
+        "mario",
+        ProductCommand::Create {
+            product: ProductId::parse("other").unwrap(),
+            name: "Other".into(),
+        },
+    ));
+    let other = digest(
+        &ok(product(
+            &hub,
+            "agent-1",
+            ProductCommand::Revise {
+                product: ProductId::parse("other").unwrap(),
+                parent: None,
+                lines: serde_json::from_value(design(1).lines).unwrap(),
+            },
+        )),
+        "product_revision",
+    );
+    ok(open_study(&hub, "third", content(&[], 5)));
+    refused(
+        &add(&hub, "third", &other, spend(0, 0)),
+        "not a revision of product stand",
+    );
+    refused(
+        &study(
+            &hub,
+            "mario",
+            StudyCommand::Choose {
+                study: id("third"),
+                revision: first,
+            },
+        ),
+        "not concluded yet",
+    );
+    refused(
+        &study(
+            &hub,
+            "agent-1",
+            StudyCommand::Show {
+                study: id("missing"),
+            },
+        ),
+        "not found",
+    );
+}

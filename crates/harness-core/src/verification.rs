@@ -652,7 +652,7 @@ impl ProductState {
     }
 
     /// Assumptions a product revision rests on, itself or through a revision it replaced.
-    fn assumptions_under(
+    pub(crate) fn assumptions_under(
         &self,
         revision: &Digest,
     ) -> Vec<(&Digest, &crate::verification::AssumptionRecord)> {
@@ -665,7 +665,7 @@ impl ProductState {
     }
 
     /// Runs one hub check. A check that cannot decide is uncertain.
-    fn run_check(
+    pub(crate) fn run_check(
         &self,
         check: &Check,
         revision: &Digest,
@@ -1108,7 +1108,7 @@ impl ProductState {
     }
 
     /// Each confirmed requirement's state for one exact product revision.
-    fn matrix(&self, revision: &Digest, env: &Env<'_>) -> Result<ToolResult> {
+    pub(crate) fn matrix(&self, revision: &Digest, env: &Env<'_>) -> Result<ToolResult> {
         let content = self
             .revisions
             .get(revision)

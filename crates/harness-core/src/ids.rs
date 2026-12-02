@@ -195,4 +195,9 @@ name_id!(
     "A named procedure within a tenant."
 );
 name_id!(RunId, "run id", "A run, unique within its tenant.");
+name_id!(
+    StudyId,
+    "study id",
+    "A design study, unique within its tenant."
+);
 name_id!(StepId, "step id", "A stable step within a procedure.");
