@@ -537,7 +537,7 @@ Names are indicative. Every command returns the standard [result shape](04-tools
 | Surface | Use | When |
 |---|---|---|
 | `lsh` | Staff and scripts | With each build step |
-| MCP and HTTP | Our own agents, then customers' agents with narrower permissions | After the internal commands are proven. A customer could develop an assembly with the same commands (principle 9); see [decision 2](#decisions-for-mario) |
+| MCP and HTTP | Our own agents, then customers' agents with narrower permissions | Built for staff credentials: the product tools of steps 1 to 9 that an agent may use, with no named-person decision. A customer credential sees none of them. A customer could develop an assembly with the same commands (principle 9); see [decision 2](#decisions-for-mario) |
 | Mac app | A Products section: structure, costed BOM, verification matrix, build checklist, review packets | After build steps 1 to 3 |
 
 ## Build order
@@ -557,7 +557,7 @@ Ordered by dependency. Each step ends with a proof, not a date. Steps 1 to 4 and
 | 8 (built; the structural path tested with a stand-in engine, no real FieldCraft run) | Structural checks through FieldCraft; design experiments and practices | Step 6, FieldCraft steps, R&D harness | A simulated design experiment concludes and promotes a practice labelled simulated. A lookup returns it for matching conditions |
 | 9 (built; no full `production` pass with a made line was run) | Maturity gates and change impact | Steps 3, 4 and 7 | A gate refuses with an open assumption or stale evidence. A change marks exactly the dependent evidence stale |
 | 10 | Design classes, autonomy levels, the full product task suite | Step 7, the agent runtime, a live model started by a person | The suite runs on two models. A level changes only with recorded results and a named person, and drops when a version changes |
-| 11 | Mac app Products section; MCP and HTTP commands | Steps 1 to 3 for the first screens | The app shows what the hub returns and decides nothing |
+| 11 (MCP and HTTP commands for steps 1 to 9 built, for staff credentials only; no named-person decision is a tool) | Mac app Products section; MCP and HTTP commands | Steps 1 to 3 for the first screens | The app shows what the hub returns and decides nothing |
 | 12 | First real product, built and measured | Step 9, a machine or an outside supplier | One product from brief to a measured unit, every step traceable by hash |
 | 13 | Further disciplines and processes | Step 12 | An external artifact kind becomes a native record without changing a stored product revision |
 
@@ -805,6 +805,45 @@ What `product.impact` reports:
 | Levels | The levels the old revision held. None carry over |
 | Assumptions | The open assumptions under the old revision, and whether they are also under the new one because it descends from the old |
 
+Step 11's gateway tools are in `crates/harness-gateway/src/product_tools.rs`, and the staff role on a credential is in `registry.rs` and `http.rs` of the same crate. A credential that names `"role": "staff"` runs as staff; any other credential runs as a customer, as before. `lsh serve-mcp --staff` does the same for MCP. A staff token lists and calls the 14 customer tools and the 45 tools below. A customer token lists only the 14, and a staff tool name gets exactly the answer an unknown tool gets. Each tool is named after the hub command it runs, so the hub's guidance names real tools. A file (an offer's capture, a parts list, a STEP assembly, design source) is sent as base64 in an argument. The only size limit is the request limit each transport already has (16 MiB by default). Tested in `crates/harness-gateway/tests/product.rs`: a product driven over HTTP from creation to a verification matrix, with the policy and the requirement confirmation made on the hub, MCP calls for staff, the customer listing and refusals on both transports, another tenant's staff token, bad credentials files, and every tool with a missing and an unknown argument.
+
+| Family | Tools |
+|---|---|
+| Product | `product.create`, `product.revise`, `product.update`, `product.bom`, `product.where_used`, `product.import`, `product.export`, `product.impact` |
+| Cost | `cost.estimate`, `cost.roll_up` |
+| Catalogue and offers | `catalogue.add`, `offer.record`, `offer.show`, `offer.list` |
+| Build | `build.start`, `build.set_status` (not `received` or `made`), `build.substitute`, `build.as_built`, `build.draft_procedure`, `build.assign_serials`, `build.install`, `build.where_lot`, `build.plan_assembly` |
+| Requirements | `product.requirement.add` (a proposal), `verification.check`, `verification.record`, `verification.matrix`, `verification.record_structural` |
+| Assumptions | `assumption.record`, `assumption.rest_on`, `assumption.list` |
+| Design and assembly | `design.submit`, `design.rebuild`, `design.show`, `interface.define`, `assembly.check`, `assembly.show`, `assembly.import_step` |
+| Study | `study.open`, `study.add_candidate`, `study.conclude`, `study.show` |
+| Gate | `gate.check`, `gate.show`, `gate.pass` (`concept` and `prototype` only; the hub decides who may) |
+
+Left out on purpose, so that a network token can never make the decision. Each is still open to `lsh`:
+
+| Hub command | Why |
+|---|---|
+| `sourcing.declare_policy` | The policy names the approvers. A token that could declare it could name itself and open every check below. The hub does not require an approver for it |
+| `catalogue.prefer` | The hub requires a named approver |
+| `offer.approve_alternate` | The hub requires a named approver who did not record the offer |
+| `offer.reject` | The hub lets anyone reject with a reason. Left out because the brief for step 11 names it a person's decision; it is a gateway choice Mario can change |
+| `product.requirement.confirm`, `product.requirement.withdraw` | The hub requires a named approver |
+| `assumption.answer` | The hub requires a named approver |
+| `build.receive` | The hub requires a named approver to record that items arrived |
+| `build.set_status` to `received` or `made` | The hub requires a named approver; the gateway refuses the two statuses before the hub |
+| `build.finish` | The hub requires a named approver |
+| `build.confirm_assembly` | The hub requires a named approver |
+| `study.choose` | The hub requires a named approver |
+| `gate.accept` | The hub requires a named approver |
+| `gate.pass` at `pilot` or `production` | The hub requires a named approver; the gateway refuses the two levels before the hub. At `concept` and `prototype` the hub decides, which today means a named approver too |
+
+Limits of step 11's gateway tools:
+
+- **A staff token whose actor is named in the policy's approvers can make the conditional decisions over the network:** pass `concept` and `prototype`, and record a witnessed demonstration with `verification.record`. The hub cannot tell a person from an agent. Never give a gateway credential an approver's actor name.
+- Nested arguments (lines, offers, requirements and other contents) are checked by the hub's own types, not against the listed schema. Only unknown top-level arguments are refused by the gateway.
+- Credentials are static tokens in a file. They do not expire and are not scoped further than tenant and role.
+- The Mac app and `lsh` are not changed by this step, apart from `lsh serve-mcp --staff`.
+
 Limits of steps 1 to 9:
 
 - **One finding can be accepted:** a requirement not verified by measurement at `pilot`. Nothing else, at any level. The spec's "no open blocking finding" at `pilot` is not computed, because no finding or risk record exists to read.
@@ -881,7 +920,7 @@ Limits of steps 1 to 4:
 - Lines have no placement, and a product revision has no interfaces or design source.
 - Units are `each`, `mm`, `g` and `ml`. A sub-assembly is counted in `each`.
 - A product revision holds at most 1,024 lines.
-- Product commands are refused for a customer role and are not in the MCP or HTTP tool registry ([decision 2](#decisions-for-mario)).
+- Product commands are refused for a customer role. Over MCP and HTTP only a staff credential sees them, and only the tools listed under step 11's gateway tools; no named-person decision is a tool ([decision 2](#decisions-for-mario)).
 - The Mac app does not show products.
 
 ## What is and is not proven

@@ -1,7 +1,7 @@
 ---
 title: "Harness: security, tenancy and observability"
 status: Current
-last_updated_utc: "2026-11-27"
+last_updated_utc: "2026-12-02"
 ---
 
 # Security, tenancy and observability
@@ -24,6 +24,25 @@ Every record has a tenant, and the boundary is designed in from the first commit
 | No shared model context | One session never holds two tenants' data |
 | No cross-tenant learning | Unless the customer opts in |
 | Export and deletion | A customer can take their data and have it removed, except records we must keep by law or for a delivered order |
+
+## Roles on the gateway
+
+The gateway (`crates/harness-gateway`) runs each call with the tenant, actor and role of its credential. A request cannot choose any of them.
+
+| Role | How it is given | What it can do |
+|---|---|---|
+| Customer | An HTTP token mapped to `{"tenant", "actor"}`, or `lsh serve-mcp` | The 14 customer tools ([customer agents](08-customer-agents.md#what-a-customer-agent-can-do)). Product commands are refused by the hub |
+| Staff | An HTTP token mapped to `{"tenant", "actor", "role": "staff"}`, or `lsh serve-mcp --staff` | The customer tools and the product development tools an agent may use ([step 11's gateway tools](19-product-development.md#built-so-far)) |
+
+A credentials file with any other role, or any other set of keys, is refused at start-up. A customer token does not see the staff tools; calling one gets the answer an unknown tool gets.
+
+What a staff token cannot do:
+
+- Declare the sourcing policy. The policy names the approvers, and the hub does not check who declares it, so a token that could declare it could name itself an approver.
+- Make any decision the hub keeps for a named approver: approve an alternate, prefer a catalogue item, confirm or withdraw a requirement, answer an assumption, record a delivery, mark a line received or made, finish a build, confirm an assembly order, choose a study finalist, accept a gate finding, or pass a gate at `pilot` or `production`. Rejecting an offer is also left out.
+- Declare shop machine profiles or price books, or confirm part requirements.
+
+The limit: the hub cannot tell a person from an agent. A staff token whose actor is named in the policy's approvers can pass `concept` and `prototype` gates and record a witnessed demonstration. Do not give a gateway credential an approver's actor name. Tokens do not expire. These were tested in `crates/harness-gateway/tests/product.rs`; nothing was run against a deployed server.
 
 ## Threats and controls
 
