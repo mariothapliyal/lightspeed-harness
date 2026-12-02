@@ -29,7 +29,7 @@ The data model is the product. Models and machines will change; the record of wh
 
 The Quoting-engine already has `Claim` and `PartRecord` with source and conflict handling. These records extend that idea from quoting to the whole job.
 
-Every record above is about one part. Records for a product made of several items are specified in [product development](19-product-development.md#records). Product, product revision, line, catalogue item and offer are built; interface and build are proposed.
+Every record above is about one part. Records for a product made of several items are specified in [product development](19-product-development.md#records). Product, product revision, line, catalogue item, offer and build are built; interface is proposed.
 
 ## The chain
 

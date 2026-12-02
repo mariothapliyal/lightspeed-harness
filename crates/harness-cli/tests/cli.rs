@@ -325,3 +325,96 @@ fn a_parts_list_is_imported_from_a_file_and_exported_to_one() {
     let (code, _) = lsh.run(&["product", "import", "blower", list.to_str().unwrap()]);
     assert_eq!(code, 1, "the same list again adds nothing");
 }
+
+#[test]
+fn a_build_is_tracked_from_the_command_line() {
+    let lsh = Lsh::new();
+    let write = |name: &str, value: Value| {
+        let path = lsh.root.path().join(name);
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        path.to_str().unwrap().to_owned()
+    };
+    // The actor in these tests is mario, so name him as a person who may sign.
+    let policy = write(
+        "policy.json",
+        serde_json::json!({ "offer_validity_days": 30, "gst_basis_points": 1500, "approvers": ["mario"] }),
+    );
+    lsh.ok(&["offer", "policy", &policy]);
+    lsh.ok(&["product", "create", "stand", "Stand"]);
+    let list = lsh.root.path().join("bom.csv");
+    std::fs::write(&list, "Name,Qty\nM5 screw,4\nM5 long screw,1\n").unwrap();
+    let revision = lsh.ok(&["product", "import", "stand", list.to_str().unwrap()])["metadata"]
+        ["product_revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let draft = lsh.ok(&["build", "draft-procedure", &revision]);
+    assert_eq!(
+        draft["metadata"]["procedure"]["steps"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
+    lsh.ok(&["build", "start", "unit-1", &revision, "--quantity", "2"]);
+    lsh.ok(&[
+        "build",
+        "status",
+        "unit-1",
+        "ordered",
+        "--catalogue",
+        "m5-screw",
+    ]);
+    // Received needs a source.
+    let (code, _) = lsh.run(&[
+        "build",
+        "status",
+        "unit-1",
+        "received",
+        "--catalogue",
+        "m5-screw",
+    ]);
+    assert_eq!(code, 1);
+    lsh.ok(&[
+        "build",
+        "status",
+        "unit-1",
+        "received",
+        "--catalogue",
+        "m5-screw",
+        "--stock",
+        "Bin 12",
+    ]);
+    let (code, _) = lsh.run(&["build", "finish", "unit-1"]);
+    assert_eq!(code, 1, "one line is still open");
+    lsh.ok(&[
+        "build",
+        "substitute",
+        "unit-1",
+        "--catalogue",
+        "m5-long-screw",
+        "--with-catalogue",
+        "m5-screw",
+        "--reason",
+        "Out of long screws.",
+    ]);
+    lsh.ok(&[
+        "build",
+        "status",
+        "unit-1",
+        "received",
+        "--catalogue",
+        "m5-long-screw",
+        "--stock",
+        "Bin 12",
+    ]);
+    lsh.ok(&["build", "finish", "unit-1"]);
+    let built = lsh.ok(&["build", "as-built", "unit-1"]);
+    assert_eq!(built["metadata"]["all_lines_in_hand"], true);
+    assert_eq!(
+        built["metadata"]["differences"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(built["metadata"]["lines"][0]["need"]["value"], "2");
+}

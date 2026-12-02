@@ -1,0 +1,799 @@
+//! Builds: one unit, or one lot, of a product revision, and what actually
+//! went into it.
+//!
+//! A build freezes the flattened lines it needs when it starts. Each line
+//! then moves through a status, names where its items came from, and may
+//! record a substitution with a reason. The as-built view and its
+//! differences from the design are computed, never typed in. See
+//! `docs/19-product-development.md`.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::error::{Error, Result};
+use crate::ids::{ActorId, BuildId, Digest, ProcedureId, RunId, StepId};
+use crate::ledger::{ProcedureContent, ProcedureStep};
+use crate::product::{micro_text, Decimal, Item, ProductEvent, ProductState, Route, Unit};
+use crate::result::ToolResult;
+use crate::sourcing::Env;
+use crate::state::{TenantState, MAX_FIELD_LEN};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    ToGet,
+    Ordered,
+    Received,
+    ToMake,
+    InWork,
+    Made,
+}
+
+impl Status {
+    fn first(route: Route) -> Self {
+        match route {
+            Route::Make => Self::ToMake,
+            Route::Buy | Route::BuyCustom => Self::ToGet,
+        }
+    }
+
+    /// The line's items are in hand.
+    pub fn is_done(self) -> bool {
+        matches!(self, Self::Received | Self::Made)
+    }
+
+    /// A line moves forward, or back one step when an order or a job is cancelled.
+    fn may_follow(self, from: Self) -> bool {
+        matches!(
+            (from, self),
+            (Self::ToGet, Self::Ordered | Self::Received)
+                | (Self::Ordered, Self::Received | Self::ToGet)
+                | (Self::ToMake, Self::InWork | Self::Made)
+                | (Self::InWork, Self::Made | Self::ToMake)
+        )
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ToGet => "to_get",
+            Self::Ordered => "ordered",
+            Self::Received => "received",
+            Self::ToMake => "to_make",
+            Self::InWork => "in_work",
+            Self::Made => "made",
+        }
+    }
+}
+
+/// Where a line's items came from.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "from", rename_all = "snake_case")]
+pub enum Source {
+    /// Bought against a recorded offer.
+    Offer {
+        offer: Digest,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        order_reference: Option<String>,
+    },
+    /// Made in a recorded run.
+    Run { run: RunId },
+    /// Taken from stock on hand, with a note saying which.
+    Stock { note: String },
+}
+
+/// One flattened line a build needs, frozen when the build starts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlannedLine {
+    pub item: Item,
+    pub unit: Unit,
+    pub route: Route,
+    /// The amount for the whole build.
+    pub need: Decimal,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Substitution {
+    /// What was used instead of the designed item.
+    pub item: Item,
+    pub reason: String,
+    pub by: ActorId,
+    pub at_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusChange {
+    pub status: Status,
+    pub by: ActorId,
+    pub at_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildLine {
+    pub planned: PlannedLine,
+    pub status: Status,
+    pub source: Option<Source>,
+    pub substitution: Option<Substitution>,
+    /// Every status the line has had, oldest first.
+    pub history: Vec<StatusChange>,
+}
+
+impl BuildLine {
+    /// The item actually used: the substitute if there is one.
+    fn used(&self) -> &Item {
+        self.substitution
+            .as_ref()
+            .map_or(&self.planned.item, |substitution| &substitution.item)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Signed {
+    pub by: ActorId,
+    pub at_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildRecord {
+    pub product_revision: Digest,
+    /// How many units the build makes.
+    pub quantity: u32,
+    pub started: Signed,
+    /// The run the build was started in, if any.
+    pub run: Option<RunId>,
+    pub lines: Vec<BuildLine>,
+    pub finished: Option<Signed>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "build_event", rename_all = "snake_case")]
+pub enum BuildEvent {
+    Started {
+        build: BuildId,
+        product_revision: Digest,
+        quantity: u32,
+        run: Option<RunId>,
+        lines: Vec<PlannedLine>,
+    },
+    StatusSet {
+        build: BuildId,
+        /// Position in the build's frozen lines.
+        line: usize,
+        status: Status,
+        source: Option<Source>,
+    },
+    Substituted {
+        build: BuildId,
+        line: usize,
+        item: Item,
+        reason: String,
+    },
+    Finished {
+        build: BuildId,
+    },
+}
+
+/// Names one line of a build by its item, and by unit and route when the
+/// same item is on more than one line.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LineRef {
+    pub item: Item,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<Unit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<Route>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "kind", content = "arguments", rename_all = "snake_case")]
+pub enum BuildCommand {
+    Start {
+        build: BuildId,
+        revision: Digest,
+        quantity: u32,
+    },
+    SetStatus {
+        build: BuildId,
+        line: LineRef,
+        status: Status,
+        source: Option<Source>,
+    },
+    /// Records that a different item was used on a line, with the reason.
+    Substitute {
+        build: BuildId,
+        line: LineRef,
+        with: Item,
+        reason: String,
+    },
+    Finish {
+        build: BuildId,
+    },
+    /// Reads what went into a build and how it differs from the design.
+    AsBuilt {
+        build: BuildId,
+    },
+    /// Drafts an assembly procedure for the run ledger from a product revision.
+    DraftProcedure {
+        revision: Digest,
+    },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildState {
+    pub builds: BTreeMap<BuildId, BuildRecord>,
+}
+
+fn nonblank(what: &'static str, value: &str) -> Result<()> {
+    if value.trim().is_empty() {
+        return Err(Error::invalid(what, "it is empty"));
+    }
+    if value.len() > MAX_FIELD_LEN {
+        return Err(Error::invalid(
+            what,
+            format!("exceeds maximum length of {MAX_FIELD_LEN} bytes"),
+        ));
+    }
+    Ok(())
+}
+
+impl BuildState {
+    pub fn is_empty(&self) -> bool {
+        self.builds.is_empty()
+    }
+
+    fn build(&self, build: &BuildId) -> Result<&BuildRecord> {
+        self.builds
+            .get(build)
+            .ok_or_else(|| Error::not_found("build", build))
+    }
+
+    fn open_line<'a>(
+        &'a self,
+        build: &BuildId,
+        line: usize,
+    ) -> Result<(&'a BuildRecord, &'a BuildLine)> {
+        let record = self.build(build)?;
+        if record.finished.is_some() {
+            return Err(Error::invalid(
+                "build",
+                format!("{build} is finished and takes no more changes"),
+            ));
+        }
+        let found = record
+            .lines
+            .get(line)
+            .ok_or_else(|| Error::invalid("build line", format!("{build} has no line {line}")))?;
+        Ok((record, found))
+    }
+
+    /// Checks that `record` is allowed, before it is written and on replay.
+    pub fn check(
+        &self,
+        record: &BuildEvent,
+        products: &ProductState,
+        tenant: &TenantState,
+    ) -> Result<()> {
+        match record {
+            BuildEvent::Started {
+                build,
+                product_revision,
+                quantity,
+                run,
+                lines,
+            } => {
+                if self.builds.contains_key(build) {
+                    return Err(Error::invalid(
+                        "build id",
+                        format!("build {build} already exists"),
+                    ));
+                }
+                if let Some(run) = run {
+                    if !tenant.ledger.runs.contains_key(run) {
+                        return Err(Error::not_found("run", run));
+                    }
+                }
+                if &planned_lines(products, product_revision, *quantity)? != lines {
+                    return Err(Error::invalid(
+                        "build",
+                        "its lines are not the product revision's flattened lines at this quantity",
+                    ));
+                }
+                Ok(())
+            }
+            BuildEvent::StatusSet {
+                build,
+                line,
+                status,
+                source,
+            } => {
+                let (_, found) = self.open_line(build, *line)?;
+                if !status.may_follow(found.status) {
+                    return Err(Error::invalid(
+                        "status",
+                        format!(
+                            "a line that is {} cannot become {}",
+                            found.status.as_str(),
+                            status.as_str()
+                        ),
+                    ));
+                }
+                match source {
+                    None if status.is_done() => {
+                        return Err(Error::invalid(
+                            "source",
+                            format!(
+                                "a line cannot be {} without saying where its items came from: an offer, a run or stock",
+                                status.as_str()
+                            ),
+                        ));
+                    }
+                    None => {}
+                    Some(Source::Offer {
+                        offer,
+                        order_reference,
+                    }) => {
+                        let known = products
+                            .sourcing
+                            .offers
+                            .get(offer)
+                            .ok_or_else(|| Error::not_found("offer", offer))?;
+                        if &known.content.spec.item != found.used() {
+                            return Err(Error::invalid(
+                                "source",
+                                format!("offer {offer} is for a different item; record a substitution first if another item was used"),
+                            ));
+                        }
+                        if let Some(reference) = order_reference {
+                            nonblank("order reference", reference)?;
+                        }
+                    }
+                    Some(Source::Run { run }) => {
+                        if !tenant.ledger.runs.contains_key(run) {
+                            return Err(Error::not_found("run", run));
+                        }
+                    }
+                    Some(Source::Stock { note }) => nonblank("stock note", note)?,
+                }
+                Ok(())
+            }
+            BuildEvent::Substituted {
+                build,
+                line,
+                item,
+                reason,
+            } => {
+                let (_, found) = self.open_line(build, *line)?;
+                if found.status.is_done() {
+                    return Err(Error::invalid(
+                        "substitution",
+                        format!("the line is already {}", found.status.as_str()),
+                    ));
+                }
+                if item == &found.planned.item {
+                    return Err(Error::invalid(
+                        "substitution",
+                        "the item is the designed one, so nothing was substituted",
+                    ));
+                }
+                let known = match item {
+                    Item::PartRevision(revision) => tenant.revisions.contains_key(revision),
+                    Item::External(artifact) => tenant.artifacts.contains_key(artifact),
+                    Item::Catalogue(id) => products.sourcing.catalogue.contains_key(id),
+                    Item::ProductRevision(_) => {
+                        return Err(Error::invalid(
+                            "substitution",
+                            "a sub-assembly is built from its own lines; substitute those",
+                        ))
+                    }
+                };
+                if !known {
+                    return Err(Error::not_found("item", item.reference()));
+                }
+                nonblank("reason", reason)
+            }
+            BuildEvent::Finished { build } => {
+                let record = self.build(build)?;
+                if record.finished.is_some() {
+                    return Err(Error::invalid(
+                        "build",
+                        format!("{build} is already finished"),
+                    ));
+                }
+                let open = record
+                    .lines
+                    .iter()
+                    .filter(|line| !line.status.is_done())
+                    .count();
+                if open > 0 {
+                    return Err(Error::invalid(
+                        "build",
+                        format!("{open} line(s) are not yet received or made; read build.as_built"),
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub fn apply(&mut self, record: &BuildEvent, actor: &ActorId, at_ms: u64) {
+        let signed = || Signed {
+            by: actor.clone(),
+            at_ms,
+        };
+        match record {
+            BuildEvent::Started {
+                build,
+                product_revision,
+                quantity,
+                run,
+                lines,
+            } => {
+                self.builds.insert(
+                    build.clone(),
+                    BuildRecord {
+                        product_revision: product_revision.clone(),
+                        quantity: *quantity,
+                        started: signed(),
+                        run: run.clone(),
+                        lines: lines
+                            .iter()
+                            .map(|planned| BuildLine {
+                                planned: planned.clone(),
+                                status: Status::first(planned.route),
+                                source: None,
+                                substitution: None,
+                                history: Vec::new(),
+                            })
+                            .collect(),
+                        finished: None,
+                    },
+                );
+            }
+            BuildEvent::StatusSet {
+                build,
+                line,
+                status,
+                source,
+            } => {
+                if let Some(found) = self.line_mut(build, *line) {
+                    found.status = *status;
+                    if source.is_some() {
+                        found.source.clone_from(source);
+                    }
+                    found.history.push(StatusChange {
+                        status: *status,
+                        by: actor.clone(),
+                        at_ms,
+                    });
+                }
+            }
+            BuildEvent::Substituted {
+                build,
+                line,
+                item,
+                reason,
+            } => {
+                if let Some(found) = self.line_mut(build, *line) {
+                    found.substitution = Some(Substitution {
+                        item: item.clone(),
+                        reason: reason.clone(),
+                        by: actor.clone(),
+                        at_ms,
+                    });
+                    // A source named for the designed item no longer applies.
+                    found.source = None;
+                }
+            }
+            BuildEvent::Finished { build } => {
+                if let Some(record) = self.builds.get_mut(build) {
+                    record.finished = Some(signed());
+                }
+            }
+        }
+    }
+
+    fn line_mut(&mut self, build: &BuildId, line: usize) -> Option<&mut BuildLine> {
+        self.builds.get_mut(build)?.lines.get_mut(line)
+    }
+
+    /// Finds the one line a reference names.
+    fn resolve(&self, build: &BuildId, line: &LineRef) -> Result<usize> {
+        let record = self.build(build)?;
+        let matches: Vec<usize> = record
+            .lines
+            .iter()
+            .enumerate()
+            .filter(|(_, found)| {
+                found.planned.item == line.item
+                    && line.unit.is_none_or(|unit| unit == found.planned.unit)
+                    && line.route.is_none_or(|route| route == found.planned.route)
+            })
+            .map(|(index, _)| index)
+            .collect();
+        match matches.as_slice() {
+            [index] => Ok(*index),
+            [] => Err(Error::invalid(
+                "build line",
+                format!(
+                    "build {build} has no line for that item; read build.as_built for its lines"
+                ),
+            )),
+            _ => Err(Error::invalid(
+                "build line",
+                "the item is on more than one line; also give the unit or the route",
+            )),
+        }
+    }
+}
+
+/// The flattened lines of a product revision, with each amount for `quantity` units.
+fn planned_lines(
+    products: &ProductState,
+    revision: &Digest,
+    quantity: u32,
+) -> Result<Vec<PlannedLine>> {
+    if quantity == 0 {
+        return Err(Error::invalid("build quantity", "it is zero"));
+    }
+    products
+        .flatten(revision)?
+        .into_iter()
+        .map(|(item, route, per_unit)| {
+            let total = per_unit
+                .value
+                .micro()
+                .checked_mul(u64::from(quantity))
+                .ok_or_else(|| {
+                    Error::invalid("build quantity", "a line's total is too large to hold")
+                })?;
+            Ok(PlannedLine {
+                item,
+                unit: per_unit.unit,
+                route,
+                need: Decimal::parse(&micro_text(u128::from(total)))?,
+            })
+        })
+        .collect()
+}
+
+impl ProductState {
+    /// Works out what a build command will record and what it replies.
+    pub(crate) fn plan_build(
+        &self,
+        command: BuildCommand,
+        tenant: &TenantState,
+        env: &Env<'_>,
+    ) -> Result<(Option<ProductEvent>, ToolResult)> {
+        let event = |record| Some(ProductEvent::Build { record });
+        match command {
+            BuildCommand::Start {
+                build,
+                revision,
+                quantity,
+            } => {
+                let lines = planned_lines(self, &revision, quantity)?;
+                let result = ToolResult::success(format!(
+                    "Started build {build} of {quantity} unit(s) with {} line(s) to get or make.",
+                    lines.len()
+                ))
+                .meta("build", build.as_str())
+                .meta("product_revision", revision.as_str())
+                .next("Set each line's status with build.set_status as items are ordered, received or made.");
+                Ok((
+                    event(BuildEvent::Started {
+                        build,
+                        product_revision: revision,
+                        quantity,
+                        run: env.run.cloned(),
+                        lines,
+                    }),
+                    result,
+                ))
+            }
+            BuildCommand::SetStatus {
+                build,
+                line,
+                status,
+                source,
+            } => {
+                let index = self.builds.resolve(&build, &line)?;
+                if status.is_done() {
+                    // Only a named person says that items are in hand.
+                    self.sourcing
+                        .require_approver(env.actor, "mark a line received or made")?;
+                }
+                let result = ToolResult::success(format!(
+                    "Line {index} of build {build} is now {}.",
+                    status.as_str()
+                ))
+                .meta("build", build.as_str())
+                .meta("line", index);
+                Ok((
+                    event(BuildEvent::StatusSet {
+                        build,
+                        line: index,
+                        status,
+                        source,
+                    }),
+                    result,
+                ))
+            }
+            BuildCommand::Substitute {
+                build,
+                line,
+                with,
+                reason,
+            } => {
+                let index = self.builds.resolve(&build, &line)?;
+                let result = ToolResult::success(format!(
+                    "Recorded a substitution on line {index} of build {build}. It shows as a difference from the design in build.as_built."
+                ))
+                .meta("build", build.as_str())
+                .meta("line", index);
+                Ok((
+                    event(BuildEvent::Substituted {
+                        build,
+                        line: index,
+                        item: with,
+                        reason,
+                    }),
+                    result,
+                ))
+            }
+            BuildCommand::Finish { build } => {
+                self.sourcing
+                    .require_approver(env.actor, "finish a build")?;
+                let result = ToolResult::success(format!("Finished build {build}."))
+                    .meta("build", build.as_str())
+                    .next("Read what went into it with build.as_built.");
+                Ok((event(BuildEvent::Finished { build }), result))
+            }
+            BuildCommand::AsBuilt { build } => Ok((None, self.as_built(&build, tenant)?)),
+            BuildCommand::DraftProcedure { revision } => {
+                Ok((None, self.draft_procedure(&revision, tenant)?))
+            }
+        }
+    }
+
+    fn as_built(&self, build: &BuildId, tenant: &TenantState) -> Result<ToolResult> {
+        let record = self.builds.build(build)?;
+        let mut lines = Vec::new();
+        let mut differences = Vec::new();
+        let mut open = Vec::new();
+        for (index, line) in record.lines.iter().enumerate() {
+            let mut entry = self.describe(&line.planned.item, tenant);
+            let name = entry["name"]
+                .as_str()
+                .map_or_else(|| line.planned.item.reference(), str::to_owned);
+            entry["line"] = json!(index);
+            entry["route"] = json!(line.planned.route);
+            entry["need"] = json!({ "value": line.planned.need, "unit": line.planned.unit });
+            entry["status"] = json!(line.status);
+            entry["source"] = json!(line.source);
+            entry["history"] = json!(line.history);
+            entry["as_designed"] = json!(line.substitution.is_none());
+            if let Some(substitution) = &line.substitution {
+                let used = self.describe(&substitution.item, tenant);
+                differences.push(json!({
+                    "line": index,
+                    "designed": { "item": line.planned.item, "name": name },
+                    "used": used,
+                    "reason": substitution.reason,
+                    "by": substitution.by,
+                    "at_ms": substitution.at_ms,
+                }));
+                entry["used"] = used;
+            }
+            if !line.status.is_done() {
+                open.push(json!({ "line": index, "name": name, "status": line.status }));
+            }
+            lines.push(entry);
+        }
+        let complete = open.is_empty();
+        let mut result = ToolResult::success(format!(
+            "Build {build}: {} of {} line(s) in hand, {} difference(s) from the design{}.",
+            record.lines.len() - open.len(),
+            record.lines.len(),
+            differences.len(),
+            if record.finished.is_some() {
+                "; finished"
+            } else {
+                ""
+            }
+        ))
+        .meta("build", build.as_str())
+        .meta("product_revision", record.product_revision.as_str())
+        .meta("quantity", record.quantity)
+        .meta("started", json!(record.started))
+        .meta("finished", json!(record.finished))
+        .meta("run", json!(record.run))
+        .meta("all_lines_in_hand", complete)
+        .meta("lines", lines)
+        .meta("open", json!(open));
+        for difference in &differences {
+            result.findings.push(format!(
+                "Line {}: {} was designed; {} was used. Reason: {}",
+                difference["line"],
+                difference["designed"]["name"].as_str().unwrap_or_default(),
+                difference["used"]["name"]
+                    .as_str()
+                    .unwrap_or("another item"),
+                difference["reason"].as_str().unwrap_or_default()
+            ));
+        }
+        Ok(result.meta("differences", differences))
+    }
+
+    /// One step per line to get or make, then a step to finish. It is a
+    /// draft: a person follows it once and its deviations show where it is wrong.
+    fn draft_procedure(&self, revision: &Digest, tenant: &TenantState) -> Result<ToolResult> {
+        let content = self
+            .revisions
+            .get(revision)
+            .ok_or_else(|| Error::not_found("product revision", revision))?;
+        let lines = planned_lines(self, revision, 1)?;
+        let mut steps = vec![ProcedureStep {
+            id: StepId::parse("start-build")?,
+            title: "Start the build".to_owned(),
+            expects: vec!["build.start".to_owned()],
+            required: true,
+        }];
+        for (index, line) in lines.iter().enumerate() {
+            let described: Value = self.describe(&line.item, tenant);
+            let name = described["name"]
+                .as_str()
+                .map_or_else(|| line.item.reference(), str::to_owned);
+            let verb = if line.route == Route::Make {
+                "Make"
+            } else {
+                "Get"
+            };
+            let mut title = format!(
+                "{verb} {} {} of {name} per unit",
+                line.need,
+                line.unit.as_str()
+            );
+            title.truncate(
+                title
+                    .char_indices()
+                    .nth(200)
+                    .map_or(title.len(), |(at, _)| at),
+            );
+            steps.push(ProcedureStep {
+                id: StepId::parse(&format!("line-{:03}", index + 1))?,
+                title,
+                expects: vec![
+                    "build.set_status".to_owned(),
+                    "build.substitute".to_owned(),
+                    "offer.record".to_owned(),
+                ],
+                required: true,
+            });
+        }
+        steps.push(ProcedureStep {
+            id: StepId::parse("assemble-and-finish")?,
+            title: "Assemble the unit and finish the build".to_owned(),
+            expects: vec!["build.finish".to_owned()],
+            required: true,
+        });
+        let product = content.product.as_str();
+        let name = format!(
+            "build-{}",
+            product.get(..product.len().min(58)).unwrap_or(product)
+        );
+        let procedure = ProcedureContent {
+            name: ProcedureId::parse(&name)?,
+            parent: None,
+            steps,
+        };
+        Ok(ToolResult::success(format!(
+            "Drafted an assembly procedure with {} step(s). It is a draft until a person has followed it once.",
+            procedure.steps.len()
+        ))
+        .meta("product_revision", revision.as_str())
+        .meta("procedure", serde_json::to_value(&procedure)?)
+        .next("Review it, then register it with the run ledger and start a run."))
+    }
+}

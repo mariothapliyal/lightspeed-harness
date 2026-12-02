@@ -363,6 +363,8 @@ pub enum SourcingCommand {
 pub struct Env<'a> {
     pub now_ms: u64,
     pub actor: &'a ActorId,
+    /// The run this command is linked to, if any.
+    pub run: Option<&'a crate::ids::RunId>,
     /// Quotes that are valid now, by identifier.
     pub valid_quotes: Vec<(&'a Digest, &'a QuoteContent)>,
 }
@@ -763,7 +765,7 @@ impl SourcingState {
         })
     }
 
-    fn require_approver(&self, actor: &ActorId, action: &str) -> Result<()> {
+    pub(crate) fn require_approver(&self, actor: &ActorId, action: &str) -> Result<()> {
         if self.policy()?.approvers.contains(actor) {
             Ok(())
         } else {
