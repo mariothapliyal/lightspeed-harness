@@ -21,6 +21,7 @@ use crate::geometry::{GeometryInput, GeometryReport, GeometryWorker};
 use crate::ids::{ActorId, Digest, PartId, TenantId};
 use crate::intake::{self, Proposal};
 use crate::ledger::{LedgerCommand, LedgerEvent, RunMeasureEvents};
+use crate::lots::UnitCommand;
 use crate::product::ProductCommand;
 use crate::requirement::{Measure, QuestionContent, RequirementContent, RequirementKind, Source};
 use crate::research::ResearchCommand;
@@ -197,6 +198,12 @@ impl Command {
         Self::Product(ProductCommand::Update { .. }) => "product.update",
         Self::Product(ProductCommand::Bom { .. }) => "product.bom",
         Self::Product(ProductCommand::WhereUsed { .. }) => "product.where_used",
+        Self::Product(ProductCommand::Build(BuildCommand::Units(UnitCommand::Receive { .. }))) => "build.receive",
+        Self::Product(ProductCommand::Build(BuildCommand::Units(UnitCommand::AssignSerials { .. }))) => "build.assign_serials",
+        Self::Product(ProductCommand::Build(BuildCommand::Units(UnitCommand::Install { .. }))) => "build.install",
+        Self::Product(ProductCommand::Build(BuildCommand::Units(UnitCommand::WhereLot { .. }))) => "build.where_lot",
+        Self::Product(ProductCommand::Build(BuildCommand::Units(UnitCommand::PlanAssembly { .. }))) => "build.plan_assembly",
+        Self::Product(ProductCommand::Build(BuildCommand::Units(UnitCommand::ConfirmAssembly { .. }))) => "build.confirm_assembly",
         Self::Product(ProductCommand::Build(BuildCommand::Start { .. })) => "build.start",
         Self::Product(ProductCommand::Build(BuildCommand::SetStatus { .. })) => "build.set_status",
         Self::Product(ProductCommand::Build(BuildCommand::Substitute { .. })) => "build.substitute",
