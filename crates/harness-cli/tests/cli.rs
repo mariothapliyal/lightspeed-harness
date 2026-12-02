@@ -836,3 +836,94 @@ fn a_product_passes_its_concept_gate_and_a_later_revision_needs_a_reason_from_th
         serde_json::json!(["B001"])
     );
 }
+
+#[test]
+fn a_design_class_is_raised_on_a_suite_run_and_drops_when_versions_change_from_the_command_line() {
+    let lsh = Lsh::new();
+    let write = |name: &str, value: Value| {
+        let path = lsh.root.path().join(name);
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        path.to_str().unwrap().to_owned()
+    };
+    let as_agent = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_lsh"))
+            .args(["--root", lsh.root.path().to_str().unwrap()])
+            .args(["--tenant", "acme", "--actor", "agent-1"])
+            .args(args)
+            .output()
+            .unwrap();
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
+        (output.status.code().unwrap(), value)
+    };
+    let policy = write(
+        "policy.json",
+        serde_json::json!({ "offer_validity_days": 30, "gst_basis_points": 1500, "approvers": ["mario"] }),
+    );
+    lsh.ok(&["offer", "policy", &policy]);
+    lsh.ok(&["product", "create", "stand", "Stand"]);
+    lsh.ok(&[
+        "autonomy",
+        "class",
+        "bolted",
+        "--statement",
+        "Bolted assembly of up to ten parts.",
+        "--level",
+        "D1",
+    ]);
+    lsh.ok(&["autonomy", "assign", "stand", "bolted"]);
+    lsh.ok(&[
+        "autonomy",
+        "versions",
+        "--model",
+        "stand-in-a",
+        "--harness",
+        "test",
+        "--skills",
+        "none",
+    ]);
+    let report = write(
+        "report.json",
+        serde_json::json!({
+            "schema": "lightspeed.product-suite.v1", "class": "bolted", "agent": "stand-in-a",
+            "versions": { "model": "stand-in-a", "harness": "test", "skills": "none" },
+            "seed": 1, "budgets": { "max_tool_calls": 50 },
+            "tasks": [
+                { "task": "one-part", "level": "D1", "passed": true, "score": "1" },
+                { "task": "two-parts", "level": "D2", "passed": true, "score": "1" },
+                { "task": "mechanism", "level": "D3", "passed": false, "score": "0", "failed_gates": ["no_interference"] }
+            ]
+        }),
+    );
+    let stored = as_agent(&["add-artifact", &report, "--media-type", "application/json"]).1;
+    let digest = stored["artifacts"][0].as_str().unwrap().to_owned();
+    let (code, recorded) = as_agent(&["autonomy", "run", &digest]);
+    assert_eq!(code, 0, "{recorded:#}");
+    assert_eq!(recorded["metadata"]["qualifies_for"], "D2");
+
+    // An agent cannot set a level; a named person can, one step, on the run.
+    let (code, _) = as_agent(&["autonomy", "level", "bolted", "D2", "--run", &digest]);
+    assert_eq!(code, 1);
+    let (code, refused) = lsh.run(&["autonomy", "level", "bolted", "D3", "--run", &digest]);
+    assert_eq!(code, 1, "{refused:#}");
+    lsh.ok(&["autonomy", "level", "bolted", "D2", "--run", &digest]);
+    let shown = lsh.ok(&["autonomy", "show"]);
+    assert_eq!(shown["metadata"]["classes"][0]["effective_level"], "D2");
+
+    // New versions in force: the class counts as D1, with the reason.
+    lsh.ok(&[
+        "autonomy",
+        "versions",
+        "--model",
+        "stand-in-b",
+        "--harness",
+        "test",
+        "--skills",
+        "none",
+    ]);
+    let shown = lsh.ok(&["autonomy", "show"]);
+    let class = &shown["metadata"]["classes"][0];
+    assert_eq!(class["set_level"], "D2");
+    assert_eq!(class["effective_level"], "D1");
+    assert!(class["reason"].as_str().unwrap().contains("differ"));
+    lsh.ok(&["verify"]);
+}
