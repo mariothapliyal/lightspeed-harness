@@ -56,7 +56,7 @@ So the module is built around those four, not around helping a weak model draw.
 | Built units, measurements and test results | Hand-tuned hints for one model's weaknesses |
 | Approvals, budgets and gates | Screens that force one path through the work |
 
-Everything in the left column is in this spec. Nothing in the right column is. Where today's models need help, it goes in a [skill](04-tools-and-agent-loop.md#skills), which is versioned, cheap to change and deleted when the evaluation suite shows it is no longer needed.
+Everything in the left column is in the build order. Nothing in the right column is. The right column is documented as [aids held in reserve](#aids-held-in-reserve), each to be built if the evidence shows it is needed. Where today's models need a little help, it goes first in a [skill](04-tools-and-agent-loop.md#skills), which is versioned, cheap to change and deleted when the evaluation suite shows it is no longer needed.
 
 ### Design rules
 
@@ -71,6 +71,27 @@ Everything in the left column is in this spec. Nothing in the right column is. W
 | 7 | **Physical truth closes the loop.** Builds and tests are records. Simulated and measured results are never mixed | The product record improves with every unit built |
 | 8 | **Any discipline, any process, any representation.** Item kinds, processes and geometry sources are data | Printed, machined, bought, electronic and later kinds of item fit the same records |
 | 9 | **Reuse the records that exist.** A new record is added only where no existing one fits | One log, one store, one set of rules |
+
+### Aids held in reserve
+
+These six aids are not in the build order. Each is specified here so that it can be built quickly if it is needed, for example for a small or local model, for a class of design the main model keeps failing, or for a person new to the tool.
+
+Rules for every aid:
+
+1. **Built on evidence.** An aid is built when its trigger below is recorded in suite results or run receipts, a skill alone did not fix it, and Mario approves.
+2. **It sits on top of the contract.** Work done with an aid ends in an ordinary [design submission](#design-submissions-the-text-to-cad-contract) and goes through the same rebuild, checks and gates. No aid can pass anything.
+3. **It is optional.** It is switched on per model and per design class by configuration. No command requires it.
+4. **It is measured.** The suite is run with and without the aid, as in [tool design benchmarks](11-evaluation.md#tool-design-benchmarks). It is kept only where it gives better results.
+5. **It has a removal test.** The comparison is run again on each new model. An aid that no longer helps is switched off for that model, and removed when it helps none in use.
+
+| Aid | What it is | Build it when | How it is built | Switch it off when |
+|---|---|---|---|---|
+| **Guided modelling** | A mode that leads an agent through a part in small typed steps (sketch, extrude, hole, fillet), checking after each | A model in use fails single-part tasks when writing a whole script, and passes them step by step | A procedure over the [direct commands](05-geometry-and-cad.md#editing) already planned. The steps are recorded as a `recipe` source | The same model passes the same tasks without it |
+| **Part-type playbooks** | A worked procedure for one kind of part, such as an enclosure or a bracket: the order of work, the usual traps, the checks to predict | One class of part fails repeatedly for the same reason across runs | A skill first. A fixed chain of prompts only if the skill is not enough | The class passes without the playbook |
+| **Fixed agent pipeline** | A set sequence of roles, for example design, then review, then manufacturability, then cost | Unattended runs wander, skip stages or overrun budgets, shown by run receipts | A [procedure](17-run-ledger.md#records) in the run ledger with required steps. The hub already refuses a command for a step that is not in the procedure | Runs without the pipeline finish within budget with no skipped checks |
+| **Constrained design format** | A fill-in form for a family of parts: named dimensions with limits, no free geometry | A family is made often, or a caller with narrow permissions needs a route that cannot produce an invalid part | A new source kind, `template`: a stored script with declared parameters, where the caller supplies values only | Never, where it is used as a safety limit. Otherwise when free submissions for the family pass at the same rate |
+| **Model notes** | Short hints for one model's known weak spots | The suite shows a repeatable mistake specific to one model | A skill overlay keyed to the exact model version. It is loaded only for that model | Automatically, when the model version changes. It comes back only if the suite shows the mistake again |
+| **Guided path in the app** | Screens that take a person through brief, requirements, design and review in order | People new to the tool miss stages, or ask for it | A view in the Mac app over the same commands. The hub still decides everything, and the free view stays available | A person turns it off in settings |
 
 ## Where the ideas come from
 
@@ -295,6 +316,7 @@ A rebuild is deterministic: the same source, parameters and worker version give 
 | `recipe` | A list of typed modelling commands for a declared kernel | Yes | Yes | Same checks as a script |
 | `exact` | A STEP file with no recipe, from a person, another CAD program or a model that writes exact geometry directly | No | No | Accepted. Labelled as having no recipe. All checks still run on it |
 | `mesh` | A mesh from any source | No | No | Concept only, as in [geometry and CAD](05-geometry-and-cad.md#what-the-harness-must-handle). Cannot be baselined |
+| `template` | A stored script where the caller supplies parameter values only | Yes | Within declared limits | [Held in reserve](#aids-held-in-reserve). Not built until needed |
 
 The kinds are data. If models stop writing scripts and start writing exact geometry directly, or a new representation appears, it is added as a kind. The checks do not change, because they run on the outputs.
 
@@ -536,6 +558,8 @@ Ordered by dependency. Each step ends with a proof, not a date. Steps 1 to 4 nee
 | 11 | Mac app Products section; MCP and HTTP commands | Steps 1 to 3 for the first screens | The app shows what the hub returns and decides nothing |
 | 12 | First real product, built and measured | Step 9, a machine or an outside supplier | One product from brief to a measured unit, every step traceable by hash |
 | 13 | Further disciplines and processes | Step 12 | An external artifact kind becomes a native record without changing a stored product revision |
+
+The [aids held in reserve](#aids-held-in-reserve) are not steps. Each is built only when its trigger is met.
 
 ## What is and is not proven
 
