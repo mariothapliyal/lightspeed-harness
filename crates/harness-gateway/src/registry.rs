@@ -6,15 +6,36 @@ use harness_core::requirement::{RequirementContent, Source};
 use harness_core::{ActorId, Command, Context, Digest, Hub, PartId, Role, TenantId, ToolResult};
 use serde_json::{json, Map, Value};
 
+/// Who a call runs as. It comes only from a credential or from the server's
+/// start-up flags, never from a request.
 #[derive(Clone)]
 pub struct Identity {
     tenant: TenantId,
     actor: ActorId,
+    role: Role,
 }
 
 impl Identity {
+    /// A customer identity: the role every credential had before staff existed.
     pub fn new(tenant: TenantId, actor: ActorId) -> Self {
-        Self { tenant, actor }
+        Self {
+            tenant,
+            actor,
+            role: Role::Customer,
+        }
+    }
+
+    /// A Lightspeed staff identity, which may also use the staff-only tools.
+    pub fn staff(tenant: TenantId, actor: ActorId) -> Self {
+        Self {
+            tenant,
+            actor,
+            role: Role::Staff,
+        }
+    }
+
+    pub fn role(&self) -> Role {
+        self.role
     }
 }
 
@@ -24,10 +45,15 @@ pub enum CallError {
     InvalidArguments(String),
 }
 
+/// The tools a customer may use, in registry order.
 pub fn tools() -> Value {
+    tools_for(Role::Customer)
+}
+
+/// The tools a role may use, in registry order. Nothing else is listed.
+pub fn tools_for(role: Role) -> Value {
     Value::Array(
-        registry()
-            .iter()
+        visible(role)
             .map(|tool| {
                 json!({
                     "name": tool.name,
@@ -39,23 +65,46 @@ pub fn tools() -> Value {
     )
 }
 
+/// Every tool in the registry as (tool name, hub command name, staff only).
+pub fn registered() -> Vec<(&'static str, &'static str, bool)> {
+    registry()
+        .iter()
+        .map(|tool| (tool.name, tool.hub_name, tool.audience == Audience::Staff))
+        .collect()
+}
+
+fn visible(role: Role) -> impl Iterator<Item = &'static Tool> {
+    registry()
+        .iter()
+        .filter(move |tool| tool.audience.allows(role))
+}
+
 pub fn call(
     hub: &Hub,
     identity: &Identity,
     name: &str,
     arguments: &Value,
 ) -> Result<ToolResult, CallError> {
-    let tool = registry()
-        .iter()
+    // A tool the caller may not use is answered exactly as one that does not
+    // exist, before its arguments are read.
+    let tool = visible(identity.role)
         .find(|tool| tool.name == name)
         .ok_or(CallError::UnknownTool)?;
     let args = Args::new(arguments, &tool.schema)?;
     let command = (tool.command)(&args, &identity.actor)?;
+    // The registry's hub names are the boundary the docs and tests state; a
+    // tool may run only the hub command it names.
+    if command.kind() != tool.hub_name {
+        return Err(invalid(format!(
+            "Tool {} does not run {}",
+            tool.name, tool.hub_name
+        )));
+    }
     let mut result = hub.execute(
         &Context {
             tenant: identity.tenant.clone(),
             actor: identity.actor.clone(),
-            role: Role::Customer,
+            role: identity.role,
             run: None,
         },
         command,
@@ -65,31 +114,25 @@ pub fn call(
         .iter_mut()
         .chain(&mut result.next_actions)
     {
-        *text = customer_guidance(text);
+        *text = guidance(text, identity.role);
     }
     Ok(result)
 }
 
-fn customer_guidance(text: &str) -> String {
-    let text = text
-        .replace(
-            "Tie requirements to features with confirm_requirement",
-            "Ask a person to tie requirements to features",
-        )
-        .replace(" with confirm_requirement", "")
-        .replace("run declare_machine_profile", "declare a machine profile")
-        .replace("run declare_price_book", "declare a price book")
-        .replace(
-            "Run verify to see what was recorded",
-            "Ask staff to check what was recorded",
-        );
+/// Rewrites hub command names in guidance to the tool names the caller sees.
+/// For a customer it also rewords steps that only a person may take.
+fn guidance(text: &str, role: Role) -> String {
+    let text = if role == Role::Customer {
+        customer_wording(text)
+    } else {
+        text.to_owned()
+    };
     let tool_char = |c: char| c.is_ascii_alphanumeric() || c == '_';
     text.split_inclusive(|c| !tool_char(c)).fold(
         String::with_capacity(text.len()),
         |mut guidance, segment| {
             let word = segment.trim_end_matches(|c| !tool_char(c));
-            let name = registry()
-                .iter()
+            let name = visible(role)
                 .find(|tool| tool.hub_name == word)
                 .map_or(word, |tool| tool.name);
             guidance.push_str(name);
@@ -99,25 +142,53 @@ fn customer_guidance(text: &str) -> String {
     )
 }
 
-type ArgsResult<T> = Result<T, CallError>;
-type BuildCommand = fn(&Args<'_>, &ActorId) -> ArgsResult<Command>;
-
-struct Tool {
-    name: &'static str,
-    hub_name: &'static str,
-    description: &'static str,
-    schema: Value,
-    command: BuildCommand,
+fn customer_wording(text: &str) -> String {
+    text.replace(
+        "Tie requirements to features with confirm_requirement",
+        "Ask a person to tie requirements to features",
+    )
+    .replace(" with confirm_requirement", "")
+    .replace("run declare_machine_profile", "declare a machine profile")
+    .replace("run declare_price_book", "declare a price book")
+    .replace(
+        "Run verify to see what was recorded",
+        "Ask staff to check what was recorded",
+    )
 }
 
-struct Args<'a>(&'a Map<String, Value>);
+pub(crate) type ArgsResult<T> = Result<T, CallError>;
+type BuildCommand = fn(&Args<'_>, &ActorId) -> ArgsResult<Command>;
 
-fn invalid(message: impl std::fmt::Display) -> CallError {
+/// Who may see and call a tool.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Audience {
+    Everyone,
+    Staff,
+}
+
+impl Audience {
+    fn allows(self, role: Role) -> bool {
+        self == Audience::Everyone || role == Role::Staff
+    }
+}
+
+pub(crate) struct Tool {
+    pub(crate) name: &'static str,
+    pub(crate) hub_name: &'static str,
+    pub(crate) description: &'static str,
+    pub(crate) audience: Audience,
+    pub(crate) schema: Value,
+    pub(crate) command: BuildCommand,
+}
+
+pub(crate) struct Args<'a>(pub(crate) &'a Map<String, Value>);
+
+pub(crate) fn invalid(message: impl std::fmt::Display) -> CallError {
     CallError::InvalidArguments(message.to_string())
 }
 
 impl<'a> Args<'a> {
-    fn new(value: &'a Value, schema: &Value) -> ArgsResult<Self> {
+    pub(crate) fn new(value: &'a Value, schema: &Value) -> ArgsResult<Self> {
         let args = value
             .as_object()
             .ok_or_else(|| invalid("arguments must be a JSON object"))?;
@@ -130,13 +201,13 @@ impl<'a> Args<'a> {
         Ok(Self(args))
     }
 
-    fn value(&self, key: &str) -> ArgsResult<&'a Value> {
+    pub(crate) fn value(&self, key: &str) -> ArgsResult<&'a Value> {
         self.0
             .get(key)
             .ok_or_else(|| invalid(format!("Missing argument {key:?}")))
     }
 
-    fn maybe_text(&self, key: &str) -> ArgsResult<Option<&'a str>> {
+    pub(crate) fn maybe_text(&self, key: &str) -> ArgsResult<Option<&'a str>> {
         self.0
             .get(key)
             .map(|value| {
@@ -147,7 +218,7 @@ impl<'a> Args<'a> {
             .transpose()
     }
 
-    fn text(&self, key: &str) -> ArgsResult<&'a str> {
+    pub(crate) fn text(&self, key: &str) -> ArgsResult<&'a str> {
         self.maybe_text(key)?
             .ok_or_else(|| invalid(format!("Missing argument {key:?}")))
     }
@@ -156,11 +227,11 @@ impl<'a> Args<'a> {
         PartId::parse(self.text("part")?).map_err(invalid)
     }
 
-    fn digest(&self, key: &str) -> ArgsResult<Digest> {
+    pub(crate) fn digest(&self, key: &str) -> ArgsResult<Digest> {
         Digest::parse(self.text(key)?).map_err(invalid)
     }
 
-    fn quantity(&self) -> ArgsResult<Option<u32>> {
+    pub(crate) fn quantity(&self) -> ArgsResult<Option<u32>> {
         self.0
             .get("quantity")
             .map(|value| {
@@ -174,9 +245,21 @@ impl<'a> Args<'a> {
             })
             .transpose()
     }
+
+    /// A file sent as standard padded base64. Each transport's request size
+    /// limit bounds it; nothing else does.
+    pub(crate) fn bytes(&self, key: &str) -> ArgsResult<Vec<u8>> {
+        decode(key, self.text(key)?)
+    }
 }
 
-fn schema(fields: &[(&str, Value, bool)]) -> Value {
+pub(crate) fn decode(key: &str, text: &str) -> ArgsResult<Vec<u8>> {
+    STANDARD
+        .decode(text)
+        .map_err(|_| invalid(format!("Argument {key:?} must be standard padded base64")))
+}
+
+pub(crate) fn schema(fields: &[(&str, Value, bool)]) -> Value {
     let properties: Map<_, _> = fields
         .iter()
         .map(|(name, kind, _)| ((*name).to_owned(), kind.clone()))
@@ -265,6 +348,7 @@ fn registry() -> &'static [Tool] {
             name,
             hub_name,
             description,
+            audience: Audience::Everyone,
             schema: schema(fields),
             command,
         };
@@ -273,7 +357,7 @@ fn registry() -> &'static [Tool] {
         let digest = || json!({"type": "string", "pattern": "^[0-9a-f]{64}$"});
         let count = || json!({"type": "integer", "minimum": 1, "maximum": u32::MAX});
         let rev = || [("revision", digest(), true)];
-        vec![
+        let mut tools = vec![
             tool(
                 "capabilities.get",
                 "get_capabilities",
@@ -308,9 +392,7 @@ fn registry() -> &'static [Tool] {
                 ],
                 |a, _| {
                     Ok(Command::AddArtifact {
-                        bytes: STANDARD.decode(a.text("bytes_base64")?).map_err(|_| {
-                            invalid("Argument 'bytes_base64' must be standard padded base64")
-                        })?,
+                        bytes: a.bytes("bytes_base64")?,
                         media_type: a.text("media_type")?.to_owned(),
                         name: a.maybe_text("name")?.map(str::to_owned),
                     })
@@ -478,6 +560,8 @@ fn registry() -> &'static [Tool] {
                     })
                 },
             ),
-        ]
+        ];
+        tools.extend(crate::product_tools::tools());
+        tools
     })
 }

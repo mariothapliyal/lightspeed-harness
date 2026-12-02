@@ -258,6 +258,7 @@ dependencies = [
  "harness-core",
  "harness-geometry",
  "httparse",
+ "serde",
  "serde_json",
  "tempfile",
 ]
