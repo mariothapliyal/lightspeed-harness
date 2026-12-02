@@ -1,0 +1,393 @@
+//! Design submissions: the contract between a designing agent and the harness.
+//!
+//! An agent hands in design source, parameters, the outputs it declares and
+//! what it predicts. A worker the hub runs rebuilds the source, and only the
+//! rebuilt files become part revisions. The agent's own outputs count for
+//! nothing: if it sends them and they differ, the submission is refused. See
+//! `docs/19-product-development.md`.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize, Serializer};
+
+use crate::canonical;
+use crate::error::{Error, Result};
+use crate::ids::{ActorId, Digest, PartId};
+use crate::product::Decimal;
+use crate::state::MAX_FIELD_LEN;
+
+/// Maximum number of source files in one submission.
+pub const MAX_SOURCE_FILES: usize = 64;
+/// Maximum total size of a submission's source files.
+pub const MAX_SOURCE_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum number of outputs one submission may declare.
+pub const MAX_OUTPUTS: usize = 64;
+/// A predicted volume must agree with the measured one to this fraction.
+pub const PREDICTION_RELATIVE: f64 = 0.005;
+/// A predicted bounding box must agree with the measured one to this many millimetres.
+pub const PREDICTION_ABSOLUTE_MM: f64 = 0.05;
+
+/// File bytes in a command. They are written as their digest wherever the
+/// command itself is hashed or logged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileBytes(pub Vec<u8>);
+
+impl Serialize for FileBytes {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        Digest::of(&self.0).serialize(serializer)
+    }
+}
+
+/// How a design is handed in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceKind {
+    /// A program in a CAD scripting library. The worker rebuilds it.
+    Script,
+    /// Exact geometry with no recipe. It cannot be rebuilt or re-parameterised.
+    Exact,
+}
+
+/// One named value a design is a function of.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Parameter {
+    pub value: Decimal,
+    pub unit: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<Decimal>,
+}
+
+/// What the agent expects an output to measure.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Prediction {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_mm3: Option<Decimal>,
+    /// The size of the bounding box along X, Y and Z.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bbox_mm: Option<[Decimal; 3]>,
+}
+
+/// What a geometry worker measured on a rebuilt output.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Measured {
+    pub volume_mm3: Decimal,
+    pub bbox_mm: [Decimal; 3],
+}
+
+/// The source a caller hands in.
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SourceInput {
+    Script {
+        /// Source files by relative path.
+        files: BTreeMap<String, FileBytes>,
+        /// The file the worker runs.
+        entry: String,
+    },
+    Exact {
+        /// STEP files by output name.
+        outputs: BTreeMap<String, FileBytes>,
+    },
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SubmitInput {
+    pub source: SourceInput,
+    pub parameters: BTreeMap<String, Parameter>,
+    /// Each output the source produces, and the part it is a revision of.
+    pub outputs: BTreeMap<String, PartId>,
+    pub predictions: BTreeMap<String, Prediction>,
+    /// Digests of the agent's own outputs, if it sends any. They must equal the rebuild.
+    pub claimed: BTreeMap<String, Digest>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "kind", content = "arguments", rename_all = "snake_case")]
+pub enum DesignCommand {
+    Submit(Box<SubmitInput>),
+    /// Rebuilds a submission again and checks that the same files come out.
+    Rebuild {
+        submission: Digest,
+    },
+    Show {
+        submission: Digest,
+    },
+}
+
+/// The worker that rebuilt a submission.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerId {
+    pub name: String,
+    pub version: String,
+    /// The worker ran with no network and could write only to its work area.
+    pub sandboxed: bool,
+}
+
+/// The list of a script's files, stored as one artifact. Its digest names the source.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceTree {
+    pub entry: String,
+    pub files: BTreeMap<String, Digest>,
+}
+
+/// One output: the part it belongs to, the rebuilt file and the revision made from it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Output {
+    pub part: PartId,
+    pub geometry: Digest,
+    pub revision: Digest,
+    pub prediction: Option<Prediction>,
+    pub measured: Option<Measured>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubmissionContent {
+    pub kind: SourceKind,
+    /// The source tree artifact. `None` for exact geometry.
+    pub tree: Option<Digest>,
+    pub parameters: BTreeMap<String, Parameter>,
+    /// The worker that rebuilt it. `None` for exact geometry.
+    pub worker: Option<WorkerId>,
+    pub outputs: BTreeMap<String, Output>,
+    /// Where a prediction and a measurement disagree, or could not be compared.
+    pub findings: Vec<String>,
+}
+
+impl SubmissionContent {
+    pub fn id(&self) -> Result<Digest> {
+        canonical::digest(self)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RebuildCheck {
+    pub reproduced: bool,
+    pub worker: WorkerId,
+    pub by: ActorId,
+    pub at_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubmissionRecord {
+    pub content: SubmissionContent,
+    pub by: ActorId,
+    pub at_ms: u64,
+    /// Later rebuilds, and whether each gave the same files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rebuilds: Vec<RebuildCheck>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "design_event", rename_all = "snake_case")]
+pub enum DesignEvent {
+    Submitted {
+        submission: Digest,
+        content: SubmissionContent,
+    },
+    Rebuilt {
+        submission: Digest,
+        reproduced: bool,
+        worker: WorkerId,
+    },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesignState {
+    pub submissions: BTreeMap<Digest, SubmissionRecord>,
+}
+
+impl DesignState {
+    pub fn is_empty(&self) -> bool {
+        self.submissions.is_empty()
+    }
+
+    pub fn submission(&self, submission: &Digest) -> Result<&SubmissionRecord> {
+        self.submissions
+            .get(submission)
+            .ok_or_else(|| Error::not_found("design submission", submission))
+    }
+
+    /// Checks that `record` is allowed, before it is written and on replay.
+    pub fn check(
+        &self,
+        record: &DesignEvent,
+        revisions: &BTreeMap<Digest, crate::revision::RevisionContent>,
+        artifacts: &BTreeMap<Digest, crate::state::ArtifactInfo>,
+    ) -> Result<()> {
+        match record {
+            DesignEvent::Submitted {
+                submission,
+                content,
+            } => {
+                if &content.id()? != submission {
+                    return Err(Error::invalid(
+                        "design submission",
+                        "its identifier is not the hash of its contents",
+                    ));
+                }
+                if self.submissions.contains_key(submission) {
+                    return Err(Error::invalid(
+                        "design submission",
+                        format!("an identical submission {submission} is already recorded"),
+                    ));
+                }
+                if content.outputs.is_empty() {
+                    return Err(Error::invalid("design submission", "it has no outputs"));
+                }
+                match (content.kind, &content.tree, &content.worker) {
+                    (SourceKind::Script, Some(tree), Some(_)) => {
+                        if !artifacts.contains_key(tree) {
+                            return Err(Error::not_found("source tree", tree));
+                        }
+                    }
+                    (SourceKind::Exact, None, None) => {}
+                    _ => return Err(Error::invalid(
+                        "design submission",
+                        "a script names its source tree and worker; exact geometry names neither",
+                    )),
+                }
+                for (name, output) in &content.outputs {
+                    let revision = revisions
+                        .get(&output.revision)
+                        .ok_or_else(|| Error::not_found("part revision", &output.revision))?;
+                    if revision.part != output.part
+                        || revision.artifacts.get("geometry") != Some(&output.geometry)
+                    {
+                        return Err(Error::invalid(
+                            "design submission",
+                            format!("output {name} does not match its part revision"),
+                        ));
+                    }
+                }
+                Ok(())
+            }
+            DesignEvent::Rebuilt { submission, .. } => {
+                if self.submission(submission)?.content.kind != SourceKind::Script {
+                    return Err(Error::invalid(
+                        "design submission",
+                        "exact geometry has no recipe to rebuild",
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub fn apply(&mut self, record: &DesignEvent, actor: &ActorId, at_ms: u64) {
+        match record {
+            DesignEvent::Submitted {
+                submission,
+                content,
+            } => {
+                self.submissions.insert(
+                    submission.clone(),
+                    SubmissionRecord {
+                        content: content.clone(),
+                        by: actor.clone(),
+                        at_ms,
+                        rebuilds: Vec::new(),
+                    },
+                );
+            }
+            DesignEvent::Rebuilt {
+                submission,
+                reproduced,
+                worker,
+            } => {
+                if let Some(record) = self.submissions.get_mut(submission) {
+                    record.rebuilds.push(RebuildCheck {
+                        reproduced: *reproduced,
+                        worker: worker.clone(),
+                        by: actor.clone(),
+                        at_ms,
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// What the hub gives a design worker.
+pub struct RebuildInput<'a> {
+    /// Source files by relative path.
+    pub files: &'a BTreeMap<String, Vec<u8>>,
+    pub entry: &'a str,
+    pub parameters: &'a BTreeMap<String, Parameter>,
+}
+
+/// A worker that turns design source into exact geometry.
+///
+/// Given the same input and version it must give the same bytes. It runs out
+/// of process, with no network and a fixed file area.
+pub trait DesignWorker: Send + Sync {
+    fn id(&self) -> WorkerId;
+    /// Runs the source and returns each STEP file it produced, by output name.
+    fn rebuild(&self, input: &RebuildInput<'_>) -> Result<BTreeMap<String, Vec<u8>>>;
+}
+
+/// A source path is relative, stays inside the tree and uses plain characters.
+pub fn check_source_path(path: &str) -> Result<()> {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/');
+    let valid = !path.is_empty()
+        && path.len() <= MAX_FIELD_LEN
+        && path.bytes().all(plain)
+        && !path.starts_with('/')
+        && path
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..");
+    if valid {
+        Ok(())
+    } else {
+        Err(Error::invalid(
+            "source path",
+            format!("{path:?} is not a relative path of letters, digits, '.', '_', '-' and '/'"),
+        ))
+    }
+}
+
+/// An output name is a file stem of plain characters.
+pub fn check_output_name(name: &str) -> Result<()> {
+    let valid = !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if valid {
+        Ok(())
+    } else {
+        Err(Error::invalid(
+            "output name",
+            format!("{name:?} is not 1 to 64 letters, digits, '_' and '-'"),
+        ))
+    }
+}
+
+pub fn check_parameters(parameters: &BTreeMap<String, Parameter>) -> Result<()> {
+    for (name, parameter) in parameters {
+        check_output_name(name).map_err(|_| {
+            Error::invalid(
+                "parameter",
+                format!("{name:?} is not 1 to 64 letters, digits, '_' and '-'"),
+            )
+        })?;
+        if parameter.unit.trim().is_empty() {
+            return Err(Error::invalid(
+                "parameter",
+                format!("{name} has no unit; write \"count\" or \"ratio\" for a bare number"),
+            ));
+        }
+        let below = parameter.min.is_some_and(|min| parameter.value < min);
+        let above = parameter.max.is_some_and(|max| parameter.value > max);
+        if below || above {
+            return Err(Error::invalid(
+                "parameter",
+                format!("{name} is outside its declared range"),
+            ));
+        }
+    }
+    Ok(())
+}

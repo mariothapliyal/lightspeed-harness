@@ -14,6 +14,7 @@ use serde_json::json;
 use crate::artifact::{ArtifactStore, FsArtifactStore};
 use crate::build::BuildCommand;
 use crate::canonical;
+use crate::design::{DesignCommand, DesignWorker};
 use crate::error::{Error, Result};
 use crate::event::{EventKind, FsEventLog, RunLink, TenantLock};
 use crate::evidence::EvidenceContent;
@@ -33,6 +34,7 @@ use crate::state::TenantState;
 use crate::units::LengthUnit;
 use crate::verification::VerificationCommand;
 
+mod design_commands;
 mod shop_commands;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -220,6 +222,9 @@ impl Command {
         Self::Product(ProductCommand::Verify(VerificationCommand::RestOn { .. })) => "assumption.rest_on",
         Self::Product(ProductCommand::Verify(VerificationCommand::AnswerAssumption { .. })) => "assumption.answer",
         Self::Product(ProductCommand::Verify(VerificationCommand::ListAssumptions { .. })) => "assumption.list",
+        Self::Product(ProductCommand::Design(DesignCommand::Submit(_))) => "design.submit",
+        Self::Product(ProductCommand::Design(DesignCommand::Rebuild { .. })) => "design.rebuild",
+        Self::Product(ProductCommand::Design(DesignCommand::Show { .. })) => "design.show",
         Self::Product(ProductCommand::Import { .. }) => "product.import",
         Self::Product(ProductCommand::Export { .. }) => "product.export",
         Self::Product(ProductCommand::Sourcing(SourcingCommand::AddCatalogueItem { .. })) => "catalogue.add",
@@ -370,6 +375,7 @@ pub struct Hub {
     log: FsEventLog,
     clock: Box<dyn Clock>,
     geometry: Option<Box<dyn GeometryWorker>>,
+    design: Option<Box<dyn DesignWorker>>,
     shop: Option<TenantId>,
     /// Each tenant's cached state behind its own lock, so a stalled tenant holds up no other.
     states: Mutex<HashMap<TenantId, Arc<Mutex<Option<TenantState>>>>>,
@@ -387,6 +393,7 @@ impl Hub {
             log: FsEventLog::new(root),
             clock,
             geometry: None,
+            design: None,
             shop: None,
             states: Mutex::new(HashMap::new()),
         }
@@ -395,6 +402,12 @@ impl Hub {
     /// Gives the hub a geometry worker for the inspect and render commands.
     pub fn with_geometry(mut self, worker: Box<dyn GeometryWorker>) -> Self {
         self.geometry = Some(worker);
+        self
+    }
+
+    /// Gives the hub a design worker, which rebuilds submitted design source.
+    pub fn with_design_worker(mut self, worker: Box<dyn DesignWorker>) -> Self {
+        self.design = Some(worker);
         self
     }
 
@@ -885,6 +898,12 @@ impl Hub {
                         "product development is open to staff only",
                     ));
                 }
+                let command = match command {
+                    ProductCommand::Design(design) => {
+                        return self.plan_design(context, state, design);
+                    }
+                    other => other,
+                };
                 let now_ms = self.clock.now_ms();
                 let mut valid_quotes = Vec::new();
                 if matches!(
