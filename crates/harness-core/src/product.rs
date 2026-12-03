@@ -1003,19 +1003,22 @@ impl ProductState {
         tenant: &TenantState,
         env: &Env<'_>,
     ) -> Result<(Option<ProductEvent>, ToolResult)> {
-        match command {
-            ProductCommand::Import { .. }
-            | ProductCommand::Export { .. }
-            | ProductCommand::Design(_)
-            | ProductCommand::Assembly(_)
-            | ProductCommand::Study(_)
-            | ProductCommand::Gate(_)
-            | ProductCommand::Autonomy(_)
-            | ProductCommand::Impact { .. }
-            | ProductCommand::Verify(_) => Err(Error::invalid(
+        let separately = |kind: &str| {
+            Err(Error::invalid(
                 "product command",
-                "import and export are planned separately",
-            )),
+                format!("{kind} commands are planned separately"),
+            ))
+        };
+        match command {
+            ProductCommand::Import { .. } => separately("import"),
+            ProductCommand::Export { .. } => separately("export"),
+            ProductCommand::Design(_) => separately("design"),
+            ProductCommand::Assembly(_) => separately("assembly"),
+            ProductCommand::Study(_) => separately("study"),
+            ProductCommand::Gate(_) => separately("gate"),
+            ProductCommand::Autonomy(_) => separately("autonomy"),
+            ProductCommand::Impact { .. } => separately("impact"),
+            ProductCommand::Verify(_) => separately("verification"),
             ProductCommand::Build(command) => self.plan_build(command, tenant, env),
             ProductCommand::Sourcing(command) => {
                 let (record, result) = self.sourcing.plan(command, self, tenant, env)?;
