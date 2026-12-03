@@ -1,6 +1,7 @@
 //! Import and export of a product's bill of materials: cad-to-bom's
-//! `bom.toml`, CSV and Markdown. An import reports what it refused and never
-//! fills a value in; an export reads back as the same lines.
+//! `bom.toml`, CSV and Markdown. An import reports what it refused and the
+//! one value it fills in (a new item's class `part`); an export reads back as
+//! the same lines.
 
 #![allow(clippy::unwrap_used, clippy::panic)]
 
@@ -695,4 +696,45 @@ fn a_row_the_revision_would_refuse_is_refused_alone() {
         "{result:#?}"
     );
     hub.verify(&me.tenant).unwrap();
+}
+
+#[test]
+fn an_import_reports_the_class_it_fills_in_and_reuses_only_accepted_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let me = ctx("lightspeed", "mario");
+    create(&hub, &me, "blower");
+    ok(import(
+        &hub,
+        &me,
+        "blower",
+        Format::Csv,
+        "Name,Qty,Class\nM5 screw,4,screw\n",
+    ));
+    create(&hub, &me, "frame");
+    let result = ok(import(
+        &hub,
+        &me,
+        "frame",
+        Format::Csv,
+        "Name,Qty,Route\nM5 screw,2,sideways\nWasher,10,\nSpring,1,\n",
+    ));
+    // The screw row was refused, so nothing was reused.
+    assert_eq!(result.metadata["catalogue_items_reused"], json!([]));
+    assert_eq!(
+        result.metadata["catalogue_items_added"],
+        json!(["spring", "washer"])
+    );
+    assert_eq!(
+        result.metadata["catalogue_items_given_class_part"],
+        json!(["spring", "washer"])
+    );
+    assert!(
+        result
+            .findings
+            .iter()
+            .any(|finding| finding.contains("given the class \"part\"")),
+        "{:#?}",
+        result.findings
+    );
 }

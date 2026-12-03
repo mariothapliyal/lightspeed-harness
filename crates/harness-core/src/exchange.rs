@@ -2,7 +2,8 @@
 //! `bom.toml`, CSV and Markdown tables.
 //!
 //! These are formats at the edge. Internal records keep their own schema.
-//! An import reports every value it refused; it never fills one in. See
+//! An import reports every value it refused. The one value it fills in, the
+//! class `part` of a new catalogue item whose row names none, it reports. See
 //! `docs/19-product-development.md`.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -537,7 +538,9 @@ impl ProductState {
         let mut adding: BTreeMap<CatalogueId, CatalogueItem> = BTreeMap::new();
         let (mut imported, mut refused, mut reused, mut links) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut classed_part = BTreeSet::new();
         for row in &doc.rows {
+            let mut reusing = None;
             let mut refuse = |reason: String| {
                 refused.push(json!({ "at": row.at, "name": row.name, "reason": reason }))
             };
@@ -627,7 +630,7 @@ impl ProductState {
                                     && row.class.is_none()
                                     && same_name(known)) =>
                         {
-                            reused.push(id.to_string());
+                            reusing = Some(id.to_string());
                         }
                         (Some(_), _) => {
                             refuse(format!(
@@ -651,6 +654,9 @@ impl ProductState {
                                 continue;
                             }
                             if let SourcingEvent::CatalogueItemAdded { item, content } = added {
+                                if row.class.is_none() {
+                                    classed_part.insert(item.clone());
+                                }
                                 adding.insert(item, content);
                             }
                         }
@@ -745,6 +751,7 @@ impl ProductState {
             for link in &row.links {
                 links.push(json!({ "at": row.at, "item": line.item.reference(), "url": link }));
             }
+            reused.extend(reusing);
             used.insert(line.designator.clone());
             imported.push(json!({ "at": row.at, "designator": line.designator, "item": line.item, "quantity": line.quantity }));
             lines.push(line);
@@ -763,6 +770,11 @@ impl ProductState {
             ));
         }
         let added: Vec<String> = adding.keys().map(ToString::to_string).collect();
+        let given_part: Vec<String> = classed_part
+            .iter()
+            .filter(|id| adding.contains_key(*id))
+            .map(ToString::to_string)
+            .collect();
         for (item, content) in adding {
             events.push(ProductEvent::Sourcing {
                 record: SourcingEvent::CatalogueItemAdded { item, content },
@@ -789,6 +801,7 @@ impl ProductState {
         .meta("imported", imported)
         .meta("catalogue_items_added", json!(added))
         .meta("catalogue_items_reused", json!(reused))
+        .meta("catalogue_items_given_class_part", json!(given_part))
         .meta("links_not_imported", json!(links))
         .meta("not_imported", json!(doc.not_imported));
         for entry in &refused {
@@ -800,6 +813,13 @@ impl ProductState {
             ));
         }
         result = result.meta("refused", refused);
+        if !given_part.is_empty() {
+            result.findings.push(format!(
+                "{} new catalogue item(s) had no class in the file and were given the class \"part\": {}.",
+                given_part.len(),
+                given_part.join(", ")
+            ));
+        }
         if !links.is_empty() {
             result.findings.push(format!(
                 "{} supplier link(s) were not imported: an offer needs a capture of its listing. Record each with offer.record.",
