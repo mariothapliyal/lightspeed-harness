@@ -1062,135 +1062,59 @@ impl ProductState {
                     }
                 }
             },
-            Check::NoInterference | Check::InterfacesMatch | Check::MassAtMost { .. } => {
-                let Some(record) = self.assembly.latest(revision) else {
-                    return Ok((
-                        Outcome::Uncertain,
-                        "No assembly check is recorded for this product revision; run assembly.check first.".to_owned(),
-                        Bound::default(),
-                    ));
-                };
-                let ran = &record.content.checks;
-                let (outcome, finding) = match check {
-                    Check::NoInterference => ran
-                        .iter()
-                        .find(|result| result.check == "interference")
-                        .map_or((Outcome::Uncertain, "The assembly check did not report on interference.".to_owned()), |result| {
-                            (result.outcome, result.finding.clone())
-                        }),
-                    Check::InterfacesMatch => {
-                        let joints: Vec<_> = ran
-                            .iter()
-                            .filter(|result| result.check.starts_with("interface:") || result.check.starts_with("fastener:"))
-                            .collect();
-                        match joints.iter().find(|result| result.outcome != Outcome::Passed) {
-                            Some(result) => (result.outcome, format!("{}: {}", result.check, result.finding)),
-                            None if joints.is_empty() => (
-                                Outcome::Uncertain,
-                                "The product has no interface that names lines of this revision.".to_owned(),
-                            ),
-                            None => (Outcome::Passed, format!("All {} interface and joint check(s) passed.", joints.len())),
-                        }
-                    }
-                    Check::MassAtMost { grams } => match record.content.mass_mg {
-                        Some(mg) => (
-                            decide(u128::from(mg) * 1000 <= u128::from(grams.micro())),
-                            format!("The assembly weighs {:.3} g; the limit is {grams} g.", mg as f64 / 1000.0),
-                        ),
-                        None => (
-                            Outcome::Uncertain,
-                            "The assembly's mass is not known for every line, so it cannot be compared with the limit.".to_owned(),
-                        ),
-                    },
-                    _ => (Outcome::Uncertain, String::new()),
-                };
-                let suffix = format!(" (assembly facts {})", record.content.facts);
-                (
-                    outcome,
-                    format!(
-                        "{}{suffix}",
-                        cut_finding(finding, MAX_FINDING_LEN.saturating_sub(suffix.len()))
-                    ),
-                    Bound {
-                        assembly_facts: Some(record.content.facts.clone()),
-                        ..Bound::default()
-                    },
-                )
-            }
-            Check::DeflectionAtMost { feature, .. }
-            | Check::FirstFrequencyAtLeast { feature, .. } => {
-                let Some(record) = self.verification.latest_structural(revision, feature) else {
-                    return Ok((
-                        Outcome::Uncertain,
-                        format!("No structural record names feature \"{feature}\" on this product revision; run the FieldCraft worker (python -m lightspeed_agent.fieldcraft structure) first."),
-                        Bound::default(),
-                    ));
-                };
-                let content = &record.content;
-                let bound = Bound {
-                    structural_report: Some(content.report.clone()),
-                    ..Bound::default()
-                };
-                // The check names only the feature: when records for it name
-                // more than one part, it cannot tell which part is meant.
-                let parts: BTreeSet<&Digest> = self
-                    .verification
-                    .structural
+            Check::NoInterference => self.from_assembly(revision, |record| {
+                record
+                    .content
+                    .checks
                     .iter()
-                    .filter(|other| {
-                        &other.content.product_revision == revision
-                            && &other.content.feature == feature
+                    .find(|result| result.check == "interference")
+                    .map_or((Outcome::Uncertain, "The assembly check did not report on interference.".to_owned()), |result| {
+                        (result.outcome, result.finding.clone())
                     })
-                    .map(|other| &other.content.part_revision)
+            }),
+            Check::InterfacesMatch => self.from_assembly(revision, |record| {
+                let joints: Vec<_> = record
+                    .content
+                    .checks
+                    .iter()
+                    .filter(|result| result.check.starts_with("interface:") || result.check.starts_with("fastener:"))
                     .collect();
-                if parts.len() > 1 {
-                    let names: Vec<&str> = parts.iter().map(|part| part.as_str()).collect();
-                    return Ok((
+                match joints.iter().find(|result| result.outcome != Outcome::Passed) {
+                    Some(result) => (result.outcome, format!("{}: {}", result.check, result.finding)),
+                    None if joints.is_empty() => (
                         Outcome::Uncertain,
-                        format!(
-                            "Structural records for feature \"{feature}\" on this product revision name more than one part revision ({}), so the check cannot tell which part it means. Give each part's feature its own name.",
-                            names.join(", ")
-                        ),
-                        bound,
-                    ));
-                }
-                let label = format!(
-                    "{} {} result for \"{feature}\" on part revision {}, simulated and not yet qualified against a measured cut (report {})",
-                    content.engine.name, content.engine.version, content.part_revision, content.report
-                );
-                if !content.converged {
-                    return Ok((
-                        Outcome::Uncertain,
-                        format!(
-                            "{label}: the mesh did not converge ({}), so it cannot decide.",
-                            content.failure.as_deref().unwrap_or("no reason given")
-                        ),
-                        bound,
-                    ));
-                }
-                let measured = &content.measurements;
-                let (outcome, finding) = match check {
-                    Check::DeflectionAtMost { mm, .. } => (
-                        decide(measured.deflection_mm.unsigned_abs_micro() <= mm.micro()),
-                        format!(
-                            "{label}: deflection {} mm; the limit is {mm} mm either way.",
-                            measured.deflection_mm
-                        ),
+                        "The product has no interface that names lines of this revision.".to_owned(),
                     ),
-                    Check::FirstFrequencyAtLeast { hz, .. } => match measured.first_frequency_hz {
-                        Some(found) => (
-                            decide(found.micro() >= hz.micro()),
-                            format!("{label}: first natural frequency {found} Hz; the least allowed is {hz} Hz."),
-                        ),
-                        None => (
-                            Outcome::Uncertain,
-                            format!("{label}: the report has no natural frequency; run the worker with modes of 1 or more."),
-                        ),
-                    },
-                    _ => (Outcome::Uncertain, label),
-                };
-                (outcome, finding, bound)
-            }
+                    None => (Outcome::Passed, format!("All {} interface and joint check(s) passed.", joints.len())),
+                }
+            }),
+            Check::MassAtMost { grams } => self.from_assembly(revision, |record| match record.content.mass_mg {
+                Some(mg) => (
+                    decide(u128::from(mg) * 1000 <= u128::from(grams.micro())),
+                    format!("The assembly weighs {:.3} g; the limit is {grams} g.", mg as f64 / 1000.0),
+                ),
+                None => (
+                    Outcome::Uncertain,
+                    "The assembly's mass is not known for every line, so it cannot be compared with the limit.".to_owned(),
+                ),
+            }),
+            Check::DeflectionAtMost { feature, mm } => self.from_structural(revision, feature, |measured, label| (
+                decide(measured.deflection_mm.unsigned_abs_micro() <= mm.micro()),
+                format!(
+                    "{label}: deflection {} mm; the limit is {mm} mm either way.",
+                    measured.deflection_mm
+                ),
+            )),
+            Check::FirstFrequencyAtLeast { feature, hz } => self.from_structural(revision, feature, |measured, label| match measured.first_frequency_hz {
+                Some(found) => (
+                    decide(found.micro() >= hz.micro()),
+                    format!("{label}: first natural frequency {found} Hz; the least allowed is {hz} Hz."),
+                ),
+                None => (
+                    Outcome::Uncertain,
+                    format!("{label}: the report has no natural frequency; run the worker with modes of 1 or more."),
+                ),
+            }),
             Check::DistinctItemsAtMost { count } => {
                 let items: BTreeSet<_> = self
                     .flatten(revision)?
@@ -1207,6 +1131,94 @@ impl ProductState {
                 )
             }
         })
+    }
+
+    /// An assembly-family check, decided from the revision's latest assembly check.
+    fn from_assembly(
+        &self,
+        revision: &Digest,
+        decide: impl FnOnce(&crate::assembly::AssemblyCheckRecord) -> (Outcome, String),
+    ) -> (Outcome, String, Bound) {
+        let Some(record) = self.assembly.latest(revision) else {
+            return (
+                Outcome::Uncertain,
+                "No assembly check is recorded for this product revision; run assembly.check first.".to_owned(),
+                Bound::default(),
+            );
+        };
+        let (outcome, finding) = decide(record);
+        let suffix = format!(" (assembly facts {})", record.content.facts);
+        (
+            outcome,
+            format!(
+                "{}{suffix}",
+                cut_finding(finding, MAX_FINDING_LEN.saturating_sub(suffix.len()))
+            ),
+            Bound {
+                assembly_facts: Some(record.content.facts.clone()),
+                ..Bound::default()
+            },
+        )
+    }
+
+    /// A structural-family check, decided from the latest converged structural
+    /// record for the revision and feature, given its measurements and a label.
+    fn from_structural(
+        &self,
+        revision: &Digest,
+        feature: &str,
+        decide: impl FnOnce(&StructuralMeasurements, &str) -> (Outcome, String),
+    ) -> (Outcome, String, Bound) {
+        let Some(record) = self.verification.latest_structural(revision, feature) else {
+            return (
+                Outcome::Uncertain,
+                format!("No structural record names feature \"{feature}\" on this product revision; run the FieldCraft worker (python -m lightspeed_agent.fieldcraft structure) first."),
+                Bound::default(),
+            );
+        };
+        let content = &record.content;
+        let bound = Bound {
+            structural_report: Some(content.report.clone()),
+            ..Bound::default()
+        };
+        // The check names only the feature: when records for it name
+        // more than one part, it cannot tell which part is meant.
+        let parts: BTreeSet<&Digest> = self
+            .verification
+            .structural
+            .iter()
+            .filter(|other| {
+                &other.content.product_revision == revision && other.content.feature == feature
+            })
+            .map(|other| &other.content.part_revision)
+            .collect();
+        if parts.len() > 1 {
+            let names: Vec<&str> = parts.iter().map(|part| part.as_str()).collect();
+            return (
+                Outcome::Uncertain,
+                format!(
+                    "Structural records for feature \"{feature}\" on this product revision name more than one part revision ({}), so the check cannot tell which part it means. Give each part's feature its own name.",
+                    names.join(", ")
+                ),
+                bound,
+            );
+        }
+        let label = format!(
+            "{} {} result for \"{feature}\" on part revision {}, simulated and not yet qualified against a measured cut (report {})",
+            content.engine.name, content.engine.version, content.part_revision, content.report
+        );
+        if !content.converged {
+            return (
+                Outcome::Uncertain,
+                format!(
+                    "{label}: the mesh did not converge ({}), so it cannot decide.",
+                    content.failure.as_deref().unwrap_or("no reason given")
+                ),
+                bound,
+            );
+        }
+        let (outcome, finding) = decide(&content.measurements, &label);
+        (outcome, finding, bound)
     }
 
     /// Whether what a hub result was computed from is still current: for a
