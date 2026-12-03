@@ -445,7 +445,6 @@ fn two_units_take_one_line_in_two_deliveries_from_two_lots_and_each_lot_is_trace
     let reopened = self::hub(dir.path());
     assert_eq!(reopened.state(&actor("mario").tenant).unwrap(), live);
     assert_eq!(reopened.verify(&actor("mario").tenant).unwrap(), live);
-    let _ = Status::Received;
 }
 
 #[test]
