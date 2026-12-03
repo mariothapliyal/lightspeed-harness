@@ -578,3 +578,144 @@ fn the_drafted_procedure_follows_the_order_a_person_confirmed_with_a_tool_per_st
     let state = hub.state(&actor("mario").tenant).unwrap();
     assert!(state.products.builds.assembly[&f.stand].confirmed.is_none());
 }
+
+#[test]
+fn a_substitution_is_refused_once_items_arrived_and_a_mistaken_one_is_withdrawn() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let f = fixture(&hub);
+    ok(product(
+        &hub,
+        "mario",
+        ProductCommand::Sourcing(SourcingCommand::AddCatalogueItem {
+            item: CatalogueId::parse("m5x20").unwrap(),
+            content: serde_json::from_value(json!({ "name": "M5 x 20 screw", "class": "screw", "attributes": { "length": { "value": 20, "unit": "mm" } } })).unwrap(),
+        }),
+    ));
+    let longer = Item::Catalogue(CatalogueId::parse("m5x20").unwrap());
+    for name in ["b1", "b2"] {
+        ok(build(
+            &hub,
+            "mario",
+            BuildCommand::Start {
+                build: id(name),
+                revision: f.stand.clone(),
+                quantity: 1,
+            },
+        ));
+    }
+    let substitute = |name: &str, with: &Item| {
+        build(
+            &hub,
+            "agent-1",
+            BuildCommand::Substitute {
+                build: id(name),
+                line: on(&f.screw),
+                with: with.clone(),
+                reason: "Out of stock.".into(),
+            },
+        )
+    };
+    let differences = |name: &str| {
+        ok(build(
+            &hub,
+            "agent-1",
+            BuildCommand::AsBuilt { build: id(name) },
+        ))
+        .metadata["differences"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+
+    // A mistaken substitution is withdrawn by naming the designed item again.
+    refused(&substitute("b1", &f.screw), "nothing was substituted");
+    ok(substitute("b1", &longer));
+    assert_eq!(differences("b1"), 1);
+    assert!(ok(substitute("b1", &f.screw)).summary.contains("Withdrew"));
+    assert_eq!(differences("b1"), 0);
+
+    // Once some items have arrived, the line's item is fixed.
+    ok(receive(&hub, "mario", &f.screw, "2", "lot-a", stock("Bin 3")));
+    refused(&substitute("b1", &longer), "already has deliveries");
+    // A direct "received" may not cover a partial delivery.
+    refused(
+        &build(
+            &hub,
+            "mario",
+            BuildCommand::SetStatus {
+                build: id("b1"),
+                line: on(&f.screw),
+                status: Status::Received,
+                source: Some(stock("Bin 3")),
+            },
+        ),
+        "deliveries",
+    );
+
+    // A cancelled order drops its source; a backward move names none.
+    let set = |status: Status, source: Option<Source>| {
+        build(
+            &hub,
+            "agent-1",
+            BuildCommand::SetStatus {
+                build: id("b2"),
+                line: on(&f.screw),
+                status,
+                source,
+            },
+        )
+    };
+    let offer = Source::Offer {
+        offer: f.offer.clone(),
+        order_reference: None,
+    };
+    ok(set(Status::Ordered, Some(offer.clone())));
+    refused(&set(Status::ToGet, Some(offer)), "names no source");
+    ok(set(Status::ToGet, None));
+    let b2 = ok(build(
+        &hub,
+        "agent-1",
+        BuildCommand::AsBuilt { build: id("b2") },
+    ));
+    assert_eq!(b2.metadata["lines"][1]["source"], Value::Null);
+
+    // After a substitution, items of the substitute arrive and are installed.
+    ok(substitute("b2", &longer));
+    ok(units(
+        &hub,
+        "mario",
+        UnitCommand::Receive {
+            build: id("b2"),
+            line: on(&f.screw),
+            quantity: amount("4"),
+            lot: lot("lot-b"),
+            source: stock("Bin 4"),
+        },
+    ));
+    ok(units(
+        &hub,
+        "agent-1",
+        UnitCommand::AssignSerials {
+            build: id("b2"),
+            serials: vec![serial("sn-201")],
+        },
+    ));
+    ok(units(
+        &hub,
+        "agent-1",
+        UnitCommand::Install {
+            build: id("b2"),
+            line: on(&f.screw),
+            unit: serial("sn-201"),
+            lot: lot("lot-b"),
+            quantity: amount("4"),
+        },
+    ));
+    let traced = ok(units(&hub, "agent-1", UnitCommand::WhereLot { lot: lot("lot-b") }));
+    assert_eq!(traced.metadata["uses"][0]["item"], json!(longer));
+
+    let live = hub.state(&actor("mario").tenant).unwrap();
+    let reopened = self::hub(dir.path());
+    assert_eq!(reopened.verify(&actor("mario").tenant).unwrap(), live);
+}

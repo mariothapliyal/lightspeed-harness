@@ -397,6 +397,29 @@ impl BuildState {
                         ),
                     ));
                 }
+                let backward = matches!(status, Status::ToGet | Status::ToMake);
+                if backward && source.is_some() {
+                    return Err(Error::invalid(
+                        "source",
+                        format!(
+                            "a line moved back to {} names no source: its order or job was cancelled",
+                            status.as_str()
+                        ),
+                    ));
+                }
+                if status.is_done() && !found.deliveries.is_empty() {
+                    let need = u128::from(found.planned.need.micro());
+                    if found.received_micro() < need {
+                        return Err(Error::invalid(
+                            "status",
+                            format!(
+                                "the line has recorded deliveries of {} of {}; record the rest with build.receive",
+                                micro_text(found.received_micro()),
+                                micro_text(need)
+                            ),
+                        ));
+                    }
+                }
                 match source {
                     None if status.is_done() => Err(Error::invalid(
                         "source",
@@ -423,11 +446,21 @@ impl BuildState {
                         format!("the line is already {}", found.status.as_str()),
                     ));
                 }
-                if item == &found.planned.item {
+                if !found.deliveries.is_empty() || !found.installed.is_empty() {
                     return Err(Error::invalid(
                         "substitution",
-                        "the item is the designed one, so nothing was substituted",
+                        "the line already has deliveries or installs of its item; a substitution is recorded before items arrive",
                     ));
+                }
+                if item == &found.planned.item {
+                    if found.substitution.is_none() {
+                        return Err(Error::invalid(
+                            "substitution",
+                            "the item is the designed one, so nothing was substituted",
+                        ));
+                    }
+                    // Naming the designed item again withdraws the substitution.
+                    return nonblank("reason", reason);
                 }
                 let known = match item {
                     Item::PartRevision(revision) => tenant.revisions.contains_key(revision),
@@ -517,6 +550,10 @@ impl BuildState {
                     if source.is_some() {
                         found.source.clone_from(source);
                     }
+                    // A cancelled order or job no longer has a source.
+                    if matches!(status, Status::ToGet | Status::ToMake) {
+                        found.source = None;
+                    }
                     found.history.push(StatusChange {
                         status: *status,
                         by: actor.clone(),
@@ -531,7 +568,7 @@ impl BuildState {
                 reason,
             } => {
                 if let Some(found) = self.line_mut(build, *line) {
-                    found.substitution = Some(Substitution {
+                    found.substitution = (item != &found.planned.item).then(|| Substitution {
                         item: item.clone(),
                         reason: reason.clone(),
                         by: actor.clone(),
@@ -683,9 +720,11 @@ impl ProductState {
                 reason,
             } => {
                 let index = self.builds.resolve(&build, &line)?;
-                let result = ToolResult::success(format!(
-                    "Recorded a substitution on line {index} of build {build}. It shows as a difference from the design in build.as_built."
-                ))
+                let result = ToolResult::success(if with == line.item {
+                    format!("Withdrew the substitution on line {index} of build {build}; the line uses the designed item again.")
+                } else {
+                    format!("Recorded a substitution on line {index} of build {build}. It shows as a difference from the design in build.as_built.")
+                })
                 .meta("build", build.as_str())
                 .meta("line", index);
                 Ok((
