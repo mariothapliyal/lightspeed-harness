@@ -489,6 +489,14 @@ impl ProcessWorker {
     }
 }
 
+/// Writes the worker's request into its work area.
+fn write_request(work: &Path, request: &serde_json::Value) -> Result<(), Error> {
+    Ok(fs::write(
+        work.join("request.json"),
+        serde_json::to_vec(request)?,
+    )?)
+}
+
 /// The file's name, for a refusal.
 fn shown(path: &Path) -> String {
     path.file_name()
@@ -541,10 +549,7 @@ impl DesignWorker for ProcessWorker {
                 }
                 let request =
                     serde_json::json!({ "entry": input.entry, "parameters": input.parameters });
-                Ok(fs::write(
-                    work.join("request.json"),
-                    serde_json::to_vec(&request)?,
-                )?)
+                write_request(work, &request)
             },
             |work| {
                 let mut outputs = BTreeMap::new();
@@ -599,10 +604,7 @@ impl AssemblyWorker for ProcessWorker {
                     listed.push(serde_json::json!({ "file": file, "placements": part.placements }));
                 }
                 let request = serde_json::json!({ "mode": "facts", "parts": listed });
-                Ok(fs::write(
-                    work.join("request.json"),
-                    serde_json::to_vec(&request)?,
-                )?)
+                write_request(work, &request)
             },
             |work| self.read_report(&work.join("out").join("facts.json")),
         )
@@ -614,10 +616,7 @@ impl AssemblyWorker for ProcessWorker {
             |work| {
                 fs::write(work.join("assembly.step"), step)?;
                 let request = serde_json::json!({ "mode": "read", "file": "assembly.step" });
-                Ok(fs::write(
-                    work.join("request.json"),
-                    serde_json::to_vec(&request)?,
-                )?)
+                write_request(work, &request)
             },
             |work| {
                 let tree: TreeFile = self.read_report(&work.join("out").join("tree.json"))?;
