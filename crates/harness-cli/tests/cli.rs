@@ -642,6 +642,20 @@ fn a_study_is_run_and_its_review_packet_written_from_the_command_line() {
     let (code, _) = lsh.run(&["study", "add", "items", &small]);
     assert_eq!(code, 1, "the budget of two is spent");
 
+    // An --out file that cannot be written is refused before the study is
+    // concluded, so the command can be sent again.
+    let nowhere = lsh.root.path().join("no-such-folder/packet.md");
+    let (code, refused) = lsh.run(&[
+        "study",
+        "conclude",
+        "items",
+        "--out",
+        nowhere.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 1, "{refused:#}");
+    assert_eq!(refused["ok"], false);
+    assert!(lsh.ok(&["study", "show", "items"])["metadata"]["record"]["conclusion"].is_null());
+
     let out = lsh.root.path().join("packet.md");
     let concluded = lsh.ok(&["study", "conclude", "items", "--out", out.to_str().unwrap()]);
     assert!(concluded["metadata"].get("text").is_none());

@@ -1863,14 +1863,42 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
             Ok((serde_json::to_value(result)?, code))
         }
         Request::Export(command, out) => {
+            // The file is opened before the hub is asked, so a path that
+            // cannot be written is refused with nothing changed.
+            let existed = out.exists();
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&out)
+                .map_err(|error| {
+                    Error::invalid("--out", format!("{} cannot be written: {error}", out.display()))
+                })?;
             let mut result = hub.execute(&context, *command);
+            let mut code = if result.ok { 0 } else { REFUSED };
+            if !result.ok && !existed {
+                let _ = std::fs::remove_file(&out);
+            }
             if result.ok {
                 if let Some(serde_json::Value::String(text)) = result.metadata.remove("text") {
-                    std::fs::write(&out, text)?;
-                    result = result.meta("written_to", out.to_string_lossy().into_owned());
+                    let written = file
+                        .set_len(0)
+                        .and_then(|()| file.write_all(text.as_bytes()));
+                    result = match written {
+                        Ok(()) => result.meta("written_to", out.to_string_lossy().into_owned()),
+                        // The hub has applied the command: say so, and keep the text.
+                        Err(error) => {
+                            code = REFUSED;
+                            let mut result = result.meta("text", text);
+                            result.findings.push(format!(
+                                "The command was applied, but {} could not be written ({error}); the text is in metadata.text.",
+                                out.display()
+                            ));
+                            result
+                        }
+                    };
                 }
             }
-            let code = if result.ok { 0 } else { REFUSED };
             Ok((serde_json::to_value(result)?, code))
         }
         Request::SimulateStock {
