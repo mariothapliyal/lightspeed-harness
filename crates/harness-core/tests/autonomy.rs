@@ -1774,3 +1774,89 @@ fn only_a_current_approver_changes_the_sourcing_policy() {
         "{error}"
     );
 }
+
+/// A policy naming mario and priya, a screw with a length, and an offer for a
+/// longer screw recorded by mario: an alternate that waits for an approver.
+fn alternate_waiting(hub: &Hub) -> Digest {
+    ok(declare_policy(hub, "mario", &["mario", "priya"]));
+    ok(product(
+        hub,
+        "mario",
+        ProductCommand::Sourcing(SourcingCommand::AddCatalogueItem {
+            item: CatalogueId::parse("m5-screw").unwrap(),
+            content: serde_json::from_value(json!({
+                "name": "M5 screw", "class": "screw",
+                "attributes": { "length": { "value": 16, "unit": "mm" } }
+            }))
+            .unwrap(),
+        }),
+    ));
+    let offer = ok(product(
+        hub,
+        "mario",
+        ProductCommand::Sourcing(SourcingCommand::RecordOffer {
+            spec: serde_json::from_value(json!({
+                "item": { "catalogue": "m5-screw" }, "supplier": "fastener-co",
+                "url": "https://example.com/m5",
+                "attributes": { "length": { "value": 20, "unit": "mm" } }
+            }))
+            .unwrap(),
+            capture: b"<html>M5 x 20</html>".to_vec(),
+            capture_media_type: "text/html".into(),
+        }),
+    ));
+    assert_eq!(offer.metadata["standing"], "alternate_needs_approval");
+    digest(&offer, "offer")
+}
+
+fn forged_sourcing(record: Value) -> ProductEvent {
+    ProductEvent::Sourcing {
+        record: serde_json::from_value(record).unwrap(),
+    }
+}
+
+#[test]
+fn a_forged_approval_by_the_offers_recorder_fails_replay() {
+    let w = world();
+    let offer = alternate_waiting(&w.hub);
+    let approval = json!({ "sourcing": "alternate_approved", "offer": offer });
+    let error = forge(&w, "mario", forged_sourcing(approval.clone())).unwrap_err();
+    assert!(error.to_string().contains("recorded this offer"), "{error}");
+    // Signed by an agent, it is refused as not a named person.
+    let w = world();
+    alternate_waiting(&w.hub);
+    let error = forge(&w, "agent-1", forged_sourcing(approval.clone())).unwrap_err();
+    assert!(
+        error.to_string().contains("not a declared approver"),
+        "{error}"
+    );
+    // Signed by another approver, it replays.
+    let w = world();
+    alternate_waiting(&w.hub);
+    let state = forge(&w, "priya", forged_sourcing(approval)).unwrap();
+    assert_eq!(
+        state.products.sourcing.offers[&offer]
+            .approved_by
+            .as_ref()
+            .map(ActorId::as_str),
+        Some("priya")
+    );
+}
+
+#[test]
+fn a_forged_preference_set_by_a_non_approver_fails_replay() {
+    let preference =
+        json!({ "sourcing": "catalogue_preference_set", "item": "m5-screw", "preferred": true });
+    let w = world();
+    alternate_waiting(&w.hub);
+    let error = forge(&w, "agent-1", forged_sourcing(preference.clone())).unwrap_err();
+    assert!(
+        error.to_string().contains("set a preferred item"),
+        "{error}"
+    );
+    // Signed by an approver, it replays.
+    let w = world();
+    alternate_waiting(&w.hub);
+    let state = forge(&w, "mario", forged_sourcing(preference)).unwrap();
+    assert!(state.products.sourcing.catalogue[&CatalogueId::parse("m5-screw").unwrap()].preferred);
+}

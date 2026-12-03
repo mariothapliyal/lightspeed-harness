@@ -380,6 +380,32 @@ impl AutonomyEvent {
     }
 }
 
+/// The product events only a named person may record, with the action a
+/// refusal names. Checked on replay by `check_actor`, so a log signed by an
+/// agent cannot make these decisions. Planning refuses them earlier, in each
+/// module, with the same words.
+fn needs_person(record: &ProductEvent) -> Option<&'static str> {
+    use crate::gate::GateEvent;
+    use crate::sourcing::SourcingEvent;
+    use crate::study::StudyEvent;
+    match record {
+        ProductEvent::Autonomy { record } => record.needs_person(),
+        ProductEvent::Gate {
+            record: GateEvent::Accepted { .. },
+        } => Some("accept a gate finding"),
+        ProductEvent::Study {
+            record: StudyEvent::Chosen { .. },
+        } => Some("choose a finalist"),
+        ProductEvent::Sourcing {
+            record: SourcingEvent::AlternateApproved { .. },
+        } => Some("approve an alternate"),
+        ProductEvent::Sourcing {
+            record: SourcingEvent::CataloguePreferenceSet { .. },
+        } => Some("set a preferred item"),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "kind", content = "arguments", rename_all = "snake_case")]
 pub enum AutonomyCommand {
@@ -1191,11 +1217,21 @@ impl ProductState {
         use crate::gate::GateEvent;
         use crate::sourcing::SourcingEvent;
         use crate::study::StudyEvent;
+        let person = needs_person(record);
+        if let Some(action) = person {
+            self.sourcing.require_approver(actor, action)?;
+        }
         match record {
-            ProductEvent::Autonomy { record } => match record.needs_person() {
-                Some(action) => self.sourcing.require_approver(actor, action),
-                None => Ok(()),
+            ProductEvent::Sourcing {
+                record: SourcingEvent::AlternateApproved { offer },
+            } => match self.sourcing.offers.get(offer) {
+                Some(found) if &found.recorded_by == actor => Err(Error::invalid(
+                    "approver",
+                    format!("{actor} recorded this offer and cannot approve it; another named approver must"),
+                )),
+                _ => Ok(()),
             },
+            _ if person.is_some() => Ok(()),
             ProductEvent::Gate {
                 record:
                     GateEvent::Passed {
@@ -1218,19 +1254,6 @@ impl ProductState {
                 }
                 Ok(())
             }
-            ProductEvent::Gate {
-                record: GateEvent::Accepted { .. },
-            } => self
-                .sourcing
-                .require_approver(actor, "accept a gate finding"),
-            ProductEvent::Study {
-                record: StudyEvent::Chosen { .. },
-            } => self.sourcing.require_approver(actor, "choose a finalist"),
-            ProductEvent::Sourcing {
-                record: SourcingEvent::AlternateApproved { .. },
-            } => self
-                .sourcing
-                .require_approver(actor, "approve an alternate"),
             // The first policy bootstraps the approvers and is open to any
             // staff actor. After that only a named person in the current
             // policy may change it, so an agent cannot name itself. The new
