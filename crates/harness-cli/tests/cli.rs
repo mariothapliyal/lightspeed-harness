@@ -706,7 +706,7 @@ fn a_stored_fieldcraft_report_verifies_a_structural_requirement_from_the_command
         "spec": { "revision": part, "feature": "side wall" },
         "measurements": { "deflection_mm": -0.41, "max_displacement_mm": 0.45, "peak_von_mises_mpa": 41.5, "mesh_change_percent": 0.4 },
         "failed": null,
-        "known_answers": { "passed": false, "cases": [] }
+        "known_answers": { "passed": false, "cases": [{ "case": "wall_top_deflection_tet10", "passed": false }] }
     });
     let store = |name: &str, value: &Value| {
         let path = write(name, value.clone());
@@ -723,6 +723,7 @@ fn a_stored_fieldcraft_report_verifies_a_structural_requirement_from_the_command
         .unwrap()
         .contains("known-answer checks did not pass"));
     report["known_answers"]["passed"] = Value::Bool(true);
+    report["known_answers"]["cases"][0]["passed"] = Value::Bool(true);
     let passing = store("passing.json", &report);
     let recorded = lsh.ok(&["requirement", "structural", &revision, &passing]);
     assert_eq!(recorded["metadata"]["evidence"], "simulated");

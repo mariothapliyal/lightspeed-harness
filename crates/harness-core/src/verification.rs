@@ -152,6 +152,8 @@ struct ReportMeasurements {
 #[derive(Deserialize)]
 struct KnownAnswers {
     passed: Value,
+    #[serde(default)]
+    cases: Vec<Value>,
 }
 
 fn exact(what: &str, value: f64) -> Result<Decimal> {
@@ -1571,6 +1573,12 @@ impl ProductState {
             return Err(Error::invalid(
                 "structural report",
                 "the known-answer checks did not pass; nothing is recorded",
+            ));
+        }
+        if parsed.known_answers.cases.is_empty() {
+            return Err(Error::invalid(
+                "structural report",
+                "it names no known-answer case, so nothing shows the engine was checked; run the worker's known-answer checks and record their report",
             ));
         }
         let part_revision = Digest::parse(&parsed.spec.revision).map_err(|_| {

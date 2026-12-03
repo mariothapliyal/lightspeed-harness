@@ -187,7 +187,7 @@ fn report(part: &Digest, deflection: f64, failed: Option<&str>) -> Value {
             "peak_von_mises_mpa": 41.5, "mesh_change_percent": 0.4, "first_frequency_hz": 204.156
         },
         "failed": failed,
-        "known_answers": { "passed": true, "cases": [] }
+        "known_answers": { "passed": true, "cases": [{ "case": "wall_top_deflection_tet10", "passed": true }] }
     })
 }
 
@@ -434,7 +434,10 @@ fn a_report_the_hub_cannot_trust_is_refused_and_writes_nothing() {
     no_known.as_object_mut().unwrap().remove("known_answers");
     let mut negative = report(&fix.bracket, -0.41, None);
     negative["measurements"]["max_displacement_mm"] = json!(-1.0);
+    let mut no_cases = report(&fix.bracket, -0.41, None);
+    no_cases["known_answers"]["cases"] = json!([]);
     let cases = [
+        (no_cases, "names no known-answer case"),
         (
             failed,
             "known-answer checks did not pass; nothing is recorded",

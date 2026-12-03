@@ -147,7 +147,7 @@ WALL = {
                  {"face": "ymax", "type": "symmetry"}],
     "loads": [{"face": "zmax", "force_n": [20, 0, 0]}], "modes": 1,
 }
-PASSED = {"passed": True, "cases": []}
+PASSED = {"passed": True, "cases": [{"case": "wall_top_deflection_tet10", "passed": True}]}
 
 
 def experiment(**criterion):
