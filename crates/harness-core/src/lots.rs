@@ -157,10 +157,6 @@ fn total(quantities: impl Iterator<Item = Decimal>) -> u128 {
         .sum()
 }
 
-fn text(micro: u128) -> String {
-    micro_text(micro)
-}
-
 impl BuildLine {
     /// How much has arrived in recorded deliveries, in millionths.
     pub fn received_micro(&self) -> u128 {
@@ -300,7 +296,7 @@ impl BuildState {
                 if amount > left {
                     return Err(Error::invalid(
                         "installed quantity",
-                        format!("only {} of lot {lot} is left to install", text(left)),
+                        format!("only {} of lot {lot} is left to install", micro_text(left)),
                     ));
                 }
                 let per_unit =
@@ -308,7 +304,7 @@ impl BuildState {
                 if found.installed_in(unit) + amount > per_unit {
                     return Err(Error::invalid(
                         "installed quantity",
-                        format!("one unit takes {} on this line", text(per_unit)),
+                        format!("one unit takes {} on this line", micro_text(per_unit)),
                     ));
                 }
                 Ok(())
@@ -535,14 +531,14 @@ impl ProductState {
                 let need = u128::from(found.planned.need.micro());
                 let result = ToolResult::success(format!(
                     "Recorded a delivery of {quantity} from lot {lot} on line {index} of build {build}: {} of {} received{}.",
-                    text(after),
-                    text(need),
+                    micro_text(after),
+                    micro_text(need),
                     if after >= need { "; the line is in hand" } else { "" }
                 ))
                 .meta("build", build.as_str())
                 .meta("line", index)
-                .meta("received", text(after))
-                .meta("need", text(need))
+                .meta("received", micro_text(after))
+                .meta("need", micro_text(need))
                 .meta("in_hand", after >= need);
                 Ok((
                     event(UnitEvent::Received {
@@ -645,9 +641,10 @@ impl ProductState {
                 entry["build"] = json!(build);
                 entry["product_revision"] = json!(record.product_revision);
                 entry["line"] = json!(index);
-                entry["delivered"] = json!(text(delivered));
-                entry["not_installed"] =
-                    json!(text(delivered.saturating_sub(line.installed_from(lot))));
+                entry["delivered"] = json!(micro_text(delivered));
+                entry["not_installed"] = json!(micro_text(
+                    delivered.saturating_sub(line.installed_from(lot))
+                ));
                 entry["deliveries"] = json!(line
                     .deliveries
                     .iter()
