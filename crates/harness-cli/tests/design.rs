@@ -5,6 +5,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -57,9 +58,26 @@ impl Lsh {
         if let Some(worker) = worker {
             command.args(["--design-worker", worker]);
         }
-        let output = command.args(args).output().unwrap();
-        let value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
-        (output.status.code().unwrap(), value)
+        // A worker that hangs the hub fails the test instead of hanging it.
+        let stdout = self.root.path().join("stdout.json");
+        let mut child = command
+            .args(args)
+            .stdout(std::fs::File::create(&stdout).unwrap())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(90);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                child.kill().unwrap();
+                panic!("lsh {args:?} did not finish within 90 seconds");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let value = serde_json::from_slice(&std::fs::read(&stdout).unwrap()).unwrap_or(Value::Null);
+        (status.code().unwrap(), value)
     }
 
     fn spec(&self) -> String {
@@ -299,6 +317,109 @@ fn the_macos_sandbox_keeps_a_worker_inside_its_work_area() {
     assert!(!submitted["findings"]
         .to_string()
         .contains("without a sandbox"));
+}
+
+/// A worker stopped for its time limit is stopped with everything it
+/// started, and so is anything a worker that finished left running.
+#[test]
+fn a_stopped_or_finished_worker_leaves_no_process_behind() {
+    let lsh = Lsh::new();
+    lsh.write("src/main.py", "x\n");
+    let spec = lsh.spec();
+    let source = lsh.path("src");
+    let late = lsh.path("late.txt");
+    let slow = lsh.write(
+        "slow.sh",
+        &format!("(sleep 3; touch '{late}') &\nsleep 30\n"),
+    );
+    let slow = lsh.write(
+        "slow.json",
+        &json!({ "name": "slow", "version": "1", "command": ["/bin/sh", slow], "sandbox": "none", "timeout_seconds": 1 }).to_string(),
+    );
+    let (code, stopped) = lsh.run(
+        Some(&slow),
+        &["design", "submit", &spec, "--source", &source],
+    );
+    assert_eq!(code, 1, "{stopped:#}");
+    std::thread::sleep(Duration::from_secs(4));
+    assert!(
+        !Path::new(&late).exists(),
+        "a process the worker started outlived its time limit"
+    );
+
+    let left = lsh.path("left.txt");
+    let finished = lsh.worker(
+        "none",
+        &format!(
+            "(sleep 2; touch '{left}') &\ncp '{}' \"$1/out/plate.step\"\n",
+            fixture().display()
+        ),
+    );
+    let (code, submitted) = lsh.run(
+        Some(&finished),
+        &["design", "submit", &spec, "--source", &source],
+    );
+    assert_eq!(code, 0, "{submitted:#}");
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(
+        !Path::new(&left).exists(),
+        "a process the worker left running was not stopped"
+    );
+}
+
+/// An output that is not a regular file (a pipe that blocks, or a link to a
+/// device that never ends) is refused, not read.
+#[test]
+fn an_output_that_is_not_a_regular_file_is_refused() {
+    let lsh = Lsh::new();
+    lsh.write("src/main.py", "x\n");
+    let spec = lsh.spec();
+    let source = lsh.path("src");
+    for body in [
+        "mkfifo \"$1/out/plate.step\"\n",
+        "ln -s /dev/zero \"$1/out/plate.step\"\n",
+    ] {
+        let worker = lsh.worker("none", body);
+        let (code, refused) = lsh.run(
+            Some(&worker),
+            &["design", "submit", &spec, "--source", &source],
+        );
+        assert_eq!(code, 1, "{body}: {refused:#}");
+        assert!(
+            refused["summary"]
+                .as_str()
+                .unwrap()
+                .contains("not a regular file"),
+            "{refused:#}"
+        );
+    }
+}
+
+/// The reason given for a failed worker is the last line it wrote, however
+/// long its traceback, even when a character spans the cut.
+#[test]
+fn a_failed_worker_is_refused_with_the_last_line_it_wrote() {
+    let lsh = Lsh::new();
+    lsh.write("src/main.py", "x\n");
+    let spec = lsh.spec();
+    // Over 4 KiB of traceback of two-byte characters, then the error.
+    let noise = "é".repeat(3000);
+    let worker = lsh.worker(
+        "none",
+        &format!("echo 'Traceback {noise}' >&2\necho 'ValueError: the real reason' >&2\nexit 1\n"),
+    );
+    let (code, failed) = lsh.run(
+        Some(&worker),
+        &["design", "submit", &spec, "--source", &lsh.path("src")],
+    );
+    assert_eq!(code, 1);
+    assert!(
+        failed["summary"]
+            .as_str()
+            .unwrap()
+            .contains("ValueError: the real reason"),
+        "{failed:#}"
+    );
 }
 
 /// A worker that reads the hub's own tenant log, or a file in another

@@ -7,9 +7,9 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use harness_core::artifact::MAX_ARTIFACT_BYTES;
@@ -340,6 +340,10 @@ impl ProcessWorker {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(fs::File::create(work.join("stderr.txt"))?);
+        // The worker leads a process group of its own, so that it can be
+        // stopped with everything it starts.
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
         Ok(command)
     }
 
@@ -356,7 +360,12 @@ impl ProcessWorker {
             .map(|elapsed| elapsed.as_nanos())
             .unwrap_or(0);
         let area = std::env::temp_dir().join(format!("lsh-worker-{}-{stamp}", std::process::id()));
-        fs::create_dir_all(&area)?;
+        // A fresh folder only this user can open: one that is already there
+        // (made by someone else on a shared temporary folder) is refused.
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(&area)?;
         // The sandbox profile names the real path, not a link to it.
         let work = fs::canonicalize(&area)?;
         let result = (|| {
@@ -374,7 +383,7 @@ impl ProcessWorker {
                     break status;
                 }
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
+                    stop_group(&mut child);
                     let _ = child.wait();
                     return Err(self.bad(format!(
                         "it did not finish within {} seconds and was stopped",
@@ -383,10 +392,12 @@ impl ProcessWorker {
                 }
                 std::thread::sleep(Duration::from_millis(20));
             };
+            // Anything the worker started and left running is stopped too,
+            // before its outputs are read.
+            stop_group(&mut child);
             if !status.success() {
-                let mut said = String::new();
-                let _ = fs::File::open(work.join("stderr.txt"))
-                    .map(|file| file.take(4096).read_to_string(&mut said));
+                let tail = last_bytes(&work.join("stderr.txt"), 4096);
+                let said = String::from_utf8_lossy(&tail);
                 let last = said
                     .lines()
                     .rev()
@@ -403,23 +414,70 @@ impl ProcessWorker {
         result
     }
 
-    fn read_report<T: serde::de::DeserializeOwned>(&self, path: &Path) -> Result<T, Error> {
-        if fs::metadata(path).map(|meta| meta.len()).unwrap_or(0) > MAX_REPORT_BYTES {
-            return Err(self.bad("its report is too large"));
+    /// Reads a file the worker left, if it is a regular file (not a link, a
+    /// pipe or a device) of at most `limit` bytes.
+    fn read_left(&self, path: &Path, what: &str, limit: u64) -> Result<Vec<u8>, Error> {
+        let meta = fs::symlink_metadata(path)
+            .map_err(|_| self.bad(format!("it left no {what} {}", shown(path))))?;
+        if !meta.file_type().is_file() {
+            return Err(self.bad(format!("its {what} {} is not a regular file", shown(path))));
         }
-        let bytes = fs::read(path).map_err(|_| self.bad("it left no report"))?;
+        let mut bytes = Vec::new();
+        fs::File::open(path)?
+            .take(limit.saturating_add(1))
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > limit {
+            return Err(self.bad(format!(
+                "its {what} {} is larger than {limit} bytes",
+                shown(path)
+            )));
+        }
+        Ok(bytes)
+    }
+
+    fn read_report<T: serde::de::DeserializeOwned>(&self, path: &Path) -> Result<T, Error> {
+        let bytes = self.read_left(path, "report", MAX_REPORT_BYTES)?;
         serde_json::from_slice(&bytes)
             .map_err(|error| self.bad(format!("its report cannot be parsed: {error}")))
     }
 
     fn read_step(&self, path: &Path) -> Result<Vec<u8>, Error> {
-        if fs::metadata(path)?.len() > MAX_ARTIFACT_BYTES {
-            return Err(self.bad(format!(
-                "an output is larger than {MAX_ARTIFACT_BYTES} bytes"
-            )));
-        }
-        Ok(fs::read(path)?)
+        self.read_left(path, "output", MAX_ARTIFACT_BYTES)
     }
+}
+
+/// The file's name, for a refusal.
+fn shown(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// The last `count` bytes of a file, or nothing if it cannot be read.
+fn last_bytes(path: &Path, count: u64) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    if let Ok(mut file) = fs::File::open(path) {
+        let length = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+        let start = length.saturating_sub(count);
+        if file.seek(SeekFrom::Start(start)).is_ok() {
+            let _ = file.take(count).read_to_end(&mut bytes);
+        }
+    }
+    bytes
+}
+
+/// Stops the worker and every process it started: the worker leads its own
+/// process group, and the whole group is killed.
+fn stop_group(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let _ = Command::new("/bin/kill")
+            .args(["-KILL", "--", &format!("-{}", child.id())])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
 }
 
 impl DesignWorker for ProcessWorker {
