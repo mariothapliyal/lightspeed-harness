@@ -724,6 +724,7 @@ impl ProductState {
             ProductEvent::Build { record } => self.builds.apply(record, actor, at_ms),
             ProductEvent::Verification { record } => {
                 self.verification.apply(record, actor, at_ms);
+                self.note_answer(record);
             }
             ProductEvent::Design { record } => self.designs.apply(record, actor, at_ms),
             ProductEvent::Assembly { record } => self.assembly.apply(record, actor, at_ms),

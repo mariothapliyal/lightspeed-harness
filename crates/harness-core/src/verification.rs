@@ -298,6 +298,10 @@ pub struct AssumptionAnswer {
     /// The answer, when it differs.
     pub answer: Option<String>,
     pub signed: Signed,
+    /// How many revisions the product had when it was answered. A different
+    /// answer applies only to those; a revision recorded later is free of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revisions_then: Option<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -718,6 +722,12 @@ impl VerificationState {
                         "that product revision already rests on it",
                     ));
                 }
+                if record.is_rejected() {
+                    return Err(Error::invalid(
+                        "assumption",
+                        format!("{assumption} was answered differently, so nothing new rests on it; record a new assumption if one is needed"),
+                    ));
+                }
                 Ok(())
             }
             VerificationEvent::AssumptionAnswered {
@@ -812,6 +822,7 @@ impl VerificationState {
                         confirmed: *confirmed,
                         answer: answer.clone(),
                         signed: signed(),
+                        revisions_then: None,
                     });
                 }
             }
@@ -840,7 +851,27 @@ impl ProductState {
         chain
     }
 
-    /// Assumptions a product revision rests on, itself or through a revision it replaced.
+    /// Notes, once an assumption is answered, how many revisions its product
+    /// had then. Called after the event is applied.
+    pub(crate) fn note_answer(&mut self, record: &VerificationEvent) {
+        let VerificationEvent::AssumptionAnswered { assumption, .. } = record else {
+            return;
+        };
+        let Some(found) = self.verification.assumptions.get_mut(assumption) else {
+            return;
+        };
+        let count = self
+            .products
+            .get(&found.content.product)
+            .map_or(0, |product| product.revisions.len());
+        if let Some(answer) = &mut found.answer {
+            answer.revisions_then = Some(count);
+        }
+    }
+
+    /// Assumptions a product revision rests on, itself or through a revision it
+    /// replaced. An assumption answered differently stops at the first revision
+    /// recorded after the answer.
     pub(crate) fn assumptions_under(
         &self,
         revision: &Digest,
@@ -850,6 +881,20 @@ impl ProductState {
             .assumptions
             .iter()
             .filter(|(_, record)| chain.iter().any(|digest| record.rests.contains(digest)))
+            .filter(|(_, record)| {
+                let Some(then) = record
+                    .answer
+                    .as_ref()
+                    .filter(|answer| !answer.confirmed)
+                    .and_then(|answer| answer.revisions_then)
+                else {
+                    return true;
+                };
+                self.products
+                    .get(&record.content.product)
+                    .and_then(|product| product.revisions.iter().position(|known| known == revision))
+                    .is_some_and(|position| position < then)
+            })
             .collect()
     }
 

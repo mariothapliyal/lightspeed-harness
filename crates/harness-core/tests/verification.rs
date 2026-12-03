@@ -725,3 +725,59 @@ fn a_bad_requirement_result_or_assumption_is_refused_and_writes_nothing() {
     );
     assert!(!theirs.ok);
 }
+
+#[test]
+fn a_rejected_assumption_stops_at_the_first_revision_recorded_after_the_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START));
+    let hub = open(dir.path(), &clock);
+    let first = fixture(&hub);
+    let cost = require(&hub, cost_requirement());
+    let wall = digest(
+        &ok(verify(
+            &hub,
+            "agent-1",
+            VerificationCommand::RecordAssumption {
+                content: serde_json::from_value(json!({ "product": "stand", "question": "What is the wall made of?", "assumed": "Timber studs." })).unwrap(),
+                revisions: vec![first.clone()],
+            },
+        )),
+        "assumption",
+    );
+    // A child recorded before the answer rests on it through its parent.
+    let second = revise(&hub, Some(first.clone()), json!([screw_line()]));
+    ok(verify(
+        &hub,
+        "priya",
+        VerificationCommand::AnswerAssumption {
+            assumption: wall.clone(),
+            answer: Some("Concrete block.".into()),
+        },
+    ));
+    // The revision made for the real answer is free of it.
+    let third = revise(&hub, Some(second.clone()), json!([screw_line()]));
+    let fresh = matrix(&hub, &third);
+    assert_eq!(fresh.metadata["rejected_assumptions"], json!([]));
+    ok(run_checks(&hub, &third));
+    assert_eq!(state_of(&matrix(&hub, &third), &cost), "verified_by_analysis");
+    for revision in [&first, &second] {
+        let stale = matrix(&hub, revision);
+        assert_eq!(stale.metadata["rejected_assumptions"], json!([wall]));
+    }
+    // Nothing may rest on an assumption that was answered differently.
+    refused(
+        &verify(
+            &hub,
+            "agent-1",
+            VerificationCommand::RestOn {
+                assumption: wall.clone(),
+                revision: third.clone(),
+            },
+        ),
+        "answered differently",
+    );
+
+    let live = hub.state(&actor("mario").tenant).unwrap();
+    let reopened = open(dir.path(), &clock);
+    assert_eq!(reopened.verify(&actor("mario").tenant).unwrap(), live);
+}
