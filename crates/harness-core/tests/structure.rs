@@ -396,6 +396,27 @@ fn a_feature_name_on_two_parts_of_a_revision_cannot_decide() {
 }
 
 #[test]
+fn a_long_hub_finding_is_cut_and_the_check_is_still_recorded() {
+    let root = tempfile::tempdir().unwrap();
+    let hub = open(root.path());
+    let fix = fixture(&hub);
+    // A feature name near the field limit makes the finding longer than a finding may be.
+    let feature = "é".repeat(450);
+    let stiff = require(
+        &hub,
+        json!({ "check": "deflection_at_most", "feature": feature, "mm": "0.5" }),
+    );
+    let mut long = report(&fix.bracket, -0.41, None);
+    long["spec"]["feature"] = json!(feature);
+    ok(record(&hub, &fix.first, &long));
+    let row = checked(&hub, &fix.first, &stiff);
+    assert_eq!(row["state"], "verified_by_analysis", "{row:#}");
+    let finding = row["result"]["content"]["finding"].as_str().unwrap();
+    assert!(finding.len() <= 1024, "{}", finding.len());
+    assert!(finding.contains("more bytes"), "{finding}");
+}
+
+#[test]
 fn a_report_the_hub_cannot_trust_is_refused_and_writes_nothing() {
     let root = tempfile::tempdir().unwrap();
     let hub = open(root.path());

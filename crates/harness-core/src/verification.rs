@@ -439,14 +439,37 @@ pub struct VerificationState {
     pub structural: Vec<StructuralRecord>,
 }
 
+/// The longest text field of a verification record, in bytes.
+const MAX_FINDING_LEN: usize = MAX_FIELD_LEN * 4;
+
+/// Cuts a finding the hub wrote to at most `max` bytes, on a character
+/// boundary, ending with how many bytes were left out.
+fn cut_finding(text: String, max: usize) -> String {
+    if text.len() <= max {
+        return text;
+    }
+    let budget = max.saturating_sub(32);
+    let cut = text
+        .char_indices()
+        .map(|(at, _)| at)
+        .take_while(|at| *at <= budget)
+        .last()
+        .unwrap_or(0);
+    format!(
+        "{}… ({} more bytes)",
+        text.get(..cut).unwrap_or_default(),
+        text.len().saturating_sub(cut)
+    )
+}
+
 fn nonblank(what: &'static str, value: &str) -> Result<()> {
     if value.trim().is_empty() {
         return Err(Error::invalid(what, "it is empty"));
     }
-    if value.len() > MAX_FIELD_LEN * 4 {
+    if value.len() > MAX_FINDING_LEN {
         return Err(Error::invalid(
             what,
-            format!("exceeds maximum length of {} bytes", MAX_FIELD_LEN * 4),
+            format!("exceeds maximum length of {MAX_FINDING_LEN} bytes"),
         ));
     }
     Ok(())
@@ -906,8 +929,20 @@ impl ProductState {
             .collect()
     }
 
-    /// Runs one hub check. A check that cannot decide is uncertain.
+    /// Runs one hub check. A check that cannot decide is uncertain. The
+    /// finding is cut to the length a result's finding may have.
     pub(crate) fn run_check(
+        &self,
+        check: &Check,
+        revision: &Digest,
+        tenant: &TenantState,
+        env: &Env<'_>,
+    ) -> Result<(Outcome, String, Bound)> {
+        let (outcome, finding, bound) = self.run_check_uncut(check, revision, tenant, env)?;
+        Ok((outcome, cut_finding(finding, MAX_FINDING_LEN), bound))
+    }
+
+    fn run_check_uncut(
         &self,
         check: &Check,
         revision: &Digest,
@@ -1040,9 +1075,13 @@ impl ProductState {
                     },
                     _ => (Outcome::Uncertain, String::new()),
                 };
+                let suffix = format!(" (assembly facts {})", record.content.facts);
                 (
                     outcome,
-                    format!("{finding} (assembly facts {})", record.content.facts),
+                    format!(
+                        "{}{suffix}",
+                        cut_finding(finding, MAX_FINDING_LEN.saturating_sub(suffix.len()))
+                    ),
                     Bound {
                         assembly_facts: Some(record.content.facts.clone()),
                         ..Bound::default()
