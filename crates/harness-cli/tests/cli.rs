@@ -513,8 +513,11 @@ fn deliveries_lots_and_serial_numbers_are_recorded_from_the_command_line() {
         "steps.json",
         serde_json::json!([{ "title": "Drive the screws", "tool": "4 mm hex key", "items": [{ "catalogue": "m5-screw" }] }]),
     );
-    lsh.ok(&["build", "plan-assembly", &revision, &steps]);
-    lsh.ok(&["build", "confirm-assembly", &revision]);
+    let plan = lsh.ok(&["build", "plan-assembly", &revision, &steps])["metadata"]["plan"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    lsh.ok(&["build", "confirm-assembly", &revision, "--plan", &plan]);
     let draft = lsh.ok(&["build", "draft-procedure", &revision]);
     assert_eq!(
         draft["metadata"]["procedure"]["steps"][1]["title"],

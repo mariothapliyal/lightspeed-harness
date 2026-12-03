@@ -81,6 +81,10 @@ fn serial(text: &str) -> SerialId {
     SerialId::parse(text).unwrap()
 }
 
+fn digest(result: &ToolResult, key: &str) -> Digest {
+    Digest::parse(result.metadata[key].as_str().unwrap()).unwrap()
+}
+
 fn amount(text: &str) -> Decimal {
     Decimal::parse(text).unwrap()
 }
@@ -503,51 +507,33 @@ fn the_drafted_procedure_follows_the_order_a_person_confirmed_with_a_tool_per_st
         "not an item of the product revision",
     );
     refused(&plan(json!([])), "give 1 to");
-    refused(
-        &units(
+    let confirm = |who: &str, digest: &Digest| {
+        units(
             &hub,
-            "mario",
+            who,
             UnitCommand::ConfirmAssembly {
                 revision: f.stand.clone(),
+                plan: digest.clone(),
             },
-        ),
-        "none is recorded",
-    );
+        )
+    };
+    refused(&confirm("mario", &f.stand), "none is recorded");
 
     // An agent may propose the order. It changes nothing until a named person confirms it.
-    ok(plan(json!([fit.clone(), drive.clone()])));
+    let reversed = digest(&ok(plan(json!([drive.clone(), fit.clone()]))), "plan");
+    let proposed = ok(plan(json!([fit.clone(), drive.clone()])));
+    let read = digest(&proposed, "plan");
     refused(
         &plan(json!([fit.clone(), drive.clone()])),
         "same as the plan already recorded",
     );
     assert_eq!(ids(&draft()), ids(&unordered));
-    refused(
-        &units(
-            &hub,
-            "agent-1",
-            UnitCommand::ConfirmAssembly {
-                revision: f.stand.clone(),
-            },
-        ),
-        "not a declared approver",
-    );
-    ok(units(
-        &hub,
-        "mario",
-        UnitCommand::ConfirmAssembly {
-            revision: f.stand.clone(),
-        },
-    ));
-    refused(
-        &units(
-            &hub,
-            "priya",
-            UnitCommand::ConfirmAssembly {
-                revision: f.stand.clone(),
-            },
-        ),
-        "already confirmed",
-    );
+    assert_eq!(draft().metadata["proposed_plan"]["plan"], read.as_str());
+    refused(&confirm("agent-1", &read), "not a declared approver");
+    // A person confirms the plan they read, not one that replaced it.
+    refused(&confirm("mario", &reversed), "is not the plan recorded");
+    ok(confirm("mario", &read));
+    refused(&confirm("priya", &read), "already confirmed");
 
     let ordered = draft();
     assert_eq!(ordered.metadata["order"], "confirmed");
@@ -756,12 +742,13 @@ fn a_drafted_procedure_never_has_more_steps_than_the_run_ledger_takes() {
     // A start and a finish step are added, so 62 is the most a plan may hold.
     refused(&plan(steps.clone()), "give 1 to 62 steps");
     steps.pop();
-    ok(plan(steps));
+    let planned = Digest::parse(ok(plan(steps)).metadata["plan"].as_str().unwrap()).unwrap();
     ok(units(
         &hub,
         "mario",
         UnitCommand::ConfirmAssembly {
             revision: f.stand.clone(),
+            plan: planned,
         },
     ));
     let drafted = ok(build(
@@ -820,4 +807,52 @@ fn a_drafted_procedure_never_has_more_steps_than_the_run_ledger_takes() {
         ),
         "build.plan_assembly",
     );
+}
+
+#[test]
+fn a_forged_assembly_confirmation_that_names_no_plan_fails_replay() {
+    use harness_core::build::BuildEvent;
+    use harness_core::event::{EventKind, FsEventLog};
+    use harness_core::lots::UnitEvent;
+    use harness_core::product::ProductEvent;
+    use harness_core::state::TenantState;
+
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let f = fixture(&hub);
+    let step =
+        |title: &str, items: Value| json!({ "title": title, "tool": "by hand", "items": items });
+    ok(units(
+        &hub,
+        "agent-1",
+        UnitCommand::PlanAssembly {
+            revision: f.stand.clone(),
+            steps: serde_json::from_value(json!([step("Fit", json!([f.bracket, f.screw]))]))
+                .unwrap(),
+        },
+    ));
+    let tenant = actor("mario").tenant;
+    let log = FsEventLog::new(dir.path());
+    let mut events = log.read(&tenant).unwrap();
+    let mut forged = log
+        .append_all(
+            &tenant,
+            &ActorId::parse("mario").unwrap(),
+            1_796_000_000_000,
+            None,
+            vec![EventKind::Product {
+                record: ProductEvent::Build {
+                    record: BuildEvent::Units {
+                        record: UnitEvent::AssemblyConfirmed {
+                            revision: f.stand.clone(),
+                            plan: None,
+                        },
+                    },
+                },
+            }],
+        )
+        .unwrap();
+    events.append(&mut forged);
+    let error = TenantState::replay(&events).unwrap_err().to_string();
+    assert!(error.contains("names no plan"), "{error}");
 }

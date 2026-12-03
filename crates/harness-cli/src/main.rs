@@ -477,7 +477,12 @@ enum Build {
     /// Propose the order of assembly from a JSON list of steps, each with title, tool and items.
     PlanAssembly { revision: String, steps: PathBuf },
     /// Confirm the assembly order. Only a person named in the sourcing policy may.
-    ConfirmAssembly { revision: String },
+    ConfirmAssembly {
+        revision: String,
+        /// The digest of the plan that was read, as plan-assembly returned it.
+        #[arg(long)]
+        plan: String,
+    },
     /// Finish a build once every line is received or made.
     Finish { build: String },
     /// Show what went into a build and how it differs from the design.
@@ -1279,8 +1284,9 @@ fn build(action: Build) -> Result<Request, Error> {
             revision: Digest::parse(&revision)?,
             steps: spec_file(&steps)?,
         }),
-        Build::ConfirmAssembly { revision } => units(UnitCommand::ConfirmAssembly {
+        Build::ConfirmAssembly { revision, plan } => units(UnitCommand::ConfirmAssembly {
             revision: Digest::parse(&revision)?,
+            plan: Digest::parse(&plan)?,
         }),
         Build::Start {
             build,

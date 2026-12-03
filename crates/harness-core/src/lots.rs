@@ -92,6 +92,9 @@ pub enum UnitEvent {
     },
     AssemblyConfirmed {
         revision: Digest,
+        /// The digest of the steps the person read and confirmed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plan: Option<Digest>,
     },
 }
 
@@ -120,17 +123,14 @@ pub enum UnitCommand {
         quantity: Decimal,
     },
     /// Finds every delivery of a lot and every unit that holds it.
-    WhereLot {
-        lot: LotId,
-    },
+    WhereLot { lot: LotId },
     /// Proposes the order of assembly for a product revision, with a tool per step.
     PlanAssembly {
         revision: Digest,
         steps: Vec<AssemblyStep>,
     },
-    ConfirmAssembly {
-        revision: Digest,
-    },
+    /// Confirms the plan with this digest, as `build.plan_assembly` returned it.
+    ConfirmAssembly { revision: Digest, plan: Digest },
 }
 
 fn nonblank(what: &'static str, value: &str) -> Result<()> {
@@ -144,6 +144,11 @@ fn nonblank(what: &'static str, value: &str) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// The digest of an assembly plan's steps, which a confirmation names.
+pub fn plan_digest(steps: &[AssemblyStep]) -> Result<Digest> {
+    crate::canonical::digest(&steps)
 }
 
 fn total(quantities: impl Iterator<Item = Decimal>) -> u128 {
@@ -365,7 +370,10 @@ impl BuildState {
                 }
                 Ok(())
             }
-            UnitEvent::AssemblyConfirmed { revision } => {
+            UnitEvent::AssemblyConfirmed {
+                revision,
+                plan: named,
+            } => {
                 let plan = self.assembly.get(revision).ok_or_else(|| {
                     Error::invalid(
                         "assembly plan",
@@ -375,7 +383,18 @@ impl BuildState {
                 if plan.confirmed.is_some() {
                     return Err(Error::invalid("assembly plan", "it is already confirmed"));
                 }
-                Ok(())
+                let recorded = plan_digest(&plan.steps)?;
+                match named {
+                    None => Err(Error::invalid(
+                        "assembly plan",
+                        "the confirmation names no plan; name the digest of the plan that was read",
+                    )),
+                    Some(named) if named != &recorded => Err(Error::invalid(
+                        "assembly plan",
+                        format!("{named} is not the plan recorded for product revision {revision}, which is {recorded}; read the current plan and confirm that one"),
+                    )),
+                    Some(_) => Ok(()),
+                }
             }
         }
     }
@@ -453,7 +472,7 @@ impl BuildState {
                     },
                 );
             }
-            UnitEvent::AssemblyConfirmed { revision } => {
+            UnitEvent::AssemblyConfirmed { revision, .. } => {
                 if let Some(plan) = self.assembly.get_mut(revision) {
                     plan.confirmed = Some(signed());
                 }
@@ -570,24 +589,34 @@ impl ProductState {
             }
             UnitCommand::WhereLot { lot } => Ok((None, self.where_lot(&lot, tenant))),
             UnitCommand::PlanAssembly { revision, steps } => {
+                let plan = plan_digest(&steps)?;
                 let result = ToolResult::success(format!(
-                    "Recorded an assembly plan of {} step(s) for product revision {revision}. It is a proposal until a named person confirms the order.",
+                    "Recorded assembly plan {plan} of {} step(s) for product revision {revision}. It is a proposal until a named person confirms the order.",
                     steps.len()
                 ))
-                .meta("product_revision", revision.as_str());
+                .meta("product_revision", revision.as_str())
+                .meta("plan", plan.as_str())
+                .next("A named person reads the plan and confirms it with build.confirm_assembly, naming this plan digest.");
                 Ok((
                     event(UnitEvent::AssemblyPlanned { revision, steps }),
                     result,
                 ))
             }
-            UnitCommand::ConfirmAssembly { revision } => {
+            UnitCommand::ConfirmAssembly { revision, plan } => {
                 self.sourcing
                     .require_approver(env.actor, "confirm an assembly order")?;
                 let result = ToolResult::success(format!(
-                    "Confirmed the assembly order for product revision {revision}."
+                    "Confirmed assembly plan {plan} for product revision {revision}."
                 ))
+                .meta("plan", plan.as_str())
                 .next("Draft the procedure with build.draft_procedure; it now follows this order.");
-                Ok((event(UnitEvent::AssemblyConfirmed { revision }), result))
+                Ok((
+                    event(UnitEvent::AssemblyConfirmed {
+                        revision,
+                        plan: Some(plan),
+                    }),
+                    result,
+                ))
             }
         }
     }

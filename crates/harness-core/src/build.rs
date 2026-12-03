@@ -906,12 +906,20 @@ impl ProductState {
             parent: None,
             steps,
         };
-        Ok(ToolResult::success(format!(
+        let mut result = ToolResult::success(format!(
             "Drafted an assembly procedure with {} step(s). It is a draft until a person has followed it once.",
             procedure.steps.len()
         ))
         .meta("product_revision", revision.as_str())
         .meta("procedure", serde_json::to_value(&procedure)?)
-        .next("Review it, then register it with the run ledger and start a run."))
+        .next("Review it, then register it with the run ledger and start a run.");
+        // A proposed order that no named person has confirmed yet, to read before confirming.
+        if let Some(plan) = self.builds.assembly.get(revision) {
+            result = result.meta(
+                "proposed_plan",
+                json!({ "plan": crate::lots::plan_digest(&plan.steps)?, "steps": plan.steps, "proposed": plan.proposed }),
+            );
+        }
+        Ok(result)
     }
 }
