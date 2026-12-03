@@ -252,6 +252,20 @@ fn a_failing_slow_or_misdeclared_worker_is_refused_with_its_reason() {
         "unpinned.sh",
         &format!("cp '{}' \"$1/out/plate.step\"\n", fixture().display()),
     );
+    // A declaration that is not there is bad input, not failed storage.
+    let (code, missing) = submit(&lsh.path("no-such-worker.json"));
+    assert_eq!(code, 1);
+    assert!(
+        missing["summary"]
+            .as_str()
+            .unwrap()
+            .contains("cannot be read")
+            && missing["recovery_hint"]
+                .as_str()
+                .unwrap()
+                .contains("Nothing was changed"),
+        "{missing:#}"
+    );
     for bad in [
         json!({ "name": "x", "version": "1", "command": [], "sandbox": "none", "timeout_seconds": 5 }),
         json!({ "name": "x", "version": "1", "command": ["/bin/sh"], "sandbox": "none", "timeout_seconds": 0 }),
@@ -283,6 +297,63 @@ fn a_failing_slow_or_misdeclared_worker_is_refused_with_its_reason() {
     );
     assert_eq!(code, 0, "{taken:#}");
     assert_eq!(taken["metadata"]["kind"], "exact");
+
+    // The same output named twice is refused, not settled by the last one.
+    let plate = format!("plate={}", fixture().display());
+    let block = format!("plate={}", fixture().with_file_name("block.step").display());
+    let twice_exact = [
+        "design", "submit", &exact, "--exact", &plate, "--exact", &block,
+    ];
+    let twice_claim = [
+        "design", "submit", &spec, "--source", &source, "--claim", &plate, "--claim", &block,
+    ];
+    for args in [&twice_exact[..], &twice_claim[..]] {
+        let (code, refused) = lsh.run(None, args);
+        assert_eq!(code, 1, "{args:?}: {refused:#}");
+        assert!(
+            refused["summary"].as_str().unwrap().contains("twice"),
+            "{refused:#}"
+        );
+    }
+    // An entry file means a script; with exact geometry it would be ignored, so it is refused.
+    let (code, refused) = lsh.run(None, &["design", "submit", &spec, "--exact", &plate]);
+    assert_eq!(code, 1, "{refused:#}");
+    assert!(
+        refused["summary"].as_str().unwrap().contains("entry"),
+        "{refused:#}"
+    );
+}
+
+/// A source folder is read without following links, and no further than the
+/// hub's limit on the number of files.
+#[test]
+fn a_source_folder_with_a_link_or_too_many_files_is_refused() {
+    let lsh = Lsh::new();
+    lsh.write("src/main.py", "x\n");
+    let spec = lsh.spec();
+    std::os::unix::fs::symlink(lsh.root.path(), lsh.root.path().join("src/loop")).unwrap();
+    let (code, refused) = lsh.run(
+        None,
+        &["design", "submit", &spec, "--source", &lsh.path("src")],
+    );
+    assert_eq!(code, 1, "{refused:#}");
+    assert!(
+        refused["summary"].as_str().unwrap().contains("is a link"),
+        "{refused:#}"
+    );
+
+    for n in 0..65 {
+        lsh.write(&format!("many/f{n}.py"), "x\n");
+    }
+    let (code, refused) = lsh.run(
+        None,
+        &["design", "submit", &spec, "--source", &lsh.path("many")],
+    );
+    assert_eq!(code, 1, "{refused:#}");
+    assert!(
+        refused["summary"].as_str().unwrap().contains("64"),
+        "{refused:#}"
+    );
 }
 
 #[cfg(target_os = "macos")]

@@ -250,6 +250,24 @@ fn a_bought_item_is_catalogued_offered_and_costed_from_the_command_line() {
     ]);
     let id = recorded["metadata"]["offer"].as_str().unwrap().to_owned();
     assert_eq!(recorded["metadata"]["standing"], "alternate_needs_approval");
+    // A capture whose type cannot be told from its name needs --media-type.
+    let unknown = lsh.root.path().join("listing.bin");
+    std::fs::write(&unknown, b"bytes").unwrap();
+    let (code, refused) = lsh.run(&[
+        "offer",
+        "record",
+        &offer,
+        "--capture",
+        unknown.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 1, "{refused:#}");
+    assert!(
+        refused["summary"]
+            .as_str()
+            .unwrap()
+            .contains("--media-type"),
+        "{refused:#}"
+    );
 
     // The actor here is mario, who the policy does not name.
     let (code, refused) = lsh.run(&["offer", "approve", &id]);

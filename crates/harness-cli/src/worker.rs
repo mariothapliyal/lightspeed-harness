@@ -274,7 +274,13 @@ impl ProcessWorker {
     /// Reads a worker declaration. Paths in it are relative to the file.
     pub fn load(what: &'static str, path: &Path) -> Result<Self, Error> {
         let bad = |reason: String| Error::invalid(what, reason);
-        let config: Config = serde_json::from_slice(&fs::read(path)?)
+        let text = fs::read(path).map_err(|error| {
+            bad(format!(
+                "its declaration {} cannot be read: {error}",
+                path.display()
+            ))
+        })?;
+        let config: Config = serde_json::from_slice(&text)
             .map_err(|error| bad(format!("its declaration cannot be parsed: {error}")))?;
         if config.command.is_empty()
             || config.name.trim().is_empty()

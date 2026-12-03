@@ -14,7 +14,8 @@ use harness_core::assembly::AssemblyCommand;
 use harness_core::autonomy::{AutonomyCommand, ClassContent, DesignLevel, Versions};
 use harness_core::build::{BuildCommand, LineRef, Source as BuildSource};
 use harness_core::design::{
-    DesignCommand, FileBytes, Parameter, Prediction, SourceInput, SubmitInput,
+    DesignCommand, FileBytes, Parameter, Prediction, SourceInput, SubmitInput, MAX_SOURCE_BYTES,
+    MAX_SOURCE_FILES,
 };
 use harness_core::exchange::{self, Format};
 use harness_core::gate::{ChangeRequest, GateCommand, GateTarget, Level};
@@ -873,9 +874,12 @@ struct DesignSpec {
     predictions: BTreeMap<String, Prediction>,
 }
 
-/// Every file under `root`, by relative path. Hidden files and caches are left out.
+/// Every file under `root`, by relative path. Hidden files and caches are
+/// left out. Links are refused, not followed, and reading stops at the hub's
+/// limits on the number and total size of source files.
 fn source_files(root: &Path) -> Result<BTreeMap<String, FileBytes>, Error> {
     let mut files = BTreeMap::new();
+    let mut total: usize = 0;
     let mut folders = vec![root.to_path_buf()];
     while let Some(folder) = folders.pop() {
         for entry in std::fs::read_dir(&folder)? {
@@ -887,9 +891,25 @@ fn source_files(root: &Path) -> Result<BTreeMap<String, FileBytes>, Error> {
             if name.starts_with('.') || name == "__pycache__" {
                 continue;
             }
-            if path.is_dir() {
+            let kind = std::fs::symlink_metadata(&path)?.file_type();
+            if kind.is_symlink() {
+                return Err(Error::invalid(
+                    "design source",
+                    format!(
+                        "{} is a link; copy what it points to into the folder instead",
+                        path.display()
+                    ),
+                ));
+            }
+            if kind.is_dir() {
                 folders.push(path);
             } else {
+                if files.len() >= MAX_SOURCE_FILES {
+                    return Err(Error::invalid(
+                        "design source",
+                        format!("the folder holds more than {MAX_SOURCE_FILES} files"),
+                    ));
+                }
                 let relative = path
                     .strip_prefix(root)
                     .map_err(|_| {
@@ -897,10 +917,15 @@ fn source_files(root: &Path) -> Result<BTreeMap<String, FileBytes>, Error> {
                     })?
                     .to_string_lossy()
                     .replace('\\', "/");
-                files.insert(
-                    relative,
-                    FileBytes(read_bounded(&path, MAX_ARTIFACT_BYTES)?),
-                );
+                let bytes = read_bounded(&path, MAX_ARTIFACT_BYTES)?;
+                total = total.saturating_add(bytes.len());
+                if total > MAX_SOURCE_BYTES {
+                    return Err(Error::invalid(
+                        "design source",
+                        format!("the files total more than {MAX_SOURCE_BYTES} bytes"),
+                    ));
+                }
+                files.insert(relative, FileBytes(bytes));
             }
         }
     }
@@ -924,6 +949,12 @@ fn design(action: Design) -> Result<Request, Error> {
                         read_bounded(Path::new(file), MAX_ARTIFACT_BYTES)?,
                     ))
                 };
+            if source.is_none() && spec.entry.is_some() {
+                return Err(Error::invalid(
+                    "design",
+                    "the JSON names an entry file, which is for script source; leave it out with --exact",
+                ));
+            }
             let source = match source {
                 Some(folder) => SourceInput::Script {
                     files: source_files(&folder)?,
@@ -941,7 +972,12 @@ fn design(action: Design) -> Result<Request, Error> {
                     let mut outputs = BTreeMap::new();
                     for entry in &exact {
                         let (name, bytes) = named_file("exact output", entry)?;
-                        outputs.insert(name, FileBytes(bytes));
+                        if outputs.insert(name.clone(), FileBytes(bytes)).is_some() {
+                            return Err(Error::invalid(
+                                "exact output",
+                                format!("{name} is given twice"),
+                            ));
+                        }
                     }
                     SourceInput::Exact { outputs }
                 }
@@ -949,7 +985,12 @@ fn design(action: Design) -> Result<Request, Error> {
             let mut claims = BTreeMap::new();
             for entry in &claimed {
                 let (name, bytes) = named_file("claimed output", entry)?;
-                claims.insert(name, Digest::of(&bytes));
+                if claims.insert(name.clone(), Digest::of(&bytes)).is_some() {
+                    return Err(Error::invalid(
+                        "claimed output",
+                        format!("{name} is given twice"),
+                    ));
+                }
             }
             let mut outputs = BTreeMap::new();
             for (name, part) in &spec.outputs {
@@ -999,8 +1040,10 @@ enum Offer {
         /// The saved copy of the listing, such as the page's HTML or a PDF.
         #[arg(long)]
         capture: PathBuf,
-        #[arg(long, default_value = "text/html")]
-        media_type: String,
+        /// The capture's media type. Without it, told from the file name:
+        /// .html, .htm, .pdf, .txt, .png, .jpg or .jpeg.
+        #[arg(long)]
+        media_type: Option<String>,
     },
     /// Approve an offer that does not fully match. Only a declared approver who did not record it may.
     Approve { offer: String },
@@ -1432,6 +1475,30 @@ fn catalogue(action: Catalogue) -> Result<Request, Error> {
     })
 }
 
+/// The media type of a saved listing, told from its file name.
+fn capture_media_type(capture: &Path) -> Result<String, Error> {
+    let extension = capture
+        .extension()
+        .map(|extension| extension.to_string_lossy().to_lowercase());
+    let known = match extension.as_deref() {
+        Some("html" | "htm") => "text/html",
+        Some("pdf") => "application/pdf",
+        Some("txt") => "text/plain",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        _ => {
+            return Err(Error::invalid(
+                "capture",
+                format!(
+                    "the media type of {} cannot be told from its name; give --media-type",
+                    capture.display()
+                ),
+            ))
+        }
+    };
+    Ok(known.to_owned())
+}
+
 fn offer(action: Offer) -> Result<Request, Error> {
     sourcing(match action {
         Offer::Policy { policy } => SourcingCommand::DeclarePolicy {
@@ -1443,8 +1510,11 @@ fn offer(action: Offer) -> Result<Request, Error> {
             media_type,
         } => SourcingCommand::RecordOffer {
             spec: spec_file(&offer)?,
+            capture_media_type: match media_type {
+                Some(stated) => stated,
+                None => capture_media_type(&capture)?,
+            },
             capture: read_bounded(&capture, MAX_ARTIFACT_BYTES)?,
-            capture_media_type: media_type,
         },
         Offer::Approve { offer } => SourcingCommand::ApproveAlternate {
             offer: Digest::parse(&offer)?,
