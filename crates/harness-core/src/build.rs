@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 
 use crate::error::{Error, Result};
 use crate::ids::SerialId;
-use crate::ids::{ActorId, BuildId, Digest, ProcedureId, RunId, StepId};
+use crate::ids::{ActorId, BuildId, Digest, ProcedureId, ProductId, RunId, StepId};
 use crate::ledger::{ProcedureContent, ProcedureStep};
 use crate::lots::{AssemblyPlan, Delivery, Install, UnitCommand, UnitEvent};
 use crate::product::{micro_text, Decimal, Item, ProductEvent, ProductState, Route, Unit};
@@ -634,6 +634,57 @@ impl BuildState {
     }
 }
 
+/// One step of assembly work, its title cut to `chars` characters.
+pub(crate) fn work_step(id: &str, mut title: String, chars: usize) -> Result<ProcedureStep> {
+    title.truncate(
+        title
+            .char_indices()
+            .nth(chars)
+            .map_or(title.len(), |(at, _)| at),
+    );
+    Ok(ProcedureStep {
+        id: StepId::parse(id)?,
+        title,
+        expects: BuildCommand::WORK_KINDS
+            .iter()
+            .map(|kind| (*kind).to_owned())
+            .collect(),
+        required: true,
+    })
+}
+
+/// A drafted build procedure for a product: a start step, the work steps,
+/// then a finish step titled `finish`.
+pub(crate) fn build_procedure(
+    product: &ProductId,
+    work: Vec<ProcedureStep>,
+    finish: &str,
+) -> Result<ProcedureContent> {
+    let mut steps = vec![ProcedureStep {
+        id: StepId::parse("start-build")?,
+        title: "Start the build".to_owned(),
+        expects: vec!["build.start".to_owned(), "build.assign_serials".to_owned()],
+        required: true,
+    }];
+    steps.extend(work);
+    steps.push(ProcedureStep {
+        id: StepId::parse("assemble-and-finish")?,
+        title: finish.to_owned(),
+        expects: vec!["build.finish".to_owned()],
+        required: true,
+    });
+    let product = product.as_str();
+    let name = format!(
+        "build-{}",
+        product.get(..product.len().min(58)).unwrap_or(product)
+    );
+    Ok(ProcedureContent {
+        name: ProcedureId::parse(&name)?,
+        parent: None,
+        steps,
+    })
+}
+
 /// The flattened lines of a product revision, with each amount for `quantity` units.
 fn planned_lines(
     products: &ProductState,
@@ -866,12 +917,7 @@ impl ProductState {
                 ),
             ));
         }
-        let mut steps = vec![ProcedureStep {
-            id: StepId::parse("start-build")?,
-            title: "Start the build".to_owned(),
-            expects: vec!["build.start".to_owned(), "build.assign_serials".to_owned()],
-            required: true,
-        }];
+        let mut steps = Vec::new();
         for (index, line) in lines.iter().enumerate() {
             let described: Value = self.describe(&line.item, tenant);
             let name = described["name"]
@@ -882,43 +928,18 @@ impl ProductState {
             } else {
                 "Get"
             };
-            let mut title = format!(
+            let title = format!(
                 "{verb} {} {} of {name} per unit",
                 line.need,
                 line.unit.as_str()
             );
-            title.truncate(
-                title
-                    .char_indices()
-                    .nth(200)
-                    .map_or(title.len(), |(at, _)| at),
-            );
-            steps.push(ProcedureStep {
-                id: StepId::parse(&format!("line-{:03}", index + 1))?,
-                title,
-                expects: BuildCommand::WORK_KINDS
-                    .iter()
-                    .map(|kind| (*kind).to_owned())
-                    .collect(),
-                required: true,
-            });
+            steps.push(work_step(&format!("line-{:03}", index + 1), title, 200)?);
         }
-        steps.push(ProcedureStep {
-            id: StepId::parse("assemble-and-finish")?,
-            title: "Assemble the unit and finish the build".to_owned(),
-            expects: vec!["build.finish".to_owned()],
-            required: true,
-        });
-        let product = content.product.as_str();
-        let name = format!(
-            "build-{}",
-            product.get(..product.len().min(58)).unwrap_or(product)
-        );
-        let procedure = ProcedureContent {
-            name: ProcedureId::parse(&name)?,
-            parent: None,
+        let procedure = build_procedure(
+            &content.product,
             steps,
-        };
+            "Assemble the unit and finish the build",
+        )?;
         let mut result = ToolResult::success(format!(
             "Drafted an assembly procedure with {} step(s). It is a draft until a person has followed it once.",
             procedure.steps.len()
