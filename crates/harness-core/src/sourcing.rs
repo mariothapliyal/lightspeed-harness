@@ -16,11 +16,10 @@ use crate::error::{Error, Result};
 use crate::ids::{ActorId, CatalogueId, Digest};
 use crate::product::{Decimal, Item, ProductState, Quantity, Route, Unit};
 use crate::result::ToolResult;
-use crate::shop::QuoteContent;
+use crate::shop::{QuoteContent, DAY_MS};
 use crate::state::{TenantState, MAX_FIELD_LEN};
 
 const MICRO: u128 = 1_000_000;
-const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 /// The currency every cost is reported in.
 pub const BASE_CURRENCY: &str = "NZD";
 /// Maximum number of attributes on a catalogue item or an offer.
