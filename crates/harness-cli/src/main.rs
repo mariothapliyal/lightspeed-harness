@@ -1346,18 +1346,7 @@ fn build(action: Build) -> Result<Request, Error> {
             build: id(&build)?,
             line: line_ref(line)?,
             status: word("status", &status)?,
-            source: if let Some(offer) = offer {
-                Some(BuildSource::Offer {
-                    offer: Digest::parse(&offer)?,
-                    order_reference,
-                })
-            } else if let Some(run) = run {
-                Some(BuildSource::Run {
-                    run: harness_core::RunId::parse(&run)?,
-                })
-            } else {
-                stock.map(|note| BuildSource::Stock { note })
-            },
+            source: build_source(offer, order_reference, run, stock)?,
         },
         Build::Substitute {
             build,
