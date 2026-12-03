@@ -472,3 +472,69 @@ fn rows_that_cannot_be_trusted_are_refused_one_by_one() {
     assert_eq!(hub.verify(&me.tenant).unwrap(), after);
     let _ = Item::External(unknown);
 }
+
+/// A catalogue item whose id holds `_`, made to a standard, with units the
+/// bom.toml suffixes do not cover, on one line of product `held` with `note`.
+fn odd_item_product(hub: &Hub, me: &Context, note: &str) -> Digest {
+    ok(product(
+        hub,
+        me,
+        ProductCommand::Sourcing(SourcingCommand::AddCatalogueItem {
+            item: CatalogueId::parse("m3_screw").unwrap(),
+            content: serde_json::from_value(json!({
+                "name": "-M3 screw", "class": "screw", "standard": "ISO 4762",
+                "attributes": {
+                    "thread": { "text": "M3" },
+                    "torque": { "value": "1.2", "unit": "N·m" },
+                    "length": { "value": 16, "unit": "MM" },
+                    "head": { "value": "5.5", "unit": "mm" }
+                }
+            }))
+            .unwrap(),
+        }),
+    ));
+    create(hub, me, "held");
+    let revised = ok(product(
+        hub,
+        me,
+        ProductCommand::Revise {
+            product: ProductId::parse("held").unwrap(),
+            parent: None,
+            lines: vec![serde_json::from_value(json!({
+                "designator": "A1", "item": { "catalogue": "m3_screw" },
+                "quantity": { "value": "4", "unit": "each" }, "route": "buy", "note": note
+            }))
+            .unwrap()],
+            change: None,
+        },
+    ));
+    revision_of(&revised)
+}
+
+#[test]
+fn an_export_keeps_a_catalogue_id_as_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let me = ctx("lightspeed", "mario");
+    let original = odd_item_product(&hub, &me, "zinc");
+    let wanted = lines(&hub, &me, &original);
+    for (format, name) in [
+        (Format::Csv, "from-csv"),
+        (Format::Markdown, "from-markdown"),
+    ] {
+        let text = text_of(export(&hub, &me, &original, format, None));
+        create(&hub, &me, name);
+        let back = ok(import(&hub, &me, name, format, &text));
+        assert!(
+            back.metadata["refused"].as_array().unwrap().is_empty(),
+            "{format:?}: {back:#?}"
+        );
+        assert_eq!(
+            back.metadata["catalogue_items_added"],
+            json!([]),
+            "{format:?}"
+        );
+        assert_eq!(back.metadata["catalogue_items_reused"], json!(["m3_screw"]));
+        assert_eq!(lines(&hub, &me, &revision_of(&back)), wanted, "{format:?}");
+    }
+}

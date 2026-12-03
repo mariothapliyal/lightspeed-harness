@@ -490,12 +490,22 @@ impl ProductState {
                     continue;
                 }
                 _ => {
-                    let named = row
-                        .reference
-                        .as_deref()
-                        .or(row.id.as_deref())
-                        .unwrap_or(&row.name);
-                    let Some(id) = slug(named) else {
+                    // A stated reference or id is the catalogue id as
+                    // written; only a free-text name is turned into one.
+                    let id = match (row.kind.as_deref(), &row.reference, &row.id) {
+                        (Some(_), Some(reference), _) => match CatalogueId::parse(reference) {
+                            Ok(id) => Some(id),
+                            Err(error) => {
+                                refuse(format!("reference {reference:?}: {error}"));
+                                continue;
+                            }
+                        },
+                        (_, Some(stated), _) | (_, None, Some(stated)) => {
+                            CatalogueId::parse(stated).ok().or_else(|| slug(stated))
+                        }
+                        (_, None, None) => slug(&row.name),
+                    };
+                    let Some(id) = id else {
                         refuse("it has no name to make an identifier from".to_owned());
                         continue;
                     };
