@@ -678,6 +678,28 @@ impl VerificationState {
                         "a requirement with a hub check is verified by running verification.check, and only such a requirement is",
                     ));
                 }
+                // The kind of truth follows from the check or the method, as planning sets it.
+                let truth = match (&requirement.content.check, content.method) {
+                    (Some(check), _) => check.truth(),
+                    (None, Method::Analysis) => Truth::Simulated,
+                    (None, Method::Inspection | Method::Test) => Truth::Measured,
+                    (None, Method::Demonstration) => Truth::Reported,
+                };
+                if content.truth != truth {
+                    return Err(Error::invalid(
+                        "result",
+                        format!(
+                            "its kind of truth is {:?}, but a result of this requirement is {truth:?}",
+                            content.truth
+                        ),
+                    ));
+                }
+                if !content.by_hub && content.outcome == Outcome::Uncertain {
+                    return Err(Error::invalid(
+                        "result",
+                        "a recorded result passes or fails; only a hub check is uncertain",
+                    ));
+                }
                 if let Some(artifact) = &content.artifact {
                     if !tenant.artifacts.contains_key(artifact) {
                         return Err(Error::not_found("artifact", artifact));

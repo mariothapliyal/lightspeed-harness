@@ -788,3 +788,84 @@ fn a_rejected_assumption_stops_at_the_first_revision_recorded_after_the_answer()
     let reopened = open(dir.path(), &clock);
     assert_eq!(reopened.verify(&actor("mario").tenant).unwrap(), live);
 }
+
+#[test]
+fn a_forged_result_whose_kind_of_truth_does_not_fit_its_method_fails_replay() {
+    use harness_core::event::{EventKind, FsEventLog};
+    use harness_core::product::ProductEvent;
+    use harness_core::state::TenantState;
+    use harness_core::verification::{
+        Bound, Method, Outcome, ResultContent, Truth, VerificationEvent,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START));
+    let hub = open(dir.path(), &clock);
+    let first = fixture(&hub);
+    let cost = require(&hub, cost_requirement());
+    let demo = require(
+        &hub,
+        json!({ "product": "stand", "statement": "Fits the bench.", "source": "Mario", "method": "demonstration" }),
+    );
+    let tenant = actor("mario").tenant;
+    let log = FsEventLog::new(dir.path());
+    let honest = log.read(&tenant).unwrap();
+    // Each forged entry is replayed on its own after the honest log.
+    let forge = |content: ResultContent| {
+        let mut events = honest.clone();
+        let mut forged = log
+            .append_all(
+                &tenant,
+                &ActorId::parse("priya").unwrap(),
+                START,
+                None,
+                vec![EventKind::Product {
+                    record: ProductEvent::Verification {
+                        record: VerificationEvent::ResultRecorded { content },
+                    },
+                }],
+            )
+            .unwrap();
+        events.append(&mut forged);
+        TenantState::replay(&events).unwrap_err().to_string()
+    };
+    let result = |requirement: &Digest, method, outcome, truth, by_hub| ResultContent {
+        requirement: requirement.clone(),
+        product_revision: first.clone(),
+        method,
+        outcome,
+        truth,
+        by_hub,
+        finding: "Forged.".into(),
+        bound: Bound::default(),
+        build: None,
+        artifact: None,
+        assumptions: Vec::new(),
+    };
+    // A hub cost check is inferred, never measured.
+    let error = forge(result(
+        &cost,
+        Method::Analysis,
+        Outcome::Passed,
+        Truth::Measured,
+        true,
+    ));
+    assert!(error.contains("truth"), "{error}");
+    // A demonstration is reported, and a person's result passes or fails.
+    let error = forge(result(
+        &demo,
+        Method::Demonstration,
+        Outcome::Passed,
+        Truth::Measured,
+        false,
+    ));
+    assert!(error.contains("truth"), "{error}");
+    let error = forge(result(
+        &demo,
+        Method::Demonstration,
+        Outcome::Uncertain,
+        Truth::Reported,
+        false,
+    ));
+    assert!(error.contains("passes or fails"), "{error}");
+}
