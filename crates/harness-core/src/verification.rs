@@ -1043,7 +1043,13 @@ impl ProductState {
                     let not_stated = build["lead_time"]["not_stated"]
                         .as_array()
                         .map_or(0, Vec::len);
+                    let stale = build["stale_lines"].as_u64().unwrap_or(0);
                     match build["lead_time"]["longest_stated_days"].as_u64() {
+                        _ if stale > 0 => (
+                            Outcome::Uncertain,
+                            format!("{stale} line(s) use a stale offer, so the lead time cannot be compared with {days} day(s); record current offers."),
+                            bound,
+                        ),
                         Some(longest) if not_stated == 0 => (
                             decide(longest <= u64::from(*days)),
                             format!("The longest lead time is {longest} day(s); the limit is {days}."),

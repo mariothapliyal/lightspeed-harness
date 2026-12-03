@@ -869,3 +869,31 @@ fn a_forged_result_whose_kind_of_truth_does_not_fit_its_method_fails_replay() {
     ));
     assert!(error.contains("passes or fails"), "{error}");
 }
+
+#[test]
+fn a_lead_time_check_decides_from_current_offers_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START));
+    let hub = open(dir.path(), &clock);
+    let first = fixture(&hub);
+    let within = require(
+        &hub,
+        json!({ "product": "stand", "statement": "All parts arrive within 5 days.", "source": "Brief", "method": "analysis", "check": { "check": "lead_time_at_most", "build_quantity": 1, "days": 5 } }),
+    );
+    let tight = require(
+        &hub,
+        json!({ "product": "stand", "statement": "All parts arrive within 2 days.", "source": "Brief", "method": "analysis", "check": { "check": "lead_time_at_most", "build_quantity": 1, "days": 2 } }),
+    );
+    // The offer takes 3 days: within 5, over 2.
+    ok(run_checks(&hub, &first));
+    let ran = matrix(&hub, &first);
+    assert_eq!(state_of(&ran, &within), "verified_by_analysis");
+    assert_eq!(state_of(&ran, &tight), "failed");
+    // Once the offer is stale, the check cannot decide from it.
+    clock.store(START + 30 * DAY_MS, Ordering::Relaxed);
+    let rerun = ok(run_checks(&hub, &first));
+    let finding = rerun.metadata["checks"][0]["finding"].as_str().unwrap();
+    assert!(finding.contains("stale"), "{finding}");
+    assert_eq!(rerun.metadata["checks"][0]["outcome"], "uncertain");
+    assert_eq!(rerun.metadata["passed"], false);
+}
