@@ -405,9 +405,10 @@ fn a_stopped_or_finished_worker_leaves_no_process_behind() {
     let spec = lsh.spec();
     let source = lsh.path("src");
     let late = lsh.path("late.txt");
+    let area = lsh.path("area.txt");
     let slow = lsh.write(
         "slow.sh",
-        &format!("(sleep 3; touch '{late}') &\nsleep 30\n"),
+        &format!("echo \"$1\" > '{area}'\n(sleep 3; touch '{late}') &\nsleep 30\n"),
     );
     let slow = lsh.write(
         "slow.json",
@@ -418,6 +419,12 @@ fn a_stopped_or_finished_worker_leaves_no_process_behind() {
         &["design", "submit", &spec, "--source", &source],
     );
     assert_eq!(code, 1, "{stopped:#}");
+    // Its work area is removed too.
+    let area = std::fs::read_to_string(&area).unwrap();
+    assert!(
+        !Path::new(area.trim()).exists(),
+        "the work area was left behind"
+    );
     std::thread::sleep(Duration::from_secs(4));
     assert!(
         !Path::new(&late).exists(),

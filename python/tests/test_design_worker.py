@@ -1,9 +1,15 @@
 """The build123d design worker: the parts that need no CAD kernel."""
 
 import importlib.util
+import json
 import pathlib
 import tempfile
 import unittest
+
+try:
+    import build123d
+except ImportError:  # pragma: no cover - the usual case in CI
+    build123d = None
 
 _PATH = pathlib.Path(__file__).resolve().parents[1] / "workers" / "build123d_worker.py"
 _SPEC = importlib.util.spec_from_file_location("build123d_worker", _PATH)
@@ -85,6 +91,29 @@ def json_text(value):
     import json
 
     return json.dumps(value)
+
+
+@unittest.skipUnless(build123d, "build123d is not installed")
+class RebuildTest(unittest.TestCase):
+    def rebuild(self, folder, wall):
+        work = pathlib.Path(folder)
+        (work / "source").mkdir()
+        (work / "out").mkdir()
+        (work / "source" / "main.py").write_text(
+            "from build123d import Box, Cylinder\n"
+            "w = PARAMETERS['wall']\n"
+            "OUTPUTS = {'plate': Box(100, 60, w) - Cylinder(10, w)}\n"
+        )
+        (work / "request.json").write_text(json.dumps({"entry": "main.py", "parameters": {"wall": wall}}))
+        self.assertEqual(worker.main(["build123d_worker.py", str(work)]), 0)
+        return (work / "out" / "plate.step").read_bytes()
+
+    def test_the_same_source_gives_the_same_bytes_and_units_reach_the_script(self):
+        with tempfile.TemporaryDirectory() as first, tempfile.TemporaryDirectory() as second:
+            inch = self.rebuild(first, {"value": "1", "unit": "in"})
+            self.assertEqual(inch, self.rebuild(second, {"value": "25.4", "unit": "mm"}))
+            box = build123d.import_step(str(pathlib.Path(first) / "out" / "plate.step")).bounding_box()
+            self.assertAlmostEqual(box.size.Z, 25.4, places=6)
 
 
 class UsageTest(unittest.TestCase):
