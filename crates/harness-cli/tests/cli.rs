@@ -662,7 +662,10 @@ fn a_study_is_run_and_its_review_packet_written_from_the_command_line() {
     let third = candidate("c.csv", "M6 bolt,2\n");
     let (code, spent) = lsh.run(&["study", "add", "items", &third]);
     assert_eq!(code, 1, "{spent:#}");
-    assert!(spent["summary"].as_str().unwrap().contains("budget"), "{spent:#}");
+    assert!(
+        spent["summary"].as_str().unwrap().contains("budget"),
+        "{spent:#}"
+    );
 
     // An --out file that cannot be written is refused before the study is
     // concluded, so the command can be sent again.
