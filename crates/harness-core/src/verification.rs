@@ -594,11 +594,7 @@ impl VerificationState {
                         &content.product_revision,
                     ));
                 }
-                let on_product = products
-                    .flatten(&content.product_revision)?
-                    .iter()
-                    .any(|(item, _, _)| item == &Item::PartRevision(content.part_revision.clone()));
-                if !on_product {
+                if !products.has_part(&content.product_revision, &content.part_revision)? {
                     return Err(Error::invalid(
                         "structural report",
                         format!(
@@ -885,6 +881,14 @@ impl VerificationState {
 }
 
 impl ProductState {
+    /// Whether a part revision is an item of a product revision, through all sub-assemblies.
+    fn has_part(&self, revision: &Digest, part: &Digest) -> Result<bool> {
+        Ok(self
+            .flatten(revision)?
+            .iter()
+            .any(|(item, _, _)| matches!(item, Item::PartRevision(found) if found == part)))
+    }
+
     /// `revision` and every revision it replaced, newest first.
     fn lineage(&self, revision: &Digest) -> Vec<Digest> {
         let mut chain = Vec::new();
@@ -1591,11 +1595,7 @@ impl ProductState {
                 ),
             )
         })?;
-        let on_product = self
-            .flatten(&product_revision)?
-            .iter()
-            .any(|(item, _, _)| item == &Item::PartRevision(part_revision.clone()));
-        if !on_product {
+        if !self.has_part(&product_revision, &part_revision)? {
             return Err(Error::invalid(
                 "structural report",
                 format!(
