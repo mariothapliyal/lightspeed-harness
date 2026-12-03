@@ -993,7 +993,8 @@ impl SourcingState {
             if &spec.item != item {
                 continue;
             }
-            match self.standing(record) {
+            let standing = self.standing(record);
+            match standing {
                 "rejected" => {
                     reasons.insert("an offer was rejected".to_owned());
                     continue;
@@ -1016,9 +1017,10 @@ impl SourcingState {
                 ));
                 continue;
             }
+            let fx = policy.fx.get(&price.currency);
             let rate = if price.currency == BASE_CURRENCY {
                 MICRO
-            } else if let Some(rate) = policy.fx.get(&price.currency) {
+            } else if let Some(rate) = fx {
                 u128::from(rate.nzd_per_unit.micro())
             } else {
                 reasons.insert(format!(
@@ -1061,12 +1063,11 @@ impl SourcingState {
                     detail: json!({
                         "offer": offer,
                         "supplier": spec.supplier,
-                        "standing": self.standing(record),
+                        "standing": standing,
                         "packs": u64::try_from(packs).ok(),
                         "pack": pack,
                         "pack_price": price,
-                        "nzd_per_unit": (price.currency != BASE_CURRENCY)
-                            .then(|| policy.fx.get(&price.currency)),
+                        "nzd_per_unit": (price.currency != BASE_CURRENCY).then_some(fx),
                     }),
                     missing: stale
                         .then(|| "its offer is past the declared validity period".to_owned()),
