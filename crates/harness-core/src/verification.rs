@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::assembly::SignedDecimal;
+pub use crate::build::Signed;
 use crate::canonical;
 use crate::error::{Error, Result};
 use crate::ids::{ActorId, BuildId, Digest, ProductId};
@@ -186,12 +187,6 @@ impl RequirementContent {
     pub fn id(&self) -> Result<Digest> {
         canonical::digest(self)
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Signed {
-    pub by: ActorId,
-    pub at_ms: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
