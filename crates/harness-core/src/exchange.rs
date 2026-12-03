@@ -889,7 +889,11 @@ impl ProductState {
         let costed = self
             .sourcing
             .roll_up(revision, &[build], self, tenant, env)?;
-        let build = &costed.metadata["builds"][0];
+        let build = costed
+            .metadata
+            .get("builds")
+            .and_then(|builds| builds.get(0))
+            .ok_or_else(|| Error::invalid("cost", "the roll-up returned no build to export"))?;
         let money =
             |amount: &Value, field: &str| amount[field].as_u64().map(dollars).unwrap_or_default();
         let amounts = |amount: &Value| {
