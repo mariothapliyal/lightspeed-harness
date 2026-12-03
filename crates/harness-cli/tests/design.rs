@@ -236,7 +236,7 @@ fn a_failing_slow_or_misdeclared_worker_is_refused_with_its_reason() {
     let slow = lsh.write("slow.sh", "sleep 30\n");
     let slow = lsh.write(
         "slow.json",
-        &json!({ "name": "slow", "version": "1", "command": ["/bin/sh", slow], "sandbox": "none", "timeout_seconds": 1 }).to_string(),
+        &json!({ "name": "slow", "version": "1", "command": ["/bin/sh", slow], "pin": ["slow.sh"], "sandbox": "none", "timeout_seconds": 1 }).to_string(),
     );
     let (code, stopped) = submit(&slow);
     assert_eq!(code, 1);
@@ -248,11 +248,17 @@ fn a_failing_slow_or_misdeclared_worker_is_refused_with_its_reason() {
         "{stopped:#}"
     );
 
+    let unpinned = lsh.write(
+        "unpinned.sh",
+        &format!("cp '{}' \"$1/out/plate.step\"\n", fixture().display()),
+    );
     for bad in [
         json!({ "name": "x", "version": "1", "command": [], "sandbox": "none", "timeout_seconds": 5 }),
         json!({ "name": "x", "version": "1", "command": ["/bin/sh"], "sandbox": "none", "timeout_seconds": 0 }),
         json!({ "name": "x", "version": "1", "command": ["/bin/sh"], "pin": ["missing.sh"], "sandbox": "none", "timeout_seconds": 5 }),
         json!({ "name": "x", "version": "1", "command": ["/bin/sh"], "sandbox": "jail", "timeout_seconds": 5 }),
+        // The script the command runs is not pinned, so the version would not describe it.
+        json!({ "name": "x", "version": "1", "command": ["/bin/sh", unpinned], "sandbox": "none", "timeout_seconds": 5 }),
     ] {
         let declaration = lsh.write("bad.json", &bad.to_string());
         let (code, refused) = submit(&declaration);
@@ -334,7 +340,7 @@ fn a_stopped_or_finished_worker_leaves_no_process_behind() {
     );
     let slow = lsh.write(
         "slow.json",
-        &json!({ "name": "slow", "version": "1", "command": ["/bin/sh", slow], "sandbox": "none", "timeout_seconds": 1 }).to_string(),
+        &json!({ "name": "slow", "version": "1", "command": ["/bin/sh", slow], "pin": ["slow.sh"], "sandbox": "none", "timeout_seconds": 1 }).to_string(),
     );
     let (code, stopped) = lsh.run(
         Some(&slow),
@@ -496,7 +502,7 @@ fn the_macos_sandbox_gives_a_worker_no_network() {
     );
     let worker = lsh.write(
         "net.json",
-        &json!({ "name": "net", "version": "1", "command": ["/bin/bash", script], "sandbox": "macos", "timeout_seconds": 20 }).to_string(),
+        &json!({ "name": "net", "version": "1", "command": ["/bin/bash", script], "pin": ["net.sh"], "sandbox": "macos", "timeout_seconds": 20 }).to_string(),
     );
     let spec = lsh.spec();
     let (code, submitted) = lsh.run(
@@ -520,7 +526,7 @@ fn an_assembly_worker_run_as_a_process_reports_facts_the_hub_judges() {
     );
     let worker = lsh.write(
         "assembly.json",
-        &json!({ "name": "facts-stand-in", "version": "1", "command": ["/bin/sh", script], "sandbox": "none", "timeout_seconds": 20 }).to_string(),
+        &json!({ "name": "facts-stand-in", "version": "1", "command": ["/bin/sh", script], "pin": ["assembly.sh"], "sandbox": "none", "timeout_seconds": 20 }).to_string(),
     );
     let run = |worker: Option<&str>, args: &[&str]| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_lsh"));

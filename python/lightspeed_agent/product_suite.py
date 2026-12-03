@@ -450,7 +450,7 @@ class SuiteRunner:
         path = self._scratch / f"{name}.json"
         path.write_text(json.dumps({
             "name": name, "version": "1", "command": [sys.executable, str(WORKERS / script)],
-            "sandbox": "none", "timeout_seconds": 60,
+            "pin": [str(WORKERS / script)], "sandbox": "none", "timeout_seconds": 60,
         }), encoding="utf-8")
         return str(path)
 

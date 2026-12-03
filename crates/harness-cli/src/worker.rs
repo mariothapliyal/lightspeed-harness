@@ -59,6 +59,26 @@ pub struct ProcessWorker {
     /// What the sandbox lets the worker read beyond the system's own folders.
     reads: Reads,
     timeout: Duration,
+    /// The pinned files and the digest of their contents when loaded. They
+    /// are hashed again before each run, so that a long-running server never
+    /// records the old version for a changed script.
+    pins: Vec<PathBuf>,
+    pinned: Digest,
+}
+
+/// The digest of the pinned files' contents, in order.
+fn pin_digest(pins: &[PathBuf], what: &'static str) -> Result<Digest, Error> {
+    let mut digests = String::new();
+    for pin in pins {
+        let bytes = fs::read(pin).map_err(|error| {
+            Error::invalid(
+                what,
+                format!("pinned file {} cannot be read: {error}", pin.display()),
+            )
+        })?;
+        digests.push_str(Digest::of(&bytes).as_str());
+    }
+    Ok(Digest::of(digests.as_bytes()))
 }
 
 /// The real paths (links resolved) the sandbox lets a worker read.
@@ -279,17 +299,27 @@ impl ProcessWorker {
         } else {
             Reads::default()
         };
-        let mut pins = String::new();
-        for pin in &config.pin {
-            let bytes = fs::read(base.join(pin)).map_err(|error| {
-                bad(format!(
-                    "pinned file {} cannot be read: {error}",
-                    pin.display()
-                ))
-            })?;
-            pins.push_str(Digest::of(&bytes).as_str());
+        let pins: Vec<PathBuf> = config.pin.iter().map(|pin| base.join(pin)).collect();
+        let pinned = pin_digest(&pins, what)?;
+        // Every file the command names (its script) must be pinned, or the
+        // version would not describe what runs.
+        let real_pins: Vec<PathBuf> = pins
+            .iter()
+            .filter_map(|pin| fs::canonicalize(pin).ok())
+            .collect();
+        for argument in config.command.iter().skip(1).map(Path::new) {
+            if argument.is_absolute() && argument.is_file() {
+                let pinned_here = fs::canonicalize(argument)
+                    .map(|real| real_pins.contains(&real))
+                    .unwrap_or(false);
+                if !pinned_here {
+                    return Err(bad(format!(
+                        "its command names {}, which is not pinned; add it to \"pin\" so its contents are part of the version",
+                        argument.display()
+                    )));
+                }
+            }
         }
-        let pinned = Digest::of(pins.as_bytes());
         let version = if config.pin.is_empty() {
             config.version
         } else {
@@ -310,6 +340,8 @@ impl ProcessWorker {
             sandbox: config.sandbox,
             reads,
             timeout: Duration::from_secs(config.timeout_seconds),
+            pins,
+            pinned,
         })
     }
 
@@ -355,6 +387,11 @@ impl ProcessWorker {
         prepare: impl FnOnce(&Path) -> Result<(), Error>,
         collect: impl FnOnce(&Path) -> Result<T, Error>,
     ) -> Result<T, Error> {
+        if pin_digest(&self.pins, self.what)? != self.pinned {
+            return Err(self.bad(
+                "a pinned file changed after the worker was loaded; start lsh again so that records carry the new version",
+            ));
+        }
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|elapsed| elapsed.as_nanos())
@@ -597,5 +634,32 @@ impl AssemblyWorker for ProcessWorker {
                 Ok(parts)
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn a_pinned_file_changed_after_loading_is_refused_rather_than_run_under_the_old_version() {
+        let folder = tempfile::tempdir().unwrap();
+        let script = folder.path().join("worker.sh");
+        fs::write(&script, "exit 0\n").unwrap();
+        let declaration = folder.path().join("worker.json");
+        let text = serde_json::json!({
+            "name": "w", "version": "1", "command": ["/bin/sh", script],
+            "pin": ["worker.sh"], "sandbox": "none", "timeout_seconds": 5
+        });
+        fs::write(&declaration, text.to_string()).unwrap();
+        let worker = ProcessWorker::load("design worker", &declaration).unwrap();
+        assert!(worker.run("design source", |_| Ok(()), |_| Ok(())).is_ok());
+        fs::write(&script, "echo changed; exit 0\n").unwrap();
+        let refused = worker
+            .run("design source", |_| Ok(()), |_| Ok(()))
+            .unwrap_err();
+        assert!(refused.to_string().contains("changed"), "{refused}");
     }
 }
