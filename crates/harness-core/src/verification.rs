@@ -1063,6 +1063,29 @@ impl ProductState {
                     structural_report: Some(content.report.clone()),
                     ..Bound::default()
                 };
+                // The check names only the feature: when records for it name
+                // more than one part, it cannot tell which part is meant.
+                let parts: BTreeSet<&Digest> = self
+                    .verification
+                    .structural
+                    .iter()
+                    .filter(|other| {
+                        &other.content.product_revision == revision
+                            && &other.content.feature == feature
+                    })
+                    .map(|other| &other.content.part_revision)
+                    .collect();
+                if parts.len() > 1 {
+                    let names: Vec<&str> = parts.iter().map(|part| part.as_str()).collect();
+                    return Ok((
+                        Outcome::Uncertain,
+                        format!(
+                            "Structural records for feature \"{feature}\" on this product revision name more than one part revision ({}), so the check cannot tell which part it means. Give each part's feature its own name.",
+                            names.join(", ")
+                        ),
+                        bound,
+                    ));
+                }
                 let label = format!(
                     "{} {} result for \"{feature}\" on part revision {}, simulated and not yet qualified against a measured cut (report {})",
                     content.engine.name, content.engine.version, content.part_revision, content.report

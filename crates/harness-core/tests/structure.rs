@@ -370,6 +370,32 @@ fn a_newer_structural_record_makes_an_earlier_check_stale() {
 }
 
 #[test]
+fn a_feature_name_on_two_parts_of_a_revision_cannot_decide() {
+    let root = tempfile::tempdir().unwrap();
+    let hub = open(root.path());
+    let fix = fixture(&hub);
+    let stiff = require(
+        &hub,
+        json!({ "check": "deflection_at_most", "feature": "side wall", "mm": "0.5" }),
+    );
+    let both = revise(
+        &hub,
+        Some(fix.second.clone()),
+        json!([line(&fix.bracket, 1), { "designator": "A2", "item": { "part_revision": fix.other }, "quantity": { "value": 1, "unit": "each" }, "route": "make" }]),
+    );
+    // The bracket's side wall fails; then a report on the cover's side wall passes.
+    ok(record(&hub, &both, &report(&fix.bracket, -0.9, None)));
+    assert_eq!(checked(&hub, &both, &stiff)["state"], "failed");
+    ok(record(&hub, &both, &report(&fix.other, -0.1, None)));
+    let row = checked(&hub, &both, &stiff);
+    assert_eq!(row["state"], "uncertain", "{row:#}");
+    assert!(row["reason"]
+        .as_str()
+        .unwrap()
+        .contains("more than one part"));
+}
+
+#[test]
 fn a_report_the_hub_cannot_trust_is_refused_and_writes_nothing() {
     let root = tempfile::tempdir().unwrap();
     let hub = open(root.path());
