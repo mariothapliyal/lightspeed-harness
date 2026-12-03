@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 
 use crate::build::{
     check_source, BuildCommand, BuildEvent, BuildLine, BuildRecord, BuildState, LineRef, Signed,
-    Source, StatusChange,
+    Source, Status, StatusChange,
 };
 use crate::error::{Error, Result};
 use crate::ids::{ActorId, BuildId, Digest, LotId, ProcedureId, SerialId, StepId};
@@ -423,7 +423,7 @@ impl BuildState {
                 });
                 // The line is in hand only once what has arrived reaches what it needs.
                 if found.received_micro() >= u128::from(found.planned.need.micro()) {
-                    let status = found.status.done_for(found.planned.route);
+                    let status = Status::done_for(found.planned.route);
                     found.status = status;
                     found.source = Some(source.clone());
                     found.history.push(StatusChange {

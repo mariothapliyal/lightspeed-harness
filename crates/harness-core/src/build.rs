@@ -58,7 +58,7 @@ impl Status {
     }
 
     /// The in-hand status for a route.
-    pub(crate) fn done_for(self, route: Route) -> Self {
+    pub(crate) fn done_for(route: Route) -> Self {
         match route {
             Route::Make => Self::Made,
             Route::Buy | Route::BuyCustom => Self::Received,
