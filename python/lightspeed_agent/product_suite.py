@@ -421,7 +421,7 @@ class SuiteRunner:
     def __init__(self, person: Hub, agent_actor: str, *, versions: Mapping[str, str], seed: int,
                  max_tool_calls: int = 20, tasks: Sequence[Task] = TASKS):
         self.person = person
-        self.agent_hub = Hub(person.root, person.tenant, agent_actor, lsh=person.lsh)
+        self.agent_hub = Hub(person.root, person.tenant, agent_actor, lsh=person.lsh, timeout_s=person.timeout_s)
         self.versions = dict(versions)
         self.seed = seed
         self.max_tool_calls = max_tool_calls

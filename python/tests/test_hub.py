@@ -20,6 +20,20 @@ class NumberText(unittest.TestCase):
                 number_text(bad)
 
 
+class Timeout(unittest.TestCase):
+    def test_the_hub_waits_longer_than_any_declared_worker(self):
+        # A command that runs a worker must not be stopped before the worker's
+        # own limit, or the worker is left running with no limit at all.
+        import json
+        import pathlib
+
+        workers = pathlib.Path(__file__).resolve().parents[1] / "workers"
+        longest = max(
+            json.loads(path.read_text(encoding="utf-8"))["timeout_seconds"] for path in workers.glob("*.json")
+        )
+        self.assertGreater(Hub("/tmp", "acme", "agent-1", lsh="lsh").timeout_s, 2 * longest)
+
+
 class ResultShape(unittest.TestCase):
     def test_an_answer_outside_the_standard_shape_is_an_error(self):
         with self.assertRaises(HubError):
