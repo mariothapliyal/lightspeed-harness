@@ -701,6 +701,18 @@ fn bad_sourcing_records_are_refused_and_write_nothing() {
         ),
         (offer(&|s| s["pack"]["value"] = json!(0)), "zero"),
         (
+            offer(&|s| s["attributes"]["material"] = json!({ "text": "x".repeat(300) })),
+            "maximum length",
+        ),
+        (
+            offer(&|s| s["attributes"]["length"]["unit"] = json!("m".repeat(300))),
+            "maximum length",
+        ),
+        (
+            offer(&|s| s["attributes"]["k".repeat(300)] = json!({ "text": "x" })),
+            "maximum length",
+        ),
+        (
             sourcing(
                 hub,
                 "agent-1",

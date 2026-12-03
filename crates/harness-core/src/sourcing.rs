@@ -93,6 +93,18 @@ fn check_attributes(attributes: &BTreeMap<String, AttrValue>) -> Result<()> {
             return Err(Error::invalid("attribute", "a name is empty"));
         }
         value.validate(key)?;
+        let written = match value {
+            AttrValue::Measure { unit, .. } => unit,
+            AttrValue::Text { text } => text,
+        };
+        for (what, text) in [("attribute name", key), ("attribute value", written)] {
+            if text.len() > MAX_FIELD_LEN {
+                return Err(Error::invalid(
+                    what,
+                    format!("exceeds maximum length of {MAX_FIELD_LEN} bytes"),
+                ));
+            }
+        }
     }
     Ok(())
 }
