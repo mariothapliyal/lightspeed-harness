@@ -27,6 +27,17 @@ pub const BASE_CURRENCY: &str = "NZD";
 pub const MAX_ATTRIBUTES: usize = 64;
 /// Maximum number of build quantities in one cost roll-up.
 pub const MAX_BUILD_QUANTITIES: usize = 16;
+/// Currencies with 100 minor units to the unit. A price's minor units are
+/// converted as hundredths, so only these may have an exchange rate until
+/// the minor-unit exponent of other currencies is recorded.
+pub const TWO_DECIMAL_CURRENCIES: [&str; 10] = [
+    "NZD", "AUD", "USD", "EUR", "GBP", "CAD", "SGD", "CNY", "HKD", "CHF",
+];
+
+/// Whether a price in `currency` counts hundredths.
+pub(crate) fn two_decimal(currency: &str) -> bool {
+    TWO_DECIMAL_CURRENCIES.contains(&currency)
+}
 
 /// One stated property: words, or a number that always carries its unit.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,6 +173,15 @@ impl SourcingPolicy {
         }
         for (currency, rate) in &self.fx {
             check_currency(currency)?;
+            if !two_decimal(currency) {
+                return Err(Error::invalid(
+                    "exchange rate",
+                    format!(
+                        "{currency} is not a currency with 100 minor units to the unit that the cost roll-up can convert ({}); a price in it would be costed wrong",
+                        TWO_DECIMAL_CURRENCIES.join(", ")
+                    ),
+                ));
+            }
             if currency == BASE_CURRENCY || rate.nzd_per_unit.micro() == 0 {
                 return Err(Error::invalid(
                     "exchange rate",

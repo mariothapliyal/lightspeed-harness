@@ -17,7 +17,9 @@ use crate::product::{
     ProductState, Quantity, Route, Unit, MAX_LINES,
 };
 use crate::result::ToolResult;
-use crate::sourcing::{dollars, AttrValue, CatalogueItem, Env, Gst, SourcingEvent, BASE_CURRENCY};
+use crate::sourcing::{
+    dollars, two_decimal, AttrValue, CatalogueItem, Env, Gst, SourcingEvent, BASE_CURRENCY,
+};
 use crate::state::TenantState;
 
 /// Unit suffixes a `bom.toml` spec key may end in, such as `bore_mm`.
@@ -922,7 +924,11 @@ impl ProductState {
                     toml_string(&spec.supplier),
                     toml_string(&spec.url)
                 ));
-                if let Some(price) = &spec.price {
+                if let Some(price) = spec
+                    .price
+                    .as_ref()
+                    .filter(|price| two_decimal(&price.currency))
+                {
                     out.push_str(&format!(
                         "price = {}\ncurrency = {}\n",
                         dollars(price.minor_units),

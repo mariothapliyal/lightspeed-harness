@@ -666,6 +666,14 @@ fn bad_sourcing_records_are_refused_and_write_nothing() {
         &with(&|p| p["fx"]["usd"] = p["fx"]["USD"].clone()),
         "three-letter code",
     );
+    // A rate is read as NZD per unit of a currency with 100 minor units; a
+    // currency such as JPY or KWD would be costed wrong, so it is refused.
+    for currency in ["JPY", "KWD", "XYZ"] {
+        refused(
+            &with(&|p| p["fx"][currency] = p["fx"]["USD"].clone()),
+            "100 minor units",
+        );
+    }
     ok(sourcing(hub, "mario", policy()));
     refused(&sourcing(hub, "mario", policy()), "already current");
     let before = hub.state(&actor("mario").tenant).unwrap();
