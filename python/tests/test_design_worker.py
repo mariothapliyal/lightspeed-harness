@@ -35,6 +35,32 @@ class NormaliseTest(unittest.TestCase):
         self.assertEqual(worker._normalise("DATA;\n#1 = X();\n"), "DATA;\n#1 = X();\n")
 
 
+class ParameterTest(unittest.TestCase):
+    def test_lengths_reach_the_script_in_millimetres(self):
+        self.assertEqual(
+            worker.parameters({
+                "wall": {"value": "1", "unit": "in"},
+                "depth": {"value": "0.3", "unit": "cm"},
+                "span": {"value": "1.2", "unit": "m"},
+                "hole": {"value": "8", "unit": "mm"},
+                "angle": {"value": "30", "unit": "deg"},
+            }),
+            {"wall": 25.4, "depth": 3.0, "span": 1200.0, "hole": 8.0, "angle": 30.0},
+        )
+
+    def test_a_unit_the_worker_does_not_convert_is_refused_before_anything_runs(self):
+        with self.assertRaises(ValueError):
+            worker.parameters({"wall": {"value": "1", "unit": "furlong"}})
+        with tempfile.TemporaryDirectory() as folder:
+            work = pathlib.Path(folder)
+            (work / "source").mkdir()
+            (work / "request.json").write_text(
+                '{"entry": "main.py", "parameters": {"wall": {"value": "1", "unit": "ft"}}}'
+            )
+            (work / "source" / "main.py").write_text("raise SystemExit('ran')")
+            self.assertEqual(worker.main(["build123d_worker.py", str(work)]), 2)
+
+
 class UsageTest(unittest.TestCase):
     def test_a_wrong_argument_count_is_a_usage_error(self):
         self.assertEqual(worker.main(["build123d_worker.py"]), 2)
