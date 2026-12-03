@@ -200,6 +200,12 @@ pub fn parse_bom_toml(text: &str) -> Result<ImportDoc> {
         if let Some(toml::Value::Table(specs)) = table.get("specs") {
             for (key, value) in specs {
                 match spec_attribute(key, value) {
+                    Some((name, _)) if row.attributes.contains_key(&name) => {
+                        doc.not_imported.push(format!(
+                            "{}: spec {key} names attribute {name}, which an earlier key already gave",
+                            row.at
+                        ));
+                    }
                     Some((name, attribute)) => {
                         row.attributes.insert(name, attribute);
                     }
@@ -1141,6 +1147,25 @@ paths = ["STL/*.stl"]
         assert_eq!(doc.not_imported.len(), 1);
         assert!(parse_bom_toml("parts = 3").is_err());
         assert!(parse_bom_toml("not toml [").is_err());
+    }
+
+    #[test]
+    fn two_spec_keys_for_one_attribute_keep_the_first_and_report_the_other() {
+        let doc = parse_bom_toml(
+            "[[parts]]\nname = \"Bearing\"\nqty = 1\nspecs = { bore_mm = 8, bore_in = 0.315, bore = \"H7\" }\n",
+        )
+        .unwrap();
+        // Keys are read in order: bore, bore_in, bore_mm.
+        assert_eq!(
+            doc.rows[0].attributes,
+            BTreeMap::from([("bore".to_owned(), AttrValue::Text { text: "H7".into() })])
+        );
+        assert_eq!(doc.not_imported.len(), 2, "{:?}", doc.not_imported);
+        assert!(
+            doc.not_imported[0].contains("bore_in"),
+            "{:?}",
+            doc.not_imported
+        );
     }
 
     #[test]
