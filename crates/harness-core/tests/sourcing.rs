@@ -686,6 +686,10 @@ fn bad_sourcing_records_are_refused_and_write_nothing() {
     let cases = [
         (sourcing(hub, "mario", screw()), "already exists"),
         (
+            sourcing(hub, "agent-1", screw_offer("fastener-co", 1150, 16, "")),
+            "capture is empty",
+        ),
+        (
             offer(&|s| s["item"] = json!({ "catalogue": "missing" })),
             "not found",
         ),

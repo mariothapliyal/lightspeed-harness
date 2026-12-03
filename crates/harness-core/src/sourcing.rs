@@ -619,6 +619,12 @@ impl SourcingState {
                 self.policy()?;
                 let spec = &content.spec;
                 self.check_item(&spec.item, products, tenant)?;
+                if content.capture == Digest::of(&[]) {
+                    return Err(Error::invalid(
+                        "listing capture",
+                        "the capture is empty; store a copy of the listing as it was seen",
+                    ));
+                }
                 if !tenant.artifacts.contains_key(&content.capture) {
                     return Err(Error::not_found("listing capture", &content.capture));
                 }
