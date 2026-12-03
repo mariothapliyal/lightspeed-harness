@@ -489,6 +489,9 @@ struct LineCost {
     lead_time_days: Option<u32>,
     detail: Value,
     missing: Option<String>,
+    /// The offer or quote it was costed from.
+    offer: Option<Digest>,
+    quote: Option<Digest>,
 }
 
 impl LineCost {
@@ -502,6 +505,8 @@ impl LineCost {
             lead_time_days: None,
             detail: Value::Null,
             missing: Some(reason),
+            offer: None,
+            quote: None,
         }
     }
 }
@@ -1065,6 +1070,8 @@ impl SourcingState {
                     }),
                     missing: stale
                         .then(|| "its offer is past the declared validity period".to_owned()),
+                    offer: Some(offer.clone()),
+                    quote: None,
                 };
                 best = Some((stale, to_buy.ex_gst_cents, offer, cost));
             }
@@ -1124,6 +1131,8 @@ impl SourcingState {
                 "expires_at_ms": quote.expires_at_ms,
             }),
             missing: None,
+            offer: None,
+            quote: Some((*digest).clone()),
         })
     }
 
@@ -1153,6 +1162,8 @@ impl SourcingState {
             lead_time_days: None,
             detail: json!({ "estimate": record }),
             missing: Some("its cost is an estimate, not a quote or an offer".to_owned()),
+            offer: None,
+            quote: None,
         })
     }
 
@@ -1262,12 +1273,8 @@ impl SourcingState {
                     Some(days) => longest = Some(longest.map_or(days, |known| known.max(days))),
                     None => lead_not_stated.push(label),
                 }
-                if let Some(offer) = cost.detail.get("offer").and_then(Value::as_str) {
-                    offers_used.insert(offer.to_owned());
-                }
-                if let Some(quote) = cost.detail.get("quote").and_then(Value::as_str) {
-                    quotes_used.insert(quote.to_owned());
-                }
+                offers_used.extend(cost.offer);
+                quotes_used.extend(cost.quote);
                 lines.push(entry);
             }
             let complete = unpriced == 0 && estimated == 0 && stale == 0;
