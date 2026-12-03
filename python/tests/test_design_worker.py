@@ -61,6 +61,32 @@ class ParameterTest(unittest.TestCase):
             self.assertEqual(worker.main(["build123d_worker.py", str(work)]), 2)
 
 
+_STANDIN = importlib.util.spec_from_file_location(
+    "standin_design_worker", _PATH.parent / "standin_design_worker.py"
+)
+standin = importlib.util.module_from_spec(_STANDIN)
+_STANDIN.loader.exec_module(standin)
+
+
+class StandInTest(unittest.TestCase):
+    def test_an_output_name_that_leaves_the_output_folder_is_refused(self):
+        for name in ("../escaped", "/tmp/escaped", "a/b", ""):
+            with tempfile.TemporaryDirectory() as folder:
+                work = pathlib.Path(folder)
+                (work / "source").mkdir()
+                (work / "out").mkdir()
+                (work / "request.json").write_text('{"entry": "design.json", "parameters": {}}')
+                (work / "source" / "design.json").write_text(json_text({"outputs": {name: "block"}}))
+                self.assertEqual(standin.main(["standin_design_worker.py", str(work)]), 1, name)
+                self.assertEqual(list(work.rglob("*.step")), [], name)
+
+
+def json_text(value):
+    import json
+
+    return json.dumps(value)
+
+
 class UsageTest(unittest.TestCase):
     def test_a_wrong_argument_count_is_a_usage_error(self):
         self.assertEqual(worker.main(["build123d_worker.py"]), 2)
