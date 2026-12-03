@@ -591,3 +591,32 @@ fn a_csv_export_never_starts_a_cell_with_a_formula_and_reads_back_the_same() {
         lines(&hub, &me, &original)
     );
 }
+
+#[test]
+fn every_markdown_table_with_the_same_columns_is_read_and_the_rest_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let me = ctx("lightspeed", "mario");
+    create(&hub, &me, "blower");
+    let text = "# Parts\n\n| Note | Qty | Part |\n|---|---|---|\n| zinc | 4 | Screw |\n|| 2 | Washer |\n\n\
+                ## Electrical\n\n| note | qty | part |\n|---|---|---|\n| | 1 | Motor |\n\n\
+                ## Tools\n\n| Tool | Count |\n|---|---|\n| Hex key | 1 |\n";
+    let result = ok(import(&hub, &me, "blower", Format::Markdown, text));
+    assert_eq!(
+        result.metadata["catalogue_items_added"],
+        json!(["motor", "screw", "washer"])
+    );
+    let washer = result.metadata["imported"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["item"]["catalogue"] == "washer")
+        .unwrap();
+    assert_eq!(washer["quantity"]["value"], "2");
+    let not_imported = result.metadata["not_imported"].as_array().unwrap();
+    assert_eq!(not_imported.len(), 1, "{not_imported:?}");
+    assert!(
+        not_imported[0].as_str().unwrap().contains("2 line(s)"),
+        "{not_imported:?}"
+    );
+}

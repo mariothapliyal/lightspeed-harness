@@ -257,29 +257,65 @@ fn csv_rows(text: &str) -> Result<Vec<Vec<String>>> {
 /// What a spreadsheet reads as the start of a formula when it begins a cell.
 const FORMULA_START: [char; 6] = ['=', '+', '-', '@', '\t', '\r'];
 
-/// Rows of the first Markdown table in the text, without its rule line.
-fn markdown_rows(text: &str) -> Vec<Vec<String>> {
-    let mut rows = Vec::new();
+/// The cells of one Markdown table line. One leading and one trailing pipe
+/// are taken off, so an empty first or last cell keeps its column.
+fn markdown_cells(line: &str) -> Vec<String> {
+    let escaped = line.replace("\\|", "\u{1}");
+    let inner = escaped.strip_prefix('|').unwrap_or(&escaped);
+    let inner = inner.strip_suffix('|').unwrap_or(inner);
+    inner
+        .split('|')
+        .map(|cell| cell.trim().replace('\u{1}', "|"))
+        .collect()
+}
+
+/// The first Markdown table's header and rows, then the rows of every later
+/// table with the same columns, without their rule lines. A later table
+/// with other columns is reported as not imported.
+fn markdown_rows(text: &str) -> (Vec<Vec<String>>, Vec<String>) {
+    let mut tables: Vec<Vec<Vec<String>>> = Vec::new();
+    let mut in_table = false;
     for line in text.lines().map(str::trim) {
         if !line.starts_with('|') {
-            if rows.is_empty() {
-                continue;
-            }
-            break;
+            in_table = false;
+            continue;
         }
-        let inner = line.trim_matches('|').replace("\\|", "\u{1}");
-        let cells: Vec<String> = inner
-            .split('|')
-            .map(|cell| cell.trim().replace('\u{1}', "|"))
-            .collect();
-        let rule = cells
-            .iter()
-            .all(|cell| !cell.is_empty() && cell.chars().all(|c| c == '-' || c == ':'));
-        if !rule {
-            rows.push(cells);
+        if !in_table {
+            tables.push(Vec::new());
+            in_table = true;
+        }
+        let cells = markdown_cells(line);
+        if let Some(table) = tables.last_mut() {
+            let rule = table.len() == 1
+                && cells
+                    .iter()
+                    .all(|cell| !cell.is_empty() && cell.chars().all(|c| c == '-' || c == ':'));
+            if !rule {
+                table.push(cells);
+            }
         }
     }
-    rows
+    let columns = |row: Option<&Vec<String>>| -> Vec<String> {
+        row.into_iter()
+            .flatten()
+            .map(|cell| cell.to_lowercase())
+            .collect()
+    };
+    let mut tables = tables.into_iter();
+    let mut rows = tables.next().unwrap_or_default();
+    let header = columns(rows.first());
+    let mut not_imported = Vec::new();
+    for table in tables {
+        if columns(table.first()) == header {
+            rows.extend(table.into_iter().skip(1));
+        } else {
+            not_imported.push(format!(
+                "{} line(s) of a later table whose columns differ from the first table's",
+                table.len()
+            ));
+        }
+    }
+    (rows, not_imported)
 }
 
 /// Turns a header row and its data rows into import rows, by column name.
@@ -341,7 +377,10 @@ pub fn parse_csv(text: &str) -> Result<ImportDoc> {
 }
 
 pub fn parse_markdown(text: &str) -> Result<ImportDoc> {
-    table_rows(markdown_rows(text))
+    let (rows, not_imported) = markdown_rows(text);
+    let mut doc = table_rows(rows)?;
+    doc.not_imported.extend(not_imported);
+    Ok(doc)
 }
 
 /// Reads a parts list. A byte-order mark at the start, as spreadsheets
@@ -1079,6 +1118,8 @@ paths = ["STL/*.stl"]
         assert_eq!(doc.rows[0].name, "M5 | screw");
         assert_eq!(doc.rows[0].note.as_deref(), Some("zinc"));
         assert_eq!(doc.rows[1].quantity, "~60");
+        // The line after the text is a table with other columns: reported.
+        assert_eq!(doc.not_imported.len(), 1);
         assert!(parse_markdown("no table here").is_err());
         assert!(parse_markdown("| Part |\n|---|\n| x |\n").is_err());
     }
