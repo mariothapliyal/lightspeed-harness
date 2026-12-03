@@ -14,8 +14,8 @@ use serde_json::{json, Value};
 use crate::error::{Error, Result};
 use crate::ids::{CatalogueId, Digest, ProductId};
 use crate::product::{
-    micro_text, Decimal, Designator, Item, Line, ProductEvent, ProductRevisionContent,
-    ProductState, Quantity, Route, Unit, MAX_LINES,
+    Decimal, Designator, Item, Line, ProductEvent, ProductRevisionContent, ProductState, Quantity,
+    Route, Unit, MAX_LINES,
 };
 use crate::result::ToolResult;
 use crate::sourcing::{
@@ -103,7 +103,7 @@ pub fn parse_quantity(text: &str, unit: Option<&str>) -> std::result::Result<Qua
     if micro == 0 {
         return Err(format!("quantity {text:?} is zero"));
     }
-    let value = Decimal::parse(&micro_text(u128::from(micro))).map_err(|_| refuse())?;
+    let value = Decimal::from_micro(micro);
     if unit == Unit::Each && value.whole().is_none() {
         return Err(format!("quantity {text:?} counts a fraction of an item"));
     }

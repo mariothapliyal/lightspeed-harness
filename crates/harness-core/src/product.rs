@@ -70,6 +70,11 @@ impl Decimal {
         value.checked_mul(MICRO).map(Self)
     }
 
+    /// The value of `micro` millionths.
+    pub(crate) fn from_micro(micro: u64) -> Self {
+        Self(micro)
+    }
+
     /// The value in millionths.
     pub fn micro(self) -> u64 {
         self.0
