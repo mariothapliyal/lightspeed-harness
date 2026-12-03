@@ -1104,7 +1104,7 @@ fn research(action: Research) -> Result<Request, Error> {
     let command = match action {
         Research::Open { experiment, spec } => ResearchCommand::OpenExperiment {
             experiment: ExperimentId::parse(&experiment)?,
-            spec: serde_json::from_slice(&read_bounded(&spec, MAX_SPEC_BYTES)?)?,
+            spec: spec_file(&spec)?,
         },
         Research::Trial {
             experiment,
@@ -1157,7 +1157,7 @@ fn research(action: Research) -> Result<Request, Error> {
             return Ok(Request::SimulateStock {
                 experiment: ExperimentId::parse(&experiment)?,
                 arm,
-                input: serde_json::from_slice(&read_bounded(&spec, MAX_SPEC_BYTES)?)?,
+                input: spec_file(&spec)?,
             });
         }
         Research::Conclude { experiment } => ResearchCommand::ConcludeExperiment {
@@ -1616,7 +1616,7 @@ fn product(action: Product) -> Result<Request, Error> {
         } => ProductCommand::Revise {
             product: ProductId::parse(&product)?,
             parent: parent.as_deref().map(Digest::parse).transpose()?,
-            lines: serde_json::from_slice::<Vec<Line>>(&read_bounded(&lines, MAX_SPEC_BYTES)?)?,
+            lines: spec_file::<Vec<Line>>(&lines)?,
             change: change.request(),
         },
         Product::Update { product, change } => ProductCommand::Update {
