@@ -24,7 +24,10 @@ const MAX_REPORT_BYTES: u64 = 32 * 1024 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Sandbox {
-    /// macOS `sandbox-exec`: no network, and writes only inside the work area.
+    /// macOS `sandbox-exec`: everything is denied except what the profile
+    /// below allows: no network, writes only inside the work area, and reads
+    /// only of the work area, the interpreter's own install, the files that
+    /// pin the worker, the folders it declares, and the system's libraries.
     Macos,
     /// No sandbox. Recorded on everything the worker produces.
     None,
@@ -40,6 +43,10 @@ struct Config {
     /// Files whose contents are part of the worker's version, such as its script.
     #[serde(default)]
     pin: Vec<PathBuf>,
+    /// Further files or folders the sandboxed worker may read, such as data
+    /// it ships with. Never the work area's parent, `/` or the home folder.
+    #[serde(default)]
+    read: Vec<PathBuf>,
     sandbox: Sandbox,
     timeout_seconds: u64,
 }
@@ -49,7 +56,194 @@ pub struct ProcessWorker {
     id: WorkerId,
     command: Vec<String>,
     sandbox: Sandbox,
+    /// What the sandbox lets the worker read beyond the system's own folders.
+    reads: Reads,
     timeout: Duration,
+}
+
+/// The real paths (links resolved) the sandbox lets a worker read.
+#[derive(Default)]
+struct Reads {
+    /// Folders read with everything under them; programs in them may run.
+    installs: Vec<PathBuf>,
+    /// Folders read with everything under them.
+    folders: Vec<PathBuf>,
+    /// Single files or folder listings.
+    files: Vec<PathBuf>,
+}
+
+/// System folders every sandboxed worker may read: libraries, the shell and
+/// its tools, locale data and fonts. Nothing here holds user data.
+const SYSTEM_FOLDERS: [&str; 5] = [
+    "/System",
+    "/usr/lib",
+    "/usr/share",
+    "/bin",
+    "/Library/Fonts",
+];
+
+/// Single system paths a worker reads. The interpreter aborts at start-up
+/// unless it may open `/` itself (a listing of the top-level folder names);
+/// `/bin/sh` reads `/private/var/select/sh` to choose its shell.
+const SYSTEM_FILES: [&str; 5] = [
+    "/",
+    "/dev/null",
+    "/dev/random",
+    "/dev/urandom",
+    "/private/var/select/sh",
+];
+
+/// The top-level links to `/private`, followed on the way to a temporary
+/// folder (`/var/folders/..`) or a file under `/tmp`.
+const SYSTEM_LINKS: [&str; 3] = ["/var", "/tmp", "/etc"];
+
+/// True when reading everything under `path` would open far more than one
+/// worker's own files: `/`, `/usr`, the home folder or any folder above it,
+/// or the temporary folder (which holds other work areas) or any above it.
+fn too_wide(path: &Path) -> bool {
+    let above = |other: Option<PathBuf>| {
+        other
+            .and_then(|other| fs::canonicalize(other).ok())
+            .is_some_and(|other| other.starts_with(path))
+    };
+    path.parent().is_none()
+        || path == Path::new("/usr")
+        || above(std::env::var_os("HOME").map(PathBuf::from))
+        || above(Some(std::env::temp_dir()))
+}
+
+/// The install a program belongs to: the folder above its `bin` folder (a
+/// virtual environment or a Python install), or else its own folder. `None`
+/// when that is too wide, as for `/bin/sh`, which the system folders cover.
+fn install_of(program: &Path) -> Option<PathBuf> {
+    let folder = program.parent()?;
+    let install = if folder.file_name().is_some_and(|name| name == "bin") {
+        folder.parent()?
+    } else {
+        folder
+    };
+    (!too_wide(install)).then(|| install.to_path_buf())
+}
+
+impl Reads {
+    /// Works out what a sandboxed worker may read from its declaration.
+    fn of(config: &Config, base: &Path, what: &'static str) -> Result<Self, Error> {
+        let bad = |reason: String| Error::invalid(what, reason);
+        let real = |path: &Path| {
+            fs::canonicalize(path)
+                .map_err(|error| bad(format!("{} cannot be found: {error}", path.display())))
+        };
+        let mut reads = Self::default();
+        let (program, arguments) = config
+            .command
+            .split_first()
+            .ok_or_else(|| bad("its declaration needs a command".to_owned()))?;
+        let program = Path::new(program);
+        if !program.is_absolute() {
+            return Err(bad(
+                "a sandboxed worker's program must be named by its full path".to_owned(),
+            ));
+        }
+        // The program as named (a virtual environment holds its settings and
+        // libraries) and the program it links to (the interpreter's own install).
+        let named = program
+            .parent()
+            .map(real)
+            .transpose()?
+            .zip(program.file_name())
+            .map(|(folder, name)| folder.join(name));
+        for path in named.into_iter().chain([real(program)?]) {
+            if let Some(install) = install_of(&path) {
+                if !reads.installs.contains(&install) {
+                    reads.installs.push(install);
+                }
+            }
+        }
+        // Files the command names (its script) and the files that pin the
+        // worker, with a listing of their folders so imports can be found.
+        let named_files = arguments
+            .iter()
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute() && path.is_file());
+        let pinned = config.pin.iter().map(|pin| base.join(pin));
+        for file in named_files.chain(pinned) {
+            let file = real(&file)?;
+            if let Some(folder) = file.parent() {
+                reads.files.push(folder.to_path_buf());
+            }
+            reads.files.push(file);
+        }
+        for path in &config.read {
+            let path = real(&base.join(path))?;
+            if too_wide(&path) {
+                return Err(bad(format!(
+                    "it declares that it reads {}, which would open far more than its own files",
+                    path.display()
+                )));
+            }
+            reads.folders.push(path);
+        }
+        reads.files.sort();
+        reads.files.dedup();
+        Ok(reads)
+    }
+
+    /// The sandbox profile: deny everything, then allow what is listed.
+    fn profile(&self, work: &Path, what: &'static str) -> Result<String, Error> {
+        let quote = |path: &Path| -> Result<String, Error> {
+            match path.to_str() {
+                Some(text) if !text.contains(['"', '\\']) => Ok(format!("\"{text}\"")),
+                _ => Err(Error::invalid(
+                    what,
+                    format!(
+                        "the path {} cannot be written in a sandbox profile",
+                        path.display()
+                    ),
+                )),
+            }
+        };
+        let rule = |kind: &str, paths: &[&Path]| -> Result<String, Error> {
+            let mut text = String::new();
+            for path in paths {
+                text.push_str(&format!(" ({kind} {})", quote(path)?));
+            }
+            Ok(text)
+        };
+        let system: Vec<&Path> = SYSTEM_FOLDERS.iter().map(Path::new).collect();
+        let installs: Vec<&Path> = self.installs.iter().map(PathBuf::as_path).collect();
+        let folders: Vec<&Path> = self.folders.iter().map(PathBuf::as_path).collect();
+        let mut files: Vec<&Path> = SYSTEM_FILES.iter().map(Path::new).collect();
+        files.extend(self.files.iter().map(PathBuf::as_path));
+        let mut readable: Vec<&Path> = system.clone();
+        readable.extend(&installs);
+        readable.extend(&folders);
+        let mut runnable: Vec<&Path> = vec![Path::new("/bin")];
+        runnable.extend(&installs);
+        // Every folder above a readable path may be looked at (not listed),
+        // because the interpreter checks each step of a path it opens.
+        let mut above: Vec<&Path> = SYSTEM_LINKS.iter().map(Path::new).collect();
+        for path in readable.iter().chain(&files).chain([&work]) {
+            above.extend(path.ancestors().skip(1));
+        }
+        above.sort();
+        above.dedup();
+        Ok(format!(
+            "(version 1)(deny default)\
+             (allow process-fork)\
+             (allow process-exec{exec})\
+             (allow file-read*{read}{work_rule}{files})\
+             (allow file-map-executable{read})\
+             (allow file-read-metadata{above})\
+             (allow file-write*{work_rule})\
+             (allow file-write-data (literal \"/dev/null\"))\
+             (allow sysctl-read)",
+            exec = rule("subpath", &runnable)?,
+            read = rule("subpath", &readable)?,
+            work_rule = rule("subpath", &[work])?,
+            files = rule("literal", &files)?,
+            above = rule("literal", &above)?,
+        ))
+    }
 }
 
 impl ProcessWorker {
@@ -80,6 +274,11 @@ impl ProcessWorker {
             ));
         }
         let base = path.parent().unwrap_or(Path::new("."));
+        let reads = if config.sandbox == Sandbox::Macos {
+            Reads::of(&config, base, what)?
+        } else {
+            Reads::default()
+        };
         let mut pins = String::new();
         for pin in &config.pin {
             let bytes = fs::read(base.join(pin)).map_err(|error| {
@@ -109,6 +308,7 @@ impl ProcessWorker {
             },
             command: config.command,
             sandbox: config.sandbox,
+            reads,
             timeout: Duration::from_secs(config.timeout_seconds),
         })
     }
@@ -119,14 +319,7 @@ impl ProcessWorker {
             .ok_or_else(|| self.bad("the work area path is not UTF-8"))?;
         let mut parts: Vec<String> = Vec::new();
         if self.sandbox == Sandbox::Macos {
-            if work_text.contains(['"', '\\']) {
-                return Err(self.bad("the work area path cannot be written in a sandbox profile"));
-            }
-            let profile = format!(
-                "(version 1)(allow default)(deny network*)(deny file-write*)\
-                 (allow file-write* (subpath \"{work_text}\"))\
-                 (allow file-write-data (literal \"/dev/null\") (literal \"/dev/dtracehelper\"))"
-            );
+            let profile = self.reads.profile(work, self.what)?;
             parts.extend(["/usr/bin/sandbox-exec".to_owned(), "-p".to_owned(), profile]);
         }
         parts.extend(self.command.iter().cloned());

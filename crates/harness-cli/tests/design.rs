@@ -273,7 +273,18 @@ fn the_macos_sandbox_keeps_a_worker_inside_its_work_area() {
          cp '{}' \"$1/out/plate.step\"\n",
         fixture().display()
     );
-    let worker = lsh.worker("macos", &body);
+    // The worker reads the fixture from a folder it declares; nothing else
+    // outside its work area can be read.
+    let script = lsh.write("worker.sh", &body);
+    let worker = lsh.write(
+        "worker.json",
+        &json!({
+            "name": "shell-stand-in", "version": "1", "command": ["/bin/sh", script],
+            "pin": ["worker.sh"], "read": [fixture().parent().unwrap()],
+            "sandbox": "macos", "timeout_seconds": 20
+        })
+        .to_string(),
+    );
     let spec = lsh.spec();
     let (code, submitted) = lsh.run(
         Some(&worker),
@@ -288,6 +299,94 @@ fn the_macos_sandbox_keeps_a_worker_inside_its_work_area() {
     assert!(!submitted["findings"]
         .to_string()
         .contains("without a sandbox"));
+}
+
+/// A worker that reads the hub's own tenant log, or a file in another
+/// temporary folder, could copy it into an output the hub stores.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_macos_sandbox_keeps_a_worker_from_reading_outside_its_work_area() {
+    let lsh = Lsh::new();
+    let (code, _) = lsh.run(None, &["product", "create", "p", "P"]);
+    assert_eq!(code, 0);
+    let log = lsh.path("data/lightspeed/events.jsonl");
+    assert!(Path::new(&log).exists());
+    let elsewhere = tempfile::tempdir().unwrap();
+    let secret = elsewhere.path().join("secret.txt");
+    std::fs::write(&secret, "secret").unwrap();
+    lsh.write("src/main.py", "x\n");
+    std::fs::copy(fixture(), lsh.path("src/plate.step")).unwrap();
+    let body = format!(
+        "cat '{log}' >/dev/null 2>&1 && {{ echo 'READ THE HUB LOG' >&2; exit 7; }}\n\
+         cat '{}' >/dev/null 2>&1 && {{ echo 'READ ANOTHER FOLDER' >&2; exit 8; }}\n\
+         ls '{}' >/dev/null 2>&1 && {{ echo 'LISTED THE HUB ROOT' >&2; exit 9; }}\n\
+         cp \"$1/source/plate.step\" \"$1/out/plate.step\"\n",
+        secret.display(),
+        lsh.path("data"),
+    );
+    let worker = lsh.worker("macos", &body);
+    let spec = lsh.spec();
+    let (code, submitted) = lsh.run(
+        Some(&worker),
+        &["design", "submit", &spec, "--source", &lsh.path("src")],
+    );
+    assert_eq!(code, 0, "{submitted:#}");
+
+    // A declaration cannot open the whole disk, the temporary folder or the
+    // home folder to its worker, nor leave its program to be found on a path.
+    let script = lsh.path("worker.sh");
+    let home = std::env::var("HOME").unwrap();
+    for bad in [
+        json!({ "command": ["/bin/sh", script], "read": ["/"] }),
+        json!({ "command": ["/bin/sh", script], "read": [std::env::temp_dir()] }),
+        json!({ "command": ["/bin/sh", script], "read": [home] }),
+        json!({ "command": ["sh", script] }),
+    ] {
+        let mut declaration =
+            json!({ "name": "x", "version": "1", "sandbox": "macos", "timeout_seconds": 5 });
+        for (key, value) in bad.as_object().unwrap() {
+            declaration[key] = value.clone();
+        }
+        let declaration = lsh.write("bad.json", &declaration.to_string());
+        let (code, refused) = lsh.run(
+            Some(&declaration),
+            &["design", "submit", &spec, "--source", &lsh.path("src")],
+        );
+        assert_eq!(code, 1, "{bad}: {refused:#}");
+    }
+}
+
+/// The worker has no network, not even to this machine.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_macos_sandbox_gives_a_worker_no_network() {
+    let lsh = Lsh::new();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    lsh.write("src/main.py", "x\n");
+    std::fs::copy(fixture(), lsh.path("src/plate.step")).unwrap();
+    let script = lsh.write(
+        "net.sh",
+        &format!(
+            "if (echo hello > /dev/tcp/127.0.0.1/{port}) 2>/dev/null; then echo 'CONNECTED' >&2; exit 7; fi\n\
+             cp \"$1/source/plate.step\" \"$1/out/plate.step\"\n"
+        ),
+    );
+    let worker = lsh.write(
+        "net.json",
+        &json!({ "name": "net", "version": "1", "command": ["/bin/bash", script], "sandbox": "macos", "timeout_seconds": 20 }).to_string(),
+    );
+    let spec = lsh.spec();
+    let (code, submitted) = lsh.run(
+        Some(&worker),
+        &["design", "submit", &spec, "--source", &lsh.path("src")],
+    );
+    assert_eq!(code, 0, "{submitted:#}");
+    assert!(
+        listener.accept().is_err(),
+        "the worker reached a local port"
+    );
 }
 
 #[test]
