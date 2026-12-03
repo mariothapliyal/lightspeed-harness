@@ -843,6 +843,16 @@ impl ProductState {
             .get(revision)
             .ok_or_else(|| Error::not_found("product revision", revision))?;
         let lines = planned_lines(self, revision, 1)?;
+        if lines.len() > crate::lots::MAX_ASSEMBLY_STEPS {
+            return Err(Error::invalid(
+                "procedure",
+                format!(
+                    "the product revision has {} lines, more than the {} a procedure of one step per line holds; propose an order that groups them with build.plan_assembly and have a named person confirm it",
+                    lines.len(),
+                    crate::lots::MAX_ASSEMBLY_STEPS
+                ),
+            ));
+        }
         let mut steps = vec![ProcedureStep {
             id: StepId::parse("start-build")?,
             title: "Start the build".to_owned(),

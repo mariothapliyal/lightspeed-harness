@@ -730,3 +730,94 @@ fn a_substitution_is_refused_once_items_arrived_and_a_mistaken_one_is_withdrawn(
     let reopened = self::hub(dir.path());
     assert_eq!(reopened.verify(&actor("mario").tenant).unwrap(), live);
 }
+
+#[test]
+fn a_drafted_procedure_never_has_more_steps_than_the_run_ledger_takes() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let f = fixture(&hub);
+    let step =
+        |title: &str, items: Value| json!({ "title": title, "tool": "by hand", "items": items });
+    let plan = |steps: Vec<Value>| {
+        units(
+            &hub,
+            "agent-1",
+            UnitCommand::PlanAssembly {
+                revision: f.stand.clone(),
+                steps: serde_json::from_value(json!(steps)).unwrap(),
+            },
+        )
+    };
+    let mut steps = vec![
+        step("Fit the bracket", json!([f.bracket])),
+        step("Drive the screws", json!([f.screw])),
+    ];
+    steps.extend((3..=63).map(|n| step(&format!("Check {n}"), json!([]))));
+    // A start and a finish step are added, so 62 is the most a plan may hold.
+    refused(&plan(steps.clone()), "give 1 to 62 steps");
+    steps.pop();
+    ok(plan(steps));
+    ok(units(
+        &hub,
+        "mario",
+        UnitCommand::ConfirmAssembly {
+            revision: f.stand.clone(),
+        },
+    ));
+    let drafted = ok(build(
+        &hub,
+        "agent-1",
+        BuildCommand::DraftProcedure {
+            revision: f.stand.clone(),
+        },
+    ));
+    let content: harness_core::ledger::ProcedureContent =
+        serde_json::from_value(drafted.metadata["procedure"].clone()).unwrap();
+    assert_eq!(content.steps.len(), 64);
+    ok(hub.execute(
+        &actor("mario"),
+        Command::Ledger(harness_core::LedgerCommand::RegisterProcedure { content }),
+    ));
+
+    // With no confirmed order, a revision of 63 lines cannot be drafted one step per line.
+    let mut lines = Vec::new();
+    for n in 1..=63 {
+        let item = format!("part-{n:03}");
+        ok(product(
+            &hub,
+            "mario",
+            ProductCommand::Sourcing(SourcingCommand::AddCatalogueItem {
+                item: CatalogueId::parse(&item).unwrap(),
+                content: serde_json::from_value(
+                    json!({ "name": item, "class": "hardware", "attributes": {} }),
+                )
+                .unwrap(),
+            }),
+        ));
+        lines.push(json!({ "designator": format!("F{n}"), "item": { "catalogue": item }, "quantity": { "value": 1, "unit": "each" }, "route": "buy" }));
+    }
+    let wide = Digest::parse(
+        ok(product(
+            &hub,
+            "mario",
+            ProductCommand::Revise {
+                change: None,
+                product: ProductId::parse("stand").unwrap(),
+                parent: Some(f.stand.clone()),
+                lines: serde_json::from_value(json!(lines)).unwrap(),
+            },
+        ))
+        .metadata["product_revision"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    refused(
+        &build(
+            &hub,
+            "agent-1",
+            BuildCommand::DraftProcedure { revision: wide },
+        ),
+        "build.plan_assembly",
+    );
+}
