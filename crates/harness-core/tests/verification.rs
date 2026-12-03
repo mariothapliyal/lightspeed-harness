@@ -478,7 +478,11 @@ fn a_different_answer_to_an_assumption_marks_what_rested_on_it_as_stale() {
     // Answered differently: everything that rested on it is stale.
     let differed = ok(answer("priya", &wall, Some("Concrete block.")));
     assert_eq!(differed.metadata["confirmed"], false);
-    assert_eq!(differed.metadata["stale_product_revisions"], json!([first]));
+    assert_eq!(
+        differed.metadata["stale_product_revisions"],
+        json!([first, second])
+    );
+    assert!(differed.summary.contains("2 product revision(s)"));
     refused(&answer("mario", &wall, None), "already answered");
     for revision in [&first, &second] {
         let stale = matrix(&hub, revision);

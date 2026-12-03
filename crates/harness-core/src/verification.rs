@@ -1341,19 +1341,33 @@ impl ProductState {
                     .require_approver(env.actor, "answer an assumption")?;
                 let record = state.assumption(&assumption)?;
                 let confirmed = answer.is_none();
+                // Every revision recorded so far that rests on it, itself or
+                // through a revision it replaced, oldest first.
+                let stale: Vec<&Digest> = self
+                    .products
+                    .get(&record.content.product)
+                    .map(|product| product.revisions.as_slice())
+                    .unwrap_or_default()
+                    .iter()
+                    .filter(|revision| {
+                        self.lineage(revision)
+                            .iter()
+                            .any(|digest| record.rests.contains(digest))
+                    })
+                    .collect();
                 let mut result = ToolResult::success(if confirmed {
                     format!("Confirmed assumption {assumption}. It is now a fact.")
                 } else {
                     format!(
                         "Assumption {assumption} was answered differently. {} product revision(s) that rest on it are now stale.",
-                        record.rests.len()
+                        stale.len()
                     )
                 })
                 .meta("assumption", assumption.as_str())
                 .meta("confirmed", confirmed);
                 if !confirmed {
                     result = result
-                        .meta("stale_product_revisions", json!(record.rests))
+                        .meta("stale_product_revisions", json!(stale))
                         .next(
                             "Revise the product for the real answer, then verify the new revision.",
                         );
