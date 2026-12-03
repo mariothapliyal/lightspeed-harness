@@ -10,7 +10,7 @@ use std::path::Path;
 
 use harness_core::exchange::{parse, Format};
 use harness_core::hub::Clock;
-use harness_core::product::{Item, ProductCommand};
+use harness_core::product::ProductCommand;
 use harness_core::sourcing::SourcingCommand;
 use harness_core::{
     ActorId, CatalogueId, Command, Context, Digest, Hub, PartId, ProductId, Role, TenantId,
@@ -471,7 +471,6 @@ fn rows_that_cannot_be_trusted_are_refused_one_by_one() {
     assert!(!import(&hub, &me, "missing", Format::Csv, "Name,Qty\nNut,1\n").ok);
     assert_eq!(hub.state(&me.tenant).unwrap(), after);
     assert_eq!(hub.verify(&me.tenant).unwrap(), after);
-    let _ = Item::External(unknown);
 }
 
 /// A catalogue item whose id holds `_`, made to a standard, with units the
