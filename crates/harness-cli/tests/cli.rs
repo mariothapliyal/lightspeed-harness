@@ -990,3 +990,42 @@ fn a_design_class_is_raised_on_a_suite_run_and_drops_when_versions_change_from_t
     assert!(class["reason"].as_str().unwrap().contains("differ"));
     lsh.ok(&["verify"]);
 }
+
+#[test]
+fn a_product_requirement_that_fails_its_check_exits_3() {
+    let lsh = Lsh::new();
+    let write = |name: &str, value: Value| {
+        let path = lsh.root.path().join(name);
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        path.to_str().unwrap().to_owned()
+    };
+    let policy = write(
+        "policy.json",
+        serde_json::json!({ "offer_validity_days": 30, "gst_basis_points": 1500, "approvers": ["mario"] }),
+    );
+    lsh.ok(&["offer", "policy", &policy]);
+    lsh.ok(&["product", "create", "stand", "Stand"]);
+    let list = lsh.root.path().join("bom.csv");
+    std::fs::write(&list, "Name,Qty\nM5 screw,4\nM5 nut,4\n").unwrap();
+    let revision = lsh.ok(&["product", "import", "stand", list.to_str().unwrap()])["metadata"]
+        ["product_revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let requirement = write(
+        "requirement.json",
+        serde_json::json!({
+            "product": "stand", "statement": "One item only.", "source": "Brief",
+            "method": "analysis", "check": { "check": "distinct_items_at_most", "count": 1 }
+        }),
+    );
+    let id = lsh.ok(&["requirement", "add", &requirement])["metadata"]["requirement"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    lsh.ok(&["requirement", "confirm", &id]);
+    let (code, checked) = lsh.run(&["requirement", "check", &revision]);
+    assert_eq!(code, 3, "{checked:#}");
+    assert_eq!(checked["ok"], true);
+    assert_eq!(checked["metadata"]["passed"], false);
+}
