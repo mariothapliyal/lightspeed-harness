@@ -619,7 +619,12 @@ impl ProductState {
         }
     }
 
-    fn check_line(&self, line: &Line, product: &ProductId, tenant: &TenantState) -> Result<()> {
+    pub(crate) fn check_line(
+        &self,
+        line: &Line,
+        product: &ProductId,
+        tenant: &TenantState,
+    ) -> Result<()> {
         let at = &line.designator;
         if line.quantity.value.micro() == 0 {
             return Err(Error::invalid(

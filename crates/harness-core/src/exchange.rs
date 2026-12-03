@@ -20,7 +20,7 @@ use crate::result::ToolResult;
 use crate::sourcing::{
     dollars, two_decimal, AttrValue, CatalogueItem, Env, Gst, SourcingEvent, BASE_CURRENCY,
 };
-use crate::state::TenantState;
+use crate::state::{TenantState, MAX_FIELD_LEN};
 
 /// Unit suffixes a `bom.toml` spec key may end in, such as `bore_mm`.
 const SPEC_UNITS: [&str; 16] = [
@@ -99,6 +99,9 @@ pub fn parse_quantity(text: &str, unit: Option<&str>) -> std::result::Result<Qua
         _ => return Err(refuse()),
     };
     let micro = value.micro().checked_mul(scale).ok_or_else(refuse)?;
+    if micro == 0 {
+        return Err(format!("quantity {text:?} is zero"));
+    }
     let value = Decimal::parse(&micro_text(u128::from(micro))).map_err(|_| refuse())?;
     if unit == Unit::Each && value.whole().is_none() {
         return Err(format!("quantity {text:?} counts a fraction of an item"));
@@ -639,7 +642,17 @@ impl ProductState {
                             continue;
                         }
                         (None, None) => {
-                            adding.insert(id.clone(), content);
+                            let added = SourcingEvent::CatalogueItemAdded {
+                                item: id.clone(),
+                                content,
+                            };
+                            if let Err(error) = self.sourcing.check(&added, self, tenant) {
+                                refuse(error.to_string());
+                                continue;
+                            }
+                            if let SourcingEvent::CatalogueItemAdded { item, content } = added {
+                                adding.insert(item, content);
+                            }
                         }
                     }
                     Item::Catalogue(id)
@@ -692,19 +705,49 @@ impl ProductState {
                     }
                 },
             };
-            for link in &row.links {
-                links.push(json!({ "at": row.at, "item": item.reference(), "url": link }));
-            }
-            used.insert(designator.clone());
-            imported.push(json!({ "at": row.at, "designator": designator, "item": item, "quantity": quantity }));
-            lines.push(Line {
+            let line = Line {
                 designator,
                 item,
                 quantity,
                 route,
                 note: row.note.clone().filter(|note| !note.trim().is_empty()),
                 placements: Vec::new(),
-            });
+            };
+            // The checks the revision gets as a whole, row by row, so one bad
+            // row is refused alone. A new catalogue item is not stored yet,
+            // so its line is not looked up.
+            let checked = if lines.len() >= MAX_LINES {
+                Err(Error::invalid(
+                    "product revision",
+                    format!("would have more than {MAX_LINES} lines; split it into sub-assemblies"),
+                ))
+            } else if line
+                .note
+                .as_deref()
+                .is_some_and(|note| note.len() > MAX_FIELD_LEN)
+            {
+                Err(Error::invalid(
+                    "line note",
+                    format!("exceeds maximum length of {MAX_FIELD_LEN} bytes"),
+                ))
+            } else if matches!(line.item, Item::Catalogue(_)) {
+                Ok(())
+            } else {
+                self.check_line(&line, &product, tenant)
+            };
+            if let Err(error) = checked {
+                refuse(error.to_string());
+                if let Item::Catalogue(id) = &line.item {
+                    adding.remove(id);
+                }
+                continue;
+            }
+            for link in &row.links {
+                links.push(json!({ "at": row.at, "item": line.item.reference(), "url": link }));
+            }
+            used.insert(line.designator.clone());
+            imported.push(json!({ "at": row.at, "designator": line.designator, "item": line.item, "quantity": line.quantity }));
+            lines.push(line);
         }
         if imported.is_empty() {
             let first = refused.first().map_or_else(

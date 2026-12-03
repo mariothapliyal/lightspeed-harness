@@ -635,3 +635,64 @@ fn every_markdown_table_with_the_same_columns_is_read_and_the_rest_is_reported()
         "{not_imported:?}"
     );
 }
+
+fn refused_reasons(result: &ToolResult) -> Vec<String> {
+    result.metadata["refused"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["reason"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn a_row_the_revision_would_refuse_is_refused_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let me = ctx("lightspeed", "mario");
+    create(&hub, &me, "blower");
+    let blower = revision_of(&ok(import(
+        &hub,
+        &me,
+        "blower",
+        Format::Csv,
+        "Name,Qty\nM5 screw,4\n",
+    )));
+    create(&hub, &me, "frame");
+    let long = "x".repeat(300);
+    let csv = format!(
+        "Kind,Reference,Name,Quantity,Unit,Route,Note\n\
+         ,,Washer,2,,,\n\
+         ,,Spare,0,,,\n\
+         ,,Gasket,1,,,{long}\n\
+         product_revision,{blower},Blower,500,mm,make,\n\
+         ,,{long},1,,,\n"
+    );
+    let result = ok(import(&hub, &me, "frame", Format::Csv, &csv));
+    assert_eq!(result.metadata["imported"].as_array().unwrap().len(), 1);
+    assert_eq!(result.metadata["catalogue_items_added"], json!(["washer"]));
+    let reasons = refused_reasons(&result);
+    assert_eq!(reasons.len(), 4, "{reasons:?}");
+    for (reason, needle) in reasons.iter().zip([
+        "is zero",
+        "maximum length",
+        "counted with unit each",
+        "maximum length",
+    ]) {
+        assert!(
+            reason.contains(needle),
+            "{reason:?} does not mention {needle:?}"
+        );
+    }
+
+    // A product cannot contain itself.
+    let own =
+        format!("Kind,Reference,Name,Quantity\n,,Nut,1\nproduct_revision,{blower},Blower,1\n");
+    let result = ok(import(&hub, &me, "blower", Format::Csv, &own));
+    assert_eq!(result.metadata["imported"].as_array().unwrap().len(), 1);
+    assert!(
+        refused_reasons(&result)[0].contains("contain itself"),
+        "{result:#?}"
+    );
+    hub.verify(&me.tenant).unwrap();
+}
