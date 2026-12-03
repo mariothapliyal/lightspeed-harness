@@ -331,6 +331,45 @@ fn a_stored_fieldcraft_report_decides_structural_requirements_as_simulated() {
 }
 
 #[test]
+fn a_newer_structural_record_makes_an_earlier_check_stale() {
+    let root = tempfile::tempdir().unwrap();
+    let hub = open(root.path());
+    let fix = fixture(&hub);
+    let stiff = require(
+        &hub,
+        json!({ "check": "deflection_at_most", "feature": "side wall", "mm": "0.5" }),
+    );
+    let row_of = |hub: &Hub| {
+        ok(verify(
+            hub,
+            "agent-1",
+            VerificationCommand::Matrix {
+                revision: fix.first.clone(),
+            },
+        ))
+        .metadata["requirements"][0]
+            .clone()
+    };
+    // Checked with no record, then a record arrives: the uncertain result is stale.
+    assert_eq!(checked(&hub, &fix.first, &stiff)["state"], "uncertain");
+    ok(record(&hub, &fix.first, &report(&fix.bracket, -0.41, None)));
+    assert_eq!(row_of(&hub)["state"], "stale");
+    assert_eq!(
+        checked(&hub, &fix.first, &stiff)["state"],
+        "verified_by_analysis"
+    );
+    // A newer report over the limit: the pass no longer stands until checked again.
+    ok(record(&hub, &fix.first, &report(&fix.bracket, -0.7, None)));
+    let row = row_of(&hub);
+    assert_eq!(row["state"], "stale", "{row:#}");
+    assert!(row["reason"]
+        .as_str()
+        .unwrap()
+        .contains("run verification.check again"));
+    assert_eq!(checked(&hub, &fix.first, &stiff)["state"], "failed");
+}
+
+#[test]
 fn a_report_the_hub_cannot_trust_is_refused_and_writes_nothing() {
     let root = tempfile::tempdir().unwrap();
     let hub = open(root.path());

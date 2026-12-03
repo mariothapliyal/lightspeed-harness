@@ -229,6 +229,12 @@ pub struct Bound {
     pub offers: Vec<Digest>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub quotes: Vec<Digest>,
+    /// The stored report of the structural record a structural check read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structural_report: Option<Digest>,
+    /// The stored facts of the assembly check an assembly check read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assembly_facts: Option<Digest>,
 }
 
 /// One result for one requirement on one exact product revision.
@@ -892,7 +898,9 @@ impl ProductState {
                 };
                 self.products
                     .get(&record.content.product)
-                    .and_then(|product| product.revisions.iter().position(|known| known == revision))
+                    .and_then(|product| {
+                        product.revisions.iter().position(|known| known == revision)
+                    })
                     .is_some_and(|position| position < then)
             })
             .collect()
@@ -925,6 +933,7 @@ impl ProductState {
                     .and_then(|text| Digest::parse(text).ok()),
                 offers: digests("offers"),
                 quotes: digests("quotes"),
+                ..Bound::default()
             };
             Ok((result.metadata["builds"][0].clone(), bound))
         };
@@ -1034,7 +1043,10 @@ impl ProductState {
                 (
                     outcome,
                     format!("{finding} (assembly facts {})", record.content.facts),
-                    Bound::default(),
+                    Bound {
+                        assembly_facts: Some(record.content.facts.clone()),
+                        ..Bound::default()
+                    },
                 )
             }
             Check::DeflectionAtMost { feature, .. }
@@ -1047,6 +1059,10 @@ impl ProductState {
                     ));
                 };
                 let content = &record.content;
+                let bound = Bound {
+                    structural_report: Some(content.report.clone()),
+                    ..Bound::default()
+                };
                 let label = format!(
                     "{} {} result for \"{feature}\" on part revision {}, simulated and not yet qualified against a measured cut (report {})",
                     content.engine.name, content.engine.version, content.part_revision, content.report
@@ -1058,7 +1074,7 @@ impl ProductState {
                             "{label}: the mesh did not converge ({}), so it cannot decide.",
                             content.failure.as_deref().unwrap_or("no reason given")
                         ),
-                        Bound::default(),
+                        bound,
                     ));
                 }
                 let measured = &content.measurements;
@@ -1082,7 +1098,7 @@ impl ProductState {
                     },
                     _ => (Outcome::Uncertain, label),
                 };
-                (outcome, finding, Bound::default())
+                (outcome, finding, bound)
             }
             Check::DistinctItemsAtMost { count } => {
                 let items: BTreeSet<_> = self
@@ -1102,8 +1118,44 @@ impl ProductState {
         })
     }
 
-    /// Whether what a hub result was computed from is still current.
-    fn bound_is_current(&self, bound: &Bound, env: &Env<'_>) -> Result<bool> {
+    /// Whether what a hub result was computed from is still current: for a
+    /// structural or assembly check, the latest record it reads is the one it read.
+    fn bound_is_current(
+        &self,
+        check: Option<&Check>,
+        revision: &Digest,
+        bound: &Bound,
+        env: &Env<'_>,
+    ) -> Result<bool> {
+        match check {
+            Some(
+                Check::DeflectionAtMost { feature, .. }
+                | Check::FirstFrequencyAtLeast { feature, .. },
+            ) => {
+                let latest = self
+                    .verification
+                    .latest_structural(revision, feature)
+                    .map(|record| &record.content.report);
+                if latest != bound.structural_report.as_ref() {
+                    return Ok(false);
+                }
+            }
+            Some(Check::NoInterference | Check::InterfacesMatch | Check::MassAtMost { .. }) => {
+                let latest = self
+                    .assembly
+                    .latest(revision)
+                    .map(|record| &record.content.facts);
+                if latest != bound.assembly_facts.as_ref() {
+                    return Ok(false);
+                }
+            }
+            Some(
+                Check::CostAtMost { .. }
+                | Check::LeadTimeAtMost { .. }
+                | Check::DistinctItemsAtMost { .. },
+            )
+            | None => {}
+        }
         if let Some(policy) = &bound.sourcing_policy {
             let current = self
                 .sourcing
@@ -1366,11 +1418,9 @@ impl ProductState {
                 .meta("assumption", assumption.as_str())
                 .meta("confirmed", confirmed);
                 if !confirmed {
-                    result = result
-                        .meta("stale_product_revisions", json!(stale))
-                        .next(
-                            "Revise the product for the real answer, then verify the new revision.",
-                        );
+                    result = result.meta("stale_product_revisions", json!(stale)).next(
+                        "Revise the product for the real answer, then verify the new revision.",
+                    );
                 }
                 Ok((
                     vec![event(VerificationEvent::AssumptionAnswered {
@@ -1581,8 +1631,15 @@ impl ProductState {
                         "the result rests on an assumption that was answered differently"
                             .to_owned(),
                     )
-                } else if result.by_hub && !self.bound_is_current(&result.bound, env)? {
-                    ("stale", "the offers, quotes or sourcing policy the check used have changed or expired; run verification.check again".to_owned())
+                } else if result.by_hub
+                    && !self.bound_is_current(
+                        record.content.check.as_ref(),
+                        revision,
+                        &result.bound,
+                        env,
+                    )?
+                {
+                    ("stale", "the offers, quotes, sourcing policy, structural record or assembly check the check used have changed or expired; run verification.check again".to_owned())
                 } else {
                     let status = match (result.outcome, result.truth) {
                         (Outcome::Failed, _) => "failed",

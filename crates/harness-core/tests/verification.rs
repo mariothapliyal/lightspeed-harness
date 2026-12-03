@@ -763,7 +763,10 @@ fn a_rejected_assumption_stops_at_the_first_revision_recorded_after_the_answer()
     let fresh = matrix(&hub, &third);
     assert_eq!(fresh.metadata["rejected_assumptions"], json!([]));
     ok(run_checks(&hub, &third));
-    assert_eq!(state_of(&matrix(&hub, &third), &cost), "verified_by_analysis");
+    assert_eq!(
+        state_of(&matrix(&hub, &third), &cost),
+        "verified_by_analysis"
+    );
     for revision in [&first, &second] {
         let stale = matrix(&hub, revision);
         assert_eq!(stale.metadata["rejected_assumptions"], json!([wall]));

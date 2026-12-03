@@ -636,7 +636,14 @@ fn a_substitution_is_refused_once_items_arrived_and_a_mistaken_one_is_withdrawn(
     assert_eq!(differences("b1"), 0);
 
     // Once some items have arrived, the line's item is fixed.
-    ok(receive(&hub, "mario", &f.screw, "2", "lot-a", stock("Bin 3")));
+    ok(receive(
+        &hub,
+        "mario",
+        &f.screw,
+        "2",
+        "lot-a",
+        stock("Bin 3"),
+    ));
     refused(&substitute("b1", &longer), "already has deliveries");
     // A direct "received" may not cover a partial delivery.
     refused(
@@ -712,7 +719,11 @@ fn a_substitution_is_refused_once_items_arrived_and_a_mistaken_one_is_withdrawn(
             quantity: amount("4"),
         },
     ));
-    let traced = ok(units(&hub, "agent-1", UnitCommand::WhereLot { lot: lot("lot-b") }));
+    let traced = ok(units(
+        &hub,
+        "agent-1",
+        UnitCommand::WhereLot { lot: lot("lot-b") },
+    ));
     assert_eq!(traced.metadata["uses"][0]["item"], json!(longer));
 
     let live = hub.state(&actor("mario").tenant).unwrap();
