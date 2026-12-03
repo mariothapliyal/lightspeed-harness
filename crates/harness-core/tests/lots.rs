@@ -856,3 +856,53 @@ fn a_forged_assembly_confirmation_that_names_no_plan_fails_replay() {
     let error = TenantState::replay(&events).unwrap_err().to_string();
     assert!(error.contains("names no plan"), "{error}");
 }
+
+#[test]
+fn a_substitute_file_is_read_intact_before_the_substitution_is_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let f = fixture(&hub);
+    ok(build(
+        &hub,
+        "mario",
+        BuildCommand::Start {
+            build: id("b1"),
+            revision: f.stand.clone(),
+            quantity: 1,
+        },
+    ));
+    let drawing = ok(hub.execute(
+        &actor("agent-1"),
+        Command::AddArtifact {
+            bytes: b"screw drawing".to_vec(),
+            media_type: "application/pdf".into(),
+            name: None,
+        },
+    ))
+    .artifacts[0]
+        .clone();
+    let text = drawing.as_str();
+    std::fs::write(
+        dir.path()
+            .join("lightspeed")
+            .join("artifacts")
+            .join(&text[..2])
+            .join(text),
+        b"changed on disk",
+    )
+    .unwrap();
+    let before = hub.state(&actor("mario").tenant).unwrap();
+    let result = build(
+        &hub,
+        "agent-1",
+        BuildCommand::Substitute {
+            build: id("b1"),
+            line: on(&f.screw),
+            with: Item::External(drawing),
+            reason: "A drawn screw.".into(),
+        },
+    );
+    assert!(!result.ok, "{result:#?}");
+    assert!(result.summary.contains("damaged"), "{}", result.summary);
+    assert_eq!(hub.state(&actor("mario").tenant).unwrap(), before);
+}

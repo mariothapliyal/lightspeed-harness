@@ -245,6 +245,19 @@ pub enum BuildCommand {
     Units(UnitCommand),
 }
 
+impl BuildEvent {
+    /// A stored file the event names, which must be read intact when it is written.
+    pub fn artifact(&self) -> Option<&Digest> {
+        match self {
+            Self::Substituted {
+                item: Item::External(artifact),
+                ..
+            } => Some(artifact),
+            _ => None,
+        }
+    }
+}
+
 impl BuildCommand {
     /// The command kinds a step of assembly work may use.
     pub(crate) const WORK_KINDS: [&'static str; 5] = [

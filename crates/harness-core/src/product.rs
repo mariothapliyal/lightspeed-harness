@@ -333,7 +333,7 @@ impl ProductEvent {
                 })
                 .collect(),
             Self::Sourcing { record } => record.artifact().into_iter().collect(),
-            Self::Build { .. } => Vec::new(),
+            Self::Build { record } => record.artifact().into_iter().collect(),
             Self::Verification { record } => record.artifact().into_iter().collect(),
             Self::Design { .. } => Vec::new(),
             Self::Assembly { record } => record.artifact().into_iter().collect(),
