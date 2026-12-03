@@ -35,6 +35,9 @@ pub struct ImportRow {
     pub id: Option<String>,
     pub name: String,
     pub class: Option<String>,
+    /// A standard the item is made to, from a bom.toml `standard`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standard: Option<String>,
     /// The quantity exactly as written.
     pub quantity: String,
     pub unit: Option<String>,
@@ -127,9 +130,27 @@ fn toml_text(value: &toml::Value) -> Option<String> {
     }
 }
 
-/// A spec key such as `bore_mm = 8` is a number with its unit. Any other
-/// value is kept as the words written.
+/// A spec key such as `bore_mm = 8`, or an inline table such as
+/// `torque = { value = "1.2", unit = "N·m" }`, is a number with its unit.
+/// Any other value is kept as the words written.
 fn spec_attribute(key: &str, value: &toml::Value) -> Option<(String, AttrValue)> {
+    if let toml::Value::Table(table) = value {
+        let (Some(number), Some(toml::Value::String(unit)), 2) = (
+            table.get("value").and_then(toml_text),
+            table.get("unit"),
+            table.len(),
+        ) else {
+            return None;
+        };
+        let value = Decimal::parse(&number).ok()?;
+        return Some((
+            key.to_owned(),
+            AttrValue::Measure {
+                value,
+                unit: unit.clone(),
+            },
+        ));
+    }
     let text = toml_text(value)?;
     let number = matches!(value, toml::Value::Integer(_) | toml::Value::Float(_));
     if let Some((name, unit)) = key.rsplit_once('_') {
@@ -171,6 +192,7 @@ pub fn parse_bom_toml(text: &str) -> Result<ImportDoc> {
             id: text_of("id"),
             name: text_of("name").unwrap_or_default(),
             class: text_of("section"),
+            standard: text_of("standard"),
             quantity: text_of("qty").unwrap_or_default(),
             note: text_of("notes"),
             ..ImportRow::default()
@@ -579,7 +601,7 @@ impl ProductState {
                     let content = CatalogueItem {
                         name: row.name.trim().to_owned(),
                         class: row.class.clone().unwrap_or_else(|| "part".to_owned()),
-                        standard: None,
+                        standard: row.standard.clone(),
                         attributes: row.attributes.clone(),
                     };
                     let existing = self
@@ -936,6 +958,9 @@ impl ProductState {
                 toml_string(&record.content.class)
             ));
             out.push_str(&format!("name = {}\n", toml_string(&record.content.name)));
+            if let Some(standard) = &record.content.standard {
+                out.push_str(&format!("standard = {}\n", toml_string(standard)));
+            }
             if line.quantity.unit == Unit::Each {
                 out.push_str(&format!("qty = {}\n", line.quantity.value));
             } else {
@@ -957,12 +982,19 @@ impl ProductState {
                     .attributes
                     .iter()
                     .map(|(key, value)| match value {
-                        AttrValue::Measure { value, unit } => {
-                            format!(
-                                "{} = {value}",
-                                toml_string(&format!("{key}_{}", unit.to_lowercase()))
-                            )
+                        // A unit the suffixes cover is written as cad-to-bom
+                        // writes it; any other is kept exactly as recorded.
+                        AttrValue::Measure { value, unit }
+                            if SPEC_UNITS.contains(&unit.as_str()) =>
+                        {
+                            format!("{} = {value}", toml_string(&format!("{key}_{unit}")))
                         }
+                        AttrValue::Measure { value, unit } => format!(
+                            "{} = {{ value = {}, unit = {} }}",
+                            toml_string(key),
+                            toml_string(&value.to_string()),
+                            toml_string(unit)
+                        ),
                         AttrValue::Text { text } => {
                             format!("{} = {}", toml_string(key), toml_string(text))
                         }

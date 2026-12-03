@@ -521,6 +521,7 @@ fn an_export_keeps_a_catalogue_id_as_written() {
     for (format, name) in [
         (Format::Csv, "from-csv"),
         (Format::Markdown, "from-markdown"),
+        (Format::BomToml, "from-toml"),
     ] {
         let text = text_of(export(&hub, &me, &original, format, None));
         create(&hub, &me, name);
@@ -537,6 +538,20 @@ fn an_export_keeps_a_catalogue_id_as_written() {
         assert_eq!(back.metadata["catalogue_items_reused"], json!(["m3_screw"]));
         assert_eq!(lines(&hub, &me, &revision_of(&back)), wanted, "{format:?}");
     }
+    // Into a tenant that has none of it, bom.toml carries the standard and
+    // every unit as written.
+    let toml = text_of(export(&hub, &me, &original, Format::BomToml, None));
+    let them = ctx("other", "sam");
+    create(&hub, &them, "copy");
+    let copied = ok(import(&hub, &them, "copy", Format::BomToml, &toml));
+    assert_eq!(
+        copied.metadata["catalogue_items_added"],
+        json!(["m3_screw"])
+    );
+    assert_eq!(copied.metadata["not_imported"], json!([]), "{toml}");
+    let ours = hub.state(&me.tenant).unwrap().products.sourcing.catalogue;
+    let theirs = hub.state(&them.tenant).unwrap().products.sourcing.catalogue;
+    assert_eq!(theirs, ours, "{toml}");
 }
 
 #[test]
