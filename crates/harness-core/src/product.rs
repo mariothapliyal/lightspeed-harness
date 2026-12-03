@@ -110,7 +110,25 @@ impl<'de> Deserialize<'de> for Decimal {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
         let text = match Value::deserialize(deserializer)? {
             Value::String(text) => text,
-            Value::Number(number) => number.to_string(),
+            Value::Number(number) => {
+                let text = number.to_string();
+                // A JSON number with a fraction is read as a double, which
+                // holds only about 15 significant digits exactly.
+                let digits = text
+                    .split(['e', 'E'])
+                    .next()
+                    .unwrap_or_default()
+                    .chars()
+                    .filter(char::is_ascii_digit)
+                    .collect::<String>();
+                let significant = digits.trim_start_matches('0').trim_end_matches('0').len();
+                if number.is_f64() && significant > 15 {
+                    return Err(serde::de::Error::custom(format!(
+                        "{text} has more digits than a JSON number holds exactly; write the value as a string"
+                    )));
+                }
+                text
+            }
             _ => {
                 return Err(serde::de::Error::custom(
                     "a quantity value is a number or a string holding one",
@@ -1283,6 +1301,20 @@ mod tests {
         assert!(serde_json::from_str::<Quantity>(r#"{"value":4}"#).is_err());
         assert!(serde_json::from_str::<Quantity>(r#"{"value":"about 60","unit":"each"}"#).is_err());
         assert!(serde_json::from_str::<Quantity>(r#"{"value":4,"unit":"metres"}"#).is_err());
+    }
+
+    #[test]
+    fn a_json_number_that_a_double_cannot_hold_exactly_is_refused() {
+        let read = |json: &str| serde_json::from_str::<Decimal>(json).map(|d| d.to_string());
+        assert_eq!(read("2.5").unwrap(), "2.5");
+        assert_eq!(read("12345678.123456").unwrap(), "12345678.123456");
+        // 17 significant digits: a double rounds them before they are read.
+        let error = read("12345678901.123456").unwrap_err();
+        assert!(error.to_string().contains("as a string"), "{error}");
+        assert_eq!(
+            read(r#""12345678901.123456""#).unwrap(),
+            "12345678901.123456"
+        );
     }
 
     #[test]
