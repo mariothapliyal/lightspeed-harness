@@ -538,3 +538,29 @@ fn an_export_keeps_a_catalogue_id_as_written() {
         assert_eq!(lines(&hub, &me, &revision_of(&back)), wanted, "{format:?}");
     }
 }
+
+#[test]
+fn a_file_saved_with_a_byte_order_mark_reads_its_first_column() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let me = ctx("lightspeed", "mario");
+    for (format, text, name) in [
+        (
+            Format::Csv,
+            "\u{feff}Designator,Name,Qty\nA7,Washer,2\n",
+            "csv",
+        ),
+        (
+            Format::Markdown,
+            "\u{feff}| Designator | Name | Qty |\n|---|---|---|\n| A7 | Washer | 2 |\n",
+            "markdown",
+        ),
+    ] {
+        create(&hub, &me, name);
+        let result = ok(import(&hub, &me, name, format, text));
+        assert_eq!(
+            result.metadata["imported"][0]["designator"], "A7",
+            "{format:?}"
+        );
+    }
+}

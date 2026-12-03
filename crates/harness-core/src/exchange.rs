@@ -334,7 +334,10 @@ pub fn parse_markdown(text: &str) -> Result<ImportDoc> {
     table_rows(markdown_rows(text))
 }
 
+/// Reads a parts list. A byte-order mark at the start, as spreadsheets
+/// write when saving UTF-8, is not part of the first column's name.
 pub fn parse(format: Format, text: &str) -> Result<ImportDoc> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     match format {
         Format::Csv => parse_csv(text),
         Format::Markdown => parse_markdown(text),
