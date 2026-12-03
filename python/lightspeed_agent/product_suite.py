@@ -455,7 +455,9 @@ class SuiteRunner:
         return str(path)
 
     def _file(self, name: str, value: Any) -> str:
-        path = Path(tempfile.mkstemp(prefix="lsh-", suffix=f"-{name}", dir=self._scratch)[1])
+        descriptor, name_on_disk = tempfile.mkstemp(prefix="lsh-", suffix=f"-{name}", dir=self._scratch)
+        os.close(descriptor)
+        path = Path(name_on_disk)
         path.write_text(json.dumps(value), encoding="utf-8")
         return str(path)
 
