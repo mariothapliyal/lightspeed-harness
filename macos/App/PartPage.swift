@@ -571,8 +571,7 @@ private struct CrossCheckSheet: View {
             }
             .card(padding: 12, fill: Palette.well)
             LabeledField(label: "STL export unit · required") {
-                Segmented(options: [(STLUnit?.none, "—")] + STLUnit.allCases.map { (Optional($0), $0.label.uppercased()) },
-                          selection: $unit)
+                STLUnitPicker(selection: $unit)
             }
             HStack {
                 Spacer()

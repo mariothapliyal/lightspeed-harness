@@ -184,10 +184,7 @@ struct ImportSheet: View {
     private var unitPicker: some View {
         LabeledField(label: "STL export unit · required") {
             VStack(alignment: .leading, spacing: 8) {
-                Segmented(
-                    options: [(STLUnit?.none, "—")] + STLUnit.allCases.map { (Optional($0), $0.label.uppercased()) },
-                    selection: $stlUnit
-                )
+                STLUnitPicker(selection: $stlUnit)
                 Text("STL files carry no unit. Pick the one used when the file was exported; the harness never guesses it.")
                     .font(Typeface.caption).foregroundStyle(Palette.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -275,5 +272,15 @@ struct ImportSheet: View {
         )
         dismiss()
         Task { await store.importPart(draft) }
+    }
+}
+
+/// The unit an STL was exported in. It starts unset: the harness never guesses it.
+struct STLUnitPicker: View {
+    @Binding var selection: STLUnit?
+
+    var body: some View {
+        Segmented(options: [(STLUnit?.none, "—")] + STLUnit.allCases.map { (Optional($0), $0.label.uppercased()) },
+                  selection: $selection)
     }
 }
