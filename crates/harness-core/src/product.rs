@@ -370,7 +370,7 @@ impl ProductEvent {
                 })
                 .collect(),
             Self::Sourcing { record } => record.artifact().into_iter().collect(),
-            Self::Build { .. } => Vec::new(),
+            Self::Build { record } => record.artifact().into_iter().collect(),
             Self::Verification { record } => record.artifact().into_iter().collect(),
             Self::Design { .. } => Vec::new(),
             Self::Assembly { record } => record.artifact().into_iter().collect(),
@@ -779,6 +779,7 @@ impl ProductState {
             ProductEvent::Build { record } => self.builds.apply(record, actor, at_ms),
             ProductEvent::Verification { record } => {
                 self.verification.apply(record, actor, at_ms);
+                self.note_answer(record);
             }
             ProductEvent::Design { record } => self.designs.apply(record, actor, at_ms),
             ProductEvent::Assembly { record } => self.assembly.apply(record, actor, at_ms),
@@ -926,7 +927,7 @@ impl ProductState {
     }
 
     /// Product revisions that hold `start` at any depth, nearest first.
-    fn holders(&self, start: &BTreeSet<Digest>) -> Vec<&Digest> {
+    pub(crate) fn holders(&self, start: &BTreeSet<Digest>) -> Vec<&Digest> {
         let mut found: Vec<&Digest> = Vec::new();
         let mut seen: BTreeSet<&Digest> = start.iter().collect();
         let mut frontier: BTreeSet<&Digest> = start.iter().collect();

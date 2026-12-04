@@ -12,7 +12,7 @@ use crate::ids::{ActorId, Digest, ProcedureId, RunId, StepId};
 use crate::result::ToolResult;
 use crate::state::ArtifactInfo;
 
-const MAX_PROCEDURE_STEPS: usize = 64;
+pub(crate) const MAX_PROCEDURE_STEPS: usize = 64;
 // The experiment runner budgets up to two attempts per trial by default.
 const MAX_STEP_ATTEMPTS: usize = 2 * crate::research::MAX_TRIALS;
 const MAX_ENV_ENTRIES: usize = 32;

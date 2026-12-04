@@ -30,10 +30,11 @@ use harness_core::hub::Clock;
 use harness_core::product::{Item, ProductCommand, ProductEvent};
 use harness_core::sourcing::SourcingCommand;
 use harness_core::state::TenantState;
+use harness_core::study::{Spend, StudyCommand};
 use harness_core::verification::VerificationCommand;
 use harness_core::{
     ActorId, BuildId, CatalogueId, Command, Context, Digest, Error, Hub, PartId, ProductId, Role,
-    TenantId, ToolResult,
+    StudyId, TenantId, ToolResult,
 };
 use serde_json::{json, Value};
 
@@ -234,6 +235,20 @@ fn accept(hub: &Hub, who: &str, revision: &Digest, level: Level, key: &str) -> T
                 .to_owned(),
         },
     )
+}
+
+/// The two findings an assembly check gives for a line the hub cannot open,
+/// such as the catalogue screws of the fixture.
+const UNCHECKED_LINES: [&str; 2] = [
+    "assembly:completeness:uncertain",
+    "assembly:interference:uncertain",
+];
+
+/// A named person accepts that the hub could not check the bought lines.
+fn accept_unchecked_lines(hub: &Hub, revision: &Digest) {
+    for key in UNCHECKED_LINES {
+        ok(accept(hub, "mario", revision, Level::Prototype, key));
+    }
 }
 
 fn keys(result: &ToolResult, which: &str) -> BTreeSet<String> {
@@ -639,8 +654,23 @@ fn each_level_lists_what_is_missing_refuses_until_it_holds_and_passes_in_order()
         keys(&check(hub, &first, Level::Prototype), "missing"),
         set(&["assembly:not_checked"])
     );
+    // The screws are a catalogue line, which the hub cannot open, so the
+    // assembly check cannot say the assembly is complete or free of clashes.
+    // A person accepts those two findings, and nothing else is missing.
     let checked = ok(assembly_check(hub, &first));
-    assert_eq!(checked.metadata["passed"], true, "{checked:#?}");
+    assert_eq!(checked.metadata["passed"], false, "{checked:#?}");
+    let unchecked = UNCHECKED_LINES;
+    assert_eq!(
+        keys(&check(hub, &first, Level::Prototype), "missing"),
+        set(&unchecked)
+    );
+    refused(
+        &accept(hub, "agent-1", &first, Level::Prototype, unchecked[0]),
+        "not a declared approver",
+    );
+    for key in unchecked {
+        ok(accept(hub, "mario", &first, Level::Prototype, key));
+    }
     assert!(check(hub, &first, Level::Prototype).metadata["passed"] == true);
 
     let vague = require(
@@ -828,7 +858,8 @@ fn each_level_lists_what_is_missing_refuses_until_it_holds_and_passes_in_order()
         .unwrap()
         .iter()
         .all(|level| level["by"] == "mario"));
-    assert_eq!(row["acceptances"].as_array().unwrap().len(), 1);
+    // The two unchecked-line findings at prototype and the cost finding at pilot.
+    assert_eq!(row["acceptances"].as_array().unwrap().len(), 3);
 
     // All of it replays from the log, and every pass is checked again there.
     let live = hub.state(&actor("mario").tenant).unwrap();
@@ -1168,15 +1199,25 @@ fn a_tampered_basis_or_acceptance_fails_replay() {
         events
     };
 
-    // The conditions hold, but the basis names a build that is not there.
+    // The conditions hold and the basis is the honest one, except that it
+    // names a build that is not there.
+    let honest_basis: Basis =
+        serde_json::from_value(check(hub, &first, Level::Concept).metadata["basis"].clone())
+            .unwrap();
+    TenantState::replay(&with(GateEvent::Passed {
+        product_revision: first.clone(),
+        level: Level::Concept,
+        approver: mario.clone(),
+        basis: Box::new(honest_basis.clone()),
+    }))
+    .unwrap();
     let error = TenantState::replay(&with(GateEvent::Passed {
         product_revision: first.clone(),
         level: Level::Concept,
         approver: mario.clone(),
         basis: Box::new(Basis {
-            as_of_ms: START,
             build: Some(BuildId::parse("ghost").unwrap()),
-            ..Basis::default()
+            ..honest_basis
         }),
     }))
     .unwrap_err();
@@ -1238,12 +1279,19 @@ fn another_tenant_cannot_read_or_pass_a_gate() {
         }),
         "not found",
     );
+    // Even where mario is a named approver, the other tenant has no such revision.
+    ok(hub.execute(
+        &other,
+        Command::Product(ProductCommand::Sourcing(SourcingCommand::DeclarePolicy {
+            content: serde_json::from_value(json!({ "offer_validity_days": 30, "gst_basis_points": 1500, "approvers": ["mario"] })).unwrap(),
+        })),
+    ));
     refused(
         &run(GateCommand::Pass {
             revision: first.clone(),
             level: Level::Concept,
         }),
-        "",
+        "not found",
     );
     refused(
         &run(GateCommand::Show {
@@ -1274,4 +1322,474 @@ fn another_tenant_cannot_read_or_pass_a_gate() {
         .passes
         .is_empty());
     ok(pass(hub, "mario", &first, Level::Concept));
+}
+
+/// A revision that holds prototype, with a finished build, a measured pass
+/// for the flatness requirement and a cost requirement verified by analysis
+/// that a named person accepted. Returns the revision and the cost requirement.
+fn ready_for_pilot(hub: &Hub, f: &Fixture) -> (Digest, Digest) {
+    let first = digest(
+        &ok(revise(hub, None, lines(&f.plate, 4), None)),
+        "product_revision",
+    );
+    let cost = require(hub, cost_requirement());
+    let flat = require(hub, flat_requirement());
+    ok(pass(hub, "mario", &first, Level::Concept));
+    ok(assembly_check(hub, &first));
+    accept_unchecked_lines(hub, &first);
+    ok(pass(hub, "mario", &first, Level::Prototype));
+    let unit = build_one(
+        hub,
+        "unit-1",
+        &first,
+        &[
+            (Item::PartRevision(f.plate.clone()), &f.plate_offer),
+            (
+                Item::Catalogue(CatalogueId::parse("screw").unwrap()),
+                &f.screw_offer,
+            ),
+        ],
+    );
+    inspect(hub, &flat, &first, &unit, true);
+    ok(product(
+        hub,
+        "agent-1",
+        ProductCommand::Verify(VerificationCommand::RunChecks {
+            revision: first.clone(),
+        }),
+    ));
+    ok(accept(
+        hub,
+        "mario",
+        &first,
+        Level::Pilot,
+        &format!("requirement:{cost}:not_measured"),
+    ));
+    assert_eq!(check(hub, &first, Level::Pilot).metadata["passed"], true);
+    (first, cost)
+}
+
+#[test]
+fn pilot_does_not_count_a_hub_result_whose_offers_changed() {
+    let w = world();
+    let hub = &w.hub;
+    let f = fixture(hub);
+    let (first, cost) = ready_for_pilot(hub, &f);
+
+    // The plate's offer is rejected and a dearer one recorded: the cost
+    // result was computed from an offer that no longer stands.
+    plate_offer(hub, &f.plate, "<html>plate, dearer</html>");
+    ok(product(
+        hub,
+        "mario",
+        ProductCommand::Sourcing(SourcingCommand::RejectOffer {
+            offer: f.plate_offer.clone(),
+            reason: "Withdrawn by the supplier.".into(),
+        }),
+    ));
+    let stale = format!("requirement:{cost}:stale");
+    let pilot = check(hub, &first, Level::Pilot);
+    assert_eq!(keys(&pilot, "missing"), set(&[&stale]));
+    assert_eq!(pilot.metadata["missing"][0]["acceptable"], false);
+    refused(&pass(hub, "mario", &first, Level::Pilot), &stale);
+
+    // The matrix agrees.
+    let matrix = ok(product(
+        hub,
+        "agent-1",
+        ProductCommand::Verify(VerificationCommand::Matrix {
+            revision: first.clone(),
+        }),
+    ));
+    let row = matrix.metadata["requirements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["requirement"] == json!(cost))
+        .unwrap()
+        .clone();
+    assert_eq!(row["state"], "stale");
+
+    // Running the checks again gives a current result, and pilot passes.
+    ok(product(
+        hub,
+        "agent-1",
+        ProductCommand::Verify(VerificationCommand::RunChecks {
+            revision: first.clone(),
+        }),
+    ));
+    ok(pass(hub, "mario", &first, Level::Pilot));
+    let live = hub.state(&actor("mario").tenant).unwrap();
+    let reopened = open(w.root.path(), &w.clock, &w.drift);
+    assert_eq!(reopened.verify(&actor("mario").tenant).unwrap(), live);
+}
+
+/// The fixture's product with a label that states no mass, so the
+/// assembly check cannot weigh it. Concept is passed.
+fn with_unweighed_label(hub: &Hub, f: &Fixture) -> Digest {
+    ok(product(
+        hub,
+        "mario",
+        ProductCommand::Sourcing(SourcingCommand::AddCatalogueItem {
+            item: CatalogueId::parse("label").unwrap(),
+            content: serde_json::from_value(json!({ "name": "Label", "class": "label", "attributes": { "colour": { "text": "white" } } })).unwrap(),
+        }),
+    ));
+    offer(
+        hub,
+        json!({
+            "item": { "catalogue": "label" }, "supplier": "print-co", "url": "https://example.com/label",
+            "price": { "minor_units": 30, "currency": "NZD", "gst": "excluded" },
+            "pack": { "value": 1, "unit": "each" }, "attributes": { "colour": { "text": "white" } }
+        }),
+        "<html>label</html>",
+    );
+    let mut with_label = lines(&f.plate, 4);
+    with_label.as_array_mut().unwrap().push(json!({ "designator": "L1", "item": { "catalogue": "label" }, "quantity": { "value": 1, "unit": "each" }, "route": "buy" }));
+    let first = digest(&ok(revise(hub, None, with_label, None)), "product_revision");
+    require(hub, cost_requirement());
+    ok(pass(hub, "mario", &first, Level::Concept));
+    first
+}
+
+#[test]
+fn prototype_lets_a_person_accept_a_mass_the_hub_cannot_know() {
+    let w = world();
+    let hub = &w.hub;
+    let f = fixture(hub);
+    let first = with_unweighed_label(hub, &f);
+    let checked = ok(assembly_check(hub, &first));
+    assert_eq!(checked.metadata["passed"], false, "{checked:#?}");
+
+    let prototype = check(hub, &first, Level::Prototype);
+    assert_eq!(
+        keys(&prototype, "missing"),
+        set(&[
+            "assembly:completeness:uncertain",
+            "assembly:interference:uncertain",
+            "assembly:mass:uncertain"
+        ])
+    );
+    assert!(prototype.metadata["missing"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|condition| condition["acceptable"] == true));
+    accept_unchecked_lines(hub, &first);
+    refused(
+        &accept(
+            hub,
+            "agent-1",
+            &first,
+            Level::Prototype,
+            "assembly:mass:uncertain",
+        ),
+        "not a declared approver",
+    );
+    ok(accept(
+        hub,
+        "mario",
+        &first,
+        Level::Prototype,
+        "assembly:mass:uncertain",
+    ));
+    ok(pass(hub, "mario", &first, Level::Prototype));
+    let live = hub.state(&actor("mario").tenant).unwrap();
+    let reopened = open(w.root.path(), &w.clock, &w.drift);
+    assert_eq!(reopened.verify(&actor("mario").tenant).unwrap(), live);
+}
+
+#[test]
+fn prototype_does_not_let_a_person_accept_an_interface_the_hub_could_not_judge() {
+    let w = world();
+    let hub = &w.hub;
+    let f = fixture(hub);
+    let first = with_unweighed_label(hub, &f);
+    // The screws are a catalogue item, not a placed part: the interface cannot be judged.
+    ok(product(
+        hub,
+        "mario",
+        ProductCommand::Assembly(AssemblyCommand::DefineInterface {
+            content: serde_json::from_value(
+                json!({ "product": "box", "name": "joint", "a": "P1", "b": "F1", "holes": 4 }),
+            )
+            .unwrap(),
+        }),
+    ));
+    ok(assembly_check(hub, &first));
+    let key = "assembly:interface:joint:uncertain";
+    let prototype = check(hub, &first, Level::Prototype);
+    let found = prototype.metadata["missing"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|condition| condition["key"] == key)
+        .unwrap()
+        .clone();
+    assert_eq!(found["acceptable"], false);
+    refused(
+        &accept(hub, "mario", &first, Level::Prototype, key),
+        "not a finding a person may accept",
+    );
+
+    // A forged acceptance of it fails replay.
+    let tenant = actor("mario").tenant;
+    let log = FsEventLog::new(w.root.path());
+    let mut events = log.read(&tenant).unwrap();
+    let content = AcceptanceContent {
+        product_revision: first,
+        level: Level::Prototype,
+        key: key.into(),
+        reason: "Looks fine.".into(),
+    };
+    events.append(
+        &mut log
+            .append_all(
+                &tenant,
+                &ActorId::parse("mario").unwrap(),
+                START,
+                None,
+                vec![EventKind::Product {
+                    record: ProductEvent::Gate {
+                        record: GateEvent::Accepted {
+                            acceptance: content.id().unwrap(),
+                            content,
+                        },
+                    },
+                }],
+            )
+            .unwrap(),
+    );
+    let error = TenantState::replay(&events).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("not a finding a person may accept"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_forged_pass_decided_at_another_time_fails_replay() {
+    let w = world();
+    let hub = &w.hub;
+    let f = fixture(hub);
+    let first = digest(
+        &ok(revise(hub, None, lines(&f.plate, 4), None)),
+        "product_revision",
+    );
+    require(hub, cost_requirement());
+    let decided = check(hub, &first, Level::Concept);
+    assert_eq!(decided.metadata["passed"], true);
+    let basis: Basis = serde_json::from_value(decided.metadata["basis"].clone()).unwrap();
+    let tenant = actor("mario").tenant;
+    let mario = ActorId::parse("mario").unwrap();
+    let log = FsEventLog::new(w.root.path());
+    let honest = log.read(&tenant).unwrap();
+    let replay = |at_ms: u64, basis: Basis| {
+        let mut events = honest.clone();
+        events.append(
+            &mut log
+                .append_all(
+                    &tenant,
+                    &mario,
+                    at_ms,
+                    None,
+                    vec![EventKind::Product {
+                        record: ProductEvent::Gate {
+                            record: GateEvent::Passed {
+                                product_revision: first.clone(),
+                                level: Level::Concept,
+                                approver: mario.clone(),
+                                basis: Box::new(basis),
+                            },
+                        },
+                    }],
+                )
+                .unwrap(),
+        );
+        TenantState::replay(&events).map(|_| ())
+    };
+    replay(START, basis.clone()).unwrap();
+    for (at_ms, as_of_ms) in [(START + DAY, START), (START, START + 1)] {
+        let error = replay(
+            at_ms,
+            Basis {
+                as_of_ms,
+                ..basis.clone()
+            },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("was decided at"), "{error}");
+    }
+}
+
+#[test]
+fn production_does_not_count_an_offer_the_cost_roll_up_cannot_price() {
+    let w = world();
+    let hub = &w.hub;
+    let f = fixture(hub);
+    let first = digest(
+        &ok(revise(hub, None, lines(&f.plate, 4), None)),
+        "product_revision",
+    );
+    ok(product(
+        hub,
+        "mario",
+        ProductCommand::Sourcing(SourcingCommand::RejectOffer {
+            offer: f.plate_offer.clone(),
+            reason: "Withdrawn.".into(),
+        }),
+    ));
+    // Priced in US dollars, and the policy declares no rate for them.
+    offer(
+        hub,
+        json!({
+            "item": { "part_revision": f.plate }, "supplier": "us-cnc", "url": "https://example.com/us-plate",
+            "price": { "minor_units": 3000, "currency": "USD", "gst": "excluded" },
+            "pack": { "value": 1, "unit": "each" }
+        }),
+        "<html>US plate</html>",
+    );
+    let production = check(hub, &first, Level::Production);
+    assert!(
+        keys(&production, "missing").contains(&format!("offer:{}:none_usable", f.plate)),
+        "{production:#?}"
+    );
+    assert!(keys(&production, "met").contains("offer:screw"));
+}
+
+#[test]
+fn impact_between_sibling_revisions_keeps_shared_assumptions_and_shows_no_other_change() {
+    let w = world();
+    let hub = &w.hub;
+    let f = fixture(hub);
+    let first = digest(
+        &ok(revise(hub, None, lines(&f.plate, 4), None)),
+        "product_revision",
+    );
+    require(hub, cost_requirement());
+    ok(pass(hub, "mario", &first, Level::Concept));
+    let question = assume(hub, "Is zinc plating enough outdoors?", &first);
+    let reason = || {
+        Some(ChangeRequest {
+            reason: "Try another screw count.".into(),
+            closes: Vec::new(),
+        })
+    };
+    let b = digest(
+        &ok(revise(hub, Some(&first), lines(&f.plate, 6), reason())),
+        "product_revision",
+    );
+    let c = digest(
+        &ok(revise(hub, Some(&first), lines(&f.plate, 8), reason())),
+        "product_revision",
+    );
+    let impact = ok(product(
+        hub,
+        "agent-1",
+        ProductCommand::Impact { from: b, to: c },
+    ));
+    let open = &impact.metadata["open_assumptions_on_old_revision"];
+    assert_eq!(open[0]["assumption"], json!(question));
+    assert_eq!(open[0]["also_under_new_revision"], true);
+    // The new revision's change starts from the first revision, not from b.
+    assert_eq!(impact.metadata["change"], Value::Null);
+}
+
+#[test]
+fn impact_names_what_depends_on_the_old_revision() {
+    let w = world();
+    let hub = &w.hub;
+    let f = fixture(hub);
+    let first = digest(
+        &ok(revise(hub, None, lines(&f.plate, 4), None)),
+        "product_revision",
+    );
+    ok(assembly_check(hub, &first));
+    // A kit holds the first revision as a sub-assembly.
+    ok(product(
+        hub,
+        "mario",
+        ProductCommand::Create {
+            product: ProductId::parse("kit").unwrap(),
+            name: "Kit".into(),
+        },
+    ));
+    let kit = digest(
+        &ok(product(
+            hub,
+            "agent-1",
+            ProductCommand::Revise {
+                product: ProductId::parse("kit").unwrap(),
+                parent: None,
+                lines: serde_json::from_value(json!([{ "designator": "S1", "item": { "product_revision": first }, "quantity": { "value": 1, "unit": "each" }, "route": "make" }])).unwrap(),
+                change: None,
+            },
+        )),
+        "product_revision",
+    );
+    // A study names it as a candidate.
+    let study = |command| product(hub, "agent-1", ProductCommand::Study(command));
+    ok(study(StudyCommand::Open {
+        study: StudyId::parse("screws").unwrap(),
+        content: serde_json::from_value(json!({
+            "product": "box", "question": "How many screws?", "fixed": [],
+            "measures": [{ "measure": "distinct_items", "better": "lower" }],
+            "budget": { "max_candidates": 5, "wall_minutes": 60 }
+        }))
+        .unwrap(),
+    }));
+    ok(study(StudyCommand::AddCandidate {
+        study: StudyId::parse("screws").unwrap(),
+        revision: first.clone(),
+        spend: Spend::default(),
+        note: None,
+    }));
+    let second = digest(
+        &ok(revise(hub, Some(&first), lines(&f.plate, 6), None)),
+        "product_revision",
+    );
+    let impact = ok(product(
+        hub,
+        "agent-1",
+        ProductCommand::Impact {
+            from: first,
+            to: second,
+        },
+    ));
+    let m = &impact.metadata;
+    assert_eq!(
+        m["holders_of_old_revision"][0]["product_revision"],
+        json!(kit)
+    );
+    assert_eq!(m["holders_of_old_revision"][0]["product"], "kit");
+    assert_eq!(m["holders_of_old_revision"][0]["holds"], Value::Null);
+    assert_eq!(m["studies_naming_old_revision"][0]["study"], "screws");
+    assert_eq!(m["studies_naming_old_revision"][0]["concluded"], false);
+    assert!(m["assembly_check_of_old_revision"]["facts"].is_string());
+    assert_eq!(m["structural_records_of_old_revision"], json!([]));
+}
+
+#[test]
+fn an_acceptance_counts_only_for_its_exact_revision() {
+    let w = world();
+    let hub = &w.hub;
+    let f = fixture(hub);
+    let (first, cost) = ready_for_pilot(hub, &f);
+    let second = digest(
+        &ok(revise(
+            hub,
+            Some(&first),
+            lines(&f.plate, 6),
+            Some(ChangeRequest {
+                reason: "Two more screws.".into(),
+                closes: Vec::new(),
+            }),
+        )),
+        "product_revision",
+    );
+    let not_measured = format!("requirement:{cost}:not_measured");
+    assert!(keys(&check(hub, &second, Level::Pilot), "missing").contains(&not_measured));
+    assert!(keys(&check(hub, &first, Level::Pilot), "met").contains(&not_measured));
 }

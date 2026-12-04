@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 
 use crate::error::{Error, Result};
 use crate::ids::SerialId;
-use crate::ids::{ActorId, BuildId, Digest, ProcedureId, RunId, StepId};
+use crate::ids::{ActorId, BuildId, Digest, ProcedureId, ProductId, RunId, StepId};
 use crate::ledger::{ProcedureContent, ProcedureStep};
 use crate::lots::{AssemblyPlan, Delivery, Install, UnitCommand, UnitEvent};
 use crate::product::{micro_text, Decimal, Item, ProductEvent, ProductState, Route, Unit};
@@ -58,7 +58,7 @@ impl Status {
     }
 
     /// The in-hand status for a route.
-    pub(crate) fn done_for(self, route: Route) -> Self {
+    pub(crate) fn done_for(route: Route) -> Self {
         match route {
             Route::Make => Self::Made,
             Route::Buy | Route::BuyCustom => Self::Received,
@@ -245,6 +245,19 @@ pub enum BuildCommand {
     Units(UnitCommand),
 }
 
+impl BuildEvent {
+    /// A stored file the event names, which must be read intact when it is written.
+    pub fn artifact(&self) -> Option<&Digest> {
+        match self {
+            Self::Substituted {
+                item: Item::External(artifact),
+                ..
+            } => Some(artifact),
+            _ => None,
+        }
+    }
+}
+
 impl BuildCommand {
     /// The command kinds a step of assembly work may use.
     pub(crate) const WORK_KINDS: [&'static str; 5] = [
@@ -397,6 +410,29 @@ impl BuildState {
                         ),
                     ));
                 }
+                let backward = matches!(status, Status::ToGet | Status::ToMake);
+                if backward && source.is_some() {
+                    return Err(Error::invalid(
+                        "source",
+                        format!(
+                            "a line moved back to {} names no source: its order or job was cancelled",
+                            status.as_str()
+                        ),
+                    ));
+                }
+                if status.is_done() && !found.deliveries.is_empty() {
+                    let need = u128::from(found.planned.need.micro());
+                    if found.received_micro() < need {
+                        return Err(Error::invalid(
+                            "status",
+                            format!(
+                                "the line has recorded deliveries of {} of {}; record the rest with build.receive",
+                                micro_text(found.received_micro()),
+                                micro_text(need)
+                            ),
+                        ));
+                    }
+                }
                 match source {
                     None if status.is_done() => Err(Error::invalid(
                         "source",
@@ -423,11 +459,21 @@ impl BuildState {
                         format!("the line is already {}", found.status.as_str()),
                     ));
                 }
-                if item == &found.planned.item {
+                if !found.deliveries.is_empty() || !found.installed.is_empty() {
                     return Err(Error::invalid(
                         "substitution",
-                        "the item is the designed one, so nothing was substituted",
+                        "the line already has deliveries or installs of its item; a substitution is recorded before items arrive",
                     ));
+                }
+                if item == &found.planned.item {
+                    if found.substitution.is_none() {
+                        return Err(Error::invalid(
+                            "substitution",
+                            "the item is the designed one, so nothing was substituted",
+                        ));
+                    }
+                    // Naming the designed item again withdraws the substitution.
+                    return nonblank("reason", reason);
                 }
                 let known = match item {
                     Item::PartRevision(revision) => tenant.revisions.contains_key(revision),
@@ -517,6 +563,10 @@ impl BuildState {
                     if source.is_some() {
                         found.source.clone_from(source);
                     }
+                    // A cancelled order or job no longer has a source.
+                    if matches!(status, Status::ToGet | Status::ToMake) {
+                        found.source = None;
+                    }
                     found.history.push(StatusChange {
                         status: *status,
                         by: actor.clone(),
@@ -531,7 +581,7 @@ impl BuildState {
                 reason,
             } => {
                 if let Some(found) = self.line_mut(build, *line) {
-                    found.substitution = Some(Substitution {
+                    found.substitution = (item != &found.planned.item).then(|| Substitution {
                         item: item.clone(),
                         reason: reason.clone(),
                         by: actor.clone(),
@@ -582,6 +632,57 @@ impl BuildState {
             )),
         }
     }
+}
+
+/// One step of assembly work, its title cut to `chars` characters.
+pub(crate) fn work_step(id: &str, mut title: String, chars: usize) -> Result<ProcedureStep> {
+    title.truncate(
+        title
+            .char_indices()
+            .nth(chars)
+            .map_or(title.len(), |(at, _)| at),
+    );
+    Ok(ProcedureStep {
+        id: StepId::parse(id)?,
+        title,
+        expects: BuildCommand::WORK_KINDS
+            .iter()
+            .map(|kind| (*kind).to_owned())
+            .collect(),
+        required: true,
+    })
+}
+
+/// A drafted build procedure for a product: a start step, the work steps,
+/// then a finish step titled `finish`.
+pub(crate) fn build_procedure(
+    product: &ProductId,
+    work: Vec<ProcedureStep>,
+    finish: &str,
+) -> Result<ProcedureContent> {
+    let mut steps = vec![ProcedureStep {
+        id: StepId::parse("start-build")?,
+        title: "Start the build".to_owned(),
+        expects: vec!["build.start".to_owned(), "build.assign_serials".to_owned()],
+        required: true,
+    }];
+    steps.extend(work);
+    steps.push(ProcedureStep {
+        id: StepId::parse("assemble-and-finish")?,
+        title: finish.to_owned(),
+        expects: vec!["build.finish".to_owned()],
+        required: true,
+    });
+    let product = product.as_str();
+    let name = format!(
+        "build-{}",
+        product.get(..product.len().min(58)).unwrap_or(product)
+    );
+    Ok(ProcedureContent {
+        name: ProcedureId::parse(&name)?,
+        parent: None,
+        steps,
+    })
 }
 
 /// The flattened lines of a product revision, with each amount for `quantity` units.
@@ -683,9 +784,11 @@ impl ProductState {
                 reason,
             } => {
                 let index = self.builds.resolve(&build, &line)?;
-                let result = ToolResult::success(format!(
-                    "Recorded a substitution on line {index} of build {build}. It shows as a difference from the design in build.as_built."
-                ))
+                let result = ToolResult::success(if with == line.item {
+                    format!("Withdrew the substitution on line {index} of build {build}; the line uses the designed item again.")
+                } else {
+                    format!("Recorded a substitution on line {index} of build {build}. It shows as a difference from the design in build.as_built.")
+                })
                 .meta("build", build.as_str())
                 .meta("line", index);
                 Ok((
@@ -804,12 +907,17 @@ impl ProductState {
             .get(revision)
             .ok_or_else(|| Error::not_found("product revision", revision))?;
         let lines = planned_lines(self, revision, 1)?;
-        let mut steps = vec![ProcedureStep {
-            id: StepId::parse("start-build")?,
-            title: "Start the build".to_owned(),
-            expects: vec!["build.start".to_owned(), "build.assign_serials".to_owned()],
-            required: true,
-        }];
+        if lines.len() > crate::lots::MAX_ASSEMBLY_STEPS {
+            return Err(Error::invalid(
+                "procedure",
+                format!(
+                    "the product revision has {} lines, more than the {} a procedure of one step per line holds; propose an order that groups them with build.plan_assembly and have a named person confirm it",
+                    lines.len(),
+                    crate::lots::MAX_ASSEMBLY_STEPS
+                ),
+            ));
+        }
+        let mut steps = Vec::new();
         for (index, line) in lines.iter().enumerate() {
             let described: Value = self.describe(&line.item, tenant);
             let name = described["name"]
@@ -820,49 +928,32 @@ impl ProductState {
             } else {
                 "Get"
             };
-            let mut title = format!(
+            let title = format!(
                 "{verb} {} {} of {name} per unit",
                 line.need,
                 line.unit.as_str()
             );
-            title.truncate(
-                title
-                    .char_indices()
-                    .nth(200)
-                    .map_or(title.len(), |(at, _)| at),
-            );
-            steps.push(ProcedureStep {
-                id: StepId::parse(&format!("line-{:03}", index + 1))?,
-                title,
-                expects: BuildCommand::WORK_KINDS
-                    .iter()
-                    .map(|kind| (*kind).to_owned())
-                    .collect(),
-                required: true,
-            });
+            steps.push(work_step(&format!("line-{:03}", index + 1), title, 200)?);
         }
-        steps.push(ProcedureStep {
-            id: StepId::parse("assemble-and-finish")?,
-            title: "Assemble the unit and finish the build".to_owned(),
-            expects: vec!["build.finish".to_owned()],
-            required: true,
-        });
-        let product = content.product.as_str();
-        let name = format!(
-            "build-{}",
-            product.get(..product.len().min(58)).unwrap_or(product)
-        );
-        let procedure = ProcedureContent {
-            name: ProcedureId::parse(&name)?,
-            parent: None,
+        let procedure = build_procedure(
+            &content.product,
             steps,
-        };
-        Ok(ToolResult::success(format!(
+            "Assemble the unit and finish the build",
+        )?;
+        let mut result = ToolResult::success(format!(
             "Drafted an assembly procedure with {} step(s). It is a draft until a person has followed it once.",
             procedure.steps.len()
         ))
         .meta("product_revision", revision.as_str())
         .meta("procedure", serde_json::to_value(&procedure)?)
-        .next("Review it, then register it with the run ledger and start a run."))
+        .next("Review it, then register it with the run ledger and start a run.");
+        // A proposed order that no named person has confirmed yet, to read before confirming.
+        if let Some(plan) = self.builds.assembly.get(revision) {
+            result = result.meta(
+                "proposed_plan",
+                json!({ "plan": crate::lots::plan_digest(&plan.steps)?, "steps": plan.steps, "proposed": plan.proposed }),
+            );
+        }
+        Ok(result)
     }
 }

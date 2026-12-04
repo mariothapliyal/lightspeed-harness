@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::assembly::CheckResult;
 use crate::canonical;
 use crate::design::SourceKind;
 use crate::error::{Error, Result};
@@ -24,10 +25,16 @@ use crate::result::ToolResult;
 use crate::shop::DFM_CHECK;
 use crate::sourcing::{dollars_text, Env};
 use crate::state::{TenantState, MAX_FIELD_LEN};
-use crate::verification::{Check, Method, Outcome, RequirementRecord, Signed, Truth};
+use crate::verification::{
+    nonblank, AssumptionRecord, Check, Method, Outcome, RequirementRecord, Signed, Truth,
+};
 
 /// Most findings one change may name as closed.
 pub const MAX_CLOSES: usize = 64;
+
+/// The longest time between deciding a gate (its basis's `as_of_ms`) and
+/// recording the pass: planning reads the clock before the commit does.
+pub const MAX_DECISION_LAG_MS: u64 = 10 * 60_000;
 
 /// How far a product revision has been proven.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -361,19 +368,6 @@ fn short(digest: &Digest) -> &str {
     digest.as_str().get(..12).unwrap_or(digest.as_str())
 }
 
-fn nonblank(what: &'static str, value: &str) -> Result<()> {
-    if value.trim().is_empty() {
-        return Err(Error::invalid(what, "it is empty"));
-    }
-    if value.len() > MAX_FIELD_LEN * 4 {
-        return Err(Error::invalid(
-            what,
-            format!("exceeds maximum length of {} bytes", MAX_FIELD_LEN * 4),
-        ));
-    }
-    Ok(())
-}
-
 fn outcome_word(outcome: Outcome) -> &'static str {
     match outcome {
         Outcome::Passed => "passed",
@@ -424,18 +418,22 @@ impl ProductState {
 
     /// One confirmed requirement at `pilot`: met by a measured pass on this
     /// exact revision, or missing with the reason. Returns the condition,
-    /// whether it is met, and the result relied on.
+    /// whether it is met, the result relied on, and the quotes a hub result
+    /// relied on.
+    ///
+    /// With `env`, a hub result whose offers, quotes, policy or records are
+    /// no longer current is stale, judged as `verification.matrix` judges it.
+    /// Without it (an acceptance on replay, which has no clock), that test is
+    /// skipped: planning made it, and a pass judges it again.
     fn requirement_at_pilot(
         &self,
         revision: &Digest,
         requirement: &Digest,
         record: &RequirementRecord,
-    ) -> Result<(Condition, bool, Option<Digest>)> {
+        env: Option<&Env<'_>>,
+    ) -> Result<(Condition, bool, Option<Digest>, Vec<Digest>)> {
         let statement = &record.content.statement;
-        let latest = self.verification.results.iter().rev().find(|result| {
-            &result.content.requirement == requirement
-                && &result.content.product_revision == revision
-        });
+        let latest = self.verification.latest_result(requirement, revision);
         let not_measured = |why: String| {
             Condition {
             key: not_measured_key(requirement),
@@ -448,6 +446,7 @@ impl ProductState {
                 not_measured("has no result for this revision".to_owned()),
                 false,
                 None,
+                Vec::new(),
             ));
         };
         let digest = canonical::digest(&result.content)?;
@@ -456,23 +455,40 @@ impl ProductState {
             self.verification
                 .assumptions
                 .get(assumption)
-                .is_some_and(|record| {
-                    record
-                        .answer
-                        .as_ref()
-                        .is_some_and(|answer| !answer.confirmed)
-                })
+                .is_some_and(AssumptionRecord::is_rejected)
         });
         let condition = |key: &str, text: String| Condition {
             key: format!("requirement:{requirement}:{key}"),
             text,
             acceptable: false,
         };
+        let superseded = match env {
+            Some(env) if content.by_hub => !self.bound_is_current(
+                record.content.check.as_ref(),
+                revision,
+                &content.bound,
+                env,
+            )?,
+            _ => false,
+        };
+        let quotes = if content.by_hub {
+            content.bound.quotes.clone()
+        } else {
+            Vec::new()
+        };
         Ok(if rests_on_rejected {
             (
                 condition("stale", format!("Requirement \"{statement}\": its latest result rests on an assumption that was answered differently. Verify it again.")),
                 false,
                 Some(digest),
+                Vec::new(),
+            )
+        } else if superseded {
+            (
+                condition("stale", format!("Requirement \"{statement}\": the offers, quotes, sourcing policy, structural record or assembly check its latest result used have changed or expired. Run verification.check again.")),
+                false,
+                Some(digest),
+                Vec::new(),
             )
         } else {
             match (content.outcome, content.truth) {
@@ -480,11 +496,13 @@ impl ProductState {
                     condition("failed", format!("Requirement \"{statement}\" failed on this revision: {} Change the design and verify the new revision.", content.finding)),
                     false,
                     Some(digest),
+                    quotes.clone(),
                 ),
                 (Outcome::Uncertain, _) => (
                     condition("uncertain", format!("Requirement \"{statement}\" could not be decided on this revision: {} An uncertain result blocks like a failure.", content.finding)),
                     false,
                     Some(digest),
+                    quotes.clone(),
                 ),
                 (Outcome::Passed, Truth::Measured) => (
                     condition(
@@ -496,11 +514,13 @@ impl ProductState {
                     ),
                     true,
                     Some(digest),
+                    quotes.clone(),
                 ),
                 (Outcome::Passed, truth) => (
                     not_measured(format!("is verified by {} only, not by measurement", truth_word(truth))),
                     false,
                     Some(digest),
+                    quotes.clone(),
                 ),
             }
         })
@@ -684,6 +704,57 @@ impl ProductState {
         Ok(())
     }
 
+    /// Whether the latest assembly check of a revision still describes the
+    /// product's interfaces and fasteners: the interface set recorded with the
+    /// check is the product's interface set now.
+    fn assembly_is_current(&self, revision: &Digest, product: &ProductId) -> bool {
+        self.assembly.is_current(revision, product)
+    }
+
+    /// Whether a person may accept an uncertain assembly check at
+    /// `prototype`: only where the hub cannot check a line, or knows no mass
+    /// for one. Decided from the check's name and the revision's lines, not
+    /// from the finding's words: `mass` always; `completeness` and
+    /// `interference` only when every part line is placed, so what is left
+    /// unchecked is a line the hub cannot open; an interface or a fastener
+    /// never.
+    fn assembly_uncertain_acceptable(
+        check: &CheckResult,
+        content: &ProductRevisionContent,
+    ) -> bool {
+        if check.outcome != Outcome::Uncertain {
+            return false;
+        }
+        match check.check.as_str() {
+            "mass" => true,
+            "completeness" | "interference" => content.lines.iter().all(|line| {
+                !matches!(line.item, Item::PartRevision(_)) || !line.placements.is_empty()
+            }),
+            _ => false,
+        }
+    }
+
+    /// The uncertain check of the latest current assembly check that an
+    /// acceptance key `assembly:<check>:uncertain` names, when a person may
+    /// accept it.
+    fn acceptable_assembly_key(&self, revision: &Digest, key: &str) -> bool {
+        let Some(name) = key
+            .strip_prefix("assembly:")
+            .and_then(|rest| rest.strip_suffix(":uncertain"))
+        else {
+            return false;
+        };
+        let (Some(content), Some(record)) =
+            (self.revisions.get(revision), self.assembly.latest(revision))
+        else {
+            return false;
+        };
+        self.assembly_is_current(revision, &content.product)
+            && record.content.checks.iter().any(|check| {
+                check.check == name && Self::assembly_uncertain_acceptable(check, content)
+            })
+    }
+
     fn gate_prototype(
         &self,
         content: &ProductRevisionContent,
@@ -697,21 +768,37 @@ impl ProductState {
                 "assembly:not_checked",
                 "No assembly check is recorded for this exact revision. Run assembly.check on it.",
             ),
+            Some(record) if !self.assembly_is_current(revision, &content.product) => {
+                out.assembly_check = Some(record.content.facts.clone());
+                out.missing(
+                    "assembly:out_of_date",
+                    "The latest assembly check of this revision was run before the product's interfaces or fasteners last changed. Run the assembly check again.",
+                );
+            }
             Some(record) => {
                 out.assembly_check = Some(record.content.facts.clone());
                 let mut all = true;
                 for check in &record.content.checks {
                     if check.outcome != Outcome::Passed {
                         all = false;
-                        out.missing(
-                            format!("assembly:{}:{}", check.check, outcome_word(check.outcome)),
-                            format!(
-                                "Assembly check {} is {}: {} Fix it and run assembly.check again.",
-                                check.check,
-                                outcome_word(check.outcome),
-                                check.finding
-                            ),
-                        );
+                        let acceptable = Self::assembly_uncertain_acceptable(check, content);
+                        out.missing.push(Condition {
+                            key: format!("assembly:{}:{}", check.check, outcome_word(check.outcome)),
+                            text: if acceptable {
+                                format!(
+                                    "Assembly check {} is uncertain: {} The hub cannot check this line, or knows no mass for it; a named person may accept it with gate.accept.",
+                                    check.check, check.finding
+                                )
+                            } else {
+                                format!(
+                                    "Assembly check {} is {}: {} Fix it and run assembly.check again.",
+                                    check.check,
+                                    outcome_word(check.outcome),
+                                    check.finding
+                                )
+                            },
+                            acceptable,
+                        });
                     }
                 }
                 if all {
@@ -781,10 +868,14 @@ impl ProductState {
         out.requirements
             .extend(confirmed.iter().map(|(digest, _)| (*digest).clone()));
         for (digest, record) in confirmed {
-            let (condition, met, result) = self.requirement_at_pilot(revision, digest, record)?;
+            let (condition, met, result, quotes) =
+                self.requirement_at_pilot(revision, digest, record, Some(env))?;
             if let Some(result) = result {
                 out.results.insert(result);
             }
+            // A pass is checked again on replay with only the quotes in its
+            // basis, so the quotes a current hub result used go in it too.
+            out.quotes.extend(quotes);
             if met {
                 out.met.push(condition);
             } else {
@@ -809,17 +900,26 @@ impl ProductState {
                 .map_or_else(|| reference.clone(), str::to_owned);
             match route {
                 Route::Buy | Route::BuyCustom => {
-                    let usable = self.sourcing.offers.iter().find(|(_, record)| {
-                        let spec = &record.content.spec;
-                        spec.item == item
-                            && matches!(
-                                self.sourcing.standing(record),
-                                "match" | "approved_alternate"
-                            )
-                            && spec.price.is_some()
-                            && spec.pack.is_some_and(|pack| pack.unit == quantity.unit)
-                            && !self.sourcing.is_stale(record, env.now_ms)
-                    });
+                    // The offer the cost roll-up would price this line from,
+                    // when it is current: the same filter, rate and overflow
+                    // checks, not a second copy of them.
+                    let usable = self
+                        .sourcing
+                        .policy()
+                        .ok()
+                        .and_then(|policy| {
+                            self.sourcing
+                                .offered(
+                                    &item,
+                                    u128::from(quantity.value.micro()),
+                                    quantity.unit,
+                                    policy,
+                                    env.now_ms,
+                                )
+                                .ok()
+                        })
+                        .filter(|cost| cost.basis == "offered" && !cost.stale)
+                        .and_then(|cost| self.sourcing.offers.get_key_value(cost.offer.as_ref()?));
                     match usable {
                         Some((offer, record)) => {
                             out.offers.insert(offer.clone());
@@ -1034,13 +1134,7 @@ impl ProductState {
         for requirement in self.verification.requirements.keys() {
             let failed = self
                 .verification
-                .results
-                .iter()
-                .rev()
-                .find(|result| {
-                    &result.content.requirement == requirement
-                        && &result.content.product_revision == revision
-                })
+                .latest_result(requirement, revision)
                 .is_some_and(|result| result.content.outcome == Outcome::Failed);
             if failed {
                 keys.insert(requirement.to_string());
@@ -1089,7 +1183,12 @@ impl ProductState {
                 format!("name at most {MAX_CLOSES} findings it closes"),
             ));
         }
-        let open = self.closable(&from, tenant, env)?;
+        // Four gate evaluations: only when the change names something it closes.
+        let open = if change.closes.is_empty() {
+            BTreeSet::new()
+        } else {
+            self.closable(&from, tenant, env)?
+        };
         for key in &change.closes {
             if !open.contains(key) {
                 return Err(Error::invalid(
@@ -1125,6 +1224,33 @@ impl ProductState {
             },
         );
         Ok(events)
+    }
+
+    /// Checks a product event against the time it is recorded, before it is
+    /// written (the commit's trial uses the same time it writes) and on
+    /// replay: a study candidate after the study's time, and a gate pass
+    /// whose basis was decided at another time, are refused.
+    pub(crate) fn check_at(&self, record: &ProductEvent, at_ms: u64) -> Result<()> {
+        match record {
+            ProductEvent::Study { record } => self.studies.check_at(record, at_ms),
+            ProductEvent::Gate {
+                record: GateEvent::Passed { basis, .. },
+            } => {
+                let lag = at_ms.checked_sub(basis.as_of_ms);
+                if lag.is_none_or(|lag| lag > MAX_DECISION_LAG_MS) {
+                    return Err(Error::invalid(
+                        "gate",
+                        format!(
+                            "the basis was decided at {} but the pass is recorded at {at_ms}; a pass is recorded within {} s after its gate is decided",
+                            basis.as_of_ms,
+                            MAX_DECISION_LAG_MS / 1000
+                        ),
+                    ));
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Checks that `record` is allowed, before it is written and on replay.
@@ -1218,9 +1344,15 @@ impl ProductState {
                 let refuse = || {
                     Error::invalid(
                         "acceptance",
-                        format!("{} is not a finding a person may accept: only a requirement not verified by measurement at pilot can be accepted, and only while the hub reports it", content.key),
+                        format!("{} is not a finding a person may accept: only a requirement not verified by measurement at pilot, or an assembly check at prototype that is uncertain because the hub cannot check a line or knows no mass for it, can be accepted, and only while the hub reports it", content.key),
                     )
                 };
+                if content.level == Level::Prototype {
+                    if !self.acceptable_assembly_key(&content.product_revision, &content.key) {
+                        return Err(refuse());
+                    }
+                    return Ok(());
+                }
                 if content.level != Level::Pilot {
                     return Err(refuse());
                 }
@@ -1236,8 +1368,12 @@ impl ProductState {
                     .find(|(digest, _)| **digest == requirement)
                     .map(|(_, record)| record)
                     .ok_or_else(refuse)?;
-                let (condition, met, _) =
-                    self.requirement_at_pilot(&content.product_revision, &requirement, record)?;
+                let (condition, met, _, _) = self.requirement_at_pilot(
+                    &content.product_revision,
+                    &requirement,
+                    record,
+                    None,
+                )?;
                 if met || !condition.acceptable || condition.key != content.key {
                     return Err(refuse());
                 }
@@ -1388,7 +1524,7 @@ impl ProductState {
                 if !reported.acceptable {
                     return Err(Error::invalid(
                         "acceptance",
-                        format!("{key} is not a finding a person may accept: only a requirement not verified by measurement at pilot can be accepted"),
+                        format!("{key} is not a finding a person may accept: only a requirement not verified by measurement at pilot, or an assembly check at prototype that is uncertain because the hub cannot check a line or knows no mass for it, can be accepted"),
                     ));
                 }
                 let content = AcceptanceContent {
@@ -1634,10 +1770,7 @@ impl ProductState {
         let mut requirements = Vec::new();
         let mut counts: BTreeMap<&str, u32> = BTreeMap::new();
         for (requirement, record) in self.confirmed_requirements(&old.product) {
-            let latest = self.verification.results.iter().rev().find(|result| {
-                &result.content.requirement == requirement
-                    && &result.content.product_revision == from
-            });
+            let latest = self.verification.latest_result(requirement, from);
             let (class, causes, reason): (&str, Vec<String>, String) = match latest {
                 None => (
                     "no_result",
@@ -1677,7 +1810,12 @@ impl ProductState {
                             touching(&["item", "quantity", "placement"])
                         }
                         Some(Check::DeflectionAtMost { feature, .. } | Check::FirstFrequencyAtLeast { feature, .. }) => {
+                            let parts = self.verification.structural_parts(from, feature);
                             match self.verification.latest_structural(from, feature) {
+                                Some(_) if parts.len() > 1 => vec![format!(
+                                    "structural records for feature \"{feature}\" on the old revision name more than one part revision ({}), so the hub cannot tell which part the result rests on",
+                                    parts.iter().map(|part| part.as_str()).collect::<Vec<_>>().join(", ")
+                                )],
                                 Some(structural) if !new_items.contains(&Item::PartRevision(structural.content.part_revision.clone())) => vec![format!(
                                     "part revision {} that the structural record names is not on the new revision",
                                     structural.content.part_revision
@@ -1688,7 +1826,7 @@ impl ProductState {
                         None => Vec::new(),
                     };
                     for assumption in &result.content.assumptions {
-                        if self.verification.assumptions.get(assumption).is_some_and(|record| record.answer.as_ref().is_some_and(|answer| !answer.confirmed)) {
+                        if self.verification.assumptions.get(assumption).is_some_and(AssumptionRecord::is_rejected) {
                             causes.push(format!("assumption {assumption} was answered differently"));
                         }
                     }
@@ -1730,12 +1868,74 @@ impl ProductState {
             .filter(|pass| &pass.product_revision == from)
             .map(|pass| json!({ "level": pass.level, "by": pass.passed.by, "at_ms": pass.passed.at_ms }))
             .collect();
-        let descends = self.descends(to, from);
+        let under_new: BTreeSet<&Digest> = self
+            .assumptions_under(to)
+            .into_iter()
+            .map(|(digest, _)| digest)
+            .collect();
         let assumptions: Vec<Value> = self
             .assumptions_under(from)
             .into_iter()
-            .filter(|(_, record)| record.answer.is_none())
-            .map(|(digest, record)| json!({ "assumption": digest, "question": record.content.question, "also_under_new_revision": descends }))
+            .filter(|(_, record)| record.is_open())
+            .map(|(digest, record)| json!({ "assumption": digest, "question": record.content.question, "also_under_new_revision": under_new.contains(digest) }))
+            .collect();
+        // The new revision's change record, only when it starts from `from`.
+        let change = self
+            .gates
+            .changes
+            .get(to)
+            .filter(|change| &change.content.from == from);
+        // What depends on the old revision: products that hold it as a
+        // sub-assembly (at any depth), studies that name it, and its own
+        // assembly check and structural records.
+        let holders: Vec<Value> = self
+            .holders(&BTreeSet::from([from.clone()]))
+            .into_iter()
+            .map(|holder| {
+                let unfinished: Vec<&BuildId> = self
+                    .builds
+                    .builds
+                    .iter()
+                    .filter(|(_, build)| {
+                        &build.product_revision == holder && build.finished.is_none()
+                    })
+                    .map(|(id, _)| id)
+                    .collect();
+                json!({
+                    "product_revision": holder,
+                    "product": self.revisions.get(holder).map(|content| &content.product),
+                    "holds": self.gates.top(holder),
+                    "unfinished_builds": unfinished,
+                })
+            })
+            .collect();
+        let studies: Vec<Value> = self
+            .studies
+            .studies
+            .iter()
+            .filter(|(_, record)| record.candidates.iter().any(|candidate| &candidate.revision == from))
+            .map(|(study, record)| {
+                json!({
+                    "study": study,
+                    "concluded": record.conclusion.is_some(),
+                    "finalist": record.conclusion.as_ref().is_some_and(|conclusion| conclusion.finalists.contains(from)),
+                    "chosen": record.choice.as_ref().is_some_and(|(chosen, _)| chosen == from),
+                })
+            })
+            .collect();
+        let assembly = self.assembly.latest(from).map(|record| {
+            json!({
+                "facts": record.content.facts,
+                "at_ms": record.at_ms,
+                "checks": record.content.checks.iter().map(|check| json!({ "check": check.check, "outcome": check.outcome })).collect::<Vec<_>>(),
+            })
+        });
+        let structural: Vec<Value> = self
+            .verification
+            .structural
+            .iter()
+            .filter(|record| &record.content.product_revision == from)
+            .map(|record| json!({ "feature": record.content.feature, "part_revision": record.content.part_revision, "report": record.content.report, "converged": record.content.converged }))
             .collect();
         let again = requirements
             .iter()
@@ -1763,34 +1963,19 @@ impl ProductState {
         .meta("builds_of_old_revision", builds)
         .meta("old_revision_levels", levels)
         .meta("open_assumptions_on_old_revision", assumptions)
-        .meta("change", json!(self.gates.changes.get(to)));
+        .meta("holders_of_old_revision", holders)
+        .meta("studies_naming_old_revision", studies)
+        .meta("assembly_check_of_old_revision", json!(assembly))
+        .meta("structural_records_of_old_revision", structural)
+        .meta("change", json!(change));
         result.findings.push(
             "A result counts only for the exact revision it was recorded on, so no result of the old revision verifies the new one."
                 .to_owned(),
         );
-        if requirements_unknown(&counts) {
+        if counts.get("basis_unknown").is_some_and(|count| *count > 0) {
             result.findings.push("Some results were measured, witnessed or read from an outside report. Requirements are not tied to items, so the hub cannot say which changed lines they depend on.".to_owned());
         }
         Ok(result)
-    }
-
-    /// Whether `revision` is `ancestor` or replaced it, at any distance.
-    fn descends(&self, revision: &Digest, ancestor: &Digest) -> bool {
-        let mut current = Some(revision.clone());
-        let mut seen = BTreeSet::new();
-        while let Some(digest) = current {
-            if &digest == ancestor {
-                return true;
-            }
-            if !seen.insert(digest.clone()) {
-                return false;
-            }
-            current = self
-                .revisions
-                .get(&digest)
-                .and_then(|content| content.parent.clone());
-        }
-        false
     }
 
     /// The offers, quotes and policy a hub check used that are no longer current.
@@ -1836,8 +2021,4 @@ impl ProductState {
         }
         Ok(causes)
     }
-}
-
-fn requirements_unknown(counts: &BTreeMap<&str, u32>) -> bool {
-    counts.get("basis_unknown").is_some_and(|count| *count > 0)
 }

@@ -286,8 +286,31 @@ fn short(digest: &Digest) -> &str {
     digest.as_str().get(..12).unwrap_or(digest.as_str())
 }
 
+/// The sum of what callers reported for a study's candidates, or `None`
+/// when it is too large to hold.
+fn spent(candidates: &[Candidate], pick: fn(&Spend) -> u64) -> Option<u64> {
+    candidates.iter().try_fold(0u64, |total, candidate| {
+        total.checked_add(pick(&candidate.spend))
+    })
+}
+
+/// Puts a record's text into the review packet as plain words on one line:
+/// line breaks become spaces and Markdown punctuation is escaped, so text a
+/// caller recorded cannot add a heading, a table row, a bullet or a link.
+/// Every record string the packet shows goes through this.
 fn cell(text: &str) -> String {
-    text.replace('|', "\\|").replace(['\n', '\r'], " ")
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\n' | '\r' | '\u{2028}' | '\u{2029}' => out.push(' '),
+            '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '|' | '#' => {
+                out.push('\\');
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 impl StudyState {
@@ -422,12 +445,7 @@ impl StudyState {
                         format!("{revision} is already a candidate of study {study}"),
                     ));
                 }
-                if evaluation.measures.len() != found.content.measures.len() {
-                    return Err(Error::invalid(
-                        "candidate",
-                        "its evaluation does not cover the study's measures",
-                    ));
-                }
+                Self::check_evaluation(&found.content, revision, evaluation, products)?;
                 Self::within_budget(study, found, spend)
             }
             StudyEvent::Concluded {
@@ -478,6 +496,93 @@ impl StudyState {
         }
     }
 
+    /// Checks the shape of an evaluation the hub would write: one gate per
+    /// fixed requirement in order, each the latest hub result for it on this
+    /// revision (recorded just before, by the same command); the study's
+    /// measures in order; and ranked exactly when nothing is wrong. Measure
+    /// values themselves cannot be computed again on replay.
+    fn check_evaluation(
+        content: &StudyContent,
+        revision: &Digest,
+        evaluation: &Evaluation,
+        products: &ProductState,
+    ) -> Result<()> {
+        let refuse = |why: &str| Err(Error::invalid("candidate", why.to_owned()));
+        let covers = evaluation.gates.len() == content.fixed.len()
+            && evaluation
+                .gates
+                .iter()
+                .zip(&content.fixed)
+                .all(|(gate, fixed)| &gate.requirement == fixed);
+        if !covers {
+            return refuse("its gates are not the study's fixed requirements in order");
+        }
+        let names = evaluation.measures.len() == content.measures.len()
+            && evaluation
+                .measures
+                .iter()
+                .zip(&content.measures)
+                .all(|(measure, spec)| measure.name == spec.kind.name());
+        if !names {
+            return refuse("its evaluation does not cover the study's measures in order");
+        }
+        let sound = evaluation
+            .gates
+            .iter()
+            .all(|gate| gate.outcome == Outcome::Passed)
+            && evaluation
+                .measures
+                .iter()
+                .all(|measure| measure.value.is_some());
+        if evaluation.ranked != evaluation.reasons.is_empty() || (evaluation.ranked && !sound) {
+            return refuse(
+                "it is ranked only when every gate passed, every measure is known and no reason is given against it",
+            );
+        }
+        for gate in &evaluation.gates {
+            let latest = products
+                .verification
+                .latest_result(&gate.requirement, revision);
+            let recorded = latest.is_some_and(|result| {
+                result.content.by_hub
+                    && result.content.outcome == gate.outcome
+                    && result.content.finding == gate.finding
+            });
+            if !recorded {
+                return refuse(&format!(
+                    "its gate for fixed requirement {} is not the hub result recorded for it on this revision",
+                    gate.requirement
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks a study event against the time it is recorded, before it is
+    /// written and on replay: a candidate after the study's time is refused.
+    pub(crate) fn check_at(&self, record: &StudyEvent, at_ms: u64) -> Result<()> {
+        if let StudyEvent::CandidateAdded { study, .. } = record {
+            let found = self.study(study)?;
+            Self::within_time(study, found, at_ms)?;
+        }
+        Ok(())
+    }
+
+    /// Refuses a candidate after the study's wall time.
+    fn within_time(study: &StudyId, found: &StudyRecord, now_ms: u64) -> Result<()> {
+        let wall = u64::from(found.content.budget.wall_minutes) * MINUTE_MS;
+        if now_ms >= found.opened.at_ms.saturating_add(wall) {
+            return Err(Error::invalid(
+                "study budget",
+                format!(
+                    "the {} minute(s) of study {study} are spent; conclude it",
+                    found.content.budget.wall_minutes
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     /// Refuses a candidate the budget has no room for.
     fn within_budget(study: &StudyId, found: &StudyRecord, spend: &Spend) -> Result<()> {
         let budget = &found.content.budget;
@@ -490,35 +595,36 @@ impl StudyState {
                 ),
             ));
         }
-        let used = |pick: fn(&Spend) -> u64| -> u64 {
-            found
-                .candidates
-                .iter()
-                .map(|candidate| pick(&candidate.spend))
-                .sum::<u64>()
-                + pick(spend)
+        // Reported figures are caller-supplied: a total too large to hold is refused.
+        let used = |pick: fn(&Spend) -> u64, what: &str| -> Result<u64> {
+            spent(&found.candidates, pick)
+                .and_then(|total| total.checked_add(pick(spend)))
+                .ok_or_else(|| {
+                    Error::invalid(
+                        "study budget",
+                        format!("the reported {what} of study {study} would be too large to add up; report the real figure"),
+                    )
+                })
         };
-        if budget
-            .max_worker_seconds
-            .is_some_and(|limit| used(|s| s.worker_seconds) > limit)
-        {
-            return Err(Error::invalid(
-                "study budget",
-                format!(
-                    "this candidate would take study {study} over its worker time; conclude it"
-                ),
-            ));
+        if let Some(limit) = budget.max_worker_seconds {
+            if used(|s| s.worker_seconds, "worker time")? > limit {
+                return Err(Error::invalid(
+                    "study budget",
+                    format!(
+                        "this candidate would take study {study} over its worker time; conclude it"
+                    ),
+                ));
+            }
         }
-        if budget
-            .max_model_cents
-            .is_some_and(|limit| used(|s| s.model_cents) > limit)
-        {
-            return Err(Error::invalid(
-                "study budget",
-                format!(
-                    "this candidate would take study {study} over its model spend; conclude it"
-                ),
-            ));
+        if let Some(limit) = budget.max_model_cents {
+            if used(|s| s.model_cents, "model spend")? > limit {
+                return Err(Error::invalid(
+                    "study budget",
+                    format!(
+                        "this candidate would take study {study} over its model spend; conclude it"
+                    ),
+                ));
+            }
         }
         Ok(())
     }
@@ -655,12 +761,7 @@ impl ProductState {
         let under = self.assumptions_under(revision);
         let resting: Vec<Digest> = under.iter().map(|(digest, _)| (*digest).clone()).collect();
         let mut reasons = Vec::new();
-        if under.iter().any(|(_, record)| {
-            record
-                .answer
-                .as_ref()
-                .is_some_and(|answer| !answer.confirmed)
-        }) {
+        if under.iter().any(|(_, record)| record.is_rejected()) {
             reasons.push("it rests on an assumption that was answered differently".to_owned());
         }
         let mut gates = Vec::new();
@@ -769,14 +870,16 @@ impl ProductState {
             } => {
                 let found = self.studies.open(&study)?;
                 StudyState::within_budget(&study, found, &spend)?;
-                let wall = u64::from(found.content.budget.wall_minutes) * MINUTE_MS;
-                if env.now_ms >= found.opened.at_ms.saturating_add(wall) {
+                StudyState::within_time(&study, found, env.now_ms)?;
+                if let Some(withdrawn) = found.content.fixed.iter().find(|requirement| {
+                    self.verification
+                        .requirements
+                        .get(*requirement)
+                        .is_some_and(|record| record.withdrawn.is_some())
+                }) {
                     return Err(Error::invalid(
-                        "study budget",
-                        format!(
-                            "the {} minute(s) of study {study} are spent; conclude it",
-                            found.content.budget.wall_minutes
-                        ),
+                        "study",
+                        format!("study {study} has a fixed requirement {withdrawn} that was withdrawn, so no candidate can be judged against it; conclude this study and open a new one"),
                     ));
                 }
                 let (evaluation, results) =
@@ -817,8 +920,13 @@ impl ProductState {
                 let found = self.studies.open(&study)?;
                 let (ranking, finalists, unranked) =
                     rank(&found.content.measures, &found.candidates);
-                let packet =
-                    self.review_packet(&study, found, &ranking, &finalists, &unranked, env)?;
+                let packet = self.review_packet(
+                    &study,
+                    found,
+                    (&ranking, &finalists, &unranked),
+                    tenant,
+                    env,
+                )?;
                 let digest = Digest::of(packet.as_bytes());
                 let result = ToolResult::success(format!(
                     "Concluded study {study}: {} ranked, {} finalist(s), {} not ranked. The review packet says what is not proven first.",
@@ -865,9 +973,6 @@ impl ProductState {
                 let found = self.studies.study(&study)?;
                 let (ranking, finalists, unranked) =
                     rank(&found.content.measures, &found.candidates);
-                let spent = |pick: fn(&Spend) -> u64| -> u64 {
-                    found.candidates.iter().map(|c| pick(&c.spend)).sum()
-                };
                 Ok((
                     Vec::new(),
                     ToolResult::success(format!(
@@ -891,8 +996,9 @@ impl ProductState {
                         json!({
                             "candidates": found.candidates.len(),
                             "minutes": env.now_ms.saturating_sub(found.opened.at_ms) / MINUTE_MS,
-                            "reported_worker_seconds": spent(|s| s.worker_seconds),
-                            "reported_model_cents": spent(|s| s.model_cents),
+                            // Not known (null) when the reported figures are too large to add up.
+                            "reported_worker_seconds": spent(&found.candidates, |s| s.worker_seconds),
+                            "reported_model_cents": spent(&found.candidates, |s| s.model_cents),
                         }),
                     ),
                     None,
@@ -906,9 +1012,8 @@ impl ProductState {
         &self,
         study: &StudyId,
         found: &StudyRecord,
-        ranking: &[Digest],
-        finalists: &[Digest],
-        unranked: &[Digest],
+        (ranking, finalists, unranked): (&[Digest], &[Digest], &[Digest]),
+        tenant: &TenantState,
         env: &Env<'_>,
     ) -> Result<String> {
         let content = &found.content;
@@ -927,6 +1032,32 @@ impl ProductState {
         let mut questions: BTreeMap<String, String> = BTreeMap::new();
         for revision in finalists {
             let label = short(revision);
+            // Measures were computed when the candidate was added; say when,
+            // and flag any that the records no longer give.
+            if let Some(candidate) = by_revision.get(revision) {
+                not_proven.push(format!(
+                    "Candidate {label}: its figures were computed when it was added, at {} ms (Unix time).",
+                    candidate.added.at_ms
+                ));
+                for (spec, measure) in content.measures.iter().zip(&candidate.evaluation.measures) {
+                    let now = self.measure(&spec.kind, revision, tenant, env)?;
+                    let was = measure
+                        .value
+                        .map_or("not known".to_owned(), |value| value.to_string());
+                    match now {
+                        Ok(value) if Some(value) == measure.value => {}
+                        Ok(value) => not_proven.push(format!(
+                            "Candidate {label}: {} was {was} when it was added; computed now it is {value}.",
+                            measure.name
+                        )),
+                        Err(why) => not_proven.push(format!(
+                            "Candidate {label}: {} was {was} when it was added; it cannot be computed now: {}",
+                            measure.name,
+                            cell(&why)
+                        )),
+                    }
+                }
+            }
             let matrix = self.matrix(revision, env)?;
             sections.push_str(&format!("\n### Candidate {label}\n\n| Requirement | Method | State | Finding |\n|---|---|---|---|\n"));
             let mut by_analysis = 0;
@@ -947,7 +1078,8 @@ impl ProductState {
                     "verified_by_measurement" => {}
                     "verified_by_analysis" => by_analysis += 1,
                     _ => not_proven.push(format!(
-                        "Candidate {label}: requirement \"{statement}\" is {state}."
+                        "Candidate {label}: requirement \"{}\" is {state}.",
+                        cell(statement)
                     )),
                 }
             }
@@ -968,28 +1100,29 @@ impl ProductState {
                 .into_iter()
                 .flatten()
             {
-                let question = open["question"].as_str().unwrap_or_default().to_owned();
+                let question = cell(open["question"].as_str().unwrap_or_default());
                 not_proven.push(format!(
                     "Candidate {label} rests on an open assumption: {question}"
                 ));
-                questions.insert(
-                    question,
-                    open["assumed"].as_str().unwrap_or_default().to_owned(),
-                );
+                questions.insert(question, cell(open["assumed"].as_str().unwrap_or_default()));
             }
-            if !self
+            let mut builds = self
                 .builds
                 .builds
                 .values()
-                .any(|build| &build.product_revision == revision)
-            {
-                not_proven.push(format!("Candidate {label}: no unit has been built."));
+                .filter(|build| &build.product_revision == revision);
+            if builds.clone().all(|build| build.finished.is_none()) {
+                not_proven.push(if builds.next().is_some() {
+                    format!("Candidate {label}: a build was started but not finished, so no unit has been built.")
+                } else {
+                    format!("Candidate {label}: no unit has been built.")
+                });
             }
             match self.assembly.latest(revision) {
                 None => not_proven.push(format!("Candidate {label}: no assembly check was run, so fit and clashes are not checked.")),
                 Some(record) => {
                     for check in record.content.checks.iter().filter(|check| check.outcome != Outcome::Passed) {
-                        not_proven.push(format!("Candidate {label}: assembly check {} is {:?}: {}", check.check, check.outcome, check.finding));
+                        not_proven.push(format!("Candidate {label}: assembly check {} is {:?}: {}", cell(&check.check), check.outcome, cell(&check.finding)));
                     }
                 }
             }
