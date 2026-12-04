@@ -630,9 +630,31 @@ impl Hub {
         let mut plan = Plan::new(ToolResult::success(""));
         let source = plan.add_artifact(state, step, STEP_MEDIA_TYPE, "assembly.step");
         let mut taken: BTreeSet<PartId> = state.parts.keys().cloned().collect();
+        // Interfaces name lines by designator, so a part the parent revision
+        // already holds keeps its designator; new parts take numbers no line
+        // of the parent uses.
+        let parent_lines: &[Line] = record
+            .revisions
+            .last()
+            .and_then(|parent| state.products.revisions.get(parent))
+            .map_or(&[], |content| content.lines.as_slice());
+        let mut held: BTreeMap<PartId, Designator> = BTreeMap::new();
+        for line in parent_lines.iter().rev() {
+            if let Item::PartRevision(revision) = &line.item {
+                if let Some(content) = state.revisions.get(revision) {
+                    held.insert(content.part.clone(), line.designator.clone());
+                }
+            }
+        }
+        let mut used: BTreeSet<Designator> = parent_lines
+            .iter()
+            .map(|line| line.designator.clone())
+            .collect();
+        let mut kept: BTreeSet<Designator> = BTreeSet::new();
+        let mut next_number = 0_usize;
         let mut lines = Vec::new();
         let mut summary = Vec::new();
-        for (index, part) in tree.into_iter().enumerate() {
+        for part in tree {
             if part.placements.is_empty() {
                 return Err(Error::invalid(
                     "STEP assembly",
@@ -692,7 +714,19 @@ impl Hub {
                 .collect::<Result<Vec<_>>>()?;
             let count = Decimal::from_whole(placements.len() as u64)
                 .ok_or_else(|| Error::invalid("STEP assembly", "a part has too many instances"))?;
-            let designator = Designator::parse(&format!("A{:03}", index + 1))?;
+            let designator = match held.remove(&part_id) {
+                Some(designator) => {
+                    kept.insert(designator.clone());
+                    designator
+                }
+                None => loop {
+                    next_number += 1;
+                    let candidate = Designator::parse(&format!("A{next_number:03}"))?;
+                    if used.insert(candidate.clone()) {
+                        break candidate;
+                    }
+                },
+            };
             summary.push(json!({ "designator": designator, "part": part_id, "name": part.name, "quantity": placements.len(), "part_revision": revision, "reused": reused }));
             lines.push(Line {
                 designator,
@@ -706,6 +740,14 @@ impl Hub {
                 placements,
             });
         }
+        // A revision's lines are in designator order, and "A1000" sorts before "A101".
+        lines.sort_by(|a, b| a.designator.cmp(&b.designator));
+        summary.sort_by(|a, b| a["designator"].as_str().cmp(&b["designator"].as_str()));
+        let dropped: Vec<String> = parent_lines
+            .iter()
+            .filter(|line| !kept.contains(&line.designator))
+            .map(|line| line.designator.to_string())
+            .collect();
         let content = ProductRevisionContent {
             product: product.clone(),
             parent: record.revisions.last().cloned(),
@@ -719,7 +761,14 @@ impl Hub {
         .meta("product", product.as_str())
         .meta("product_revision", revision.as_str())
         .meta("lines", summary)
+        .meta("not_carried_over", json!(dropped))
         .next("Run assembly.check on the new product revision.");
+        if !dropped.is_empty() {
+            plan.result.findings.push(format!(
+                "Lines of the parent revision not carried over: {}. Add back any that still belong with product.update.",
+                super::bounded_list(&dropped, ", ", "line(s)")
+            ));
+        }
         let env = self.product_env(context, state, shop, true)?;
         let mut result = std::mem::replace(&mut plan.result, ToolResult::success(""));
         let records = state.products.with_change(

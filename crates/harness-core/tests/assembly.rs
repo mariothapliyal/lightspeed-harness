@@ -1128,3 +1128,95 @@ fn holes_of_turned_parts_pair_when_the_rotation_is_written_to_four_places() {
     assert_eq!(state_of, "passed", "{finding}");
     assert!(finding.starts_with("4 pair(s)"), "{finding}");
 }
+
+fn import_stack(hub: &Hub, parts: Value) -> ToolResult {
+    assembly(
+        hub,
+        AssemblyCommand::ImportStep {
+            change: None,
+            product: ProductId::parse("stack").unwrap(),
+            step: FileBytes(serde_json::to_vec(&json!({ "parts": parts })).unwrap()),
+        },
+    )
+}
+
+fn create_stack(hub: &Hub) {
+    ok(product(
+        hub,
+        ProductCommand::Create {
+            product: ProductId::parse("stack").unwrap(),
+            name: "Stack".into(),
+        },
+    ));
+}
+
+#[test]
+fn a_step_assembly_of_a_thousand_parts_imports_in_designator_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path(), Some(StandIn { broken: false }));
+    create_stack(&hub);
+    let parts: Vec<Value> = (0..1000)
+        .map(|index| {
+            let size = 10.0 + f64::from(index) / 100.0;
+            json!({ "name": format!("p{index}"), "shape": { "size": [size, 10.0, 1.0], "holes": [] }, "at": [[0, 0, index * 2]] })
+        })
+        .collect();
+    let imported = ok(import_stack(&hub, json!(parts)));
+    let revision = digest(&imported, "product_revision");
+    let state = hub.state(&mario().tenant).unwrap();
+    let lines = &state.products.revisions[&revision].lines;
+    assert_eq!(lines.len(), 1000);
+    assert!(lines
+        .windows(2)
+        .all(|pair| pair[0].designator < pair[1].designator));
+    assert!(lines.iter().any(|line| line.designator.as_str() == "A1000"));
+}
+
+#[test]
+fn a_re_import_keeps_designators_and_names_the_lines_it_did_not_carry_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path(), Some(StandIn { broken: false }));
+    fixture(&hub);
+    create_stack(&hub);
+    let shape = |bytes: Vec<u8>| serde_json::from_slice::<Value>(&bytes).unwrap();
+    let base_part = json!({ "name": "Base", "shape": shape(base(0.0)), "at": [[0, 0, 0]] });
+    let cover_part = json!({ "name": "Cover", "shape": shape(cover()), "at": [[0, 0, 11]] });
+    let first = ok(import_stack(&hub, json!([base_part, cover_part])));
+    let first_revision = digest(&first, "product_revision");
+    // A person adds the screws by hand.
+    let state = hub.state(&mario().tenant).unwrap();
+    let mut lines = serde_json::to_value(&state.products.revisions[&first_revision].lines).unwrap();
+    lines.as_array_mut().unwrap().push(json!({ "designator": "F1", "item": { "catalogue": "m5x16" }, "quantity": { "value": 4, "unit": "each" }, "route": "buy" }));
+    ok(product(
+        &hub,
+        ProductCommand::Revise {
+            change: None,
+            product: ProductId::parse("stack").unwrap(),
+            parent: Some(first_revision),
+            lines: serde_json::from_value(lines).unwrap(),
+        },
+    ));
+
+    // The CAD file gains a part, listed first.
+    let washer = json!({ "name": "Washer", "shape": { "size": [5.0, 5.0, 1.0], "holes": [] }, "at": [[0, 0, 20]] });
+    let again = ok(import_stack(&hub, json!([washer, base_part, cover_part])));
+    let by_name: BTreeMap<String, String> = again.metadata["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|line| {
+            (
+                line["name"].as_str().unwrap().to_owned(),
+                line["designator"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(by_name["Base"], "A001");
+    assert_eq!(by_name["Cover"], "A002");
+    assert_eq!(by_name["Washer"], "A003");
+    assert_eq!(again.metadata["not_carried_over"], json!(["F1"]));
+    assert!(
+        again.findings.iter().any(|finding| finding.contains("F1")),
+        "{again:#?}"
+    );
+}
