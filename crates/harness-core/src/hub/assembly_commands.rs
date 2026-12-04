@@ -109,12 +109,9 @@ impl Hub {
             AssemblyCommand::Check { revision } => {
                 let (content, facts) = self.check_assembly(context, state, shop, &revision)?;
                 let mut plan = Plan::new(ToolResult::success(""));
+                // `add_artifact` returns the digest of the bytes, which the content already names.
                 let stored =
                     plan.add_artifact(state, facts, "application/json", "assembly-facts.json");
-                let content = AssemblyCheckContent {
-                    facts: stored.clone(),
-                    ..content
-                };
                 let passed = content
                     .checks
                     .iter()
@@ -157,8 +154,8 @@ impl Hub {
         }
     }
 
-    /// Runs the worker and judges its facts. Returns the result with a
-    /// placeholder facts digest, and the facts as bytes to store.
+    /// Runs the worker and judges its facts. Returns the result, which names
+    /// the facts by digest, and the facts as bytes to store.
     fn check_assembly(
         &self,
         context: &Context,
