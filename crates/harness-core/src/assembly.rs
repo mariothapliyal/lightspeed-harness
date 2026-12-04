@@ -50,7 +50,13 @@ impl SignedDecimal {
             Some(rest) => (true, rest),
             None => (false, text),
         };
-        let value = i64::try_from(Decimal::parse(digits)?.micro())
+        let magnitude = Decimal::parse(digits).map_err(|_| {
+            Error::invalid(
+                "number",
+                format!("{text:?} is not a number with at most six decimal places, such as 4, -12.5 or 0.25"),
+            )
+        })?;
+        let value = i64::try_from(magnitude.micro())
             .map_err(|_| Error::invalid("number", format!("{text} is too large")))?;
         Ok(Self(if negative { -value } else { value }))
     }
@@ -677,6 +683,10 @@ mod tests {
             assert_eq!(SignedDecimal::parse(text).unwrap().to_string(), canonical);
         }
         assert!(SignedDecimal::parse("--1").is_err());
+        // The refusal names the text as given, sign and all, and what a number looks like.
+        let refusal = SignedDecimal::parse("-1.5x").unwrap_err().to_string();
+        assert!(refusal.contains("-1.5x"), "{refusal}");
+        assert!(refusal.contains("-12.5"), "{refusal}");
         assert!(SignedDecimal::parse("1e3").is_err());
         let moved: Placement = serde_json::from_str(r#"{"at":[10,-5.5,"0"]}"#).unwrap();
         assert_eq!(
