@@ -421,7 +421,8 @@ impl Hub {
             },
             None => None,
         };
-        let mut total_mg: u128 = 0;
+        // `None` once the total no longer fits; a saturated part mass fails the same way.
+        let mut total_mg: Option<u128> = Some(0);
         let mut unknown = Vec::new();
         for (index, line) in lines.iter().enumerate() {
             let count = (line.quantity.unit == Unit::Each)
@@ -431,7 +432,7 @@ impl Hub {
                 Item::PartRevision(part_revision) => part_of_line.get(&index).and_then(|part| {
                     let material = state.revisions.get(part_revision)?.material.as_ref()?;
                     let density = book.as_ref()?.1.materials.get(material)?.density_kg_m3;
-                    let mg = facts.parts[*part].volume_mm3 * density * 1e-3;
+                    let mg = facts.parts.get(*part)?.volume_mm3 * density * 1e-3;
                     (mg.is_finite() && mg >= 0.0).then_some(mg.round() as u128)
                 }),
                 Item::Catalogue(id) => state
@@ -443,23 +444,31 @@ impl Hub {
                 Item::ProductRevision(_) | Item::External(_) => None,
             };
             match (each_mg, count) {
-                (Some(each), Some(count)) => total_mg += each * u128::from(count),
+                (Some(each), Some(count)) => {
+                    total_mg = total_mg.and_then(|total| {
+                        each.checked_mul(u128::from(count))
+                            .and_then(|mg| total.checked_add(mg))
+                    });
+                }
                 _ => unknown.push(line.designator.to_string()),
             }
         }
-        let mass = unknown
-            .is_empty()
-            .then(|| u64::try_from(total_mg).ok())
-            .flatten();
+        let total = total_mg.and_then(|mg| u64::try_from(mg).ok());
+        let mass = if unknown.is_empty() { total } else { None };
         checks.push(match mass {
             Some(mg) => result("mass", Outcome::Passed, format!("The assembly weighs {:.3} g.", mg as f64 / 1000.0)),
-            None => result(
+            None if !unknown.is_empty() => result(
                 "mass",
                 Outcome::Uncertain,
                 format!(
-                    "No mass for line(s) {}: a part needs a material with a declared density in the shop price book, a catalogue item needs a mass attribute, and each needs a whole count.",
-                    list(&unknown)
+                    "No mass is known for this line: {}. A part needs a material with a declared density in the shop price book, a catalogue item needs a mass attribute, and each needs a whole count.",
+                    super::bounded_list(&unknown, ", ", "line(s)")
                 ),
+            ),
+            None => result(
+                "mass",
+                Outcome::Uncertain,
+                "The total mass is too large to hold in milligrams, so it is not reported; check the part volumes the worker measured.",
             ),
         });
 
@@ -486,6 +495,13 @@ impl Hub {
         };
         if facts.parts.len() != parts.len() {
             return Err(bad("the number of parts differs from the request"));
+        }
+        if facts
+            .parts
+            .iter()
+            .any(|part| !(part.volume_mm3.is_finite() && part.volume_mm3 >= 0.0))
+        {
+            return Err(bad("a part's volume is negative or not a number"));
         }
         let wanted: usize = parts.iter().map(|part| part.placements.len()).sum();
         let mut seen = BTreeSet::new();
@@ -522,6 +538,13 @@ impl Hub {
             .any(|overlap| overlap.a >= facts.instances.len() || overlap.b >= facts.instances.len())
         {
             return Err(bad("an overlap names an unknown instance"));
+        }
+        if facts
+            .overlaps
+            .iter()
+            .any(|overlap| !(overlap.volume_mm3.is_finite() && overlap.volume_mm3 >= 0.0))
+        {
+            return Err(bad("an overlap's volume is negative or not a number"));
         }
         Ok(())
     }
