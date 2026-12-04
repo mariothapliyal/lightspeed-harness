@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::assembly::{AssemblyCheckRecord, CheckResult};
 use crate::canonical;
 use crate::design::SourceKind;
 use crate::error::{Error, Result};
@@ -718,6 +719,62 @@ impl ProductState {
         Ok(())
     }
 
+    /// Whether the latest assembly check of a revision still describes the
+    /// product's interfaces and fasteners.
+    ///
+    /// LANE MERGE: this is the one call site for the out-of-date test. Once
+    /// lane 2's `AssemblyState::is_current(..)` lands (fix-rules decision
+    /// "Uncertain assembly checks at the prototype gate"), the body becomes
+    /// `self.assembly.is_current(..)` with the product's interface set. Until
+    /// then it says yes, so an out-of-date check is not caught here yet.
+    fn assembly_is_current(&self, _record: &AssemblyCheckRecord) -> bool {
+        true
+    }
+
+    /// Whether a person may accept an uncertain assembly check at
+    /// `prototype`: only where the hub cannot check a line, or knows no mass
+    /// for one. Decided from the check's name and the revision's lines, not
+    /// from the finding's words: `mass` always; `completeness` and
+    /// `interference` only when every part line is placed, so what is left
+    /// unchecked is a line the hub cannot open; an interface or a fastener
+    /// never.
+    fn assembly_uncertain_acceptable(
+        check: &CheckResult,
+        content: &ProductRevisionContent,
+    ) -> bool {
+        if check.outcome != Outcome::Uncertain {
+            return false;
+        }
+        match check.check.as_str() {
+            "mass" => true,
+            "completeness" | "interference" => content.lines.iter().all(|line| {
+                !matches!(line.item, Item::PartRevision(_)) || !line.placements.is_empty()
+            }),
+            _ => false,
+        }
+    }
+
+    /// The uncertain check of the latest current assembly check that an
+    /// acceptance key `assembly:<check>:uncertain` names, when a person may
+    /// accept it.
+    fn acceptable_assembly_key(&self, revision: &Digest, key: &str) -> bool {
+        let Some(name) = key
+            .strip_prefix("assembly:")
+            .and_then(|rest| rest.strip_suffix(":uncertain"))
+        else {
+            return false;
+        };
+        let (Some(content), Some(record)) =
+            (self.revisions.get(revision), self.assembly.latest(revision))
+        else {
+            return false;
+        };
+        self.assembly_is_current(record)
+            && record.content.checks.iter().any(|check| {
+                check.check == name && Self::assembly_uncertain_acceptable(check, content)
+            })
+    }
+
     fn gate_prototype(
         &self,
         content: &ProductRevisionContent,
@@ -731,21 +788,37 @@ impl ProductState {
                 "assembly:not_checked",
                 "No assembly check is recorded for this exact revision. Run assembly.check on it.",
             ),
+            Some(record) if !self.assembly_is_current(record) => {
+                out.assembly_check = Some(record.content.facts.clone());
+                out.missing(
+                    "assembly:out_of_date",
+                    "The latest assembly check of this revision was run before the product's interfaces or fasteners last changed. Run the assembly check again.",
+                );
+            }
             Some(record) => {
                 out.assembly_check = Some(record.content.facts.clone());
                 let mut all = true;
                 for check in &record.content.checks {
                     if check.outcome != Outcome::Passed {
                         all = false;
-                        out.missing(
-                            format!("assembly:{}:{}", check.check, outcome_word(check.outcome)),
-                            format!(
-                                "Assembly check {} is {}: {} Fix it and run assembly.check again.",
-                                check.check,
-                                outcome_word(check.outcome),
-                                check.finding
-                            ),
-                        );
+                        let acceptable = Self::assembly_uncertain_acceptable(check, content);
+                        out.missing.push(Condition {
+                            key: format!("assembly:{}:{}", check.check, outcome_word(check.outcome)),
+                            text: if acceptable {
+                                format!(
+                                    "Assembly check {} is uncertain: {} The hub cannot check this line, or knows no mass for it; a named person may accept it with gate.accept.",
+                                    check.check, check.finding
+                                )
+                            } else {
+                                format!(
+                                    "Assembly check {} is {}: {} Fix it and run assembly.check again.",
+                                    check.check,
+                                    outcome_word(check.outcome),
+                                    check.finding
+                                )
+                            },
+                            acceptable,
+                        });
                     }
                 }
                 if all {
@@ -1256,9 +1329,15 @@ impl ProductState {
                 let refuse = || {
                     Error::invalid(
                         "acceptance",
-                        format!("{} is not a finding a person may accept: only a requirement not verified by measurement at pilot can be accepted, and only while the hub reports it", content.key),
+                        format!("{} is not a finding a person may accept: only a requirement not verified by measurement at pilot, or an assembly check at prototype that is uncertain because the hub cannot check a line or knows no mass for it, can be accepted, and only while the hub reports it", content.key),
                     )
                 };
+                if content.level == Level::Prototype {
+                    if !self.acceptable_assembly_key(&content.product_revision, &content.key) {
+                        return Err(refuse());
+                    }
+                    return Ok(());
+                }
                 if content.level != Level::Pilot {
                     return Err(refuse());
                 }
@@ -1430,7 +1509,7 @@ impl ProductState {
                 if !reported.acceptable {
                     return Err(Error::invalid(
                         "acceptance",
-                        format!("{key} is not a finding a person may accept: only a requirement not verified by measurement at pilot can be accepted"),
+                        format!("{key} is not a finding a person may accept: only a requirement not verified by measurement at pilot, or an assembly check at prototype that is uncertain because the hub cannot check a line or knows no mass for it, can be accepted"),
                     ));
                 }
                 let content = AcceptanceContent {

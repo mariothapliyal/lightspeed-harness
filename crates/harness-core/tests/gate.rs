@@ -1374,3 +1374,139 @@ fn pilot_does_not_count_a_hub_result_whose_offers_changed() {
     let reopened = open(w.root.path(), &w.clock, &w.drift);
     assert_eq!(reopened.verify(&actor("mario").tenant).unwrap(), live);
 }
+
+/// The fixture's product with a label that states no mass, so the
+/// assembly check cannot weigh it. Concept is passed.
+fn with_unweighed_label(hub: &Hub, f: &Fixture) -> Digest {
+    ok(product(
+        hub,
+        "mario",
+        ProductCommand::Sourcing(SourcingCommand::AddCatalogueItem {
+            item: CatalogueId::parse("label").unwrap(),
+            content: serde_json::from_value(json!({ "name": "Label", "class": "label", "attributes": { "colour": { "text": "white" } } })).unwrap(),
+        }),
+    ));
+    offer(
+        hub,
+        json!({
+            "item": { "catalogue": "label" }, "supplier": "print-co", "url": "https://example.com/label",
+            "price": { "minor_units": 30, "currency": "NZD", "gst": "excluded" },
+            "pack": { "value": 1, "unit": "each" }, "attributes": { "colour": { "text": "white" } }
+        }),
+        "<html>label</html>",
+    );
+    let mut with_label = lines(&f.plate, 4);
+    with_label.as_array_mut().unwrap().push(json!({ "designator": "L1", "item": { "catalogue": "label" }, "quantity": { "value": 1, "unit": "each" }, "route": "buy" }));
+    let first = digest(&ok(revise(hub, None, with_label, None)), "product_revision");
+    require(hub, cost_requirement());
+    ok(pass(hub, "mario", &first, Level::Concept));
+    first
+}
+
+#[test]
+fn prototype_lets_a_person_accept_a_mass_the_hub_cannot_know() {
+    let w = world();
+    let hub = &w.hub;
+    let f = fixture(hub);
+    let first = with_unweighed_label(hub, &f);
+    let checked = ok(assembly_check(hub, &first));
+    assert_eq!(checked.metadata["passed"], false, "{checked:#?}");
+
+    let prototype = check(hub, &first, Level::Prototype);
+    assert_eq!(
+        keys(&prototype, "missing"),
+        set(&["assembly:mass:uncertain"])
+    );
+    assert_eq!(prototype.metadata["missing"][0]["acceptable"], true);
+    refused(
+        &accept(
+            hub,
+            "agent-1",
+            &first,
+            Level::Prototype,
+            "assembly:mass:uncertain",
+        ),
+        "not a declared approver",
+    );
+    ok(accept(
+        hub,
+        "mario",
+        &first,
+        Level::Prototype,
+        "assembly:mass:uncertain",
+    ));
+    ok(pass(hub, "mario", &first, Level::Prototype));
+    let live = hub.state(&actor("mario").tenant).unwrap();
+    let reopened = open(w.root.path(), &w.clock, &w.drift);
+    assert_eq!(reopened.verify(&actor("mario").tenant).unwrap(), live);
+}
+
+#[test]
+fn prototype_does_not_let_a_person_accept_an_interface_the_hub_could_not_judge() {
+    let w = world();
+    let hub = &w.hub;
+    let f = fixture(hub);
+    let first = with_unweighed_label(hub, &f);
+    // The screws are a catalogue item, not a placed part: the interface cannot be judged.
+    ok(product(
+        hub,
+        "mario",
+        ProductCommand::Assembly(AssemblyCommand::DefineInterface {
+            content: serde_json::from_value(
+                json!({ "product": "box", "name": "joint", "a": "P1", "b": "F1", "holes": 4 }),
+            )
+            .unwrap(),
+        }),
+    ));
+    ok(assembly_check(hub, &first));
+    let key = "assembly:interface:joint:uncertain";
+    let prototype = check(hub, &first, Level::Prototype);
+    let found = prototype.metadata["missing"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|condition| condition["key"] == key)
+        .unwrap()
+        .clone();
+    assert_eq!(found["acceptable"], false);
+    refused(
+        &accept(hub, "mario", &first, Level::Prototype, key),
+        "not a finding a person may accept",
+    );
+
+    // A forged acceptance of it fails replay.
+    let tenant = actor("mario").tenant;
+    let log = FsEventLog::new(w.root.path());
+    let mut events = log.read(&tenant).unwrap();
+    let content = AcceptanceContent {
+        product_revision: first,
+        level: Level::Prototype,
+        key: key.into(),
+        reason: "Looks fine.".into(),
+    };
+    events.append(
+        &mut log
+            .append_all(
+                &tenant,
+                &ActorId::parse("mario").unwrap(),
+                START,
+                None,
+                vec![EventKind::Product {
+                    record: ProductEvent::Gate {
+                        record: GateEvent::Accepted {
+                            acceptance: content.id().unwrap(),
+                            content,
+                        },
+                    },
+                }],
+            )
+            .unwrap(),
+    );
+    let error = TenantState::replay(&events).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("not a finding a person may accept"),
+        "{error}"
+    );
+}
