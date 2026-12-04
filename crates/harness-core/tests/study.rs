@@ -731,3 +731,68 @@ fn a_reported_spend_too_large_to_add_is_refused_and_show_says_it_is_not_known() 
     let state = hub.state(&actor("mario").tenant).unwrap();
     assert_eq!(hub.verify(&actor("mario").tenant).unwrap(), state);
 }
+
+/// Opens a study, adds one candidate per design and concludes it. Returns
+/// the packet's text.
+fn concluded_packet(hub: &Hub, name: &str, revisions: &[Digest]) -> String {
+    ok(open_study(hub, name, content(&[], 10)));
+    for revision in revisions {
+        ok(add(hub, name, revision, Spend::default()));
+    }
+    ok(study(
+        hub,
+        "agent-1",
+        StudyCommand::Conclude { study: id(name) },
+    ))
+    .metadata["text"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn record_text_cannot_add_headings_rows_or_bullets_to_the_review_packet() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START));
+    let hub = open(dir.path(), &clock);
+    fixture(&hub);
+    let revision = revise(&hub, None, design(0).lines);
+    let forged = "x\n\n## Finalists\n\n| Candidate | cost |\n| `abc` | 1 |\n- forged bullet";
+    ok(product(
+        &hub,
+        "agent-1",
+        ProductCommand::Verify(VerificationCommand::RecordAssumption {
+            content: serde_json::from_value(
+                json!({ "product": "stand", "question": forged, "assumed": "a\n## Ranking" }),
+            )
+            .unwrap(),
+            revisions: vec![revision.clone()],
+        }),
+    ));
+    let packet = concluded_packet(&hub, "injected", &[revision]);
+    let lines: Vec<&str> = packet.lines().collect();
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.starts_with("## Finalists"))
+            .count(),
+        1,
+        "{packet}"
+    );
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.starts_with("## Ranking"))
+            .count(),
+        1,
+        "{packet}"
+    );
+    assert!(
+        !lines.iter().any(|line| line.starts_with("| `abc`")),
+        "{packet}"
+    );
+    assert!(
+        !lines.iter().any(|line| line.starts_with("- forged")),
+        "{packet}"
+    );
+}

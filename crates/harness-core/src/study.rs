@@ -294,8 +294,23 @@ fn spent(candidates: &[Candidate], pick: fn(&Spend) -> u64) -> Option<u64> {
     })
 }
 
+/// Puts a record's text into the review packet as plain words on one line:
+/// line breaks become spaces and Markdown punctuation is escaped, so text a
+/// caller recorded cannot add a heading, a table row, a bullet or a link.
+/// Every record string the packet shows goes through this.
 fn cell(text: &str) -> String {
-    text.replace('|', "\\|").replace(['\n', '\r'], " ")
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\n' | '\r' | '\u{2028}' | '\u{2029}' => out.push(' '),
+            '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '|' | '#' => {
+                out.push('\\');
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 impl StudyState {
@@ -954,7 +969,8 @@ impl ProductState {
                     "verified_by_measurement" => {}
                     "verified_by_analysis" => by_analysis += 1,
                     _ => not_proven.push(format!(
-                        "Candidate {label}: requirement \"{statement}\" is {state}."
+                        "Candidate {label}: requirement \"{}\" is {state}.",
+                        cell(statement)
                     )),
                 }
             }
@@ -975,14 +991,11 @@ impl ProductState {
                 .into_iter()
                 .flatten()
             {
-                let question = open["question"].as_str().unwrap_or_default().to_owned();
+                let question = cell(open["question"].as_str().unwrap_or_default());
                 not_proven.push(format!(
                     "Candidate {label} rests on an open assumption: {question}"
                 ));
-                questions.insert(
-                    question,
-                    open["assumed"].as_str().unwrap_or_default().to_owned(),
-                );
+                questions.insert(question, cell(open["assumed"].as_str().unwrap_or_default()));
             }
             if !self
                 .builds
@@ -996,7 +1009,7 @@ impl ProductState {
                 None => not_proven.push(format!("Candidate {label}: no assembly check was run, so fit and clashes are not checked.")),
                 Some(record) => {
                     for check in record.content.checks.iter().filter(|check| check.outcome != Outcome::Passed) {
-                        not_proven.push(format!("Candidate {label}: assembly check {} is {:?}: {}", check.check, check.outcome, check.finding));
+                        not_proven.push(format!("Candidate {label}: assembly check {} is {:?}: {}", cell(&check.check), check.outcome, cell(&check.finding)));
                     }
                 }
             }
