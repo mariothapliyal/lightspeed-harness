@@ -1,7 +1,7 @@
 ---
 title: "Harness: data model"
 status: Current
-last_updated_utc: "2026-12-02"
+last_updated_utc: "2026-12-04"
 ---
 
 # Data model
@@ -29,7 +29,7 @@ The data model is the product. Models and machines will change; the record of wh
 
 The Quoting-engine already has `Claim` and `PartRecord` with source and conflict handling. These records extend that idea from quoting to the whole job.
 
-Every record above is about one part. Records for a product made of several items are specified in [product development](19-product-development.md#records). Product, product revision, line, catalogue item, offer and build are built; interface is proposed.
+Every record above is about one part. Records for a product made of several items are specified in [product development](19-product-development.md#records). All ten of the new records in that list are built: product, product revision, line, catalogue item, offer, interface, design submission, design study, build and gate decision. An interface is a set of hole pairs that must line up. It does not check that two faces touch, a fit class or a keep-out volume ([limits of assembly](19-product-development.md#limits-of-assembly)).
 
 ## The chain
 

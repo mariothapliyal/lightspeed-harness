@@ -1,7 +1,7 @@
 ---
 title: "Getting started with the Lightspeed Harness"
 status: Current
-last_updated_utc: "2026-12-02"
+last_updated_utc: "2026-12-04"
 ---
 
 # Run the Lightspeed Harness on your laptop
@@ -16,7 +16,7 @@ You need a Mac with an Apple chip (M1 or newer) and macOS Ventura 13 or later. Y
 4. Click **Try the sample**, then **Import and inspect**. The part opens on its **Inspect** step: the drawing shows balloon 1 on a ⌀20 through hole, and the **Characteristics** table lists it with the 100 × 60 × 10 mm envelope. To use your own file, click **Import part** and pick a STEP or STL file. For STL, select the unit used when the file was exported; the app never guesses it.
 5. Work through the steps across the top of the part: **Requirements** (record and confirm what the part must meet), **Manufacturability** (checks against the machines declared under **Shop**) and **Quote**. A quote needs a confirmed requirement, a passing manufacturability check and a declared price book.
 
-**Products** (in the sidebar) is for something made of several items: made parts, bought items and sub-assemblies. Click **New product**, give it a name and, if you have one, a parts list file (CSV, Markdown or `bom.toml`). The tabs show the parts list, the cost at a build quantity, supplier offers, a build checklist and the product's requirements. A cost stays marked incomplete until every line has a price; the app never fills one in.
+**Products** (in the sidebar) is for something made of several items: made parts, bought items and sub-assemblies. Click **New product**, give it a name (the identifier is filled in from the name, and you can change it) and, if you have one, a parts list file (CSV, Markdown or `bom.toml`). The tabs, BOM, COST, SOURCING, BUILD and REQUIREMENTS, show the parts list, the cost at a build quantity, supplier offers, a build checklist and the product's requirements. A cost stays marked incomplete until every line has a price; the app never fills one in.
 
 The app keeps its data in `~/Library/Application Support/Lightspeed Harness`. It doesn’t change your original file, connect to an X1, or send instructions to any machine.
 
