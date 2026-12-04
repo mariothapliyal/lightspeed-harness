@@ -116,7 +116,10 @@ private struct OpenExperimentSheet: View {
             Text("The specification fixes the arms and the pass rule before any trial is recorded. See docs/16-rnd-harness.md for the format.")
                 .font(Typeface.caption).foregroundStyle(Palette.secondary).fixedSize(horizontal: false, vertical: true)
             LabeledField(label: "Experiment identifier") {
-                TextField("stepover-finish-2026", text: Binding(get: { id }, set: { id = Format.slug($0) })).fieldStyle().font(Typeface.mono(12))
+                TextField("stepover-finish-2026", text: $id).fieldStyle().font(Typeface.mono(12))
+            }
+            if !id.isEmpty && !Format.isIdentifier(id) {
+                MonoLabel("Use 1 to 64 characters from a to z, 0 to 9, - and _", color: Palette.critical)
             }
             HStack {
                 Text(spec?.lastPathComponent ?? "No specification chosen").font(Typeface.mono(11.5)).foregroundStyle(Palette.text)
@@ -140,7 +143,7 @@ private struct OpenExperimentSheet: View {
                 }
                 .buttonStyle(AccentButtonStyle())
                 .keyboardShortcut(.defaultAction)
-                .disabled(id.isEmpty || spec == nil)
+                .disabled(!Format.isIdentifier(id) || spec == nil)
             }
         }
         .padding(24)
