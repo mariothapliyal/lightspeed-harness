@@ -1062,7 +1062,7 @@ impl ProductState {
                     }
                 }
             },
-            Check::NoInterference => self.from_assembly(revision, |record| {
+            Check::NoInterference => self.decide_from_assembly(revision, |record| {
                 record
                     .content
                     .checks
@@ -1072,7 +1072,7 @@ impl ProductState {
                         (result.outcome, result.finding.clone())
                     })
             }),
-            Check::InterfacesMatch => self.from_assembly(revision, |record| {
+            Check::InterfacesMatch => self.decide_from_assembly(revision, |record| {
                 let joints: Vec<_> = record
                     .content
                     .checks
@@ -1088,7 +1088,7 @@ impl ProductState {
                     None => (Outcome::Passed, format!("All {} interface and joint check(s) passed.", joints.len())),
                 }
             }),
-            Check::MassAtMost { grams } => self.from_assembly(revision, |record| match record.content.mass_mg {
+            Check::MassAtMost { grams } => self.decide_from_assembly(revision, |record| match record.content.mass_mg {
                 Some(mg) => (
                     decide(u128::from(mg) * 1000 <= u128::from(grams.micro())),
                     format!("The assembly weighs {:.3} g; the limit is {grams} g.", mg as f64 / 1000.0),
@@ -1098,14 +1098,14 @@ impl ProductState {
                     "The assembly's mass is not known for every line, so it cannot be compared with the limit.".to_owned(),
                 ),
             }),
-            Check::DeflectionAtMost { feature, mm } => self.from_structural(revision, feature, |measured, label| (
+            Check::DeflectionAtMost { feature, mm } => self.decide_from_structural(revision, feature, |measured, label| (
                 decide(measured.deflection_mm.unsigned_abs_micro() <= mm.micro()),
                 format!(
                     "{label}: deflection {} mm; the limit is {mm} mm either way.",
                     measured.deflection_mm
                 ),
             )),
-            Check::FirstFrequencyAtLeast { feature, hz } => self.from_structural(revision, feature, |measured, label| match measured.first_frequency_hz {
+            Check::FirstFrequencyAtLeast { feature, hz } => self.decide_from_structural(revision, feature, |measured, label| match measured.first_frequency_hz {
                 Some(found) => (
                     decide(found.micro() >= hz.micro()),
                     format!("{label}: first natural frequency {found} Hz; the least allowed is {hz} Hz."),
@@ -1134,7 +1134,7 @@ impl ProductState {
     }
 
     /// An assembly-family check, decided from the revision's latest assembly check.
-    fn from_assembly(
+    fn decide_from_assembly(
         &self,
         revision: &Digest,
         decide: impl FnOnce(&crate::assembly::AssemblyCheckRecord) -> (Outcome, String),
@@ -1163,7 +1163,7 @@ impl ProductState {
 
     /// A structural-family check, decided from the latest converged structural
     /// record for the revision and feature, given its measurements and a label.
-    fn from_structural(
+    fn decide_from_structural(
         &self,
         revision: &Digest,
         feature: &str,
