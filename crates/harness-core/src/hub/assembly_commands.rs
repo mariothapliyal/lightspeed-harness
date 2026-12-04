@@ -698,6 +698,13 @@ impl Hub {
             .collect();
         let mut kept: BTreeSet<Designator> = BTreeSet::new();
         let mut next_number = 0_usize;
+        // The first recorded revision of each geometry, as a scan in digest order would find it.
+        let mut by_geometry: BTreeMap<&Digest, (&Digest, &RevisionContent)> = BTreeMap::new();
+        for (revision, content) in &state.revisions {
+            if let Some(geometry) = content.artifacts.get("geometry") {
+                by_geometry.entry(geometry).or_insert((revision, content));
+            }
+        }
         let mut lines = Vec::new();
         let mut summary = Vec::new();
         for part in tree {
@@ -714,10 +721,7 @@ impl Hub {
                 &format!("{}.step", part.name),
             );
             // The same geometry already recorded is the same part, whatever it is called here.
-            let known = state
-                .revisions
-                .iter()
-                .find(|(_, content)| content.artifacts.get("geometry") == Some(&geometry));
+            let known = by_geometry.get(&geometry).copied();
             let (revision, part_id, reused) = match known {
                 Some((revision, content)) => (revision.clone(), content.part.clone(), true),
                 None => {
