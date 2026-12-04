@@ -163,7 +163,7 @@ struct CostTab: View {
                                   color: line["missing"] == nil ? Palette.tertiary : Palette.warning)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    Text("\(line["need"]?["value"]?.string ?? "") \(line["need"]?["unit"]?.string ?? "")").frame(width: 80, alignment: .trailing)
+                    Text(quantityText(line["need"])).frame(width: 80, alignment: .trailing)
                     HStack { Spacer(); StatusPill(text: (line["stale"]?.bool == true ? "stale" : basis).uppercased(), tone: line["stale"]?.bool == true ? .warning : .forBasis(basis)) }.frame(width: 90)
                     Text(money(line["to_buy"], "ex_gst_cents")).frame(width: 96, alignment: .trailing)
                     Text(money(line["to_buy"], "incl_gst_cents")).foregroundStyle(Palette.secondary).frame(width: 96, alignment: .trailing)
@@ -654,7 +654,7 @@ struct BuildTab: View {
                           color: line["as_designed"]?.bool == false ? Palette.warning : Palette.tertiary)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            Text("\(line["need"]?["value"]?.string ?? "") \(line["need"]?["unit"]?.string ?? "")").frame(width: 80, alignment: .trailing)
+            Text(quantityText(line["need"])).frame(width: 80, alignment: .trailing)
             HStack { Spacer(); StatusPill(text: readable(status).uppercased(), tone: .forBuildStatus(status)) }.frame(width: 100)
             HStack(spacing: 6) {
                 Spacer()

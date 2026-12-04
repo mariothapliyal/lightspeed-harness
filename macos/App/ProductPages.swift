@@ -30,6 +30,11 @@ extension Tone {
     }
 }
 
+/// A hub quantity, such as "8 each", from its value and unit.
+func quantityText(_ quantity: JSON?) -> String {
+    "\(quantity?["value"]?.string ?? "") \(quantity?["unit"]?.string ?? "")"
+}
+
 func readable(_ code: String) -> String {
     code.replacingOccurrences(of: "_", with: " ")
 }
@@ -504,7 +509,7 @@ private struct BOMTab: View {
                     MonoLabel(item?.kindTitle ?? "")
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                Text("\(line["quantity"]?["value"]?.string ?? "") \(line["quantity"]?["unit"]?.string ?? "")").frame(width: 70, alignment: .trailing)
+                Text(quantityText(line["quantity"])).frame(width: 70, alignment: .trailing)
                 HStack { Spacer(); StatusPill(text: readable(line["route"]?.string ?? "").uppercased(), tone: .forRoute(line["route"]?.string ?? "")) }.frame(width: 96)
                 HStack { Spacer(); StatusPill(text: current.map { $0 ? "CURRENT" : "OUT OF DATE" } ?? "—", tone: current == false ? .warning : .neutral) }.frame(width: 96)
             }
@@ -530,7 +535,7 @@ private struct BOMTab: View {
                         MonoLabel(ItemRef(line["item"])?.kindTitle ?? "")
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    Text("\(line["quantity"]?["value"]?.string ?? "") \(line["quantity"]?["unit"]?.string ?? "")").frame(width: 110, alignment: .trailing)
+                    Text(quantityText(line["quantity"])).frame(width: 110, alignment: .trailing)
                     HStack { Spacer(); StatusPill(text: readable(line["route"]?.string ?? "").uppercased(), tone: .forRoute(line["route"]?.string ?? "")) }.frame(width: 96)
                 }
                 .font(Typeface.mono(11.5)).foregroundStyle(Palette.text)
