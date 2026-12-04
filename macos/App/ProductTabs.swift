@@ -147,10 +147,10 @@ struct CostTab: View {
     private func lines(_ lines: [JSON]) -> some View {
         VStack(spacing: 0) {
             TableHeader(columns: [
-                Column(title: "Item"), Column(title: "Need", width: 80, alignment: .trailing),
-                Column(title: "Basis", width: 90, alignment: .trailing), Column(title: "Buy ex GST", width: 96, alignment: .trailing),
-                Column(title: "Incl GST", width: 96, alignment: .trailing), Column(title: "Used ex GST", width: 96, alignment: .trailing),
-                Column(title: "Used incl", width: 96, alignment: .trailing)
+                Column(title: "Item"), Column(title: "Need", width: 64, alignment: .trailing),
+                Column(title: "Basis", width: 90, alignment: .trailing), Column(title: "Buy ex GST", width: 82, alignment: .trailing),
+                Column(title: "Incl GST", width: 82, alignment: .trailing), Column(title: "Used ex GST", width: 82, alignment: .trailing),
+                Column(title: "Used incl", width: 82, alignment: .trailing)
             ])
             Divided()
             ForEach(lines.indices, id: \.self) { index in
@@ -158,17 +158,17 @@ struct CostTab: View {
                 let basis = line["basis"]?.string ?? "none"
                 HStack(spacing: 12) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(line["name"]?.string ?? ItemRef(line["item"])?.reference ?? "").font(Typeface.ui(12.5, .semibold)).foregroundStyle(Palette.text).lineLimit(1)
+                        Text(line["name"]?.string ?? ItemRef(line["item"])?.reference ?? "").font(Typeface.ui(12.5, .semibold)).foregroundStyle(Palette.text).lineLimit(2).fixedSize(horizontal: false, vertical: true)
                         MonoLabel(line["missing"]?.string ?? line["source"]?["supplier"]?.string ?? line["source"]?["profile"]?.string ?? readable(line["route"]?.string ?? ""),
-                                  color: line["missing"] == nil ? Palette.tertiary : Palette.warning)
+                                  color: line["missing"] == nil ? Palette.tertiary : Palette.warning, lines: 2)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    Text(quantityText(line["need"])).frame(width: 80, alignment: .trailing)
+                    Text(quantityText(line["need"])).frame(width: 64, alignment: .trailing)
                     HStack { Spacer(); StatusPill(text: (line["stale"]?.bool == true ? "stale" : basis).uppercased(), tone: line["stale"]?.bool == true ? .warning : .forBasis(basis)) }.frame(width: 90)
-                    Text(money(line["to_buy"], "ex_gst_cents")).frame(width: 96, alignment: .trailing)
-                    Text(money(line["to_buy"], "incl_gst_cents")).foregroundStyle(Palette.secondary).frame(width: 96, alignment: .trailing)
-                    Text(money(line["consumed"], "ex_gst_cents")).foregroundStyle(Palette.secondary).frame(width: 96, alignment: .trailing)
-                    Text(money(line["consumed"], "incl_gst_cents")).foregroundStyle(Palette.tertiary).frame(width: 96, alignment: .trailing)
+                    Text(money(line["to_buy"], "ex_gst_cents")).frame(width: 82, alignment: .trailing)
+                    Text(money(line["to_buy"], "incl_gst_cents")).foregroundStyle(Palette.secondary).frame(width: 82, alignment: .trailing)
+                    Text(money(line["consumed"], "ex_gst_cents")).foregroundStyle(Palette.secondary).frame(width: 82, alignment: .trailing)
+                    Text(money(line["consumed"], "incl_gst_cents")).foregroundStyle(Palette.tertiary).frame(width: 82, alignment: .trailing)
                 }
                 .font(Typeface.mono(11.5)).foregroundStyle(Palette.text)
                 .padding(.horizontal, 14).padding(.vertical, 10)

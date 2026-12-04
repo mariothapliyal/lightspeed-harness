@@ -7,10 +7,12 @@ import SwiftUI
 struct MonoLabel: View {
     let text: String
     var color: Color = Palette.tertiary
+    var lines = 1
 
-    init(_ text: String, color: Color = Palette.tertiary) {
+    init(_ text: String, color: Color = Palette.tertiary, lines: Int = 1) {
         self.text = text
         self.color = color
+        self.lines = lines
     }
 
     var body: some View {
@@ -18,7 +20,8 @@ struct MonoLabel: View {
             .font(Typeface.mono(10, .medium))
             .tracking(0.9)
             .foregroundStyle(color)
-            .lineLimit(1)
+            .lineLimit(lines)
+            .fixedSize(horizontal: false, vertical: lines > 1)
     }
 }
 
