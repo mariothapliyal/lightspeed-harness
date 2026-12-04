@@ -1052,7 +1052,10 @@ impl Hub {
                     ProductCommand::Autonomy(AutonomyCommand::RecordSuiteRun { report }) => {
                         // The hub reads the stored report itself; the caller states nothing.
                         let bytes = self.stored_report(context, state, &report)?;
-                        let (records, result) = state.products.plan_suite_run(report, &bytes)?;
+                        let (records, result) =
+                            state
+                                .products
+                                .plan_suite_run(&context.actor, report, &bytes)?;
                         return Ok(Plan::new(result).product_events(records));
                     }
                     ProductCommand::Assembly(assembly) => {

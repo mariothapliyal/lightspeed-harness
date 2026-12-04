@@ -695,11 +695,47 @@ impl AutonomyState {
                 finding.statement
             )));
         }
+        if let Some((later, found, why)) =
+            self.later_unqualified(class, run.order, &run.content.versions, set)
+        {
+            return Some(capped(format!(
+                "suite run {}, recorded by {} after suite run {} with the versions in force, does not qualify the class for {}: {why}; a named person names a qualifying run with autonomy.set_level",
+                short(later),
+                found.recorded.by,
+                short(digest),
+                set.as_str()
+            )));
+        }
         Some(Effective {
             set,
             effective: set,
             reason: None,
         })
+    }
+
+    /// The latest suite run for `class` recorded after `order` with
+    /// `versions` that does not qualify the class for `level`, with why.
+    fn later_unqualified(
+        &self,
+        class: &DesignClassId,
+        order: u64,
+        versions: &Versions,
+        level: DesignLevel,
+    ) -> Option<(&Digest, &SuiteRunRecord, String)> {
+        self.runs
+            .iter()
+            .filter(|(_, run)| {
+                &run.content.class == class
+                    && run.order > order
+                    && &run.content.versions == versions
+            })
+            .filter_map(|(digest, run)| {
+                run.content
+                    .qualifies(level)
+                    .err()
+                    .map(|why| (digest, run, why))
+            })
+            .max_by_key(|(_, run, _)| run.order)
     }
 
     /// The class a product is assigned to, with its levels.
@@ -950,6 +986,15 @@ impl AutonomyState {
                 finding.statement
             )));
         }
+        if let Some((later, run, why)) =
+            self.later_unqualified(class, found.order, &found.content.versions, level)
+        {
+            return Err(refuse(format!(
+                "suite run {later}, recorded by {} after it with the versions in force, does not qualify the class for {}: {why}",
+                run.recorded.by,
+                level.as_str()
+            )));
+        }
         found.content.qualifies(level).map_err(refuse)
     }
 
@@ -1048,7 +1093,7 @@ impl AutonomyState {
             "seed": run.content.seed,
             "budgets": run.content.budgets,
             "tasks": run.content.tasks.len(),
-            "passed": run.content.passed_count(),
+            "passed_tasks": run.content.passed_count(),
             "qualifies_for": run.content.qualifies_for(),
             "recorded": run.recorded,
         })
@@ -1497,15 +1542,20 @@ impl ProductState {
         })
     }
 
-    /// Reads a stored suite report and records what it says.
+    /// Reads a stored suite report and records what it says. `actor` is
+    /// who asks the hub to record it; the report's `agent` is what the
+    /// runner wrote.
     pub(crate) fn plan_suite_run(
         &self,
+        actor: &ActorId,
         report: Digest,
         bytes: &[u8],
     ) -> Result<(Vec<ProductEvent>, ToolResult)> {
         let content = SuiteReport::read(bytes)?;
-        self.autonomy.class(&content.class)?;
+        let record = self.autonomy.class(&content.class)?;
         let qualifies = content.qualifies_for();
+        // Passed: it is evidence for a level above the one set now.
+        let passed = qualifies.is_some_and(|level| level > record.level);
         let failed: Vec<&str> = content
             .tasks
             .iter()
@@ -1513,7 +1563,7 @@ impl ProductState {
             .map(|task| task.task.as_str())
             .collect();
         let mut result = ToolResult::success(format!(
-            "Recorded suite run {} for class {} by {}: {} of {} task(s) passed; it qualifies the class for {}.",
+            "Recorded suite run {} for class {}, run by {} as the report says, recorded by {actor}: {} of {} task(s) passed; it qualifies the class for {}.",
             short(&report),
             content.class,
             content.agent,
@@ -1523,8 +1573,11 @@ impl ProductState {
         ))
         .meta("run", report.as_str())
         .meta("class", content.class.as_str())
-        .meta("passed", content.passed_count())
+        .meta("recorded_by", actor.as_str())
+        .meta("passed", passed)
+        .meta("passed_tasks", content.passed_count())
         .meta("tasks", content.tasks.len())
+        .meta("set_level", record.level.as_str())
         .meta("qualifies_for", json!(qualifies))
         .meta("versions", json!(content.versions))
         .next("This is evidence, not a decision. A named person may set the level with autonomy.set_level, naming this run.");
@@ -1532,6 +1585,18 @@ impl ProductState {
             result.findings.push(format!(
                 "Failed tasks, kept in the record: {}.",
                 failed.join(", ")
+            ));
+        }
+        let in_force = self
+            .autonomy
+            .versions
+            .as_ref()
+            .is_some_and(|current| current.versions == content.versions);
+        if record.level > DesignLevel::D1 && in_force && content.qualifies(record.level).is_err() {
+            result.findings.push(format!(
+                "This run, with the versions in force, does not qualify class {} for its set level {}, so the class counts as D1 until a named person names a qualifying run.",
+                content.class,
+                record.level.as_str()
             ));
         }
         result.findings.push("The hub records what the stored report says. It did not run the tasks and cannot rerun them.".to_owned());

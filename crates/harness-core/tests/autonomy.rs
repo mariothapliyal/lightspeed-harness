@@ -814,7 +814,16 @@ fn a_suite_report_is_read_from_the_store_and_a_bad_one_is_refused() {
     let good = report("bolted", "strong", "model-a", STRONG);
     let recorded = ok(record_run(hub, "agent-1", &good));
     assert_eq!(recorded.metadata["qualifies_for"], "D3");
-    assert_eq!(recorded.metadata["passed"], 3);
+    // It qualifies a level above the class's D1, so it passed; the count of
+    // passed tasks has its own key.
+    assert_eq!(recorded.metadata["passed"], true);
+    assert_eq!(recorded.metadata["passed_tasks"], 3);
+    assert_eq!(recorded.metadata["recorded_by"], "agent-1");
+    assert!(
+        recorded.summary.contains("recorded by agent-1"),
+        "{}",
+        recorded.summary
+    );
     refused(&record_run(hub, "agent-1", &good), "already recorded");
     // A report that does not exist in the store is refused.
     refused(
@@ -836,16 +845,20 @@ fn two_stand_in_agents_give_two_results_and_the_better_qualifies_higher() {
     fixture(hub);
     ok(declare(hub, "bolted", "D1"));
     ok(in_force(hub, "mario", "model-a"));
-    let strong = ok(record_run(
-        hub,
-        "agent-1",
-        &report("bolted", "strong", "model-a", STRONG),
-    ));
+    // The weak run first: a later run with the versions in force that does
+    // not qualify a level counts against it.
     let weak = ok(record_run(
         hub,
         "agent-1",
         &report("bolted", "weak", "model-a", WEAK),
     ));
+    assert_eq!(weak.metadata["passed"], false);
+    let strong = ok(record_run(
+        hub,
+        "agent-1",
+        &report("bolted", "strong", "model-a", STRONG),
+    ));
+    assert_eq!(strong.metadata["passed"], true);
     assert_ne!(strong.metadata["run"], weak.metadata["run"]);
     assert_eq!(strong.metadata["qualifies_for"], "D3");
     assert_eq!(weak.metadata["qualifies_for"], "D1");
@@ -2211,4 +2224,64 @@ fn show_says_an_unclassed_product_is_not_restricted_by_level() {
         all.summary
     );
     assert!(!all.summary.contains("treated as D1"), "{}", all.summary);
+}
+
+#[test]
+fn a_later_run_that_does_not_qualify_caps_the_class_until_a_qualifying_run_is_named() {
+    let w = world();
+    let hub = &w.hub;
+    fixture(hub);
+    class_at(hub, DesignLevel::D2);
+    assert_eq!(shown(hub, "bolted")["effective_level"], "D2");
+    // The suite is run again with the versions in force and fails D2.
+    let weak = ok(record_run(
+        hub,
+        "agent-1",
+        &report("bolted", "weak", "model-a", WEAK),
+    ));
+    assert_eq!(weak.metadata["passed"], false);
+    assert!(
+        weak.findings.iter().any(|f| f.contains("counts as D1")),
+        "{:?}",
+        weak.findings
+    );
+    let class = shown(hub, "bolted");
+    assert_eq!(class["set_level"], "D2");
+    assert_eq!(class["effective_level"], "D1");
+    let reason = class["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("recorded by agent-1") && reason.contains("bracket-pair"),
+        "{reason}"
+    );
+    // The older run it rests on cannot be named again over the later one.
+    let older = Digest::parse(class["rests_on"]["run"].as_str().unwrap()).unwrap();
+    refused(
+        &set_level(hub, "mario", "bolted", DesignLevel::D2, Some(&older)),
+        "does not qualify the class for D2",
+    );
+    // A run with other versions does not count against it.
+    ok(record_run(
+        hub,
+        "agent-1",
+        &report("bolted", "weak", "model-b", WEAK),
+    ));
+    // A new qualifying run, named by a person, lifts the cap.
+    let strong = digest(
+        &ok(record_run(
+            hub,
+            "agent-1",
+            &report("bolted", "strong-again", "model-a", STRONG),
+        )),
+        "run",
+    );
+    assert_eq!(shown(hub, "bolted")["effective_level"], "D1");
+    ok(set_level(
+        hub,
+        "mario",
+        "bolted",
+        DesignLevel::D2,
+        Some(&strong),
+    ));
+    assert_eq!(shown(hub, "bolted")["effective_level"], "D2");
+    hub.verify(&actor("mario").tenant).unwrap();
 }
