@@ -10,8 +10,11 @@ struct LightspeedHarnessApp: App {
     var body: some Scene {
         let spec = activate()
         Window("Lightspeed Harness", id: "main") {
+            // A theme change rebuilds the window, as views read the theme when they are built; what was
+            // typed on a part is kept in the store. Studio's light and dark colours follow the appearance
+            // by themselves, so an appearance change rebuilds nothing.
             RootView()
-                .id("\(spec.theme.rawValue)-\(appearanceRaw)")
+                .id(spec.theme.rawValue)
                 .environmentObject(store)
                 .environment(\.accent, spec.accent)
                 .tint(spec.accent)
@@ -23,8 +26,8 @@ struct LightspeedHarnessApp: App {
         .commands { HarnessCommands(store: store) }
 
         Settings {
+            // Not rebuilt on a theme change, so the open tab and unapplied fields stay.
             SettingsView()
-                .id("\(spec.theme.rawValue)-\(appearanceRaw)")
                 .environmentObject(store)
                 .environment(\.accent, spec.accent)
                 .tint(spec.accent)

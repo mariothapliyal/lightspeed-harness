@@ -103,6 +103,13 @@ final class WorkspaceStore: ObservableObject {
     private var stateWorkspace: String?
     private var shopWorkspace: String?
 
+    /// What was typed or chosen on a part's screens, kept across a theme change (which rebuilds
+    /// the window) and while moving between pages. Cleared for another workspace.
+    var keptSteps: [String: PartStep] = [:]
+    var keptDimensions: [String: KeptDimension] = [:]
+    var keptAnswers: [String: String] = [:]
+    var keptQuantities: [String: String] = [:]
+
     private var reportCache: [String: JSON] = [:]
     private var drawingCache: [String: Drawing] = [:]
     private var rendering: Set<String> = []
@@ -163,6 +170,10 @@ final class WorkspaceStore: ObservableObject {
         expiryCheck?.cancel()
         verifyResult = nil
         selectedRevision.removeAll()
+        keptSteps.removeAll()
+        keptDimensions.removeAll()
+        keptAnswers.removeAll()
+        keptQuantities.removeAll()
         objectWillChange.send()
         hubCache.reset()
         loadRenderIndex()
@@ -659,6 +670,15 @@ enum PartStatus {
         case .quoted: .positive
         }
     }
+}
+
+/// The dimension form as it was left on one part.
+struct KeptDimension {
+    var feature = ""
+    var measure = "diameter"
+    var draft = DimensionDraft()
+    var nominalEdited = false
+    var said = ""
 }
 
 /// What the import sheet hands back to the store.

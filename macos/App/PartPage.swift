@@ -36,7 +36,6 @@ struct PartPage: View {
     @State private var step: PartStep = .inspect
     @State private var selectedFeature: String?
     @State private var hoveredFeature: String?
-    @State private var chosenStep = false
 
     var body: some View {
         if let part = store.state.part(partID) {
@@ -89,7 +88,10 @@ struct PartPage: View {
             .frame(maxWidth: .infinity)
         }
         .animation(.easeOut(duration: 0.16), value: step)
-        .onAppear { if !chosenStep { step = suggestedStep(part: part, revision: revision) } }
+        // The step left last time comes back (after a theme change too); a part opened fresh
+        // starts at the first step that has not passed.
+        .onAppear { step = store.keptSteps[partID] ?? suggestedStep(part: part, revision: revision) }
+        .onChange(of: step) { store.keptSteps[partID] = $0 }
     }
 
     @ViewBuilder

@@ -262,7 +262,7 @@ struct RequirementsStep: View {
 
     private func readRequest() {
         let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.plainText, .text]
+        panel.allowedContentTypes = [.plainText]
         panel.message = "Choose a plain-text request. Its lines are quoted exactly as data."
         if panel.runModal() == .OK, let url = panel.url {
             Task { await store.readIntake(part: part.id, file: url) }
@@ -391,6 +391,25 @@ private struct DimensionForm: View {
                 }
             }
         }
+        .onAppear(perform: restore)
+        .onChange(of: draft) { _ in keep() }
+        .onChange(of: said) { _ in keep() }
+    }
+
+    /// The form as it stands, kept in the store so a theme change does not lose it.
+    private var kept: KeptDimension {
+        KeptDimension(feature: feature, measure: measure, draft: draft, nominalEdited: nominalEdited, said: said)
+    }
+
+    private func keep() { store.keptDimensions[part.id] = kept }
+
+    private func restore() {
+        guard let saved = store.keptDimensions[part.id] else { return }
+        feature = saved.feature
+        measure = saved.measure
+        draft = saved.draft
+        nominalEdited = saved.nominalEdited
+        said = saved.said
     }
 
     private var valid: Bool {
@@ -408,6 +427,7 @@ private struct DimensionForm: View {
 
     /// Fills the nominal from the chosen feature, in the chosen unit, until the person types one.
     private func prefill() {
+        defer { keep() }
         guard !nominalEdited, let feature = inspection?.features.first(where: { $0.id == feature }),
               let size = measure == "diameter" ? feature.diameter : feature.length else { return }
         draft.nominal = draft.prefill(mm: size)
@@ -426,6 +446,7 @@ private struct DimensionForm: View {
             draft = DimensionDraft(unit: draft.unit)
             nominalEdited = false
             said = ""
+            store.keptDimensions[partID] = nil
         }
     }
 }
@@ -456,11 +477,11 @@ private struct QuestionsPanel: View {
                                 HStack(spacing: 6) {
                                     TextField("Answer", text: binding(question.id)).fieldStyle()
                                     Button("Answer") {
-                                        let text = answers[question.id] ?? ""
+                                        let text = answers[question.id] ?? store.keptAnswers[question.id] ?? ""
                                         Task { await store.answer(question, with: text) }
                                     }
                                     .buttonStyle(GhostButtonStyle(compact: true))
-                                    .disabled((answers[question.id] ?? "").trimmingCharacters(in: .whitespaces).isEmpty
+                                    .disabled((answers[question.id] ?? store.keptAnswers[question.id] ?? "").trimmingCharacters(in: .whitespaces).isEmpty
                                               || store.isBusy("answer:\(question.id)"))
                                 }
                             }
@@ -471,8 +492,9 @@ private struct QuestionsPanel: View {
         }
     }
 
+    /// Answers being typed are kept in the store too, so a theme change does not lose them.
     private func binding(_ id: String) -> Binding<String> {
-        Binding(get: { answers[id] ?? "" }, set: { answers[id] = $0 })
+        Binding(get: { answers[id] ?? store.keptAnswers[id] ?? "" }, set: { answers[id] = $0; store.keptAnswers[id] = $0 })
     }
 }
 
@@ -712,7 +734,10 @@ struct QuoteStep: View {
                 }
             }
         }
-        .onAppear { if quantity.isEmpty { quantity = revision.quantity.map(String.init) ?? "" } }
+        // The quantity belongs to the revision shown: another revision starts from its own.
+        .onAppear(perform: loadQuantity)
+        .onChange(of: revision.id) { _ in loadQuantity() }
+        .onChange(of: quantity) { store.keptQuantities[revision.id] = $0 }
     }
 
     private var readiness: some View {
@@ -756,6 +781,10 @@ struct QuoteStep: View {
                     .font(Typeface.caption).foregroundStyle(Palette.tertiary).fixedSize(horizontal: false, vertical: true)
             }
         }
+    }
+
+    private func loadQuantity() {
+        quantity = store.keptQuantities[revision.id] ?? revision.quantity.map(String.init) ?? ""
     }
 
     private func step(_ delta: Int) {
