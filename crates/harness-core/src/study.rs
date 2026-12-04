@@ -997,13 +997,17 @@ impl ProductState {
                 ));
                 questions.insert(question, cell(open["assumed"].as_str().unwrap_or_default()));
             }
-            if !self
+            let mut builds = self
                 .builds
                 .builds
                 .values()
-                .any(|build| &build.product_revision == revision)
-            {
-                not_proven.push(format!("Candidate {label}: no unit has been built."));
+                .filter(|build| &build.product_revision == revision);
+            if builds.clone().all(|build| build.finished.is_none()) {
+                not_proven.push(if builds.next().is_some() {
+                    format!("Candidate {label}: a build was started but not finished, so no unit has been built.")
+                } else {
+                    format!("Candidate {label}: no unit has been built.")
+                });
             }
             match self.assembly.latest(revision) {
                 None => not_proven.push(format!("Candidate {label}: no assembly check was run, so fit and clashes are not checked.")),

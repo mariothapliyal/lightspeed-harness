@@ -10,14 +10,15 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use harness_core::build::BuildCommand;
 use harness_core::hub::Clock;
 use harness_core::product::ProductCommand;
 use harness_core::sourcing::SourcingCommand;
 use harness_core::study::{Spend, StudyCommand, StudyContent};
 use harness_core::verification::VerificationCommand;
 use harness_core::{
-    ActorId, CatalogueId, Command, Context, Digest, Hub, ProductId, Role, StudyId, TenantId,
-    ToolResult,
+    ActorId, BuildId, CatalogueId, Command, Context, Digest, Hub, ProductId, Role, StudyId,
+    TenantId, ToolResult,
 };
 use serde_json::{json, Value};
 
@@ -793,6 +794,32 @@ fn record_text_cannot_add_headings_rows_or_bullets_to_the_review_packet() {
     );
     assert!(
         !lines.iter().any(|line| line.starts_with("- forged")),
+        "{packet}"
+    );
+}
+
+#[test]
+fn the_packet_says_when_a_finalists_build_was_started_but_not_finished() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START));
+    let hub = open(dir.path(), &clock);
+    fixture(&hub);
+    let revision = revise(&hub, None, design(0).lines);
+    ok(product(
+        &hub,
+        "agent-1",
+        ProductCommand::Build(BuildCommand::Start {
+            build: BuildId::parse("unit-1").unwrap(),
+            revision: revision.clone(),
+            quantity: 1,
+        }),
+    ));
+    let packet = concluded_packet(&hub, "started", &[revision.clone()]);
+    let label = &revision.as_str()[..12];
+    assert!(
+        packet.contains(&format!(
+            "Candidate {label}: a build was started but not finished, so no unit has been built."
+        )),
         "{packet}"
     );
 }
