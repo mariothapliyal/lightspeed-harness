@@ -877,6 +877,17 @@ impl ProductState {
                 let found = self.studies.open(&study)?;
                 StudyState::within_budget(&study, found, &spend)?;
                 StudyState::within_time(&study, found, env.now_ms)?;
+                if let Some(withdrawn) = found.content.fixed.iter().find(|requirement| {
+                    self.verification
+                        .requirements
+                        .get(*requirement)
+                        .is_some_and(|record| record.withdrawn.is_some())
+                }) {
+                    return Err(Error::invalid(
+                        "study",
+                        format!("study {study} has a fixed requirement {withdrawn} that was withdrawn, so no candidate can be judged against it; conclude this study and open a new one"),
+                    ));
+                }
                 let (evaluation, results) =
                     self.evaluate(&found.content, &revision, tenant, env)?;
                 let mut result = ToolResult::success(format!(

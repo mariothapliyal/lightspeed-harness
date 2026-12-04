@@ -999,3 +999,25 @@ fn the_packet_says_when_figures_were_computed_and_flags_one_that_changed() {
         "{packet}"
     );
 }
+
+#[test]
+fn a_study_whose_fixed_requirement_was_withdrawn_says_so_when_a_candidate_is_added() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START));
+    let hub = open(dir.path(), &clock);
+    let requirement = fixture(&hub);
+    ok(open_study(&hub, "withdrawn", content(&[&requirement], 10)));
+    ok(product(
+        &hub,
+        "mario",
+        ProductCommand::Verify(VerificationCommand::WithdrawRequirement {
+            requirement,
+            reason: "Not needed.".into(),
+        }),
+    ));
+    let revision = revise(&hub, None, design(1).lines);
+    refused(
+        &add(&hub, "withdrawn", &revision, Spend::default()),
+        "study withdrawn has a fixed requirement",
+    );
+}
