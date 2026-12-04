@@ -307,7 +307,9 @@ struct SourcingTab: View {
         let price = spec["price"]
         let (label, tone) = standing(offer)
         let id = offer["offer"]?.string ?? ""
-        let priceText = price?["minor_units"]?.int.map { "\(price?["currency"]?.string ?? "") \(String(format: "%.2f", Double($0) / 100)) \(price?["gst"]?.string == "included" ? "incl GST" : "ex GST")" } ?? "Price not stated"
+        let stated = price.map { !$0.isNull } ?? false
+        let priceText = price?["minor_units"]?.int.map { "\(price?["currency"]?.string ?? "") \(String(format: "%.2f", Double($0) / 100)) \(price?["gst"]?.string == "included" ? "incl GST" : "ex GST")" }
+            ?? (stated ? "—" : "Price not stated")
         let pack = spec["pack"].flatMap { $0.isNull ? nil : "pack of \($0["value"]?.string ?? "") \($0["unit"]?.string ?? "")" } ?? "pack size not stated"
         let lead = spec["lead_time_days"]?.int.map { "\($0) days" } ?? "lead time not stated"
         let comparison = (offer["comparison"]?.object ?? [:]).sorted { $0.key < $1.key }
