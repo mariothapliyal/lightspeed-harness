@@ -460,6 +460,15 @@ struct HarnessSmokeTest {
         precondition(inspected.checkPassed, "The sample should inspect cleanly")
         let render = try workspace.render(revision)
         precondition(render.count == 64, "A render should be stored by digest")
+        // The app's parser puts each of render.rs's four quadrants in its own view.
+        let svg = try Data(contentsOf: data.appendingPathComponent("workspace/artifacts")
+            .appendingPathComponent(String(render.prefix(2))).appendingPathComponent(render))
+        let drawing = Drawing(svg: svg)
+        precondition(Drawing.View.allCases.allSatisfy { !drawing.lines($0).polylines.isEmpty }, "Every view of the plate has lines")
+        let top = drawing.lines(.top).bounds, front = drawing.lines(.front).bounds, side = drawing.lines(.right).bounds
+        precondition(abs(top.width / top.height - 100.0 / 60) < 0.02 && abs(front.width / front.height - 100.0 / 10) < 0.2
+                     && abs(side.width / side.height - 60.0 / 10) < 0.2,
+                     "Top, front and right are the 100 x 60 x 10 plate seen along Z, Y and X: \(top) \(front) \(side)")
 
         let unchecked = try workspace.checkRequirements(revision)
         precondition(!unchecked.checkPassed, "A part with no requirements cannot pass its check")
