@@ -498,7 +498,8 @@ private struct PartRail: View {
     }
 
     private var alerts: some View {
-        Panel("Alerts", accessory: {
+        let findings = findings
+        return Panel("Alerts", accessory: {
             let count = findings.filter { $0.1 != .neutral }.count
             MonoLabel(count == 0 ? "Clear" : "\(count) open", color: count == 0 ? Palette.positive : Palette.warning)
         }) {

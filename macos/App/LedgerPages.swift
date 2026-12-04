@@ -166,7 +166,8 @@ struct ActivityPage: View {
     }
 
     var body: some View {
-        PageScaffold(title: "Activity", subtitle: "The append-only event log. Each entry names the hash of the one before it.") {
+        let events = events
+        return PageScaffold(title: "Activity", subtitle: "The append-only event log. Each entry names the hash of the one before it.") {
             HStack(spacing: 8) {
                 Button { store.revealDataFolder() } label: { Label("Reveal data", systemImage: "folder") }
                     .buttonStyle(GhostButtonStyle())
@@ -188,7 +189,7 @@ struct ActivityPage: View {
                 MonoLabel("\(events.count) of \(store.events.count)")
             }
             HStack(alignment: .top, spacing: Metric.gutter) {
-                timeline.frame(maxWidth: .infinity)
+                timeline(events).frame(maxWidth: .infinity)
                 detail.frame(width: 420)
             }
         }
@@ -217,12 +218,12 @@ struct ActivityPage: View {
         .card()
     }
 
-    private var timeline: some View {
+    private func timeline(_ events: [LedgerEvent]) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             if events.isEmpty {
                 EmptyState(icon: "list.bullet.rectangle", title: "No events", message: "Events appear as you import parts and run checks.")
             } else {
-                ForEach(groupedDays, id: \.0) { day, items in
+                ForEach(groupedDays(events), id: \.0) { day, items in
                     MonoLabel(day.formatted(date: .complete, time: .omitted)).padding(.horizontal, 16).padding(.top, 14).padding(.bottom, 6)
                     ForEach(items) { event in
                         Button { selected = event.seq } label: {
@@ -246,7 +247,7 @@ struct ActivityPage: View {
         .card(padding: 0)
     }
 
-    private var groupedDays: [(Date, [LedgerEvent])] {
+    private func groupedDays(_ events: [LedgerEvent]) -> [(Date, [LedgerEvent])] {
         let calendar = Calendar.current
         let groups = Dictionary(grouping: events.prefix(400)) { calendar.startOfDay(for: $0.date) }
         return groups.sorted { $0.key > $1.key }.map { ($0.key, $0.value.sorted { $0.seq > $1.seq }) }
