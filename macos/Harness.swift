@@ -398,6 +398,15 @@ struct VerifyResult: Sendable, Equatable {
     let ok: Bool
     let summary: String
     let eventCount: Int
+
+    /// Whether this verification covers the log as it is now: it passed and no event was appended since.
+    func isCurrent(seq: Int) -> Bool { ok && eventCount == seq }
+
+    /// "verified" only while it covers every event; "verified at N" once more were appended.
+    func status(seq: Int) -> String {
+        guard ok else { return "verification failed" }
+        return isCurrent(seq: seq) ? "verified" : "verified at \(eventCount)"
+    }
 }
 
 // MARK: - Products

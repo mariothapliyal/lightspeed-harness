@@ -358,7 +358,7 @@ struct StatusBar: View {
             }
             Text("tenant \(store.tenant)")
             Text("shop \(store.shopTenant)")
-            Text("seq \(store.state.seq)\(store.verifyResult?.ok == true ? " · verified" : "")")
+            Text("seq \(store.state.seq)\(store.verifyResult.map { " · \($0.status(seq: store.state.seq))" } ?? "")")
             Spacer()
             if case .part(let id) = store.route { Text("part \(id)") }
             if case .product(let id) = store.route { Text("product \(id)") }
@@ -432,11 +432,13 @@ struct LedgerButton: View {
 
     private var text: String {
         guard let result = store.verifyResult else { return "VERIFY LEDGER" }
-        return result.ok ? "LEDGER VERIFIED" : "LEDGER FAILED"
+        if !result.ok { return "LEDGER FAILED" }
+        return result.isCurrent(seq: store.state.seq) ? "LEDGER VERIFIED" : "VERIFIED AT \(result.eventCount)"
     }
 
     private var color: Color {
         guard let result = store.verifyResult else { return Palette.tertiary }
-        return result.ok ? Palette.positive : Palette.critical
+        if !result.ok { return Palette.critical }
+        return result.isCurrent(seq: store.state.seq) ? Palette.positive : Palette.tertiary
     }
 }

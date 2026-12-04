@@ -195,14 +195,20 @@ struct ActivityPage: View {
     }
 
     private var verifyBanner: some View {
-        HStack(spacing: 12) {
-            Image(systemName: store.verifyResult?.ok == false ? "xmark.shield" : "checkmark.shield")
+        let result = store.verifyResult
+        let seq = store.state.seq
+        let current = result?.isCurrent(seq: seq) == true
+        return HStack(spacing: 12) {
+            Image(systemName: result?.ok == false ? "xmark.shield" : "checkmark.shield")
                 .font(.system(size: 18, weight: .medium))
-                .foregroundStyle(store.verifyResult.map { $0.ok ? Palette.positive : Palette.critical } ?? Palette.tertiary)
+                .foregroundStyle(result.map { $0.ok ? (current ? Palette.positive : Palette.tertiary) : Palette.critical } ?? Palette.tertiary)
             VStack(alignment: .leading, spacing: 2) {
-                Text(store.verifyResult.map { $0.ok ? "Ledger verified" : "Verification failed" } ?? "Not verified this session")
+                Text(result.map { $0.ok ? (current ? "Ledger verified" : "Ledger verified at event \($0.eventCount)") : "Verification failed" }
+                     ?? "Not verified this session")
                     .font(Typeface.headline).foregroundStyle(Palette.text)
-                Text(store.verifyResult?.summary ?? "Verification rebuilds the state from the log and re-checks the hash of every stored file.")
+                Text(result.map { $0.ok && !current
+                        ? "\(seq - $0.eventCount) events were added since. Verify again to cover them." : $0.summary }
+                     ?? "Verification rebuilds the state from the log and re-checks the hash of every stored file.")
                     .font(Typeface.caption).foregroundStyle(Palette.secondary)
             }
             Spacer()

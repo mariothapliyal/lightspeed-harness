@@ -267,6 +267,11 @@ struct HarnessSmokeTest {
         precondition(superseded.latestEvidence(for: "r").map(\.id) == ["e3", "e2"]
                      && superseded.latestEvidence(for: "r").allSatisfy(\.passed),
                      "Alerts come from the latest run of each check, not from superseded ones")
+        let verified = VerifyResult(ok: true, summary: "", eventCount: 50)
+        precondition(verified.isCurrent(seq: 50) && verified.status(seq: 50) == "verified"
+                     && !verified.isCurrent(seq: 57) && verified.status(seq: 57) == "verified at 50"
+                     && !VerifyResult(ok: false, summary: "", eventCount: 0).isCurrent(seq: 0),
+                     "Verified is shown only while it covers every event in the log")
     }
 
     /// The machine and price book editors: an edit round trip changes nothing, and what the hub would refuse is refused here.

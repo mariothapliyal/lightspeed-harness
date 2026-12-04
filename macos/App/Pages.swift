@@ -59,8 +59,11 @@ struct OverviewPage: View {
                      caption: valid.isEmpty ? "\(state.quotes.count) recorded" : "\(Amount.dollars(validIncl)) incl GST · \(valid.count) quotes",
                      tone: valid.isEmpty ? .neutral : .positive, icon: "doc.text")
             StatTile(label: "Ledger", value: "\(state.seq)", unit: "events",
-                     caption: store.verifyResult.map { $0.ok ? "Verified this session" : "Verification failed" } ?? "Not verified this session",
-                     tone: store.verifyResult.map { $0.ok ? .positive : .critical } ?? .neutral, icon: "link")
+                     caption: store.verifyResult.map {
+                         $0.ok ? ($0.isCurrent(seq: state.seq) ? "Verified this session" : "Verified at event \($0.eventCount)") : "Verification failed"
+                     } ?? "Not verified this session",
+                     tone: store.verifyResult.map { $0.ok ? ($0.isCurrent(seq: state.seq) ? .positive : .neutral) : .critical } ?? .neutral,
+                     icon: "link")
         }
     }
 
