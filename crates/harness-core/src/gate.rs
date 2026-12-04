@@ -424,13 +424,20 @@ impl ProductState {
 
     /// One confirmed requirement at `pilot`: met by a measured pass on this
     /// exact revision, or missing with the reason. Returns the condition,
-    /// whether it is met, and the result relied on.
+    /// whether it is met, the result relied on, and the quotes a hub result
+    /// relied on.
+    ///
+    /// With `env`, a hub result whose offers, quotes, policy or records are
+    /// no longer current is stale, judged as `verification.matrix` judges it.
+    /// Without it (an acceptance on replay, which has no clock), that test is
+    /// skipped: planning made it, and a pass judges it again.
     fn requirement_at_pilot(
         &self,
         revision: &Digest,
         requirement: &Digest,
         record: &RequirementRecord,
-    ) -> Result<(Condition, bool, Option<Digest>)> {
+        env: Option<&Env<'_>>,
+    ) -> Result<(Condition, bool, Option<Digest>, Vec<Digest>)> {
         let statement = &record.content.statement;
         let latest = self.verification.results.iter().rev().find(|result| {
             &result.content.requirement == requirement
@@ -448,6 +455,7 @@ impl ProductState {
                 not_measured("has no result for this revision".to_owned()),
                 false,
                 None,
+                Vec::new(),
             ));
         };
         let digest = canonical::digest(&result.content)?;
@@ -468,11 +476,33 @@ impl ProductState {
             text,
             acceptable: false,
         };
+        let superseded = match env {
+            Some(env) if content.by_hub => !self.bound_is_current(
+                record.content.check.as_ref(),
+                revision,
+                &content.bound,
+                env,
+            )?,
+            _ => false,
+        };
+        let quotes = if content.by_hub {
+            content.bound.quotes.clone()
+        } else {
+            Vec::new()
+        };
         Ok(if rests_on_rejected {
             (
                 condition("stale", format!("Requirement \"{statement}\": its latest result rests on an assumption that was answered differently. Verify it again.")),
                 false,
                 Some(digest),
+                Vec::new(),
+            )
+        } else if superseded {
+            (
+                condition("stale", format!("Requirement \"{statement}\": the offers, quotes, sourcing policy, structural record or assembly check its latest result used have changed or expired. Run verification.check again.")),
+                false,
+                Some(digest),
+                Vec::new(),
             )
         } else {
             match (content.outcome, content.truth) {
@@ -480,11 +510,13 @@ impl ProductState {
                     condition("failed", format!("Requirement \"{statement}\" failed on this revision: {} Change the design and verify the new revision.", content.finding)),
                     false,
                     Some(digest),
+                    quotes.clone(),
                 ),
                 (Outcome::Uncertain, _) => (
                     condition("uncertain", format!("Requirement \"{statement}\" could not be decided on this revision: {} An uncertain result blocks like a failure.", content.finding)),
                     false,
                     Some(digest),
+                    quotes.clone(),
                 ),
                 (Outcome::Passed, Truth::Measured) => (
                     condition(
@@ -496,11 +528,13 @@ impl ProductState {
                     ),
                     true,
                     Some(digest),
+                    quotes.clone(),
                 ),
                 (Outcome::Passed, truth) => (
                     not_measured(format!("is verified by {} only, not by measurement", truth_word(truth))),
                     false,
                     Some(digest),
+                    quotes.clone(),
                 ),
             }
         })
@@ -781,10 +815,14 @@ impl ProductState {
         out.requirements
             .extend(confirmed.iter().map(|(digest, _)| (*digest).clone()));
         for (digest, record) in confirmed {
-            let (condition, met, result) = self.requirement_at_pilot(revision, digest, record)?;
+            let (condition, met, result, quotes) =
+                self.requirement_at_pilot(revision, digest, record, Some(env))?;
             if let Some(result) = result {
                 out.results.insert(result);
             }
+            // A pass is checked again on replay with only the quotes in its
+            // basis, so the quotes a current hub result used go in it too.
+            out.quotes.extend(quotes);
             if met {
                 out.met.push(condition);
             } else {
@@ -1236,8 +1274,12 @@ impl ProductState {
                     .find(|(digest, _)| **digest == requirement)
                     .map(|(_, record)| record)
                     .ok_or_else(refuse)?;
-                let (condition, met, _) =
-                    self.requirement_at_pilot(&content.product_revision, &requirement, record)?;
+                let (condition, met, _, _) = self.requirement_at_pilot(
+                    &content.product_revision,
+                    &requirement,
+                    record,
+                    None,
+                )?;
                 if met || !condition.acceptable || condition.key != content.key {
                     return Err(refuse());
                 }
@@ -1677,7 +1719,12 @@ impl ProductState {
                             touching(&["item", "quantity", "placement"])
                         }
                         Some(Check::DeflectionAtMost { feature, .. } | Check::FirstFrequencyAtLeast { feature, .. }) => {
+                            let parts = self.verification.structural_parts(from, feature);
                             match self.verification.latest_structural(from, feature) {
+                                Some(_) if parts.len() > 1 => vec![format!(
+                                    "structural records for feature \"{feature}\" on the old revision name more than one part revision ({}), so the hub cannot tell which part the result rests on",
+                                    parts.iter().map(|part| part.as_str()).collect::<Vec<_>>().join(", ")
+                                )],
                                 Some(structural) if !new_items.contains(&Item::PartRevision(structural.content.part_revision.clone())) => vec![format!(
                                     "part revision {} that the structural record names is not on the new revision",
                                     structural.content.part_revision

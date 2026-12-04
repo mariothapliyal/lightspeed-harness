@@ -1275,3 +1275,102 @@ fn another_tenant_cannot_read_or_pass_a_gate() {
         .is_empty());
     ok(pass(hub, "mario", &first, Level::Concept));
 }
+
+/// A revision that holds prototype, with a finished build, a measured pass
+/// for the flatness requirement and a cost requirement verified by analysis
+/// that a named person accepted. Returns the revision and the cost requirement.
+fn ready_for_pilot(hub: &Hub, f: &Fixture) -> (Digest, Digest) {
+    let first = digest(
+        &ok(revise(hub, None, lines(&f.plate, 4), None)),
+        "product_revision",
+    );
+    let cost = require(hub, cost_requirement());
+    let flat = require(hub, flat_requirement());
+    ok(pass(hub, "mario", &first, Level::Concept));
+    ok(assembly_check(hub, &first));
+    ok(pass(hub, "mario", &first, Level::Prototype));
+    let unit = build_one(
+        hub,
+        "unit-1",
+        &first,
+        &[
+            (Item::PartRevision(f.plate.clone()), &f.plate_offer),
+            (
+                Item::Catalogue(CatalogueId::parse("screw").unwrap()),
+                &f.screw_offer,
+            ),
+        ],
+    );
+    inspect(hub, &flat, &first, &unit, true);
+    ok(product(
+        hub,
+        "agent-1",
+        ProductCommand::Verify(VerificationCommand::RunChecks {
+            revision: first.clone(),
+        }),
+    ));
+    ok(accept(
+        hub,
+        "mario",
+        &first,
+        Level::Pilot,
+        &format!("requirement:{cost}:not_measured"),
+    ));
+    assert_eq!(check(hub, &first, Level::Pilot).metadata["passed"], true);
+    (first, cost)
+}
+
+#[test]
+fn pilot_does_not_count_a_hub_result_whose_offers_changed() {
+    let w = world();
+    let hub = &w.hub;
+    let f = fixture(hub);
+    let (first, cost) = ready_for_pilot(hub, &f);
+
+    // The plate's offer is rejected and a dearer one recorded: the cost
+    // result was computed from an offer that no longer stands.
+    plate_offer(hub, &f.plate, "<html>plate, dearer</html>");
+    ok(product(
+        hub,
+        "mario",
+        ProductCommand::Sourcing(SourcingCommand::RejectOffer {
+            offer: f.plate_offer.clone(),
+            reason: "Withdrawn by the supplier.".into(),
+        }),
+    ));
+    let stale = format!("requirement:{cost}:stale");
+    let pilot = check(hub, &first, Level::Pilot);
+    assert_eq!(keys(&pilot, "missing"), set(&[&stale]));
+    assert_eq!(pilot.metadata["missing"][0]["acceptable"], false);
+    refused(&pass(hub, "mario", &first, Level::Pilot), &stale);
+
+    // The matrix agrees.
+    let matrix = ok(product(
+        hub,
+        "agent-1",
+        ProductCommand::Verify(VerificationCommand::Matrix {
+            revision: first.clone(),
+        }),
+    ));
+    let row = matrix.metadata["requirements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["requirement"] == json!(cost))
+        .unwrap()
+        .clone();
+    assert_eq!(row["state"], "stale");
+
+    // Running the checks again gives a current result, and pilot passes.
+    ok(product(
+        hub,
+        "agent-1",
+        ProductCommand::Verify(VerificationCommand::RunChecks {
+            revision: first.clone(),
+        }),
+    ));
+    ok(pass(hub, "mario", &first, Level::Pilot));
+    let live = hub.state(&actor("mario").tenant).unwrap();
+    let reopened = open(w.root.path(), &w.clock, &w.drift);
+    assert_eq!(reopened.verify(&actor("mario").tenant).unwrap(), live);
+}

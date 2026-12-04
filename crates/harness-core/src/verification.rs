@@ -491,6 +491,19 @@ impl VerificationState {
         })
     }
 
+    /// The part revisions that structural records for a feature on a
+    /// product revision name. A check names only the feature, so with more
+    /// than one it cannot tell which part is meant.
+    pub(crate) fn structural_parts(&self, revision: &Digest, feature: &str) -> BTreeSet<&Digest> {
+        self.structural
+            .iter()
+            .filter(|record| {
+                &record.content.product_revision == revision && record.content.feature == feature
+            })
+            .map(|record| &record.content.part_revision)
+            .collect()
+    }
+
     fn requirement(&self, requirement: &Digest) -> Result<&RequirementRecord> {
         self.requirements
             .get(requirement)
@@ -1183,15 +1196,7 @@ impl ProductState {
         };
         // The check names only the feature: when records for it name
         // more than one part, it cannot tell which part is meant.
-        let parts: BTreeSet<&Digest> = self
-            .verification
-            .structural
-            .iter()
-            .filter(|other| {
-                &other.content.product_revision == revision && other.content.feature == feature
-            })
-            .map(|other| &other.content.part_revision)
-            .collect();
+        let parts = self.verification.structural_parts(revision, feature);
         if parts.len() > 1 {
             let names: Vec<&str> = parts.iter().map(|part| part.as_str()).collect();
             return (
@@ -1223,7 +1228,7 @@ impl ProductState {
 
     /// Whether what a hub result was computed from is still current: for a
     /// structural or assembly check, the latest record it reads is the one it read.
-    fn bound_is_current(
+    pub(crate) fn bound_is_current(
         &self,
         check: Option<&Check>,
         revision: &Digest,

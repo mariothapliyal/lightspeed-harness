@@ -396,6 +396,48 @@ fn a_feature_name_on_two_parts_of_a_revision_cannot_decide() {
 }
 
 #[test]
+fn impact_says_when_a_feature_name_on_two_parts_hides_which_part_a_result_rests_on() {
+    let root = tempfile::tempdir().unwrap();
+    let hub = open(root.path());
+    let fix = fixture(&hub);
+    let stiff = require(
+        &hub,
+        json!({ "check": "deflection_at_most", "feature": "side wall", "mm": "0.5" }),
+    );
+    let cover = json!({ "designator": "A2", "item": { "part_revision": fix.other }, "quantity": { "value": 1, "unit": "each" }, "route": "make" });
+    let both = revise(
+        &hub,
+        Some(fix.second.clone()),
+        json!([line(&fix.bracket, 1), cover.clone()]),
+    );
+    ok(record(&hub, &both, &report(&fix.bracket, -0.4, None)));
+    ok(record(&hub, &both, &report(&fix.other, -0.1, None)));
+    checked(&hub, &both, &stiff);
+    // The latest record names the cover, which stays; the bracket goes.
+    let cover_only = revise(&hub, Some(both.clone()), json!([cover]));
+    let impact = ok(product(
+        &hub,
+        "agent-1",
+        ProductCommand::Impact {
+            from: both,
+            to: cover_only,
+        },
+    ));
+    let row = impact.metadata["requirements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["requirement"] == stiff.as_str())
+        .unwrap()
+        .clone();
+    assert_eq!(row["class"], "basis_changed", "{row:#}");
+    assert!(row["causes"][0]
+        .as_str()
+        .unwrap()
+        .contains("more than one part"));
+}
+
+#[test]
 fn a_long_hub_finding_is_cut_and_the_check_is_still_recorded() {
     let root = tempfile::tempdir().unwrap();
     let hub = open(root.path());
