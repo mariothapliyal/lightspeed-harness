@@ -906,3 +906,60 @@ fn a_cost_too_large_to_hold_is_refused_not_wrapped() {
         "too large to hold",
     );
 }
+
+/// A policy names at most `MAX_APPROVERS` approvers and `MAX_EXCHANGE_RATES`
+/// rates, when it is declared and when its log entry is read back.
+#[test]
+fn a_policy_with_too_many_approvers_or_rates_is_refused_when_planned_and_on_replay() {
+    use harness_core::event::{EventKind, FsEventLog};
+    use harness_core::product::ProductEvent;
+    use harness_core::sourcing::{SourcingEvent, MAX_APPROVERS, MAX_EXCHANGE_RATES};
+    use harness_core::state::TenantState;
+
+    let code = |n: usize| -> String {
+        let letter = |k: usize| char::from(b'A' + u8::try_from(k % 26).unwrap());
+        [letter(n / 676), letter(n / 26), letter(n)]
+            .iter()
+            .collect()
+    };
+    let approvers: Vec<String> = (0..=MAX_APPROVERS).map(|n| format!("person-{n}")).collect();
+    let rates: serde_json::Map<String, Value> = (0..=MAX_EXCHANGE_RATES)
+        .map(|n| {
+            (
+                code(n),
+                json!({ "nzd_per_unit": "1", "source": "sheet", "as_of": "2026-12-02" }),
+            )
+        })
+        .collect();
+    let mut many_approvers = policy();
+    many_approvers["content"]["approvers"] = json!(approvers);
+    let mut many_rates = policy();
+    many_rates["content"]["fx"] = Value::Object(rates);
+    for (content, needle) in [
+        (many_approvers, "approvers"),
+        (many_rates, "exchange rates"),
+    ] {
+        let w = world();
+        refused(&sourcing(&w.hub, "mario", content.clone()), needle);
+        let dir = tempfile::tempdir().unwrap();
+        let tenant = actor("mario").tenant;
+        let log = FsEventLog::new(dir.path());
+        let events = log
+            .append_all(
+                &tenant,
+                &ActorId::parse("mario").unwrap(),
+                START,
+                None,
+                vec![EventKind::Product {
+                    record: ProductEvent::Sourcing {
+                        record: SourcingEvent::PolicyDeclared {
+                            content: serde_json::from_value(content["content"].clone()).unwrap(),
+                        },
+                    },
+                }],
+            )
+            .unwrap();
+        let error = TenantState::replay(&events).unwrap_err();
+        assert!(error.to_string().contains(needle), "{error}");
+    }
+}

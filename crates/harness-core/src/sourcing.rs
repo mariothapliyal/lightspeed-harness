@@ -25,6 +25,11 @@ pub const BASE_CURRENCY: &str = "NZD";
 pub const MAX_ATTRIBUTES: usize = 64;
 /// Maximum number of build quantities in one cost roll-up.
 pub const MAX_BUILD_QUANTITIES: usize = 16;
+/// Maximum number of approvers a sourcing policy names.
+pub const MAX_APPROVERS: usize = 256;
+/// Maximum number of exchange rates a sourcing policy declares. Only the
+/// two-decimal currencies other than the base may have one today.
+pub const MAX_EXCHANGE_RATES: usize = 64;
 /// Currencies with 100 minor units to the unit. A price's minor units are
 /// converted as hundredths, so only these may have an exchange rate until
 /// the minor-unit exponent of other currencies is recorded.
@@ -166,6 +171,24 @@ impl SourcingPolicy {
             return Err(Error::invalid(
                 "approvers",
                 "name at least one person who may approve alternates",
+            ));
+        }
+        if self.approvers.len() > MAX_APPROVERS {
+            return Err(Error::invalid(
+                "approvers",
+                format!(
+                    "{} are named; a policy names at most {MAX_APPROVERS}",
+                    self.approvers.len()
+                ),
+            ));
+        }
+        if self.fx.len() > MAX_EXCHANGE_RATES {
+            return Err(Error::invalid(
+                "exchange rates",
+                format!(
+                    "{} are declared; a policy declares at most {MAX_EXCHANGE_RATES}",
+                    self.fx.len()
+                ),
             ));
         }
         for (currency, rate) in &self.fx {
