@@ -780,7 +780,13 @@ impl AutonomyState {
                 reason,
             } => {
                 let ceiling = self.ceiling();
-                if *level > ceiling {
+                // A lowering (below the level set now) is never refused for
+                // the ceiling: the effective level is capped by it anyway.
+                let lowering = self
+                    .classes
+                    .get(class)
+                    .is_some_and(|record| *level < record.level);
+                if *level > ceiling && !lowering {
                     return Err(Error::invalid(
                         "design level",
                         format!("{} is above the tenant's autonomy ceiling of {}; a named person raises the ceiling with autonomy.set_ceiling", level.as_str(), ceiling.as_str()),

@@ -2174,3 +2174,27 @@ fn a_forged_witnessed_demonstration_by_an_agent_fails_replay() {
         "witness a demonstration",
     );
 }
+
+#[test]
+fn a_lowering_is_never_refused_for_the_ceiling() {
+    let w = world();
+    let hub = &w.hub;
+    fixture(hub);
+    class_at(hub, DesignLevel::D2);
+    ok(ceiling(hub, "mario", DesignLevel::D0));
+    // D1 is above the ceiling of D0, but it lowers the class from D2.
+    ok(autonomy(
+        hub,
+        "mario",
+        AutonomyCommand::SetLevel {
+            class: class_id("bolted"),
+            level: DesignLevel::D1,
+            run: None,
+            reason: Some("Hold the class lower while the ceiling is down.".into()),
+        },
+    ));
+    let class = shown(hub, "bolted");
+    assert_eq!(class["set_level"], "D1");
+    assert_eq!(class["effective_level"], "D0");
+    hub.verify(&actor("mario").tenant).unwrap();
+}
