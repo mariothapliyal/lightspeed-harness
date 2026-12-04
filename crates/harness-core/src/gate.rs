@@ -1191,7 +1191,12 @@ impl ProductState {
                 format!("name at most {MAX_CLOSES} findings it closes"),
             ));
         }
-        let open = self.closable(&from, tenant, env)?;
+        // Four gate evaluations: only when the change names something it closes.
+        let open = if change.closes.is_empty() {
+            BTreeSet::new()
+        } else {
+            self.closable(&from, tenant, env)?
+        };
         for key in &change.closes {
             if !open.contains(key) {
                 return Err(Error::invalid(
