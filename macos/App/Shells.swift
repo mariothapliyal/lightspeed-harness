@@ -327,7 +327,8 @@ struct ModelTree: View {
                 statusSquare(store.quoteStatus[quote.id] == "valid" ? .positive : .neutral)
                 Text("Quote \(Format.short(quote.id))").font(Typeface.ui(11.5))
                 Spacer()
-                Text(quote.price?.total.map { Amount.dollars($0.exGST) } ?? "").font(Typeface.mono(11))
+                Text(quote.price?.total.map { "\(Amount.dollars($0.exGST)) ex · \(Amount.dollars($0.inclGST)) incl" } ?? "")
+                    .font(Typeface.mono(11)).lineLimit(1)
             } action: { store.route = .quotes }
         }
     }

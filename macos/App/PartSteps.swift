@@ -654,7 +654,8 @@ private struct OptionRow: View {
                 }
                 if let before = option.before?.total, let after = option.after?.total {
                     let delta = after.exGST - before.exGST
-                    Text("\(delta >= 0 ? "+" : "−")\(Amount.dollars(abs(delta))) vs now")
+                    let deltaIncl = after.inclGST - before.inclGST
+                    Text("\(delta >= 0 ? "+" : "−")\(Amount.dollars(abs(delta))) ex · \(deltaIncl >= 0 ? "+" : "−")\(Amount.dollars(abs(deltaIncl))) incl vs now")
                         .font(Typeface.mono(10.5)).foregroundStyle(delta > 0 ? Palette.warning : Palette.positive)
                 }
                 if let material = option.proposedMaterial {

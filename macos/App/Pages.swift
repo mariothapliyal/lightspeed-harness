@@ -461,8 +461,13 @@ private struct PartTableRow: View {
                 Text(inspection.map { $0.size.map { Format.mm($0) }.joined(separator: "×") } ?? "—")
                     .font(Typeface.mono(11.5)).frame(width: 150, alignment: .trailing)
                 Text("\(part.revisions.count)").font(Typeface.mono(11.5)).frame(width: 50, alignment: .trailing)
-                Text(quote?.price?.total.map { "\(Amount.dollars($0.exGST)) ex" } ?? "—")
-                    .font(Typeface.mono(11.5)).frame(width: 150, alignment: .trailing)
+                VStack(alignment: .trailing, spacing: 1) {
+                    Text(quote?.price?.total.map { "\(Amount.dollars($0.exGST)) ex GST" } ?? "—").font(Typeface.mono(11.5))
+                    if let total = quote?.price?.total {
+                        Text("\(Amount.dollars(total.inclGST)) incl").font(Typeface.mono(10.5)).foregroundStyle(Palette.secondary)
+                    }
+                }
+                .frame(width: 150, alignment: .trailing)
                 HStack { Spacer(); StatusPill(text: status.title.uppercased(), tone: status.tone) }.frame(width: 140)
             }
             .foregroundStyle(Palette.text)
