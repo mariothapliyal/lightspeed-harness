@@ -1899,13 +1899,23 @@ impl ProductState {
             .filter(|pass| &pass.product_revision == from)
             .map(|pass| json!({ "level": pass.level, "by": pass.passed.by, "at_ms": pass.passed.at_ms }))
             .collect();
-        let descends = self.descends(to, from);
+        let under_new: BTreeSet<&Digest> = self
+            .assumptions_under(to)
+            .into_iter()
+            .map(|(digest, _)| digest)
+            .collect();
         let assumptions: Vec<Value> = self
             .assumptions_under(from)
             .into_iter()
             .filter(|(_, record)| record.answer.is_none())
-            .map(|(digest, record)| json!({ "assumption": digest, "question": record.content.question, "also_under_new_revision": descends }))
+            .map(|(digest, record)| json!({ "assumption": digest, "question": record.content.question, "also_under_new_revision": under_new.contains(digest) }))
             .collect();
+        // The new revision's change record, only when it starts from `from`.
+        let change = self
+            .gates
+            .changes
+            .get(to)
+            .filter(|change| &change.content.from == from);
         let again = requirements
             .iter()
             .filter(|row| row["class"] != "no_result")
@@ -1932,7 +1942,7 @@ impl ProductState {
         .meta("builds_of_old_revision", builds)
         .meta("old_revision_levels", levels)
         .meta("open_assumptions_on_old_revision", assumptions)
-        .meta("change", json!(self.gates.changes.get(to)));
+        .meta("change", json!(change));
         result.findings.push(
             "A result counts only for the exact revision it was recorded on, so no result of the old revision verifies the new one."
                 .to_owned(),
@@ -1941,25 +1951,6 @@ impl ProductState {
             result.findings.push("Some results were measured, witnessed or read from an outside report. Requirements are not tied to items, so the hub cannot say which changed lines they depend on.".to_owned());
         }
         Ok(result)
-    }
-
-    /// Whether `revision` is `ancestor` or replaced it, at any distance.
-    fn descends(&self, revision: &Digest, ancestor: &Digest) -> bool {
-        let mut current = Some(revision.clone());
-        let mut seen = BTreeSet::new();
-        while let Some(digest) = current {
-            if &digest == ancestor {
-                return true;
-            }
-            if !seen.insert(digest.clone()) {
-                return false;
-            }
-            current = self
-                .revisions
-                .get(&digest)
-                .and_then(|content| content.parent.clone());
-        }
-        false
     }
 
     /// The offers, quotes and policy a hub check used that are no longer current.

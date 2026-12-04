@@ -1600,3 +1600,41 @@ fn production_does_not_count_an_offer_the_cost_roll_up_cannot_price() {
     );
     assert!(keys(&production, "met").contains("offer:screw"));
 }
+
+#[test]
+fn impact_between_sibling_revisions_keeps_shared_assumptions_and_shows_no_other_change() {
+    let w = world();
+    let hub = &w.hub;
+    let f = fixture(hub);
+    let first = digest(
+        &ok(revise(hub, None, lines(&f.plate, 4), None)),
+        "product_revision",
+    );
+    require(hub, cost_requirement());
+    ok(pass(hub, "mario", &first, Level::Concept));
+    let question = assume(hub, "Is zinc plating enough outdoors?", &first);
+    let reason = || {
+        Some(ChangeRequest {
+            reason: "Try another screw count.".into(),
+            closes: Vec::new(),
+        })
+    };
+    let b = digest(
+        &ok(revise(hub, Some(&first), lines(&f.plate, 6), reason())),
+        "product_revision",
+    );
+    let c = digest(
+        &ok(revise(hub, Some(&first), lines(&f.plate, 8), reason())),
+        "product_revision",
+    );
+    let impact = ok(product(
+        hub,
+        "agent-1",
+        ProductCommand::Impact { from: b, to: c },
+    ));
+    let open = &impact.metadata["open_assumptions_on_old_revision"];
+    assert_eq!(open[0]["assumption"], json!(question));
+    assert_eq!(open[0]["also_under_new_revision"], true);
+    // The new revision's change starts from the first revision, not from b.
+    assert_eq!(impact.metadata["change"], Value::Null);
+}
