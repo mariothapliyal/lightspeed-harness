@@ -1689,6 +1689,16 @@ impl ProductState {
             .filter(|(_, record)| record.is_open())
             .map(|(digest, record)| json!({ "assumption": digest, "question": record.content.question, "assumed": record.content.assumed }))
             .collect();
+        // The latest result of each requirement, and its latest for this
+        // revision, found in one pass.
+        let mut last: BTreeMap<&Digest, &ResultRecord> = BTreeMap::new();
+        let mut for_revision: BTreeMap<&Digest, &ResultRecord> = BTreeMap::new();
+        for result in &state.results {
+            last.insert(&result.content.requirement, result);
+            if &result.content.product_revision == revision {
+                for_revision.insert(&result.content.requirement, result);
+            }
+        }
         let mut rows = Vec::new();
         let mut proposals = Vec::new();
         let mut counts: BTreeMap<&str, u32> = BTreeMap::new();
@@ -1702,15 +1712,7 @@ impl ProductState {
                 );
                 continue;
             }
-            let results: Vec<&ResultRecord> = state
-                .results
-                .iter()
-                .filter(|result| &result.content.requirement == requirement)
-                .collect();
-            let latest = results
-                .iter()
-                .rev()
-                .find(|result| &result.content.product_revision == revision);
+            let latest = for_revision.get(requirement).copied();
             let (status, reason): (&str, String) = if !rejected.is_empty() {
                 (
                     "stale",
@@ -1757,7 +1759,7 @@ impl ProductState {
                     };
                     (status, result.finding.clone())
                 }
-            } else if let Some(other) = results.last() {
+            } else if let Some(other) = last.get(requirement) {
                 (
                     "stale",
                     format!(
