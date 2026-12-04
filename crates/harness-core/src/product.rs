@@ -477,6 +477,22 @@ impl ProductCommand {
             _ => None,
         }
     }
+
+    /// Whether planning reads the quotes that are valid now, and so the shop.
+    pub(crate) fn reads_quotes(&self) -> bool {
+        matches!(
+            self,
+            Self::Sourcing(SourcingCommand::RollUp { .. })
+                | Self::Export { .. }
+                | Self::Verify(_)
+                | Self::Study(_)
+                | Self::Gate(_)
+                | Self::Impact { .. }
+                | Self::Revise { .. }
+                | Self::Update { .. }
+                | Self::Import { .. }
+        )
+    }
 }
 
 /// A line's total in one flattened bill of materials.

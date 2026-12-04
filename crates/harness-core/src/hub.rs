@@ -328,18 +328,10 @@ impl Command {
                     | Self::GetQuote { .. }
                     | Self::CompareQuotes { .. }
                     | Self::GetCapabilities
-                    | Self::Product(ProductCommand::Sourcing(SourcingCommand::RollUp { .. }))
-                    | Self::Product(ProductCommand::Export { .. })
                     | Self::Product(ProductCommand::Assembly(AssemblyCommand::Check { .. }))
-                    | Self::Product(ProductCommand::Verify(_))
-                    | Self::Product(ProductCommand::Study(_))
-                    | Self::Product(ProductCommand::Gate(_))
-                    | Self::Product(ProductCommand::Impact { .. })
-                    | Self::Product(ProductCommand::Revise { .. })
-                    | Self::Product(ProductCommand::Update { .. })
-                    | Self::Product(ProductCommand::Import { .. })
                     | Self::Product(ProductCommand::Assembly(AssemblyCommand::ImportStep { .. }))
             )
+            || matches!(self, Self::Product(command) if command.reads_quotes())
     }
 }
 
@@ -1071,19 +1063,7 @@ impl Hub {
                     }
                     other => other,
                 };
-                let reads_quotes = matches!(
-                    command,
-                    ProductCommand::Sourcing(SourcingCommand::RollUp { .. })
-                        | ProductCommand::Export { .. }
-                        | ProductCommand::Verify(_)
-                        | ProductCommand::Study(_)
-                        | ProductCommand::Gate(_)
-                        | ProductCommand::Impact { .. }
-                        | ProductCommand::Revise { .. }
-                        | ProductCommand::Update { .. }
-                        | ProductCommand::Import { .. }
-                );
-                let env = self.product_env(context, state, shop, reads_quotes)?;
+                let env = self.product_env(context, state, shop, command.reads_quotes())?;
                 let command = match command {
                     ProductCommand::Study(study) => {
                         let (records, result, packet) =
