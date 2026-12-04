@@ -459,7 +459,7 @@ fn cut_finding(text: String, max: usize) -> String {
     )
 }
 
-fn nonblank(what: &'static str, value: &str) -> Result<()> {
+pub(crate) fn nonblank(what: &'static str, value: &str) -> Result<()> {
     if value.trim().is_empty() {
         return Err(Error::invalid(what, "it is empty"));
     }

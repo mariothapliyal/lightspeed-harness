@@ -25,7 +25,7 @@ use crate::result::ToolResult;
 use crate::shop::DFM_CHECK;
 use crate::sourcing::{dollars_text, Env};
 use crate::state::{TenantState, MAX_FIELD_LEN};
-use crate::verification::{Check, Method, Outcome, RequirementRecord, Signed, Truth};
+use crate::verification::{nonblank, Check, Method, Outcome, RequirementRecord, Signed, Truth};
 
 /// Most findings one change may name as closed.
 pub const MAX_CLOSES: usize = 64;
@@ -364,19 +364,6 @@ impl Collect {
 
 fn short(digest: &Digest) -> &str {
     digest.as_str().get(..12).unwrap_or(digest.as_str())
-}
-
-fn nonblank(what: &'static str, value: &str) -> Result<()> {
-    if value.trim().is_empty() {
-        return Err(Error::invalid(what, "it is empty"));
-    }
-    if value.len() > MAX_FIELD_LEN * 4 {
-        return Err(Error::invalid(
-            what,
-            format!("exceeds maximum length of {} bytes", MAX_FIELD_LEN * 4),
-        ));
-    }
-    Ok(())
 }
 
 fn outcome_word(outcome: Outcome) -> &'static str {
