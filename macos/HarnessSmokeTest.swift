@@ -33,6 +33,7 @@ struct HarnessSmokeTest {
         precondition(LedgerEvent(line: gateLine)?.title == "Product: passed", "A gate event reads as a sentence in Activity")
         formRules()
         characteristicRules()
+        dimensionRules()
 
         let app = URL(fileURLWithPath: CommandLine.arguments[1])
         let root = URL(fileURLWithPath: CommandLine.arguments[2])
@@ -220,6 +221,32 @@ struct HarnessSmokeTest {
                      "A unit the app does not know draws no band")
     }
 
+    /// The dimension form sends what was typed: never rounded, never regrouped, the lower deviation negative.
+    static func dimensionRules() {
+        for value in [1016.0, 1.5875, 0.0008, 0.00001, 12.5, 20 / 25.4, -0.007, 1.5e20] {
+            precondition(Double(Format.exact(value)) == value && !Format.exact(value).contains("e")
+                         && !Format.exact(value).contains(","), "\(value) is written so it reads back exactly: \(Format.exact(value))")
+        }
+        let inches = DimensionDraft(nominal: "20", upper: "0.0015", lower: "0.0015", unit: "in")
+        precondition(inches.arguments.map { [$0.nominal, $0.upper, $0.lower] } == ["20 in", "0.0015 in", "-0.0015 in"],
+                     "The lower deviation keeps every typed digit: \(String(describing: inches.arguments))")
+        let signed = DimensionDraft(nominal: " 20 ", upper: "+0.021", lower: "−0.0015", unit: "mm")
+        precondition(signed.arguments.map { [$0.nominal, $0.upper, $0.lower] } == ["20 mm", "0.021 mm", "-0.0015 mm"],
+                     "Typed signs are normalised, not doubled")
+        let shaft = DimensionDraft(nominal: "20", upper: "-0.007", lower: "0.020", unit: "mm")
+        precondition(shaft.arguments.map { [$0.upper, $0.lower] } == ["-0.007 mm", "-0.020 mm"], "An upper deviation below nominal keeps its sign")
+        let empty = DimensionDraft(nominal: "20", upper: "", lower: "0.000", unit: "um")
+        precondition(empty.arguments.map { [$0.upper, $0.lower] } == ["0 um", "0 um"], "An empty or zero deviation is zero")
+        for bad in ["1,234.5", "—", "nan", "inf", "1e5", "0x10", "-20", "12,5"] {
+            precondition(DimensionDraft(nominal: bad, unit: "mm").arguments == nil
+                         && !DimensionDraft(nominal: bad, unit: "mm").problems.isEmpty, "\(bad) is refused with a reason")
+        }
+        let prefilled = DimensionDraft(unit: "in").prefill(mm: 20)
+        precondition(DimensionDraft(nominal: prefilled, unit: "in").arguments != nil && Double(prefilled) == 20 / 25.4,
+                     "A prefilled size is in the chosen unit and can be sent as it is: \(prefilled)")
+        precondition(DimensionDraft(unit: "mm").prefill(mm: 1234.5) == "1234.5", "A prefilled size is never grouped")
+    }
+
     /// The Products screens' cache: answers expire, a failed run never replaces a
     /// good answer, and an answer loaded across a log change is dropped.
     static func hubCacheRules() throws {
@@ -316,9 +343,12 @@ struct HarnessSmokeTest {
               let hole = inspection.features.first else {
             preconditionFailure("The inspection should be recorded with its features")
         }
+        guard let typed = DimensionDraft(nominal: "20", upper: "0.05", lower: "0", unit: "mm").arguments else {
+            preconditionFailure("The form's draft should give the three lengths")
+        }
         let requirement = try workspace.addDimension(
-            part: "plate", nominal: "20 mm", upper: "0.05 mm", lower: "0 mm",
-            measure: "diameter", feature: hole, said: "Bore 20 mm"
+            part: "plate", nominal: typed.nominal, upper: typed.upper, lower: typed.lower,
+            measure: "diameter", feature: hole, said: "-Bore 20 mm"
         )
         state = WorkspaceState(json: try workspace.state())
         precondition(state.requirements(for: "plate").contains { $0.id == requirement && !$0.isConfirmed },

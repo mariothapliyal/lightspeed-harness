@@ -443,13 +443,14 @@ final class WorkspaceStore: ObservableObject {
 
     // MARK: Requirements
 
+    /// True once the hub has recorded the dimension.
     func addDimension(part: String, nominal: String, upper: String, lower: String,
-                      measure: String?, feature: String?, said: String) async {
+                      measure: String?, feature: String?, said: String) async -> Bool {
         await perform("requirements:\(part)", "Recording the dimension…",
                       success: "Recorded the dimension. Confirm it to treat it as fact.") { client in
             try client.addDimension(part: part, nominal: nominal, upper: upper, lower: lower,
                                     measure: measure, feature: feature, said: said)
-        }
+        } != nil
     }
 
     func confirm(_ requirement: RequirementRecord, feature: String?) async {

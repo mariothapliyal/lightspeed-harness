@@ -661,6 +661,74 @@ struct Characteristic: Identifiable, Sendable {
     }
 }
 
+/// What a person types to record a dimension. The numbers go to the hub exactly as
+/// typed; only the sign is normalised (the lower deviation is sent negative).
+struct DimensionDraft: Sendable, Equatable {
+    var nominal = ""
+    var upper = ""
+    var lower = ""
+    var unit = "mm"
+
+    /// The digits of a typed decimal without its sign, such as "0.0015" from "-0.0015",
+    /// or nil for anything else: no exponent, grouping, comma, "nan" or "inf".
+    static func magnitude(_ text: String) -> String? {
+        var typed = Substring(text.trimmingCharacters(in: .whitespaces))
+        if let first = typed.first, "+-−".contains(first) { typed = typed.dropFirst() }
+        guard typed.wholeMatch(of: /[0-9]{1,15}(\.[0-9]{1,17})?|\.[0-9]{1,17}/) != nil else { return nil }
+        return String(typed)
+    }
+
+    private static func isZero(_ digits: String) -> Bool { digits.allSatisfy { $0 == "0" || $0 == "." } }
+
+    /// The nominal size: unsigned, as typed.
+    var nominalText: String? {
+        let typed = nominal.trimmingCharacters(in: .whitespaces)
+        guard !typed.hasPrefix("-"), !typed.hasPrefix("−"), let digits = Self.magnitude(typed) else { return nil }
+        return "\(digits) \(unit)"
+    }
+
+    /// The upper deviation, signed as typed ("+" dropped); empty means zero.
+    var upperText: String? {
+        let typed = upper.trimmingCharacters(in: .whitespaces)
+        if typed.isEmpty { return "0 \(unit)" }
+        guard let digits = Self.magnitude(typed) else { return nil }
+        let negative = (typed.hasPrefix("-") || typed.hasPrefix("−")) && !Self.isZero(digits)
+        return "\(negative ? "-" : "")\(digits) \(unit)"
+    }
+
+    /// The lower deviation, always below the nominal: "0.0015" and "-0.0015" both send "-0.0015".
+    var lowerText: String? {
+        let typed = lower.trimmingCharacters(in: .whitespaces)
+        if typed.isEmpty { return "0 \(unit)" }
+        guard let digits = Self.magnitude(typed) else { return nil }
+        return Self.isZero(digits) ? "0 \(unit)" : "-\(digits) \(unit)"
+    }
+
+    /// The three lengths for `add-dimension`, or nil while one cannot be sent as typed.
+    var arguments: (nominal: String, upper: String, lower: String)? {
+        guard let nominalText, let upperText, let lowerText else { return nil }
+        return (nominalText, upperText, lowerText)
+    }
+
+    /// What is wrong with what has been typed so far, in words.
+    var problems: [String] {
+        var found: [String] = []
+        if !nominal.trimmingCharacters(in: .whitespaces).isEmpty && nominalText == nil {
+            found.append("The nominal must be a number such as 20 or 0.7874, with a point for decimals.")
+        }
+        if upperText == nil || lowerText == nil {
+            found.append("Each deviation must be a number such as 0.021, with a point for decimals.")
+        }
+        return found
+    }
+
+    /// A measured size in millimetres written in this draft's unit, in full, for a field.
+    func prefill(mm: Double) -> String {
+        guard let per = Tolerance.mmPerUnit(unit), per > 0 else { return "" }
+        return Format.exact(mm / per)
+    }
+}
+
 // MARK: - Shop declarations
 
 struct MachineProfile: Identifiable, Sendable, Equatable, Codable {

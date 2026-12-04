@@ -343,10 +343,8 @@ private struct DimensionForm: View {
     @EnvironmentObject private var store: WorkspaceStore
     @State private var feature = ""
     @State private var measure = "diameter"
-    @State private var nominal = ""
-    @State private var upper = ""
-    @State private var lower = ""
-    @State private var unit = "mm"
+    @State private var draft = DimensionDraft()
+    @State private var nominalEdited = false
     @State private var said = ""
 
     var body: some View {
@@ -361,23 +359,29 @@ private struct DimensionForm: View {
                             }
                         }
                         .labelsHidden()
-                        .onChange(of: feature) { value in prefill(value) }
+                        .onChange(of: feature) { _ in prefill() }
                     }
                     LabeledField(label: "Measures") {
                         Segmented(options: [("diameter", "DIAMETER"), ("length", "DEPTH")], selection: $measure)
+                            .onChange(of: measure) { _ in prefill() }
                     }
                 }
                 HStack(alignment: .top, spacing: 10) {
-                    LabeledField(label: "Nominal") { TextField("20", text: $nominal).fieldStyle().font(Typeface.mono(12)) }
-                    LabeledField(label: "+ Upper") { TextField("0.021", text: $upper).fieldStyle().font(Typeface.mono(12)) }
-                    LabeledField(label: "− Lower") { TextField("0", text: $lower).fieldStyle().font(Typeface.mono(12)) }
+                    LabeledField(label: "Nominal") {
+                        TextField("20", text: Binding(get: { draft.nominal }, set: { draft.nominal = $0; nominalEdited = true }))
+                            .fieldStyle().font(Typeface.mono(12))
+                    }
+                    LabeledField(label: "+ Upper") { TextField("0.021", text: $draft.upper).fieldStyle().font(Typeface.mono(12)) }
+                    LabeledField(label: "− Lower") { TextField("0", text: $draft.lower).fieldStyle().font(Typeface.mono(12)) }
                     LabeledField(label: "Unit") {
-                        Segmented(options: [("mm", "MM"), ("um", "µM"), ("in", "IN")], selection: $unit)
+                        Segmented(options: [("mm", "MM"), ("um", "µM"), ("in", "IN")], selection: $draft.unit)
+                            .onChange(of: draft.unit) { _ in prefill() }
                     }
                 }
                 LabeledField(label: "As stated") {
                     TextField("e.g. Bore 20 H7, from the customer's drawing", text: $said).fieldStyle()
                 }
+                ForEach(draft.problems, id: \.self) { Text($0).font(Typeface.caption).foregroundStyle(Palette.warning) }
                 HStack {
                     Text(preview).font(Typeface.mono(10.5)).foregroundStyle(Palette.tertiary)
                     Spacer()
@@ -390,39 +394,39 @@ private struct DimensionForm: View {
     }
 
     private var valid: Bool {
-        Double(nominal) != nil && Double(upper.isEmpty ? "0" : upper) != nil && Double(lower.isEmpty ? "0" : lower) != nil
-            && !said.trimmingCharacters(in: .whitespaces).isEmpty
+        draft.arguments != nil && !said.trimmingCharacters(in: .whitespaces).isEmpty
     }
 
-    private var lowerValue: Double { abs(Double(lower) ?? 0) }
-
+    /// What will be recorded, exactly as it will be sent.
     private var preview: String {
-        guard let value = Double(nominal) else { return "Enter a nominal size" }
-        let up = Double(upper) ?? 0
-        return "ACCEPTS \(Format.mm(value - lowerValue)) – \(Format.mm(value + up)) \(unit.uppercased())"
+        guard let arguments = draft.arguments else { return "Enter a nominal size" }
+        func signed(_ text: String, positive: String) -> String {
+            text.hasPrefix("-") ? "−" + text.dropFirst() : positive + text
+        }
+        return "RECORDS \(arguments.nominal)  \(signed(arguments.upper, positive: "+"))  \(signed(arguments.lower, positive: "−"))"
     }
 
-    private func prefill(_ id: String) {
-        guard let feature = inspection?.features.first(where: { $0.id == id }) else { return }
-        if nominal.isEmpty { nominal = Format.mm(measure == "diameter" ? feature.diameter : feature.length) }
+    /// Fills the nominal from the chosen feature, in the chosen unit, until the person types one.
+    private func prefill() {
+        guard !nominalEdited, let feature = inspection?.features.first(where: { $0.id == feature }),
+              let size = measure == "diameter" ? feature.diameter : feature.length else { return }
+        draft.nominal = draft.prefill(mm: size)
     }
 
     private func submit() {
-        let lowerText = lowerValue == 0 ? "0 \(unit)" : "-\(Format.mm(lowerValue)) \(unit)"
-        let upperText = "\(upper.isEmpty ? "0" : upper) \(unit)"
+        guard let arguments = draft.arguments else { return }
         let partID = part.id
         let feature = feature.isEmpty ? nil : feature
         let measure = measure
-        let nominalText = "\(nominal) \(unit)"
         let saidText = said
         Task {
-            await store.addDimension(part: partID, nominal: nominalText, upper: upperText, lower: lowerText,
-                                     measure: measure, feature: feature, said: saidText)
+            // The form keeps what was typed until the hub has recorded it.
+            guard await store.addDimension(part: partID, nominal: arguments.nominal, upper: arguments.upper,
+                                           lower: arguments.lower, measure: measure, feature: feature, said: saidText) else { return }
+            draft = DimensionDraft(unit: draft.unit)
+            nominalEdited = false
+            said = ""
         }
-        nominal = ""
-        upper = ""
-        lower = ""
-        said = ""
     }
 }
 
