@@ -1743,7 +1743,7 @@ fn impact_names_what_depends_on_the_old_revision() {
     ok(study(StudyCommand::AddCandidate {
         study: StudyId::parse("screws").unwrap(),
         revision: first.clone(),
-        spend: Spend::default(),
+        spend: Spend::default().into(),
         note: None,
     }));
     let second = digest(

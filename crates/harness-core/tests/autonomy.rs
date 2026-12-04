@@ -1137,7 +1137,7 @@ fn add_candidate(hub: &Hub, who: &str, name: &str, revision: &Digest) -> ToolRes
         ProductCommand::Study(StudyCommand::AddCandidate {
             study: StudyId::parse(name).unwrap(),
             revision: revision.clone(),
-            spend: Spend::default(),
+            spend: Spend::default().into(),
             note: None,
         }),
     )

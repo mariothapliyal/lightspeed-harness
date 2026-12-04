@@ -25,7 +25,7 @@ use harness_core::requirement::{Measure, RequirementContent, RequirementKind, So
 use harness_core::research::stock_model::{record_stock_trial, StockTrialSpec};
 use harness_core::research::{Number, Outcome, ResearchCommand, Subject, TruthKind};
 use harness_core::sourcing::SourcingCommand;
-use harness_core::study::{Spend, StudyCommand};
+use harness_core::study::{Reported, StudyCommand};
 use harness_core::verification::VerificationCommand;
 use harness_core::{
     ActorId, BuildId, CatalogueId, Command, Context, DesignClassId, Digest, Error, ExperimentId,
@@ -602,12 +602,14 @@ enum Study {
         revision: String,
         #[arg(long)]
         note: Option<String>,
-        /// Worker time this candidate took, as you report it.
-        #[arg(long, default_value_t = 0)]
-        worker_seconds: u64,
-        /// Model spend this candidate took, in cents, as you report it.
-        #[arg(long, default_value_t = 0)]
-        model_cents: u64,
+        /// Worker time this candidate took, as you report it. Required when the
+        /// study has a worker-time budget.
+        #[arg(long)]
+        worker_seconds: Option<u64>,
+        /// Model spend this candidate took, in cents, as you report it. Required
+        /// when the study has a model-spend budget.
+        #[arg(long)]
+        model_cents: Option<u64>,
     },
     /// Close the study: the hub ranks the candidates and writes the review packet.
     Conclude {
@@ -639,7 +641,7 @@ fn study(action: Study) -> Result<Request, Error> {
         } => StudyCommand::AddCandidate {
             study: id(&study)?,
             revision: Digest::parse(&revision)?,
-            spend: Spend {
+            spend: Reported {
                 worker_seconds,
                 model_cents,
             },

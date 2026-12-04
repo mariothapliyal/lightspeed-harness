@@ -117,7 +117,6 @@ pub fn call(
     let args = Args::new(arguments, &tool.schema)?;
     let command = (tool.command)(&args, &identity.actor)?;
     runs_its_command(tool, &command)?;
-    crate::product_tools::reported_spend(hub, &identity.tenant, &command, &args)?;
     let mut result = hub.execute(
         &Context {
             tenant: identity.tenant.clone(),

@@ -793,14 +793,16 @@ fn a_candidate_reports_the_spend_its_study_budgets() {
             .as_object_mut()
             .unwrap()
             .extend(given.as_object().unwrap().clone());
-        match call(&hub, &identity, "study.add_candidate", &arguments) {
-            Err(CallError::InvalidArguments(message)) => assert!(
-                message.contains(&format!("Missing argument {left_out:?}"))
-                    && message.contains("budget"),
-                "{message}"
-            ),
-            other => panic!("{other:?}"),
-        }
+        // The hub refuses it, as it does for the command line.
+        let refused = call(&hub, &identity, "study.add_candidate", &arguments).unwrap();
+        assert!(!refused.ok, "{refused:#?}");
+        assert!(
+            refused
+                .summary
+                .contains(&format!("{left_out} through the gateway"))
+                && refused.summary.contains("budget"),
+            "{refused:#?}"
+        );
     }
     // Both given, or a study with no such budget: the call reaches the hub.
     for arguments in [

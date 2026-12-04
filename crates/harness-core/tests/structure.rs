@@ -612,7 +612,7 @@ fn a_study_gate_on_a_structural_check_records_a_simulated_result() {
         ProductCommand::Study(StudyCommand::AddCandidate {
             study,
             revision: fix.first.clone(),
-            spend: Spend::default(),
+            spend: Spend::default().into(),
             note: None,
         }),
     ));
