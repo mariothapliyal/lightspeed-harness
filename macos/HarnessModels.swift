@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 // MARK: - JSON
@@ -748,6 +749,83 @@ struct DimensionDraft: Sendable, Equatable {
         guard let per = Tolerance.mmPerUnit(unit), per > 0 else { return "" }
         return Format.exact(mm / per)
     }
+}
+
+// MARK: - Drawings
+
+/// The harness's SVG render (top, front, right and isometric views in four
+/// quadrants), parsed into line sets so the app can draw them in its own style.
+struct Drawing: Sendable, Equatable {
+    enum View: Int, CaseIterable, Identifiable, Sendable {
+        case top, front, right, iso
+
+        var id: Int { rawValue }
+
+        var title: String {
+            switch self {
+            case .top: "TOP"
+            case .front: "FRONT"
+            case .right: "RIGHT"
+            case .iso: "ISO"
+            }
+        }
+
+        var axes: String {
+            switch self {
+            case .top: "X → · Y ↑"
+            case .front: "X → · Z ↑"
+            case .right: "Y → · Z ↑"
+            case .iso: "ISOMETRIC"
+            }
+        }
+
+        /// Model axes along the view's right and up directions, for orthographic views.
+        var modelAxes: (right: Int, up: Int, normal: Int)? {
+            switch self {
+            case .top: (0, 1, 2)
+            case .front: (0, 2, 1)
+            case .right: (1, 2, 0)
+            case .iso: nil
+            }
+        }
+    }
+
+    struct Lines: Sendable, Equatable {
+        var polylines: [[CGPoint]] = []
+        var bounds = CGRect.null
+    }
+
+    private(set) var views: [Lines] = Array(repeating: Lines(), count: 4)
+
+    var isEmpty: Bool { views.allSatisfy { $0.polylines.isEmpty } }
+
+    init(svg data: Data) {
+        let text = String(decoding: data, as: UTF8.self)
+        let cell: CGFloat = 400
+        var cursor = text.startIndex
+        while let start = text.range(of: "points=\"", range: cursor..<text.endIndex),
+              let end = text.range(of: "\"", range: start.upperBound..<text.endIndex) {
+            cursor = end.upperBound
+            let points = text[start.upperBound..<end.lowerBound].split(separator: " ").compactMap { pair -> CGPoint? in
+                let parts = pair.split(separator: ",")
+                guard parts.count == 2, let x = Double(parts[0]), let y = Double(parts[1]) else { return nil }
+                return CGPoint(x: x, y: y)
+            }
+            guard let first = points.first, points.count > 1 else { continue }
+            let column = first.x >= cell ? 1 : 0
+            let row = first.y >= cell ? 1 : 0
+            let index = row * 2 + column
+            let origin = CGPoint(x: CGFloat(column) * cell, y: CGFloat(row) * cell)
+            let local = points.map { CGPoint(x: $0.x - origin.x, y: $0.y - origin.y) }
+            if local.count == 2, local[0] == local[1] { continue }
+            views[index].polylines.append(local)
+            for point in local {
+                views[index].bounds = views[index].bounds.union(CGRect(origin: point, size: .zero))
+            }
+        }
+    }
+
+    func lines(_ view: View) -> Lines { views[view.rawValue] }
 }
 
 // MARK: - Drawing sheet layout
