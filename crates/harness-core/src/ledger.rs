@@ -238,7 +238,7 @@ pub struct Run {
     pub approvals: Vec<Approval>,
 }
 
-fn is_zero(value: &u64) -> bool {
+pub(crate) fn is_zero(value: &u64) -> bool {
     *value == 0
 }
 
