@@ -2285,3 +2285,121 @@ fn a_later_run_that_does_not_qualify_caps_the_class_until_a_qualifying_run_is_na
     assert_eq!(shown(hub, "bolted")["effective_level"], "D2");
     hub.verify(&actor("mario").tenant).unwrap();
 }
+
+#[test]
+fn a_level_is_not_reaffirmed_on_its_own_run_and_d0_to_d1_needs_a_run() {
+    let w = world();
+    let hub = &w.hub;
+    fixture(hub);
+    let run = class_at(hub, DesignLevel::D2);
+    let before = seq(hub);
+    refused_writes_nothing(
+        hub,
+        &set_level(hub, "mario", "bolted", DesignLevel::D2, Some(&run)),
+        "already at D2 on suite run",
+        before,
+    );
+    // Down to D0 with a reason, then back to D1 only on a run.
+    ok(autonomy(
+        hub,
+        "mario",
+        AutonomyCommand::SetLevel {
+            class: class_id("bolted"),
+            level: DesignLevel::D0,
+            run: None,
+            reason: Some("A person on every change for now.".into()),
+        },
+    ));
+    let before = seq(hub);
+    refused_writes_nothing(
+        hub,
+        &set_level(hub, "mario", "bolted", DesignLevel::D1, None),
+        "needs a recorded suite run",
+        before,
+    );
+    ok(set_level(
+        hub,
+        "mario",
+        "bolted",
+        DesignLevel::D1,
+        Some(&run),
+    ));
+}
+
+#[test]
+fn a_forged_suite_run_or_ceiling_that_breaks_its_rule_fails_replay() {
+    // A run whose report is not in the store.
+    let w = world();
+    fixture(&w.hub);
+    ok(declare(&w.hub, "bolted", "D1"));
+    let content = report("bolted", "strong", "model-a", STRONG);
+    let error = forge(
+        &w,
+        "mario",
+        ProductEvent::Autonomy {
+            record: serde_json::from_value(json!({
+                "autonomy_event": "suite_recorded",
+                "report": Digest::of(b"never stored"),
+                "content": content
+            }))
+            .unwrap(),
+        },
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("not found"), "{error}");
+    // A ceiling above D2 with no finished build, signed by the approver.
+    let w = world();
+    fixture(&w.hub);
+    let error = forge(
+        &w,
+        "mario",
+        ProductEvent::Autonomy {
+            record: serde_json::from_value(json!({
+                "autonomy_event": "ceiling_set", "level": "D3", "reason": "Forged."
+            }))
+            .unwrap(),
+        },
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("finished build"), "{error}");
+}
+
+#[test]
+fn the_lowest_class_of_the_products_using_a_part_decides_a_submission() {
+    let w = world();
+    let hub = &w.hub;
+    let f = fixture(hub);
+    // The box at D1; a tray that uses the same plate in a class at D0.
+    ok(declare(hub, "bolted", "D1"));
+    ok(assign(hub, "box", "bolted"));
+    ok(declare(hub, "careful", "D0"));
+    ok(product(
+        hub,
+        "mario",
+        ProductCommand::Create {
+            product: ProductId::parse("tray").unwrap(),
+            name: "Tray".into(),
+        },
+    ));
+    ok(product(
+        hub,
+        "mario",
+        ProductCommand::Revise {
+            product: ProductId::parse("tray").unwrap(),
+            parent: None,
+            lines: serde_json::from_value(json!([
+                { "designator": "P1", "item": { "part_revision": f.plate }, "quantity": { "value": 1, "unit": "each" }, "route": "buy_custom" }
+            ]))
+            .unwrap(),
+            change: None,
+        },
+    ));
+    ok(assign(hub, "tray", "careful"));
+    let before = seq(hub);
+    refused_writes_nothing(
+        hub,
+        &submit(hub, "agent-1", "plate", "plate = box(100, 60, 12)"),
+        "product tray is in design class careful at effective level D0",
+        before,
+    );
+}
