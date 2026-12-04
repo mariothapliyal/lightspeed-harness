@@ -1,7 +1,7 @@
 ---
 title: "Harness: open questions"
 status: Current
-last_updated_utc: "2026-12-02"
+last_updated_utc: "2026-12-04"
 ---
 
 # Open questions
@@ -30,8 +30,23 @@ Items that need Mario's decision, outside advice or more evidence. Nothing here 
 | 3a | Who may promote or retire an [R&D practice](16-rnd-harness.md): any actor, or only a person other than the one who ran the trials? | Today any actor may; there is no permission check yet |
 | 3b | May a practice proven only by simulated trials be used by planners, or must it be measured first? | Today it may be promoted and stays labelled simulated |
 | 3c | Is the R&D verdict rule acceptable: at least 3 trials per arm, the declared improvement, and a difference above two standard errors? | Sets how easily a new strategy, tool, material or setting is accepted |
-| 3e | The twelve [product development decisions](19-product-development.md#decisions-for-mario): scope, customer access, first product, processes, suppliers, listing captures, who approves, top autonomy level, ordering, retention, electronics, build order | Each has a default; none is built until the spec is approved |
 | 3d | The six [run ledger decisions](17-run-ledger.md#decisions-for-mario): first workflow, ad-hoc runs, logging refusals, who approves, retention, closing incomplete runs | Each has a default; none is built until the spec is approved |
+| 3e | The twelve [product development decisions](19-product-development.md#decisions-for-mario): scope, customer access, first product, processes, suppliers, listing captures, who approves, top autonomy level, ordering, retention, electronics, build order | Each has a default, and steps 1 to 10, 3b and 11 are built on the defaults |
+| 3f | Who may declare a tenant's first sourcing policy, which names the first approvers? ([limits of sourcing](19-product-development.md#limits-of-sourcing-and-cost)) | Today any staff actor may. After that only a current approver may declare a new policy |
+| 3g | Is a stored FieldCraft report taken as the engine's word, or must a named person accept it, or must the allowed engine hashes be pinned in a policy? ([limits of verification](19-product-development.md#limits-of-verification)) | Today it is recorded as written. A report with no known-answer case is refused |
+| 3h | May a non-approver record a measured result (inspection or test) for a revision that has no finished build? | Today yes. The hub needs a built unit of that revision and the stored data, not a finished build |
+| 3i | Should the `production` gate run the `pilot` conditions again? ([limits of gates](19-product-development.md#limits-of-gates)) | Today no. A requirement that fails after the `pilot` pass does not block `production` |
+| 3j | Should gate rules carry a version, so a later change to a rule cannot break replay of an older pass? | Today they carry none, so rules should not change once real data exists |
+| 3k | Who may record a product task suite run? ([limits of autonomy](19-product-development.md#limits-of-autonomy)) | Today any staff actor, including the agent the suite measures |
+| 3l | How are prices in currencies without 100 minor units, such as JPY, to be costed? | Today a rate is refused for any currency outside NZD, AUD, USD, EUR, GBP, CAD, SGD, CNY, HKD and CHF, and such an offer is left out of a cost |
+| 3m | Who may declare the design worker, and should a named person declare the allowed worker and its pinned version? ([limits of design submissions](19-product-development.md#limits-of-design-submissions)) | Today whoever starts `lsh` with a declaration chooses it. Each submission records its name, version and pinned files |
+| 3n | Should the product task suite's held-back checks measure the brief's size and holes, and should the judge record the offer price instead of the agent? ([limits of proof](19-product-development.md#limits-of-proof)) | Today neither. Any single shape passes the plate task, and the agent records its own offer price |
+| 3o | Should the hub keep a history of the substitutions on a build line? | Today only the current one. Earlier ones survive in the log |
+| 3p | Should a fractional JSON number be refused everywhere, with fractions accepted as strings only? | Today only a fractional number with more than 15 significant digits is refused |
+| 3q | Should `lsh study add` require the worker-seconds and model-cents flags when the study budget limits them? | Today they are optional and an absent one is recorded as 0 |
+| 3r | Should a worker's pins include its interpreter or library version, for example the build123d version? | Today they cover its files only |
+| 3s | Should the Mac app use the macOS short name as the actor even when the hub would refuse it, or suggest a corrected name? | Today it suggests a corrected name, shown in Settings |
+| 3t | Should a long `lsh` call in the Mac app end with a cancel button or a fixed timeout? | Today neither; a call runs until it finishes |
 
 ## Needs evidence
 
@@ -45,7 +60,7 @@ Items that need Mario's decision, outside advice or more evidence. Nothing here 
 | 8 | How stable feature references are across edits in OCCT | A fixture set of edits |
 | 9 | Which models are good enough for each slot | The agent task suite |
 | 10 | Real cost per verified part | Measure once phase 3 runs |
-| 10a | How well current models design a whole product: single parts, assemblies, mechanisms | The [product task suite](19-product-development.md#evaluation), run on two models |
+| 10a | How well current models design a whole product: single parts, assemblies, mechanisms | The [product task suite](19-product-development.md#evaluation), run with a real model. So far it has run with two stand-in agents only ([limits of proof](19-product-development.md#limits-of-proof)) |
 | 11 | The fifth article shown in the archive screenshots (@ByteMohit) | Not confirmed. AgentForge's README links a write-up that may be it; that page was not opened. |
 | 12 | Full contents of the Rownd5X data sheet in the archive | The PDF text extraction tool was not available here |
 
