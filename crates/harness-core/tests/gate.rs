@@ -1565,3 +1565,38 @@ fn a_forged_pass_decided_at_another_time_fails_replay() {
         assert!(error.to_string().contains("was decided at"), "{error}");
     }
 }
+
+#[test]
+fn production_does_not_count_an_offer_the_cost_roll_up_cannot_price() {
+    let w = world();
+    let hub = &w.hub;
+    let f = fixture(hub);
+    let first = digest(
+        &ok(revise(hub, None, lines(&f.plate, 4), None)),
+        "product_revision",
+    );
+    ok(product(
+        hub,
+        "mario",
+        ProductCommand::Sourcing(SourcingCommand::RejectOffer {
+            offer: f.plate_offer.clone(),
+            reason: "Withdrawn.".into(),
+        }),
+    ));
+    // Priced in US dollars, and the policy declares no rate for them.
+    offer(
+        hub,
+        json!({
+            "item": { "part_revision": f.plate }, "supplier": "us-cnc", "url": "https://example.com/us-plate",
+            "price": { "minor_units": 3000, "currency": "USD", "gst": "excluded" },
+            "pack": { "value": 1, "unit": "each" }
+        }),
+        "<html>US plate</html>",
+    );
+    let production = check(hub, &first, Level::Production);
+    assert!(
+        keys(&production, "missing").contains(&format!("offer:{}:none_usable", f.plate)),
+        "{production:#?}"
+    );
+    assert!(keys(&production, "met").contains("offer:screw"));
+}

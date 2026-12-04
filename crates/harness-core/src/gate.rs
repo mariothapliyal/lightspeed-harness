@@ -924,17 +924,29 @@ impl ProductState {
                 .map_or_else(|| reference.clone(), str::to_owned);
             match route {
                 Route::Buy | Route::BuyCustom => {
-                    let usable = self.sourcing.offers.iter().find(|(_, record)| {
-                        let spec = &record.content.spec;
-                        spec.item == item
-                            && matches!(
-                                self.sourcing.standing(record),
-                                "match" | "approved_alternate"
-                            )
-                            && spec.price.is_some()
-                            && spec.pack.is_some_and(|pack| pack.unit == quantity.unit)
-                            && !self.sourcing.is_stale(record, env.now_ms)
-                    });
+                    // The offer the cost roll-up would price this line from,
+                    // when it is current: the same filter, rate and overflow
+                    // checks, not a second copy of them.
+                    let usable = self
+                        .sourcing
+                        .policy()
+                        .ok()
+                        .and_then(|policy| {
+                            self.sourcing
+                                .offered(
+                                    &item,
+                                    u128::from(quantity.value.micro()),
+                                    quantity.unit,
+                                    policy,
+                                    env.now_ms,
+                                )
+                                .ok()
+                        })
+                        .filter(|cost| cost.basis == "offered" && !cost.stale)
+                        .and_then(|cost| {
+                            let offer = Digest::parse(cost.detail["offer"].as_str()?).ok()?;
+                            self.sourcing.offers.get_key_value(&offer)
+                        });
                     match usable {
                         Some((offer, record)) => {
                             out.offers.insert(offer.clone());

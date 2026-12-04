@@ -449,14 +449,14 @@ pub enum Verdict {
 }
 
 /// What one flattened line costs at one build quantity.
-struct LineCost {
-    basis: &'static str,
+pub(crate) struct LineCost {
+    pub(crate) basis: &'static str,
     to_buy: Option<Amount>,
     consumed: Option<Amount>,
-    stale: bool,
+    pub(crate) stale: bool,
     supplier: Option<String>,
     lead_time_days: Option<u32>,
-    detail: Value,
+    pub(crate) detail: Value,
     missing: Option<String>,
 }
 
@@ -483,7 +483,7 @@ impl SourcingState {
             && self.estimates.is_empty()
     }
 
-    fn policy(&self) -> Result<&SourcingPolicy> {
+    pub(crate) fn policy(&self) -> Result<&SourcingPolicy> {
         self.policy.as_ref().ok_or_else(|| {
             Error::invalid(
                 "sourcing policy",
@@ -936,7 +936,7 @@ impl SourcingState {
     /// The offer to cost a line from: not rejected, a match or an approved
     /// alternate, with a price and a pack size in the line's unit. A current
     /// offer beats a stale one; then the lowest cost to buy wins.
-    fn offered(
+    pub(crate) fn offered(
         &self,
         item: &Item,
         need_micro: u128,
