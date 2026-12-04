@@ -402,7 +402,9 @@ struct HarnessSmokeTest {
             precondition(summary.contains("where its items came from"), "The receipt refusal should say why: \(summary)")
         }
         _ = try workspace.setBuildStatus("stand-b1", item: buildLine.item, unit: buildLine.unit, route: buildLine.route,
-                                         status: "received", source: .stock("Bin 12"))
+                                         status: "received", source: .offer(second, orderReference: "-PO 7"))
+        let sourced = WorkspaceState(json: try workspace.state()).products.builds.first?.lines.first
+        precondition(sourced?.inHand == true, "A line received from an approved offer is in hand")
         _ = try workspace.finishBuild("stand-b1")
         let built = try workspace.asBuilt("stand-b1")
         precondition(built.metadata["all_lines_in_hand"]?.bool == true && built.metadata["differences"]?.array?.isEmpty == true,
