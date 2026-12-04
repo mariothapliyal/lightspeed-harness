@@ -761,12 +761,7 @@ impl ProductState {
         let under = self.assumptions_under(revision);
         let resting: Vec<Digest> = under.iter().map(|(digest, _)| (*digest).clone()).collect();
         let mut reasons = Vec::new();
-        if under.iter().any(|(_, record)| {
-            record
-                .answer
-                .as_ref()
-                .is_some_and(|answer| !answer.confirmed)
-        }) {
+        if under.iter().any(|(_, record)| record.is_rejected()) {
             reasons.push("it rests on an assumption that was answered differently".to_owned());
         }
         let mut gates = Vec::new();

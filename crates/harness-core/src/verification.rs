@@ -317,11 +317,11 @@ pub struct AssumptionRecord {
 }
 
 impl AssumptionRecord {
-    fn is_open(&self) -> bool {
+    pub(crate) fn is_open(&self) -> bool {
         self.answer.is_none()
     }
 
-    fn is_rejected(&self) -> bool {
+    pub(crate) fn is_rejected(&self) -> bool {
         self.answer.as_ref().is_some_and(|answer| !answer.confirmed)
     }
 }

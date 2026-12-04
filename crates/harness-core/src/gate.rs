@@ -25,7 +25,9 @@ use crate::result::ToolResult;
 use crate::shop::DFM_CHECK;
 use crate::sourcing::{dollars_text, Env};
 use crate::state::{TenantState, MAX_FIELD_LEN};
-use crate::verification::{nonblank, Check, Method, Outcome, RequirementRecord, Signed, Truth};
+use crate::verification::{
+    nonblank, AssumptionRecord, Check, Method, Outcome, RequirementRecord, Signed, Truth,
+};
 
 /// Most findings one change may name as closed.
 pub const MAX_CLOSES: usize = 64;
@@ -453,12 +455,7 @@ impl ProductState {
             self.verification
                 .assumptions
                 .get(assumption)
-                .is_some_and(|record| {
-                    record
-                        .answer
-                        .as_ref()
-                        .is_some_and(|answer| !answer.confirmed)
-                })
+                .is_some_and(AssumptionRecord::is_rejected)
         });
         let condition = |key: &str, text: String| Condition {
             key: format!("requirement:{requirement}:{key}"),
@@ -1832,7 +1829,7 @@ impl ProductState {
                         None => Vec::new(),
                     };
                     for assumption in &result.content.assumptions {
-                        if self.verification.assumptions.get(assumption).is_some_and(|record| record.answer.as_ref().is_some_and(|answer| !answer.confirmed)) {
+                        if self.verification.assumptions.get(assumption).is_some_and(AssumptionRecord::is_rejected) {
                             causes.push(format!("assumption {assumption} was answered differently"));
                         }
                     }
@@ -1882,7 +1879,7 @@ impl ProductState {
         let assumptions: Vec<Value> = self
             .assumptions_under(from)
             .into_iter()
-            .filter(|(_, record)| record.answer.is_none())
+            .filter(|(_, record)| record.is_open())
             .map(|(digest, record)| json!({ "assumption": digest, "question": record.content.question, "also_under_new_revision": under_new.contains(digest) }))
             .collect();
         // The new revision's change record, only when it starts from `from`.
