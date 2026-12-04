@@ -42,6 +42,39 @@ mod assembly_commands;
 mod design_commands;
 mod shop_commands;
 
+/// The most bytes of listed items one hub-written finding holds.
+const MAX_FINDING_BYTES: usize = 1024;
+
+/// Joins `items` with `separator`, keeping the text within
+/// `MAX_FINDING_BYTES`. When items are left out it is cut on a character
+/// boundary and ends with how many more there were, as `and N more {what}`.
+fn bounded_list(items: &[String], separator: &str, what: &str) -> String {
+    let mut text = String::new();
+    for (index, item) in items.iter().enumerate() {
+        let gap = if index == 0 { "" } else { separator };
+        if text.len() + gap.len() + item.len() > MAX_FINDING_BYTES {
+            let mut shown = index;
+            if index == 0 {
+                let mut end = MAX_FINDING_BYTES;
+                while !item.is_char_boundary(end) {
+                    end -= 1;
+                }
+                text.push_str(item.get(..end).unwrap_or_default());
+                text.push('…');
+                shown = 1;
+            }
+            let more = items.len() - shown;
+            if more > 0 {
+                text.push_str(&format!("{separator}and {more} more {what}"));
+            }
+            return text;
+        }
+        text.push_str(gap);
+        text.push_str(item);
+    }
+    text
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
     Staff,

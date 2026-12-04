@@ -255,9 +255,12 @@ impl Hub {
                     bytes: &bytes,
                     declared_unit: None,
                 }) {
+                    // Bytes the geometry worker cannot read as STEP are not stored.
                     Err(error) => {
-                        findings.push(format!("Output {name}: could not be measured ({error})."));
-                        None
+                        return Err(Error::invalid(
+                            "design submission",
+                            format!("output {name} cannot be read as STEP ({error}); only STEP outputs are recorded"),
+                        ));
                     }
                     Ok(report) if !report.valid => {
                         return Err(Error::invalid(
@@ -268,13 +271,32 @@ impl Hub {
                             ),
                         ));
                     }
-                    Ok(report) => report.measurements.and_then(|m| {
-                        let size = |axis: usize| decimal(m.bbox_max_mm[axis] - m.bbox_min_mm[axis]);
-                        Some(Measured {
-                            volume_mm3: decimal(m.volume_mm3)?,
-                            bbox_mm: [size(0)?, size(1)?, size(2)?],
-                        })
-                    }),
+                    Ok(report) => {
+                        let measured = report.measurements.as_ref().and_then(|m| {
+                            let size =
+                                |axis: usize| decimal(m.bbox_max_mm[axis] - m.bbox_min_mm[axis]);
+                            Some(Measured {
+                                volume_mm3: decimal(m.volume_mm3)?,
+                                bbox_mm: [size(0)?, size(1)?, size(2)?],
+                            })
+                        });
+                        // A prediction that could not be compared is a finding, with the reason.
+                        if measured.is_none() && prediction.is_some() {
+                            let reason = if report.measurements.is_none() {
+                                super::bounded_list(&report.findings, "; ", "reason(s)")
+                            } else {
+                                String::new()
+                            };
+                            let reason = if reason.is_empty() {
+                                "the geometry worker gave no measurement that can be held exactly"
+                                    .to_owned()
+                            } else {
+                                reason
+                            };
+                            findings.push(format!("Output {name}: not measured ({reason})."));
+                        }
+                        measured
+                    }
                 },
             };
             if let (Some(prediction), Some(measured)) = (&prediction, &measured) {

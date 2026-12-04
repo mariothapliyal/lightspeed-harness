@@ -14,12 +14,14 @@ use harness_core::design::{
     DesignCommand, DesignWorker, FileBytes, Parameter, Prediction, RebuildInput, SourceInput,
     SubmitInput, WorkerId,
 };
+use harness_core::geometry::{GeometryInput, GeometryReport, GeometryWorker};
 use harness_core::hub::Clock;
 use harness_core::product::{Decimal, ProductCommand};
 use harness_core::sourcing::SourcingCommand;
 use harness_core::verification::VerificationCommand;
 use harness_core::{
-    ActorId, Command, Context, Digest, Error, Hub, PartId, ProductId, Role, TenantId, ToolResult,
+    ActorId, Command, Context, Digest, Error, Hub, LengthUnit, PartId, ProductId, Role, TenantId,
+    ToolResult,
 };
 use harness_geometry::LocalGeometryWorker;
 use serde_json::{json, Value};
@@ -457,6 +459,87 @@ fn a_prediction_that_misses_is_a_finding_and_a_worker_that_drifts_is_caught() {
         &design(&hub, &customer, DesignCommand::Show { submission }),
         "staff only",
     );
+}
+
+/// A geometry worker that reads every file as a valid solid it cannot
+/// measure, or that cannot read any file at all.
+struct Unmeasured {
+    unreadable: bool,
+}
+
+impl GeometryWorker for Unmeasured {
+    fn name(&self) -> &str {
+        "unmeasured"
+    }
+
+    fn version(&self) -> &str {
+        "1"
+    }
+
+    fn inspect(&self, _input: &GeometryInput<'_>) -> Result<GeometryReport, Error> {
+        if self.unreadable {
+            return Err(Error::invalid("STEP file", "it is not a STEP file"));
+        }
+        Ok(GeometryReport {
+            method: "stand-in".into(),
+            source_unit: LengthUnit::Millimetre,
+            valid: true,
+            findings: vec!["2 B-spline face(s) are not covered by exact integration.".into()],
+            measurements: None,
+            features: Vec::new(),
+            thin_sections: Vec::new(),
+        })
+    }
+
+    fn render(&self, _input: &GeometryInput<'_>) -> Result<Vec<u8>, Error> {
+        Ok(Vec::new())
+    }
+}
+
+#[test]
+fn a_prediction_that_could_not_be_compared_is_a_finding() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Hub::with_clock(dir.path(), Box::new(FixedClock))
+        .with_geometry(Box::new(Unmeasured { unreadable: false }))
+        .with_design_worker(Box::new(StandIn::new(false)));
+    let mut input = script("plate\n", &[("plate", "plate")]);
+    input.predictions.insert(
+        "plate".to_owned(),
+        Prediction {
+            volume_mm3: Some(Decimal::parse("1").unwrap()),
+            bbox_mm: None,
+        },
+    );
+    let submitted = ok(submit(&hub, input));
+    assert_eq!(
+        submitted.metadata["predictions_hold"], false,
+        "{submitted:#?}"
+    );
+    assert!(
+        submitted
+            .findings
+            .iter()
+            .any(|finding| finding.contains("Output plate: not measured")
+                && finding.contains("B-spline")),
+        "{submitted:#?}"
+    );
+    let state = hub.state(&actor("mario").tenant).unwrap();
+    let record = &state.products.designs.submissions[&digest(&submitted, "submission")];
+    assert_eq!(record.content.findings.len(), 1);
+}
+
+#[test]
+fn an_output_the_geometry_worker_cannot_read_is_refused_and_not_stored() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Hub::with_clock(dir.path(), Box::new(FixedClock))
+        .with_geometry(Box::new(Unmeasured { unreadable: true }))
+        .with_design_worker(Box::new(StandIn::new(false)));
+    let before = hub.state(&actor("mario").tenant).unwrap();
+    refused(
+        &submit(&hub, script("plate\n", &[("plate", "plate")])),
+        "cannot be read as STEP",
+    );
+    assert_eq!(hub.state(&actor("mario").tenant).unwrap(), before);
 }
 
 #[test]
