@@ -2403,3 +2403,32 @@ fn the_lowest_class_of_the_products_using_a_part_decides_a_submission() {
         before,
     );
 }
+
+#[test]
+fn a_suite_report_over_the_size_limit_is_refused() {
+    let w = world();
+    let hub = &w.hub;
+    fixture(hub);
+    ok(declare(hub, "bolted", "D1"));
+    let stored = ok(hub.execute(
+        &actor("agent-1"),
+        Command::AddArtifact {
+            bytes: vec![b' '; harness_core::autonomy::MAX_REPORT_BYTES + 1],
+            media_type: "application/json".into(),
+            name: Some("suite-report.json".into()),
+        },
+    ));
+    let before = seq(hub);
+    refused_writes_nothing(
+        hub,
+        &autonomy(
+            hub,
+            "agent-1",
+            AutonomyCommand::RecordSuiteRun {
+                report: stored.artifacts[0].clone(),
+            },
+        ),
+        "larger than 1048576 bytes",
+        before,
+    );
+}
