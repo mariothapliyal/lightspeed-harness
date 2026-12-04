@@ -71,7 +71,9 @@ private struct Snapshot: Sendable {
 @MainActor
 final class WorkspaceStore: ObservableObject {
     @Published var route: Route = .overview
-    @Published private(set) var state = WorkspaceState.empty
+    @Published private(set) var state = WorkspaceState.empty {
+        didSet { missingReports.removeAll() }
+    }
     @Published private(set) var shopState = WorkspaceState.empty
     @Published private(set) var events: [LedgerEvent] = []
     @Published private(set) var profiles: [MachineProfile] = []
@@ -112,6 +114,8 @@ final class WorkspaceStore: ObservableObject {
     var keptQuantities: [String: String] = [:]
 
     private var reportCache: [String: JSON] = [:]
+    /// Reports that could not be read since the state last changed; a render does not read them again.
+    private var missingReports: Set<String> = []
     /// Parsed inspection reports by digest; a stored report never changes.
     private var inspectionCache: [String: InspectionReport] = [:]
     private var drawingCache: [String: Drawing] = [:]
@@ -288,8 +292,12 @@ final class WorkspaceStore: ObservableObject {
     func report(_ digest: String?) -> JSON? {
         guard let digest else { return nil }
         if let cached = reportCache[digest] { return cached }
+        if missingReports.contains(digest) { return nil }
         guard let data = Self.readArtifact(root: dataRoot, tenant: tenant, digest: digest),
-              let json = try? JSON.parse(data) else { return nil }
+              let json = try? JSON.parse(data) else {
+            missingReports.insert(digest)
+            return nil
+        }
         reportCache[digest] = json
         return json
     }
