@@ -451,6 +451,87 @@ fn a_stopped_or_finished_worker_leaves_no_process_behind() {
     );
 }
 
+/// A worker leads a process group of its own, so a Ctrl-C or a TERM signal to
+/// `lsh` does not reach it. When `lsh` is stopped while a worker runs, the
+/// worker's group is stopped and its work area removed all the same.
+#[cfg(unix)]
+#[test]
+fn an_interrupted_or_terminated_lsh_stops_its_worker_and_removes_its_work_area() {
+    for signal in ["INT", "TERM"] {
+        let lsh = Lsh::new();
+        lsh.write("src/main.py", "x\n");
+        let spec = lsh.spec();
+        let source = lsh.path("src");
+        let late = lsh.path("late.txt");
+        let area = lsh.path("area.txt");
+        let slow = lsh.write(
+            "slow.sh",
+            &format!(
+                "echo \"$1\" > '{area}.part' && mv '{area}.part' '{area}'\n(sleep 3; touch '{late}') &\nsleep 30\n"
+            ),
+        );
+        let slow = lsh.write(
+            "slow.json",
+            &json!({ "name": "slow", "version": "1", "command": ["/bin/sh", slow], "pin": ["slow.sh"], "sandbox": "none", "timeout_seconds": 60 }).to_string(),
+        );
+        let mut command = Command::new(env!("CARGO_BIN_EXE_lsh"));
+        command
+            .args(["--root", &lsh.path("data")])
+            .args(["--tenant", "lightspeed", "--actor", "mario"])
+            .args(["--design-worker", &slow])
+            .args(["design", "submit", &spec, "--source", &source])
+            .env_remove("LSH_DESIGN_WORKER")
+            .stdout(std::process::Stdio::null());
+        // lsh leads a group of its own, as a shell's foreground job does, so
+        // that the signal can go to the whole group, as Ctrl-C sends it.
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        let mut child = command.spawn().unwrap();
+        let started = Instant::now();
+        while !Path::new(&area).exists() {
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "the worker did not start"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let target = match signal {
+            "INT" => format!("-{}", child.id()),
+            _ => child.id().to_string(),
+        };
+        let sent = Command::new("/bin/kill")
+            .args([&format!("-{signal}"), "--", &target])
+            .status()
+            .unwrap();
+        assert!(sent.success());
+        let stopped = Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if stopped.elapsed() > Duration::from_secs(20) {
+                child.kill().unwrap();
+                panic!("lsh did not stop on {signal}");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(status.code().is_none(), "{signal}: {status}");
+        let area = std::fs::read_to_string(&area).unwrap();
+        let removed = Instant::now();
+        while Path::new(area.trim()).exists() {
+            assert!(
+                removed.elapsed() < Duration::from_secs(5),
+                "{signal}: the work area was left behind"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_secs(4));
+        assert!(
+            !Path::new(&late).exists(),
+            "{signal}: a process the worker started outlived lsh"
+        );
+    }
+}
+
 /// An output that is not a regular file (a pipe that blocks, or a link to a
 /// device that never ends) is refused, not read.
 #[test]
