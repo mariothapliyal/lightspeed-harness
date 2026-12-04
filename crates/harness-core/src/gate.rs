@@ -1394,11 +1394,11 @@ impl ProductState {
                         ),
                     ));
                 }
-                // A named person, or an agent at design autonomy D3 or above
-                // for `concept` and `prototype`. `approver` keeps its stored
-                // name; it is whoever passed the gate, and must be the
-                // event's actor (checked with the actor in `check_actor`).
-                self.may_pass(approver, product_revision, *level)?;
+                // Who may pass (a named person, or an agent at design
+                // autonomy D3 or above for `concept` and `prototype`) and
+                // that `approver` is the event's actor are checked in
+                // `check_actor`, which runs before this on replay and when
+                // planned.
                 let mut valid_quotes = Vec::new();
                 for quote in &basis.quotes {
                     let (digest, content) = tenant
