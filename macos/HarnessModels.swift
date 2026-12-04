@@ -346,6 +346,8 @@ struct WorkspaceState: Sendable, Equatable {
     let machineProfiles: [String: String]
     let priceBook: String?
     let products: ProductsModel
+    /// The newest evidence id for each revision and check, built once when the state is read.
+    private let latestByCheck: [String: String]
 
     static let empty = WorkspaceState(json: .object([:]))
 
@@ -374,6 +376,11 @@ struct WorkspaceState: Sendable, Equatable {
             )
         }
         evidenceOrder = json["evidence_order"]?.strings ?? []
+        var latest: [String: String] = [:]
+        for id in evidenceOrder {
+            if let record = evidence[id] { latest["\(record.revision)\n\(record.check)"] = id }
+        }
+        latestByCheck = latest
         requirements = (json["requirements"]?.object ?? [:])
             .map { RequirementRecord(id: $0.key, json: $0.value) }
             .sorted { $0.id < $1.id }
@@ -397,9 +404,7 @@ struct WorkspaceState: Sendable, Equatable {
 
     /// The most recent evidence of one kind for a revision.
     func latestEvidence(_ check: String, for revision: String) -> EvidenceRecord? {
-        evidenceOrder.reversed().lazy.compactMap { evidence[$0] }.first {
-            $0.revision == revision && $0.check == check
-        }
+        latestByCheck["\(revision)\n\(check)"].flatMap { evidence[$0] }
     }
 
     func evidence(for revision: String) -> [EvidenceRecord] {

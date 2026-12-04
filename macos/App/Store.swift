@@ -111,6 +111,8 @@ final class WorkspaceStore: ObservableObject {
     var keptQuantities: [String: String] = [:]
 
     private var reportCache: [String: JSON] = [:]
+    /// Parsed inspection reports by digest; a stored report never changes.
+    private var inspectionCache: [String: InspectionReport] = [:]
     private var drawingCache: [String: Drawing] = [:]
     private var rendering: Set<String> = []
 
@@ -164,6 +166,7 @@ final class WorkspaceStore: ObservableObject {
     /// Re-reads the workspace and shop state after settings change or a command runs.
     func reloadForSettings() async {
         reportCache.removeAll()
+        inspectionCache.removeAll()
         drawingCache.removeAll()
         options.removeAll()
         quoteStatus.removeAll()
@@ -291,7 +294,11 @@ final class WorkspaceStore: ObservableObject {
     }
 
     func inspection(for revision: String) -> InspectionReport? {
-        report(state.latestEvidence("geometry.inspect", for: revision)?.report).map(InspectionReport.init(json:))
+        guard let digest = state.latestEvidence("geometry.inspect", for: revision)?.report else { return nil }
+        if let parsed = inspectionCache[digest] { return parsed }
+        let parsed = report(digest).map(InspectionReport.init(json:))
+        inspectionCache[digest] = parsed
+        return parsed
     }
 
     func dfm(for revision: String) -> DFMReport? {
