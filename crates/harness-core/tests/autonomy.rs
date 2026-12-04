@@ -365,6 +365,40 @@ fn fixture(hub: &Hub) -> Fixture {
     Fixture { plate, first }
 }
 
+/// A revision of the placed plate alone, with its assembly check run by the
+/// agent, so every line can be checked.
+fn placed_plate_only(hub: &Hub, f: &Fixture) -> Digest {
+    let revision = digest(
+        &ok(product(
+            hub,
+            "agent-1",
+            ProductCommand::Revise {
+                product: box_id(),
+                parent: Some(f.first.clone()),
+                lines: serde_json::from_value(json!([
+                    { "designator": "P1", "item": { "part_revision": f.plate }, "quantity": { "value": 1, "unit": "each" }, "route": "buy_custom", "placements": [{ "at": [0, 0, 0] }] }
+                ]))
+                .unwrap(),
+                change: Some(
+                    serde_json::from_value(
+                        json!({ "reason": "Take the screws out so every line can be checked." }),
+                    )
+                    .unwrap(),
+                ),
+            },
+        )),
+        "product_revision",
+    );
+    ok(product(
+        hub,
+        "agent-1",
+        ProductCommand::Assembly(AssemblyCommand::Check {
+            revision: revision.clone(),
+        }),
+    ));
+    revision
+}
+
 fn require_cost(hub: &Hub) -> Digest {
     let requirement = digest(
         &ok(product(
@@ -1254,14 +1288,11 @@ fn an_agent_passes_concept_and_prototype_only_at_d3_and_the_pass_replays() {
         &pass(hub, "agent-1", &f.first, Level::Prototype),
         "assembly:not_checked",
     );
-    ok(product(
-        hub,
-        "agent-1",
-        ProductCommand::Assembly(AssemblyCommand::Check {
-            revision: f.first.clone(),
-        }),
-    ));
-    ok(pass(hub, "agent-1", &f.first, Level::Prototype));
+    // The screws have no geometry, so an assembly check with them in is
+    // uncertain; the agent takes a revision of placed parts only through.
+    let plate_only = placed_plate_only(hub, &f);
+    ok(pass(hub, "agent-1", &plate_only, Level::Concept));
+    ok(pass(hub, "agent-1", &plate_only, Level::Prototype));
     let state = hub.state(&actor("mario").tenant).unwrap();
     assert!(state
         .products
@@ -1282,14 +1313,9 @@ fn at_d4_an_agent_still_cannot_do_what_needs_a_person() {
     require_cost(hub);
     let run = class_at(hub, DesignLevel::D4);
     ok(pass(hub, "agent-1", &f.first, Level::Concept));
-    ok(product(
-        hub,
-        "agent-1",
-        ProductCommand::Assembly(AssemblyCommand::Check {
-            revision: f.first.clone(),
-        }),
-    ));
-    ok(pass(hub, "agent-1", &f.first, Level::Prototype));
+    let plate_only = placed_plate_only(hub, &f);
+    ok(pass(hub, "agent-1", &plate_only, Level::Concept));
+    ok(pass(hub, "agent-1", &plate_only, Level::Prototype));
     let before = seq(hub);
     // Pilot and production need a person at every level.
     refused_writes_nothing(

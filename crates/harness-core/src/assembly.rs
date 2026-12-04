@@ -280,6 +280,11 @@ pub struct AssemblyCheckContent {
     pub checks: Vec<CheckResult>,
     /// The mass in milligrams, when every line's mass is known.
     pub mass_mg: Option<u64>,
+    /// The digest of the product's interfaces the checks were judged
+    /// against: `AssemblyState::interface_digest`. Left out when the product
+    /// had none, as in checks recorded before this was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interfaces: Option<Digest>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -349,6 +354,28 @@ impl AssemblyState {
             .find(|record| &record.content.product_revision == revision)
     }
 
+    /// The digest of every interface of `product`, in key order, or `None`
+    /// when it has none.
+    pub fn interface_digest(&self, product: &ProductId) -> Result<Option<Digest>> {
+        let interfaces: Vec<&InterfaceContent> = self.interfaces_of(product).collect();
+        if interfaces.is_empty() {
+            return Ok(None);
+        }
+        crate::canonical::digest(&interfaces).map(Some)
+    }
+
+    /// Whether the latest assembly check of `revision` (a revision of
+    /// `product`) was judged against the product's interfaces as they are
+    /// now. False when no check is recorded, or the interfaces have been
+    /// defined or redefined since. A check recorded before the interface
+    /// digest was kept is current only while the product has no interfaces.
+    pub fn is_current(&self, revision: &Digest, product: &ProductId) -> bool {
+        match (self.latest(revision), self.interface_digest(product)) {
+            (Some(record), Ok(now)) => record.content.interfaces == now,
+            _ => false,
+        }
+    }
+
     pub fn interfaces_of<'a>(
         &'a self,
         product: &'a ProductId,
@@ -403,14 +430,26 @@ impl AssemblyState {
                 Ok(())
             }
             AssemblyEvent::Checked { content } => {
-                if !products.revisions.contains_key(&content.product_revision) {
-                    return Err(Error::not_found(
-                        "product revision",
-                        &content.product_revision,
-                    ));
-                }
+                let revision = products
+                    .revisions
+                    .get(&content.product_revision)
+                    .ok_or_else(|| {
+                        Error::not_found("product revision", &content.product_revision)
+                    })?;
                 if !artifacts.contains_key(&content.facts) {
                     return Err(Error::not_found("assembly facts", &content.facts));
+                }
+                if content.checks.is_empty() {
+                    return Err(Error::invalid(
+                        "assembly check",
+                        "it records no checks; run assembly.check",
+                    ));
+                }
+                if content.interfaces != self.interface_digest(&revision.product)? {
+                    return Err(Error::invalid(
+                        "assembly check",
+                        "it names interfaces other than the product's interfaces when it was recorded",
+                    ));
                 }
                 Ok(())
             }

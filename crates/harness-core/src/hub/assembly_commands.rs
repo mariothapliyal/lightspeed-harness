@@ -182,7 +182,7 @@ impl Hub {
 
         let mut files: Vec<Vec<u8>> = Vec::new();
         let mut part_of_line: BTreeMap<usize, usize> = BTreeMap::new();
-        let (mut unplaced, mut not_exact, mut nested) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut unplaced, mut not_exact, mut cannot) = (Vec::new(), Vec::new(), Vec::new());
         for (index, line) in lines.iter().enumerate() {
             match &line.item {
                 Item::PartRevision(part_revision) => {
@@ -206,8 +206,18 @@ impl Hub {
                         unplaced.push(line.designator.to_string());
                     }
                 }
-                Item::ProductRevision(_) => nested.push(line.designator.to_string()),
-                Item::Catalogue(_) | Item::External(_) => {}
+                Item::ProductRevision(_) => {
+                    cannot.push(format!("{} (a sub-assembly, not opened)", line.designator));
+                }
+                Item::Catalogue(_) => {
+                    cannot.push(format!(
+                        "{} (a catalogue item, with no geometry)",
+                        line.designator
+                    ));
+                }
+                Item::External(_) => {
+                    cannot.push(format!("{} (an external file, not read)", line.designator));
+                }
             }
         }
         let parts: Vec<PlacedPart<'_>> = part_of_line
@@ -246,19 +256,26 @@ impl Hub {
         };
         let line_by =
             |designator: &Designator| lines.iter().position(|line| &line.designator == designator);
+        // Lines the checks could not see, each group led by its reason.
         let mut unchecked = Vec::new();
         for (what, names) in [
             ("not placed", &unplaced),
             ("not exact geometry", &not_exact),
-            ("sub-assemblies, not opened", &nested),
+            ("the hub cannot check this line", &cannot),
         ] {
             if !names.is_empty() {
-                unchecked.push(format!("{} ({what})", list(names)));
+                unchecked.push(format!(
+                    "{what}: {}",
+                    super::bounded_list(names, ", ", "line(s)")
+                ));
             }
+        }
+        if facts.instances.is_empty() {
+            unchecked.push("nothing was placed, so nothing was checked".to_owned());
         }
         let mut checks = Vec::new();
 
-        // Completeness: every part line sits somewhere, as exact geometry.
+        // Completeness: every line sits somewhere, as exact geometry.
         checks.push(if unchecked.is_empty() {
             result(
                 "completeness",
@@ -444,6 +461,7 @@ impl Hub {
                 price_book: book.map(|(digest, _)| digest),
                 checks,
                 mass_mg: mass,
+                interfaces: state.products.assembly.interface_digest(&content.product)?,
             },
             bytes,
         ))
