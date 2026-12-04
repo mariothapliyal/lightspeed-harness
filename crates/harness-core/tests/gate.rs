@@ -1169,15 +1169,25 @@ fn a_tampered_basis_or_acceptance_fails_replay() {
         events
     };
 
-    // The conditions hold, but the basis names a build that is not there.
+    // The conditions hold and the basis is the honest one, except that it
+    // names a build that is not there.
+    let honest_basis: Basis =
+        serde_json::from_value(check(hub, &first, Level::Concept).metadata["basis"].clone())
+            .unwrap();
+    TenantState::replay(&with(GateEvent::Passed {
+        product_revision: first.clone(),
+        level: Level::Concept,
+        approver: mario.clone(),
+        basis: Box::new(honest_basis.clone()),
+    }))
+    .unwrap();
     let error = TenantState::replay(&with(GateEvent::Passed {
         product_revision: first.clone(),
         level: Level::Concept,
         approver: mario.clone(),
         basis: Box::new(Basis {
-            as_of_ms: START,
             build: Some(BuildId::parse("ghost").unwrap()),
-            ..Basis::default()
+            ..honest_basis
         }),
     }))
     .unwrap_err();
@@ -1239,12 +1249,19 @@ fn another_tenant_cannot_read_or_pass_a_gate() {
         }),
         "not found",
     );
+    // Even where mario is a named approver, the other tenant has no such revision.
+    ok(hub.execute(
+        &other,
+        Command::Product(ProductCommand::Sourcing(SourcingCommand::DeclarePolicy {
+            content: serde_json::from_value(json!({ "offer_validity_days": 30, "gst_basis_points": 1500, "approvers": ["mario"] })).unwrap(),
+        })),
+    ));
     refused(
         &run(GateCommand::Pass {
             revision: first.clone(),
             level: Level::Concept,
         }),
-        "",
+        "not found",
     );
     refused(
         &run(GateCommand::Show {
