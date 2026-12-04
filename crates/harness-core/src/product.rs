@@ -1011,111 +1011,95 @@ impl ProductState {
                 Vec::new(),
                 self.plan_export(&revision, format, cost_at, tenant, env)?,
             )),
-            other => {
-                let change = match &other {
-                    ProductCommand::Revise { change, .. }
-                    | ProductCommand::Update { change, .. } => Some(change.clone()),
-                    _ => None,
-                };
-                let (record, mut result) = self.plan_one(other, tenant, env)?;
-                let events: Vec<ProductEvent> = record.into_iter().collect();
-                match change {
-                    Some(change) => {
-                        let events = self.with_change(events, change, &mut result, tenant, env)?;
-                        Ok((events, result))
-                    }
-                    None => Ok((events, result)),
-                }
+            // Planned by the hub, which runs the worker or writes the packet.
+            ProductCommand::Design(_) | ProductCommand::Assembly(_) | ProductCommand::Study(_) => {
+                Err(Error::invalid(
+                    "product command",
+                    "design, assembly and study commands are planned by the hub",
+                ))
             }
-        }
-    }
-
-    fn plan_one(
-        &self,
-        command: ProductCommand,
-        tenant: &TenantState,
-        env: &Env<'_>,
-    ) -> Result<(Option<ProductEvent>, ToolResult)> {
-        let separately = |kind: &str| {
-            Err(Error::invalid(
-                "product command",
-                format!("{kind} commands are planned separately"),
-            ))
-        };
-        match command {
-            ProductCommand::Import { .. } => separately("import"),
-            ProductCommand::Export { .. } => separately("export"),
-            ProductCommand::Design(_) => separately("design"),
-            ProductCommand::Assembly(_) => separately("assembly"),
-            ProductCommand::Study(_) => separately("study"),
-            ProductCommand::Gate(_) => separately("gate"),
-            ProductCommand::Autonomy(_) => separately("autonomy"),
-            ProductCommand::Impact { .. } => separately("impact"),
-            ProductCommand::Verify(_) => separately("verification"),
-            ProductCommand::Build(command) => self.plan_build(command, tenant, env),
+            ProductCommand::Build(command) => {
+                let (record, result) = self.plan_build(command, tenant, env)?;
+                Ok((record.into_iter().collect(), result))
+            }
             ProductCommand::Sourcing(command) => {
                 let (record, result) = self.sourcing.plan(command, self, tenant, env)?;
-                Ok((
-                    record.map(|record| ProductEvent::Sourcing { record }),
-                    result,
-                ))
+                let events = record
+                    .map(|record| ProductEvent::Sourcing { record })
+                    .into_iter()
+                    .collect();
+                Ok((events, result))
             }
             ProductCommand::Create { product, name } => {
                 let result = ToolResult::success(format!("Created product {product}."))
                     .meta("product", product.as_str())
                     .next("Record its lines with product.revise.");
-                Ok((Some(ProductEvent::Created { product, name }), result))
+                Ok((vec![ProductEvent::Created { product, name }], result))
             }
             ProductCommand::Revise {
                 product,
                 parent,
                 mut lines,
-                ..
+                change,
             } => {
                 lines.sort_by(|a, b| a.designator.cmp(&b.designator));
-                self.plan_revision(ProductRevisionContent {
+                let (record, mut result) = self.plan_revision(ProductRevisionContent {
                     product,
                     parent,
                     lines,
-                })
+                })?;
+                let events = record.into_iter().collect();
+                let events = self.with_change(events, change, &mut result, tenant, env)?;
+                Ok((events, result))
             }
-            ProductCommand::Update { product, .. } => {
-                let latest = self.latest(&product).ok_or_else(|| {
-                    Error::invalid(
-                        "product",
-                        format!(
-                            "{product} has no revision to update; record one with product.revise"
-                        ),
-                    )
-                })?;
-                let mut lines = self.revision(latest)?.lines.clone();
-                let mut moved = Vec::new();
-                for line in &mut lines {
-                    if let Some(newer) = self.newer(&line.item, tenant) {
-                        line.item = newer;
-                        moved.push(line.designator.to_string());
-                    }
-                }
-                if moved.is_empty() {
-                    return Err(Error::invalid(
-                        "product",
-                        format!(
-                            "every line of {product} already names the latest revision of its item"
-                        ),
-                    ));
-                }
-                let (record, result) = self.plan_revision(ProductRevisionContent {
-                    product,
-                    parent: Some(latest.clone()),
-                    lines,
-                })?;
-                Ok((record, result.meta("updated_lines", json!(moved))))
+            ProductCommand::Update { product, change } => {
+                let (record, mut result) = self.plan_update(product, tenant)?;
+                let events = record.into_iter().collect();
+                let events = self.with_change(events, change, &mut result, tenant, env)?;
+                Ok((events, result))
             }
             ProductCommand::Bom { revision, flatten } => {
-                Ok((None, self.bom(&revision, flatten, tenant)?))
+                Ok((Vec::new(), self.bom(&revision, flatten, tenant)?))
             }
-            ProductCommand::WhereUsed { target } => Ok((None, self.where_used(&target, tenant)?)),
+            ProductCommand::WhereUsed { target } => {
+                Ok((Vec::new(), self.where_used(&target, tenant)?))
+            }
         }
+    }
+
+    /// A new revision of `product` whose part and sub-assembly lines name the
+    /// latest revision of their item.
+    fn plan_update(
+        &self,
+        product: ProductId,
+        tenant: &TenantState,
+    ) -> Result<(Option<ProductEvent>, ToolResult)> {
+        let latest = self.latest(&product).ok_or_else(|| {
+            Error::invalid(
+                "product",
+                format!("{product} has no revision to update; record one with product.revise"),
+            )
+        })?;
+        let mut lines = self.revision(latest)?.lines.clone();
+        let mut moved = Vec::new();
+        for line in &mut lines {
+            if let Some(newer) = self.newer(&line.item, tenant) {
+                line.item = newer;
+                moved.push(line.designator.to_string());
+            }
+        }
+        if moved.is_empty() {
+            return Err(Error::invalid(
+                "product",
+                format!("every line of {product} already names the latest revision of its item"),
+            ));
+        }
+        let (record, result) = self.plan_revision(ProductRevisionContent {
+            product,
+            parent: Some(latest.clone()),
+            lines,
+        })?;
+        Ok((record, result.meta("updated_lines", json!(moved))))
     }
 
     fn plan_revision(
