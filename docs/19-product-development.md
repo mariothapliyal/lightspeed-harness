@@ -941,7 +941,7 @@ A good answer from the hub is asked for again after 120 seconds, and a refusal o
 
 ## Limits
 
-This is the one current list of what the built steps do not do. It replaces the per-step lists that were here before, which had begun to contradict each other. Each item was checked against the code of the corrected core, `lsh`, the Python workers and the Mac app. Items marked "open decision" are choices Mario has not made. Each has a default that holds now, and each is also a row in [open questions](14-open-questions.md#for-mario).
+This is the one current list of what the built steps do not do. It replaces the per-step lists that were here before. Every item that a fix could have changed was checked against the code of the corrected core, `lsh`, the Python workers and the Mac app. The others are carried over from the earlier lists. Items marked "open decision" are choices Mario has not made. Each has a default that holds now, and each is also a row in [open questions](14-open-questions.md#for-mario).
 
 ### Limits of products and exchange
 
