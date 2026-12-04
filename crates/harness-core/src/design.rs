@@ -22,6 +22,8 @@ pub const MAX_SOURCE_FILES: usize = 64;
 pub const MAX_SOURCE_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum number of outputs one submission may declare.
 pub const MAX_OUTPUTS: usize = 64;
+/// Maximum number of parameters one submission may give.
+pub const MAX_PARAMETERS: usize = 64;
 /// A predicted volume must agree with the measured one to this fraction.
 pub const PREDICTION_RELATIVE: f64 = 0.005;
 /// A predicted bounding box must agree with the measured one to this many millimetres.
@@ -394,6 +396,12 @@ pub fn check_output_name(name: &str) -> Result<()> {
 }
 
 pub fn check_parameters(parameters: &BTreeMap<String, Parameter>) -> Result<()> {
+    if parameters.len() > MAX_PARAMETERS {
+        return Err(Error::invalid(
+            "design submission",
+            format!("give at most {MAX_PARAMETERS} parameters"),
+        ));
+    }
     for (name, parameter) in parameters {
         check_output_name(name).map_err(|_| {
             Error::invalid(
@@ -401,6 +409,12 @@ pub fn check_parameters(parameters: &BTreeMap<String, Parameter>) -> Result<()> 
                 format!("{name:?} is not 1 to 64 letters, digits, '_' and '-'"),
             )
         })?;
+        if parameter.unit.len() > MAX_FIELD_LEN {
+            return Err(Error::invalid(
+                "parameter",
+                format!("the unit of {name} is longer than {MAX_FIELD_LEN} bytes"),
+            ));
+        }
         if parameter.unit.trim().is_empty() {
             return Err(Error::invalid(
                 "parameter",

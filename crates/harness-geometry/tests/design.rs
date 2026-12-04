@@ -794,3 +794,19 @@ fn a_rebuild_refuses_a_source_tree_with_a_path_outside_the_work_area() {
         "relative path",
     );
 }
+
+#[test]
+fn parameters_have_a_count_and_unit_length_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path(), Some(StandIn::new(false)));
+    let mut many = script("plate\n", &[("plate", "plate")]);
+    for index in 0..65 {
+        many.parameters.insert(format!("p{index}"), parameter("0"));
+    }
+    refused(&submit(&hub, many), "at most 64 parameters");
+    let mut long = script("plate\n", &[("plate", "plate")]);
+    let mut wide = parameter("0");
+    wide.unit = "m".repeat(300);
+    long.parameters.insert("wall".to_owned(), wide);
+    refused(&submit(&hub, long), "unit");
+}
