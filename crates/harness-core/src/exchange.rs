@@ -278,7 +278,7 @@ fn csv_rows(text: &str) -> Result<Vec<Vec<String>>> {
     rows.retain(|row| row.iter().any(|field| !field.trim().is_empty()));
     for field in rows.iter_mut().flatten() {
         if let Some(rest) = field.strip_prefix('\'') {
-            if rest.starts_with(FORMULA_START) {
+            if rest.starts_with(FORMULA_START) || rest.starts_with('\'') {
                 *field = rest.to_owned();
             }
         }
@@ -426,11 +426,12 @@ pub fn parse(format: Format, text: &str) -> Result<ImportDoc> {
     }
 }
 
-/// One CSV cell. Text that a spreadsheet would run as a formula is written
-/// after a quote mark, which an import of the harness's CSV takes off again.
+/// One CSV cell. Text that a spreadsheet would run as a formula, or that
+/// starts with a quote mark itself, is written after a quote mark, which an
+/// import of the harness's CSV takes off again.
 fn csv_field(field: &str) -> String {
     let guarded;
-    let field = if field.starts_with(FORMULA_START) {
+    let field = if field.starts_with(FORMULA_START) || field.starts_with('\'') {
         guarded = format!("'{field}");
         guarded.as_str()
     } else {
@@ -1159,6 +1160,14 @@ mod tests {
         assert_eq!(rows.len(), 3);
         assert!(csv_rows("\"open").is_err());
         assert_eq!(csv_field("a,b"), "\"a,b\"");
+    }
+
+    #[test]
+    fn a_guarded_csv_cell_reads_back_as_written() {
+        for text in ["=1+1", "-10 C rated", "'=already quoted", "'plain", "''"] {
+            let rows = csv_rows(&format!("Note\n{}\n", csv_field(text))).unwrap();
+            assert_eq!(rows[1], [text], "{text:?}");
+        }
     }
 
     #[test]
