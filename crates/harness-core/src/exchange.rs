@@ -31,7 +31,8 @@ const SPEC_UNITS: [&str; 16] = [
 /// One row of an imported parts list, as the file states it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportRow {
-    /// Where the row came from, for reports: `parts[3]` or `row 5`.
+    /// Where the row came from, for reports: `parts[3]`, `row 5` (CSV) or
+    /// `line 12` (Markdown, the line of the file).
     pub at: String,
     pub id: Option<String>,
     pub name: String,
@@ -302,12 +303,12 @@ fn markdown_cells(line: &str) -> Vec<String> {
 }
 
 /// The first Markdown table's header and rows, then the rows of every later
-/// table with the same columns, without their rule lines. A later table
-/// with other columns is reported as not imported.
-fn markdown_rows(text: &str) -> (Vec<Vec<String>>, Vec<String>) {
-    let mut tables: Vec<Vec<Vec<String>>> = Vec::new();
+/// table with the same columns, without their rule lines, each with where it
+/// is in the file. A later table with other columns is reported as not imported.
+fn markdown_rows(text: &str) -> (Vec<(String, Vec<String>)>, Vec<String>) {
+    let mut tables: Vec<Vec<(String, Vec<String>)>> = Vec::new();
     let mut in_table = false;
-    for line in text.lines().map(str::trim) {
+    for (number, line) in text.lines().map(str::trim).enumerate() {
         if !line.starts_with('|') {
             in_table = false;
             continue;
@@ -323,13 +324,13 @@ fn markdown_rows(text: &str) -> (Vec<Vec<String>>, Vec<String>) {
                     .iter()
                     .all(|cell| !cell.is_empty() && cell.chars().all(|c| c == '-' || c == ':'));
             if !rule {
-                table.push(cells);
+                table.push((format!("line {}", number + 1), cells));
             }
         }
     }
-    let columns = |row: Option<&Vec<String>>| -> Vec<String> {
+    let columns = |row: Option<&(String, Vec<String>)>| -> Vec<String> {
         row.into_iter()
-            .flatten()
+            .flat_map(|(_, cells)| cells)
             .map(|cell| cell.to_lowercase())
             .collect()
     };
@@ -350,12 +351,14 @@ fn markdown_rows(text: &str) -> (Vec<Vec<String>>, Vec<String>) {
     (rows, not_imported)
 }
 
-/// Turns a header row and its data rows into import rows, by column name.
-fn table_rows(rows: Vec<Vec<String>>) -> Result<ImportDoc> {
+/// Turns a header row and its data rows, each with where it is in the file,
+/// into import rows, by column name.
+fn table_rows(rows: Vec<(String, Vec<String>)>) -> Result<ImportDoc> {
     let mut rows = rows.into_iter();
     let header: Vec<String> = rows
         .next()
         .ok_or_else(|| bad("holds no table"))?
+        .1
         .iter()
         .map(|cell| cell.trim().to_lowercase())
         .collect();
@@ -380,14 +383,14 @@ fn table_rows(rows: Vec<Vec<String>>) -> Result<ImportDoc> {
         column(&["class", "section"]),
     );
     let mut doc = ImportDoc::default();
-    for (index, cells) in rows.enumerate() {
+    for (at, cells) in rows {
         let cell = |at: Option<usize>| {
             at.and_then(|at| cells.get(at))
                 .map(|cell| cell.trim().to_owned())
                 .filter(|cell| !cell.is_empty())
         };
         doc.rows.push(ImportRow {
-            at: format!("row {}", index + 2),
+            at,
             id: cell(id),
             name: cell(Some(name)).unwrap_or_default(),
             class: cell(class),
@@ -405,7 +408,12 @@ fn table_rows(rows: Vec<Vec<String>>) -> Result<ImportDoc> {
 }
 
 pub fn parse_csv(text: &str) -> Result<ImportDoc> {
-    table_rows(csv_rows(text)?)
+    let rows = csv_rows(text)?
+        .into_iter()
+        .enumerate()
+        .map(|(index, cells)| (format!("row {}", index + 1), cells))
+        .collect();
+    table_rows(rows)
 }
 
 pub fn parse_markdown(text: &str) -> Result<ImportDoc> {
@@ -1261,6 +1269,16 @@ paths = ["STL/*.stl"]
         assert_eq!(doc.not_imported.len(), 1);
         assert!(parse_markdown("no table here").is_err());
         assert!(parse_markdown("| Part |\n|---|\n| x |\n").is_err());
+    }
+
+    #[test]
+    fn a_markdown_row_is_reported_at_its_line_in_the_file() {
+        let doc = parse_markdown(
+            "# Parts\n\n| Qty | Part |\n|---|---|\n| 4 | Screw |\n\n## More\n\n| qty | part |\n|---|---|\n| 1 | Motor |\n",
+        )
+        .unwrap();
+        let at: Vec<&str> = doc.rows.iter().map(|row| row.at.as_str()).collect();
+        assert_eq!(at, ["line 5", "line 11"]);
     }
 
     #[test]
