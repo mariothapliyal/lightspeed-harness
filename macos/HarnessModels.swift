@@ -771,6 +771,121 @@ struct PriceBook: Sendable, Equatable, Codable {
     var validity_days: Int
 }
 
+// MARK: - Shop declaration drafts
+
+struct ProfileDraft: Identifiable, Sendable {
+    struct ToolRow: Identifiable, Sendable {
+        let id = UUID()
+        var diameter = ""
+        var reach = ""
+    }
+
+    let id = UUID()
+    var name = ""
+    var x = "", y = "", z = ""
+    var materials = ""
+    var tools: [ToolRow] = [ToolRow()]
+    var isRevision = false
+
+    init() {}
+
+    init(profile: MachineProfile) {
+        name = profile.name
+        if profile.travel_mm.count == 3 {
+            x = Format.mm(profile.travel_mm[0]); y = Format.mm(profile.travel_mm[1]); z = Format.mm(profile.travel_mm[2])
+        }
+        materials = profile.materials.joined(separator: ", ")
+        tools = profile.tools.map { ToolRow(diameter: Format.mm($0.diameter_mm), reach: Format.mm($0.reach_mm)) }
+        isRevision = true
+    }
+
+    var profile: MachineProfile? {
+        guard !name.trimmingCharacters(in: .whitespaces).isEmpty,
+              let x = Double(x), let y = Double(y), let z = Double(z), x > 0, y > 0, z > 0 else { return nil }
+        let materials = self.materials.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        let tools = self.tools.compactMap { row -> MachineProfile.Tool? in
+            guard let d = Double(row.diameter), let r = Double(row.reach), d > 0, r > 0 else { return nil }
+            return MachineProfile.Tool(diameter_mm: d, reach_mm: r)
+        }
+        guard !materials.isEmpty, !tools.isEmpty else { return nil }
+        return MachineProfile(name: Format.slug(name), travel_mm: [x, y, z], materials: materials, tools: tools)
+    }
+}
+
+struct BookDraft: Identifiable, Sendable {
+    struct MaterialRow: Identifiable, Sendable {
+        let id = UUID()
+        var name = ""
+        var density = ""
+        var pricePerKg = ""
+        var removalRate = ""
+    }
+
+    struct RateRow: Identifiable, Sendable {
+        let id = UUID()
+        var profile = ""
+        var hourly = ""
+    }
+
+    let id = UUID()
+    var materials: [MaterialRow] = [MaterialRow()]
+    var rates: [RateRow] = []
+    var setup = ""
+    var perHole = ""
+    var allowance = ""
+    var gstPercent = "15"
+    var validity = "14"
+
+    init(book: PriceBook?, profiles: [String]) {
+        if let book {
+            materials = book.materials.keys.sorted().compactMap { name in
+                book.materials[name].map {
+                    MaterialRow(name: name, density: $0.density_kg_m3.formatted(.number.grouping(.never)),
+                                pricePerKg: dollars($0.price_per_kg_cents), removalRate: $0.removal_rate_mm3_min.formatted(.number.grouping(.never)))
+                }
+            }
+            setup = dollars(book.setup_cents)
+            perHole = book.per_hole_minutes.formatted(.number.grouping(.never))
+            allowance = Format.mm(book.stock_allowance_mm_per_side)
+            gstPercent = (Double(book.gst_basis_points) / 100).formatted(.number.grouping(.never))
+            validity = "\(book.validity_days)"
+        }
+        let names = Set(profiles).union(book.map { Array($0.machine_rate_cents_per_hour.keys) } ?? [])
+        rates = names.sorted().map { RateRow(profile: $0, hourly: book?.machine_rate_cents_per_hour[$0].map(dollars) ?? "") }
+        if materials.isEmpty { materials = [MaterialRow()] }
+    }
+
+    var book: PriceBook? {
+        var materialMap: [String: PriceBook.Material] = [:]
+        for row in materials {
+            let name = row.name.trimmingCharacters(in: .whitespaces)
+            guard !name.isEmpty else { continue }
+            guard let density = Double(row.density), let price = cents(row.pricePerKg), let rate = Double(row.removalRate),
+                  density > 0, rate > 0 else { return nil }
+            materialMap[name] = PriceBook.Material(density_kg_m3: density, price_per_kg_cents: price, removal_rate_mm3_min: rate)
+        }
+        var rateMap: [String: Int] = [:]
+        for row in rates where !row.hourly.isEmpty {
+            guard let value = cents(row.hourly) else { return nil }
+            rateMap[row.profile] = value
+        }
+        guard !materialMap.isEmpty, let setup = cents(setup), let perHole = Double(perHole), let allowance = Double(allowance),
+              let gst = Double(gstPercent), let gstPoints = Format.whole((gst * 100).rounded()),
+              let validity = Int(validity), validity > 0 else { return nil }
+        return PriceBook(materials: materialMap, machine_rate_cents_per_hour: rateMap, setup_cents: setup,
+                         per_hole_minutes: perHole, stock_allowance_mm_per_side: allowance,
+                         gst_basis_points: gstPoints, validity_days: validity)
+    }
+
+    private func cents(_ text: String) -> Int? {
+        Format.cents(fromDecimalText: text.replacingOccurrences(of: "$", with: "").replacingOccurrences(of: ",", with: ""))
+    }
+}
+
+func dollars(_ cents: Int) -> String {
+    (Double(cents) / 100).formatted(.number.precision(.fractionLength(2)).grouping(.never))
+}
+
 // MARK: - The event log
 
 struct LedgerEvent: Identifiable, Sendable, Equatable {
