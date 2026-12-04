@@ -152,7 +152,7 @@ fn runs_its_command(tool: &Tool, command: &Command) -> Result<(), CallError> {
 }
 
 /// What staff guidance says in place of a hub command that is not a tool.
-const NOT_A_TOOL: &str = "a named person's command outside the gateway";
+const NOT_A_TOOL: &str = "a command run outside the gateway";
 
 /// Rewrites hub command names in guidance to the tool names the caller sees.
 /// For a customer it also rewords steps that only a person may take. For

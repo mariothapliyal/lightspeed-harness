@@ -1531,8 +1531,9 @@ impl ProductState {
         let content = SuiteReport::read(bytes)?;
         let record = self.autonomy.class(&content.class)?;
         let qualifies = content.qualifies_for();
-        // Passed: it is evidence for a level above the one set now.
-        let passed = qualifies.is_some_and(|level| level > record.level);
+        // Passed: it qualifies the class for at least the level set now, so
+        // it does not cap the class and may be named for that level or the next.
+        let passed = qualifies.is_some_and(|level| level >= record.level);
         let failed: Vec<&str> = content
             .tasks
             .iter()

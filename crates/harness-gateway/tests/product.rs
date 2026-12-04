@@ -647,7 +647,7 @@ fn staff_guidance_names_only_tools_the_caller_can_use() {
         offer
             .next_actions
             .iter()
-            .any(|text| text.contains("a named person's command outside the gateway")),
+            .any(|text| text.contains("a command run outside the gateway")),
         "{offer:#?}"
     );
     let revision = run(

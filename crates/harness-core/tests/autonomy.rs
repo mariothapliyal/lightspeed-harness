@@ -814,7 +814,7 @@ fn a_suite_report_is_read_from_the_store_and_a_bad_one_is_refused() {
     let good = report("bolted", "strong", "model-a", STRONG);
     let recorded = ok(record_run(hub, "agent-1", &good));
     assert_eq!(recorded.metadata["qualifies_for"], "D3");
-    // It qualifies a level above the class's D1, so it passed; the count of
+    // It qualifies at least the class's D1, so it passed; the count of
     // passed tasks has its own key.
     assert_eq!(recorded.metadata["passed"], true);
     assert_eq!(recorded.metadata["passed_tasks"], 3);
@@ -852,7 +852,8 @@ fn two_stand_in_agents_give_two_results_and_the_better_qualifies_higher() {
         "agent-1",
         &report("bolted", "weak", "model-a", WEAK),
     ));
-    assert_eq!(weak.metadata["passed"], false);
+    // It qualifies D1, the level set, so it passed; it cannot raise the class.
+    assert_eq!(weak.metadata["passed"], true);
     let strong = ok(record_run(
         hub,
         "agent-1",
@@ -2259,6 +2260,15 @@ fn a_later_run_that_does_not_qualify_caps_the_class_until_a_qualifying_run_is_na
         &set_level(hub, "mario", "bolted", DesignLevel::D2, Some(&older)),
         "does not qualify the class for D2",
     );
+    // A run that qualifies exactly the set level passed: it lifts the cap
+    // once named.
+    let exactly = ok(record_run(
+        hub,
+        "agent-1",
+        &report("bolted", "fair", "model-a", &STRONG[..2]),
+    ));
+    assert_eq!(exactly.metadata["qualifies_for"], "D2");
+    assert_eq!(exactly.metadata["passed"], true);
     // A run with other versions does not count against it.
     ok(record_run(
         hub,
