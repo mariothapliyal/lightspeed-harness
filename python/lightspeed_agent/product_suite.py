@@ -17,7 +17,9 @@ Any failed check is a failed gate and makes the task's score zero.
 
 The agents here are stand-ins: deterministic objects with no network and no
 model. `ModelAgent` is the one place a person could plug in a real model; it
-refuses to run without an explicit flag and never runs in tests.
+refuses to run without an explicit flag and never runs in tests. The stand-in
+agents are deterministic and do not use the seed; the report states it only
+so that a run of a real, random agent could be repeated.
 
 The runner writes a suite report (schema ``lightspeed.product-suite.v1``),
 stores it through the hub and asks the hub to record it with
@@ -236,9 +238,6 @@ class Tools:
     def assume(self, question: str, assumed: str, revision: str) -> ToolResult:
         record = self._file("assumption.json", {"product": self.product, "question": question, "assumed": assumed})
         return self._ask(["assume", "record", record, "--revision", revision])
-
-    def assembly_check(self, revision: str) -> ToolResult:
-        return self._ask(["--assembly-worker", self._workers["assembly"], "assembly", "check", revision])
 
 
 def _corner_at(shape: str, corner: tuple[float, float, float]) -> list[float]:
