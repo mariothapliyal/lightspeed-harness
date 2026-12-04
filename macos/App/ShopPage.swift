@@ -211,6 +211,7 @@ private struct ProfileEditor: View {
     @EnvironmentObject private var store: WorkspaceStore
     @Environment(\.dismiss) private var dismiss
     @State private var confirming = false
+    @State private var failure: Banner?
 
     var body: some View {
         EditorFrame(title: draft.isRevision ? "Revise \(draft.name)" : "Declare a machine",
@@ -245,23 +246,28 @@ private struct ProfileEditor: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
+            SheetFailure(banner: failure)
         } footer: {
             if !draft.isRevision {
                 Button("Fill example values") { fillExample() }
                     .buttonStyle(GhostButtonStyle())
                     .help("Placeholder numbers to edit. They describe no real machine.")
             }
+            DraftProblem(text: draft.problems.first)
             Spacer()
             Button("Cancel") { dismiss() }.buttonStyle(GhostButtonStyle()).keyboardShortcut(.cancelAction)
-            Button("Declare…") { confirming = true }
+            Button { confirming = true } label: { BusyLabel(title: "Declare…", systemImage: "checkmark", busy: store.isBusy("shop")) }
                 .buttonStyle(AccentButtonStyle())
-                .disabled(draft.profile == nil)
+                .disabled(draft.profile == nil || store.isBusy("shop"))
         }
         .confirmationDialog("Declare \(draft.profile?.name ?? "") to the shop?", isPresented: $confirming) {
             Button("Declare") {
                 guard let profile = draft.profile else { return }
-                dismiss()
-                Task { await store.declare(profile: profile) }
+                failure = nil
+                Task {
+                    // The sheet keeps what was typed until the shop has recorded it.
+                    if await store.declare(profile: profile) { dismiss() } else { failure = store.failureBanner }
+                }
             }
         } message: {
             Text("This is written to the shop's append-only log and cannot be removed. Check the travel, materials and tools match the real machine.")
@@ -289,6 +295,7 @@ private struct PriceBookEditor: View {
     @EnvironmentObject private var store: WorkspaceStore
     @Environment(\.dismiss) private var dismiss
     @State private var confirming = false
+    @State private var failure: Banner?
 
     var body: some View {
         EditorFrame(title: "Price book", subtitle: "NZD, entered ex GST. The whole book is declared at once and replaces the previous one for new quotes.") {
@@ -337,21 +344,26 @@ private struct PriceBookEditor: View {
                 LabeledField(label: "GST · %") { TextField("15", text: $draft.gstPercent).fieldStyle().font(Typeface.mono(12)) }
                 LabeledField(label: "Valid · days") { TextField("14", text: $draft.validity).fieldStyle().font(Typeface.mono(12)) }
             }
+            SheetFailure(banner: failure)
         } footer: {
             Button("Fill example values") { fillExample() }
                 .buttonStyle(GhostButtonStyle())
                 .help("Placeholder numbers to edit. They are not real prices.")
+            DraftProblem(text: draft.problems.first)
             Spacer()
             Button("Cancel") { dismiss() }.buttonStyle(GhostButtonStyle()).keyboardShortcut(.cancelAction)
-            Button("Declare…") { confirming = true }
+            Button { confirming = true } label: { BusyLabel(title: "Declare…", systemImage: "checkmark", busy: store.isBusy("shop")) }
                 .buttonStyle(AccentButtonStyle())
-                .disabled(draft.book == nil)
+                .disabled(draft.book == nil || store.isBusy("shop"))
         }
         .confirmationDialog("Declare this price book?", isPresented: $confirming) {
             Button("Declare") {
                 guard let book = draft.book else { return }
-                dismiss()
-                Task { await store.declare(priceBook: book) }
+                failure = nil
+                Task {
+                    // The sheet keeps what was typed until the shop has recorded it.
+                    if await store.declare(priceBook: book) { dismiss() } else { failure = store.failureBanner }
+                }
             }
         } message: {
             Text("New quotes will use these rates. The declaration is permanent in the shop's log; existing quotes become void when the price book changes.")
@@ -366,6 +378,18 @@ private struct PriceBookEditor: View {
         draft.allowance = "1.5"
         draft.gstPercent = "15"
         draft.validity = "14"
+    }
+}
+
+/// The first thing the hub would refuse in a draft, beside the Declare button.
+private struct DraftProblem: View {
+    let text: String?
+
+    var body: some View {
+        if let text {
+            Image(systemName: "info.circle").font(.system(size: 11)).foregroundStyle(Palette.tertiary)
+            Text(text).font(Typeface.caption).foregroundStyle(Palette.secondary).lineLimit(2)
+        }
     }
 }
 

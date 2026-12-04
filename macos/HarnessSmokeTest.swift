@@ -17,7 +17,7 @@ struct HarnessSmokeTest {
         precondition(JSON.number(42).int == 42 && JSON.number(-7).int == -7, "Whole numbers read as they are")
         precondition(Format.whole(1e300) == nil && Format.whole(.infinity) == nil && Format.whole(12.9) == 12,
                      "A computed figure out of range is not known")
-        precondition(Format.cents(fromDecimalText: "1e300") == nil && Format.cents(fromDecimalText: "12.5") == 1250,
+        precondition(Format.cents(fromMoneyText: "1e300") == nil && Format.cents(fromMoneyText: "12.5") == 1250,
                      "A typed amount that cannot be held is refused")
 
         // A read is applied only when it is the newest one and for the workspace now shown.
@@ -34,6 +34,7 @@ struct HarnessSmokeTest {
         formRules()
         characteristicRules()
         dimensionRules()
+        shopDraftRules()
 
         let app = URL(fileURLWithPath: CommandLine.arguments[1])
         let root = URL(fileURLWithPath: CommandLine.arguments[2])
@@ -256,6 +257,63 @@ struct HarnessSmokeTest {
                      "A quote whose status is unknown is not treated as valid")
     }
 
+    /// The machine and price book editors: an edit round trip changes nothing, and what the hub would refuse is refused here.
+    static func shopDraftRules() {
+        let machine = MachineProfile(name: "Haas VF-2", travel_mm: [1016, 508, 635], materials: ["6061-T6", "7075-T6"],
+                                     tools: [.init(diameter_mm: 1.5875, reach_mm: 12.7), .init(diameter_mm: 12, reach_mm: 36)])
+        let revised = ProfileDraft(profile: machine)
+        precondition(revised.x == "1016" && revised.tools.first?.diameter == "1.5875",
+                     "Editor fields are written in full, without grouping: \(revised.x) \(revised.tools.first?.diameter ?? "")")
+        precondition(revised.profile == machine, "Revising a machine without edits declares the same machine: \(String(describing: revised.profile))")
+        var halfTool = revised
+        halfTool.tools.append(.init(diameter: "6", reach: ""))
+        precondition(halfTool.profile == nil && halfTool.problems.contains { $0.contains("tool") },
+                     "A half-filled tool row is refused with a reason, not dropped: \(halfTool.problems)")
+        var fresh = ProfileDraft()
+        fresh.name = " Mill 2 "
+        fresh.x = "300"; fresh.y = "200"; fresh.z = "0"
+        fresh.materials = "6061-T6"
+        fresh.tools = [.init(diameter: "6", reach: "24")]
+        precondition(fresh.profile == nil && !fresh.problems.isEmpty, "A zero travel is refused as the hub would")
+        fresh.z = "150"
+        precondition(fresh.profile?.name == "Mill 2", "A new machine keeps its name as typed, trimmed")
+
+        let book = PriceBook(
+            materials: ["6061-T6": .init(density_kg_m3: 2700, price_per_kg_cents: 1250, removal_rate_mm3_min: 8000.5)],
+            machine_rate_cents_per_hour: ["Haas VF-2": 12_000], setup_cents: 125_050, per_hole_minutes: 0.25,
+            stock_allowance_mm_per_side: 1.5875, gst_basis_points: 1250, validity_days: 14
+        )
+        let draft = BookDraft(book: book, profiles: ["Haas VF-2"])
+        precondition(draft.setup == "1250.50" && draft.gstPercent == "12.5" && draft.allowance == "1.5875",
+                     "Money, GST and sizes are written the same in every locale: \(draft.setup) \(draft.gstPercent) \(draft.allowance)")
+        precondition(draft.book == book, "Revising a price book without edits declares the same book: \(String(describing: draft.book))")
+        precondition(Format.cents(fromMoneyText: "$1250.5") == 125_050 && Format.cents(fromMoneyText: "0") == 0
+                     && Format.cents(fromMoneyText: "12,50") == nil && Format.cents(fromMoneyText: "1,250.50") == nil
+                     && Format.cents(fromMoneyText: "1e3") == nil && Format.cents(fromMoneyText: "1.234") == nil,
+                     "Money is read as an exact decimal and a comma is refused, not dropped")
+        precondition(OfferDraft.minorUnits("0") == nil && OfferDraft.minorUnits("0.40") == 40, "An offer price must still be above zero")
+
+        var firstSetup = BookDraft(book: nil, profiles: [])
+        firstSetup.materials = [.init(name: "6061-T6", density: "2700", pricePerKg: "12.00", removalRate: "8000")]
+        firstSetup.setup = "45.00"; firstSetup.perHole = "0.5"; firstSetup.allowance = "1.5"
+        precondition(firstSetup.book == nil && firstSetup.problems.contains { $0.contains("machine") },
+                     "With no machine to rate, the book is refused here, not after the sheet closes: \(firstSetup.problems)")
+        for (change, reason) in [
+            ({ (d: inout BookDraft) in d.gstPercent = "100.01" }, "GST above 100%"),
+            ({ (d: inout BookDraft) in d.validity = "0" }, "zero validity"),
+            ({ (d: inout BookDraft) in d.allowance = "-1" }, "negative allowance"),
+            ({ (d: inout BookDraft) in d.perHole = "-0.5" }, "negative time per hole"),
+            ({ (d: inout BookDraft) in d.materials[0].pricePerKg = "12,50" }, "a comma in a price"),
+            ({ (d: inout BookDraft) in d.materials[0].density = "0.0000001" }, "a density of zero at six decimals"),
+            ({ (d: inout BookDraft) in d.materials.append(.init(name: "", density: "2800")) }, "a material row with no name"),
+            ({ (d: inout BookDraft) in d.rates[0].hourly = "" }, "no hourly rate at all")
+        ] {
+            var edited = draft
+            change(&edited)
+            precondition(edited.book == nil && !edited.problems.isEmpty, "The editor refuses \(reason), as the hub would")
+        }
+    }
+
     /// The Products screens' cache: answers expire, a failed run never replaces a
     /// good answer, and an answer loaded across a log change is dropped.
     static func hubCacheRules() throws {
@@ -318,8 +376,12 @@ struct HarnessSmokeTest {
         )
         let profileFile = root.appendingPathComponent("profile.json")
         let bookFile = root.appendingPathComponent("book.json")
-        try JSONEncoder().encode(profile).write(to: profileFile)
-        try JSONEncoder().encode(book).write(to: bookFile)
+        // What the editors produce from these, untouched, is what is declared.
+        guard let editedProfile = ProfileDraft(profile: profile).profile, let editedBook = BookDraft(book: book, profiles: []).book else {
+            preconditionFailure("The editors should accept a valid machine and price book as they are")
+        }
+        try JSONEncoder().encode(editedProfile).write(to: profileFile)
+        try JSONEncoder().encode(editedBook).write(to: bookFile)
         let declared = try shop.declareMachineProfile(profileFile)
         precondition(declared.ok, "The shop profile should be declared")
         let priced = try shop.declarePriceBook(bookFile)

@@ -560,21 +560,23 @@ final class WorkspaceStore: ObservableObject {
 
     // MARK: Shop
 
-    func declare(profile: MachineProfile) async {
-        guard let shopClient, let file = writeDeclaration(profile, name: "machine-profile") else { return }
-        await perform("shop", "Declaring \(profile.name)…", success: "Declared machine profile \(profile.name)",
-                      as: shopClient) { client in
+    /// True once the shop has recorded the machine.
+    func declare(profile: MachineProfile) async -> Bool {
+        guard let shopClient, let file = writeDeclaration(profile, name: "machine-profile") else { return false }
+        defer { try? FileManager.default.removeItem(at: file) }
+        return await perform("shop", "Declaring \(profile.name)…", success: "Declared machine profile \(profile.name)",
+                             as: shopClient) { client in
             try client.declareMachineProfile(file)
-        }
-        try? FileManager.default.removeItem(at: file)
+        } != nil
     }
 
-    func declare(priceBook: PriceBook) async {
-        guard let shopClient, let file = writeDeclaration(priceBook, name: "price-book") else { return }
-        await perform("shop", "Declaring the price book…", success: "Declared the price book", as: shopClient) { client in
+    /// True once the shop has recorded the price book.
+    func declare(priceBook: PriceBook) async -> Bool {
+        guard let shopClient, let file = writeDeclaration(priceBook, name: "price-book") else { return false }
+        defer { try? FileManager.default.removeItem(at: file) }
+        return await perform("shop", "Declaring the price book…", success: "Declared the price book", as: shopClient) { client in
             try client.declarePriceBook(file)
-        }
-        try? FileManager.default.removeItem(at: file)
+        } != nil
     }
 
     /// Writes a request file for one lsh call to the temporary folder.

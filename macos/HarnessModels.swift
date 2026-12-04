@@ -684,7 +684,7 @@ struct DimensionDraft: Sendable, Equatable {
     static func magnitude(_ text: String) -> String? {
         var typed = Substring(text.trimmingCharacters(in: .whitespaces))
         if let first = typed.first, "+-−".contains(first) { typed = typed.dropFirst() }
-        guard typed.wholeMatch(of: /[0-9]{1,15}(\.[0-9]{1,17})?|\.[0-9]{1,17}/) != nil else { return nil }
+        guard Format.isPlainDecimal(typed) else { return nil }
         return String(typed)
     }
 
@@ -773,6 +773,8 @@ struct PriceBook: Sendable, Equatable, Codable {
 
 // MARK: - Shop declaration drafts
 
+/// What a person types to declare or revise a machine. Fields are written in full in
+/// POSIX form, and everything the hub would refuse is refused here, with a reason.
 struct ProfileDraft: Identifiable, Sendable {
     struct ToolRow: Identifiable, Sendable {
         let id = UUID()
@@ -785,33 +787,69 @@ struct ProfileDraft: Identifiable, Sendable {
     var x = "", y = "", z = ""
     var materials = ""
     var tools: [ToolRow] = [ToolRow()]
-    var isRevision = false
+    /// The declared name a revision keeps, exactly as the hub holds it.
+    private(set) var originalName: String?
+
+    var isRevision: Bool { originalName != nil }
 
     init() {}
 
     init(profile: MachineProfile) {
         name = profile.name
+        originalName = profile.name
         if profile.travel_mm.count == 3 {
-            x = Format.mm(profile.travel_mm[0]); y = Format.mm(profile.travel_mm[1]); z = Format.mm(profile.travel_mm[2])
+            x = Format.exact(profile.travel_mm[0]); y = Format.exact(profile.travel_mm[1]); z = Format.exact(profile.travel_mm[2])
         }
         materials = profile.materials.joined(separator: ", ")
-        tools = profile.tools.map { ToolRow(diameter: Format.mm($0.diameter_mm), reach: Format.mm($0.reach_mm)) }
-        isRevision = true
+        tools = profile.tools.map { ToolRow(diameter: Format.exact($0.diameter_mm), reach: Format.exact($0.reach_mm)) }
+    }
+
+    /// A new machine's name as typed, trimmed; a revision's name unchanged.
+    private var declaredName: String { originalName ?? name.trimmingCharacters(in: .whitespaces) }
+
+    private var travel: [Double]? {
+        let values = [x, y, z].compactMap(Format.decimal)
+        return values.count == 3 && values.allSatisfy({ $0 > 0 }) ? values : nil
+    }
+
+    private var materialList: [String] {
+        materials.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    }
+
+    /// Every filled tool row, or nil when a row is half filled or not a positive size. Blank rows are left out.
+    private var toolList: [MachineProfile.Tool]? {
+        var list: [MachineProfile.Tool] = []
+        for row in tools {
+            let blank = row.diameter.trimmingCharacters(in: .whitespaces).isEmpty && row.reach.trimmingCharacters(in: .whitespaces).isEmpty
+            if blank { continue }
+            guard let diameter = Format.decimal(row.diameter), let reach = Format.decimal(row.reach),
+                  diameter > 0, reach > 0 else { return nil }
+            list.append(MachineProfile.Tool(diameter_mm: diameter, reach_mm: reach))
+        }
+        return list
+    }
+
+    /// What the hub would refuse, in words (`MachineProfile::validate`).
+    var problems: [String] {
+        var found: [String] = []
+        if declaredName.isEmpty { found.append("Give the machine a name.") }
+        if travel == nil { found.append("Travel must be three numbers above zero, in mm, with a point for decimals.") }
+        if materialList.isEmpty { found.append("Name at least one material the machine is set up to cut.") }
+        if let tools = toolList {
+            if tools.isEmpty { found.append("Declare at least one tool.") }
+        } else {
+            found.append("Each tool needs a diameter and a reach above zero, in mm. Fill in or remove a half-filled row.")
+        }
+        return found
     }
 
     var profile: MachineProfile? {
-        guard !name.trimmingCharacters(in: .whitespaces).isEmpty,
-              let x = Double(x), let y = Double(y), let z = Double(z), x > 0, y > 0, z > 0 else { return nil }
-        let materials = self.materials.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-        let tools = self.tools.compactMap { row -> MachineProfile.Tool? in
-            guard let d = Double(row.diameter), let r = Double(row.reach), d > 0, r > 0 else { return nil }
-            return MachineProfile.Tool(diameter_mm: d, reach_mm: r)
-        }
-        guard !materials.isEmpty, !tools.isEmpty else { return nil }
-        return MachineProfile(name: Format.slug(name), travel_mm: [x, y, z], materials: materials, tools: tools)
+        guard problems.isEmpty, let travel, let tools = toolList else { return nil }
+        return MachineProfile(name: declaredName, travel_mm: travel, materials: materialList, tools: tools)
     }
 }
 
+/// What a person types to declare or revise the price book. NZD, ex GST.
 struct BookDraft: Identifiable, Sendable {
     struct MaterialRow: Identifiable, Sendable {
         let id = UUID()
@@ -819,6 +857,8 @@ struct BookDraft: Identifiable, Sendable {
         var density = ""
         var pricePerKg = ""
         var removalRate = ""
+
+        var isBlank: Bool { [name, density, pricePerKg, removalRate].allSatisfy { $0.trimmingCharacters(in: .whitespaces).isEmpty } }
     }
 
     struct RateRow: Identifiable, Sendable {
@@ -840,50 +880,75 @@ struct BookDraft: Identifiable, Sendable {
         if let book {
             materials = book.materials.keys.sorted().compactMap { name in
                 book.materials[name].map {
-                    MaterialRow(name: name, density: $0.density_kg_m3.formatted(.number.grouping(.never)),
-                                pricePerKg: dollars($0.price_per_kg_cents), removalRate: $0.removal_rate_mm3_min.formatted(.number.grouping(.never)))
+                    MaterialRow(name: name, density: Format.exact($0.density_kg_m3),
+                                pricePerKg: Format.money(cents: $0.price_per_kg_cents), removalRate: Format.exact($0.removal_rate_mm3_min))
                 }
             }
-            setup = dollars(book.setup_cents)
-            perHole = book.per_hole_minutes.formatted(.number.grouping(.never))
-            allowance = Format.mm(book.stock_allowance_mm_per_side)
-            gstPercent = (Double(book.gst_basis_points) / 100).formatted(.number.grouping(.never))
+            setup = Format.money(cents: book.setup_cents)
+            perHole = Format.exact(book.per_hole_minutes)
+            allowance = Format.exact(book.stock_allowance_mm_per_side)
+            gstPercent = Format.percentText(basisPoints: book.gst_basis_points)
             validity = "\(book.validity_days)"
         }
         let names = Set(profiles).union(book.map { Array($0.machine_rate_cents_per_hour.keys) } ?? [])
-        rates = names.sorted().map { RateRow(profile: $0, hourly: book?.machine_rate_cents_per_hour[$0].map(dollars) ?? "") }
+        rates = names.sorted().map { RateRow(profile: $0, hourly: book?.machine_rate_cents_per_hour[$0].map(Format.money(cents:)) ?? "") }
         if materials.isEmpty { materials = [MaterialRow()] }
     }
 
-    var book: PriceBook? {
+    /// A figure the hub keeps to six decimals (`shop.rs` `micro`): zero or more and small enough to hold.
+    private static func holdsInMicro(_ value: Double) -> Bool { value >= 0 && (value * 1_000_000).rounded() < Double(UInt64.max) }
+
+    private static let moneyProblem = "Amounts are dollars and cents, such as 12.50, with no commas."
+
+    /// The book and what the hub would refuse in it, in words (`PriceBook::validate`).
+    private var checked: (book: PriceBook?, problems: [String]) {
+        var found: [String] = []
+        func add(_ text: String) { if !found.contains(text) { found.append(text) } }
         var materialMap: [String: PriceBook.Material] = [:]
-        for row in materials {
+        for row in materials where !row.isBlank {
             let name = row.name.trimmingCharacters(in: .whitespaces)
-            guard !name.isEmpty else { continue }
-            guard let density = Double(row.density), let price = cents(row.pricePerKg), let rate = Double(row.removalRate),
-                  density > 0, rate > 0 else { return nil }
-            materialMap[name] = PriceBook.Material(density_kg_m3: density, price_per_kg_cents: price, removal_rate_mm3_min: rate)
+            if name.isEmpty { add("Give every material row a name, or remove the row.") }
+            if materialMap[name] != nil { add("Name each material once.") }
+            let price = Format.cents(fromMoneyText: row.pricePerKg)
+            if price == nil { add(Self.moneyProblem) }
+            guard let density = Format.decimal(row.density), let rate = Format.decimal(row.removalRate),
+                  Self.holdsInMicro(density), Self.holdsInMicro(rate),
+                  (density * 1_000_000).rounded() > 0, (rate * 1_000_000).rounded() > 0 else {
+                add("Density and removal rate must be numbers above zero (to six decimals), with a point for decimals.")
+                continue
+            }
+            if let price, !name.isEmpty {
+                materialMap[name] = PriceBook.Material(density_kg_m3: density, price_per_kg_cents: price, removal_rate_mm3_min: rate)
+            }
         }
+        if materials.allSatisfy(\.isBlank) { add("Price at least one material.") }
         var rateMap: [String: Int] = [:]
-        for row in rates where !row.hourly.isEmpty {
-            guard let value = cents(row.hourly) else { return nil }
-            rateMap[row.profile] = value
+        for row in rates where !row.hourly.trimmingCharacters(in: .whitespaces).isEmpty {
+            if let value = Format.cents(fromMoneyText: row.hourly) { rateMap[row.profile] = value } else { add(Self.moneyProblem) }
         }
-        guard !materialMap.isEmpty, let setup = cents(setup), let perHole = Double(perHole), let allowance = Double(allowance),
-              let gst = Double(gstPercent), let gstPoints = Format.whole((gst * 100).rounded()),
-              let validity = Int(validity), validity > 0 else { return nil }
-        return PriceBook(materials: materialMap, machine_rate_cents_per_hour: rateMap, setup_cents: setup,
-                         per_hole_minutes: perHole, stock_allowance_mm_per_side: allowance,
-                         gst_basis_points: gstPoints, validity_days: validity)
+        if rates.isEmpty {
+            add("Declare a machine first: the price book needs an hourly rate for at least one machine.")
+        } else if rates.allSatisfy({ $0.hourly.trimmingCharacters(in: .whitespaces).isEmpty }) {
+            add("Give at least one machine an hourly rate.")
+        }
+        let setupCents = Format.cents(fromMoneyText: setup)
+        if setupCents == nil { add(Self.moneyProblem) }
+        let perHoleMinutes = Format.decimal(perHole).flatMap { Self.holdsInMicro($0) ? $0 : nil }
+        if perHoleMinutes == nil { add("Time per hole must be a number of minutes, zero or more.") }
+        let allowanceMM = Format.decimal(allowance)
+        if allowanceMM == nil { add("Stock allowance must be a number of mm per side, zero or more.") }
+        let gst = Format.basisPoints(fromPercent: gstPercent)
+        if gst == nil { add("GST must be a percentage from 0 to 100, such as 15.") }
+        let days = OfferDraft.leadDays(validity).flatMap { $0 > 0 ? $0 : nil }
+        if days == nil { add("Quote validity must be a whole number of days above zero.") }
+        guard found.isEmpty, let setupCents, let perHoleMinutes, let allowanceMM, let gst, let days else { return (nil, found) }
+        return (PriceBook(materials: materialMap, machine_rate_cents_per_hour: rateMap, setup_cents: setupCents,
+                          per_hole_minutes: perHoleMinutes, stock_allowance_mm_per_side: allowanceMM,
+                          gst_basis_points: gst, validity_days: days), [])
     }
 
-    private func cents(_ text: String) -> Int? {
-        Format.cents(fromDecimalText: text.replacingOccurrences(of: "$", with: "").replacingOccurrences(of: ",", with: ""))
-    }
-}
-
-func dollars(_ cents: Int) -> String {
-    (Double(cents) / 100).formatted(.number.precision(.fractionLength(2)).grouping(.never))
+    var problems: [String] { checked.problems }
+    var book: PriceBook? { checked.book }
 }
 
 // MARK: - The event log
@@ -1114,10 +1179,34 @@ enum Format {
         return Int(exactly: value.rounded(.towardZero))
     }
 
-    /// Typed dollars as whole cents, or nil when it is not a number of zero or more that can be held.
-    static func cents(fromDecimalText text: String) -> Int? {
-        guard let value = Double(text), value >= 0 else { return nil }
-        return whole((value * 100).rounded())
+    /// Typed dollars, such as "12.50" or "$12.5", as whole cents: up to 12 digits and 2
+    /// decimals, zero allowed, read with integer maths. A comma or anything else is nil.
+    static func cents(fromMoneyText text: String) -> Int? {
+        var typed = Substring(text.trimmingCharacters(in: .whitespaces))
+        if typed.first == "$" { typed = typed.dropFirst() }
+        guard typed.wholeMatch(of: /[0-9]{1,12}(\.[0-9]{1,2})?/) != nil else { return nil }
+        let parts = typed.split(separator: ".", omittingEmptySubsequences: false)
+        guard let whole = parts.first.flatMap({ Int($0) }) else { return nil }
+        let fraction = parts.count > 1 ? Int(parts[1].padding(toLength: 2, withPad: "0", startingAt: 0)) ?? 0 : 0
+        return whole * 100 + fraction
+    }
+
+    /// Whole cents as dollars for a form field, such as "1250.50": no grouping, no symbol, every locale alike.
+    static func money(cents: Int) -> String {
+        let fraction = abs(cents % 100)
+        return "\(cents < 0 ? "-" : "")\(abs(cents / 100)).\(fraction < 10 ? "0" : "")\(fraction)"
+    }
+
+    /// Whether text is a plain unsigned decimal: digits with an optional point, no exponent,
+    /// grouping, comma, "nan" or "inf".
+    static func isPlainDecimal(_ text: Substring) -> Bool {
+        text.wholeMatch(of: /[0-9]{1,15}(\.[0-9]{1,17})?|\.[0-9]{1,17}/) != nil
+    }
+
+    /// A typed unsigned decimal, trimmed, or nil for anything else.
+    static func decimal(_ text: String) -> Double? {
+        let typed = Substring(text.trimmingCharacters(in: .whitespaces))
+        return isPlainDecimal(typed) ? Double(typed) : nil
     }
 
     static func short(_ digest: String, _ length: Int = 8) -> String {
@@ -1406,11 +1495,7 @@ struct OfferDraft: Sendable {
     /// A price of one pack as whole cents: up to 12 digits and 2 decimals, above zero.
     static func minorUnits(_ text: String) -> Int? {
         let typed = text.trimmingCharacters(in: .whitespaces)
-        guard typed.wholeMatch(of: /[0-9]{1,12}(\.[0-9]{1,2})?/) != nil else { return nil }
-        let parts = typed.split(separator: ".", omittingEmptySubsequences: false)
-        guard let whole = parts.first.flatMap({ Int($0) }) else { return nil }
-        let fraction = parts.count > 1 ? Int(parts[1].padding(toLength: 2, withPad: "0", startingAt: 0)) ?? 0 : 0
-        let cents = whole * 100 + fraction
+        guard !typed.hasPrefix("$"), let cents = Format.cents(fromMoneyText: typed) else { return nil }
         return cents > 0 ? cents : nil
     }
 
