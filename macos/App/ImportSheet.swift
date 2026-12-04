@@ -12,6 +12,10 @@ struct ImportSheet: View {
     @State private var name = ""
     @State private var partID = ""
     @State private var idEdited = false
+    /// Fields the person has typed in. The others follow the file and the chosen part.
+    @State private var nameEdited = false
+    @State private var materialEdited = false
+    @State private var quantityEdited = false
     @State private var target: String = ImportSheet.newPart
     @State private var material = ""
     @State private var quantity = ""
@@ -133,7 +137,7 @@ struct ImportSheet: View {
     private var identity: some View {
         HStack(alignment: .top, spacing: 12) {
             LabeledField(label: "Part name") {
-                TextField("Pump bracket", text: $name)
+                TextField("Pump bracket", text: Binding(get: { name }, set: { name = $0; nameEdited = true }))
                     .fieldStyle()
                     .onChange(of: name) { value in if !idEdited { partID = Format.slug(value) } }
             }
@@ -150,10 +154,12 @@ struct ImportSheet: View {
         HStack(alignment: .top, spacing: 12) {
             LabeledField(label: "Material (optional)") {
                 HStack(spacing: 6) {
-                    TextField("6061-T6", text: $material).fieldStyle()
+                    TextField("6061-T6", text: Binding(get: { material }, set: { material = $0; materialEdited = true })).fieldStyle()
                     if !knownMaterials.isEmpty {
                         Menu {
-                            ForEach(knownMaterials, id: \.self) { value in Button(value) { material = value } }
+                            ForEach(knownMaterials, id: \.self) { value in
+                                Button(value) { material = value; materialEdited = true }
+                            }
                         } label: {
                             Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold))
                         }
@@ -164,7 +170,8 @@ struct ImportSheet: View {
                 }
             }
             LabeledField(label: "Quantity (optional)") {
-                TextField("10", text: $quantity).fieldStyle().font(Typeface.mono(12))
+                TextField("10", text: Binding(get: { quantity }, set: { quantity = $0; quantityEdited = true }))
+                    .fieldStyle().font(Typeface.mono(12))
             }
             .frame(width: 130)
         }
@@ -219,16 +226,18 @@ struct ImportSheet: View {
         prefillFromTarget()
     }
 
+    /// Material and quantity follow the chosen part's latest revision until the person types
+    /// their own, and clear again for a new part.
     private func prefillFromTarget() {
-        guard let existing, let latest = store.state.latestRevision(of: existing) else { return }
-        if material.isEmpty { material = latest.material ?? "" }
-        if quantity.isEmpty { quantity = latest.quantity.map(String.init) ?? "" }
+        let latest = existing.flatMap { store.state.latestRevision(of: $0) }
+        if !materialEdited { material = latest?.material ?? "" }
+        if !quantityEdited { quantity = latest?.quantity.map(String.init) ?? "" }
     }
 
     private func select(_ url: URL) {
         file = url
         stlUnit = nil
-        if existing == nil && name.isEmpty {
+        if existing == nil && !nameEdited {
             let base = url.deletingPathExtension().lastPathComponent
                 .replacingOccurrences(of: "_", with: " ").replacingOccurrences(of: "-", with: " ")
             name = base.prefix(1).uppercased() + base.dropFirst()
