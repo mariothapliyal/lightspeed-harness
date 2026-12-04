@@ -42,6 +42,7 @@ from .hub import Hub, ToolResult
 
 SCHEMA = "lightspeed.product-suite.v1"
 WORKERS = Path(__file__).resolve().parents[1] / "workers"
+FIXTURES = Path(__file__).resolve().parents[2] / "crates" / "harness-geometry" / "tests" / "fixtures"
 LIVE_MODEL_FLAG = "--i-understand-this-calls-a-live-model"
 
 # What the stand-in agents know of the fixture shapes: the corners of each
@@ -450,7 +451,10 @@ class SuiteRunner:
         path = self._scratch / f"{name}.json"
         path.write_text(json.dumps({
             "name": name, "version": "1", "command": [sys.executable, str(WORKERS / script)],
-            "pin": [str(WORKERS / script)], "sandbox": "none", "timeout_seconds": 60,
+            "pin": [str(WORKERS / script)],
+            # On macOS the stand-ins run in the hub's sandbox, reading only the fixtures they copy.
+            "read": [str(FIXTURES)], "sandbox": "macos" if sys.platform == "darwin" else "none",
+            "timeout_seconds": 60,
         }), encoding="utf-8")
         return str(path)
 
