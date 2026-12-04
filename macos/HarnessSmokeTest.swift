@@ -10,6 +10,16 @@ struct HarnessSmokeTest {
         precondition(Inspection.formatMeasurement(20) == 20.formatted(),
                      "Ordinary feature dimensions should remain unchanged")
 
+        // A hub number that an Int cannot hold exactly is not shown as one.
+        precondition(JSON.number(1.8446744073709552e19).int == nil, "A u64 above Int.max must not trap")
+        precondition(JSON.number(9_007_199_254_740_994).int == nil, "Above 2^53 the digits are already lost")
+        precondition(JSON.number(2.5).int == nil && JSON.number(.nan).int == nil, "A fraction is not a whole number")
+        precondition(JSON.number(42).int == 42 && JSON.number(-7).int == -7, "Whole numbers read as they are")
+        precondition(Format.whole(1e300) == nil && Format.whole(.infinity) == nil && Format.whole(12.9) == 12,
+                     "A computed figure out of range is not known")
+        precondition(Format.cents(fromDecimalText: "1e300") == nil && Format.cents(fromDecimalText: "12.5") == 1250,
+                     "A typed amount that cannot be held is refused")
+
         let app = URL(fileURLWithPath: CommandLine.arguments[1])
         let root = URL(fileURLWithPath: CommandLine.arguments[2])
         let stlFixture = URL(fileURLWithPath: CommandLine.arguments[3])

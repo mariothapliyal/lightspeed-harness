@@ -60,7 +60,12 @@ enum JSON: Codable, Sendable, Equatable {
         return nil
     }
 
-    var int: Int? { double.map { Int($0) } }
+    /// The number as an Int, only when it is whole and a Double holds it
+    /// exactly (up to 2^53). Anything else is nil, so it shows as "—".
+    var int: Int? {
+        guard let value = double, value.magnitude <= Format.exactLimit else { return nil }
+        return Int(exactly: value)
+    }
 
     var bool: Bool? {
         if case .bool(let value) = self { return value }
@@ -655,6 +660,22 @@ enum Format {
     static func mm(_ value: Double?) -> String {
         guard let value else { return "—" }
         return Inspection.formatMeasurement(value)
+    }
+
+    /// The largest magnitude a Double holds with every whole number exact.
+    static let exactLimit = 9_007_199_254_740_992.0
+
+    /// A computed figure cut to a whole number, or nil when it is not finite or
+    /// too large to hold exactly. Never traps, unlike `Int(_: Double)`.
+    static func whole(_ value: Double) -> Int? {
+        guard value.isFinite, value.magnitude <= exactLimit else { return nil }
+        return Int(exactly: value.rounded(.towardZero))
+    }
+
+    /// Typed dollars as whole cents, or nil when it is not a number of zero or more that can be held.
+    static func cents(fromDecimalText text: String) -> Int? {
+        guard let value = Double(text), value >= 0 else { return nil }
+        return whole((value * 100).rounded())
     }
 
     static func short(_ digest: String, _ length: Int = 8) -> String {

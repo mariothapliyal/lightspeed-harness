@@ -371,7 +371,7 @@ private struct PartCanvas: View {
             for (a, b) in zip(line, line.dropFirst()) {
                 let p = a.applying(transform), q = b.applying(transform)
                 let length = hypot(q.x - p.x, q.y - p.y)
-                let count = max(1, Int(length / 2.6))
+                let count = min(max(1, Format.whole(length / 2.6) ?? 1), 4000)
                 for step in 0...count {
                     let t = CGFloat(step) / CGFloat(count)
                     let x = p.x + (q.x - p.x) * t + jitter() - 0.8
@@ -495,7 +495,7 @@ private struct PartCanvas: View {
             }
             guard along else { continue }
             // Coaxial features share a centre in this view; stack their balloons.
-            let key = "\(Int(centre.x.rounded()))x\(Int(centre.y.rounded()))"
+            let key = "\(Format.whole(centre.x.rounded()).map(String.init) ?? "-")x\(Format.whole(centre.y.rounded()).map(String.init) ?? "-")"
             let stack = stacked[key, default: 0]
             stacked[key] = stack + 1
             let anchor = CGPoint(x: centre.x + radius * 0.72, y: centre.y - radius * 0.72)

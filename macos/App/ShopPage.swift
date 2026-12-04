@@ -381,15 +381,15 @@ struct BookDraft: Identifiable {
             rateMap[row.profile] = value
         }
         guard !materialMap.isEmpty, let setup = cents(setup), let perHole = Double(perHole), let allowance = Double(allowance),
-              let gst = Double(gstPercent), let validity = Int(validity), validity > 0 else { return nil }
+              let gst = Double(gstPercent), let gstPoints = Format.whole((gst * 100).rounded()),
+              let validity = Int(validity), validity > 0 else { return nil }
         return PriceBook(materials: materialMap, machine_rate_cents_per_hour: rateMap, setup_cents: setup,
                          per_hole_minutes: perHole, stock_allowance_mm_per_side: allowance,
-                         gst_basis_points: Int((gst * 100).rounded()), validity_days: validity)
+                         gst_basis_points: gstPoints, validity_days: validity)
     }
 
     private func cents(_ text: String) -> Int? {
-        guard let value = Double(text.replacingOccurrences(of: "$", with: "").replacingOccurrences(of: ",", with: "")), value >= 0 else { return nil }
-        return Int((value * 100).rounded())
+        Format.cents(fromDecimalText: text.replacingOccurrences(of: "$", with: "").replacingOccurrences(of: ",", with: ""))
     }
 }
 
