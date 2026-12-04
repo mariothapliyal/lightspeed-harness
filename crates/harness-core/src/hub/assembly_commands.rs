@@ -8,7 +8,7 @@ use serde_json::json;
 use super::{Context, Hub, Plan, STEP_MEDIA_TYPE};
 use crate::assembly::{
     fastener_problem, hole_pairs, length_mm, mass_mg, thread_mm, AssemblyCheckContent,
-    AssemblyCommand, AssemblyEvent, AssemblyFacts, AssemblyWorker, CheckResult, Hole,
+    AssemblyCommand, AssemblyEvent, AssemblyFacts, AssemblyWorker, CheckResult, Fastener, Hole,
     InterfaceContent, PlacedPart, Placement, AXIS_TOLERANCE, OVERLAP_TOLERANCE_MM3,
 };
 use crate::canonical;
@@ -428,7 +428,7 @@ impl Hub {
             if let Some(fastener) = &interface.fastener {
                 let needed = screws_needed.get(&fastener.screw);
                 checks.push(Self::check_fastener(
-                    state, interface, lines, matched, &pairs, needed,
+                    state, interface, fastener, lines, matched, &pairs, needed,
                 ));
             }
         }
@@ -572,19 +572,13 @@ impl Hub {
     fn check_fastener(
         state: &TenantState,
         interface: &InterfaceContent,
+        fastener: &Fastener,
         lines: &[Line],
         matched: bool,
         pairs: &[(&Hole, &Hole)],
         needed: Option<&(u64, Vec<&str>)>,
     ) -> CheckResult {
         let name = format!("fastener:{}", interface.name);
-        let Some(fastener) = &interface.fastener else {
-            return result(
-                name,
-                Outcome::Uncertain,
-                "The interface declares no fastener.",
-            );
-        };
         if !matched {
             return result(
                 name,
