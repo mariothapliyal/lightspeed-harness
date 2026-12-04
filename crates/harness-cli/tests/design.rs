@@ -525,9 +525,12 @@ fn the_macos_sandbox_keeps_a_worker_from_reading_outside_its_work_area() {
         "cat '{log}' >/dev/null 2>&1 && {{ echo 'READ THE HUB LOG' >&2; exit 7; }}\n\
          cat '{}' >/dev/null 2>&1 && {{ echo 'READ ANOTHER FOLDER' >&2; exit 8; }}\n\
          ls '{}' >/dev/null 2>&1 && {{ echo 'LISTED THE HUB ROOT' >&2; exit 9; }}\n\
+         cat '/System/Volumes/Data{}' >/dev/null 2>&1 && {{ echo 'READ THROUGH THE DATA VOLUME' >&2; exit 10; }}\n\
+         ls /System/Volumes/Data/Users >/dev/null 2>&1 && {{ echo 'LISTED THE USERS' >&2; exit 11; }}\n\
          cp \"$1/source/plate.step\" \"$1/out/plate.step\"\n",
         secret.display(),
         lsh.path("data"),
+        std::fs::canonicalize(&log).unwrap().display(),
     );
     let worker = lsh.worker("macos", &body);
     let spec = lsh.spec();
