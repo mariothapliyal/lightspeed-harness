@@ -33,10 +33,6 @@ fn result(check: impl Into<String>, outcome: Outcome, finding: impl Into<String>
     }
 }
 
-fn list(names: &[String]) -> String {
-    names.join(", ")
-}
-
 /// A part id made from any name: lowercase letters, digits and dashes.
 fn part_id(name: &str, taken: &BTreeSet<PartId>) -> Result<PartId> {
     let mut slug = String::new();
