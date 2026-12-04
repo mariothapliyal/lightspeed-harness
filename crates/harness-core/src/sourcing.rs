@@ -16,10 +16,9 @@ use crate::error::{Error, Result};
 use crate::ids::{ActorId, CatalogueId, Digest};
 use crate::product::{Decimal, Item, ProductState, Quantity, Route, Unit};
 use crate::result::ToolResult;
-use crate::shop::{QuoteContent, DAY_MS};
+use crate::shop::{round_ratio, QuoteContent, DAY_MS, MICRO};
 use crate::state::{nonblank, TenantState, MAX_FIELD_LEN};
 
-const MICRO: u128 = 1_000_000;
 /// The currency every cost is reported in.
 pub const BASE_CURRENCY: &str = "NZD";
 /// Maximum number of attributes on a catalogue item or an offer.
@@ -431,10 +430,6 @@ impl Amount {
             incl_gst_cents: self.incl_gst_cents.checked_add(other.incl_gst_cents)?,
         })
     }
-}
-
-fn round_ratio(num: u128, denom: u128) -> Option<u128> {
-    num.checked_add(denom / 2)?.checked_div(denom)
 }
 
 /// Splits an NZD amount into ex GST, GST and incl GST at `basis_points`.
