@@ -1098,7 +1098,7 @@ impl AutonomyState {
             .filter(|class| self.effective(class).is_some_and(|e| e.effective != e.set))
             .count();
         let mut result = ToolResult::success(format!(
-            "{} design class(es); {differ} with an effective level below the level set. Products not in a class are treated as D1.",
+            "{} design class(es); {differ} with an effective level below the level set. Products not in a class are not restricted by level: on them an agent is refused only the decisions a named person makes.",
             self.classes.len()
         ))
         .meta("classes", classes)

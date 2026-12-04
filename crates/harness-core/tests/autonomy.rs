@@ -2198,3 +2198,17 @@ fn a_lowering_is_never_refused_for_the_ceiling() {
     assert_eq!(class["effective_level"], "D0");
     hub.verify(&actor("mario").tenant).unwrap();
 }
+
+#[test]
+fn show_says_an_unclassed_product_is_not_restricted_by_level() {
+    let w = world();
+    fixture(&w.hub);
+    let all = ok(autonomy(&w.hub, "agent-1", AutonomyCommand::Show));
+    assert!(
+        all.summary.contains("not restricted by level")
+            && all.summary.contains("decisions a named person makes"),
+        "{}",
+        all.summary
+    );
+    assert!(!all.summary.contains("treated as D1"), "{}", all.summary);
+}
