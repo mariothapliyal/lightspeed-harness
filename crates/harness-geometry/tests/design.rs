@@ -810,3 +810,20 @@ fn parameters_have_a_count_and_unit_length_limit() {
     long.parameters.insert("wall".to_owned(), wide);
     refused(&submit(&hub, long), "unit");
 }
+
+#[test]
+fn a_prediction_with_no_geometry_worker_is_a_finding() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Hub::with_clock(dir.path(), Box::new(FixedClock))
+        .with_design_worker(Box::new(StandIn::new(false)));
+    let mut input = script("plate\n", &[("plate", "plate")]);
+    input
+        .predictions
+        .insert("plate".to_owned(), Prediction::default());
+    let submitted = ok(submit(&hub, input));
+    assert_eq!(submitted.metadata["predictions_hold"], false);
+    assert!(submitted
+        .findings
+        .iter()
+        .any(|finding| finding.contains("no geometry worker")));
+}

@@ -86,7 +86,8 @@ impl AssemblyWorker for StandIn {
                 .map(|h| std::f64::consts::PI * h[3] * h[3] / 4.0 * h[4])
                 .sum();
             facts.parts.push(PartFacts {
-                valid: true,
+                // A shape marked "invalid" stands in for a solid that is not closed.
+                valid: shape.get("invalid").is_none(),
                 volume_mm3: size[0] * size[1] * size[2] - drilled,
             });
             for (number, placement) in part.placements.iter().enumerate() {
@@ -1331,4 +1332,80 @@ fn a_long_clash_list_is_cut_and_says_how_many_more_pairs_there_were() {
     assert_eq!(state_of, "failed");
     assert!(finding.len() < 1200, "{} bytes", finding.len());
     assert!(finding.contains(" more pair(s)"), "{finding}");
+}
+
+#[test]
+fn an_invalid_solid_fails_interference_and_a_part_with_no_material_has_no_mass() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path(), Some(StandIn { broken: false }));
+    let f = fixture(&hub);
+    let mut open_box: Value = serde_json::from_slice(&cover()).unwrap();
+    open_box["invalid"] = json!(true);
+    let broken = part(
+        &hub,
+        "open-box",
+        serde_json::to_vec(&open_box).unwrap(),
+        None,
+    );
+    let plain = PartId::parse("plain").unwrap();
+    ok(hub.execute(
+        &mario(),
+        Command::CreatePart {
+            part: plain.clone(),
+            name: "plain".into(),
+        },
+    ));
+    let geometry = ok(hub.execute(
+        &mario(),
+        Command::AddArtifact {
+            bytes: block([10.0, 10.0, 10.0], &[]),
+            media_type: "model/step".into(),
+            name: None,
+        },
+    ))
+    .artifacts[0]
+        .clone();
+    let unmade = digest(
+        &ok(hub.execute(
+            &mario(),
+            Command::CreateRevision {
+                part: plain,
+                parent: None,
+                artifacts: BTreeMap::from([("geometry".to_owned(), geometry)]),
+                material: None,
+                quantity: None,
+                units: BTreeMap::new(),
+            },
+        )),
+        "revision",
+    );
+    let revision = digest(
+        &ok(product(
+            &hub,
+            ProductCommand::Revise {
+                change: None,
+                product: ProductId::parse("box").unwrap(),
+                parent: None,
+                lines: serde_json::from_value(json!([
+                    { "designator": "A1", "item": { "part_revision": f.base }, "quantity": { "value": 1, "unit": "each" }, "route": "make", "placements": [{ "at": [0, 0, 0] }] },
+                    { "designator": "A2", "item": { "part_revision": broken }, "quantity": { "value": 1, "unit": "each" }, "route": "make", "placements": [{ "at": [0, 0, 11] }] },
+                    { "designator": "A3", "item": { "part_revision": unmade }, "quantity": { "value": 1, "unit": "each" }, "route": "make", "placements": [{ "at": [0, 0, 50] }] }
+                ]))
+                .unwrap(),
+            },
+        )),
+        "product_revision",
+    );
+    let checked = ok(assembly(&hub, AssemblyCommand::Check { revision }));
+    assert_eq!(
+        outcome(&checked, "interference"),
+        ("failed".to_owned(), "Not valid solids: A2.".to_owned())
+    );
+    let (state_of, finding) = outcome(&checked, "mass");
+    assert_eq!(state_of, "uncertain");
+    assert!(
+        finding.starts_with("No mass is known for this line: A3."),
+        "{finding}"
+    );
+    assert_eq!(checked.metadata["mass_g"], Value::Null);
 }
