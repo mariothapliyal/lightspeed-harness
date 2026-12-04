@@ -753,7 +753,8 @@ struct QuoteStep: View {
     }
 
     private func step(_ delta: Int) {
-        quantity = String(max(1, (Int(quantity) ?? 0) + delta))
+        let (next, overflow) = (Int(quantity) ?? 0).addingReportingOverflow(delta)
+        quantity = String(overflow ? (Int(quantity) ?? 1) : max(1, next))
     }
 }
 
