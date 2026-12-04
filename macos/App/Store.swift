@@ -84,14 +84,10 @@ final class WorkspaceStore: ObservableObject {
     @Published var selectedRevision: [String: String] = [:]
     @Published var harnessVersion = ""
     @Published private var renderIndex: [String: String] = [:]
-    /// What the hub computed for the Products screens, by request.
-    @Published var productInfo: [String: JSON] = [:]
-    /// The last answers, shown while a fresh one loads.
-    var productInfoStale: [String: JSON] = [:]
-    var productLoading: Set<String> = []
-    var productInfoAt: [String: Date] = [:]
-    /// Rises with every change to the log, so an answer that was loading across one is dropped.
-    var productGeneration = 0
+    /// What the hub computed for the Products screens, by request. Not
+    /// published: views read it while they draw, and the store announces each
+    /// landed answer itself.
+    var hubCache = HubCache()
 
     private var refreshOrder = ReadOrder()
     /// The workspace the state on screen was read from.
@@ -157,10 +153,8 @@ final class WorkspaceStore: ObservableObject {
         quoteStatus.removeAll()
         verifyResult = nil
         selectedRevision.removeAll()
-        productGeneration += 1
-        productInfo.removeAll()
-        productInfoAt.removeAll()
-        productInfoStale.removeAll()
+        objectWillChange.send()
+        hubCache.reset()
         loadRenderIndex()
         await refresh()
         await refreshQuoteStatuses()

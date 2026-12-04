@@ -678,6 +678,96 @@ struct ReadOrder: Sendable {
     }
 }
 
+// MARK: - What the hub computed for the Products screens
+
+/// One run of a hub query: the hub's answer (a result or a refusal), or a run
+/// that produced no answer at all (lsh did not start, printed no report).
+enum HubOutcome: Sendable, Equatable {
+    case answer(JSON)
+    case failure(String)
+}
+
+/// The answers the Products screens show, by request. A good answer is asked
+/// again after 120 s, a refusal or failed run after 5 s; a log change keeps
+/// every answer on screen but asks again; a failed run never replaces an answer.
+struct HubCache: Sendable {
+    struct Entry: Sendable {
+        var answer: JSON?
+        var answeredAt: Date?
+        var current = false
+        var failure: String?
+        var failedAt: Date?
+        var loading = false
+    }
+
+    private(set) var entries: [String: Entry] = [:]
+    private(set) var generation = 0
+
+    func needsLoad(_ key: String, now: Date) -> Bool {
+        guard let entry = entries[key] else { return true }
+        if entry.loading { return false }
+        if let failedAt = entry.failedAt, now.timeIntervalSince(failedAt) < 5 { return false }
+        guard entry.current, let answer = entry.answer, let at = entry.answeredAt else { return true }
+        return now.timeIntervalSince(at) >= (answer["ok"]?.bool == true ? 120 : 5)
+    }
+
+    /// Marks a key as loading and returns the generation the load belongs to.
+    mutating func startLoad(_ key: String) -> Int {
+        entries[key, default: Entry()].loading = true
+        return generation
+    }
+
+    /// Applies a finished load. False when the log changed while it ran: the
+    /// outcome is dropped and the key is asked again.
+    @discardableResult
+    mutating func finish(_ key: String, _ outcome: HubOutcome, generation loaded: Int, now: Date) -> Bool {
+        entries[key]?.loading = false
+        guard loaded == generation else { return false }
+        var entry = entries[key] ?? Entry()
+        switch outcome {
+        case .answer(let json):
+            entry.answer = json
+            entry.answeredAt = now
+            entry.current = true
+            entry.failure = nil
+            entry.failedAt = nil
+        case .failure(let text):
+            entry.failure = text
+            entry.failedAt = now
+        }
+        entries[key] = entry
+        return true
+    }
+
+    /// The log changed: answers stay on screen, but each is asked again.
+    mutating func invalidate() {
+        generation += 1
+        for key in entries.keys { entries[key]?.current = false }
+    }
+
+    /// Another workspace: nothing known carries over.
+    mutating func reset() {
+        generation += 1
+        entries.removeAll()
+    }
+
+    /// What a view shows: the last answer (with `refresh_error` when the last
+    /// run failed), a failure (`failed: true`) when nothing was ever answered,
+    /// or nil while the first answer loads.
+    func shown(_ key: String) -> JSON? {
+        guard let entry = entries[key] else { return nil }
+        if let answer = entry.answer {
+            guard let failure = entry.failure, case .object(var fields) = answer else { return answer }
+            fields["refresh_error"] = .string(failure)
+            return .object(fields)
+        }
+        if let failure = entry.failure {
+            return .object(["ok": .bool(false), "failed": .bool(true), "summary": .string(failure)])
+        }
+        return nil
+    }
+}
+
 // MARK: - Formatting
 
 enum Format {

@@ -35,48 +35,40 @@ extension WorkspaceStore {
     /// Something the hub computes for the Products screens. The app shows the
     /// hub's answer as it is; it works nothing out itself.
     func hubInfo(_ key: String, _ work: @escaping @Sendable (HarnessClient) throws -> Reply) -> JSON? {
-        if let cached = productInfo[key] {
-            // An answer can depend on the clock (an offer expires), and a failure may be passing.
-            let age = Date().timeIntervalSince(productInfoAt[key] ?? .distantPast)
-            if age < (cached["ok"]?.bool == true ? 120 : 5) { return cached }
-        }
-        if !productLoading.contains(key), let client {
-            productLoading.insert(key)
-            let generation = productGeneration
+        if hubCache.needsLoad(key, now: Date()), let client {
+            let generation = hubCache.startLoad(key)
             Task {
-                let answer: JSON = await Task.detached {
+                let outcome: HubOutcome = await Task.detached {
                     do {
                         let reply = try work(client)
-                        return .object([
+                        return .answer(.object([
                             "ok": .bool(true), "summary": .string(reply.summary), "metadata": reply.metadata,
                             "findings": .array(reply.findings.map(JSON.string))
-                        ])
+                        ]))
+                    } catch HarnessError.refused(let summary, let hint) {
+                        return .answer(.object([
+                            "ok": .bool(false), "summary": .string(summary), "hint": .string(hint ?? "")
+                        ]))
                     } catch {
-                        return .object([
-                            "ok": .bool(false), "summary": .string(error.localizedDescription),
-                            "hint": .string((error as? HarnessError)?.recoveryHint ?? "")
-                        ])
+                        return .failure(error.localizedDescription)
                     }
                 }.value
-                self.productLoading.remove(key)
-                if generation == self.productGeneration {
-                    self.productInfoAt[key] = Date()
-                    self.productInfo[key] = answer
-                } else {
-                    // The log moved on while this was loading; ask again.
-                    _ = self.hubInfo(key, work)
+                self.objectWillChange.send()
+                let applied = self.hubCache.finish(key, outcome, generation: generation, now: Date())
+                if applied, case .failure = outcome {
+                    // Ask again once the retry time has passed, if a view still shows this.
+                    try? await Task.sleep(nanoseconds: 5_200_000_000)
+                    self.objectWillChange.send()
                 }
             }
         }
-        return productInfo[key] ?? productInfoStale[key]
+        return hubCache.shown(key)
     }
 
     /// Keeps the last answers on screen while fresh ones load.
     func invalidateProductInfo() {
-        productGeneration += 1
-        productInfoStale.merge(productInfo) { _, new in new }
-        productInfoAt.removeAll()
-        productInfo.removeAll()
+        objectWillChange.send()
+        hubCache.invalidate()
     }
 
     private func writeJSON(_ value: JSON, name: String) -> URL? {

@@ -28,6 +28,8 @@ struct HarnessSmokeTest {
                      "An older read finishing last is dropped")
         precondition(!order.isCurrent(newer, workspace: "b"), "A read for another workspace is dropped")
 
+        try hubCacheRules()
+
         let app = URL(fileURLWithPath: CommandLine.arguments[1])
         let root = URL(fileURLWithPath: CommandLine.arguments[2])
         let stlFixture = URL(fileURLWithPath: CommandLine.arguments[3])
@@ -99,6 +101,48 @@ struct HarnessSmokeTest {
         try workspaceFlow(app: app, root: root, step: step)
 
         print("Packaged harness passed STEP, STL, refusal, failed-inspection, workspace and product smoke tests.")
+    }
+
+    /// The Products screens' cache: answers expire, a failed run never replaces a
+    /// good answer, and an answer loaded across a log change is dropped.
+    static func hubCacheRules() throws {
+        let start = Date(timeIntervalSince1970: 1_000)
+        let good = JSON.object(["ok": .bool(true), "metadata": .object(["n": .number(1)])])
+        var cache = HubCache()
+        precondition(cache.needsLoad("k", now: start) && cache.shown("k") == nil, "Nothing is known before the first answer")
+        var ticket = cache.startLoad("k")
+        precondition(!cache.needsLoad("k", now: start), "A key that is loading is not asked again")
+        precondition(cache.finish("k", .answer(good), generation: ticket, now: start) && cache.shown("k") == good)
+        precondition(!cache.needsLoad("k", now: start.addingTimeInterval(119)) && cache.needsLoad("k", now: start.addingTimeInterval(121)),
+                     "A good answer is asked again after 120 seconds")
+
+        ticket = cache.startLoad("k")
+        cache.invalidate()
+        precondition(cache.shown("k") == good, "The last answer stays on screen while a fresh one loads")
+        precondition(!cache.finish("k", .answer(.object(["ok": .bool(true)])), generation: ticket, now: start),
+                     "An answer loaded across a log change is dropped")
+        precondition(cache.shown("k") == good && cache.needsLoad("k", now: start), "The dropped answer is asked again")
+
+        ticket = cache.startLoad("k")
+        precondition(cache.finish("k", .failure("lsh did not run"), generation: ticket, now: start))
+        precondition(cache.shown("k")?["metadata"] == good["metadata"] && cache.shown("k")?["refresh_error"]?.string == "lsh did not run",
+                     "A failed run keeps the good answer and says it could not refresh")
+        precondition(!cache.needsLoad("k", now: start.addingTimeInterval(4)) && cache.needsLoad("k", now: start.addingTimeInterval(6)),
+                     "A failed run is tried again after 5 seconds")
+        cache.invalidate()
+        precondition(cache.shown("k")?["metadata"] == good["metadata"], "A failure is never merged over the stale answer")
+
+        let first = cache.startLoad("other")
+        precondition(cache.finish("other", .failure("no report"), generation: first, now: start))
+        precondition(cache.shown("other")?["failed"]?.bool == true && cache.shown("other")?["ok"]?.bool == false,
+                     "A failure with nothing to keep is shown as a failure, not a refusal")
+        let refused = JSON.object(["ok": .bool(false), "summary": .string("Refused: no policy")])
+        let again = cache.startLoad("other")
+        precondition(cache.finish("other", .answer(refused), generation: again, now: start) && cache.shown("other") == refused)
+        precondition(cache.needsLoad("other", now: start.addingTimeInterval(6)), "A refusal is asked again after 5 seconds")
+
+        cache.reset()
+        precondition(cache.shown("k") == nil, "A workspace switch forgets every answer")
     }
 
     /// Drives the app's workspace path: shop declarations, a part, its checks and a quote.

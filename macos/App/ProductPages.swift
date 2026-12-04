@@ -319,7 +319,7 @@ struct ProductPage: View {
     }
 }
 
-/// Shown while the hub's answer is loading, or when it refused.
+/// Shown while the hub's answer is loading, when it refused, or when lsh gave no answer.
 struct HubAnswer<Content: View>: View {
     let answer: JSON?
     @ViewBuilder var content: (JSON) -> Content
@@ -327,7 +327,18 @@ struct HubAnswer<Content: View>: View {
     var body: some View {
         if let answer {
             if answer["ok"]?.bool == true {
-                content(answer["metadata"] ?? .null)
+                VStack(alignment: .leading, spacing: Metric.gutter) {
+                    if let error = answer["refresh_error"]?.string {
+                        AlertRow(text: "Could not refresh this answer; it is the last one the hub gave.", tone: .warning, detail: error)
+                            .card(padding: 12)
+                    }
+                    content(answer["metadata"] ?? .null)
+                }
+            } else if answer["failed"]?.bool == true {
+                Panel("Could not ask the hub") {
+                    AlertRow(text: answer["summary"]?.string ?? "No answer", tone: .critical,
+                             detail: "Asked again in a few seconds")
+                }
             } else {
                 Panel("The hub refused") {
                     AlertRow(text: answer["summary"]?.string ?? "No answer", tone: .warning,
