@@ -143,15 +143,19 @@ struct DrawingViewport: View {
             GeometryReader { proxy in
                 let height = proxy.size.height
                 let column = CGSize(width: proxy.size.width * 0.58, height: height)
+                let top = drawing.lines(.top).bounds, front = drawing.lines(.front).bounds
+                // The rows follow the two views' heights, so a part that is not a thin plate is not squeezed.
+                let rows = SheetLayout.rows(height: Double(height), topHeight: top.isNull ? 0 : Double(top.height),
+                                            frontHeight: front.isNull ? 0 : Double(front.height), inset: 54)
                 // Top and front share one scale so they align, as on a drawing.
                 let shared = min(
-                    PartCanvas.fitScale(drawing.lines(.top), in: CGSize(width: column.width, height: height * 0.64), inset: 54),
-                    PartCanvas.fitScale(drawing.lines(.front), in: CGSize(width: column.width, height: height * 0.36), inset: 54)
+                    PartCanvas.fitScale(drawing.lines(.top), in: CGSize(width: column.width, height: rows.top), inset: 54),
+                    PartCanvas.fitScale(drawing.lines(.front), in: CGSize(width: column.width, height: rows.front), inset: 54)
                 )
                 HStack(spacing: 0) {
                     VStack(spacing: 0) {
-                        labelled(drawing, .top, scale: shared).frame(height: height * 0.64)
-                        labelled(drawing, .front, scale: shared).frame(height: height * 0.36)
+                        labelled(drawing, .top, scale: shared).frame(height: rows.top)
+                        labelled(drawing, .front, scale: shared).frame(height: rows.front)
                     }
                     .frame(width: column.width)
                     labelled(drawing, .iso, scale: nil).frame(width: proxy.size.width * 0.42, height: height * 0.64)
@@ -202,8 +206,9 @@ struct DrawingViewport: View {
                 Spacer()
                 if spec.viewport == .cad { ViewCube().padding(.trailing, 6) }
                 HStack(spacing: 4) {
-                    IconButton(systemImage: "minus.magnifyingglass", label: "Zoom out") { zoom = max(0.4, zoom / 1.25) }
-                    IconButton(systemImage: "plus.magnifyingglass", label: "Zoom in") { zoom = min(8, zoom * 1.25) }
+                    // The buttons and a pinch share one base, so the next pinch starts where the buttons left off.
+                    IconButton(systemImage: "minus.magnifyingglass", label: "Zoom out") { zoom = max(0.4, zoom / 1.25); pinchStart = zoom }
+                    IconButton(systemImage: "plus.magnifyingglass", label: "Zoom in") { zoom = min(8, zoom * 1.25); pinchStart = zoom }
                     IconButton(systemImage: "arrow.up.left.and.down.right.and.arrow.up.right.and.down.left",
                                label: "Fit to view") { resetView() }
                 }

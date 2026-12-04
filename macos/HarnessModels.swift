@@ -745,6 +745,21 @@ struct DimensionDraft: Sendable, Equatable {
     }
 }
 
+// MARK: - Drawing sheet layout
+
+/// How the drawing sheet splits its left column between the top view and the front view.
+enum SheetLayout {
+    /// Row heights that let the top and front views share one scale, as large as the height allows:
+    /// each row keeps `inset` above and below its drawing, and the rest of the height is shared in
+    /// proportion to the two views' heights. Falls back to 64% and 36% when a view has no extent.
+    static func rows(height: Double, topHeight: Double, frontHeight: Double, inset: Double) -> (top: Double, front: Double) {
+        let drawn = height - 4 * inset
+        let total = topHeight + frontHeight
+        guard drawn > 0, total > 0, topHeight >= 0, frontHeight >= 0 else { return (height * 0.64, height * 0.36) }
+        return (2 * inset + drawn * topHeight / total, 2 * inset + drawn * frontHeight / total)
+    }
+}
+
 // MARK: - Shop declarations
 
 struct MachineProfile: Identifiable, Sendable, Equatable, Codable {

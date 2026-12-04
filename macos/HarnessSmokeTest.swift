@@ -272,6 +272,14 @@ struct HarnessSmokeTest {
                      && !verified.isCurrent(seq: 57) && verified.status(seq: 57) == "verified at 50"
                      && !VerifyResult(ok: false, summary: "", eventCount: 0).isCurrent(seq: 0),
                      "Verified is shown only while it covers every event in the log")
+        // The sheet view at Studio's default size: 400 pt high, 54 pt inset. A cube's views are 340 by 340 in the render.
+        let cube = SheetLayout.rows(height: 400, topHeight: 340, frontHeight: 340, inset: 54)
+        precondition(cube.top == 200 && cube.front == 200, "A cube's top and front rows are the same height: \(cube)")
+        let cubeScale = min((cube.top - 108) / 340, (cube.front - 108) / 340)
+        precondition(abs(cubeScale * 340 - 92) < 0.5, "A cube is drawn about 92 pt square, not 36: \(cubeScale * 340)")
+        let plate = SheetLayout.rows(height: 400, topHeight: 204, frontHeight: 34, inset: 54)
+        precondition(abs(plate.top + plate.front - 400) < 1e-9 && abs((plate.top - 108) / 204 - (plate.front - 108) / 34) < 1e-9,
+                     "The rows share the height so both views get one scale: \(plate)")
     }
 
     /// The machine and price book editors: an edit round trip changes nothing, and what the hub would refuse is refused here.
