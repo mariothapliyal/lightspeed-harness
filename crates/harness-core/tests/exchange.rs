@@ -737,3 +737,43 @@ fn an_import_reports_the_class_it_fills_in_and_reuses_only_accepted_rows() {
         result.findings
     );
 }
+
+#[test]
+fn a_bom_toml_export_writes_no_price_it_cannot_read_as_hundredths() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let me = ctx("lightspeed", "mario");
+    create(&hub, &me, "blower");
+    let revision = revision_of(&ok(import(&hub, &me, "blower", Format::BomToml, BOM_TOML)));
+    ok(product(
+        &hub,
+        &me,
+        ProductCommand::Sourcing(SourcingCommand::DeclarePolicy {
+            content: serde_json::from_value(json!({ "offer_validity_days": 30, "gst_basis_points": 1500, "approvers": ["priya"] })).unwrap(),
+        }),
+    ));
+    for (supplier, minor_units, currency) in [("yen-co", 1500, "JPY"), ("kiwi-co", 999, "NZD")] {
+        let offer = ok(product(
+            &hub,
+            &me,
+            ProductCommand::Sourcing(SourcingCommand::RecordOffer {
+                spec: serde_json::from_value(json!({
+                    "item": { "catalogue": "608-2rs-bearing" }, "supplier": supplier,
+                    "url": format!("https://example.com/{supplier}"),
+                    "price": { "minor_units": minor_units, "currency": currency, "gst": "included" },
+                    "pack": { "value": 1, "unit": "each" },
+                    "attributes": { "bore": { "value": 8, "unit": "mm" }, "od": { "value": 22, "unit": "mm" }, "seal": { "text": "2RS" } }
+                }))
+                .unwrap(),
+                capture: supplier.as_bytes().to_vec(),
+                capture_media_type: "text/html".into(),
+            }),
+        ));
+        assert_eq!(offer.metadata["standing"], "match");
+    }
+    let toml = text_of(export(&hub, &me, &revision, Format::BomToml, None));
+    assert!(toml.contains("https://example.com/yen-co"), "{toml}");
+    assert!(toml.contains("price = 9.99\ncurrency = \"NZD\""), "{toml}");
+    assert!(!toml.contains("JPY"), "{toml}");
+    assert_eq!(toml.matches("price = ").count(), 1, "{toml}");
+}
