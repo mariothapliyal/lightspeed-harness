@@ -346,13 +346,16 @@ impl Hub {
             result(
                 "interference",
                 Outcome::Failed,
-                format!("Not valid solids: {}.", list(&invalid)),
+                format!(
+                    "Not valid solids: {}.",
+                    super::bounded_list(&invalid, ", ", "line(s)")
+                ),
             )
         } else if !clashes.is_empty() {
             result(
                 "interference",
                 Outcome::Failed,
-                format!("{}.", clashes.join("; ")),
+                format!("{}.", super::bounded_list(&clashes, "; ", "pair(s)")),
             )
         } else if !unchecked.is_empty() {
             result(

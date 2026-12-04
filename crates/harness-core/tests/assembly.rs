@@ -1303,3 +1303,32 @@ fn imported_geometry_is_exact_whatever_media_type_its_bytes_were_first_stored_un
     ));
     assert!(passed(&checked, "completeness"), "{checked:#?}");
 }
+
+#[test]
+fn a_long_clash_list_is_cut_and_says_how_many_more_pairs_there_were() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path(), Some(StandIn { broken: false }));
+    let f = fixture(&hub);
+    // A hundred covers in one place: 4950 pairs share volume.
+    let placements: Vec<Value> = (0..100).map(|_| json!({ "at": [0, 0, 0] })).collect();
+    let revision = digest(
+        &ok(product(
+            &hub,
+            ProductCommand::Revise {
+                change: None,
+                product: ProductId::parse("box").unwrap(),
+                parent: None,
+                lines: serde_json::from_value(json!([
+                    { "designator": "A2", "item": { "part_revision": f.cover }, "quantity": { "value": 100, "unit": "each" }, "route": "make", "placements": placements }
+                ]))
+                .unwrap(),
+            },
+        )),
+        "product_revision",
+    );
+    let checked = ok(assembly(&hub, AssemblyCommand::Check { revision }));
+    let (state_of, finding) = outcome(&checked, "interference");
+    assert_eq!(state_of, "failed");
+    assert!(finding.len() < 1200, "{} bytes", finding.len());
+    assert!(finding.contains(" more pair(s)"), "{finding}");
+}

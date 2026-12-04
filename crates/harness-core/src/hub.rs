@@ -344,7 +344,25 @@ impl Command {
 mod tests {
     use std::collections::BTreeSet;
 
-    use super::Command;
+    use super::{bounded_list, Command, MAX_FINDING_BYTES};
+
+    #[test]
+    fn a_bounded_list_is_cut_on_a_character_boundary_and_counts_the_rest() {
+        let short = vec!["A1".to_owned(), "A2".to_owned()];
+        assert_eq!(bounded_list(&short, ", ", "line(s)"), "A1, A2");
+        let many: Vec<String> = (0..1000).map(|n| format!("A{n:04}")).collect();
+        let text = bounded_list(&many, ", ", "line(s)");
+        assert!(text.len() < MAX_FINDING_BYTES + 32, "{}", text.len());
+        assert!(text.starts_with("A0000, A0001"));
+        assert!(text.ends_with(" more line(s)"), "{text}");
+        // One item longer than the limit, of two-byte characters, cut at an odd byte.
+        let wide = vec![
+            format!("x{}", "é".repeat(MAX_FINDING_BYTES)),
+            "A1".to_owned(),
+        ];
+        let text = bounded_list(&wide, "; ", "pair(s)");
+        assert!(text.ends_with("…; and 1 more pair(s)"), "{text}");
+    }
 
     #[test]
     fn every_implemented_command_kind_is_known_and_unique() {
