@@ -229,16 +229,21 @@ struct ImportSheet: View {
         let latest = existing.flatMap { store.state.latestRevision(of: $0) }
         if !materialEdited { material = latest?.material ?? "" }
         if !quantityEdited { quantity = latest?.quantity.map(String.init) ?? "" }
+        nameFromFile()
     }
 
     private func select(_ url: URL) {
         file = url
         stlUnit = nil
-        if existing == nil && !nameEdited {
-            let base = url.deletingPathExtension().lastPathComponent
-                .replacingOccurrences(of: "_", with: " ").replacingOccurrences(of: "-", with: " ")
-            name = base.prefix(1).uppercased() + base.dropFirst()
-        }
+        nameFromFile()
+    }
+
+    /// A new part is named after its file until the person types a name.
+    private func nameFromFile() {
+        guard existing == nil, !nameEdited, let file else { return }
+        let base = file.deletingPathExtension().lastPathComponent
+            .replacingOccurrences(of: "_", with: " ").replacingOccurrences(of: "-", with: " ")
+        name = base.prefix(1).uppercased() + base.dropFirst()
     }
 
     private func choose() {
