@@ -359,6 +359,19 @@ impl Hub {
             )
         });
 
+        // The hole pairs each screw line must fill, across every interface
+        // that names it and whose two lines are in this revision.
+        let mut screws_needed: BTreeMap<&Designator, (u64, Vec<&str>)> = BTreeMap::new();
+        for interface in state.products.assembly.interfaces_of(&content.product) {
+            if let Some(fastener) = &interface.fastener {
+                if line_by(&interface.a).is_some() && line_by(&interface.b).is_some() {
+                    let entry = screws_needed.entry(&fastener.screw).or_default();
+                    entry.0 = entry.0.saturating_add(u64::from(interface.holes));
+                    entry.1.push(&interface.name);
+                }
+            }
+        }
+
         // Interfaces, and the screwed joint on each.
         for interface in state.products.assembly.interfaces_of(&content.product) {
             let name = format!("interface:{}", interface.name);
@@ -406,9 +419,10 @@ impl Hub {
                     interface.holes
                 ),
             ));
-            if interface.fastener.is_some() {
+            if let Some(fastener) = &interface.fastener {
+                let needed = screws_needed.get(&fastener.screw);
                 checks.push(Self::check_fastener(
-                    state, interface, lines, matched, &pairs,
+                    state, interface, lines, matched, &pairs, needed,
                 ));
             }
         }
@@ -555,6 +569,7 @@ impl Hub {
         lines: &[Line],
         matched: bool,
         pairs: &[(&Hole, &Hole)],
+        needed: Option<&(u64, Vec<&str>)>,
     ) -> CheckResult {
         let name = format!("fastener:{}", interface.name);
         let Some(fastener) = &interface.fastener else {
@@ -603,14 +618,27 @@ impl Hub {
             .then(|| line.quantity.value.whole())
             .flatten()
             .unwrap_or(0);
-        if count < pairs.len() as u64 {
+        let (total, sharing) = match needed {
+            Some((total, names)) => (*total, names.as_slice()),
+            None => (pairs.len() as u64, &[][..]),
+        };
+        let total = total.max(pairs.len() as u64);
+        if count < total {
+            let across = if sharing.len() > 1 {
+                let names: Vec<String> = sharing.iter().map(|name| (*name).to_owned()).collect();
+                format!(
+                    " across interfaces {}",
+                    super::bounded_list(&names, ", ", "interface(s)")
+                )
+            } else {
+                String::new()
+            };
             return result(
                 name,
                 Outcome::Failed,
                 format!(
-                    "Line {} has {count} screw(s) for {} hole pair(s).",
-                    fastener.screw,
-                    pairs.len()
+                    "Line {} has {count} screw(s) for {total} hole pair(s){across}.",
+                    fastener.screw
                 ),
             );
         }

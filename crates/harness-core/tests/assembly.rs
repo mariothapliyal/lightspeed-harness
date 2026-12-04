@@ -1220,3 +1220,58 @@ fn a_re_import_keeps_designators_and_names_the_lines_it_did_not_carry_over() {
         "{again:#?}"
     );
 }
+
+#[test]
+fn two_interfaces_on_one_screw_line_need_screws_for_both() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path(), Some(StandIn { broken: false }));
+    let f = fixture(&hub);
+    ok(assembly(
+        &hub,
+        AssemblyCommand::DefineInterface {
+            content: serde_json::from_value(json!({
+                "product": "box", "name": "again", "a": "A2", "b": "A1", "holes": 4,
+                "fastener": { "screw": "F1", "min_engagement_mm": 5 }
+            }))
+            .unwrap(),
+        },
+    ));
+    let (_, checked) = check(&hub, &f.base, &f.cover, json!([0, 0, 11]), "m5x16");
+    for name in ["fastener:cover-to-base", "fastener:again"] {
+        let (state_of, finding) = outcome(&checked, name);
+        assert_eq!(state_of, "failed", "{name}: {finding}");
+        assert!(
+            finding.contains("4 screw(s) for 8 hole pair(s)"),
+            "{finding}"
+        );
+    }
+}
+
+#[test]
+fn a_mass_too_large_to_hold_is_not_known_and_planning_does_not_panic() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path(), Some(StandIn { broken: false }));
+    let f = fixture(&hub);
+    let huge = part(&hub, "huge", block([1e200, 1.0, 1.0], &[]), None);
+    let revision = digest(
+        &ok(product(
+            &hub,
+            ProductCommand::Revise {
+                change: None,
+                product: ProductId::parse("box").unwrap(),
+                parent: None,
+                lines: serde_json::from_value(json!([
+                    { "designator": "A1", "item": { "part_revision": huge }, "quantity": { "value": 2, "unit": "each" }, "route": "make", "placements": [{ "at": [0, 0, 0] }, { "at": [0, 0, 10] }] },
+                    { "designator": "A2", "item": { "part_revision": f.cover }, "quantity": { "value": 1, "unit": "each" }, "route": "make", "placements": [{ "at": [0, 0, 20] }] }
+                ]))
+                .unwrap(),
+            },
+        )),
+        "product_revision",
+    );
+    let checked = ok(assembly(&hub, AssemblyCommand::Check { revision }));
+    let (state_of, finding) = outcome(&checked, "mass");
+    assert_eq!(state_of, "uncertain");
+    assert!(finding.contains("too large"), "{finding}");
+    assert_eq!(checked.metadata["mass_g"], Value::Null);
+}
