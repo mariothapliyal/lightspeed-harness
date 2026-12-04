@@ -45,7 +45,6 @@ struct Drawing: Sendable, Equatable {
     private(set) var views: [Lines] = Array(repeating: Lines(), count: 4)
 
     var isEmpty: Bool { views.allSatisfy { $0.polylines.isEmpty } }
-    var segmentCount: Int { views[View.iso.rawValue].polylines.count }
 
     init(svg data: Data) {
         let text = String(decoding: data, as: UTF8.self)

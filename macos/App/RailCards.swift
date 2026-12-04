@@ -2,7 +2,6 @@ import SwiftUI
 
 /// The latest quote on this revision, ex GST first, with the hub's status.
 struct QuoteSummaryCard: View {
-    let part: PartRecord
     let revision: RevisionRecord
     @EnvironmentObject private var store: WorkspaceStore
 

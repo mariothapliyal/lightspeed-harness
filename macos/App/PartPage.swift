@@ -420,7 +420,7 @@ private struct PartRail: View {
     var body: some View {
         VStack(spacing: Metric.gutter) {
             summary
-            QuoteSummaryCard(part: part, revision: revision)
+            QuoteSummaryCard(revision: revision)
             MachineFitCard(revision: revision, inspection: inspection)
             alerts
             evidenceTrail

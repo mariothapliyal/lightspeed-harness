@@ -298,7 +298,6 @@ enum Typeface {
     static var headline: Font { ui(13, .semibold) }
     static var body: Font { ui(13) }
     static var caption: Font { ui(11.5) }
-    static var number: Font { ui(30, .medium) }
 }
 
 enum Metric {

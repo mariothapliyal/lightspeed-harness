@@ -74,10 +74,6 @@ extension View {
     func card(padding: CGFloat = Metric.gutter, fill: Color = Palette.card) -> some View {
         modifier(CardBackground(padding: padding, fill: fill))
     }
-
-    func hairlineBorder(radius: CGFloat = Metric.smallRadius) -> some View {
-        overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(Palette.hairline))
-    }
 }
 
 /// A titled card with an optional control on the right of its header.
@@ -198,7 +194,6 @@ struct Meter: View {
     let label: String
     let fraction: Double
     let value: String
-    @Environment(\.accent) private var accent
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {

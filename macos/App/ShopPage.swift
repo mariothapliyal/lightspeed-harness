@@ -56,7 +56,6 @@ private struct MachineCard: View {
     let profile: MachineProfile
     let rate: Int?
     let edit: () -> Void
-    @Environment(\.accent) private var accent
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
