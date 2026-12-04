@@ -329,11 +329,7 @@ impl ProcessWorker {
         let version = if config.pin.is_empty() {
             config.version
         } else {
-            format!(
-                "{}+{}",
-                config.version,
-                pinned.as_str().get(..12).unwrap_or_default()
-            )
+            format!("{}+{}", config.version, pinned.short())
         };
         Ok(Self {
             what,
