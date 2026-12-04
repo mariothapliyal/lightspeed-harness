@@ -105,6 +105,7 @@ final class WorkspaceStore: ObservableObject {
 
     /// What was typed or chosen on a part's screens, kept across a theme change (which rebuilds
     /// the window) and while moving between pages. Cleared for another workspace.
+    /// The step last open on each revision.
     var keptSteps: [String: PartStep] = [:]
     var keptDimensions: [String: KeptDimension] = [:]
     var keptAnswers: [String: String] = [:]
@@ -371,15 +372,16 @@ final class WorkspaceStore: ObservableObject {
             let value = try await Task.detached { try work(runner) }.value
             if let success { banner = Banner(kind: .success, title: success) }
             await refresh()
-            // Any change can void or replace a quote: the hub is asked again.
-            if changesState { await refreshQuoteStatuses() }
+            // Any change can void or replace a quote: the hub is asked again, after the command
+            // returns, so the command's own wait does not include one status read per quote.
+            if changesState { Task { await self.refreshQuoteStatuses() } }
             return value
         } catch {
             let hint = (error as? HarnessError)?.recoveryHint
             banner = Banner(kind: .failure, title: error.localizedDescription, detail: hint)
             await refresh()
             // A command can fail after part of it was recorded, such as an import whose inspection failed.
-            if changesState { await refreshQuoteStatuses() }
+            if changesState { Task { await self.refreshQuoteStatuses() } }
             return nil
         }
     }

@@ -88,10 +88,10 @@ struct PartPage: View {
             .frame(maxWidth: .infinity)
         }
         .animation(.easeOut(duration: 0.16), value: step)
-        // The step left last time comes back (after a theme change too); a part opened fresh
-        // starts at the first step that has not passed.
-        .onAppear { step = store.keptSteps[partID] ?? suggestedStep(part: part, revision: revision) }
-        .onChange(of: step) { store.keptSteps[partID] = $0 }
+        // The step left last time on this revision comes back (after a theme change too); a
+        // revision opened fresh starts at the first step that has not passed.
+        .onAppear { step = store.keptSteps[revision.id] ?? suggestedStep(part: part, revision: revision) }
+        .onChange(of: step) { store.keptSteps[revision.id] = $0 }
     }
 
     @ViewBuilder
