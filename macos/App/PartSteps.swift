@@ -211,13 +211,18 @@ private struct RequirementRow: View {
                     }
                     if let feature = requirement.feature { MonoLabel(feature) }
                 }
-                if let detail = outcome?["detail"]?.string {
+                if verdictApplies, let detail = outcome?["detail"]?.string {
                     Text(detail).font(Typeface.mono(10.5)).foregroundStyle(Palette.tertiary).lineLimit(1)
                 }
             }
             Spacer(minLength: 8)
-            if let status = outcome?["status"]?.string {
-                StatusPill(text: status.uppercased(), tone: status == "met" ? .positive : .warning)
+            if outcome != nil {
+                switch Characteristic.status(of: requirement, outcome: outcome) {
+                case .met: StatusPill(text: "MET", tone: .positive)
+                case .notMet: StatusPill(text: "NOT MET", tone: .warning)
+                case .notChecked: StatusPill(text: "NOT CHECKED", tone: .warning)
+                case .unconfirmed, .reference: EmptyView()
+                }
             }
             if requirement.isConfirmed {
                 MonoLabel("Confirmed · \(requirement.confirmedBy ?? "")", color: Palette.positive)
@@ -243,6 +248,9 @@ private struct RequirementRow: View {
         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Palette.hairline))
         .onAppear { feature = requirement.feature ?? "" }
     }
+
+    /// An outcome recorded before the requirement was confirmed says nothing about it (same rule as the Inspect table).
+    private var verdictApplies: Bool { requirement.isConfirmed && outcome?["confirmed"]?.bool == true }
 
     private var needsFeature: Bool { requirement.kind == "dimension" && requirement.feature == nil }
 

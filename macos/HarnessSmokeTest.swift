@@ -217,6 +217,13 @@ struct HarnessSmokeTest {
         precondition(unchecked.first?.status == .notChecked, "The hub's \"unchecked\" is not \"not met\"")
         let none = Characteristic.rows(inspection: inspection, requirements: [inches], outcomes: [])
         precondition(none.first?.status == .notChecked, "A confirmed requirement with no check yet is not checked")
+        // The Requirements step row asks with the one outcome it holds: the same rule as the table.
+        precondition(Characteristic.status(of: microns, outcome: outcomes[1]) == .notChecked,
+                     "A row never shows a verdict recorded before its requirement was confirmed")
+        precondition(Characteristic.status(of: inches, outcome: outcomes[0]) == .met
+                     && Characteristic.status(of: inches, outcome: nil) == .notChecked
+                     && Characteristic.status(of: unconfirmed, outcome: outcomes[0]) == .unconfirmed,
+                     "The row rule gives met, not checked and unconfirmed as the table does")
         let odd = requirement("d-odd", nominal: length(20, "furlong"), upper: length(1, "furlong"), lower: length(0, "furlong"),
                               confirmedBy: "mario")
         precondition(Characteristic.rows(inspection: inspection, requirements: [odd], outcomes: []).first?.bandPosition == nil,

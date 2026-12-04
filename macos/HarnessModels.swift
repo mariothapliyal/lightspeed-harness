@@ -672,9 +672,13 @@ struct Characteristic: Identifiable, Sendable {
     /// The hub's verdict on a requirement, from the latest check. An outcome recorded while
     /// the requirement was still unconfirmed says nothing about it as confirmed.
     static func status(of requirement: RequirementRecord, outcomes: [JSON]) -> Status {
+        status(of: requirement, outcome: outcomes.first(where: { $0["requirement"]?.string == requirement.id }))
+    }
+
+    /// The same rule for the one outcome the hub holds for this requirement, if any.
+    static func status(of requirement: RequirementRecord, outcome: JSON?) -> Status {
         guard requirement.isConfirmed else { return .unconfirmed }
-        guard let outcome = outcomes.first(where: { $0["requirement"]?.string == requirement.id }),
-              outcome["confirmed"]?.bool == true else { return .notChecked }
+        guard let outcome, outcome["confirmed"]?.bool == true else { return .notChecked }
         switch outcome["status"]?.string {
         case "met": return .met
         case "not_met": return .notMet
