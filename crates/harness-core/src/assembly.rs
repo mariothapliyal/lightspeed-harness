@@ -163,6 +163,19 @@ impl Placement {
                 }
             }
         }
+        // The third row is the cross product of the first two, not its opposite.
+        let (x, y) = (row(0), row(1));
+        let cross = [
+            x[1] * y[2] - x[2] * y[1],
+            x[2] * y[0] - x[0] * y[2],
+            x[0] * y[1] - x[1] * y[0],
+        ];
+        if dot(cross, row(2)) <= 0.0 {
+            return Err(Error::invalid(
+                "placement",
+                "its rotation is a mirror image, not a rotation: model the mirrored part as its own part",
+            ));
+        }
         Ok(())
     }
 }
@@ -683,6 +696,18 @@ mod tests {
         ])
         .unwrap();
         assert!(skewed.validate().is_err());
+        // A mirror keeps lengths but is not a rotation.
+        let mirrored = Placement::from_matrix(&[
+            [-1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ])
+        .unwrap();
+        assert!(mirrored
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("mirror"));
     }
 
     #[test]
