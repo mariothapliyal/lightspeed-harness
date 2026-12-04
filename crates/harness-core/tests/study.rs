@@ -11,11 +11,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use harness_core::build::BuildCommand;
+use harness_core::event::{EventKind, FsEventLog};
 use harness_core::hub::Clock;
-use harness_core::product::ProductCommand;
+use harness_core::product::{ProductCommand, ProductEvent};
 use harness_core::sourcing::SourcingCommand;
-use harness_core::study::{Spend, StudyCommand, StudyContent};
-use harness_core::verification::VerificationCommand;
+use harness_core::state::TenantState;
+use harness_core::study::{Evaluation, Spend, StudyCommand, StudyContent, StudyEvent};
+use harness_core::verification::{Outcome, VerificationCommand, VerificationEvent};
 use harness_core::{
     ActorId, BuildId, CatalogueId, Command, Context, Digest, Hub, ProductId, Role, StudyId,
     TenantId, ToolResult,
@@ -822,4 +824,109 @@ fn the_packet_says_when_a_finalists_build_was_started_but_not_finished() {
         )),
         "{packet}"
     );
+}
+
+#[test]
+fn a_forged_candidate_is_refused_on_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START));
+    let hub = open(dir.path(), &clock);
+    let requirement = fixture(&hub);
+    ok(open_study(&hub, "forged", content(&[&requirement], 10)));
+    let first = revise(&hub, None, design(1).lines);
+    let second = revise(&hub, Some(first.clone()), design(3).lines);
+    assert_eq!(
+        ok(add(&hub, "forged", &first, Spend::default())).metadata["ranked"],
+        true
+    );
+    let state = hub.state(&actor("mario").tenant).unwrap();
+    let honest_evaluation = state.products.studies.studies[&id("forged")].candidates[0]
+        .evaluation
+        .clone();
+    let mut honest_result = state
+        .products
+        .verification
+        .results
+        .last()
+        .unwrap()
+        .content
+        .clone();
+    honest_result.product_revision = second.clone();
+
+    let tenant = actor("mario").tenant;
+    let log = FsEventLog::new(dir.path());
+    let honest = log.read(&tenant).unwrap();
+    let replay = |at_ms: u64, with_result: bool, evaluation: Evaluation| {
+        let mut events = honest.clone();
+        let mut kinds = Vec::new();
+        if with_result {
+            kinds.push(EventKind::Product {
+                record: ProductEvent::Verification {
+                    record: VerificationEvent::ResultRecorded {
+                        content: honest_result.clone(),
+                    },
+                },
+            });
+        }
+        kinds.push(EventKind::Product {
+            record: ProductEvent::Study {
+                record: StudyEvent::CandidateAdded {
+                    study: id("forged"),
+                    revision: second.clone(),
+                    evaluation,
+                    spend: Spend::default(),
+                    note: None,
+                },
+            },
+        });
+        events.append(
+            &mut log
+                .append_all(
+                    &tenant,
+                    &ActorId::parse("agent-1").unwrap(),
+                    at_ms,
+                    None,
+                    kinds,
+                )
+                .unwrap(),
+        );
+        TenantState::replay(&events).map(|_| ())
+    };
+    let refused_with = |result: Result<(), harness_core::Error>, needle: &str| {
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.contains(needle),
+            "{error} does not mention {needle:?}"
+        );
+    };
+
+    // The same evaluation and its result, inside the study's time: replays.
+    replay(START, true, honest_evaluation.clone()).unwrap();
+    // After the study's time.
+    refused_with(
+        replay(START + 61 * 60_000, true, honest_evaluation.clone()),
+        "minute(s) of study",
+    );
+    // No hub result behind the gate.
+    refused_with(replay(START, false, honest_evaluation.clone()), "result");
+    // A gate that does not cover the fixed requirements.
+    let mut bad = honest_evaluation.clone();
+    bad.gates.clear();
+    refused_with(replay(START, true, bad), "fixed requirement");
+    // A measure the study does not rank by.
+    let mut bad = honest_evaluation.clone();
+    bad.measures[0].name = "made_up".into();
+    refused_with(replay(START, true, bad), "measures");
+    // Ranked with a failed gate.
+    let mut bad = honest_evaluation.clone();
+    bad.gates[0].outcome = Outcome::Failed;
+    refused_with(replay(START, true, bad), "ranked");
+    // Ranked with a measure that is not known.
+    let mut bad = honest_evaluation.clone();
+    bad.measures[0].value = None;
+    refused_with(replay(START, true, bad), "ranked");
+    // Not ranked with no reason.
+    let mut bad = honest_evaluation;
+    bad.ranked = false;
+    refused_with(replay(START, true, bad), "ranked");
 }

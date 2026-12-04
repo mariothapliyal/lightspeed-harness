@@ -445,12 +445,7 @@ impl StudyState {
                         format!("{revision} is already a candidate of study {study}"),
                     ));
                 }
-                if evaluation.measures.len() != found.content.measures.len() {
-                    return Err(Error::invalid(
-                        "candidate",
-                        "its evaluation does not cover the study's measures",
-                    ));
-                }
+                Self::check_evaluation(&found.content, revision, evaluation, products)?;
                 Self::within_budget(study, found, spend)
             }
             StudyEvent::Concluded {
@@ -499,6 +494,94 @@ impl StudyState {
                 Ok(())
             }
         }
+    }
+
+    /// Checks the shape of an evaluation the hub would write: one gate per
+    /// fixed requirement in order, each the latest hub result for it on this
+    /// revision (recorded just before, by the same command); the study's
+    /// measures in order; and ranked exactly when nothing is wrong. Measure
+    /// values themselves cannot be computed again on replay.
+    fn check_evaluation(
+        content: &StudyContent,
+        revision: &Digest,
+        evaluation: &Evaluation,
+        products: &ProductState,
+    ) -> Result<()> {
+        let refuse = |why: &str| Err(Error::invalid("candidate", why.to_owned()));
+        let covers = evaluation.gates.len() == content.fixed.len()
+            && evaluation
+                .gates
+                .iter()
+                .zip(&content.fixed)
+                .all(|(gate, fixed)| &gate.requirement == fixed);
+        if !covers {
+            return refuse("its gates are not the study's fixed requirements in order");
+        }
+        let names = evaluation.measures.len() == content.measures.len()
+            && evaluation
+                .measures
+                .iter()
+                .zip(&content.measures)
+                .all(|(measure, spec)| measure.name == spec.kind.name());
+        if !names {
+            return refuse("its evaluation does not cover the study's measures in order");
+        }
+        let sound = evaluation
+            .gates
+            .iter()
+            .all(|gate| gate.outcome == Outcome::Passed)
+            && evaluation
+                .measures
+                .iter()
+                .all(|measure| measure.value.is_some());
+        if evaluation.ranked != evaluation.reasons.is_empty() || (evaluation.ranked && !sound) {
+            return refuse(
+                "it is ranked only when every gate passed, every measure is known and no reason is given against it",
+            );
+        }
+        for gate in &evaluation.gates {
+            let latest = products.verification.results.iter().rev().find(|result| {
+                result.content.requirement == gate.requirement
+                    && &result.content.product_revision == revision
+            });
+            let recorded = latest.is_some_and(|result| {
+                result.content.by_hub
+                    && result.content.outcome == gate.outcome
+                    && result.content.finding == gate.finding
+            });
+            if !recorded {
+                return refuse(&format!(
+                    "its gate for fixed requirement {} is not the hub result recorded for it on this revision",
+                    gate.requirement
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks a study event against the time it is recorded, before it is
+    /// written and on replay: a candidate after the study's time is refused.
+    pub(crate) fn check_at(&self, record: &StudyEvent, at_ms: u64) -> Result<()> {
+        if let StudyEvent::CandidateAdded { study, .. } = record {
+            let found = self.study(study)?;
+            Self::within_time(study, found, at_ms)?;
+        }
+        Ok(())
+    }
+
+    /// Refuses a candidate after the study's wall time.
+    fn within_time(study: &StudyId, found: &StudyRecord, now_ms: u64) -> Result<()> {
+        let wall = u64::from(found.content.budget.wall_minutes) * MINUTE_MS;
+        if now_ms >= found.opened.at_ms.saturating_add(wall) {
+            return Err(Error::invalid(
+                "study budget",
+                format!(
+                    "the {} minute(s) of study {study} are spent; conclude it",
+                    found.content.budget.wall_minutes
+                ),
+            ));
+        }
+        Ok(())
     }
 
     /// Refuses a candidate the budget has no room for.
@@ -793,16 +876,7 @@ impl ProductState {
             } => {
                 let found = self.studies.open(&study)?;
                 StudyState::within_budget(&study, found, &spend)?;
-                let wall = u64::from(found.content.budget.wall_minutes) * MINUTE_MS;
-                if env.now_ms >= found.opened.at_ms.saturating_add(wall) {
-                    return Err(Error::invalid(
-                        "study budget",
-                        format!(
-                            "the {} minute(s) of study {study} are spent; conclude it",
-                            found.content.budget.wall_minutes
-                        ),
-                    ));
-                }
+                StudyState::within_time(&study, found, env.now_ms)?;
                 let (evaluation, results) =
                     self.evaluate(&found.content, &revision, tenant, env)?;
                 let mut result = ToolResult::success(format!(

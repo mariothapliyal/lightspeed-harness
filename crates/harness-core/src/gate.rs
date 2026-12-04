@@ -30,6 +30,10 @@ use crate::verification::{Check, Method, Outcome, RequirementRecord, Signed, Tru
 /// Most findings one change may name as closed.
 pub const MAX_CLOSES: usize = 64;
 
+/// The longest time between deciding a gate (its basis's `as_of_ms`) and
+/// recording the pass: planning reads the clock before the commit does.
+pub const MAX_DECISION_LAG_MS: u64 = 10 * 60_000;
+
 /// How far a product revision has been proven.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1236,6 +1240,33 @@ impl ProductState {
             },
         );
         Ok(events)
+    }
+
+    /// Checks a product event against the time it is recorded, before it is
+    /// written (the commit's trial uses the same time it writes) and on
+    /// replay: a study candidate after the study's time, and a gate pass
+    /// whose basis was decided at another time, are refused.
+    pub(crate) fn check_at(&self, record: &ProductEvent, at_ms: u64) -> Result<()> {
+        match record {
+            ProductEvent::Study { record } => self.studies.check_at(record, at_ms),
+            ProductEvent::Gate {
+                record: GateEvent::Passed { basis, .. },
+            } => {
+                let lag = at_ms.checked_sub(basis.as_of_ms);
+                if lag.is_none_or(|lag| lag > MAX_DECISION_LAG_MS) {
+                    return Err(Error::invalid(
+                        "gate",
+                        format!(
+                            "the basis was decided at {} but the pass is recorded at {at_ms}; a pass is recorded within {} s after its gate is decided",
+                            basis.as_of_ms,
+                            MAX_DECISION_LAG_MS / 1000
+                        ),
+                    ));
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Checks that `record` is allowed, before it is written and on replay.

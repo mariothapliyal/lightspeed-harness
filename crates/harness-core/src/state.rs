@@ -517,6 +517,10 @@ impl TenantState {
             self.products.check_actor(record, actor, self)?;
         }
         self.check(kind)?;
+        if let EventKind::Product { record } = kind {
+            // Checks that need the event's own time (study wall time, gate pass time).
+            self.products.check_at(record, at_ms)?;
+        }
         if let EventKind::Ledger {
             record: LedgerEvent::ArtifactReferenced { .. },
         } = kind
