@@ -460,7 +460,8 @@ private struct QuestionsPanel: View {
                                         Task { await store.answer(question, with: text) }
                                     }
                                     .buttonStyle(GhostButtonStyle(compact: true))
-                                    .disabled((answers[question.id] ?? "").trimmingCharacters(in: .whitespaces).isEmpty)
+                                    .disabled((answers[question.id] ?? "").trimmingCharacters(in: .whitespaces).isEmpty
+                                              || store.isBusy("answer:\(question.id)"))
                                 }
                             }
                         }

@@ -119,6 +119,18 @@ struct RibbonBar: View {
         return store.revision(for: part)
     }
 
+    /// Manufacturability needs a feature-bearing STEP model, as on the step page.
+    private var hasStepModel: Bool {
+        guard let geometry = revision?.artifacts["geometry"] else { return false }
+        return store.state.artifacts[geometry]?.mediaType == "model/step"
+    }
+
+    /// Whether a tool can run now: a revision is open and the same command is not already running.
+    private func ready(_ key: (RevisionRecord) -> String) -> Bool {
+        guard let revision else { return false }
+        return !store.isBusy(key(revision))
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 2) {
@@ -149,26 +161,26 @@ struct RibbonBar: View {
                     }
                 }
                 group("Measure") {
-                    tool("Inspect", "viewfinder", enabled: revision != nil) {
+                    tool("Inspect", "viewfinder", enabled: ready { "inspect:\($0.id)" }) {
                         if let revision { Task { await store.inspect(revision.id) } }
                     }
                 }
                 group("Make") {
-                    tool("Run DFM", "gearshape.2", enabled: revision != nil && !store.profiles.isEmpty) {
+                    tool("Run DFM", "gearshape.2", enabled: ready { "dfm:\($0.id)" } && hasStepModel && !store.profiles.isEmpty) {
                         if let revision { Task { await store.checkDFM(revision.id) } }
                     }
-                    tool("Options", "list.bullet.indent", enabled: revision != nil) {
+                    tool("Options", "list.bullet.indent", enabled: ready { "options:\($0.id)" }) {
                         if let revision { Task { await store.proposeOptions(revision.id) } }
                     }
                 }
                 group("Commercial") {
-                    tool("Quote", "doc.text", enabled: revision != nil) {
+                    tool("Quote", "doc.text", enabled: ready { "quote:\($0.id)" }) {
                         if let revision { Task { await store.requestQuote(revision.id, quantity: revision.quantity) } }
                     }
                     tool("Quotes", "tray.full") { store.route = .quotes }
                 }
                 group("Ledger", last: true) {
-                    tool("Verify", "checkmark.shield") { Task { await store.verify() } }
+                    tool("Verify", "checkmark.shield", enabled: !store.isBusy("verify")) { Task { await store.verify() } }
                     tool("Reveal", "folder") { store.revealDataFolder() }
                 }
                 Spacer()
