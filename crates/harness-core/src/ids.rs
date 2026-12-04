@@ -14,6 +14,11 @@ const HASH_CHUNK_BYTES: usize = 64 * 1024;
 pub struct Digest(String);
 
 impl Digest {
+    /// The first 12 hex characters, for messages.
+    pub fn short(&self) -> &str {
+        self.0.get(..12).unwrap_or(&self.0)
+    }
+
     pub fn of(bytes: &[u8]) -> Self {
         let hash = Sha256::digest(bytes);
         Self(hash.iter().map(|byte| format!("{byte:02x}")).collect())

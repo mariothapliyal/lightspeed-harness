@@ -668,7 +668,7 @@ impl AutonomyState {
             None => {
                 return Some(capped(format!(
                     "no versions are declared in force, so suite run {} cannot be matched to them",
-                    short(digest)
+                    digest.short()
                 )))
             }
             Some(current) if current.versions != run.content.versions => {
@@ -677,7 +677,7 @@ impl AutonomyState {
                     current.versions.model,
                     current.versions.harness,
                     current.versions.skills,
-                    short(digest),
+                    digest.short(),
                     run.content.versions.model,
                     run.content.versions.harness,
                     run.content.versions.skills
@@ -691,7 +691,7 @@ impl AutonomyState {
         {
             return Some(capped(format!(
                 "a serious finding was recorded after suite run {}: {}",
-                short(digest),
+                digest.short(),
                 finding.statement
             )));
         }
@@ -700,9 +700,9 @@ impl AutonomyState {
         {
             return Some(capped(format!(
                 "suite run {}, recorded by {} after suite run {} with the versions in force, does not qualify the class for {}: {why}; a named person names a qualifying run with autonomy.set_level",
-                short(later),
+                later.short(),
                 found.recorded.by,
-                short(digest),
+                digest.short(),
                 set.as_str()
             )));
         }
@@ -1156,10 +1156,6 @@ impl AutonomyState {
     }
 }
 
-fn short(digest: &Digest) -> &str {
-    digest.as_str().get(..12).unwrap_or(digest.as_str())
-}
-
 impl ProductState {
     /// Whether `actor` is a named person in the sourcing policy.
     fn named(&self, actor: &ActorId) -> bool {
@@ -1501,7 +1497,7 @@ impl ProductState {
                     "Class {class} is set to {}{}.",
                     level.label(),
                     run.as_ref()
-                        .map(|run| format!(" on suite run {}", short(run)))
+                        .map(|run| format!(" on suite run {}", run.short()))
                         .unwrap_or_default()
                 ))
                 .meta("class", class.as_str())
@@ -1525,7 +1521,7 @@ impl ProductState {
             } => {
                 let result = ToolResult::success(format!(
                     "Recorded a serious finding against class {class} on revision {}.",
-                    short(&product_revision)
+                    product_revision.short()
                 ))
                 .meta("class", class.as_str())
                 .meta("product_revision", product_revision.as_str())
@@ -1564,7 +1560,7 @@ impl ProductState {
             .collect();
         let mut result = ToolResult::success(format!(
             "Recorded suite run {} for class {}, run by {} as the report says, recorded by {actor}: {} of {} task(s) passed; it qualifies the class for {}.",
-            short(&report),
+            report.short(),
             content.class,
             content.agent,
             content.passed_count(),

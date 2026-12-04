@@ -364,10 +364,6 @@ impl Collect {
     }
 }
 
-fn short(digest: &Digest) -> &str {
-    digest.as_str().get(..12).unwrap_or(digest.as_str())
-}
-
 fn outcome_word(outcome: Outcome) -> &'static str {
     match outcome {
         Outcome::Passed => "passed",
@@ -675,7 +671,7 @@ impl ProductState {
                     format!("part:{part}:imported"),
                     format!(
                         "Part revision {} has no design submission: imported, not rebuilt.",
-                        short(part)
+                        part.short()
                     ),
                 );
             }
@@ -684,19 +680,19 @@ impl ProductState {
                 match (record.content.kind, record.rebuilds.last()) {
                     (SourceKind::Exact, _) => out.met(
                         format!("submission:{digest}:exact"),
-                        format!("Part revision {} is exact geometry from submission {}: it has no recipe, so it is not rebuilt.", short(part), short(digest)),
+                        format!("Part revision {} is exact geometry from submission {}: it has no recipe, so it is not rebuilt.", part.short(), digest.short()),
                     ),
                     (SourceKind::Script, Some(last)) if !last.reproduced => out.missing(
                         format!("submission:{digest}:rebuild_differs"),
-                        format!("The latest rebuild of design submission {} (part revision {}) gave different files. Find why, then run design.rebuild again.", short(digest), short(part)),
+                        format!("The latest rebuild of design submission {} (part revision {}) gave different files. Find why, then run design.rebuild again.", digest.short(), part.short()),
                     ),
                     (SourceKind::Script, Some(_)) => out.met(
                         format!("submission:{digest}:rebuilt"),
-                        format!("The latest rebuild of design submission {} gave the same files.", short(digest)),
+                        format!("The latest rebuild of design submission {} gave the same files.", digest.short()),
                     ),
                     (SourceKind::Script, None) => out.met(
                         format!("submission:{digest}:rebuilt"),
-                        format!("Design submission {} was rebuilt by the hub's worker when it was made; no later rebuild is recorded.", short(digest)),
+                        format!("Design submission {} was rebuilt by the hub's worker when it was made; no later rebuild is recorded.", digest.short()),
                     ),
                 }
             }
@@ -925,7 +921,7 @@ impl ProductState {
                             out.offers.insert(offer.clone());
                             out.met(
                                 format!("offer:{reference}"),
-                                format!("Bought line {label} has a usable current offer {} from {} ({}).", short(offer), record.content.spec.supplier, self.sourcing.standing(record).replace('_', " ")),
+                                format!("Bought line {label} has a usable current offer {} from {} ({}).", offer.short(), record.content.spec.supplier, self.sourcing.standing(record).replace('_', " ")),
                             );
                         }
                         None => out.missing(
@@ -980,7 +976,7 @@ impl ProductState {
                             out.quotes.insert(quote.clone());
                             out.met(
                                 format!("part:{part}:quote"),
-                                format!("Made part {label} has a valid quote {}.", short(quote)),
+                                format!("Made part {label} has a valid quote {}.", quote.short()),
                             );
                         }
                         None => out.missing(
@@ -1046,7 +1042,7 @@ impl ProductState {
                         text: format!(
                             "Accepted by {} (acceptance {}): {} The finding was: {}",
                             record.accepted.by,
-                            short(digest),
+                            digest.short(),
                             record.content.reason,
                             condition.text
                         ),
@@ -1213,7 +1209,7 @@ impl ProductState {
         if let Some((held, level)) = baseline {
             result.findings.push(format!(
                 "This is a change from a baseline: revision {} holds {}. No level carries to the new revision.",
-                short(&held),
+                held.short(),
                 level.as_str()
             ));
         }
@@ -1450,7 +1446,7 @@ impl ProductState {
         let mut result = ToolResult::success(format!(
             "Gate {} for revision {}: {}; {} condition(s) met, {} missing.",
             level.as_str(),
-            short(revision),
+            revision.short(),
             if held {
                 "already passed"
             } else if passed {
@@ -1538,7 +1534,7 @@ impl ProductState {
                     "Accepted {} for gate {} of revision {}. The acceptance is recorded with your name and reason.",
                     content.key,
                     level.as_str(),
-                    short(&revision)
+                    revision.short()
                 ))
                 .meta("acceptance", acceptance.as_str())
                 .meta("product_revision", revision.as_str())
@@ -1579,7 +1575,7 @@ impl ProductState {
                 }
                 let result = ToolResult::success(format!(
                     "Revision {} now holds {}. The level belongs to this exact revision only.",
-                    short(&revision),
+                    revision.short(),
                     level.as_str()
                 ))
                 .meta("product_revision", revision.as_str())
@@ -1790,7 +1786,7 @@ impl ProductState {
                         },
                         match (&result.content.build, &result.content.artifact) {
                             (Some(build), _) => format!("build {build} of the old revision"),
-                            (None, Some(artifact)) => format!("the stored report {}", short(artifact)),
+                            (None, Some(artifact)) => format!("the stored report {}", artifact.short()),
                             (None, None) => "what a named person witnessed".to_owned(),
                         }
                     ),
@@ -1943,8 +1939,8 @@ impl ProductState {
             .count();
         let mut result = ToolResult::success(format!(
             "From {} to {}: {} line(s) added, {} removed, {} changed; {again} requirement result(s) must be verified again ({} with a changed basis); {} line cost(s) void; {} build(s) of the old revision; the old revision held {} level(s), none of which carry over.",
-            short(from),
-            short(to),
+            from.short(),
+            to.short(),
             added.len(),
             removed.len(),
             changed.len(),
@@ -1995,28 +1991,31 @@ impl ProductState {
             if current.as_ref() != Some(policy) {
                 causes.push(format!(
                     "the sourcing policy {} it used was replaced",
-                    short(policy)
+                    policy.short()
                 ));
             }
         }
         for offer in &bound.offers {
             match self.sourcing.offers.get(offer) {
                 Some(record) if record.rejected.is_some() => {
-                    causes.push(format!("offer {} it used was rejected", short(offer)));
+                    causes.push(format!("offer {} it used was rejected", offer.short()));
                 }
                 Some(record) if self.sourcing.is_stale(record, env.now_ms) => {
                     causes.push(format!(
                         "offer {} it used is past its validity period",
-                        short(offer)
+                        offer.short()
                     ));
                 }
                 Some(_) => {}
-                None => causes.push(format!("offer {} it used is not recorded", short(offer))),
+                None => causes.push(format!("offer {} it used is not recorded", offer.short())),
             }
         }
         for quote in &bound.quotes {
             if !env.valid_quotes.iter().any(|(digest, _)| *digest == quote) {
-                causes.push(format!("quote {} it used is no longer valid", short(quote)));
+                causes.push(format!(
+                    "quote {} it used is no longer valid",
+                    quote.short()
+                ));
             }
         }
         Ok(causes)

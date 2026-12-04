@@ -282,10 +282,6 @@ pub fn rank(
     (ranking, finalists, unranked)
 }
 
-fn short(digest: &Digest) -> &str {
-    digest.as_str().get(..12).unwrap_or(digest.as_str())
-}
-
 /// The sum of what callers reported for a study's candidates, or `None`
 /// when it is too large to hold.
 fn spent(candidates: &[Candidate], pick: fn(&Spend) -> u64) -> Option<u64> {
@@ -780,7 +776,7 @@ impl ProductState {
                 reasons.push(
                     format!(
                         "fixed requirement {} {outcome:?}: {finding}",
-                        short(requirement)
+                        requirement.short()
                     )
                     .to_lowercase(),
                 );
@@ -886,7 +882,7 @@ impl ProductState {
                     self.evaluate(&found.content, &revision, tenant, env)?;
                 let mut result = ToolResult::success(format!(
                     "Added candidate {} to study {study}: {}.",
-                    short(&revision),
+                    revision.short(),
                     if evaluation.ranked {
                         "it will be ranked"
                     } else {
@@ -959,7 +955,7 @@ impl ProductState {
                     .require_approver(env.actor, "choose a finalist")?;
                 let result = ToolResult::success(format!(
                     "Chose candidate {} of study {study}.",
-                    short(&revision)
+                    revision.short()
                 ))
                 .meta("study", study.as_str())
                 .meta("product_revision", revision.as_str());
@@ -1031,7 +1027,7 @@ impl ProductState {
         let mut sections = String::new();
         let mut questions: BTreeMap<String, String> = BTreeMap::new();
         for revision in finalists {
-            let label = short(revision);
+            let label = revision.short();
             // Measures were computed when the candidate was added; say when,
             // and flag any that the records no longer give.
             if let Some(candidate) = by_revision.get(revision) {
@@ -1171,7 +1167,7 @@ impl ProductState {
             let Some(candidate) = by_revision.get(revision) else {
                 continue;
             };
-            out.push_str(&format!("| `{}` |", short(revision)));
+            out.push_str(&format!("| `{}` |", revision.short()));
             for measure in &candidate.evaluation.measures {
                 out.push_str(&format!(
                     " {} |",
@@ -1201,7 +1197,7 @@ impl ProductState {
                 .map_or(String::new(), |candidate| {
                     candidate.evaluation.reasons.join("; ")
                 });
-            out.push_str(&format!("| `{}` | {} |\n", short(revision), cell(&why)));
+            out.push_str(&format!("| `{}` | {} |\n", revision.short(), cell(&why)));
         }
         if unranked.len() > 50 {
             out.push_str(&format!(
@@ -1211,7 +1207,7 @@ impl ProductState {
         }
         out.push_str("\n## Ranking\n\nBest first, by the measures in their declared order.\n\n");
         for (place, revision) in ranking.iter().enumerate() {
-            out.push_str(&format!("{}. `{}`\n", place + 1, short(revision)));
+            out.push_str(&format!("{}. `{}`\n", place + 1, revision.short()));
         }
         Ok(out)
     }
