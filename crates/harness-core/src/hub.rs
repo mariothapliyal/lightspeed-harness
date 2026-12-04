@@ -197,7 +197,8 @@ macro_rules! command_kinds {
             }
         }
 
-        pub(crate) fn is_known_kind(name: &str) -> bool {
+        /// Whether `name` is the name of a hub command.
+        pub fn is_known_kind(name: &str) -> bool {
             matches!(
                 name,
                 $($name)|+
@@ -531,6 +532,19 @@ impl Hub {
         let slot = self.slot(tenant)?;
         let mut cached = Self::lock(&slot)?;
         Ok(self.loaded(&mut cached, tenant)?.clone())
+    }
+
+    /// Whether `actor` is a declared approver in the tenant's sourcing policy now.
+    pub fn is_approver(&self, tenant: &TenantId, actor: &ActorId) -> Result<bool> {
+        let slot = self.slot(tenant)?;
+        let mut cached = Self::lock(&slot)?;
+        Ok(self
+            .loaded(&mut cached, tenant)?
+            .products
+            .sourcing
+            .policy
+            .as_ref()
+            .is_some_and(|policy| policy.approvers.contains(actor)))
     }
 
     /// Reads run starts, outcomes and approval timestamps from one committed tenant log.

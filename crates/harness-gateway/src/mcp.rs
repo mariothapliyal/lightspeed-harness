@@ -119,6 +119,7 @@ fn handle(hub: &Hub, identity: &Identity, request: &Value) -> io::Result<Option<
                 Err(CallError::InvalidArguments(message)) => {
                     return Ok(Some(error(id, -32602, &message)))
                 }
+                Err(CallError::Internal(message)) => return Ok(Some(error(id, -32603, &message))),
             }
         }
         _ => return Ok(Some(error(id, -32601, "Method not found"))),

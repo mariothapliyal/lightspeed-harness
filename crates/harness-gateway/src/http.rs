@@ -332,6 +332,11 @@ impl<'a> HttpServer<'a> {
             Err(CallError::InvalidArguments(message)) => {
                 refusal(400, &message, "Use the tool schema from GET /v1/tools.")
             }
+            Err(CallError::Internal(message)) => refusal(
+                500,
+                &message,
+                "This is a fault in the gateway, not in the request. Nothing was changed.",
+            ),
         }
     }
 }
