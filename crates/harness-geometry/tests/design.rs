@@ -676,10 +676,13 @@ fn forged_submission(
     }
 }
 
+/// A change made to a recorded submission before it is forged.
+type Change = dyn Fn(&mut SubmissionContent);
+
 #[test]
 fn a_forged_submission_that_planning_would_refuse_fails_replay() {
     let number = |text: &str| Decimal::parse(text).unwrap();
-    let cases: [(&str, Box<dyn Fn(&mut SubmissionContent)>); 4] = [
+    let cases: [(&str, Box<Change>); 4] = [
         (
             "outside its declared range",
             Box::new(|content| {
