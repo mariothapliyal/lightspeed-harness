@@ -100,35 +100,6 @@ struct InspectStep: View {
         }
     }
 
-    private func features(_ inspection: InspectionReport) -> some View {
-        Panel("Features", subtitle: "Select a feature to highlight it on the drawing.") {
-            if inspection.features.isEmpty {
-                Text("No holes or bosses found.").font(Typeface.caption).foregroundStyle(Palette.tertiary)
-            } else {
-                VStack(spacing: 0) {
-                    FeatureHeader()
-                    ForEach(inspection.features) { feature in
-                        FeatureRow(feature: feature, selected: selectedFeature == feature.id) {
-                            selectedFeature = selectedFeature == feature.id ? nil : feature.id
-                        }
-                    }
-                }
-            }
-            if !inspection.thinSections.isEmpty {
-                Divided()
-                MonoLabel("Thin sections")
-                ForEach(inspection.thinSections) { section in
-                    HStack {
-                        Text(section.kind.capitalized).font(Typeface.caption).foregroundStyle(Palette.text)
-                        Spacer()
-                        Text("\(Format.mm(section.thickness)) mm thick").font(Typeface.mono(11)).foregroundStyle(Palette.secondary)
-                        DigestLabel(digest: section.id, length: 14)
-                    }
-                }
-            }
-        }
-    }
-
     private func method(_ inspection: InspectionReport) -> some View {
         Panel("Method") {
             VStack(alignment: .leading, spacing: 10) {
@@ -146,58 +117,6 @@ struct InspectStep: View {
                 }
             }
         }
-    }
-}
-
-private struct FeatureHeader: View {
-    var body: some View {
-        HStack {
-            MonoLabel("Feature").frame(width: 120, alignment: .leading)
-            MonoLabel("Type").frame(maxWidth: .infinity, alignment: .leading)
-            MonoLabel("Ø mm").frame(width: 70, alignment: .trailing)
-            MonoLabel("Depth mm").frame(width: 80, alignment: .trailing)
-            MonoLabel("Axis").frame(width: 90, alignment: .trailing)
-        }
-        .padding(.horizontal, 10)
-        .padding(.bottom, 8)
-    }
-}
-
-private struct FeatureRow: View {
-    let feature: InspectionReport.Feature
-    let selected: Bool
-    let action: () -> Void
-    @Environment(\.accent) private var accent
-
-    var body: some View {
-        Button(action: action) {
-            HStack {
-                HStack(spacing: 7) {
-                    Circle().fill(selected ? accent : Palette.tertiary).frame(width: 6, height: 6)
-                    Text(feature.id).font(Typeface.mono(11)).foregroundStyle(Palette.text)
-                }
-                .frame(width: 120, alignment: .leading)
-                Text(feature.title).font(Typeface.caption).foregroundStyle(Palette.text).frame(maxWidth: .infinity, alignment: .leading)
-                Text(Format.mm(feature.diameter)).font(Typeface.mono(11.5)).frame(width: 70, alignment: .trailing)
-                Text(feature.length.map { Format.mm($0) } ?? "—").font(Typeface.mono(11.5)).frame(width: 80, alignment: .trailing)
-                Text(axisName).font(Typeface.mono(11)).foregroundStyle(Palette.secondary).frame(width: 90, alignment: .trailing)
-            }
-            .foregroundStyle(Palette.text)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(selected ? accent.opacity(0.1) : .clear))
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("\(feature.title) \(feature.id), diameter \(Format.mm(feature.diameter)) millimetres")
-    }
-
-    private var axisName: String {
-        let names = ["X", "Y", "Z"]
-        guard feature.axisDirection.count == 3,
-              let index = feature.axisDirection.indices.max(by: { abs(feature.axisDirection[$0]) < abs(feature.axisDirection[$1]) }),
-              abs(abs(feature.axisDirection[index]) - 1) < 1e-6 else { return "Oblique" }
-        return "Along \(names[index])"
     }
 }
 
