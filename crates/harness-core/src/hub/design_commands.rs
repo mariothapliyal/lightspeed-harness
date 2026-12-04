@@ -424,9 +424,37 @@ impl Hub {
         let worker = self.design_worker()?;
         let manifest: SourceTree =
             serde_json::from_slice(&self.artifacts.get(&context.tenant, tree)?)?;
+        // The stored tree is checked again before any file reaches the worker.
+        if manifest.files.is_empty() || manifest.files.len() > MAX_SOURCE_FILES {
+            return Err(Error::invalid(
+                "design source",
+                format!("the stored source tree must list 1 to {MAX_SOURCE_FILES} files"),
+            ));
+        }
+        for path in manifest.files.keys() {
+            check_source_path(path)?;
+        }
+        if !manifest.files.contains_key(&manifest.entry) {
+            return Err(Error::invalid(
+                "design source",
+                format!(
+                    "the entry file {} is not among the source files",
+                    manifest.entry
+                ),
+            ));
+        }
         let mut files = BTreeMap::new();
+        let mut total = 0_usize;
         for (path, digest) in &manifest.files {
-            files.insert(path.clone(), self.artifacts.get(&context.tenant, digest)?);
+            let bytes = self.artifacts.get(&context.tenant, digest)?;
+            total = total.saturating_add(bytes.len());
+            if total > MAX_SOURCE_BYTES {
+                return Err(Error::invalid(
+                    "design source",
+                    format!("the stored source tree holds more than {MAX_SOURCE_BYTES} bytes"),
+                ));
+            }
+            files.insert(path.clone(), bytes);
         }
         let built = worker.rebuild(&RebuildInput {
             files: &files,

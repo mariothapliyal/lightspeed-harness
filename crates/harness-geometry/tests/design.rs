@@ -11,13 +11,15 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use harness_core::design::{
-    DesignCommand, DesignWorker, FileBytes, Parameter, Prediction, RebuildInput, SourceInput,
-    SubmitInput, WorkerId,
+    DesignCommand, DesignEvent, DesignWorker, FileBytes, Parameter, Prediction, RebuildInput,
+    SourceInput, SourceKind, SubmissionContent, SubmitInput, WorkerId,
 };
+use harness_core::event::{EventKind, FsEventLog};
 use harness_core::geometry::{GeometryInput, GeometryReport, GeometryWorker};
 use harness_core::hub::Clock;
-use harness_core::product::{Decimal, ProductCommand};
+use harness_core::product::{Decimal, ProductCommand, ProductEvent};
 use harness_core::sourcing::SourcingCommand;
+use harness_core::state::TenantState;
 use harness_core::verification::VerificationCommand;
 use harness_core::{
     ActorId, Command, Context, Digest, Error, Hub, LengthUnit, PartId, ProductId, Role, TenantId,
@@ -634,5 +636,161 @@ fn a_stand_in_agent_takes_a_brief_to_a_checked_candidate() {
     assert_eq!(
         matrix.metadata["requirements"][0]["requirement"],
         requirement.as_str()
+    );
+}
+
+/// Appends a design event, signed by `who`, straight to the log and replays it.
+fn forge(root: &Path, who: &str, record: DesignEvent) -> Result<TenantState, Error> {
+    let tenant = actor("mario").tenant;
+    let log = FsEventLog::new(root);
+    let mut events = log.read(&tenant).unwrap();
+    let mut forged = log
+        .append_all(
+            &tenant,
+            &ActorId::parse(who).unwrap(),
+            FixedClock.now_ms(),
+            None,
+            vec![EventKind::Product {
+                record: ProductEvent::Design { record },
+            }],
+        )
+        .unwrap();
+    events.append(&mut forged);
+    TenantState::replay(&events)
+}
+
+/// The content of a recorded submission, changed and given its new id.
+fn forged_submission(
+    hub: &Hub,
+    submission: &Digest,
+    change: impl Fn(&mut SubmissionContent),
+) -> DesignEvent {
+    let state = hub.state(&actor("mario").tenant).unwrap();
+    let mut content = state.products.designs.submissions[submission]
+        .content
+        .clone();
+    change(&mut content);
+    DesignEvent::Submitted {
+        submission: content.id().unwrap(),
+        content,
+    }
+}
+
+#[test]
+fn a_forged_submission_that_planning_would_refuse_fails_replay() {
+    let number = |text: &str| Decimal::parse(text).unwrap();
+    let cases: [(&str, Box<dyn Fn(&mut SubmissionContent)>); 4] = [
+        (
+            "outside its declared range",
+            Box::new(|content| {
+                content
+                    .parameters
+                    .insert("blind".to_owned(), parameter("2"));
+            }),
+        ),
+        (
+            "is not 1 to 64 letters",
+            Box::new(|content| {
+                let output = content.outputs.remove("plate").unwrap();
+                content.outputs.insert("../plate".to_owned(), output);
+            }),
+        ),
+        (
+            "takes no parameters",
+            Box::new(move |content| {
+                content.kind = SourceKind::Exact;
+                content.tree = None;
+                content.worker = None;
+                content.parameters.insert(
+                    "wall".to_owned(),
+                    Parameter {
+                        value: number("3"),
+                        unit: "mm".into(),
+                        min: None,
+                        max: None,
+                    },
+                );
+            }),
+        ),
+        (
+            "same part",
+            Box::new(|content| {
+                let output = content.outputs["plate"].clone();
+                content.outputs.insert("plate2".to_owned(), output);
+            }),
+        ),
+    ];
+    for (needle, change) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path(), Some(StandIn::new(false)));
+        let submission = digest(
+            &ok(submit(&hub, script("plate\n", &[("plate", "plate")]))),
+            "submission",
+        );
+        let error = forge(
+            dir.path(),
+            "agent-1",
+            forged_submission(&hub, &submission, change),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains(needle), "{needle}: {error}");
+    }
+}
+
+#[test]
+fn a_rebuild_refuses_a_source_tree_with_a_path_outside_the_work_area() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path(), Some(StandIn::new(false)));
+    let submission = digest(
+        &ok(submit(&hub, script("plate\n", &[("plate", "plate")]))),
+        "submission",
+    );
+    let entry = ok(hub.execute(
+        &actor("agent-1"),
+        Command::AddArtifact {
+            bytes: b"plate\n".to_vec(),
+            media_type: "text/plain".into(),
+            name: None,
+        },
+    ))
+    .artifacts[0]
+        .clone();
+    let manifest = serde_json::to_vec(&json!({
+        "entry": "main.py",
+        "files": { "main.py": entry, "../../escape.py": entry }
+    }))
+    .unwrap();
+    let tree = ok(hub.execute(
+        &actor("agent-1"),
+        Command::AddArtifact {
+            bytes: manifest,
+            media_type: "application/json".into(),
+            name: None,
+        },
+    ))
+    .artifacts[0]
+        .clone();
+    let forged = forged_submission(&hub, &submission, |content| {
+        content.tree = Some(tree.clone());
+    });
+    let DesignEvent::Submitted {
+        submission: forged_id,
+        ..
+    } = &forged
+    else {
+        unreachable!()
+    };
+    let forged_id = forged_id.clone();
+    forge(dir.path(), "agent-1", forged).unwrap();
+    let reopened = self::hub(dir.path(), Some(StandIn::new(false)));
+    refused(
+        &design(
+            &reopened,
+            &actor("agent-1"),
+            DesignCommand::Rebuild {
+                submission: forged_id,
+            },
+        ),
+        "relative path",
     );
 }
