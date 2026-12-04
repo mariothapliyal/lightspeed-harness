@@ -331,7 +331,7 @@ private struct PartCanvas: View {
         Canvas { context, size in
             guard !lines.bounds.isNull, lines.bounds.width + lines.bounds.height > 0 else { return }
             let transform = fit(in: size)
-            let path = linePath(transform)
+            let path = Self.linePath(lines, transform)
             switch spec.viewport {
             case .drawing:
                 context.stroke(path, with: .color(spec.ink), lineWidth: detailed ? 1.25 : 1)
@@ -353,7 +353,7 @@ private struct PartCanvas: View {
         }
     }
 
-    private func linePath(_ transform: CGAffineTransform) -> Path {
+    static func linePath(_ lines: Drawing.Lines, _ transform: CGAffineTransform) -> Path {
         var path = Path()
         for line in lines.polylines {
             guard let first = line.first else { continue }
@@ -618,19 +618,11 @@ private struct ThumbCanvas: View {
     var body: some View {
         Canvas { context, size in
             guard !lines.bounds.isNull else { return }
-            let inset: CGFloat = 14
-            let scale = max(0.01, min((size.width - inset * 2) / max(lines.bounds.width, 1),
-                                      (size.height - inset * 2) / max(lines.bounds.height, 1)))
+            let scale = PartCanvas.fitScale(lines, in: size, inset: 14)
             let transform = CGAffineTransform(a: scale, b: 0, c: 0, d: scale,
                                               tx: size.width / 2 - lines.bounds.midX * scale,
                                               ty: size.height / 2 - lines.bounds.midY * scale)
-            var path = Path()
-            for line in lines.polylines {
-                guard let first = line.first else { continue }
-                path.move(to: first.applying(transform))
-                for point in line.dropFirst() { path.addLine(to: point.applying(transform)) }
-            }
-            context.stroke(path, with: .color(spec.ink.opacity(0.9)), lineWidth: 0.9)
+            context.stroke(PartCanvas.linePath(lines, transform), with: .color(spec.ink.opacity(0.9)), lineWidth: 0.9)
         }
     }
 }
