@@ -445,9 +445,7 @@ impl Hub {
         let mut total_mg: Option<u128> = Some(0);
         let mut unknown = Vec::new();
         for (index, line) in lines.iter().enumerate() {
-            let count = (line.quantity.unit == Unit::Each)
-                .then(|| line.quantity.value.whole())
-                .flatten();
+            let count = line.quantity.count();
             let each_mg: Option<u128> = match &line.item {
                 Item::PartRevision(part_revision) => part_of_line.get(&index).and_then(|part| {
                     let material = state.revisions.get(part_revision)?.material.as_ref()?;
@@ -614,10 +612,7 @@ impl Hub {
                 format!("The screw on line {} needs a thread attribute such as M5 and a length attribute in mm.", fastener.screw),
             );
         };
-        let count = (line.quantity.unit == Unit::Each)
-            .then(|| line.quantity.value.whole())
-            .flatten()
-            .unwrap_or(0);
+        let count = line.quantity.count().unwrap_or(0);
         let (total, sharing) = match needed {
             Some((total, names)) => (*total, names.as_slice()),
             None => (pairs.len() as u64, &[][..]),

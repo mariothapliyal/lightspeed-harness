@@ -173,6 +173,15 @@ pub struct Quantity {
     pub unit: Unit,
 }
 
+impl Quantity {
+    /// How many items, when the unit is each and the value a whole number.
+    pub fn count(&self) -> Option<u64> {
+        (self.unit == Unit::Each)
+            .then(|| self.value.whole())
+            .flatten()
+    }
+}
+
 /// A stable name for a position in a product, such as `A3` or `F1`.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
@@ -674,10 +683,7 @@ impl ProductState {
             ));
         }
         if !line.placements.is_empty() {
-            let count = (line.quantity.unit == Unit::Each)
-                .then(|| line.quantity.value.whole())
-                .flatten();
-            if count != Some(line.placements.len() as u64) {
+            if line.quantity.count() != Some(line.placements.len() as u64) {
                 return Err(Error::invalid(
                     "placement",
                     format!("line {at} has {} placement(s) for a quantity of {} {}; give one per item or none", line.placements.len(), line.quantity.value, line.quantity.unit.as_str()),
