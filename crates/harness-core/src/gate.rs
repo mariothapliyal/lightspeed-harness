@@ -1980,7 +1980,7 @@ impl ProductState {
             "A result counts only for the exact revision it was recorded on, so no result of the old revision verifies the new one."
                 .to_owned(),
         );
-        if requirements_unknown(&counts) {
+        if counts.get("basis_unknown").is_some_and(|count| *count > 0) {
             result.findings.push("Some results were measured, witnessed or read from an outside report. Requirements are not tied to items, so the hub cannot say which changed lines they depend on.".to_owned());
         }
         Ok(result)
@@ -2029,8 +2029,4 @@ impl ProductState {
         }
         Ok(causes)
     }
-}
-
-fn requirements_unknown(counts: &BTreeMap<&str, u32>) -> bool {
-    counts.get("basis_unknown").is_some_and(|count| *count > 0)
 }
