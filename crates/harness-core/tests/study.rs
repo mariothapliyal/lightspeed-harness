@@ -816,7 +816,7 @@ fn the_packet_says_when_a_finalists_build_was_started_but_not_finished() {
             quantity: 1,
         }),
     ));
-    let packet = concluded_packet(&hub, "started", &[revision.clone()]);
+    let packet = concluded_packet(&hub, "started", std::slice::from_ref(&revision));
     let label = &revision.as_str()[..12];
     assert!(
         packet.contains(&format!(
@@ -929,4 +929,73 @@ fn a_forged_candidate_is_refused_on_replay() {
     let mut bad = honest_evaluation;
     bad.ranked = false;
     refused_with(replay(START, true, bad), "ranked");
+}
+
+#[test]
+fn the_packet_says_when_figures_were_computed_and_flags_one_that_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START));
+    let hub = open(dir.path(), &clock);
+    fixture(&hub);
+    let revision = revise(&hub, None, design(1).lines);
+    ok(open_study(&hub, "dated", content(&[], 10)));
+    ok(add(&hub, "dated", &revision, Spend::default()));
+    // The screw offer is rejected and a dearer one recorded.
+    let state = hub.state(&actor("mario").tenant).unwrap();
+    let old = state
+        .products
+        .sourcing
+        .offers
+        .iter()
+        .find(|(_, record)| {
+            serde_json::to_value(&record.content.spec.item).unwrap()
+                == json!({ "catalogue": "screw" })
+        })
+        .map(|(digest, _)| digest.clone())
+        .unwrap();
+    ok(product(
+        &hub,
+        "agent-1",
+        ProductCommand::Sourcing(SourcingCommand::RecordOffer {
+            spec: serde_json::from_value(json!({
+                "item": { "catalogue": "screw" }, "supplier": "fastener-co", "url": "https://example.com/screw-2",
+                "price": { "minor_units": 230, "currency": "NZD", "gst": "included" },
+                "pack": { "value": 10, "unit": "each" }, "attributes": { "size": { "text": "M5" } }
+            }))
+            .unwrap(),
+            capture: b"<html>dearer screws</html>".to_vec(),
+            capture_media_type: "text/html".into(),
+        }),
+    ));
+    ok(product(
+        &hub,
+        "mario",
+        ProductCommand::Sourcing(SourcingCommand::RejectOffer {
+            offer: old,
+            reason: "Discontinued.".into(),
+        }),
+    ));
+    clock.store(START + 5 * 60_000, Ordering::Relaxed);
+    let packet = ok(study(
+        &hub,
+        "agent-1",
+        StudyCommand::Conclude { study: id("dated") },
+    ))
+    .metadata["text"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let label = &revision.as_str()[..12];
+    assert!(
+        packet.contains(&format!(
+            "Candidate {label}: its figures were computed when it was added, at {START} ms"
+        )),
+        "{packet}"
+    );
+    assert!(
+        packet.contains(&format!(
+            "Candidate {label}: cost_at_1_cents_ex_gst was 100 when it was added; computed now it is 200."
+        )),
+        "{packet}"
+    );
 }

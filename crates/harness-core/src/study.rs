@@ -915,8 +915,13 @@ impl ProductState {
                 let found = self.studies.open(&study)?;
                 let (ranking, finalists, unranked) =
                     rank(&found.content.measures, &found.candidates);
-                let packet =
-                    self.review_packet(&study, found, &ranking, &finalists, &unranked, env)?;
+                let packet = self.review_packet(
+                    &study,
+                    found,
+                    (&ranking, &finalists, &unranked),
+                    tenant,
+                    env,
+                )?;
                 let digest = Digest::of(packet.as_bytes());
                 let result = ToolResult::success(format!(
                     "Concluded study {study}: {} ranked, {} finalist(s), {} not ranked. The review packet says what is not proven first.",
@@ -1002,9 +1007,8 @@ impl ProductState {
         &self,
         study: &StudyId,
         found: &StudyRecord,
-        ranking: &[Digest],
-        finalists: &[Digest],
-        unranked: &[Digest],
+        (ranking, finalists, unranked): (&[Digest], &[Digest], &[Digest]),
+        tenant: &TenantState,
         env: &Env<'_>,
     ) -> Result<String> {
         let content = &found.content;
@@ -1023,6 +1027,32 @@ impl ProductState {
         let mut questions: BTreeMap<String, String> = BTreeMap::new();
         for revision in finalists {
             let label = short(revision);
+            // Measures were computed when the candidate was added; say when,
+            // and flag any that the records no longer give.
+            if let Some(candidate) = by_revision.get(revision) {
+                not_proven.push(format!(
+                    "Candidate {label}: its figures were computed when it was added, at {} ms (Unix time).",
+                    candidate.added.at_ms
+                ));
+                for (spec, measure) in content.measures.iter().zip(&candidate.evaluation.measures) {
+                    let now = self.measure(&spec.kind, revision, tenant, env)?;
+                    let was = measure
+                        .value
+                        .map_or("not known".to_owned(), |value| value.to_string());
+                    match now {
+                        Ok(value) if Some(value) == measure.value => {}
+                        Ok(value) => not_proven.push(format!(
+                            "Candidate {label}: {} was {was} when it was added; computed now it is {value}.",
+                            measure.name
+                        )),
+                        Err(why) => not_proven.push(format!(
+                            "Candidate {label}: {} was {was} when it was added; it cannot be computed now: {}",
+                            measure.name,
+                            cell(&why)
+                        )),
+                    }
+                }
+            }
             let matrix = self.matrix(revision, env)?;
             sections.push_str(&format!("\n### Candidate {label}\n\n| Requirement | Method | State | Finding |\n|---|---|---|---|\n"));
             let mut by_analysis = 0;
