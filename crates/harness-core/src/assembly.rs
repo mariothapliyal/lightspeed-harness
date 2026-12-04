@@ -249,7 +249,7 @@ pub struct InterfaceContent {
 }
 
 impl InterfaceContent {
-    fn key(&self) -> String {
+    pub(crate) fn key(&self) -> String {
         format!("{}/{}", self.product, self.name)
     }
 }

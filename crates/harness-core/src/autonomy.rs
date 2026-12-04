@@ -383,8 +383,9 @@ impl AutonomyEvent {
 /// The product events only a named person may record, with the action a
 /// refusal names. Checked on replay by `check_actor`, so a log signed by an
 /// agent cannot make these decisions. Planning refuses them earlier, in each
-/// module, with the same words.
-fn needs_person(record: &ProductEvent) -> Option<&'static str> {
+/// module, with the same words. `products` is the state before the event.
+fn needs_person(record: &ProductEvent, products: &ProductState) -> Option<&'static str> {
+    use crate::assembly::AssemblyEvent;
     use crate::gate::GateEvent;
     use crate::sourcing::SourcingEvent;
     use crate::study::StudyEvent;
@@ -402,6 +403,13 @@ fn needs_person(record: &ProductEvent) -> Option<&'static str> {
         ProductEvent::Sourcing {
             record: SourcingEvent::CataloguePreferenceSet { .. },
         } => Some("set a preferred item"),
+        // Defining a new interface is open to staff; changing one that
+        // checks already rely on is a decision.
+        ProductEvent::Assembly {
+            record: AssemblyEvent::InterfaceDefined { content },
+        } if products.assembly.interfaces.contains_key(&content.key()) => {
+            Some("redefine an interface")
+        }
         _ => None,
     }
 }
@@ -1217,7 +1225,7 @@ impl ProductState {
         use crate::gate::GateEvent;
         use crate::sourcing::SourcingEvent;
         use crate::study::StudyEvent;
-        let person = needs_person(record);
+        let person = needs_person(record, self);
         if let Some(action) = person {
             self.sourcing.require_approver(actor, action)?;
         }

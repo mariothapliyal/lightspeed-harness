@@ -1033,3 +1033,57 @@ fn lines_the_hub_cannot_check_or_nothing_placed_are_uncertain_not_passed() {
     );
     assert_eq!(outcome(&checked, "interference").0, "uncertain");
 }
+
+#[test]
+fn only_a_named_person_redefines_an_interface_when_planned_and_on_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path(), Some(StandIn { broken: false }));
+    fixture(&hub);
+    let agent = actor("lightspeed", "agent-1");
+    let define = |who: &Context, content: Value| {
+        hub.execute(
+            who,
+            Command::Product(ProductCommand::Assembly(AssemblyCommand::DefineInterface {
+                content: serde_json::from_value(content).unwrap(),
+            })),
+        )
+    };
+    let weaker =
+        json!({ "product": "box", "name": "cover-to-base", "a": "A2", "b": "A1", "holes": 2 });
+    // An agent may define a new interface, but not loosen one already defined.
+    ok(define(
+        &agent,
+        json!({ "product": "box", "name": "side", "a": "A2", "b": "A1", "holes": 1 }),
+    ));
+    let seq = hub.state(&mario().tenant).unwrap().seq;
+    refused(&define(&agent, weaker.clone()), "not a declared approver");
+    assert_eq!(hub.state(&mario().tenant).unwrap().seq, seq);
+
+    // The same redefinition written straight to the log fails replay.
+    let error = forge(
+        dir.path(),
+        "agent-1",
+        AssemblyEvent::InterfaceDefined {
+            content: serde_json::from_value(weaker.clone()).unwrap(),
+        },
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("not a declared approver"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_named_person_may_redefine_an_interface() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path(), Some(StandIn { broken: false }));
+    fixture(&hub);
+    ok(assembly(
+        &hub,
+        AssemblyCommand::DefineInterface {
+            content: serde_json::from_value(json!({ "product": "box", "name": "cover-to-base", "a": "A2", "b": "A1", "holes": 2 })).unwrap(),
+        },
+    ));
+    hub.verify(&mario().tenant).unwrap();
+}
