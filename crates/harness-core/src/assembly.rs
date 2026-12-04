@@ -575,7 +575,8 @@ pub fn length_mm(attributes: &BTreeMap<String, AttrValue>, key: &str) -> Option<
     let AttrValue::Measure { value, unit } = attributes.get(key)? else {
         return None;
     };
-    let scale = match unit.trim().to_lowercase().as_str() {
+    // Read as written: "Mm" is a megametre, not a millimetre.
+    let scale = match unit.trim() {
         "mm" => 1.0,
         "cm" => 10.0,
         "m" => 1000.0,
@@ -589,13 +590,15 @@ pub fn mass_mg(attributes: &BTreeMap<String, AttrValue>) -> Option<u128> {
     let AttrValue::Measure { value, unit } = attributes.get("mass")? else {
         return None;
     };
-    let per_unit: u128 = match unit.trim().to_lowercase().as_str() {
+    // Read as written: "Mg" is a megagram, not a milligram.
+    let per_unit: u128 = match unit.trim() {
         "mg" => 1,
         "g" => 1000,
         "kg" => 1_000_000,
         _ => return None,
     };
-    Some(u128::from(value.micro()) * per_unit / 1_000_000)
+    // To the nearest milligram.
+    Some((u128::from(value.micro()) * per_unit + 500_000) / 1_000_000)
 }
 
 /// Judges one screwed joint from its pairs of holes. Returns the first
@@ -782,5 +785,16 @@ mod tests {
                 .unwrap();
         assert_eq!(thread_mm(&vague), None);
         assert_eq!(mass_mg(&vague), None);
+        // Unit symbols are read as written: "Mg" is a megagram and "Mm" a megametre.
+        let big: BTreeMap<String, AttrValue> = serde_json::from_str(
+            r#"{"length":{"value":1,"unit":"Mm"},"mass":{"value":1,"unit":"Mg"}}"#,
+        )
+        .unwrap();
+        assert_eq!(length_mm(&big, "length"), None);
+        assert_eq!(mass_mg(&big), None);
+        // A fraction of a milligram rounds to the nearest milligram.
+        let light: BTreeMap<String, AttrValue> =
+            serde_json::from_str(r#"{"mass":{"value":0.7,"unit":"mg"}}"#).unwrap();
+        assert_eq!(mass_mg(&light), Some(1));
     }
 }
