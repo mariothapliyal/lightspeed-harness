@@ -760,6 +760,127 @@ enum SheetLayout {
     }
 }
 
+// MARK: - Theme colours
+
+/// The sRGB colours a theme draws text, backgrounds, accents, statuses and chart series
+/// with, as hex. `ThemeSpec` builds its colours from these, so the smoke test checks the
+/// values the app draws with.
+struct ThemeInk: Sendable {
+    let canvas, sidebar, card, raised, well: UInt32
+    let text, secondary, tertiary: UInt32
+    let inverse, onInverse: UInt32
+    let positive, warning, critical: UInt32
+    let accent, onAccent, primary, onPrimary: UInt32
+    /// One colour per Activity chart category (design, evidence, requirements, quotes, shop, other).
+    let series: [UInt32]
+    /// The card's opacity over the canvas: Field console's panels are glass.
+    var cardOpacity = 1.0
+
+    /// The card as it looks over the canvas.
+    var shownCard: UInt32 { ColorMath.over(card, opacity: cardOpacity, on: canvas) }
+}
+
+enum ThemeInks {
+    /// Sober categorical tones for light grounds: slate, teal, ochre, plum, olive, warm grey.
+    static let lightSeries: [UInt32] = [0x2E5A9C, 0x2F7D72, 0xA5701C, 0x7D4F8A, 0x5C7A2A, 0x6E6A64]
+    /// The same tones lifted for dark grounds.
+    static let darkSeries: [UInt32] = [0x84A7E0, 0x67B8AC, 0xD9A95A, 0xB792C4, 0xA2BE6C, 0xA7A29B]
+
+    static let studioLight = ThemeInk(
+        canvas: 0xF5F5F3, sidebar: 0xFBFBFA, card: 0xFFFFFF, raised: 0xF2F2EF, well: 0xF7F7F5,
+        text: 0x16181D, secondary: 0x5E636B, tertiary: 0x686D75, inverse: 0x16181D, onInverse: 0xFFFFFF,
+        positive: 0x1F7A4D, warning: 0xB4580A, critical: 0xC2362B,
+        accent: 0x2459D6, onAccent: 0xFFFFFF, primary: 0x16181D, onPrimary: 0xFFFFFF, series: lightSeries
+    )
+    static let studioDark = ThemeInk(
+        canvas: 0x111214, sidebar: 0x0D0E10, card: 0x17181B, raised: 0x1F2125, well: 0x131417,
+        text: 0xECEDEF, secondary: 0x9EA3AB, tertiary: 0x8A8F97, inverse: 0xECEDEF, onInverse: 0x111214,
+        positive: 0x52B788, warning: 0xE39A4B, critical: 0xE8716A,
+        accent: 0x7AA2FF, onAccent: 0x0D1530, primary: 0xECEDEF, onPrimary: 0x111214, series: darkSeries
+    )
+    static let drawing = ThemeInk(
+        canvas: 0xF4F3EF, sidebar: 0xFFFFFF, card: 0xFFFFFF, raised: 0xF4F3EF, well: 0xFAFAF7,
+        text: 0x111111, secondary: 0x4A4A45, tertiary: 0x5F5F5A, inverse: 0x111111, onInverse: 0xFFFFFF,
+        positive: 0x2F6B3A, warning: 0xC2410C, critical: 0xB91C1C,
+        accent: 0xC2410C, onAccent: 0xFFFFFF, primary: 0x111111, onPrimary: 0xFFFFFF, series: lightSeries
+    )
+    static let workstation = ThemeInk(
+        canvas: 0x26282C, sidebar: 0x2B2D31, card: 0x2B2D31, raised: 0x34373C, well: 0x1F2124,
+        text: 0xE6E8EB, secondary: 0xA3A8AF, tertiary: 0x9DA2AA, inverse: 0xE6E8EB, onInverse: 0x1F2124,
+        positive: 0x6DB47E, warning: 0xD49A45, critical: 0xE0726B,
+        accent: 0x5B9BFF, onAccent: 0x1F2124, primary: 0x3D6FD1, onPrimary: 0xFFFFFF, series: darkSeries
+    )
+    static let report = ThemeInk(
+        canvas: 0xEEF1F4, sidebar: 0xFFFFFF, card: 0xFFFFFF, raised: 0xF6F8FA, well: 0xF6F8FA,
+        text: 0x0B1220, secondary: 0x4B5563, tertiary: 0x5B6472, inverse: 0x0B1220, onInverse: 0xFFFFFF,
+        positive: 0x1E6B45, warning: 0xB45309, critical: 0xB42318,
+        accent: 0x1F3A5F, onAccent: 0xFFFFFF, primary: 0x1F3A5F, onPrimary: 0xFFFFFF, series: lightSeries
+    )
+    static let field = ThemeInk(
+        canvas: 0x121412, sidebar: 0x121412, card: 0x1E201E, raised: 0x2A2D29, well: 0x191B19,
+        text: 0xEEF0EA, secondary: 0xA4A9A0, tertiary: 0x939890, inverse: 0xEEF0EA, onInverse: 0x151714,
+        positive: 0xD9EF7E, warning: 0xE09A5A, critical: 0xE87A68,
+        accent: 0xD9EF7E, onAccent: 0x151714, primary: 0xD9EF7E, onPrimary: 0x151714, series: darkSeries,
+        cardOpacity: 0.78
+    )
+    static let watch = ThemeInk(
+        canvas: 0x070707, sidebar: 0x0F0F0E, card: 0x0F0F0E, raised: 0x1C1C1A, well: 0x050505,
+        text: 0xE9E8E3, secondary: 0x9A9A95, tertiary: 0x8C8C88, inverse: 0xE9E8E3, onInverse: 0x070707,
+        positive: 0xE9E8E3, warning: 0xFFB37A, critical: 0xFF5A1F,
+        accent: 0xFF5A1F, onAccent: 0x140A05, primary: 0xFF5A1F, onPrimary: 0x140A05, series: darkSeries
+    )
+
+    /// Every theme and appearance, by name.
+    static let all: [(name: String, ink: ThemeInk)] = [
+        ("Studio light", studioLight), ("Studio dark", studioDark), ("Drawing sheet", drawing),
+        ("Workstation", workstation), ("Inspection report", report), ("Field console", field), ("Watch station", watch)
+    ]
+}
+
+/// Contrast and colour difference of sRGB hex colours, as WCAG 2 and CIE 1976 define them.
+enum ColorMath {
+    private static func channels(_ hex: UInt32) -> [Double] {
+        [Double((hex >> 16) & 0xFF), Double((hex >> 8) & 0xFF), Double(hex & 0xFF)].map { $0 / 255 }
+    }
+
+    private static func linear(_ value: Double) -> Double {
+        value <= 0.04045 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4)
+    }
+
+    static func luminance(_ hex: UInt32) -> Double {
+        let rgb = channels(hex).map(linear)
+        return 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]
+    }
+
+    /// The WCAG contrast ratio, from 1 to 21.
+    static func contrast(_ first: UInt32, _ second: UInt32) -> Double {
+        let (a, b) = (luminance(first), luminance(second))
+        return (max(a, b) + 0.05) / (min(a, b) + 0.05)
+    }
+
+    private static func lab(_ hex: UInt32) -> [Double] {
+        let rgb = channels(hex).map(linear)
+        let x = (0.4124 * rgb[0] + 0.3576 * rgb[1] + 0.1805 * rgb[2]) / 0.95047
+        let y = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]
+        let z = (0.0193 * rgb[0] + 0.1192 * rgb[1] + 0.9505 * rgb[2]) / 1.08883
+        func f(_ t: Double) -> Double { t > 0.008856 ? cbrt(t) : 7.787 * t + 16 / 116 }
+        return [116 * f(y) - 16, 500 * (f(x) - f(y)), 200 * (f(y) - f(z))]
+    }
+
+    /// The CIE 1976 colour difference; about 2 is just noticeable, 20 and more is plainly distinct.
+    static func deltaE(_ first: UInt32, _ second: UInt32) -> Double {
+        let (a, b) = (lab(first), lab(second))
+        return sqrt(zip(a, b).map { ($0 - $1) * ($0 - $1) }.reduce(0, +))
+    }
+
+    /// A colour at some opacity laid over another, as it shows.
+    static func over(_ top: UInt32, opacity: Double, on bottom: UInt32) -> UInt32 {
+        guard opacity < 1 else { return top }
+        let mixed = zip(channels(top), channels(bottom)).map { UInt32((($0 * opacity + $1 * (1 - opacity)) * 255).rounded()) }
+        return mixed[0] << 16 | mixed[1] << 8 | mixed[2]
+    }
+}
+
 // MARK: - Shop declarations
 
 struct MachineProfile: Identifiable, Sendable, Equatable, Codable {

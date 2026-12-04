@@ -137,7 +137,6 @@ private struct WelcomeHero: View {
 private struct ActivityChart: View {
     let events: [LedgerEvent]
     @State private var range = 14
-    @Environment(\.accent) private var accent
 
     private struct Bucket: Identifiable {
         let day: Date
@@ -210,9 +209,8 @@ private struct ActivityChart: View {
         return start...end
     }
 
-    private var palette: [Color] {
-        [accent, accent.opacity(0.55), Palette.positive, Palette.warning, Palette.secondary, Palette.tertiary]
-    }
+    /// The theme's categorical series, one distinct colour per kind; status colours keep their meaning.
+    private var palette: [Color] { ThemeSpec.current.series }
 }
 
 private struct ShopReadiness: View {

@@ -35,6 +35,7 @@ struct HarnessSmokeTest {
         characteristicRules()
         dimensionRules()
         shopDraftRules()
+        themeRules()
 
         let app = URL(fileURLWithPath: CommandLine.arguments[1])
         let root = URL(fileURLWithPath: CommandLine.arguments[2])
@@ -336,6 +337,39 @@ struct HarnessSmokeTest {
             var edited = draft
             change(&edited)
             precondition(edited.book == nil && !edited.problems.isEmpty, "The editor refuses \(reason), as the hub would")
+        }
+    }
+
+    /// Every theme's text is readable on its grounds and its chart series can be told apart.
+    /// Minimums: text, secondary and tertiary text 4.5:1 on canvas, sidebar, card, raised and well
+    /// (WCAG AA for small text); text on accent, primary and inverse 4.5:1; status and accent colours,
+    /// used as marks and bold labels, 3:1; series colours 3:1 against the card and at least 20 apart (CIE76).
+    static func themeRules() {
+        precondition(abs(ColorMath.contrast(0x000000, 0xFFFFFF) - 21) < 1e-9 && abs(ColorMath.contrast(0x5B9BFF, 0xFFFFFF) - 2.77) < 0.01,
+                     "Contrast is the WCAG ratio")
+        for (name, ink) in ThemeInks.all {
+            let grounds = [ink.canvas, ink.sidebar, ink.shownCard, ink.raised, ink.well]
+            for (label, color, minimum) in [("text", ink.text, 4.5), ("secondary", ink.secondary, 4.5), ("tertiary", ink.tertiary, 4.5),
+                                            ("positive", ink.positive, 3.0), ("warning", ink.warning, 3.0),
+                                            ("critical", ink.critical, 3.0), ("accent", ink.accent, 3.0)] {
+                for ground in grounds {
+                    let ratio = ColorMath.contrast(color, ground)
+                    precondition(ratio >= minimum, "\(name): \(label) on \(String(ground, radix: 16)) is \(ratio), below \(minimum)")
+                }
+            }
+            for (label, fore, back) in [("on accent", ink.onAccent, ink.accent), ("on primary", ink.onPrimary, ink.primary),
+                                        ("on inverse", ink.onInverse, ink.inverse)] {
+                let ratio = ColorMath.contrast(fore, back)
+                precondition(ratio >= 4.5, "\(name): \(label) is \(ratio), below 4.5")
+            }
+            precondition(ink.series.count == 6, "\(name): one series colour per Activity category")
+            for (index, color) in ink.series.enumerated() {
+                precondition(ColorMath.contrast(color, ink.shownCard) >= 3, "\(name): series \(index) is too faint on the card")
+                for other in ink.series[(index + 1)...] {
+                    let difference = ColorMath.deltaE(color, other)
+                    precondition(difference >= 20, "\(name): series \(String(color, radix: 16)) and \(String(other, radix: 16)) differ by \(difference)")
+                }
+            }
         }
     }
 
