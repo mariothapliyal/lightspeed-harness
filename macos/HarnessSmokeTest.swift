@@ -20,6 +20,14 @@ struct HarnessSmokeTest {
         precondition(Format.cents(fromDecimalText: "1e300") == nil && Format.cents(fromDecimalText: "12.5") == 1250,
                      "A typed amount that cannot be held is refused")
 
+        // A read is applied only when it is the newest one and for the workspace now shown.
+        var order = ReadOrder()
+        let older = order.next(workspace: "a")
+        let newer = order.next(workspace: "a")
+        precondition(!order.isCurrent(older, workspace: "a") && order.isCurrent(newer, workspace: "a"),
+                     "An older read finishing last is dropped")
+        precondition(!order.isCurrent(newer, workspace: "b"), "A read for another workspace is dropped")
+
         let app = URL(fileURLWithPath: CommandLine.arguments[1])
         let root = URL(fileURLWithPath: CommandLine.arguments[2])
         let stlFixture = URL(fileURLWithPath: CommandLine.arguments[3])

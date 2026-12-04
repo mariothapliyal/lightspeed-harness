@@ -52,13 +52,15 @@ enum Defaults {
 }
 
 /// Everything read from disk in one refresh, built off the main thread.
+/// A state that could not be read is nil, so the last good one stays on screen.
 private struct Snapshot: Sendable {
-    let state: WorkspaceState
-    let shopState: WorkspaceState
+    let state: WorkspaceState?
+    let shopState: WorkspaceState?
     let events: [LedgerEvent]
     let profiles: [MachineProfile]
     let priceBook: PriceBook?
     let error: String?
+    let shopError: String?
 }
 
 @MainActor
@@ -74,6 +76,9 @@ final class WorkspaceStore: ObservableObject {
     @Published private(set) var options: [String: [DesignOption]] = [:]
     @Published private(set) var busy: [String: String] = [:]
     @Published private(set) var loaded = false
+    /// Why the last read of the workspace or shop failed. It stays until a read succeeds.
+    @Published private(set) var readError: String?
+    @Published private(set) var shopReadError: String?
     @Published var banner: Banner?
     @Published var importRequest: ImportRequest?
     @Published var selectedRevision: [String: String] = [:]
@@ -87,6 +92,11 @@ final class WorkspaceStore: ObservableObject {
     var productInfoAt: [String: Date] = [:]
     /// Rises with every change to the log, so an answer that was loading across one is dropped.
     var productGeneration = 0
+
+    private var refreshOrder = ReadOrder()
+    /// The workspace the state on screen was read from.
+    private var stateWorkspace: String?
+    private var shopWorkspace: String?
 
     private var reportCache: [String: JSON] = [:]
     private var drawingCache: [String: Drawing] = [:]
@@ -158,44 +168,79 @@ final class WorkspaceStore: ObservableObject {
         if case .product(let id) = route, state.products.product(id) == nil { route = .products }
     }
 
+    /// Names the data folder, tenant and shop a read is for.
+    var workspaceKey: String { "\(dataRoot.path)\n\(tenant)\n\(shopTenant)" }
+
     func refresh() async {
         guard let client, let shopClient else {
             banner = Banner(kind: .failure, title: "This copy of the app is missing its bundled harness.")
             return
         }
         let root = dataRoot
+        let workspace = workspaceKey
+        let ticket = refreshOrder.next(workspace: workspace)
         let snapshot = await Task.detached { () -> Snapshot in
             Self.loadSnapshot(client: client, shopClient: shopClient, root: root)
         }.value
-        if snapshot.state.seq != state.seq || snapshot.shopState.seq != shopState.seq {
-            invalidateProductInfo()
+        // A newer read was asked for, or the workspace changed, while this one ran.
+        guard refreshOrder.isCurrent(ticket, workspace: workspaceKey) else { return }
+        var moved = false
+        if let read = snapshot.state {
+            moved = moved || read.seq != state.seq || stateWorkspace != workspace
+            state = read
+            events = snapshot.events
+            stateWorkspace = workspace
+            readError = nil
+        } else {
+            if stateWorkspace != workspace {
+                // Never show another workspace's state under this one's name.
+                moved = moved || state != .empty
+                state = .empty
+                events = []
+                stateWorkspace = nil
+            }
+            readError = snapshot.error ?? "The workspace could not be read."
         }
-        state = snapshot.state
-        shopState = snapshot.shopState
-        events = snapshot.events
-        profiles = snapshot.profiles
-        priceBook = snapshot.priceBook
-        if let error = snapshot.error {
-            banner = Banner(kind: .failure, title: "Could not read the workspace", detail: error)
+        if let read = snapshot.shopState {
+            moved = moved || read.seq != shopState.seq || shopWorkspace != workspace
+            shopState = read
+            profiles = snapshot.profiles
+            priceBook = snapshot.priceBook
+            shopWorkspace = workspace
+            shopReadError = nil
+        } else {
+            if shopWorkspace != workspace {
+                moved = moved || shopState != .empty
+                shopState = .empty
+                profiles = []
+                priceBook = nil
+                shopWorkspace = nil
+            }
+            shopReadError = snapshot.shopError ?? "The shop could not be read."
         }
+        if moved { invalidateProductInfo() }
     }
 
     nonisolated private static func loadSnapshot(client: HarnessClient, shopClient: HarnessClient, root: URL) -> Snapshot {
         var error: String?
-        var state = WorkspaceState.empty
-        var shopState = WorkspaceState.empty
+        var shopError: String?
+        var state: WorkspaceState?
+        var shopState: WorkspaceState?
         do { state = WorkspaceState(json: try client.state()) } catch let failure { error = failure.localizedDescription }
-        do { shopState = WorkspaceState(json: try shopClient.state()) } catch {}
-        let events = LedgerEvent.read(from: root.appendingPathComponent(client.tenant).appendingPathComponent("events.jsonl"))
+        do { shopState = WorkspaceState(json: try shopClient.state()) } catch let failure { shopError = failure.localizedDescription }
+        let events = state == nil ? [] : LedgerEvent.read(
+            from: root.appendingPathComponent(client.tenant).appendingPathComponent("events.jsonl")
+        )
         let decoder = JSONDecoder()
-        let profiles = shopState.machineProfiles.values.compactMap { digest -> MachineProfile? in
+        let profiles = (shopState?.machineProfiles.values.map { $0 } ?? []).compactMap { digest -> MachineProfile? in
             guard let data = readArtifact(root: root, tenant: shopClient.tenant, digest: digest) else { return nil }
             return try? decoder.decode(MachineProfile.self, from: data)
         }.sorted { $0.name < $1.name }
-        let book = shopState.priceBook
+        let book = shopState?.priceBook
             .flatMap { readArtifact(root: root, tenant: shopClient.tenant, digest: $0) }
             .flatMap { try? decoder.decode(PriceBook.self, from: $0) }
-        return Snapshot(state: state, shopState: shopState, events: events, profiles: profiles, priceBook: book, error: error)
+        return Snapshot(state: state, shopState: shopState, events: events, profiles: profiles, priceBook: book,
+                        error: error, shopError: shopError)
     }
 
     nonisolated private static func version(_ executable: URL?) -> String {
@@ -295,6 +340,8 @@ final class WorkspaceStore: ObservableObject {
             banner = Banner(kind: .failure, title: "This copy of the app is missing its bundled harness.")
             return nil
         }
+        // A second click while the first is still running does nothing.
+        guard busy[key] == nil else { return nil }
         busy[key] = message
         defer { busy[key] = nil }
         do {

@@ -151,6 +151,7 @@ struct RootView: View {
                 TopBar()
                 Rectangle().fill(spec.nav == .glass ? Color.clear : Palette.hairline).frame(height: 1)
             }
+            ReadErrorStrip()
             ZStack(alignment: .bottom) {
                 page.frame(maxWidth: .infinity, maxHeight: .infinity)
                 BannerHost()
@@ -598,6 +599,28 @@ struct TopBar: View {
 }
 
 // MARK: - Banners
+
+/// Stays on screen while the last read of the workspace or shop failed, so the
+/// state shown is known to be the last good one, not the current log.
+struct ReadErrorStrip: View {
+    @EnvironmentObject private var store: WorkspaceStore
+
+    var body: some View {
+        if store.readError != nil || store.shopReadError != nil {
+            VStack(alignment: .leading, spacing: 6) {
+                if let error = store.readError {
+                    AlertRow(text: "Could not read the workspace. What is shown is the last good read.", tone: .critical, detail: error)
+                }
+                if let error = store.shopReadError {
+                    AlertRow(text: "Could not read the shop. Machines and prices shown are the last good read.", tone: .warning, detail: error)
+                }
+            }
+            .padding(.horizontal, 24).padding(.vertical, 10)
+            .background(Palette.raised)
+            .overlay(alignment: .bottom) { Divided() }
+        }
+    }
+}
 
 struct BannerHost: View {
     @EnvironmentObject private var store: WorkspaceStore

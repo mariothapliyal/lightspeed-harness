@@ -654,6 +654,30 @@ struct LedgerEvent: Identifiable, Sendable, Equatable {
     }
 }
 
+// MARK: - Reads in order
+
+/// Which workspace a read was asked for, and its place in the order reads were asked.
+struct ReadTicket: Sendable, Equatable {
+    let workspace: String
+    let number: Int
+}
+
+/// Hands out read tickets. An answer is applied only when its ticket is the
+/// newest one asked for and names the workspace that is current now, so a
+/// slow read for another workspace, or an older read, never lands on screen.
+struct ReadOrder: Sendable {
+    private(set) var latest = 0
+
+    mutating func next(workspace: String) -> ReadTicket {
+        latest += 1
+        return ReadTicket(workspace: workspace, number: latest)
+    }
+
+    func isCurrent(_ ticket: ReadTicket, workspace: String) -> Bool {
+        ticket.number == latest && ticket.workspace == workspace
+    }
+}
+
 // MARK: - Formatting
 
 enum Format {
