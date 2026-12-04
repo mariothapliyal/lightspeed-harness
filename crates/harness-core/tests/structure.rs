@@ -417,6 +417,49 @@ fn a_long_hub_finding_is_cut_and_the_check_is_still_recorded() {
 }
 
 #[test]
+fn a_structural_limit_is_met_at_equality_and_a_missing_frequency_cannot_decide() {
+    let root = tempfile::tempdir().unwrap();
+    let hub = open(root.path());
+    let fix = fixture(&hub);
+    let stiff = require(
+        &hub,
+        json!({ "check": "deflection_at_most", "feature": "side wall", "mm": "0.41" }),
+    );
+    let lively = require(
+        &hub,
+        json!({ "check": "first_frequency_at_least", "feature": "side wall", "hz": "204.156" }),
+    );
+    let livelier = require(
+        &hub,
+        json!({ "check": "first_frequency_at_least", "feature": "side wall", "hz": "300" }),
+    );
+    // Exactly at each limit passes; below the least frequency fails.
+    ok(record(&hub, &fix.first, &report(&fix.bracket, -0.41, None)));
+    assert_eq!(
+        checked(&hub, &fix.first, &stiff)["state"],
+        "verified_by_analysis"
+    );
+    assert_eq!(
+        checked(&hub, &fix.first, &lively)["state"],
+        "verified_by_analysis"
+    );
+    assert_eq!(checked(&hub, &fix.first, &livelier)["state"], "failed");
+    // A report without a natural frequency cannot decide a frequency limit.
+    let mut no_modes = report(&fix.bracket, -0.41, None);
+    no_modes["measurements"]
+        .as_object_mut()
+        .unwrap()
+        .remove("first_frequency_hz");
+    ok(record(&hub, &fix.first, &no_modes));
+    let row = checked(&hub, &fix.first, &lively);
+    assert_eq!(row["state"], "uncertain", "{row:#}");
+    assert!(row["reason"]
+        .as_str()
+        .unwrap()
+        .contains("no natural frequency"));
+}
+
+#[test]
 fn a_report_the_hub_cannot_trust_is_refused_and_writes_nothing() {
     let root = tempfile::tempdir().unwrap();
     let hub = open(root.path());
