@@ -1886,3 +1886,291 @@ fn a_forged_preference_set_by_a_non_approver_fails_replay() {
     let state = forge(&w, "mario", forged_sourcing(preference)).unwrap();
     assert!(state.products.sourcing.catalogue[&CatalogueId::parse("m5-screw").unwrap()].preferred);
 }
+
+/// A named-person decision written straight into the log: signed by an agent
+/// it fails replay with the action's words; signed by the approver the same
+/// entry replays, so the entry is otherwise valid. Each case is a fresh log,
+/// because a forged entry is written to disk.
+fn person_only(setup: impl Fn(&Hub, &Fixture) -> ProductEvent, action: &str) {
+    let w = world();
+    let f = fixture(&w.hub);
+    let record = setup(&w.hub, &f);
+    let error = forge(&w, "agent-1", record).unwrap_err().to_string();
+    assert!(
+        error.contains("not a declared approver") && error.contains(action),
+        "{error}"
+    );
+    let w = world();
+    let f = fixture(&w.hub);
+    let record = setup(&w.hub, &f);
+    forge(&w, "mario", record).unwrap();
+}
+
+/// Starts build `b1` of the fixture's first revision, as a named person.
+fn started(hub: &Hub, f: &Fixture) {
+    ok(product(
+        hub,
+        "mario",
+        ProductCommand::Build(BuildCommand::Start {
+            build: harness_core::BuildId::parse("b1").unwrap(),
+            revision: f.first.clone(),
+            quantity: 1,
+        }),
+    ));
+}
+
+fn forged(record: Value) -> ProductEvent {
+    serde_json::from_value(record).unwrap()
+}
+
+fn requirement(hub: &Hub, method: &str) -> Digest {
+    digest(
+        &ok(product(
+            hub,
+            "agent-1",
+            ProductCommand::Verify(VerificationCommand::AddRequirement {
+                content: serde_json::from_value(json!({
+                    "product": "box", "statement": "The lid closes by hand.", "source": "Brief",
+                    "method": method
+                }))
+                .unwrap(),
+            }),
+        )),
+        "requirement",
+    )
+}
+
+#[test]
+fn a_forged_build_finish_by_an_agent_fails_replay() {
+    person_only(
+        |hub, f| {
+            started(hub, f);
+            // Every line in hand, as a named person says.
+            let state = hub.state(&actor("mario").tenant).unwrap();
+            let build = harness_core::BuildId::parse("b1").unwrap();
+            for line in &state.products.builds.builds[&build].lines {
+                ok(product(
+                    hub,
+                    "mario",
+                    ProductCommand::Build(BuildCommand::SetStatus {
+                        build: build.clone(),
+                        line: LineRef {
+                            item: line.planned.item.clone(),
+                            unit: None,
+                            route: None,
+                        },
+                        status: Status::Received,
+                        source: Some(Source::Stock {
+                            note: "Shelf B2.".into(),
+                        }),
+                    }),
+                ));
+            }
+            forged(
+                json!({ "kind": "build", "record": { "build_event": "finished", "build": "b1" } }),
+            )
+        },
+        "finish a build",
+    );
+}
+
+#[test]
+fn a_forged_line_in_hand_by_an_agent_fails_replay() {
+    let set = |status: &str| {
+        let status = status.to_owned();
+        move |hub: &Hub, f: &Fixture| {
+            started(hub, f);
+            forged(json!({ "kind": "build", "record": {
+                "build_event": "status_set", "build": "b1", "line": 0, "status": status,
+                "source": { "from": "stock", "note": "Shelf B2." }
+            } }))
+        }
+    };
+    person_only(set("received"), "mark a line received or made");
+    // Ordering is open to an agent, on replay as when planned.
+    let w = world();
+    let f = fixture(&w.hub);
+    let record = set("ordered")(&w.hub, &f);
+    forge(&w, "agent-1", record).unwrap();
+}
+
+#[test]
+fn a_forged_line_made_by_an_agent_fails_replay() {
+    // A revision that makes the plate in house, so its line can be made; the
+    // agent may move it to in_work.
+    person_only(
+        |hub, f| {
+            let made = digest(
+                &ok(product(
+                    hub,
+                    "agent-1",
+                    ProductCommand::Revise {
+                        product: box_id(),
+                        parent: Some(f.first.clone()),
+                        lines: serde_json::from_value(json!([
+                            { "designator": "P1", "item": { "part_revision": f.plate }, "quantity": { "value": 1, "unit": "each" }, "route": "make" }
+                        ]))
+                        .unwrap(),
+                        change: Some(
+                            serde_json::from_value(json!({ "reason": "Make the plate in house." }))
+                                .unwrap(),
+                        ),
+                    },
+                )),
+                "product_revision",
+            );
+            ok(product(
+                hub,
+                "mario",
+                ProductCommand::Build(BuildCommand::Start {
+                    build: harness_core::BuildId::parse("b1").unwrap(),
+                    revision: made,
+                    quantity: 1,
+                }),
+            ));
+            ok(product(
+                hub,
+                "agent-1",
+                ProductCommand::Build(BuildCommand::SetStatus {
+                    build: harness_core::BuildId::parse("b1").unwrap(),
+                    line: LineRef {
+                        item: serde_json::from_value(json!({ "part_revision": f.plate })).unwrap(),
+                        unit: None,
+                        route: None,
+                    },
+                    status: Status::InWork,
+                    source: None,
+                }),
+            ));
+            forged(json!({ "kind": "build", "record": {
+                "build_event": "status_set", "build": "b1", "line": 0, "status": "made",
+                "source": { "from": "stock", "note": "Shelf B2." }
+            } }))
+        },
+        "mark a line received or made",
+    );
+}
+
+#[test]
+fn a_forged_delivery_by_an_agent_fails_replay() {
+    person_only(
+        |hub, f| {
+            started(hub, f);
+            forged(
+                json!({ "kind": "build", "record": { "build_event": "units", "record": {
+                "unit_event": "received", "build": "b1", "line": 0, "quantity": "1", "lot": "lot-a",
+                "source": { "from": "stock", "note": "Shelf B2." }
+            } } }),
+            )
+        },
+        "record that items arrived",
+    );
+}
+
+#[test]
+fn a_forged_assembly_confirmation_by_an_agent_fails_replay() {
+    person_only(
+        |hub, f| {
+            let planned = ok(product(
+                hub,
+                "agent-1",
+                ProductCommand::Build(BuildCommand::Units(
+                    harness_core::lots::UnitCommand::PlanAssembly {
+                        revision: f.first.clone(),
+                        steps: serde_json::from_value(json!([
+                            { "title": "Place the plate", "tool": "by hand", "items": [{ "part_revision": f.plate }] },
+                            { "title": "Drive the screws", "tool": "4 mm hex key", "items": [{ "catalogue": "screw" }] }
+                        ]))
+                        .unwrap(),
+                    },
+                )),
+            ));
+            forged(
+                json!({ "kind": "build", "record": { "build_event": "units", "record": {
+                "unit_event": "assembly_confirmed", "revision": f.first, "plan": planned.metadata["plan"]
+            } } }),
+            )
+        },
+        "confirm an assembly order",
+    );
+}
+
+#[test]
+fn a_forged_requirement_confirmation_by_an_agent_fails_replay() {
+    person_only(
+        |hub, _| {
+            let requirement = requirement(hub, "inspection");
+            forged(json!({ "kind": "verification", "record": {
+                "verification": "requirement_confirmed", "requirement": requirement
+            } }))
+        },
+        "confirm a product requirement",
+    );
+}
+
+#[test]
+fn a_forged_requirement_withdrawal_by_an_agent_fails_replay() {
+    person_only(
+        |hub, _| {
+            let requirement = requirement(hub, "inspection");
+            forged(json!({ "kind": "verification", "record": {
+                "verification": "requirement_withdrawn", "requirement": requirement,
+                "reason": "Not needed."
+            } }))
+        },
+        "withdraw a product requirement",
+    );
+}
+
+#[test]
+fn a_forged_assumption_answer_by_an_agent_fails_replay() {
+    person_only(
+        |hub, _| {
+            let assumption = digest(
+                &ok(product(
+                    hub,
+                    "agent-1",
+                    ProductCommand::Verify(VerificationCommand::RecordAssumption {
+                        content: serde_json::from_value(json!({
+                            "product": "box", "question": "What is the wall made of?", "assumed": "Timber studs."
+                        }))
+                        .unwrap(),
+                        revisions: vec![],
+                    }),
+                )),
+                "assumption",
+            );
+            forged(json!({ "kind": "verification", "record": {
+                "verification": "assumption_answered", "assumption": assumption,
+                "confirmed": true, "answer": null
+            } }))
+        },
+        "answer an assumption",
+    );
+}
+
+#[test]
+fn a_forged_witnessed_demonstration_by_an_agent_fails_replay() {
+    person_only(
+        |hub, f| {
+            let requirement = requirement(hub, "demonstration");
+            ok(product(
+                hub,
+                "mario",
+                ProductCommand::Verify(VerificationCommand::ConfirmRequirement {
+                    requirement: requirement.clone(),
+                }),
+            ));
+            forged(json!({ "kind": "verification", "record": {
+                "verification": "result_recorded",
+                "content": {
+                    "requirement": requirement, "product_revision": f.first,
+                    "method": "demonstration", "outcome": "passed", "truth": "reported",
+                    "by_hub": false, "finding": "The lid closed by hand.",
+                    "build": null, "artifact": null
+                }
+            } }))
+        },
+        "witness a demonstration",
+    );
+}

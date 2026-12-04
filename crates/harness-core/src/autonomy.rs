@@ -386,11 +386,42 @@ impl AutonomyEvent {
 /// module, with the same words. `products` is the state before the event.
 fn needs_person(record: &ProductEvent, products: &ProductState) -> Option<&'static str> {
     use crate::assembly::AssemblyEvent;
+    use crate::build::BuildEvent;
     use crate::gate::GateEvent;
+    use crate::lots::UnitEvent;
     use crate::sourcing::SourcingEvent;
     use crate::study::StudyEvent;
+    use crate::verification::{Method, VerificationEvent};
     match record {
         ProductEvent::Autonomy { record } => record.needs_person(),
+        ProductEvent::Build { record } => match record {
+            BuildEvent::Finished { .. } => Some("finish a build"),
+            // Only "received" and "made" say that items are in hand.
+            BuildEvent::StatusSet { status, .. } if status.is_done() => {
+                Some("mark a line received or made")
+            }
+            BuildEvent::Units {
+                record: UnitEvent::Received { .. },
+            } => Some("record that items arrived"),
+            BuildEvent::Units {
+                record: UnitEvent::AssemblyConfirmed { .. },
+            } => Some("confirm an assembly order"),
+            _ => None,
+        },
+        ProductEvent::Verification { record } => match record {
+            VerificationEvent::RequirementConfirmed { .. } => Some("confirm a product requirement"),
+            VerificationEvent::RequirementWithdrawn { .. } => {
+                Some("withdraw a product requirement")
+            }
+            VerificationEvent::AssumptionAnswered { .. } => Some("answer an assumption"),
+            // A witnessed demonstration; a hub check is the hub's own result.
+            VerificationEvent::ResultRecorded { content }
+                if content.method == Method::Demonstration && !content.by_hub =>
+            {
+                Some("witness a demonstration")
+            }
+            _ => None,
+        },
         ProductEvent::Gate {
             record: GateEvent::Accepted { .. },
         } => Some("accept a gate finding"),
