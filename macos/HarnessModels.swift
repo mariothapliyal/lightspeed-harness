@@ -640,7 +640,8 @@ struct LedgerEvent: Identifiable, Sendable, Equatable {
         }
         var inner = record["record"] ?? .null
         if let deeper = inner["record"], inner["build_event"]?.string == "units" { inner = deeper }
-        for tag in ["sourcing", "build_event", "unit_event", "verification", "design_event", "assembly_event", "study_event"] {
+        for tag in ["sourcing", "build_event", "unit_event", "verification", "design_event", "assembly_event", "study_event",
+                    "gate_event", "autonomy_event"] {
             if let what = inner[tag]?.string {
                 return "Product: \(what.replacingOccurrences(of: "_", with: " "))"
             }
@@ -796,8 +797,37 @@ enum Format {
         String(digest.prefix(length))
     }
 
-    /// A readable identifier made from a file or part name.
-    static func slug(_ text: String) -> String {
+    /// The hub's rule for a tenant, actor, product or other name: 1 to 64
+    /// characters from a-z, 0-9, - and _. Checked, never rewritten.
+    static func isIdentifier(_ text: String) -> Bool {
+        !text.isEmpty && text.utf8.count <= 64 && text.utf8.allSatisfy {
+            ($0 >= 0x61 && $0 <= 0x7A) || ($0 >= 0x30 && $0 <= 0x39) || $0 == 0x2D || $0 == 0x5F
+        }
+    }
+
+    /// A percentage typed as "12.5" (or "12,5") as basis points, the same in every locale; at most 100%.
+    static func basisPoints(fromPercent text: String) -> Int? {
+        let typed = text.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ",", with: ".")
+        guard typed.wholeMatch(of: /[0-9]{1,3}(\.[0-9]{1,2})?/) != nil else { return nil }
+        let parts = typed.split(separator: ".", omittingEmptySubsequences: false)
+        guard let whole = parts.first.flatMap({ Int($0) }) else { return nil }
+        let fraction = parts.count > 1 ? Int(parts[1].padding(toLength: 2, withPad: "0", startingAt: 0)) ?? 0 : 0
+        let points = whole * 100 + fraction
+        return points <= 10_000 ? points : nil
+    }
+
+    /// Basis points as a percentage, such as "12.5", the same in every locale.
+    static func percentText(basisPoints: Int) -> String {
+        let whole = basisPoints / 100
+        let fraction = abs(basisPoints % 100)
+        guard fraction != 0 else { return "\(whole)" }
+        let digits = fraction % 10 == 0 ? "\(fraction / 10)" : String(format: "%02d", fraction)
+        return "\(whole).\(digits)"
+    }
+
+    /// A readable identifier made from a file or part name, or `fallback` when
+    /// the name has no ASCII letters or digits.
+    static func slug(_ text: String, fallback: String = "part") -> String {
         let lowered = text.lowercased()
         var result = ""
         var lastWasDash = false
@@ -811,7 +841,7 @@ enum Format {
             }
         }
         while result.hasSuffix("-") { result.removeLast() }
-        return result.isEmpty ? "part" : String(result.prefix(48))
+        return result.isEmpty ? fallback : String(result.prefix(48))
     }
 }
 
@@ -961,6 +991,10 @@ struct ProductsModel: Sendable, Equatable {
     let builds: [BuildRecord]
     let requirements: [ProductRequirementRecord]
     let studies: Int
+    /// The highest gate level each product revision holds.
+    let heldLevels: [String: String]
+
+    static let levelOrder = ["concept", "prototype", "pilot", "production"]
 
     init(json: JSON) {
         products = (json["products"]?.object ?? [:]).map { id, value in
@@ -1016,9 +1050,28 @@ struct ProductsModel: Sendable, Equatable {
             )
         }.sorted { $0.statement < $1.statement }
         studies = json["studies"]?["studies"]?.object?.count ?? 0
+        var held: [String: String] = [:]
+        for pass in json["gates"]?["passes"]?.array ?? [] {
+            guard let revision = pass["product_revision"]?.string, let level = pass["level"]?.string else { continue }
+            let rank = Self.levelOrder.firstIndex(of: level) ?? -1
+            if let known = held[revision], (Self.levelOrder.firstIndex(of: known) ?? -1) >= rank { continue }
+            held[revision] = level
+        }
+        heldLevels = held
     }
 
     func product(_ id: String) -> ProductRecord? { products.first { $0.id == id } }
+
+    /// The highest gate level a product revision holds, if any.
+    func heldLevel(of revision: String) -> String? {
+        heldLevels[revision]
+    }
+
+    /// Whether a new revision of this product is a change that needs a reason:
+    /// the hub asks for one once the latest revision holds a gate level.
+    func changeNeedsReason(_ product: ProductRecord) -> Bool {
+        product.revisions.last.map { heldLevels[$0] != nil } ?? false
+    }
 
     func latestRevision(of product: ProductRecord) -> ProductRevisionRecord? {
         product.revisions.last.flatMap { revisions[$0] }
@@ -1026,6 +1079,107 @@ struct ProductsModel: Sendable, Equatable {
 
     func builds(of product: ProductRecord) -> [BuildRecord] {
         builds.filter { product.revisions.contains($0.productRevision) }
+    }
+}
+
+/// What a person enters to record a supplier's listing. Everything is checked
+/// here before it is sent, so a refusal never costs what was typed.
+struct OfferDraft: Sendable {
+    var item: ItemRef
+    var supplier = ""
+    var url = ""
+    var price = ""
+    var currency = "NZD"
+    var gstIncluded = true
+    var packSize = ""
+    var packUnit = "each"
+    var leadDays = ""
+    var capture: URL?
+
+    /// The capture types the hub tells from a file name.
+    static let captureExtensions = ["html", "htm", "pdf", "txt", "png", "jpg", "jpeg"]
+
+    /// A price of one pack as whole cents: up to 12 digits and 2 decimals, above zero.
+    static func minorUnits(_ text: String) -> Int? {
+        let typed = text.trimmingCharacters(in: .whitespaces)
+        guard typed.wholeMatch(of: /[0-9]{1,12}(\.[0-9]{1,2})?/) != nil else { return nil }
+        let parts = typed.split(separator: ".", omittingEmptySubsequences: false)
+        guard let whole = parts.first.flatMap({ Int($0) }) else { return nil }
+        let fraction = parts.count > 1 ? Int(parts[1].padding(toLength: 2, withPad: "0", startingAt: 0)) ?? 0 : 0
+        let cents = whole * 100 + fraction
+        return cents > 0 ? cents : nil
+    }
+
+    /// A lead time as a whole number of days the hub can hold (a u32).
+    static func leadDays(_ text: String) -> Int? {
+        let typed = text.trimmingCharacters(in: .whitespaces)
+        guard typed.wholeMatch(of: /[0-9]{1,10}/) != nil, let days = UInt32(typed) else { return nil }
+        return Int(days)
+    }
+
+    var minorUnits: Int? { Self.minorUnits(price) }
+
+    /// The link, when it starts exactly with https:// or http:// as the hub requires.
+    var link: String? {
+        let typed = url.trimmingCharacters(in: .whitespaces)
+        return typed.hasPrefix("https://") || typed.hasPrefix("http://") ? typed : nil
+    }
+
+    /// The currency as a three-letter code, such as NZD.
+    var currencyCode: String? {
+        let code = currency.trimmingCharacters(in: .whitespaces).uppercased()
+        return code.wholeMatch(of: /[A-Z]{3}/) != nil ? code : nil
+    }
+
+    private func filled(_ text: String) -> Bool { !text.trimmingCharacters(in: .whitespaces).isEmpty }
+
+    /// What is wrong with what has been typed so far, in words.
+    var problems: [String] {
+        var found: [String] = []
+        if filled(url) && link == nil { found.append("The link must start with https:// or http://.") }
+        if filled(price) && minorUnits == nil {
+            found.append("The price must be a number above zero, with up to 12 digits and 2 decimals, such as 11.50.")
+        }
+        if filled(price) && currencyCode == nil { found.append("The currency must be a three-letter code, such as NZD.") }
+        if filled(leadDays) && Self.leadDays(leadDays) == nil { found.append("The lead time must be a whole number of days, such as 14.") }
+        if let capture, !Self.captureExtensions.contains(capture.pathExtension.lowercased()) {
+            found.append("The saved copy must be a .html, .htm, .pdf, .txt, .png, .jpg or .jpeg file.")
+        }
+        return found
+    }
+
+    var isReady: Bool { problems.isEmpty && filled(supplier) && link != nil && capture != nil }
+
+    /// The offer file the hub reads.
+    var spec: JSON {
+        var fields: [String: JSON] = [
+            "item": .object([item.kind: .string(item.reference)]),
+            "supplier": .string(supplier.trimmingCharacters(in: .whitespaces)),
+            "url": .string(link ?? url.trimmingCharacters(in: .whitespaces))
+        ]
+        if let minor = minorUnits, let code = currencyCode {
+            fields["price"] = .object([
+                "minor_units": .number(Double(minor)), "currency": .string(code),
+                "gst": .string(gstIncluded ? "included" : "excluded")
+            ])
+        }
+        if filled(packSize) {
+            fields["pack"] = .object(["value": .string(packSize.trimmingCharacters(in: .whitespaces)), "unit": .string(packUnit)])
+        }
+        if let days = Self.leadDays(leadDays) { fields["lead_time_days"] = .number(Double(days)) }
+        return .object(fields)
+    }
+}
+
+/// The sourcing policy file the form writes.
+enum SourcingPolicyForm {
+    /// A change keeps what the form does not show, such as declared exchange rates.
+    static func json(keeping existing: JSON?, validityDays: Int, gstBasisPoints: Int, approvers: [String]) -> JSON {
+        var fields = existing?.object ?? [:]
+        fields["offer_validity_days"] = .number(Double(validityDays))
+        fields["gst_basis_points"] = .number(Double(gstBasisPoints))
+        fields["approvers"] = .array(approvers.map(JSON.string))
+        return .object(fields)
     }
 }
 

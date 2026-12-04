@@ -146,20 +146,35 @@ private struct NewProductSheet: View {
     @EnvironmentObject private var store: WorkspaceStore
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
+    @State private var identifier = ""
+    @State private var identifierEdited = false
     @State private var file: URL?
+    @State private var sending = false
+    @State private var failure: Banner?
 
     private var trimmed: String { name.trimmingCharacters(in: .whitespaces) }
-    private var taken: Bool { store.state.products.product(Format.slug(trimmed)) != nil }
+    private var validIdentifier: Bool { Format.isIdentifier(identifier) }
+    private var taken: Bool { store.state.products.product(identifier) != nil }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             Text("New product").font(Typeface.title).foregroundStyle(Palette.text)
             LabeledField(label: "Name") {
                 TextField("Bench stand", text: $name).textFieldStyle(.plain).fieldStyle()
+                    .onChange(of: name) { value in
+                        if !identifierEdited { identifier = Format.slug(value.trimmingCharacters(in: .whitespaces), fallback: "") }
+                    }
             }
-            if !trimmed.isEmpty {
-                MonoLabel(taken ? "A product with this identifier exists" : "Identifier · \(Format.slug(trimmed))",
-                          color: taken ? Palette.critical : Palette.tertiary)
+            LabeledField(label: "Identifier") {
+                TextField("bench-stand", text: Binding(get: { identifier }, set: { identifier = $0; identifierEdited = true }))
+                    .textFieldStyle(.plain).fieldStyle().font(Typeface.mono(12))
+            }
+            if !identifier.isEmpty && !validIdentifier {
+                MonoLabel("Use 1 to 64 characters from a to z, 0 to 9, - and _", color: Palette.critical)
+            } else if taken {
+                MonoLabel("A product with this identifier exists", color: Palette.critical)
+            } else if !trimmed.isEmpty && identifier.isEmpty {
+                MonoLabel("Type an identifier: this name has no letters a to z to make one from", color: Palette.tertiary)
             }
             LabeledField(label: "Parts list · optional") {
                 HStack {
@@ -171,17 +186,25 @@ private struct NewProductSheet: View {
             }
             Text("A parts list is a cad-to-bom bom.toml, a CSV or a Markdown table with Name and Qty columns. Rows it cannot read exactly are refused and listed; nothing is guessed.")
                 .font(Typeface.caption).foregroundStyle(Palette.secondary).fixedSize(horizontal: false, vertical: true)
+            SheetFailure(banner: failure)
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }.buttonStyle(GhostButtonStyle()).keyboardShortcut(.cancelAction)
-                Button("Create") {
+                Button {
                     let chosen = file
-                    dismiss()
-                    Task { await store.createProduct(name: trimmed, partsList: chosen) }
+                    Task {
+                        sending = true
+                        failure = nil
+                        let made = await store.createProduct(id: identifier, name: trimmed, partsList: chosen)
+                        sending = false
+                        if made { dismiss() } else { failure = store.failureBanner }
+                    }
+                } label: {
+                    BusyLabel(title: "Create", systemImage: "plus", busy: sending)
                 }
                 .buttonStyle(AccentButtonStyle())
                 .keyboardShortcut(.defaultAction)
-                .disabled(trimmed.isEmpty || taken)
+                .disabled(trimmed.isEmpty || !validIdentifier || taken || sending)
             }
         }
         .padding(24)
@@ -202,10 +225,19 @@ enum ProductTab: Hashable {
     case bom, cost, sourcing, build, requirements
 }
 
+/// A product command that records a revision and waits for the reason the hub asks for.
+struct ChangeRequest: Identifiable {
+    enum Kind { case importList(URL), update }
+    let id = UUID()
+    let product: ProductRecord
+    let kind: Kind
+}
+
 struct ProductPage: View {
     let productID: String
     @EnvironmentObject private var store: WorkspaceStore
     @State private var tab = ProductTab.bom
+    @State private var change: ChangeRequest?
 
     private var model: ProductsModel { store.state.products }
     private var product: ProductRecord? { model.product(productID) }
@@ -226,8 +258,9 @@ struct ProductPage: View {
                     Panel("No revision yet") {
                         EmptyState(icon: "list.bullet.rectangle", title: "Add a parts list",
                                    message: "Import a cad-to-bom bom.toml, a CSV or a Markdown table with Name and Qty columns.") {
-                            Button("Import parts list…") { Task { await store.chooseAndImportPartsList(product: product.id) } }
+                            Button("Import parts list…") { importList(product) }
                                 .buttonStyle(PrimaryButtonStyle())
+                                .disabled(store.isBusy("product"))
                         }
                     }
                 }
@@ -237,11 +270,50 @@ struct ProductPage: View {
         }
     }
 
-    private func importButton(_ product: ProductRecord) -> some View {
-        Button { Task { await store.chooseAndImportPartsList(product: product.id) } } label: {
-            BusyLabel(title: "Import parts list…", systemImage: "square.and.arrow.down", busy: store.isBusy("product"))
+    /// Imports onto the latest revision; the label says so when an older one is on screen.
+    private func importButton(_ product: ProductRecord, isLatest: Bool = true) -> some View {
+        Button { importList(product) } label: {
+            BusyLabel(title: isLatest ? "Import parts list…" : "Import onto rev \(product.revisions.count) (latest)…",
+                      systemImage: "square.and.arrow.down", busy: store.isBusy("product"))
         }
         .buttonStyle(GhostButtonStyle())
+        .disabled(store.isBusy("product"))
+        .help(isLatest ? "Adds the rows to this revision as a new revision"
+              : "An import always adds to the latest revision, rev \(product.revisions.count), not the older one shown")
+    }
+
+    private func importList(_ product: ProductRecord) {
+        guard let file = store.choosePartsList() else { return }
+        if store.state.products.changeNeedsReason(product) {
+            change = ChangeRequest(product: product, kind: .importList(file))
+        } else {
+            Task { await store.importPartsList(product: product.id, file: file) }
+        }
+    }
+
+    /// Records a revision that names the latest parts, asking for the reason when the hub needs one.
+    private func update(_ product: ProductRecord) {
+        if store.state.products.changeNeedsReason(product) {
+            change = ChangeRequest(product: product, kind: .update)
+        } else {
+            Task { await store.updateProduct(product.id) }
+        }
+    }
+
+    private func reasonSheet(_ request: ChangeRequest) -> some View {
+        let product = request.product
+        let held = product.revisions.last.flatMap { store.state.products.heldLevel(of: $0) } ?? "a gate level"
+        return TextPromptSheet(
+            title: "Why is this change made?",
+            message: "Rev \(product.revisions.count) of \(product.name) holds \(held), so the hub records a new revision only as a change with its reason. The reason is recorded with your name.",
+            placeholder: "Supplier changed the bracket", action: "Record the change"
+        ) { reason in
+            switch request.kind {
+            case .importList(let file): await store.importPartsList(product: product.id, file: file, reason: reason)
+            case .update: await store.updateProduct(product.id, reason: reason)
+            }
+        }
+        .environmentObject(store)
     }
 
     private func page(_ product: ProductRecord, _ revision: ProductRevisionRecord) -> some View {
@@ -249,20 +321,21 @@ struct ProductPage: View {
         let number = (product.revisions.firstIndex(of: revision.id) ?? 0) + 1
         return PageScaffold(title: product.name, subtitle: "\(revision.lines.count) lines · revision \(number) of \(product.revisions.count)") {
             revisionMenu(product, revision, number: number, isLatest: isLatest)
-            importButton(product)
+            importButton(product, isLatest: isLatest)
             exportMenu(product, revision)
         } content: {
             Segmented(options: [
                 (ProductTab.bom, "BOM"), (.cost, "COST"), (.sourcing, "SOURCING"), (.build, "BUILD"), (.requirements, "REQUIREMENTS")
             ], selection: $tab)
             switch tab {
-            case .bom: BOMTab(product: product, revision: revision, isLatest: isLatest).id(revision.id)
+            case .bom: BOMTab(product: product, revision: revision, isLatest: isLatest, update: { update(product) }).id(revision.id)
             case .cost: CostTab(revision: revision, openSourcing: { tab = .sourcing })
             case .sourcing: SourcingTab(revision: revision)
             case .build: BuildTab(product: product, revision: revision)
             case .requirements: RequirementsTab(revision: revision)
             }
         }
+        .sheet(item: $change) { request in reasonSheet(request) }
     }
 
     private func revisionMenu(_ product: ProductRecord, _ revision: ProductRevisionRecord, number: Int, isLatest: Bool) -> some View {
@@ -361,6 +434,7 @@ private struct BOMTab: View {
     let product: ProductRecord
     let revision: ProductRevisionRecord
     let isLatest: Bool
+    let update: () -> Void
     @EnvironmentObject private var store: WorkspaceStore
     @State private var flat = false
     @State private var selection: String?
@@ -379,10 +453,11 @@ private struct BOMTab: View {
                         AlertRow(text: "Line\(outOfDate.count == 1 ? "" : "s") \(outOfDate.joined(separator: ", ")) name\(outOfDate.count == 1 ? "s" : "") a part revision that is not the latest.",
                                  tone: .warning, detail: "Nothing changes by itself")
                         if isLatest {
-                            Button { Task { await store.updateProduct(product.id) } } label: {
+                            Button(action: update) {
                                 BusyLabel(title: "Update to latest parts", systemImage: "arrow.triangle.2.circlepath", busy: store.isBusy("product"))
                             }
                             .buttonStyle(PrimaryButtonStyle())
+                            .disabled(store.isBusy("product"))
                         }
                     }
                     .card(padding: 12)
@@ -420,7 +495,7 @@ private struct BOMTab: View {
         let designator = line["designator"]?.string ?? ""
         let item = ItemRef(line["item"])
         let selected = (selection ?? revision.lines.first?.designator) == designator
-        let current = line["current"]?.bool ?? true
+        let current = line["current"]?.bool
         return Button { selection = designator } label: {
             HStack(spacing: 12) {
                 Text(designator).font(Typeface.mono(11.5, .medium)).frame(width: 54, alignment: .leading)
@@ -431,7 +506,7 @@ private struct BOMTab: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 Text("\(line["quantity"]?["value"]?.string ?? "") \(line["quantity"]?["unit"]?.string ?? "")").frame(width: 70, alignment: .trailing)
                 HStack { Spacer(); StatusPill(text: readable(line["route"]?.string ?? "").uppercased(), tone: .forRoute(line["route"]?.string ?? "")) }.frame(width: 96)
-                HStack { Spacer(); StatusPill(text: current ? "CURRENT" : "OUT OF DATE", tone: current ? .neutral : .warning) }.frame(width: 96)
+                HStack { Spacer(); StatusPill(text: current.map { $0 ? "CURRENT" : "OUT OF DATE" } ?? "—", tone: current == false ? .warning : .neutral) }.frame(width: 96)
             }
             .font(Typeface.mono(11.5))
             .foregroundStyle(Palette.text)

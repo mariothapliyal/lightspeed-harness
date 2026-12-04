@@ -2,32 +2,60 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Asks for one line of text, such as a reason.
+extension WorkspaceStore {
+    /// The failure the last command showed, for a sheet that stays open after it.
+    var failureBanner: Banner? { banner?.kind == .failure ? banner : nil }
+}
+
+/// The refusal that kept a sheet open, shown inside the sheet.
+struct SheetFailure: View {
+    let banner: Banner?
+
+    var body: some View {
+        if let banner {
+            AlertRow(text: banner.title, tone: .critical, detail: banner.detail)
+        }
+    }
+}
+
+/// Asks for one line of text, such as a reason. It stays open, with what was
+/// typed, until the command succeeds.
 struct TextPromptSheet: View {
     let title: String
     let message: String
     let placeholder: String
     let action: String
-    let onSubmit: (String) -> Void
+    let onSubmit: (String) async -> Bool
+    @EnvironmentObject private var store: WorkspaceStore
     @Environment(\.dismiss) private var dismiss
     @State private var text = ""
+    @State private var sending = false
+    @State private var failure: Banner?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text(title).font(Typeface.title).foregroundStyle(Palette.text)
             Text(message).font(Typeface.caption).foregroundStyle(Palette.secondary).fixedSize(horizontal: false, vertical: true)
             TextField(placeholder, text: $text).textFieldStyle(.plain).fieldStyle()
+            SheetFailure(banner: failure)
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }.buttonStyle(GhostButtonStyle()).keyboardShortcut(.cancelAction)
-                Button(action) {
+                Button {
                     let value = text.trimmingCharacters(in: .whitespaces)
-                    dismiss()
-                    onSubmit(value)
+                    Task {
+                        sending = true
+                        failure = nil
+                        let done = await onSubmit(value)
+                        sending = false
+                        if done { dismiss() } else { failure = store.failureBanner }
+                    }
+                } label: {
+                    BusyLabel(title: action, systemImage: "checkmark", busy: sending)
                 }
                 .buttonStyle(AccentButtonStyle())
                 .keyboardShortcut(.defaultAction)
-                .disabled(text.trimmingCharacters(in: .whitespaces).isEmpty)
+                .disabled(text.trimmingCharacters(in: .whitespaces).isEmpty || sending)
             }
         }
         .padding(24)
@@ -91,8 +119,8 @@ struct CostTab: View {
                      caption: "\(money(toBuy, "incl_gst_cents")) incl GST · whole packs", tone: complete ? .positive : .warning, icon: "cart")
             StatTile(label: "Used by the build", value: money(used, "ex_gst_cents"), unit: "ex GST",
                      caption: "\(money(used, "incl_gst_cents")) incl GST", icon: "shippingbox")
-            StatTile(label: "Lines without a price", value: "\(build["unpriced_lines"]?.int ?? 0)",
-                     caption: "\(build["estimated_lines"]?.int ?? 0) estimated · \(build["stale_lines"]?.int ?? 0) stale",
+            StatTile(label: "Lines without a price", value: build["unpriced_lines"]?.int.map(String.init) ?? "—",
+                     caption: "\(build["estimated_lines"]?.int.map(String.init) ?? "—") estimated · \(build["stale_lines"]?.int.map(String.init) ?? "—") stale",
                      tone: (build["unpriced_lines"]?.int ?? 0) > 0 ? .critical : .neutral, icon: "questionmark.circle")
             StatTile(label: "Longest lead time", value: lead.map { "\($0)" } ?? "—", unit: lead == nil ? nil : "days",
                      caption: unstated == 0 ? "Every line states one" : "\(unstated) line\(unstated == 1 ? "" : "s") state none",
@@ -121,7 +149,8 @@ struct CostTab: View {
             TableHeader(columns: [
                 Column(title: "Item"), Column(title: "Need", width: 80, alignment: .trailing),
                 Column(title: "Basis", width: 90, alignment: .trailing), Column(title: "Buy ex GST", width: 96, alignment: .trailing),
-                Column(title: "Incl GST", width: 96, alignment: .trailing), Column(title: "Used ex GST", width: 96, alignment: .trailing)
+                Column(title: "Incl GST", width: 96, alignment: .trailing), Column(title: "Used ex GST", width: 96, alignment: .trailing),
+                Column(title: "Used incl", width: 96, alignment: .trailing)
             ])
             Divided()
             ForEach(lines.indices, id: \.self) { index in
@@ -139,6 +168,7 @@ struct CostTab: View {
                     Text(money(line["to_buy"], "ex_gst_cents")).frame(width: 96, alignment: .trailing)
                     Text(money(line["to_buy"], "incl_gst_cents")).foregroundStyle(Palette.secondary).frame(width: 96, alignment: .trailing)
                     Text(money(line["consumed"], "ex_gst_cents")).foregroundStyle(Palette.secondary).frame(width: 96, alignment: .trailing)
+                    Text(money(line["consumed"], "incl_gst_cents")).foregroundStyle(Palette.tertiary).frame(width: 96, alignment: .trailing)
                 }
                 .font(Typeface.mono(11.5)).foregroundStyle(Palette.text)
                 .padding(.horizontal, 14).padding(.vertical, 10)
@@ -170,16 +200,24 @@ struct CostTab: View {
     }
 
     private func suppliers(_ suppliers: [JSON]) -> some View {
-        Panel("By supplier") {
+        Panel("By supplier", subtitle: "To buy, in whole packs.") {
             VStack(alignment: .leading, spacing: 10) {
                 ForEach(suppliers.indices, id: \.self) { index in
                     let supplier = suppliers[index]
-                    KeyValueRow(key: "\(supplier["supplier"]?.string ?? "") · \(supplier["lines"]?.int ?? 0) line\(supplier["lines"]?.int == 1 ? "" : "s")",
-                                value: money(supplier["to_buy"], "ex_gst_cents"))
+                    let lines = supplier["lines"]?.int
+                    HStack {
+                        Text("\(supplier["supplier"]?.string ?? "") · \(lines.map(String.init) ?? "—") line\(lines == 1 ? "" : "s")")
+                            .font(Typeface.caption).foregroundStyle(Palette.text).lineLimit(1)
+                        Spacer()
+                        Text(money(supplier["to_buy"], "ex_gst_cents")).font(Typeface.mono(11.5)).foregroundStyle(Palette.text)
+                        Text(money(supplier["to_buy"], "incl_gst_cents")).font(Typeface.mono(11.5)).foregroundStyle(Palette.secondary)
+                    }
                 }
                 if suppliers.isEmpty {
                     Text("No line is priced from an offer.").font(Typeface.caption).foregroundStyle(Palette.tertiary)
                 }
+                Divided()
+                MonoLabel("ex GST · incl GST")
             }
         }
     }
@@ -215,8 +253,9 @@ struct SourcingTab: View {
         .sheet(item: Binding(get: { rejecting.map(IdentifiedText.init) }, set: { rejecting = $0?.text })) { offer in
             TextPromptSheet(title: "Reject this offer", message: "The reason is recorded with your name. A rejected offer cannot be approved later.",
                             placeholder: "Too long for the blind hole", action: "Reject") { reason in
-                Task { await store.rejectOffer(offer.text, reason: reason) }
+                await store.rejectOffer(offer.text, reason: reason)
             }
+            .environmentObject(store)
         }
     }
 
@@ -234,7 +273,7 @@ struct SourcingTab: View {
         return Panel("\(line.designator) · \(name(of: item))", subtitle: "\(line.quantity) \(line.unit) per unit · \(item.kindTitle.lowercased())", accessory: {
             Button { drafting = OfferDraft(item: item, packUnit: line.unit) } label: { Label("Record offer", systemImage: "plus") }
                 .buttonStyle(GhostButtonStyle(compact: true))
-                .disabled(store.state.products.policy == nil)
+                .disabled(store.state.products.policy == nil || store.isBusy("sourcing"))
         }) {
             HubAnswer(answer: answer) { result in
                 let listed = result["offers"]?.array ?? []
@@ -300,8 +339,13 @@ struct SourcingTab: View {
                 Spacer()
                 if offer["standing"]?.string == "alternate_needs_approval" {
                     Button("Reject…") { rejecting = id }.buttonStyle(GhostButtonStyle(compact: true))
-                    Button("Approve alternate") { Task { await store.approveOffer(id) } }.buttonStyle(PrimaryButtonStyle())
-                        .help("Only a person named in the sourcing policy, who did not record this offer")
+                        .disabled(store.isBusy("sourcing"))
+                    Button { Task { await store.approveOffer(id) } } label: {
+                        BusyLabel(title: "Approve alternate", systemImage: "checkmark", busy: store.isBusy("sourcing"))
+                    }
+                    .buttonStyle(PrimaryButtonStyle())
+                    .disabled(store.isBusy("sourcing"))
+                    .help("Only a person named in the sourcing policy, who did not record this offer")
                 }
             }
         }
@@ -325,29 +369,47 @@ private struct PolicyPanel: View {
     @State private var gst = ""
     @State private var approvers = ""
     @State private var changing = false
+    @State private var sending = false
 
-    /// The approvers as typed, or nil when one is not a valid actor name.
+    /// The approvers as typed, or nil when one is not a valid actor name. Names are checked, never rewritten.
     private var people: [String]? {
-        let named = approvers.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces).lowercased() }.filter { !$0.isEmpty }
-        guard named.allSatisfy({ $0.wholeMatch(of: /[a-z0-9_-]{1,64}/) != nil }) else { return nil }
+        let named = approvers.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        guard named.allSatisfy(Format.isIdentifier) else { return nil }
         return named.isEmpty ? [store.actor] : named
+    }
+
+    private var validity: Int? {
+        UInt32(days.trimmingCharacters(in: .whitespaces)).flatMap { $0 > 0 ? Int($0) : nil }
+    }
+
+    private var gstPoints: Int? { Format.basisPoints(fromPercent: gst) }
+
+    private var notApproverText: String {
+        "You act as \(store.actor), who is not named here. The hub will refuse your approvals, receipts, confirmations and finished builds."
     }
 
     var body: some View {
         if let policy = store.state.products.policy, !changing {
+            let named = policy["approvers"]?.strings ?? []
             Panel("Sourcing policy", subtitle: "Nothing here has a default.") {
-                HStack(spacing: 28) {
-                    fact("Offers stay valid", "\(policy["offer_validity_days"]?.int ?? 0) days")
-                    fact("GST", "\((Double(policy["gst_basis_points"]?.int ?? 0) / 100).formatted())%")
-                    fact("May approve", (policy["approvers"]?.strings ?? []).joined(separator: ", "))
-                    Spacer()
-                    Button("Change…") {
-                        days = "\(policy["offer_validity_days"]?.int ?? 0)"
-                        gst = (Double(policy["gst_basis_points"]?.int ?? 0) / 100).formatted()
-                        approvers = (policy["approvers"]?.strings ?? []).joined(separator: ", ")
-                        changing = true
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(spacing: 28) {
+                        fact("Offers stay valid", policy["offer_validity_days"]?.int.map { "\($0) days" } ?? "—")
+                        fact("GST", policy["gst_basis_points"]?.int.map { "\(Format.percentText(basisPoints: $0))%" } ?? "—")
+                        fact("May approve", named.joined(separator: ", "))
+                        Spacer()
+                        Button("Change…") {
+                            days = policy["offer_validity_days"]?.int.map(String.init) ?? ""
+                            gst = policy["gst_basis_points"]?.int.map { Format.percentText(basisPoints: $0) } ?? ""
+                            approvers = named.joined(separator: ", ")
+                            changing = true
+                        }
+                        .buttonStyle(GhostButtonStyle())
+                        .disabled(store.isBusy("sourcing"))
                     }
-                    .buttonStyle(GhostButtonStyle())
+                    if !named.contains(store.actor) {
+                        AlertRow(text: notApproverText, tone: .warning, detail: "Change the policy, or your actor name in Settings")
+                    }
                 }
             }
         } else {
@@ -363,11 +425,21 @@ private struct PolicyPanel: View {
                             TextField(store.actor, text: $approvers).textFieldStyle(.plain).fieldStyle()
                         }
                         if changing { Button("Cancel") { changing = false }.buttonStyle(GhostButtonStyle()) }
-                        Button("Declare") { declare() }.buttonStyle(AccentButtonStyle()).disabled(Int(days) == nil || Double(gst) == nil || people == nil)
+                        Button { declare() } label: { BusyLabel(title: "Declare", systemImage: "checkmark.seal", busy: sending) }
+                            .buttonStyle(AccentButtonStyle())
+                            .disabled(validity == nil || gstPoints == nil || people == nil || sending || store.isBusy("sourcing"))
                     }
                     if people == nil {
                         Text("A name may use only a to z, 0 to 9, - and _, up to 64 characters. It must be exactly the name the person acts under.")
                             .font(Typeface.caption).foregroundStyle(Palette.warning).fixedSize(horizontal: false, vertical: true)
+                    } else if let people, !people.contains(store.actor) {
+                        Text(notApproverText).font(Typeface.caption).foregroundStyle(Palette.warning).fixedSize(horizontal: false, vertical: true)
+                    }
+                    if !days.isEmpty && validity == nil {
+                        Text("Offers stay valid for a whole number of days above zero.").font(Typeface.caption).foregroundStyle(Palette.warning)
+                    }
+                    if !gst.isEmpty && gstPoints == nil {
+                        Text("GST is a percentage from 0 to 100 with up to two decimals, such as 15 or 12.5.").font(Typeface.caption).foregroundStyle(Palette.warning)
                     }
                     Text("The people named here are the only ones who can approve a substitute, mark items received, confirm requirements or finish a build. The 30 and 15 shown are examples; type your own.")
                         .font(Typeface.caption).foregroundStyle(Palette.secondary).fixedSize(horizontal: false, vertical: true)
@@ -384,9 +456,13 @@ private struct PolicyPanel: View {
     }
 
     private func declare() {
-        guard let validity = Int(days), let percent = Double(gst), let people else { return }
-        changing = false
-        Task { await store.declareSourcingPolicy(validityDays: validity, gstPercent: percent, approvers: people) }
+        guard let validity, let gstPoints, let people else { return }
+        Task {
+            sending = true
+            let declared = await store.declareSourcingPolicy(validityDays: validity, gstBasisPoints: gstPoints, approvers: people)
+            sending = false
+            if declared { changing = false }
+        }
     }
 }
 
@@ -394,6 +470,8 @@ private struct OfferSheet: View {
     @State var draft: OfferDraft
     @EnvironmentObject private var store: WorkspaceStore
     @Environment(\.dismiss) private var dismiss
+    @State private var sending = false
+    @State private var failure: Banner?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -421,17 +499,28 @@ private struct OfferSheet: View {
             }
             Text("The saved copy (a page saved as HTML or PDF, or a screenshot) is the evidence for the price. Specification attributes are compared by the hub; record those with the command line for now.")
                 .font(Typeface.caption).foregroundStyle(Palette.secondary).fixedSize(horizontal: false, vertical: true)
+            ForEach(draft.problems, id: \.self) { problem in
+                Text(problem).font(Typeface.caption).foregroundStyle(Palette.warning).fixedSize(horizontal: false, vertical: true)
+            }
+            SheetFailure(banner: failure)
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }.buttonStyle(GhostButtonStyle()).keyboardShortcut(.cancelAction)
-                Button("Record offer") {
+                Button {
                     let ready = draft
-                    dismiss()
-                    Task { await store.recordOffer(ready) }
+                    Task {
+                        sending = true
+                        failure = nil
+                        let recorded = await store.recordOffer(ready)
+                        sending = false
+                        if recorded { dismiss() } else { failure = store.failureBanner }
+                    }
+                } label: {
+                    BusyLabel(title: "Record offer", systemImage: "plus", busy: sending)
                 }
                 .buttonStyle(AccentButtonStyle())
                 .keyboardShortcut(.defaultAction)
-                .disabled(!draft.isReady)
+                .disabled(!draft.isReady || sending)
             }
         }
         .padding(24)
@@ -441,7 +530,8 @@ private struct OfferSheet: View {
 
     private func choose() {
         let panel = NSOpenPanel()
-        panel.message = "Choose the saved copy of the listing."
+        panel.message = "Choose the saved copy of the listing: a page saved as HTML or PDF, a text file or a screenshot."
+        panel.allowedContentTypes = OfferDraft.captureExtensions.compactMap { UTType(filenameExtension: $0) }
         if panel.runModal() == .OK { draft.capture = panel.url }
     }
 }
@@ -474,7 +564,7 @@ struct BuildTab: View {
                     Task { selected = await store.startBuild(product: product, revision: revision.id, quantity: count) ?? selected }
                 } label: { BusyLabel(title: "Start a build", systemImage: "hammer", busy: store.isBusy("build")) }
                 .buttonStyle(builds.isEmpty ? AnyButtonStyle(AccentButtonStyle()) : AnyButtonStyle(GhostButtonStyle()))
-                .disabled((Int(quantity) ?? 0) < 1)
+                .disabled((Int(quantity) ?? 0) < 1 || store.isBusy("build"))
                 .help("Starts a build of the revision shown above")
             }
             if let build {
@@ -537,7 +627,7 @@ struct BuildTab: View {
                             BusyLabel(title: "Finish build", systemImage: "checkmark", busy: store.isBusy("build:\(build.id)"))
                         }
                         .buttonStyle(PrimaryButtonStyle())
-                        .disabled(build.inHand != build.lines.count)
+                        .disabled(build.inHand != build.lines.count || store.isBusy("build:\(build.id)"))
                     }
                 }
             }
@@ -574,12 +664,14 @@ struct BuildTab: View {
                             Task { await store.setBuildStatus(build: build.id, line: record, status: made ? "in_work" : "ordered", source: nil) }
                         }
                         .buttonStyle(GhostButtonStyle(compact: true))
+                        .disabled(store.isBusy("build:\(build.id)"))
                     }
                     if !record.inHand {
                         Button(made ? "Made…" : "Received…") {
                             sourcing = SourceRequest(build: build.id, line: record, status: made ? "made" : "received")
                         }
                         .buttonStyle(GhostButtonStyle(compact: true))
+                        .disabled(store.isBusy("build:\(build.id)"))
                     }
                 }
             }
@@ -619,18 +711,26 @@ private struct SourceSheet: View {
     @State private var note = ""
     @State private var offer = ""
     @State private var reference = ""
+    @State private var sending = false
+    @State private var failure: Banner?
 
-    private var offers: [JSON] {
+    /// The hub's answer for the offers of the item actually used.
+    private var answer: JSON? {
         let item = request.line.usedItem
-        let answer = store.hubInfo("offers:\(item.key)") { try $0.offers(for: item) }
-        return (answer?["metadata"]?["offers"]?.array ?? []).filter { $0["standing"]?.string != "rejected" }
+        return store.hubInfo("offers:\(item.key)") { try $0.offers(for: item) }
+    }
+
+    private func usable(_ offers: JSON) -> [JSON] {
+        (offers["offers"]?.array ?? []).filter { $0["standing"]?.string != "rejected" }
     }
 
     private var source: BuildSource? {
+        let trimmedNote = note.trimmingCharacters(in: .whitespaces)
+        let trimmedReference = reference.trimmingCharacters(in: .whitespaces)
         switch kind {
-        case "offer": offer.isEmpty ? nil : .offer(offer, orderReference: reference.trimmingCharacters(in: .whitespaces).isEmpty ? nil : reference)
-        case "run": note.trimmingCharacters(in: .whitespaces).isEmpty ? nil : .run(note.trimmingCharacters(in: .whitespaces))
-        default: note.trimmingCharacters(in: .whitespaces).isEmpty ? nil : .stock(note.trimmingCharacters(in: .whitespaces))
+        case "offer": return offer.isEmpty ? nil : .offer(offer, orderReference: trimmedReference.isEmpty ? nil : trimmedReference)
+        case "run": return trimmedNote.isEmpty ? nil : .run(trimmedNote)
+        default: return trimmedNote.isEmpty ? nil : .stock(trimmedNote)
         }
     }
 
@@ -642,38 +742,49 @@ private struct SourceSheet: View {
             Segmented(options: [("stock", "FROM STOCK"), ("offer", "FROM AN OFFER"), ("run", "FROM A RUN")], selection: $kind)
             switch kind {
             case "offer":
-                if offers.isEmpty {
-                    Text("No offer is recorded for this item. Record one on the Sourcing tab, or choose another source.")
-                        .font(Typeface.caption).foregroundStyle(Palette.warning)
-                } else {
-                    LabeledField(label: "Offer") {
-                        Picker("", selection: $offer) {
-                            Text("Choose…").tag("")
-                            ForEach(offers.indices, id: \.self) { index in
-                                let listed = offers[index]
-                                Text("\(listed["content"]?["spec"]?["supplier"]?.string ?? "") · \(Format.short(listed["offer"]?.string ?? ""))").tag(listed["offer"]?.string ?? "")
+                HubAnswer(answer: answer) { result in
+                    let offers = usable(result)
+                    if offers.isEmpty {
+                        Text("No offer is recorded for this item. Record one on the Sourcing tab, or choose another source.")
+                            .font(Typeface.caption).foregroundStyle(Palette.warning)
+                    } else {
+                        LabeledField(label: "Offer") {
+                            Picker("", selection: $offer) {
+                                Text("Choose…").tag("")
+                                ForEach(offers.indices, id: \.self) { index in
+                                    let listed = offers[index]
+                                    Text("\(listed["content"]?["spec"]?["supplier"]?.string ?? "") · \(Format.short(listed["offer"]?.string ?? ""))").tag(listed["offer"]?.string ?? "")
+                                }
                             }
+                            .labelsHidden()
                         }
-                        .labelsHidden()
+                        LabeledField(label: "Order number · optional") { TextField("PO-1001", text: $reference).textFieldStyle(.plain).fieldStyle() }
                     }
-                    LabeledField(label: "Order number · optional") { TextField("PO-1001", text: $reference).textFieldStyle(.plain).fieldStyle() }
                 }
             case "run":
                 LabeledField(label: "Run identifier") { TextField("run-1", text: $note).textFieldStyle(.plain).fieldStyle() }
             default:
                 LabeledField(label: "Which stock") { TextField("Bin 12, March batch", text: $note).textFieldStyle(.plain).fieldStyle() }
             }
+            SheetFailure(banner: failure)
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }.buttonStyle(GhostButtonStyle()).keyboardShortcut(.cancelAction)
-                Button("Mark \(readable(request.status))") {
+                Button {
                     let chosen = source
-                    dismiss()
-                    Task { await store.setBuildStatus(build: request.build, line: request.line, status: request.status, source: chosen) }
+                    Task {
+                        sending = true
+                        failure = nil
+                        let done = await store.setBuildStatus(build: request.build, line: request.line, status: request.status, source: chosen)
+                        sending = false
+                        if done { dismiss() } else { failure = store.failureBanner }
+                    }
+                } label: {
+                    BusyLabel(title: "Mark \(readable(request.status))", systemImage: "checkmark", busy: sending)
                 }
                 .buttonStyle(AccentButtonStyle())
                 .keyboardShortcut(.defaultAction)
-                .disabled(source == nil)
+                .disabled(source == nil || sending)
             }
         }
         .padding(24)
@@ -709,7 +820,7 @@ struct RequirementsTab: View {
                         BusyLabel(title: "Run the hub's checks", systemImage: "play", busy: store.isBusy("checks:\(revision.id)"))
                     }
                     .buttonStyle(PrimaryButtonStyle())
-                    .disabled(rows.isEmpty)
+                    .disabled(rows.isEmpty || store.isBusy("checks:\(revision.id)"))
                 }
                 .card(padding: 12)
                 if !rows.isEmpty { table(rows) }
@@ -726,8 +837,9 @@ struct RequirementsTab: View {
         .sheet(item: Binding(get: { answering.map(IdentifiedText.init) }, set: { answering = $0?.text })) { assumption in
             TextPromptSheet(title: "Give the real answer", message: "Everything that rested on this assumption is marked stale, so it is checked again.",
                             placeholder: "Concrete block", action: "Record answer") { text in
-                Task { await store.answerAssumption(assumption.text, answer: text) }
+                await store.answerAssumption(assumption.text, answer: text)
             }
+            .environmentObject(store)
         }
     }
 
@@ -764,6 +876,7 @@ struct RequirementsTab: View {
                         Spacer()
                         Button("Confirm") { Task { await store.confirmProductRequirement(proposal["requirement"]?.string ?? "") } }
                             .buttonStyle(GhostButtonStyle(compact: true))
+                            .disabled(store.isBusy("requirement"))
                     }
                 }
             }
@@ -783,7 +896,9 @@ struct RequirementsTab: View {
                         }
                         Spacer()
                         Button("That's right") { Task { await store.answerAssumption(id, answer: nil) } }.buttonStyle(GhostButtonStyle(compact: true))
+                            .disabled(store.isBusy("assumption"))
                         Button("Answer differently…") { answering = id }.buttonStyle(GhostButtonStyle(compact: true))
+                            .disabled(store.isBusy("assumption"))
                     }
                 }
             }

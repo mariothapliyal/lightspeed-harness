@@ -311,8 +311,14 @@ private struct GeneralSettings: View {
             } header: {
                 Text("Identity")
             } footer: {
-                Text("Every command is recorded with the tenant and actor. Parts live in the workspace tenant; machines and prices in the shop tenant.")
-                    .font(.caption).foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Every command is recorded with the tenant and actor. Parts live in the workspace tenant; machines and prices in the shop tenant.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    if !valid {
+                        Text("Each name may use only a to z, 0 to 9, - and _, up to 64 characters. It is used exactly as typed: the actor must match the name in the sourcing policy.")
+                            .font(.caption).foregroundStyle(Palette.warning)
+                    }
+                }
             }
             HStack {
                 Spacer()
@@ -330,15 +336,14 @@ private struct GeneralSettings: View {
     }
 
     private var changed: Bool { draftTenant != tenant || draftActor != actor || draftShop != shop }
-    private var valid: Bool { [draftTenant, draftActor, draftShop].allSatisfy { !$0.trimmingCharacters(in: .whitespaces).isEmpty } }
+    /// Checked with the hub's rule and used as typed, never rewritten.
+    private var valid: Bool { [draftTenant, draftActor, draftShop].allSatisfy(Format.isIdentifier) }
 
     private func apply() {
-        tenant = Format.slug(draftTenant)
-        actor = Format.slug(draftActor)
-        shop = Format.slug(draftShop)
-        draftTenant = tenant
-        draftActor = actor
-        draftShop = shop
+        guard valid else { return }
+        tenant = draftTenant
+        actor = draftActor
+        shop = draftShop
         Task { await store.reloadForSettings() }
     }
 }

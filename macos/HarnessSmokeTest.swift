@@ -29,6 +29,9 @@ struct HarnessSmokeTest {
         precondition(!order.isCurrent(newer, workspace: "b"), "A read for another workspace is dropped")
 
         try hubCacheRules()
+        let gateLine = Data(#"{"seq":1,"kind":{"type":"product","record":{"record":{"gate_event":"passed"}}}}"#.utf8)
+        precondition(LedgerEvent(line: gateLine)?.title == "Product: passed", "A gate event reads as a sentence in Activity")
+        formRules()
 
         let app = URL(fileURLWithPath: CommandLine.arguments[1])
         let root = URL(fileURLWithPath: CommandLine.arguments[2])
@@ -101,6 +104,62 @@ struct HarnessSmokeTest {
         try workspaceFlow(app: app, root: root, step: step)
 
         print("Packaged harness passed STEP, STL, refusal, failed-inspection, workspace and product smoke tests.")
+    }
+
+    /// What the forms accept before anything is sent to the hub.
+    static func formRules() {
+        precondition(Format.isIdentifier("john_smith") && Format.isIdentifier(String(repeating: "a", count: 64)),
+                     "The hub's rule allows a-z, 0-9, - and _ up to 64 characters")
+        precondition(!Format.isIdentifier("John") && !Format.isIdentifier("") && !Format.isIdentifier("a b")
+                     && !Format.isIdentifier("é") && !Format.isIdentifier(String(repeating: "a", count: 65)),
+                     "Anything else is refused, never rewritten")
+        precondition(Format.slug("台灯", fallback: "") == "" && Format.slug("Stand A") == "stand-a",
+                     "A name with no ASCII letters suggests no identifier")
+
+        precondition(OfferDraft.minorUnits("11.50") == 1150 && OfferDraft.minorUnits("0.01") == 1
+                     && OfferDraft.minorUnits("999999999999.99") == 99_999_999_999_999, "Prices become whole cents")
+        precondition(OfferDraft.minorUnits("0") == nil && OfferDraft.minorUnits("1e3") == nil
+                     && OfferDraft.minorUnits("12345678901234567890123") == nil && OfferDraft.minorUnits("1.234") == nil,
+                     "A zero, sub-cent or too long price is refused, not wrapped")
+        precondition(OfferDraft.leadDays("14") == 14 && OfferDraft.leadDays("14 days") == nil
+                     && OfferDraft.leadDays("2 weeks") == nil && OfferDraft.leadDays("4294967296") == nil,
+                     "A lead time is a whole number of days the hub can hold")
+        var draft = OfferDraft(item: ItemRef(kind: "catalogue", reference: "m5"), supplier: "fastener-co",
+                               url: "HTTPS://example.com", price: "11.50", currency: "nzd ", packSize: "50",
+                               leadDays: "2 weeks", capture: URL(fileURLWithPath: "/tmp/listing.webarchive"))
+        precondition(draft.problems.count == 3 && !draft.isReady, "Link, lead time and capture type are refused before sending")
+        draft.url = " https://example.com/m5 "
+        draft.leadDays = "3"
+        draft.capture = URL(fileURLWithPath: "/tmp/listing.HTML")
+        precondition(draft.isReady && draft.currencyCode == "NZD", "A valid draft is ready, with the currency trimmed")
+        precondition(draft.spec["url"]?.string == "https://example.com/m5" && draft.spec["lead_time_days"]?.int == 3
+                     && draft.spec["price"]?["minor_units"]?.int == 1150 && draft.spec["price"]?["currency"]?.string == "NZD",
+                     "The offer file holds what was typed, checked")
+
+        precondition(Format.basisPoints(fromPercent: "12.5") == 1250 && Format.basisPoints(fromPercent: "15") == 1500
+                     && Format.basisPoints(fromPercent: "12,5") == 1250 && Format.basisPoints(fromPercent: "100.01") == nil,
+                     "GST is read the same in every locale")
+        precondition(Format.percentText(basisPoints: 1250) == "12.5" && Format.percentText(basisPoints: 1500) == "15",
+                     "GST is shown the same in every locale")
+        let existing = JSON.object([
+            "offer_validity_days": .number(30), "gst_basis_points": .number(1500), "approvers": .array([.string("a")]),
+            "fx": .object(["USD": .object(["nzd_per_unit": .string("1.7"), "source": .string("bank"), "as_of": .string("2026-12-01")])])
+        ])
+        let changed = SourcingPolicyForm.json(keeping: existing, validityDays: 10, gstBasisPoints: 1250, approvers: ["b"])
+        precondition(changed["fx"] == existing["fx"] && changed["offer_validity_days"]?.int == 10
+                     && changed["approvers"]?.strings == ["b"], "A policy change keeps the exchange rates the form does not show")
+
+        let gated = ProductsModel(json: .object([
+            "products": .object(["p": .object(["name": .string("P"), "revisions": .array([.string("r1"), .string("r2")])])]),
+            "gates": .object(["passes": .array([
+                .object(["product_revision": .string("r1"), "level": .string("pilot")]),
+                .object(["product_revision": .string("r2"), "level": .string("concept")]),
+                .object(["product_revision": .string("r2"), "level": .string("prototype")])
+            ])])
+        ]))
+        precondition(gated.heldLevel(of: "r2") == "prototype" && gated.heldLevel(of: "r1") == "pilot"
+                     && gated.heldLevel(of: "r3") == nil, "The highest level a revision holds is read from the state")
+        precondition(gated.product("p").map(gated.changeNeedsReason) == true, "A new revision after a held level needs a reason")
     }
 
     /// The Products screens' cache: answers expire, a failed run never replaces a
@@ -190,8 +249,8 @@ struct HarnessSmokeTest {
         do {
             _ = try workspace.requestQuote(revision, quantity: 4)
             preconditionFailure("A quote needs passing requirement and DFM checks")
-        } catch let error as HarnessError {
-            precondition(!(error.errorDescription ?? "").isEmpty)
+        } catch HarnessError.refused(let summary, _) {
+            precondition(summary.contains("requirements check"), "The quote refusal should say why: \(summary)")
         }
 
         var state = WorkspaceState(json: try workspace.state())
@@ -269,8 +328,8 @@ struct HarnessSmokeTest {
         do {
             _ = try workspace.productCost(productRevision, quantity: 1)
             preconditionFailure("A cost needs a declared sourcing policy")
-        } catch let error as HarnessError {
-            precondition(!(error.errorDescription ?? "").isEmpty)
+        } catch HarnessError.refused(let summary, _) {
+            precondition(summary.contains("sourcing policy"), "The cost refusal should say why: \(summary)")
         }
         let policyFile = root.appendingPathComponent("policy.json")
         let policy = JSON.object([
@@ -286,6 +345,49 @@ struct HarnessSmokeTest {
         let listed = try workspace.offers(for: ItemRef(kind: "catalogue", reference: "m5-screw"))
         precondition(listed.metadata["offers"]?.array?.isEmpty == true, "No offer is recorded yet")
 
+        // The offer file the app writes is the one the hub records; a reason starting with "-" is kept.
+        let capture = root.appendingPathComponent("listing.html")
+        try Data("<html>M5 screw, pack of 50, $11.50</html>".utf8).write(to: capture)
+        func record(_ draft: OfferDraft, as client: HarnessClient) throws -> String {
+            precondition(draft.isReady, "The draft should be ready: \(draft.problems)")
+            let specFile = root.appendingPathComponent("offer-\(UUID().uuidString).json")
+            try JSONEncoder().encode(draft.spec).write(to: specFile)
+            guard let id = try client.recordOffer(spec: specFile, capture: capture).metadata["offer"]?.string else {
+                preconditionFailure("An offer should be recorded with its identifier")
+            }
+            return id
+        }
+        let screw = ItemRef(kind: "catalogue", reference: "m5-screw")
+        let first = try record(OfferDraft(item: screw, supplier: "fastener-co", url: "https://example.com/m5", price: "11.50",
+                                          packSize: "50", leadDays: "3", capture: capture), as: workspace)
+        _ = try workspace.rejectOffer(first, reason: "- wrong pitch")
+        let agent = workspace.with(tenant: workspace.tenant, actor: "agent-1")
+        let second = try record(OfferDraft(item: screw, supplier: "bolt-co", url: "https://example.com/b", price: "0.40",
+                                           packSize: "1", capture: capture), as: agent)
+        _ = try workspace.approveOffer(second)
+        let offers = try workspace.offers(for: screw).metadata["offers"]?.array ?? []
+        let rejected = offers.first { $0["offer"]?.string == first }
+        precondition(rejected?["rejected"]?["reason"]?.string == "- wrong pitch"
+                     && rejected?["content"]?["spec"]?["price"]?["minor_units"]?.int == 1150
+                     && rejected?["content"]?["spec"]?["lead_time_days"]?.int == 3,
+                     "The hub holds the offer as typed and the reason as written")
+        precondition(offers.first { $0["offer"]?.string == second }?["standing"]?.string == "approved_alternate",
+                     "An approver approves an offer another actor recorded")
+
+        // A policy change from the form keeps the declared exchange rates.
+        let withRates = SourcingPolicyForm.json(keeping: policy, validityDays: 30, gstBasisPoints: 1500, approvers: [workspace.actor])
+        var fields = withRates.object ?? [:]
+        fields["fx"] = .object(["USD": .object(["nzd_per_unit": .string("1.7"), "source": .string("bank"), "as_of": .string("2026-12-01")])])
+        try JSONEncoder().encode(JSON.object(fields)).write(to: policyFile)
+        _ = try workspace.declareSourcingPolicy(policyFile)
+        let declaredPolicy = WorkspaceState(json: try workspace.state()).products.policy
+        let changed = SourcingPolicyForm.json(keeping: declaredPolicy, validityDays: 14, gstBasisPoints: 1250, approvers: [workspace.actor])
+        try JSONEncoder().encode(changed).write(to: policyFile)
+        _ = try workspace.declareSourcingPolicy(policyFile)
+        let after = WorkspaceState(json: try workspace.state()).products.policy
+        precondition(after?["fx"]?["USD"] != nil && after?["gst_basis_points"]?.int == 1250,
+                     "The hub accepts the changed policy with its exchange rates kept")
+
         _ = try workspace.startBuild("stand-b1", revision: productRevision, quantity: 2)
         state = WorkspaceState(json: try workspace.state())
         guard let build = state.products.builds.first, let buildLine = build.lines.first else {
@@ -296,8 +398,8 @@ struct HarnessSmokeTest {
             _ = try workspace.setBuildStatus("stand-b1", item: buildLine.item, unit: buildLine.unit, route: buildLine.route,
                                              status: "received", source: nil)
             preconditionFailure("A line is in hand only with a source")
-        } catch let error as HarnessError {
-            precondition(!(error.errorDescription ?? "").isEmpty)
+        } catch HarnessError.refused(let summary, _) {
+            precondition(summary.contains("where its items came from"), "The receipt refusal should say why: \(summary)")
         }
         _ = try workspace.setBuildStatus("stand-b1", item: buildLine.item, unit: buildLine.unit, route: buildLine.route,
                                          status: "received", source: .stock("Bin 12"))

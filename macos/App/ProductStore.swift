@@ -2,33 +2,6 @@ import AppKit
 import Foundation
 import UniformTypeIdentifiers
 
-/// What a person enters to record a supplier's listing.
-struct OfferDraft: Sendable {
-    var item: ItemRef
-    var supplier = ""
-    var url = ""
-    var price = ""
-    var currency = "NZD"
-    var gstIncluded = true
-    var packSize = ""
-    var packUnit = "each"
-    var leadDays = ""
-    var capture: URL?
-
-    /// The price in the currency's smallest unit, when one is entered.
-    var minorUnits: Int? {
-        let text = price.trimmingCharacters(in: .whitespaces)
-        guard text.wholeMatch(of: /[0-9]+(\.[0-9]{1,2})?/) != nil, let value = Decimal(string: text) else { return nil }
-        let cents = NSDecimalNumber(decimal: value * 100).intValue
-        return cents > 0 ? cents : nil
-    }
-
-    var isReady: Bool {
-        !supplier.trimmingCharacters(in: .whitespaces).isEmpty && url.lowercased().hasPrefix("http") && capture != nil
-            && (price.isEmpty || minorUnits != nil)
-    }
-}
-
 extension WorkspaceStore {
     // MARK: What the hub computes
 
@@ -71,67 +44,69 @@ extension WorkspaceStore {
         hubCache.invalidate()
     }
 
-    private func writeJSON(_ value: JSON, name: String) -> URL? {
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("lightspeed-harness", isDirectory: true)
-        let file = folder.appendingPathComponent("\(name)-\(UUID().uuidString).json")
-        do {
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            try JSONEncoder().encode(value).write(to: file)
-            return file
-        } catch {
-            banner = Banner(kind: .failure, title: "Could not prepare the request", detail: error.localizedDescription)
-            return nil
-        }
-    }
-
     // MARK: Products
 
-    func createProduct(name: String, partsList: URL?) async {
-        let id = Format.slug(name)
+    /// Creates a product under the identifier the person chose. True when it was recorded.
+    func createProduct(id: String, name: String, partsList: URL?, reason: String? = nil) async -> Bool {
         let made: Bool? = await perform("product", "Creating \(name)…") { client in
             _ = try client.createProduct(id, name: name)
             return true
         }
-        guard made == true else { return }
+        guard made == true else { return false }
+        route = .product(id)
         if let partsList {
-            await importPartsList(product: id, file: partsList)
+            _ = await importPartsList(product: id, file: partsList, reason: reason)
         } else {
             banner = Banner(kind: .success, title: "Created product \(name)")
         }
-        route = .product(id)
+        return true
     }
 
-    func importPartsList(product: String, file: URL) async {
+    /// Adds a parts list as a new revision of the product's latest revision, and shows that revision.
+    func importPartsList(product: String, file: URL, reason: String? = nil) async -> Bool {
         let reply: Reply? = await perform("product", "Importing \(file.lastPathComponent)…") { client in
-            try client.importPartsList(product: product, file: file)
+            try client.importPartsList(product: product, file: file, reason: reason)
         }
-        guard let reply else { return }
+        guard let reply else { return false }
+        showRecordedRevision(reply, product: product)
         let refused = reply.metadata["refused"]?.array?.count ?? 0
         banner = Banner(
             kind: refused == 0 ? .success : .info,
             title: reply.summary,
             detail: refused == 0 ? nil : reply.findings.prefix(3).joined(separator: " ")
         )
+        return true
     }
 
-    func chooseAndImportPartsList(product: String) async {
+    func choosePartsList() -> URL? {
         let panel = NSOpenPanel()
         panel.message = "Choose a parts list: a cad-to-bom bom.toml, a CSV or a Markdown table."
         panel.allowedContentTypes = ["toml", "csv", "md"].compactMap { UTType(filenameExtension: $0) }
-        guard panel.runModal() == .OK, let file = panel.url else { return }
-        await importPartsList(product: product, file: file)
+        guard panel.runModal() == .OK else { return nil }
+        return panel.url
     }
 
-    func updateProduct(_ id: String) async {
-        await perform("product", "Updating to the latest parts…", success: "Recorded a revision that names the latest parts") { client in
-            try client.updateProduct(id)
+    func updateProduct(_ id: String, reason: String? = nil) async -> Bool {
+        let reply: Reply? = await perform("product", "Updating to the latest parts…",
+                                          success: "Recorded a revision that names the latest parts") { client in
+            try client.updateProduct(id, reason: reason)
+        }
+        guard let reply else { return false }
+        showRecordedRevision(reply, product: id)
+        return true
+    }
+
+    /// After a command records a product revision, the page shows that revision.
+    private func showRecordedRevision(_ reply: Reply, product: String) {
+        if let revision = reply.metadata["product_revision"]?.string {
+            selectedRevision["product:\(product)"] = revision
         }
     }
 
     func exportProduct(revision: String, name: String, format: String, costQuantity: Int?) async {
         let panel = NSSavePanel()
         let ending = format == "markdown" ? "md" : (format == "bom-toml" ? "toml" : "csv")
-        panel.nameFieldStringValue = "\(Format.slug(name))-\(costQuantity == nil ? "bom" : "cost").\(ending)"
+        panel.nameFieldStringValue = "\(Format.slug(name, fallback: "product"))-\(costQuantity == nil ? "bom" : "cost").\(ending)"
         guard panel.runModal() == .OK, let file = panel.url else { return }
         await perform("product", "Exporting…", success: "Saved \(file.lastPathComponent)") { client in
             try client.exportProduct(revision, format: format, costQuantity: costQuantity, to: file)
@@ -140,53 +115,34 @@ extension WorkspaceStore {
 
     // MARK: Sourcing
 
-    func declareSourcingPolicy(validityDays: Int, gstPercent: Double, approvers: [String]) async {
-        // A change keeps what this form does not show, such as declared exchange rates.
-        var fields = state.products.policy?.object ?? [:]
-        fields["offer_validity_days"] = .number(Double(validityDays))
-        fields["gst_basis_points"] = .number((gstPercent * 100).rounded())
-        fields["approvers"] = .array(approvers.map(JSON.string))
-        let policy = JSON.object(fields)
-        guard let file = writeJSON(policy, name: "sourcing-policy") else { return }
-        await perform("sourcing", "Declaring the sourcing policy…", success: "Declared the sourcing policy") { client in
+    func declareSourcingPolicy(validityDays: Int, gstBasisPoints: Int, approvers: [String]) async -> Bool {
+        let policy = SourcingPolicyForm.json(
+            keeping: state.products.policy, validityDays: validityDays, gstBasisPoints: gstBasisPoints, approvers: approvers
+        )
+        guard let file = writeDeclaration(policy, name: "sourcing-policy") else { return false }
+        let done: Reply? = await perform("sourcing", "Declaring the sourcing policy…", success: "Declared the sourcing policy") { client in
             try client.declareSourcingPolicy(file)
         }
         try? FileManager.default.removeItem(at: file)
+        return done != nil
     }
 
-    func recordOffer(_ draft: OfferDraft) async {
-        guard let capture = draft.capture else { return }
-        var spec: [String: JSON] = [
-            "item": .object([draft.item.kind: .string(draft.item.reference)]),
-            "supplier": .string(draft.supplier.trimmingCharacters(in: .whitespaces)),
-            "url": .string(draft.url.trimmingCharacters(in: .whitespaces))
-        ]
-        if let minor = draft.minorUnits {
-            spec["price"] = .object([
-                "minor_units": .number(Double(minor)), "currency": .string(draft.currency.uppercased()),
-                "gst": .string(draft.gstIncluded ? "included" : "excluded")
-            ])
-        }
-        if !draft.packSize.trimmingCharacters(in: .whitespaces).isEmpty {
-            spec["pack"] = .object(["value": .string(draft.packSize.trimmingCharacters(in: .whitespaces)), "unit": .string(draft.packUnit)])
-        }
-        if let days = Int(draft.leadDays.trimmingCharacters(in: .whitespaces)) {
-            spec["lead_time_days"] = .number(Double(days))
-        }
-        guard let file = writeJSON(.object(spec), name: "offer") else { return }
+    func recordOffer(_ draft: OfferDraft) async -> Bool {
+        guard draft.isReady, let capture = draft.capture, let file = writeDeclaration(draft.spec, name: "offer") else { return false }
         let reply: Reply? = await perform("sourcing", "Recording the offer…") { client in
             try client.recordOffer(spec: file, capture: capture)
         }
         try? FileManager.default.removeItem(at: file)
         if let reply { banner = Banner(kind: .success, title: reply.summary) }
+        return reply != nil
     }
 
     func approveOffer(_ offer: String) async {
         await perform("sourcing", "Approving the alternate…", success: "Approved the alternate") { try $0.approveOffer(offer) }
     }
 
-    func rejectOffer(_ offer: String, reason: String) async {
-        await perform("sourcing", "Rejecting the offer…", success: "Rejected the offer") { try $0.rejectOffer(offer, reason: reason) }
+    func rejectOffer(_ offer: String, reason: String) async -> Bool {
+        await perform("sourcing", "Rejecting the offer…", success: "Rejected the offer") { try $0.rejectOffer(offer, reason: reason) } != nil
     }
 
     // MARK: Builds
@@ -206,10 +162,11 @@ extension WorkspaceStore {
         return reply == nil ? nil : build
     }
 
-    func setBuildStatus(build: String, line: BuildLineRecord, status: String, source: BuildSource?) async {
+    @discardableResult
+    func setBuildStatus(build: String, line: BuildLineRecord, status: String, source: BuildSource?) async -> Bool {
         await perform("build:\(build)", "Updating the line…") { client in
             try client.setBuildStatus(build, item: line.item, unit: line.unit, route: line.route, status: status, source: source)
-        }
+        } != nil
     }
 
     func finishBuild(_ build: String) async {
@@ -231,9 +188,10 @@ extension WorkspaceStore {
         }
     }
 
-    func answerAssumption(_ assumption: String, answer: String?) async {
+    @discardableResult
+    func answerAssumption(_ assumption: String, answer: String?) async -> Bool {
         await perform("assumption", "Recording the answer…", success: answer == nil ? "Confirmed the assumption" : "Recorded a different answer") { client in
             try client.answerAssumption(assumption, answer: answer)
-        }
+        } != nil
     }
 }

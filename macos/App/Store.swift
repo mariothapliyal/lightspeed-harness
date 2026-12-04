@@ -46,7 +46,12 @@ enum Defaults {
         return base.appendingPathComponent("Lightspeed Harness")
     }
 
-    static var actor: String { Format.slug(NSUserName()) }
+    /// The macOS short name, used as it is when the hub accepts it. Only a
+    /// short name the hub would refuse is turned into a suggestion to change in Settings.
+    static var actor: String {
+        let name = NSUserName()
+        return Format.isIdentifier(name) ? name : Format.slug(name, fallback: "staff")
+    }
     static let tenant = "workspace"
     static let shop = "shop"
 }
@@ -543,7 +548,8 @@ final class WorkspaceStore: ObservableObject {
         try? FileManager.default.removeItem(at: file)
     }
 
-    private func writeDeclaration<T: Encodable>(_ value: T, name: String) -> URL? {
+    /// Writes a request file for one lsh call to the temporary folder.
+    func writeDeclaration<T: Encodable>(_ value: T, name: String) -> URL? {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("lightspeed-harness", isDirectory: true)
         let file = folder.appendingPathComponent("\(name)-\(UUID().uuidString).json")
         do {
@@ -553,7 +559,7 @@ final class WorkspaceStore: ObservableObject {
             try encoder.encode(value).write(to: file)
             return file
         } catch {
-            banner = Banner(kind: .failure, title: "Could not prepare the declaration", detail: error.localizedDescription)
+            banner = Banner(kind: .failure, title: "Could not prepare the request", detail: error.localizedDescription)
             return nil
         }
     }
