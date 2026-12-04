@@ -124,7 +124,6 @@ struct Amount: Sendable, Equatable {
 
 struct PriceBreakdown: Sendable, Equatable {
     let quantity: Int
-    let gstBasisPoints: Int
     let setup: Amount?
     let material: Amount?
     let machining: Amount?
@@ -135,7 +134,6 @@ struct PriceBreakdown: Sendable, Equatable {
     init?(_ json: JSON?) {
         guard let json, json["total"] != nil else { return nil }
         quantity = json["quantity"]?.int ?? 0
-        gstBasisPoints = json["gst_basis_points"]?.int ?? 0
         setup = Amount(json["setup"])
         material = Amount(json["material"])
         machining = Amount(json["machining"])
@@ -963,22 +961,11 @@ struct BuildRecord: Identifiable, Sendable, Equatable {
     let id: String
     let productRevision: String
     let quantity: Int
-    let startedBy: String
     let startedAt: Date?
     let finished: Bool
     let lines: [BuildLineRecord]
-    let serials: [String]
 
     var inHand: Int { lines.filter(\.inHand).count }
-}
-
-struct ProductRequirementRecord: Identifiable, Sendable, Equatable {
-    let id: String
-    let product: String
-    let statement: String
-    let method: String?
-    let confirmed: Bool
-    let withdrawn: Bool
 }
 
 /// Products and everything recorded about them, read tolerantly from the workspace state.
@@ -989,8 +976,6 @@ struct ProductsModel: Sendable, Equatable {
     let offerCount: [String: Int]
     let policy: JSON?
     let builds: [BuildRecord]
-    let requirements: [ProductRequirementRecord]
-    let studies: Int
     /// The highest gate level each product revision holds.
     let heldLevels: [String: String]
 
@@ -1035,21 +1020,11 @@ struct ProductsModel: Sendable, Equatable {
             }
             return BuildRecord(
                 id: id, productRevision: value["product_revision"]?.string ?? "",
-                quantity: value["quantity"]?.int ?? 0, startedBy: value["started"]?["by"]?.string ?? "",
+                quantity: value["quantity"]?.int ?? 0,
                 startedAt: value["started"]?["at_ms"]?.double.map { Date(timeIntervalSince1970: $0 / 1000) },
-                finished: !(value["finished"]?.isNull ?? true), lines: lines,
-                serials: value["serials"]?.strings ?? []
+                finished: !(value["finished"]?.isNull ?? true), lines: lines
             )
         }.sorted { ($0.startedAt ?? .distantPast) > ($1.startedAt ?? .distantPast) }
-        requirements = (json["verification"]?["requirements"]?.object ?? [:]).map { id, value in
-            ProductRequirementRecord(
-                id: id, product: value["content"]?["product"]?.string ?? "",
-                statement: value["content"]?["statement"]?.string ?? "",
-                method: value["content"]?["method"]?.string,
-                confirmed: !(value["confirmed"]?.isNull ?? true), withdrawn: !(value["withdrawn"]?.isNull ?? true)
-            )
-        }.sorted { $0.statement < $1.statement }
-        studies = json["studies"]?["studies"]?.object?.count ?? 0
         var held: [String: String] = [:]
         for pass in json["gates"]?["passes"]?.array ?? [] {
             guard let revision = pass["product_revision"]?.string, let level = pass["level"]?.string else { continue }
