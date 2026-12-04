@@ -9,7 +9,7 @@ use super::{Context, Hub, Plan};
 use crate::assembly::{
     fastener_problem, hole_pairs, length_mm, mass_mg, thread_mm, AssemblyCheckContent,
     AssemblyCommand, AssemblyEvent, AssemblyFacts, AssemblyWorker, CheckResult, Hole,
-    InterfaceContent, PlacedPart, Placement, OVERLAP_TOLERANCE_MM3,
+    InterfaceContent, PlacedPart, Placement, AXIS_TOLERANCE, OVERLAP_TOLERANCE_MM3,
 };
 use crate::canonical;
 use crate::error::{Error, Result};
@@ -231,8 +231,19 @@ impl Hub {
                     .collect(),
             })
             .collect();
-        let facts = worker.facts(&parts)?;
+        let mut facts = worker.facts(&parts)?;
         Self::check_facts_shape(&facts, &parts)?;
+        // The facts are stored as the worker reported them; the hub pairs
+        // holes on unit axes.
+        let bytes = canonical::to_bytes(&facts)?;
+        for hole in facts
+            .instances
+            .iter_mut()
+            .flat_map(|instance| instance.holes.iter_mut())
+        {
+            let length = hole.axis.iter().map(|v| v * v).sum::<f64>().sqrt();
+            hole.axis = hole.axis.map(|v| v / length);
+        }
 
         let line_of_part: BTreeMap<usize, usize> = part_of_line
             .iter()
@@ -452,7 +463,6 @@ impl Hub {
             ),
         });
 
-        let bytes = canonical::to_bytes(&facts)?;
         Ok((
             AssemblyCheckContent {
                 product_revision: revision.clone(),
@@ -492,6 +502,15 @@ impl Hub {
                 .any(|hole| !(hole.diameter_mm > 0.0 && hole.length_mm >= 0.0))
             {
                 return Err(bad("a hole has no size"));
+            }
+            if instance.holes.iter().any(|hole| {
+                let length = hole.axis.iter().map(|v| v * v).sum::<f64>().sqrt();
+                !(hole.origin_mm.iter().all(|v| v.is_finite())
+                    && (length - 1.0).abs() <= AXIS_TOLERANCE)
+            }) {
+                return Err(bad(
+                    "a hole's axis is not a unit vector, or its origin is not a number",
+                ));
             }
         }
         if seen.len() != wanted {

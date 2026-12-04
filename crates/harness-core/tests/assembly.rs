@@ -91,6 +91,10 @@ impl AssemblyWorker for StandIn {
             });
             for (number, placement) in part.placements.iter().enumerate() {
                 let at = [placement[0][3], placement[1][3], placement[2][3]];
+                // Turns a point or a direction with the raw matrix, not normalised, as the real worker does.
+                let turn = |v: [f64; 3]| -> [f64; 3] {
+                    [0, 1, 2].map(|row| (0..3).map(|col| placement[row][col] * v[col]).sum())
+                };
                 boxes.push((
                     [
                         at[0] - size[0] / 2.0,
@@ -108,11 +112,18 @@ impl AssemblyWorker for StandIn {
                     placement: number,
                     holes: holes
                         .iter()
-                        .map(|h| Hole {
-                            origin_mm: [h[0] + at[0], h[1] + at[1], h[2] + at[2]],
-                            axis: [0.0, 0.0, 1.0],
-                            diameter_mm: h[3],
-                            length_mm: h[4],
+                        .map(|h| {
+                            let origin = turn([h[0], h[1], h[2]]);
+                            Hole {
+                                origin_mm: [
+                                    origin[0] + at[0],
+                                    origin[1] + at[1],
+                                    origin[2] + at[2],
+                                ],
+                                axis: turn([0.0, 0.0, 1.0]),
+                                diameter_mm: h[3],
+                                length_mm: h[4],
+                            }
                         })
                         .collect(),
                 });
@@ -1086,4 +1097,34 @@ fn a_named_person_may_redefine_an_interface() {
         },
     ));
     hub.verify(&mario().tenant).unwrap();
+}
+
+#[test]
+fn holes_of_turned_parts_pair_when_the_rotation_is_written_to_four_places() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path(), Some(StandIn { broken: false }));
+    let f = fixture(&hub);
+    // Both parts turned 30 degrees about X, the rotation written to four
+    // decimals; the cover sits 11 mm along the turned Z axis.
+    let turned = json!([[1, 0, 0], [0, 0.866, -0.5], [0, 0.5, 0.866]]);
+    let revision = digest(
+        &ok(product(
+            &hub,
+            ProductCommand::Revise {
+                change: None,
+                product: ProductId::parse("box").unwrap(),
+                parent: None,
+                lines: serde_json::from_value(json!([
+                    { "designator": "A1", "item": { "part_revision": f.base }, "quantity": { "value": 1, "unit": "each" }, "route": "make", "placements": [{ "at": [0, 0, 0], "rotation": turned }] },
+                    { "designator": "A2", "item": { "part_revision": f.cover }, "quantity": { "value": 1, "unit": "each" }, "route": "make", "placements": [{ "at": [0, -5.5, 9.526], "rotation": turned }] }
+                ]))
+                .unwrap(),
+            },
+        )),
+        "product_revision",
+    );
+    let checked = ok(assembly(&hub, AssemblyCommand::Check { revision }));
+    let (state_of, finding) = outcome(&checked, "interface:cover-to-base");
+    assert_eq!(state_of, "passed", "{finding}");
+    assert!(finding.starts_with("4 pair(s)"), "{finding}");
 }

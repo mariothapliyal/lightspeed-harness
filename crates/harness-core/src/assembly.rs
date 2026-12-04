@@ -24,8 +24,19 @@ use crate::verification::Outcome;
 pub const OVERLAP_TOLERANCE_MM3: f64 = 0.001;
 /// Two holes are in line when their axes are this close, in millimetres.
 pub const COAXIAL_TOLERANCE_MM: f64 = 0.05;
-/// Two axes are parallel when the cosine of their angle is this close to one.
+/// Two axes are parallel when the cosine of their angle is this close to one:
+/// an angle of up to about 1.4 milliradians.
 pub const PARALLEL_TOLERANCE: f64 = 1e-6;
+/// How far the rows of a placement's rotation may be from unit vectors at
+/// right angles, as a dot product. Such a rotation turns a direction by at
+/// most about 0.2 milliradians from the true one, well inside
+/// `PARALLEL_TOLERANCE`, once the hub has made each hole axis a unit vector.
+pub const ROTATION_TOLERANCE: f64 = 1e-4;
+/// How far from one the length of a hole axis a worker reports may be. A
+/// rotation within `ROTATION_TOLERANCE` stretches a direction by less than
+/// this; the hub refuses a longer or shorter axis and makes the rest unit
+/// vectors before pairing holes.
+pub const AXIS_TOLERANCE: f64 = 1e-3;
 
 const MICRO: i64 = 1_000_000;
 
@@ -144,7 +155,7 @@ impl Placement {
         for a in 0..3 {
             for b in a..3 {
                 let want = if a == b { 1.0 } else { 0.0 };
-                if (dot(row(a), row(b)) - want).abs() > 1e-4 {
+                if (dot(row(a), row(b)) - want).abs() > ROTATION_TOLERANCE {
                     return Err(Error::invalid(
                         "placement",
                         "its rotation is not a rotation: rows must be unit vectors at right angles",
