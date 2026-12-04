@@ -137,6 +137,83 @@ struct Reply: Sendable {
     }
 }
 
+/// One option on an `lsh` command line. A value always travels as
+/// `--name=value`, so text that starts with "-" is never read as a flag.
+struct LshOption: Sendable, Equatable {
+    let name: String
+    let value: String?
+
+    static func flag(_ name: String) -> LshOption { LshOption(name: name, value: nil) }
+    static func value(_ name: String, _ value: String) -> LshOption { LshOption(name: name, value: value) }
+
+    var argument: String { value.map { "--\(name)=\($0)" } ?? "--\(name)" }
+}
+
+enum Lsh {
+    /// The one place an `lsh` argument list is built: identity, the
+    /// subcommand words, every option as `--name=value`, then `--` and the
+    /// positional values, so a name or file that starts with "-" stays a value.
+    static func arguments(
+        identity: [LshOption] = [], _ words: [String], options: [LshOption] = [], positionals: [String] = []
+    ) -> [String] {
+        identity.map(\.argument) + words + options.map(\.argument) + (positionals.isEmpty ? [] : ["--"] + positionals)
+    }
+
+    /// What a process printed on its error stream, cut to a readable length.
+    static func errorText(_ data: Data, limit: Int = 600) -> String {
+        let text = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard text.count > limit else { return text }
+        return String(text.prefix(limit)) + "…"
+    }
+
+    /// The message shown when `lsh` printed no report, with what it said on stderr.
+    static func stoppedMessage(_ stderr: String) -> String {
+        let base = "The harness stopped before it could return a report."
+        return stderr.isEmpty ? base : "\(base) It said: \(stderr)"
+    }
+
+    struct Output: Sendable {
+        let stdout: Data
+        let stderr: String
+        let exited: Bool
+        let status: Int32
+    }
+
+    /// Runs a program with an empty environment. Standard error goes to its own
+    /// file so it cannot fill a pipe while standard output is read.
+    static func run(_ executable: URL, _ arguments: [String], in directory: URL? = nil) throws -> Output {
+        let process = Process()
+        let output = Pipe()
+        let errorFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lsh-stderr-\(UUID().uuidString).txt")
+        guard FileManager.default.createFile(atPath: errorFile.path, contents: nil),
+              let errors = try? FileHandle(forWritingTo: errorFile) else {
+            throw HarnessError.message("Could not prepare a file for the harness's messages.")
+        }
+        defer {
+            try? errors.close()
+            try? FileManager.default.removeItem(at: errorFile)
+        }
+        process.executableURL = executable
+        if let directory { process.currentDirectoryURL = directory }
+        process.environment = [:]
+        process.arguments = arguments
+        process.standardOutput = output
+        process.standardError = errors
+        try process.run()
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        let stderr = errorText((try? Data(contentsOf: errorFile)) ?? Data())
+        return Output(stdout: data, stderr: stderr, exited: process.terminationReason == .exit, status: process.terminationStatus)
+    }
+
+    /// The version line `lsh --version` prints, or "" when it cannot run.
+    static func version(_ executable: URL?) -> String {
+        guard let executable, let output = try? run(executable, ["--version"]) else { return "" }
+        return String(decoding: output.stdout, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
 /// Runs `lsh` for one tenant and actor. Every call passes its identity on the
 /// command line, so nothing depends on the caller's environment.
 struct HarnessClient: Sendable {
@@ -153,11 +230,11 @@ struct HarnessClient: Sendable {
     // MARK: Parts, files and revisions
 
     func createPart(_ part: String, name: String) throws {
-        _ = try command(["create-part", part, "--", name])
+        _ = try command(["create-part"], positionals: [part, name])
     }
 
     func addArtifact(_ file: URL, mediaType: String) throws -> String {
-        let reply = try command(["add-artifact", file.path, "--media-type", mediaType])
+        let reply = try command(["add-artifact"], [.value("media-type", mediaType)], positionals: [file.path])
         guard let digest = reply.artifacts.first else { throw incomplete }
         return digest
     }
@@ -166,17 +243,17 @@ struct HarnessClient: Sendable {
         part: String, artifacts: [String: String], parent: String? = nil,
         material: String? = nil, quantity: Int? = nil, units: [String: String] = [:]
     ) throws -> String {
-        var arguments = ["create-revision", part]
+        var options: [LshOption] = []
         for (role, digest) in artifacts.sorted(by: { $0.key < $1.key }) {
-            arguments += ["--artifact", "\(role)=\(digest)"]
+            options.append(.value("artifact", "\(role)=\(digest)"))
         }
         for (role, unit) in units.sorted(by: { $0.key < $1.key }) {
-            arguments += ["--unit", "\(role)=\(unit)"]
+            options.append(.value("unit", "\(role)=\(unit)"))
         }
-        if let parent { arguments += ["--parent", parent] }
-        if let material, !material.isEmpty { arguments += ["--material", material] }
-        if let quantity { arguments += ["--quantity", String(quantity)] }
-        let reply = try command(arguments)
+        if let parent { options.append(.value("parent", parent)) }
+        if let material, !material.isEmpty { options.append(.value("material", material)) }
+        if let quantity { options.append(.value("quantity", String(quantity))) }
+        let reply = try command(["create-revision"], options, positionals: [part])
         guard let revision = reply.metadata["revision"]?.string else { throw incomplete }
         return revision
     }
@@ -184,37 +261,34 @@ struct HarnessClient: Sendable {
     // MARK: Checks
 
     func inspect(_ revision: String, crossCheck: String? = nil) throws -> Reply {
-        var arguments = ["inspect-geometry", revision]
-        if let crossCheck { arguments += ["--cross-check", crossCheck] }
-        return try command(arguments, allowFailedCheck: true)
+        try command(["inspect-geometry"], crossCheck.map { [.value("cross-check", $0)] } ?? [],
+                    positionals: [revision], allowFailedCheck: true)
     }
 
     func render(_ revision: String) throws -> String {
-        let reply = try command(["render-geometry", revision])
+        let reply = try command(["render-geometry"], positionals: [revision])
         guard let render = reply.metadata["render"]?.string ?? reply.artifacts.first else { throw incomplete }
         return render
     }
 
     func checkRequirements(_ revision: String) throws -> Reply {
-        try command(["check-requirements", revision], allowFailedCheck: true)
+        try command(["check-requirements"], positionals: [revision], allowFailedCheck: true)
     }
 
     func checkDFM(_ revision: String) throws -> Reply {
-        try command(["check-dfm", revision], allowFailedCheck: true)
+        try command(["check-dfm"], positionals: [revision], allowFailedCheck: true)
     }
 
     func proposeOptions(_ revision: String) throws -> Reply {
-        try command(["propose-options", revision])
+        try command(["propose-options"], positionals: [revision])
     }
 
     func requestQuote(_ revision: String, quantity: Int?) throws -> Reply {
-        var arguments = ["request-quote", revision]
-        if let quantity { arguments += ["--quantity", String(quantity)] }
-        return try command(arguments)
+        try command(["request-quote"], quantity.map { [.value("quantity", String($0))] } ?? [], positionals: [revision])
     }
 
     func getQuote(_ quote: String) throws -> Reply {
-        try command(["get-quote", quote])
+        try command(["get-quote"], positionals: [quote])
     }
 
     // MARK: Requirements and questions
@@ -223,50 +297,54 @@ struct HarnessClient: Sendable {
         part: String, nominal: String, upper: String, lower: String,
         measure: String?, feature: String?, said: String
     ) throws -> String {
-        var arguments = ["add-dimension", part, nominal, upper, lower, "--said", said]
-        if let measure { arguments += ["--measure", measure] }
-        if let feature { arguments += ["--feature", feature] }
-        let reply = try command(arguments)
+        var options: [LshOption] = [.value("said", said)]
+        if let measure { options.append(.value("measure", measure)) }
+        if let feature { options.append(.value("feature", feature)) }
+        let reply = try command(["add-dimension"], options, positionals: [part, nominal, upper, lower])
         guard let requirement = reply.metadata["requirement"]?.string else { throw incomplete }
         return requirement
     }
 
     func confirmRequirement(_ requirement: String, feature: String?) throws -> Reply {
-        var arguments = ["confirm-requirement", requirement]
-        if let feature { arguments += ["--feature", feature] }
-        return try command(arguments)
+        try command(["confirm-requirement"], feature.map { [.value("feature", $0)] } ?? [], positionals: [requirement])
     }
 
     func answerQuestion(_ question: String, answer: String) throws -> Reply {
-        try command(["answer-question", question, "--", answer])
+        try command(["answer-question"], positionals: [question, answer])
     }
 
     func readIntake(part: String, artifact: String) throws -> Reply {
-        try command(["read-intake", part, artifact])
+        try command(["read-intake"], positionals: [part, artifact])
     }
 
     // MARK: Shop declarations (run as the shop tenant)
 
     func declareMachineProfile(_ file: URL) throws -> Reply {
-        try command(["declare-machine-profile", file.path])
+        try command(["declare-machine-profile"], positionals: [file.path])
     }
 
     func declarePriceBook(_ file: URL) throws -> Reply {
-        try command(["declare-price-book", file.path])
+        try command(["declare-price-book"], positionals: [file.path])
+    }
+
+    // MARK: Research
+
+    func openExperiment(_ id: String, spec: URL) throws -> Reply {
+        try command(["research", "open"], positionals: [id, spec.path])
     }
 
     // MARK: State
 
     /// The tenant's current state, rebuilt by the hub from its log.
     func state() throws -> JSON {
-        let (json, status) = try execute(["state"])
+        let (json, status, _) = try execute(["state"])
         if status == 0, json["seq"] != nil { return json }
         throw refusal(from: json, status: status)
     }
 
     /// Rebuilds the state from the log and re-reads every stored file.
     func verify() throws -> VerifyResult {
-        let (json, status) = try execute(["verify"])
+        let (json, status, _) = try execute(["verify"])
         if status == 0, json["seq"] != nil {
             return VerifyResult(ok: true, summary: "Every event and stored file checks out.", eventCount: json["seq"]?.int ?? 0)
         }
@@ -282,13 +360,17 @@ struct HarnessClient: Sendable {
         .message("The harness returned an incomplete report.")
     }
 
-    func command(_ arguments: [String], allowFailedCheck: Bool = false) throws -> Reply {
-        let (json, status) = try execute(arguments)
+    /// Runs one hub command. `words` are the subcommand path; every option
+    /// goes as `--name=value` and every positional after `--`.
+    func command(
+        _ words: [String], _ options: [LshOption] = [], positionals: [String] = [], allowFailedCheck: Bool = false
+    ) throws -> Reply {
+        let (json, status, stderr) = try execute(Lsh.arguments(words, options: options, positionals: positionals))
         let reply: Reply
         do {
             reply = try Reply(json: json, exitCode: status)
         } catch {
-            throw HarnessError.message("The harness stopped before it could return a report.")
+            throw HarnessError.message(Lsh.stoppedMessage(stderr))
         }
         guard reply.ok else { throw HarnessError.refused(summary: reply.summary, hint: reply.recoveryHint) }
         guard status == 0 || (allowFailedCheck && status == 3) else { throw incomplete }
@@ -302,25 +384,15 @@ struct HarnessClient: Sendable {
         return incomplete
     }
 
-    private func execute(_ arguments: [String]) throws -> (JSON, Int32) {
+    private func execute(_ arguments: [String]) throws -> (JSON, Int32, String) {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        let process = Process()
-        let output = Pipe()
-        process.executableURL = executable
-        process.currentDirectoryURL = root
-        process.environment = [:]
-        var identity = ["--root", root.path, "--tenant", tenant, "--actor", actor]
-        if let shop { identity += ["--shop", shop] }
-        process.arguments = identity + arguments
-        process.standardOutput = output
-        process.standardError = output
-        try process.run()
-        let data = output.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        guard process.terminationReason == .exit, let json = try? JSON.parse(data) else {
-            throw HarnessError.message("The harness stopped before it could return a report.")
+        var identity: [LshOption] = [.value("root", root.path), .value("tenant", tenant), .value("actor", actor)]
+        if let shop { identity.append(.value("shop", shop)) }
+        let output = try Lsh.run(executable, Lsh.arguments(identity: identity, []) + arguments, in: root)
+        guard output.exited, let json = try? JSON.parse(output.stdout) else {
+            throw HarnessError.message(Lsh.stoppedMessage(output.stderr))
         }
-        return (json, process.terminationStatus)
+        return (json, output.status, output.stderr)
     }
 }
 
@@ -334,89 +406,93 @@ struct VerifyResult: Sendable, Equatable {
 
 extension HarnessClient {
     func createProduct(_ id: String, name: String) throws -> Reply {
-        try command(["product", "create", id, name])
+        try command(["product", "create"], positionals: [id, name])
     }
 
     /// Adds the rows of a bom.toml, CSV or Markdown parts list to a product.
-    func importPartsList(product: String, file: URL) throws -> Reply {
-        try command(["product", "import", product, file.path])
+    /// A product whose latest revision holds a gate level needs the reason for the change.
+    func importPartsList(product: String, file: URL, reason: String? = nil) throws -> Reply {
+        try command(["product", "import"], reason.map { [.value("reason", $0)] } ?? [], positionals: [product, file.path])
     }
 
-    func updateProduct(_ id: String) throws -> Reply {
-        try command(["product", "update", id])
+    func updateProduct(_ id: String, reason: String? = nil) throws -> Reply {
+        try command(["product", "update"], reason.map { [.value("reason", $0)] } ?? [], positionals: [id])
     }
 
     func productBOM(_ revision: String, flat: Bool) throws -> Reply {
-        try command(["product", "bom", revision] + (flat ? ["--flat"] : []))
+        try command(["product", "bom"], flat ? [.flag("flat")] : [], positionals: [revision])
     }
 
     func productCost(_ revision: String, quantity: Int) throws -> Reply {
-        try command(["product", "cost", revision, "--quantity", "\(quantity)"])
+        try command(["product", "cost"], [.value("quantity", "\(quantity)")], positionals: [revision])
     }
 
     func exportProduct(_ revision: String, format: String, costQuantity: Int?, to file: URL) throws -> Reply {
-        var arguments = ["product", "export", revision, "--format", format, "--out", file.path]
-        if let costQuantity { arguments += ["--cost-quantity", "\(costQuantity)"] }
-        return try command(arguments)
+        var options: [LshOption] = [.value("format", format), .value("out", file.path)]
+        if let costQuantity { options.append(.value("cost-quantity", "\(costQuantity)")) }
+        return try command(["product", "export"], options, positionals: [revision])
     }
 
     func declareSourcingPolicy(_ file: URL) throws -> Reply {
-        try command(["offer", "policy", file.path])
+        try command(["offer", "policy"], positionals: [file.path])
     }
 
     func offers(for item: ItemRef) throws -> Reply {
-        guard let flags = item.flags() else { throw HarnessError.message("A sub-assembly is priced from its own lines.") }
-        return try command(["offer", "list"] + flags)
+        guard let options = item.options() else { throw HarnessError.message("A sub-assembly is priced from its own lines.") }
+        return try command(["offer", "list"], options)
     }
 
-    func recordOffer(spec: URL, capture: URL, mediaType: String) throws -> Reply {
-        try command(["offer", "record", spec.path, "--capture", capture.path, "--media-type", mediaType])
+    /// Records an offer. The hub tells the capture's media type from its file name.
+    func recordOffer(spec: URL, capture: URL) throws -> Reply {
+        try command(["offer", "record"], [.value("capture", capture.path)], positionals: [spec.path])
     }
 
     func approveOffer(_ offer: String) throws -> Reply {
-        try command(["offer", "approve", offer])
+        try command(["offer", "approve"], positionals: [offer])
     }
 
     func rejectOffer(_ offer: String, reason: String) throws -> Reply {
-        try command(["offer", "reject", offer, "--reason", reason])
+        try command(["offer", "reject"], [.value("reason", reason)], positionals: [offer])
     }
 
     func startBuild(_ id: String, revision: String, quantity: Int) throws -> Reply {
-        try command(["build", "start", id, revision, "--quantity", "\(quantity)"])
+        try command(["build", "start"], [.value("quantity", "\(quantity)")], positionals: [id, revision])
     }
 
     func setBuildStatus(
         _ build: String, item: ItemRef, unit: String, route: String, status: String, source: BuildSource?
     ) throws -> Reply {
-        guard let flags = item.flags() else { throw HarnessError.message("That line cannot be set from here.") }
+        guard let options = item.options() else { throw HarnessError.message("That line cannot be set from here.") }
         return try command(
-            ["build", "status", build, status] + flags + ["--unit", unit, "--route", route] + (source?.arguments ?? [])
+            ["build", "status"],
+            options + [.value("unit", unit), .value("route", route)] + (source?.options ?? []),
+            positionals: [build, status]
         )
     }
 
     func finishBuild(_ id: String) throws -> Reply {
-        try command(["build", "finish", id])
+        try command(["build", "finish"], positionals: [id])
     }
 
     func asBuilt(_ id: String) throws -> Reply {
-        try command(["build", "as-built", id])
+        try command(["build", "as-built"], positionals: [id])
     }
 
     func requirementMatrix(_ revision: String) throws -> Reply {
-        try command(["requirement", "matrix", revision])
+        try command(["requirement", "matrix"], positionals: [revision])
     }
 
     /// Runs the hub's own checks. Exit code 3 means they ran and not all passed.
     func runProductChecks(_ revision: String) throws -> Reply {
-        try command(["requirement", "check", revision], allowFailedCheck: true)
+        try command(["requirement", "check"], positionals: [revision], allowFailedCheck: true)
     }
 
     func confirmProductRequirement(_ requirement: String) throws -> Reply {
-        try command(["requirement", "confirm", requirement])
+        try command(["requirement", "confirm"], positionals: [requirement])
     }
 
     /// Confirms an assumption, or records the different answer.
     func answerAssumption(_ assumption: String, answer: String?) throws -> Reply {
-        try command(["assume", "answer", assumption] + (answer.map { ["--answer", $0] } ?? ["--confirm"]))
+        try command(["assume", "answer"], [answer.map { .value("answer", $0) } ?? .flag("confirm")], positionals: [assumption])
     }
 }

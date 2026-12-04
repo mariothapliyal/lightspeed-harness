@@ -174,6 +174,22 @@ struct HarnessSmokeTest {
         // Products: a parts list becomes a product, the hub costs it, and a unit is built.
         let list = root.appendingPathComponent("parts.csv")
         try Data("Name,Qty\nM5 screw,4\nZip ties,about 60\n".utf8).write(to: list)
+        // Text that starts with "-" is text, not an option.
+        let dashed = try workspace.createProduct("supply", name: "-48V supply")
+        precondition(dashed.ok, "A product name that starts with a dash should be recorded as typed")
+        let dashedState = WorkspaceState(json: try workspace.state())
+        precondition(dashedState.products.product("supply")?.name == "-48V supply",
+                     "The dashed name should be stored unchanged")
+        do {
+            _ = try workspace.command(["product", "create"], positionals: ["only-one"])
+            preconditionFailure("A command missing an argument should fail")
+        } catch HarnessError.message(let text) {
+            precondition(text.contains("required arguments"), "The harness's own message should be shown: \(text)")
+        }
+        precondition(Lsh.arguments(identity: [.value("actor", "-a")], ["offer", "reject"], options: [.value("reason", "- wrong pitch"), .flag("x")],
+                                   positionals: ["-o"])
+                     == ["--actor=-a", "offer", "reject", "--reason=- wrong pitch", "--x", "--", "-o"],
+                     "Option values go as --name=value and positionals after --")
         _ = try workspace.createProduct("stand", name: "Stand")
         let imported = try workspace.importPartsList(product: "stand", file: list)
         guard let productRevision = imported.metadata["product_revision"]?.string else {

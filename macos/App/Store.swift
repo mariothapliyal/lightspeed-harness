@@ -199,18 +199,7 @@ final class WorkspaceStore: ObservableObject {
     }
 
     nonisolated private static func version(_ executable: URL?) -> String {
-        guard let executable else { return "" }
-        let process = Process()
-        let pipe = Pipe()
-        process.executableURL = executable
-        process.arguments = ["--version"]
-        process.environment = [:]
-        process.standardOutput = pipe
-        process.standardError = pipe
-        guard (try? process.run()) != nil else { return "" }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        Lsh.version(executable)
     }
 
     // MARK: Stored files
@@ -532,7 +521,7 @@ final class WorkspaceStore: ObservableObject {
 
     func openExperiment(id: String, spec: URL) async {
         await perform("research", "Opening experiment \(id)…", success: "Opened experiment \(id)") { client in
-            try client.command(["research", "open", id, spec.path])
+            try client.openExperiment(id, spec: spec)
         }
     }
 

@@ -182,9 +182,8 @@ extension WorkspaceStore {
             spec["lead_time_days"] = .number(Double(days))
         }
         guard let file = writeJSON(.object(spec), name: "offer") else { return }
-        let type = UTType(filenameExtension: capture.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
         let reply: Reply? = await perform("sourcing", "Recording the offer…") { client in
-            try client.recordOffer(spec: file, capture: capture, mediaType: type)
+            try client.recordOffer(spec: file, capture: capture)
         }
         try? FileManager.default.removeItem(at: file)
         if let reply { banner = Banner(kind: .success, title: reply.summary) }

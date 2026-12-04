@@ -700,12 +700,12 @@ struct ItemRef: Hashable, Sendable {
 
     var key: String { "\(kind):\(reference)" }
 
-    /// The `lsh` option that names this item, for example `--catalogue m5x16`.
-    func flags(prefix: String = "") -> [String]? {
+    /// The `lsh` option that names this item, for example `--catalogue=m5x16`.
+    func options() -> [LshOption]? {
         switch kind {
-        case "catalogue": ["--\(prefix)catalogue", reference]
-        case "part_revision": ["--\(prefix)part-revision", reference]
-        case "external": ["--\(prefix)artifact", reference]
+        case "catalogue": [.value("catalogue", reference)]
+        case "part_revision": [.value("part-revision", reference)]
+        case "external": [.value("artifact", reference)]
         default: nil
         }
     }
@@ -900,12 +900,12 @@ enum BuildSource: Sendable, Equatable {
     case offer(String, orderReference: String?)
     case run(String)
 
-    var arguments: [String] {
+    var options: [LshOption] {
         switch self {
-        case .stock(let note): ["--stock", note]
+        case .stock(let note): [.value("stock", note)]
         case .offer(let offer, let reference):
-            ["--offer", offer] + (reference.map { ["--order-reference", $0] } ?? [])
-        case .run(let run): ["--run", run]
+            [.value("offer", offer)] + (reference.map { [.value("order-reference", $0)] } ?? [])
+        case .run(let run): [.value("run", run)]
         }
     }
 }
