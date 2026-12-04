@@ -21,7 +21,7 @@ use crate::error::{Error, Result};
 use crate::ids::{ActorId, DesignClassId, Digest, PartId, ProductId};
 use crate::product::{Decimal, Item, ProductEvent, ProductState};
 use crate::result::ToolResult;
-use crate::state::{TenantState, MAX_FIELD_LEN};
+use crate::state::{check_text, TenantState, MAX_FIELD_LEN};
 use crate::verification::Signed;
 
 /// The schema name a suite report must carry.
@@ -116,7 +116,7 @@ impl Versions {
             ("harness version", &self.harness),
             ("skills version", &self.skills),
         ] {
-            text(what, value, MAX_FIELD_LEN)?;
+            check_text(what, value, MAX_FIELD_LEN)?;
         }
         Ok(())
     }
@@ -180,7 +180,7 @@ impl SuiteReport {
                 format!("its schema is {}, not {SUITE_SCHEMA}", self.schema),
             ));
         }
-        text("suite report agent", &self.agent, MAX_FIELD_LEN)?;
+        check_text("suite report agent", &self.agent, MAX_FIELD_LEN)?;
         self.versions.validate()?;
         if self.tools.len() > MAX_ENTRIES || self.budgets.len() > MAX_ENTRIES {
             return Err(Error::invalid(
@@ -189,8 +189,8 @@ impl SuiteReport {
             ));
         }
         for (name, version) in &self.tools {
-            text("tool name", name, MAX_FIELD_LEN)?;
-            text("tool version", version, MAX_FIELD_LEN)?;
+            check_text("tool name", name, MAX_FIELD_LEN)?;
+            check_text("tool version", version, MAX_FIELD_LEN)?;
         }
         if self.budgets.is_empty() {
             return Err(Error::invalid(
@@ -199,7 +199,7 @@ impl SuiteReport {
             ));
         }
         for name in self.budgets.keys() {
-            text("budget name", name, MAX_FIELD_LEN)?;
+            check_text("budget name", name, MAX_FIELD_LEN)?;
         }
         if self.tasks.is_empty() || self.tasks.len() > MAX_TASKS {
             return Err(Error::invalid(
@@ -210,7 +210,7 @@ impl SuiteReport {
         let mut seen = BTreeSet::new();
         let one: u64 = 1_000_000;
         for task in &self.tasks {
-            text("task id", &task.task, MAX_FIELD_LEN)?;
+            check_text("task id", &task.task, MAX_FIELD_LEN)?;
             if !seen.insert(task.task.as_str()) {
                 return Err(Error::invalid(
                     "suite report",
@@ -233,7 +233,7 @@ impl SuiteReport {
                 ));
             }
             for gate in &task.failed_gates {
-                text("failed gate", gate, MAX_FIELD_LEN)?;
+                check_text("failed gate", gate, MAX_FIELD_LEN)?;
             }
             if !task.failed_gates.is_empty() && (task.passed || task.score.micro() != 0) {
                 return Err(Error::invalid(
@@ -292,21 +292,8 @@ impl SuiteReport {
     }
 }
 
-fn text(what: &'static str, value: &str, max: usize) -> Result<()> {
-    if value.trim().is_empty() {
-        return Err(Error::invalid(what, "it is empty"));
-    }
-    if value.len() > max {
-        return Err(Error::invalid(
-            what,
-            format!("exceeds maximum length of {max} bytes"),
-        ));
-    }
-    Ok(())
-}
-
 fn statement(what: &'static str, value: &str) -> Result<()> {
-    text(what, value, MAX_FIELD_LEN * 4)
+    check_text(what, value, MAX_FIELD_LEN * 4)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -377,6 +364,71 @@ impl AutonomyEvent {
             Self::FindingRecorded { .. } => Some("record a serious finding"),
             Self::CeilingSet { .. } => Some("set the autonomy ceiling"),
         }
+    }
+}
+
+/// The product events only a named person may record, with the action a
+/// refusal names. Checked on replay by `check_actor`, so a log signed by an
+/// agent cannot make these decisions. Planning refuses them earlier, in each
+/// module, with the same words. `products` is the state before the event.
+fn needs_person(record: &ProductEvent, products: &ProductState) -> Option<&'static str> {
+    use crate::assembly::AssemblyEvent;
+    use crate::build::BuildEvent;
+    use crate::gate::GateEvent;
+    use crate::lots::UnitEvent;
+    use crate::sourcing::SourcingEvent;
+    use crate::study::StudyEvent;
+    use crate::verification::{Method, VerificationEvent};
+    match record {
+        ProductEvent::Autonomy { record } => record.needs_person(),
+        ProductEvent::Build { record } => match record {
+            BuildEvent::Finished { .. } => Some("finish a build"),
+            // Only "received" and "made" say that items are in hand.
+            BuildEvent::StatusSet { status, .. } if status.is_done() => {
+                Some("mark a line received or made")
+            }
+            BuildEvent::Units {
+                record: UnitEvent::Received { .. },
+            } => Some("record that items arrived"),
+            BuildEvent::Units {
+                record: UnitEvent::AssemblyConfirmed { .. },
+            } => Some("confirm an assembly order"),
+            _ => None,
+        },
+        ProductEvent::Verification { record } => match record {
+            VerificationEvent::RequirementConfirmed { .. } => Some("confirm a product requirement"),
+            VerificationEvent::RequirementWithdrawn { .. } => {
+                Some("withdraw a product requirement")
+            }
+            VerificationEvent::AssumptionAnswered { .. } => Some("answer an assumption"),
+            // A witnessed demonstration; a hub check is the hub's own result.
+            VerificationEvent::ResultRecorded { content }
+                if content.method == Method::Demonstration && !content.by_hub =>
+            {
+                Some("witness a demonstration")
+            }
+            _ => None,
+        },
+        ProductEvent::Gate {
+            record: GateEvent::Accepted { .. },
+        } => Some("accept a gate finding"),
+        ProductEvent::Study {
+            record: StudyEvent::Chosen { .. },
+        } => Some("choose a finalist"),
+        ProductEvent::Sourcing {
+            record: SourcingEvent::AlternateApproved { .. },
+        } => Some("approve an alternate"),
+        ProductEvent::Sourcing {
+            record: SourcingEvent::CataloguePreferenceSet { .. },
+        } => Some("set a preferred item"),
+        // Defining a new interface is open to staff; changing one that
+        // checks already rely on is a decision.
+        ProductEvent::Assembly {
+            record: AssemblyEvent::InterfaceDefined { content },
+        } if products.assembly.interfaces.contains_key(&content.key()) => {
+            Some("redefine an interface")
+        }
+        _ => None,
     }
 }
 
@@ -497,16 +549,11 @@ pub struct AutonomyState {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub findings: Vec<FindingRecord>,
     /// How many runs and findings have been recorded.
-    #[serde(default, skip_serializing_if = "is_zero")]
+    #[serde(default, skip_serializing_if = "crate::ledger::is_zero")]
     pub order: u64,
     /// The highest level any class may reach. D2 when none is recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ceiling: Option<CeilingRecord>,
-}
-
-#[allow(clippy::trivially_copy_pass_by_ref)]
-fn is_zero(value: &u64) -> bool {
-    *value == 0
 }
 
 /// A class's level as set, and as it counts now.
@@ -603,7 +650,7 @@ impl AutonomyState {
             None => {
                 return Some(capped(format!(
                     "no versions are declared in force, so suite run {} cannot be matched to them",
-                    short(digest)
+                    digest.short()
                 )))
             }
             Some(current) if current.versions != run.content.versions => {
@@ -612,7 +659,7 @@ impl AutonomyState {
                     current.versions.model,
                     current.versions.harness,
                     current.versions.skills,
-                    short(digest),
+                    digest.short(),
                     run.content.versions.model,
                     run.content.versions.harness,
                     run.content.versions.skills
@@ -626,8 +673,19 @@ impl AutonomyState {
         {
             return Some(capped(format!(
                 "a serious finding was recorded after suite run {}: {}",
-                short(digest),
+                digest.short(),
                 finding.statement
+            )));
+        }
+        if let Some((later, found, why)) =
+            self.later_unqualified(class, run.order, &run.content.versions, set)
+        {
+            return Some(capped(format!(
+                "suite run {}, recorded by {} after suite run {} with the versions in force, does not qualify the class for {}: {why}; a named person names a qualifying run with autonomy.set_level",
+                later.short(),
+                found.recorded.by,
+                digest.short(),
+                set.as_str()
             )));
         }
         Some(Effective {
@@ -635,6 +693,31 @@ impl AutonomyState {
             effective: set,
             reason: None,
         })
+    }
+
+    /// The latest suite run for `class` recorded after `order` with
+    /// `versions` that does not qualify the class for `level`, with why.
+    fn later_unqualified(
+        &self,
+        class: &DesignClassId,
+        order: u64,
+        versions: &Versions,
+        level: DesignLevel,
+    ) -> Option<(&Digest, &SuiteRunRecord, String)> {
+        self.runs
+            .iter()
+            .filter(|(_, run)| {
+                &run.content.class == class
+                    && run.order > order
+                    && &run.content.versions == versions
+            })
+            .filter_map(|(digest, run)| {
+                run.content
+                    .qualifies(level)
+                    .err()
+                    .map(|why| (digest, run, why))
+            })
+            .max_by_key(|(_, run, _)| run.order)
     }
 
     /// The class a product is assigned to, with its levels.
@@ -715,7 +798,13 @@ impl AutonomyState {
                 reason,
             } => {
                 let ceiling = self.ceiling();
-                if *level > ceiling {
+                // A lowering (below the level set now) is never refused for
+                // the ceiling: the effective level is capped by it anyway.
+                let lowering = self
+                    .classes
+                    .get(class)
+                    .is_some_and(|record| *level < record.level);
+                if *level > ceiling && !lowering {
                     return Err(Error::invalid(
                         "design level",
                         format!("{} is above the tenant's autonomy ceiling of {}; a named person raises the ceiling with autonomy.set_ceiling", level.as_str(), ceiling.as_str()),
@@ -879,6 +968,15 @@ impl AutonomyState {
                 finding.statement
             )));
         }
+        if let Some((later, run, why)) =
+            self.later_unqualified(class, found.order, &found.content.versions, level)
+        {
+            return Err(refuse(format!(
+                "suite run {later}, recorded by {} after it with the versions in force, does not qualify the class for {}: {why}",
+                run.recorded.by,
+                level.as_str()
+            )));
+        }
         found.content.qualifies(level).map_err(refuse)
     }
 
@@ -977,18 +1075,22 @@ impl AutonomyState {
             "seed": run.content.seed,
             "budgets": run.content.budgets,
             "tasks": run.content.tasks.len(),
-            "passed": run.content.passed_count(),
+            "passed_tasks": run.content.passed_count(),
             "qualifies_for": run.content.qualifies_for(),
             "recorded": run.recorded,
         })
     }
 
     fn show(&self) -> ToolResult {
+        let mut differ = 0;
         let classes: Vec<Value> = self
             .classes
             .iter()
             .map(|(class, record)| {
                 let effective = self.effective(class);
+                if effective.as_ref().is_some_and(|e| e.effective != e.set) {
+                    differ += 1;
+                }
                 let products: Vec<&ProductId> = self
                     .assignments
                     .iter()
@@ -1021,13 +1123,8 @@ impl AutonomyState {
                 })
             })
             .collect();
-        let differ = self
-            .classes
-            .keys()
-            .filter(|class| self.effective(class).is_some_and(|e| e.effective != e.set))
-            .count();
         let mut result = ToolResult::success(format!(
-            "{} design class(es); {differ} with an effective level below the level set. Products not in a class are treated as D1.",
+            "{} design class(es); {differ} with an effective level below the level set. Products not in a class are not restricted by level: on them an agent is refused only the decisions a named person makes.",
             self.classes.len()
         ))
         .meta("classes", classes)
@@ -1038,10 +1135,6 @@ impl AutonomyState {
         result.findings.push("The hub cannot tell a person from an agent: an actor who is not named in the sourcing policy is treated as an agent.".to_owned());
         result
     }
-}
-
-fn short(digest: &Digest) -> &str {
-    digest.as_str().get(..12).unwrap_or(digest.as_str())
 }
 
 impl ProductState {
@@ -1191,11 +1284,21 @@ impl ProductState {
         use crate::gate::GateEvent;
         use crate::sourcing::SourcingEvent;
         use crate::study::StudyEvent;
+        let person = needs_person(record, self);
+        if let Some(action) = person {
+            self.sourcing.require_approver(actor, action)?;
+        }
         match record {
-            ProductEvent::Autonomy { record } => match record.needs_person() {
-                Some(action) => self.sourcing.require_approver(actor, action),
-                None => Ok(()),
+            ProductEvent::Sourcing {
+                record: SourcingEvent::AlternateApproved { offer },
+            } => match self.sourcing.offers.get(offer) {
+                Some(found) if &found.recorded_by == actor => Err(Error::invalid(
+                    "approver",
+                    format!("{actor} recorded this offer and cannot approve it; another named approver must"),
+                )),
+                _ => Ok(()),
             },
+            _ if person.is_some() => Ok(()),
             ProductEvent::Gate {
                 record:
                     GateEvent::Passed {
@@ -1218,19 +1321,6 @@ impl ProductState {
                 }
                 Ok(())
             }
-            ProductEvent::Gate {
-                record: GateEvent::Accepted { .. },
-            } => self
-                .sourcing
-                .require_approver(actor, "accept a gate finding"),
-            ProductEvent::Study {
-                record: StudyEvent::Chosen { .. },
-            } => self.sourcing.require_approver(actor, "choose a finalist"),
-            ProductEvent::Sourcing {
-                record: SourcingEvent::AlternateApproved { .. },
-            } => self
-                .sourcing
-                .require_approver(actor, "approve an alternate"),
             // The first policy bootstraps the approvers and is open to any
             // staff actor. After that only a named person in the current
             // policy may change it, so an agent cannot name itself. The new
@@ -1388,7 +1478,7 @@ impl ProductState {
                     "Class {class} is set to {}{}.",
                     level.label(),
                     run.as_ref()
-                        .map(|run| format!(" on suite run {}", short(run)))
+                        .map(|run| format!(" on suite run {}", run.short()))
                         .unwrap_or_default()
                 ))
                 .meta("class", class.as_str())
@@ -1412,7 +1502,7 @@ impl ProductState {
             } => {
                 let result = ToolResult::success(format!(
                     "Recorded a serious finding against class {class} on revision {}.",
-                    short(&product_revision)
+                    product_revision.short()
                 ))
                 .meta("class", class.as_str())
                 .meta("product_revision", product_revision.as_str())
@@ -1429,15 +1519,21 @@ impl ProductState {
         })
     }
 
-    /// Reads a stored suite report and records what it says.
+    /// Reads a stored suite report and records what it says. `actor` is
+    /// who asks the hub to record it; the report's `agent` is what the
+    /// runner wrote.
     pub(crate) fn plan_suite_run(
         &self,
+        actor: &ActorId,
         report: Digest,
         bytes: &[u8],
     ) -> Result<(Vec<ProductEvent>, ToolResult)> {
         let content = SuiteReport::read(bytes)?;
-        self.autonomy.class(&content.class)?;
+        let record = self.autonomy.class(&content.class)?;
         let qualifies = content.qualifies_for();
+        // Passed: it qualifies the class for at least the level set now, so
+        // it does not cap the class and may be named for that level or the next.
+        let passed = qualifies.is_some_and(|level| level >= record.level);
         let failed: Vec<&str> = content
             .tasks
             .iter()
@@ -1445,8 +1541,8 @@ impl ProductState {
             .map(|task| task.task.as_str())
             .collect();
         let mut result = ToolResult::success(format!(
-            "Recorded suite run {} for class {} by {}: {} of {} task(s) passed; it qualifies the class for {}.",
-            short(&report),
+            "Recorded suite run {} for class {}, run by {} as the report says, recorded by {actor}: {} of {} task(s) passed; it qualifies the class for {}.",
+            report.short(),
             content.class,
             content.agent,
             content.passed_count(),
@@ -1455,8 +1551,11 @@ impl ProductState {
         ))
         .meta("run", report.as_str())
         .meta("class", content.class.as_str())
-        .meta("passed", content.passed_count())
+        .meta("recorded_by", actor.as_str())
+        .meta("passed", passed)
+        .meta("passed_tasks", content.passed_count())
         .meta("tasks", content.tasks.len())
+        .meta("set_level", record.level.as_str())
         .meta("qualifies_for", json!(qualifies))
         .meta("versions", json!(content.versions))
         .next("This is evidence, not a decision. A named person may set the level with autonomy.set_level, naming this run.");
@@ -1464,6 +1563,18 @@ impl ProductState {
             result.findings.push(format!(
                 "Failed tasks, kept in the record: {}.",
                 failed.join(", ")
+            ));
+        }
+        let in_force = self
+            .autonomy
+            .versions
+            .as_ref()
+            .is_some_and(|current| current.versions == content.versions);
+        if record.level > DesignLevel::D1 && in_force && content.qualifies(record.level).is_err() {
+            result.findings.push(format!(
+                "This run, with the versions in force, does not qualify class {} for its set level {}, so the class counts as D1 until a named person names a qualifying run.",
+                content.class,
+                record.level.as_str()
             ));
         }
         result.findings.push("The hub records what the stored report says. It did not run the tasks and cannot rerun them.".to_owned());

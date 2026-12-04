@@ -1,8 +1,10 @@
 //! Staff-only tools for product development (docs/19-product-development.md).
 //!
 //! Each tool's name is the hub command it runs. A decision that only a named
-//! person may make is not here, so a network token can never make one; see
-//! "Step 11's gateway tools" in docs/19-product-development.md.
+//! person may make is not here, and `registry::call` refuses every call by a
+//! staff identity that is a declared approver of its tenant at the time of
+//! the call, so a network token cannot act as a named person; see "Step 11's
+//! gateway tools" in docs/19-product-development.md.
 
 use std::collections::BTreeMap;
 
@@ -18,7 +20,8 @@ use harness_core::sourcing::SourcingCommand;
 use harness_core::study::{Spend, StudyCommand};
 use harness_core::verification::VerificationCommand;
 use harness_core::{
-    BuildId, CatalogueId, Command, Digest, LotId, PartId, ProductId, SerialId, StudyId,
+    BuildId, CatalogueId, Command, Digest, Hub, LotId, PartId, ProductId, SerialId, StudyId,
+    TenantId,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
@@ -31,6 +34,40 @@ pub(crate) const GATEWAY_LEVELS: [&str; 2] = ["concept", "prototype"];
 /// Line statuses a gateway caller may set. `received` and `made` say that items
 /// are in hand, which only a named person may say.
 const GATEWAY_STATUSES: [&str; 4] = ["to_get", "ordered", "to_make", "in_work"];
+
+/// A candidate for a study that states a worker-time or model-spend budget
+/// must report what it used: a left-out figure would count as zero and the
+/// budget would never be reached.
+pub(crate) fn reported_spend(
+    hub: &Hub,
+    tenant: &TenantId,
+    command: &Command,
+    a: &Args<'_>,
+) -> ArgsResult<()> {
+    let Command::Product(ProductCommand::Study(StudyCommand::AddCandidate { study, .. })) = command
+    else {
+        return Ok(());
+    };
+    // A study the hub cannot find is refused by the hub, with its reason.
+    let Ok(state) = hub.state(tenant) else {
+        return Ok(());
+    };
+    let Some(record) = state.products.studies.studies.get(study) else {
+        return Ok(());
+    };
+    let budget = &record.content.budget;
+    for (key, limit, what) in [
+        ("worker_seconds", budget.max_worker_seconds, "worker time"),
+        ("model_cents", budget.max_model_cents, "model spend"),
+    ] {
+        if limit.is_some() && !a.0.contains_key(key) {
+            return Err(invalid(format!(
+                "Missing argument {key:?}: study {study} has a {what} budget, so report the {what} this candidate used"
+            )));
+        }
+    }
+    Ok(())
+}
 
 fn parse<T: DeserializeOwned>(a: &Args<'_>, key: &str) -> ArgsResult<T> {
     serde_json::from_value(a.value(key)?.clone())

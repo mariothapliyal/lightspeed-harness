@@ -365,6 +365,40 @@ fn fixture(hub: &Hub) -> Fixture {
     Fixture { plate, first }
 }
 
+/// A revision of the placed plate alone, with its assembly check run by the
+/// agent, so every line can be checked.
+fn placed_plate_only(hub: &Hub, f: &Fixture) -> Digest {
+    let revision = digest(
+        &ok(product(
+            hub,
+            "agent-1",
+            ProductCommand::Revise {
+                product: box_id(),
+                parent: Some(f.first.clone()),
+                lines: serde_json::from_value(json!([
+                    { "designator": "P1", "item": { "part_revision": f.plate }, "quantity": { "value": 1, "unit": "each" }, "route": "buy_custom", "placements": [{ "at": [0, 0, 0] }] }
+                ]))
+                .unwrap(),
+                change: Some(
+                    serde_json::from_value(
+                        json!({ "reason": "Take the screws out so every line can be checked." }),
+                    )
+                    .unwrap(),
+                ),
+            },
+        )),
+        "product_revision",
+    );
+    ok(product(
+        hub,
+        "agent-1",
+        ProductCommand::Assembly(AssemblyCommand::Check {
+            revision: revision.clone(),
+        }),
+    ));
+    revision
+}
+
 fn require_cost(hub: &Hub) -> Digest {
     let requirement = digest(
         &ok(product(
@@ -780,7 +814,16 @@ fn a_suite_report_is_read_from_the_store_and_a_bad_one_is_refused() {
     let good = report("bolted", "strong", "model-a", STRONG);
     let recorded = ok(record_run(hub, "agent-1", &good));
     assert_eq!(recorded.metadata["qualifies_for"], "D3");
-    assert_eq!(recorded.metadata["passed"], 3);
+    // It qualifies at least the class's D1, so it passed; the count of
+    // passed tasks has its own key.
+    assert_eq!(recorded.metadata["passed"], true);
+    assert_eq!(recorded.metadata["passed_tasks"], 3);
+    assert_eq!(recorded.metadata["recorded_by"], "agent-1");
+    assert!(
+        recorded.summary.contains("recorded by agent-1"),
+        "{}",
+        recorded.summary
+    );
     refused(&record_run(hub, "agent-1", &good), "already recorded");
     // A report that does not exist in the store is refused.
     refused(
@@ -802,16 +845,21 @@ fn two_stand_in_agents_give_two_results_and_the_better_qualifies_higher() {
     fixture(hub);
     ok(declare(hub, "bolted", "D1"));
     ok(in_force(hub, "mario", "model-a"));
-    let strong = ok(record_run(
-        hub,
-        "agent-1",
-        &report("bolted", "strong", "model-a", STRONG),
-    ));
+    // The weak run first: a later run with the versions in force that does
+    // not qualify a level counts against it.
     let weak = ok(record_run(
         hub,
         "agent-1",
         &report("bolted", "weak", "model-a", WEAK),
     ));
+    // It qualifies D1, the level set, so it passed; it cannot raise the class.
+    assert_eq!(weak.metadata["passed"], true);
+    let strong = ok(record_run(
+        hub,
+        "agent-1",
+        &report("bolted", "strong", "model-a", STRONG),
+    ));
+    assert_eq!(strong.metadata["passed"], true);
     assert_ne!(strong.metadata["run"], weak.metadata["run"]);
     assert_eq!(strong.metadata["qualifies_for"], "D3");
     assert_eq!(weak.metadata["qualifies_for"], "D1");
@@ -1254,14 +1302,11 @@ fn an_agent_passes_concept_and_prototype_only_at_d3_and_the_pass_replays() {
         &pass(hub, "agent-1", &f.first, Level::Prototype),
         "assembly:not_checked",
     );
-    ok(product(
-        hub,
-        "agent-1",
-        ProductCommand::Assembly(AssemblyCommand::Check {
-            revision: f.first.clone(),
-        }),
-    ));
-    ok(pass(hub, "agent-1", &f.first, Level::Prototype));
+    // The screws have no geometry, so an assembly check with them in is
+    // uncertain; the agent takes a revision of placed parts only through.
+    let plate_only = placed_plate_only(hub, &f);
+    ok(pass(hub, "agent-1", &plate_only, Level::Concept));
+    ok(pass(hub, "agent-1", &plate_only, Level::Prototype));
     let state = hub.state(&actor("mario").tenant).unwrap();
     assert!(state
         .products
@@ -1282,14 +1327,9 @@ fn at_d4_an_agent_still_cannot_do_what_needs_a_person() {
     require_cost(hub);
     let run = class_at(hub, DesignLevel::D4);
     ok(pass(hub, "agent-1", &f.first, Level::Concept));
-    ok(product(
-        hub,
-        "agent-1",
-        ProductCommand::Assembly(AssemblyCommand::Check {
-            revision: f.first.clone(),
-        }),
-    ));
-    ok(pass(hub, "agent-1", &f.first, Level::Prototype));
+    let plate_only = placed_plate_only(hub, &f);
+    ok(pass(hub, "agent-1", &plate_only, Level::Concept));
+    ok(pass(hub, "agent-1", &plate_only, Level::Prototype));
     let before = seq(hub);
     // Pilot and production need a person at every level.
     refused_writes_nothing(
@@ -1772,5 +1812,633 @@ fn only_a_current_approver_changes_the_sourcing_policy() {
     assert!(
         error.to_string().contains("change the sourcing policy"),
         "{error}"
+    );
+}
+
+/// A policy naming mario and priya, a screw with a length, and an offer for a
+/// longer screw recorded by mario: an alternate that waits for an approver.
+fn alternate_waiting(hub: &Hub) -> Digest {
+    ok(declare_policy(hub, "mario", &["mario", "priya"]));
+    ok(product(
+        hub,
+        "mario",
+        ProductCommand::Sourcing(SourcingCommand::AddCatalogueItem {
+            item: CatalogueId::parse("m5-screw").unwrap(),
+            content: serde_json::from_value(json!({
+                "name": "M5 screw", "class": "screw",
+                "attributes": { "length": { "value": 16, "unit": "mm" } }
+            }))
+            .unwrap(),
+        }),
+    ));
+    let offer = ok(product(
+        hub,
+        "mario",
+        ProductCommand::Sourcing(SourcingCommand::RecordOffer {
+            spec: serde_json::from_value(json!({
+                "item": { "catalogue": "m5-screw" }, "supplier": "fastener-co",
+                "url": "https://example.com/m5",
+                "attributes": { "length": { "value": 20, "unit": "mm" } }
+            }))
+            .unwrap(),
+            capture: b"<html>M5 x 20</html>".to_vec(),
+            capture_media_type: "text/html".into(),
+        }),
+    ));
+    assert_eq!(offer.metadata["standing"], "alternate_needs_approval");
+    digest(&offer, "offer")
+}
+
+fn forged_sourcing(record: Value) -> ProductEvent {
+    ProductEvent::Sourcing {
+        record: serde_json::from_value(record).unwrap(),
+    }
+}
+
+#[test]
+fn a_forged_approval_by_the_offers_recorder_fails_replay() {
+    let w = world();
+    let offer = alternate_waiting(&w.hub);
+    let approval = json!({ "sourcing": "alternate_approved", "offer": offer });
+    let error = forge(&w, "mario", forged_sourcing(approval.clone())).unwrap_err();
+    assert!(error.to_string().contains("recorded this offer"), "{error}");
+    // Signed by an agent, it is refused as not a named person.
+    let w = world();
+    alternate_waiting(&w.hub);
+    let error = forge(&w, "agent-1", forged_sourcing(approval.clone())).unwrap_err();
+    assert!(
+        error.to_string().contains("not a declared approver"),
+        "{error}"
+    );
+    // Signed by another approver, it replays.
+    let w = world();
+    alternate_waiting(&w.hub);
+    let state = forge(&w, "priya", forged_sourcing(approval)).unwrap();
+    assert_eq!(
+        state.products.sourcing.offers[&offer]
+            .approved_by
+            .as_ref()
+            .map(ActorId::as_str),
+        Some("priya")
+    );
+}
+
+#[test]
+fn a_forged_preference_set_by_a_non_approver_fails_replay() {
+    let preference =
+        json!({ "sourcing": "catalogue_preference_set", "item": "m5-screw", "preferred": true });
+    let w = world();
+    alternate_waiting(&w.hub);
+    let error = forge(&w, "agent-1", forged_sourcing(preference.clone())).unwrap_err();
+    assert!(
+        error.to_string().contains("set a preferred item"),
+        "{error}"
+    );
+    // Signed by an approver, it replays.
+    let w = world();
+    alternate_waiting(&w.hub);
+    let state = forge(&w, "mario", forged_sourcing(preference)).unwrap();
+    assert!(state.products.sourcing.catalogue[&CatalogueId::parse("m5-screw").unwrap()].preferred);
+}
+
+/// A named-person decision written straight into the log: signed by an agent
+/// it fails replay with the action's words; signed by the approver the same
+/// entry replays, so the entry is otherwise valid. Each case is a fresh log,
+/// because a forged entry is written to disk.
+fn person_only(setup: impl Fn(&Hub, &Fixture) -> ProductEvent, action: &str) {
+    let w = world();
+    let f = fixture(&w.hub);
+    let record = setup(&w.hub, &f);
+    let error = forge(&w, "agent-1", record).unwrap_err().to_string();
+    assert!(
+        error.contains("not a declared approver") && error.contains(action),
+        "{error}"
+    );
+    let w = world();
+    let f = fixture(&w.hub);
+    let record = setup(&w.hub, &f);
+    forge(&w, "mario", record).unwrap();
+}
+
+/// Starts build `b1` of the fixture's first revision, as a named person.
+fn started(hub: &Hub, f: &Fixture) {
+    ok(product(
+        hub,
+        "mario",
+        ProductCommand::Build(BuildCommand::Start {
+            build: harness_core::BuildId::parse("b1").unwrap(),
+            revision: f.first.clone(),
+            quantity: 1,
+        }),
+    ));
+}
+
+fn forged(record: Value) -> ProductEvent {
+    serde_json::from_value(record).unwrap()
+}
+
+fn requirement(hub: &Hub, method: &str) -> Digest {
+    digest(
+        &ok(product(
+            hub,
+            "agent-1",
+            ProductCommand::Verify(VerificationCommand::AddRequirement {
+                content: serde_json::from_value(json!({
+                    "product": "box", "statement": "The lid closes by hand.", "source": "Brief",
+                    "method": method
+                }))
+                .unwrap(),
+            }),
+        )),
+        "requirement",
+    )
+}
+
+#[test]
+fn a_forged_build_finish_by_an_agent_fails_replay() {
+    person_only(
+        |hub, f| {
+            started(hub, f);
+            // Every line in hand, as a named person says.
+            let state = hub.state(&actor("mario").tenant).unwrap();
+            let build = harness_core::BuildId::parse("b1").unwrap();
+            for line in &state.products.builds.builds[&build].lines {
+                ok(product(
+                    hub,
+                    "mario",
+                    ProductCommand::Build(BuildCommand::SetStatus {
+                        build: build.clone(),
+                        line: LineRef {
+                            item: line.planned.item.clone(),
+                            unit: None,
+                            route: None,
+                        },
+                        status: Status::Received,
+                        source: Some(Source::Stock {
+                            note: "Shelf B2.".into(),
+                        }),
+                    }),
+                ));
+            }
+            forged(
+                json!({ "kind": "build", "record": { "build_event": "finished", "build": "b1" } }),
+            )
+        },
+        "finish a build",
+    );
+}
+
+#[test]
+fn a_forged_line_in_hand_by_an_agent_fails_replay() {
+    let set = |status: &str| {
+        let status = status.to_owned();
+        move |hub: &Hub, f: &Fixture| {
+            started(hub, f);
+            forged(json!({ "kind": "build", "record": {
+                "build_event": "status_set", "build": "b1", "line": 0, "status": status,
+                "source": { "from": "stock", "note": "Shelf B2." }
+            } }))
+        }
+    };
+    person_only(set("received"), "mark a line received or made");
+    // Ordering is open to an agent, on replay as when planned.
+    let w = world();
+    let f = fixture(&w.hub);
+    let record = set("ordered")(&w.hub, &f);
+    forge(&w, "agent-1", record).unwrap();
+}
+
+#[test]
+fn a_forged_line_made_by_an_agent_fails_replay() {
+    // A revision that makes the plate in house, so its line can be made; the
+    // agent may move it to in_work.
+    person_only(
+        |hub, f| {
+            let made = digest(
+                &ok(product(
+                    hub,
+                    "agent-1",
+                    ProductCommand::Revise {
+                        product: box_id(),
+                        parent: Some(f.first.clone()),
+                        lines: serde_json::from_value(json!([
+                            { "designator": "P1", "item": { "part_revision": f.plate }, "quantity": { "value": 1, "unit": "each" }, "route": "make" }
+                        ]))
+                        .unwrap(),
+                        change: Some(
+                            serde_json::from_value(json!({ "reason": "Make the plate in house." }))
+                                .unwrap(),
+                        ),
+                    },
+                )),
+                "product_revision",
+            );
+            ok(product(
+                hub,
+                "mario",
+                ProductCommand::Build(BuildCommand::Start {
+                    build: harness_core::BuildId::parse("b1").unwrap(),
+                    revision: made,
+                    quantity: 1,
+                }),
+            ));
+            ok(product(
+                hub,
+                "agent-1",
+                ProductCommand::Build(BuildCommand::SetStatus {
+                    build: harness_core::BuildId::parse("b1").unwrap(),
+                    line: LineRef {
+                        item: serde_json::from_value(json!({ "part_revision": f.plate })).unwrap(),
+                        unit: None,
+                        route: None,
+                    },
+                    status: Status::InWork,
+                    source: None,
+                }),
+            ));
+            forged(json!({ "kind": "build", "record": {
+                "build_event": "status_set", "build": "b1", "line": 0, "status": "made",
+                "source": { "from": "stock", "note": "Shelf B2." }
+            } }))
+        },
+        "mark a line received or made",
+    );
+}
+
+#[test]
+fn a_forged_delivery_by_an_agent_fails_replay() {
+    person_only(
+        |hub, f| {
+            started(hub, f);
+            forged(
+                json!({ "kind": "build", "record": { "build_event": "units", "record": {
+                "unit_event": "received", "build": "b1", "line": 0, "quantity": "1", "lot": "lot-a",
+                "source": { "from": "stock", "note": "Shelf B2." }
+            } } }),
+            )
+        },
+        "record that items arrived",
+    );
+}
+
+#[test]
+fn a_forged_assembly_confirmation_by_an_agent_fails_replay() {
+    person_only(
+        |hub, f| {
+            let planned = ok(product(
+                hub,
+                "agent-1",
+                ProductCommand::Build(BuildCommand::Units(
+                    harness_core::lots::UnitCommand::PlanAssembly {
+                        revision: f.first.clone(),
+                        steps: serde_json::from_value(json!([
+                            { "title": "Place the plate", "tool": "by hand", "items": [{ "part_revision": f.plate }] },
+                            { "title": "Drive the screws", "tool": "4 mm hex key", "items": [{ "catalogue": "screw" }] }
+                        ]))
+                        .unwrap(),
+                    },
+                )),
+            ));
+            forged(
+                json!({ "kind": "build", "record": { "build_event": "units", "record": {
+                "unit_event": "assembly_confirmed", "revision": f.first, "plan": planned.metadata["plan"]
+            } } }),
+            )
+        },
+        "confirm an assembly order",
+    );
+}
+
+#[test]
+fn a_forged_requirement_confirmation_by_an_agent_fails_replay() {
+    person_only(
+        |hub, _| {
+            let requirement = requirement(hub, "inspection");
+            forged(json!({ "kind": "verification", "record": {
+                "verification": "requirement_confirmed", "requirement": requirement
+            } }))
+        },
+        "confirm a product requirement",
+    );
+}
+
+#[test]
+fn a_forged_requirement_withdrawal_by_an_agent_fails_replay() {
+    person_only(
+        |hub, _| {
+            let requirement = requirement(hub, "inspection");
+            forged(json!({ "kind": "verification", "record": {
+                "verification": "requirement_withdrawn", "requirement": requirement,
+                "reason": "Not needed."
+            } }))
+        },
+        "withdraw a product requirement",
+    );
+}
+
+#[test]
+fn a_forged_assumption_answer_by_an_agent_fails_replay() {
+    person_only(
+        |hub, _| {
+            let assumption = digest(
+                &ok(product(
+                    hub,
+                    "agent-1",
+                    ProductCommand::Verify(VerificationCommand::RecordAssumption {
+                        content: serde_json::from_value(json!({
+                            "product": "box", "question": "What is the wall made of?", "assumed": "Timber studs."
+                        }))
+                        .unwrap(),
+                        revisions: vec![],
+                    }),
+                )),
+                "assumption",
+            );
+            forged(json!({ "kind": "verification", "record": {
+                "verification": "assumption_answered", "assumption": assumption,
+                "confirmed": true, "answer": null
+            } }))
+        },
+        "answer an assumption",
+    );
+}
+
+#[test]
+fn a_forged_witnessed_demonstration_by_an_agent_fails_replay() {
+    person_only(
+        |hub, f| {
+            let requirement = requirement(hub, "demonstration");
+            ok(product(
+                hub,
+                "mario",
+                ProductCommand::Verify(VerificationCommand::ConfirmRequirement {
+                    requirement: requirement.clone(),
+                }),
+            ));
+            forged(json!({ "kind": "verification", "record": {
+                "verification": "result_recorded",
+                "content": {
+                    "requirement": requirement, "product_revision": f.first,
+                    "method": "demonstration", "outcome": "passed", "truth": "reported",
+                    "by_hub": false, "finding": "The lid closed by hand.",
+                    "build": null, "artifact": null
+                }
+            } }))
+        },
+        "witness a demonstration",
+    );
+}
+
+#[test]
+fn a_lowering_is_never_refused_for_the_ceiling() {
+    let w = world();
+    let hub = &w.hub;
+    fixture(hub);
+    class_at(hub, DesignLevel::D2);
+    ok(ceiling(hub, "mario", DesignLevel::D0));
+    // D1 is above the ceiling of D0, but it lowers the class from D2.
+    ok(autonomy(
+        hub,
+        "mario",
+        AutonomyCommand::SetLevel {
+            class: class_id("bolted"),
+            level: DesignLevel::D1,
+            run: None,
+            reason: Some("Hold the class lower while the ceiling is down.".into()),
+        },
+    ));
+    let class = shown(hub, "bolted");
+    assert_eq!(class["set_level"], "D1");
+    assert_eq!(class["effective_level"], "D0");
+    hub.verify(&actor("mario").tenant).unwrap();
+}
+
+#[test]
+fn show_says_an_unclassed_product_is_not_restricted_by_level() {
+    let w = world();
+    fixture(&w.hub);
+    let all = ok(autonomy(&w.hub, "agent-1", AutonomyCommand::Show));
+    assert!(
+        all.summary.contains("not restricted by level")
+            && all.summary.contains("decisions a named person makes"),
+        "{}",
+        all.summary
+    );
+    assert!(!all.summary.contains("treated as D1"), "{}", all.summary);
+}
+
+#[test]
+fn a_later_run_that_does_not_qualify_caps_the_class_until_a_qualifying_run_is_named() {
+    let w = world();
+    let hub = &w.hub;
+    fixture(hub);
+    class_at(hub, DesignLevel::D2);
+    assert_eq!(shown(hub, "bolted")["effective_level"], "D2");
+    // The suite is run again with the versions in force and fails D2.
+    let weak = ok(record_run(
+        hub,
+        "agent-1",
+        &report("bolted", "weak", "model-a", WEAK),
+    ));
+    assert_eq!(weak.metadata["passed"], false);
+    assert!(
+        weak.findings.iter().any(|f| f.contains("counts as D1")),
+        "{:?}",
+        weak.findings
+    );
+    let class = shown(hub, "bolted");
+    assert_eq!(class["set_level"], "D2");
+    assert_eq!(class["effective_level"], "D1");
+    let reason = class["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("recorded by agent-1") && reason.contains("bracket-pair"),
+        "{reason}"
+    );
+    // The older run it rests on cannot be named again over the later one.
+    let older = Digest::parse(class["rests_on"]["run"].as_str().unwrap()).unwrap();
+    refused(
+        &set_level(hub, "mario", "bolted", DesignLevel::D2, Some(&older)),
+        "does not qualify the class for D2",
+    );
+    // A run that qualifies exactly the set level passed: it lifts the cap
+    // once named.
+    let exactly = ok(record_run(
+        hub,
+        "agent-1",
+        &report("bolted", "fair", "model-a", &STRONG[..2]),
+    ));
+    assert_eq!(exactly.metadata["qualifies_for"], "D2");
+    assert_eq!(exactly.metadata["passed"], true);
+    // A run with other versions does not count against it.
+    ok(record_run(
+        hub,
+        "agent-1",
+        &report("bolted", "weak", "model-b", WEAK),
+    ));
+    // A new qualifying run, named by a person, lifts the cap.
+    let strong = digest(
+        &ok(record_run(
+            hub,
+            "agent-1",
+            &report("bolted", "strong-again", "model-a", STRONG),
+        )),
+        "run",
+    );
+    assert_eq!(shown(hub, "bolted")["effective_level"], "D1");
+    ok(set_level(
+        hub,
+        "mario",
+        "bolted",
+        DesignLevel::D2,
+        Some(&strong),
+    ));
+    assert_eq!(shown(hub, "bolted")["effective_level"], "D2");
+    hub.verify(&actor("mario").tenant).unwrap();
+}
+
+#[test]
+fn a_level_is_not_reaffirmed_on_its_own_run_and_d0_to_d1_needs_a_run() {
+    let w = world();
+    let hub = &w.hub;
+    fixture(hub);
+    let run = class_at(hub, DesignLevel::D2);
+    let before = seq(hub);
+    refused_writes_nothing(
+        hub,
+        &set_level(hub, "mario", "bolted", DesignLevel::D2, Some(&run)),
+        "already at D2 on suite run",
+        before,
+    );
+    // Down to D0 with a reason, then back to D1 only on a run.
+    ok(autonomy(
+        hub,
+        "mario",
+        AutonomyCommand::SetLevel {
+            class: class_id("bolted"),
+            level: DesignLevel::D0,
+            run: None,
+            reason: Some("A person on every change for now.".into()),
+        },
+    ));
+    let before = seq(hub);
+    refused_writes_nothing(
+        hub,
+        &set_level(hub, "mario", "bolted", DesignLevel::D1, None),
+        "needs a recorded suite run",
+        before,
+    );
+    ok(set_level(
+        hub,
+        "mario",
+        "bolted",
+        DesignLevel::D1,
+        Some(&run),
+    ));
+}
+
+#[test]
+fn a_forged_suite_run_or_ceiling_that_breaks_its_rule_fails_replay() {
+    // A run whose report is not in the store.
+    let w = world();
+    fixture(&w.hub);
+    ok(declare(&w.hub, "bolted", "D1"));
+    let content = report("bolted", "strong", "model-a", STRONG);
+    let error = forge(
+        &w,
+        "mario",
+        ProductEvent::Autonomy {
+            record: serde_json::from_value(json!({
+                "autonomy_event": "suite_recorded",
+                "report": Digest::of(b"never stored"),
+                "content": content
+            }))
+            .unwrap(),
+        },
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("not found"), "{error}");
+    // A ceiling above D2 with no finished build, signed by the approver.
+    let w = world();
+    fixture(&w.hub);
+    let error = forge(
+        &w,
+        "mario",
+        ProductEvent::Autonomy {
+            record: serde_json::from_value(json!({
+                "autonomy_event": "ceiling_set", "level": "D3", "reason": "Forged."
+            }))
+            .unwrap(),
+        },
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("finished build"), "{error}");
+}
+
+#[test]
+fn the_lowest_class_of_the_products_using_a_part_decides_a_submission() {
+    let w = world();
+    let hub = &w.hub;
+    let f = fixture(hub);
+    // The box at D1; a tray that uses the same plate in a class at D0.
+    ok(declare(hub, "bolted", "D1"));
+    ok(assign(hub, "box", "bolted"));
+    ok(declare(hub, "careful", "D0"));
+    ok(product(
+        hub,
+        "mario",
+        ProductCommand::Create {
+            product: ProductId::parse("tray").unwrap(),
+            name: "Tray".into(),
+        },
+    ));
+    ok(product(
+        hub,
+        "mario",
+        ProductCommand::Revise {
+            product: ProductId::parse("tray").unwrap(),
+            parent: None,
+            lines: serde_json::from_value(json!([
+                { "designator": "P1", "item": { "part_revision": f.plate }, "quantity": { "value": 1, "unit": "each" }, "route": "buy_custom" }
+            ]))
+            .unwrap(),
+            change: None,
+        },
+    ));
+    ok(assign(hub, "tray", "careful"));
+    let before = seq(hub);
+    refused_writes_nothing(
+        hub,
+        &submit(hub, "agent-1", "plate", "plate = box(100, 60, 12)"),
+        "product tray is in design class careful at effective level D0",
+        before,
+    );
+}
+
+#[test]
+fn a_suite_report_over_the_size_limit_is_refused() {
+    let w = world();
+    let hub = &w.hub;
+    fixture(hub);
+    ok(declare(hub, "bolted", "D1"));
+    let stored = ok(hub.execute(
+        &actor("agent-1"),
+        Command::AddArtifact {
+            bytes: vec![b' '; harness_core::autonomy::MAX_REPORT_BYTES + 1],
+            media_type: "application/json".into(),
+            name: Some("suite-report.json".into()),
+        },
+    ));
+    let before = seq(hub);
+    refused_writes_nothing(
+        hub,
+        &autonomy(
+            hub,
+            "agent-1",
+            AutonomyCommand::RecordSuiteRun {
+                report: stored.artifacts[0].clone(),
+            },
+        ),
+        "larger than 1048576 bytes",
+        before,
     );
 }

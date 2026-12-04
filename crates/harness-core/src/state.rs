@@ -20,6 +20,25 @@ pub const MAX_FIELD_LEN: usize = 256;
 /// Maximum number of artifact entries attached to a single revision.
 pub const MAX_REVISION_ARTIFACTS: usize = 64;
 
+/// Refuses text that is blank or longer than `max` bytes.
+pub(crate) fn check_text(what: &'static str, value: &str, max: usize) -> Result<()> {
+    if value.trim().is_empty() {
+        return Err(Error::invalid(what, "it is empty"));
+    }
+    if value.len() > max {
+        return Err(Error::invalid(
+            what,
+            format!("exceeds maximum length of {max} bytes"),
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses text that is blank or longer than `MAX_FIELD_LEN` bytes.
+pub(crate) fn nonblank(what: &'static str, value: &str) -> Result<()> {
+    check_text(what, value, MAX_FIELD_LEN)
+}
+
 fn check_field_len(what: &'static str, value: &str) -> Result<()> {
     if value.len() > MAX_FIELD_LEN {
         return Err(Error::invalid(
@@ -517,6 +536,10 @@ impl TenantState {
             self.products.check_actor(record, actor, self)?;
         }
         self.check(kind)?;
+        if let EventKind::Product { record } = kind {
+            // Checks that need the event's own time (study wall time, gate pass time).
+            self.products.check_at(record, at_ms)?;
+        }
         if let EventKind::Ledger {
             record: LedgerEvent::ArtifactReferenced { .. },
         } = kind

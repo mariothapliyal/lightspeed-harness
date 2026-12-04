@@ -478,7 +478,11 @@ fn a_different_answer_to_an_assumption_marks_what_rested_on_it_as_stale() {
     // Answered differently: everything that rested on it is stale.
     let differed = ok(answer("priya", &wall, Some("Concrete block.")));
     assert_eq!(differed.metadata["confirmed"], false);
-    assert_eq!(differed.metadata["stale_product_revisions"], json!([first]));
+    assert_eq!(
+        differed.metadata["stale_product_revisions"],
+        json!([first, second])
+    );
+    assert!(differed.summary.contains("2 product revision(s)"));
     refused(&answer("mario", &wall, None), "already answered");
     for revision in [&first, &second] {
         let stale = matrix(&hub, revision);
@@ -724,4 +728,172 @@ fn a_bad_requirement_result_or_assumption_is_refused_and_writes_nothing() {
         })),
     );
     assert!(!theirs.ok);
+}
+
+#[test]
+fn a_rejected_assumption_stops_at_the_first_revision_recorded_after_the_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START));
+    let hub = open(dir.path(), &clock);
+    let first = fixture(&hub);
+    let cost = require(&hub, cost_requirement());
+    let wall = digest(
+        &ok(verify(
+            &hub,
+            "agent-1",
+            VerificationCommand::RecordAssumption {
+                content: serde_json::from_value(json!({ "product": "stand", "question": "What is the wall made of?", "assumed": "Timber studs." })).unwrap(),
+                revisions: vec![first.clone()],
+            },
+        )),
+        "assumption",
+    );
+    // A child recorded before the answer rests on it through its parent.
+    let second = revise(&hub, Some(first.clone()), json!([screw_line()]));
+    ok(verify(
+        &hub,
+        "priya",
+        VerificationCommand::AnswerAssumption {
+            assumption: wall.clone(),
+            answer: Some("Concrete block.".into()),
+        },
+    ));
+    // The revision made for the real answer is free of it.
+    let third = revise(&hub, Some(second.clone()), json!([screw_line()]));
+    let fresh = matrix(&hub, &third);
+    assert_eq!(fresh.metadata["rejected_assumptions"], json!([]));
+    ok(run_checks(&hub, &third));
+    assert_eq!(
+        state_of(&matrix(&hub, &third), &cost),
+        "verified_by_analysis"
+    );
+    for revision in [&first, &second] {
+        let stale = matrix(&hub, revision);
+        assert_eq!(stale.metadata["rejected_assumptions"], json!([wall]));
+    }
+    // Nothing may rest on an assumption that was answered differently.
+    refused(
+        &verify(
+            &hub,
+            "agent-1",
+            VerificationCommand::RestOn {
+                assumption: wall.clone(),
+                revision: third.clone(),
+            },
+        ),
+        "answered differently",
+    );
+
+    let live = hub.state(&actor("mario").tenant).unwrap();
+    let reopened = open(dir.path(), &clock);
+    assert_eq!(reopened.verify(&actor("mario").tenant).unwrap(), live);
+}
+
+#[test]
+fn a_forged_result_whose_kind_of_truth_does_not_fit_its_method_fails_replay() {
+    use harness_core::event::{EventKind, FsEventLog};
+    use harness_core::product::ProductEvent;
+    use harness_core::state::TenantState;
+    use harness_core::verification::{
+        Bound, Method, Outcome, ResultContent, Truth, VerificationEvent,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START));
+    let hub = open(dir.path(), &clock);
+    let first = fixture(&hub);
+    let cost = require(&hub, cost_requirement());
+    let demo = require(
+        &hub,
+        json!({ "product": "stand", "statement": "Fits the bench.", "source": "Mario", "method": "demonstration" }),
+    );
+    let tenant = actor("mario").tenant;
+    let log = FsEventLog::new(dir.path());
+    let honest = log.read(&tenant).unwrap();
+    // Each forged entry is replayed on its own after the honest log.
+    let forge = |content: ResultContent| {
+        let mut events = honest.clone();
+        let mut forged = log
+            .append_all(
+                &tenant,
+                &ActorId::parse("priya").unwrap(),
+                START,
+                None,
+                vec![EventKind::Product {
+                    record: ProductEvent::Verification {
+                        record: VerificationEvent::ResultRecorded { content },
+                    },
+                }],
+            )
+            .unwrap();
+        events.append(&mut forged);
+        TenantState::replay(&events).unwrap_err().to_string()
+    };
+    let result = |requirement: &Digest, method, outcome, truth, by_hub| ResultContent {
+        requirement: requirement.clone(),
+        product_revision: first.clone(),
+        method,
+        outcome,
+        truth,
+        by_hub,
+        finding: "Forged.".into(),
+        bound: Bound::default(),
+        build: None,
+        artifact: None,
+        assumptions: Vec::new(),
+    };
+    // A hub cost check is inferred, never measured.
+    let error = forge(result(
+        &cost,
+        Method::Analysis,
+        Outcome::Passed,
+        Truth::Measured,
+        true,
+    ));
+    assert!(error.contains("truth"), "{error}");
+    // A demonstration is reported, and a person's result passes or fails.
+    let error = forge(result(
+        &demo,
+        Method::Demonstration,
+        Outcome::Passed,
+        Truth::Measured,
+        false,
+    ));
+    assert!(error.contains("truth"), "{error}");
+    let error = forge(result(
+        &demo,
+        Method::Demonstration,
+        Outcome::Uncertain,
+        Truth::Reported,
+        false,
+    ));
+    assert!(error.contains("passes or fails"), "{error}");
+}
+
+#[test]
+fn a_lead_time_check_decides_from_current_offers_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START));
+    let hub = open(dir.path(), &clock);
+    let first = fixture(&hub);
+    let within = require(
+        &hub,
+        json!({ "product": "stand", "statement": "All parts arrive within 5 days.", "source": "Brief", "method": "analysis", "check": { "check": "lead_time_at_most", "build_quantity": 1, "days": 5 } }),
+    );
+    let tight = require(
+        &hub,
+        json!({ "product": "stand", "statement": "All parts arrive within 2 days.", "source": "Brief", "method": "analysis", "check": { "check": "lead_time_at_most", "build_quantity": 1, "days": 2 } }),
+    );
+    // The offer takes 3 days: within 5, over 2.
+    ok(run_checks(&hub, &first));
+    let ran = matrix(&hub, &first);
+    assert_eq!(state_of(&ran, &within), "verified_by_analysis");
+    assert_eq!(state_of(&ran, &tight), "failed");
+    // Once the offer is stale, the check cannot decide from it.
+    clock.store(START + 30 * DAY_MS, Ordering::Relaxed);
+    let rerun = ok(run_checks(&hub, &first));
+    let finding = rerun.metadata["checks"][0]["finding"].as_str().unwrap();
+    assert!(finding.contains("stale"), "{finding}");
+    assert_eq!(rerun.metadata["checks"][0]["outcome"], "uncertain");
+    assert_eq!(rerun.metadata["passed"], false);
 }

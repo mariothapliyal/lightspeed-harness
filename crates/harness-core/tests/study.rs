@@ -10,14 +10,17 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use harness_core::build::BuildCommand;
+use harness_core::event::{EventKind, FsEventLog};
 use harness_core::hub::Clock;
-use harness_core::product::ProductCommand;
+use harness_core::product::{ProductCommand, ProductEvent};
 use harness_core::sourcing::SourcingCommand;
-use harness_core::study::{Spend, StudyCommand, StudyContent};
-use harness_core::verification::VerificationCommand;
+use harness_core::state::TenantState;
+use harness_core::study::{Evaluation, Spend, StudyCommand, StudyContent, StudyEvent};
+use harness_core::verification::{Outcome, VerificationCommand, VerificationEvent};
 use harness_core::{
-    ActorId, CatalogueId, Command, Context, Digest, Hub, ProductId, Role, StudyId, TenantId,
-    ToolResult,
+    ActorId, BuildId, CatalogueId, Command, Context, Digest, Hub, ProductId, Role, StudyId,
+    TenantId, ToolResult,
 };
 use serde_json::{json, Value};
 
@@ -669,5 +672,405 @@ fn a_study_stops_at_its_time_and_spend_and_refuses_what_it_cannot_judge() {
             },
         ),
         "not found",
+    );
+}
+
+#[test]
+fn a_reported_spend_too_large_to_add_is_refused_and_show_says_it_is_not_known() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START));
+    let hub = open(dir.path(), &clock);
+    fixture(&hub);
+    let mut limited = content(&[], 10);
+    limited["budget"]["max_model_cents"] = json!(100);
+    ok(open_study(&hub, "limited", limited));
+    let first = revise(&hub, None, design(0).lines);
+    let second = revise(&hub, Some(first.clone()), design(1).lines);
+    let third = revise(&hub, Some(second.clone()), design(2).lines);
+    ok(add(
+        &hub,
+        "limited",
+        &first,
+        Spend {
+            worker_seconds: 0,
+            model_cents: 60,
+        },
+    ));
+    // 60 + this wraps to 44 in u64, under the limit of 100.
+    refused(
+        &add(
+            &hub,
+            "limited",
+            &second,
+            Spend {
+                worker_seconds: 0,
+                model_cents: 18_446_744_073_709_551_600,
+            },
+        ),
+        "too large",
+    );
+
+    // With no limit, two large spends are recorded and shown as not known.
+    ok(open_study(&hub, "open", content(&[], 10)));
+    let large = Spend {
+        worker_seconds: u64::MAX,
+        model_cents: u64::MAX,
+    };
+    ok(add(&hub, "open", &first, large));
+    ok(add(&hub, "open", &third, large));
+    let shown = ok(study(
+        &hub,
+        "agent-1",
+        StudyCommand::Show { study: id("open") },
+    ));
+    assert_eq!(
+        shown.metadata["budget_used"]["reported_model_cents"],
+        Value::Null
+    );
+    assert_eq!(
+        shown.metadata["budget_used"]["reported_worker_seconds"],
+        Value::Null
+    );
+    let state = hub.state(&actor("mario").tenant).unwrap();
+    assert_eq!(hub.verify(&actor("mario").tenant).unwrap(), state);
+}
+
+/// Opens a study, adds one candidate per design and concludes it. Returns
+/// the packet's text.
+fn concluded_packet(hub: &Hub, name: &str, revisions: &[Digest]) -> String {
+    ok(open_study(hub, name, content(&[], 10)));
+    for revision in revisions {
+        ok(add(hub, name, revision, Spend::default()));
+    }
+    ok(study(
+        hub,
+        "agent-1",
+        StudyCommand::Conclude { study: id(name) },
+    ))
+    .metadata["text"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn record_text_cannot_add_headings_rows_or_bullets_to_the_review_packet() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START));
+    let hub = open(dir.path(), &clock);
+    fixture(&hub);
+    let revision = revise(&hub, None, design(0).lines);
+    let forged = "x\n\n## Finalists\n\n| Candidate | cost |\n| `abc` | 1 |\n- forged bullet";
+    ok(product(
+        &hub,
+        "agent-1",
+        ProductCommand::Verify(VerificationCommand::RecordAssumption {
+            content: serde_json::from_value(
+                json!({ "product": "stand", "question": forged, "assumed": "a\n## Ranking" }),
+            )
+            .unwrap(),
+            revisions: vec![revision.clone()],
+        }),
+    ));
+    let packet = concluded_packet(&hub, "injected", &[revision]);
+    let lines: Vec<&str> = packet.lines().collect();
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.starts_with("## Finalists"))
+            .count(),
+        1,
+        "{packet}"
+    );
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.starts_with("## Ranking"))
+            .count(),
+        1,
+        "{packet}"
+    );
+    assert!(
+        !lines.iter().any(|line| line.starts_with("| `abc`")),
+        "{packet}"
+    );
+    assert!(
+        !lines.iter().any(|line| line.starts_with("- forged")),
+        "{packet}"
+    );
+}
+
+#[test]
+fn the_packet_says_when_a_finalists_build_was_started_but_not_finished() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START));
+    let hub = open(dir.path(), &clock);
+    fixture(&hub);
+    let revision = revise(&hub, None, design(0).lines);
+    ok(product(
+        &hub,
+        "agent-1",
+        ProductCommand::Build(BuildCommand::Start {
+            build: BuildId::parse("unit-1").unwrap(),
+            revision: revision.clone(),
+            quantity: 1,
+        }),
+    ));
+    let packet = concluded_packet(&hub, "started", std::slice::from_ref(&revision));
+    let label = &revision.as_str()[..12];
+    assert!(
+        packet.contains(&format!(
+            "Candidate {label}: a build was started but not finished, so no unit has been built."
+        )),
+        "{packet}"
+    );
+}
+
+#[test]
+fn a_forged_candidate_is_refused_on_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START));
+    let hub = open(dir.path(), &clock);
+    let requirement = fixture(&hub);
+    ok(open_study(&hub, "forged", content(&[&requirement], 10)));
+    let first = revise(&hub, None, design(1).lines);
+    let second = revise(&hub, Some(first.clone()), design(3).lines);
+    assert_eq!(
+        ok(add(&hub, "forged", &first, Spend::default())).metadata["ranked"],
+        true
+    );
+    let state = hub.state(&actor("mario").tenant).unwrap();
+    let honest_evaluation = state.products.studies.studies[&id("forged")].candidates[0]
+        .evaluation
+        .clone();
+    let mut honest_result = state
+        .products
+        .verification
+        .results
+        .last()
+        .unwrap()
+        .content
+        .clone();
+    honest_result.product_revision = second.clone();
+
+    let tenant = actor("mario").tenant;
+    let log = FsEventLog::new(dir.path());
+    let honest = log.read(&tenant).unwrap();
+    let replay = |at_ms: u64, with_result: bool, evaluation: Evaluation| {
+        let mut events = honest.clone();
+        let mut kinds = Vec::new();
+        if with_result {
+            kinds.push(EventKind::Product {
+                record: ProductEvent::Verification {
+                    record: VerificationEvent::ResultRecorded {
+                        content: honest_result.clone(),
+                    },
+                },
+            });
+        }
+        kinds.push(EventKind::Product {
+            record: ProductEvent::Study {
+                record: StudyEvent::CandidateAdded {
+                    study: id("forged"),
+                    revision: second.clone(),
+                    evaluation,
+                    spend: Spend::default(),
+                    note: None,
+                },
+            },
+        });
+        events.append(
+            &mut log
+                .append_all(
+                    &tenant,
+                    &ActorId::parse("agent-1").unwrap(),
+                    at_ms,
+                    None,
+                    kinds,
+                )
+                .unwrap(),
+        );
+        TenantState::replay(&events).map(|_| ())
+    };
+    let refused_with = |result: Result<(), harness_core::Error>, needle: &str| {
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.contains(needle),
+            "{error} does not mention {needle:?}"
+        );
+    };
+
+    // The same evaluation and its result, inside the study's time: replays.
+    replay(START, true, honest_evaluation.clone()).unwrap();
+    // After the study's time.
+    refused_with(
+        replay(START + 61 * 60_000, true, honest_evaluation.clone()),
+        "minute(s) of study",
+    );
+    // No hub result behind the gate.
+    refused_with(replay(START, false, honest_evaluation.clone()), "result");
+    // A gate that does not cover the fixed requirements.
+    let mut bad = honest_evaluation.clone();
+    bad.gates.clear();
+    refused_with(replay(START, true, bad), "fixed requirement");
+    // A measure the study does not rank by.
+    let mut bad = honest_evaluation.clone();
+    bad.measures[0].name = "made_up".into();
+    refused_with(replay(START, true, bad), "measures");
+    // Ranked with a failed gate.
+    let mut bad = honest_evaluation.clone();
+    bad.gates[0].outcome = Outcome::Failed;
+    refused_with(replay(START, true, bad), "ranked");
+    // Ranked with a measure that is not known.
+    let mut bad = honest_evaluation.clone();
+    bad.measures[0].value = None;
+    refused_with(replay(START, true, bad), "ranked");
+    // Not ranked with no reason.
+    let mut bad = honest_evaluation;
+    bad.ranked = false;
+    refused_with(replay(START, true, bad), "ranked");
+}
+
+#[test]
+fn the_packet_says_when_figures_were_computed_and_flags_one_that_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START));
+    let hub = open(dir.path(), &clock);
+    fixture(&hub);
+    let revision = revise(&hub, None, design(1).lines);
+    ok(open_study(&hub, "dated", content(&[], 10)));
+    ok(add(&hub, "dated", &revision, Spend::default()));
+    // The screw offer is rejected and a dearer one recorded.
+    let state = hub.state(&actor("mario").tenant).unwrap();
+    let old = state
+        .products
+        .sourcing
+        .offers
+        .iter()
+        .find(|(_, record)| {
+            serde_json::to_value(&record.content.spec.item).unwrap()
+                == json!({ "catalogue": "screw" })
+        })
+        .map(|(digest, _)| digest.clone())
+        .unwrap();
+    ok(product(
+        &hub,
+        "agent-1",
+        ProductCommand::Sourcing(SourcingCommand::RecordOffer {
+            spec: serde_json::from_value(json!({
+                "item": { "catalogue": "screw" }, "supplier": "fastener-co", "url": "https://example.com/screw-2",
+                "price": { "minor_units": 230, "currency": "NZD", "gst": "included" },
+                "pack": { "value": 10, "unit": "each" }, "attributes": { "size": { "text": "M5" } }
+            }))
+            .unwrap(),
+            capture: b"<html>dearer screws</html>".to_vec(),
+            capture_media_type: "text/html".into(),
+        }),
+    ));
+    ok(product(
+        &hub,
+        "mario",
+        ProductCommand::Sourcing(SourcingCommand::RejectOffer {
+            offer: old,
+            reason: "Discontinued.".into(),
+        }),
+    ));
+    clock.store(START + 5 * 60_000, Ordering::Relaxed);
+    let packet = ok(study(
+        &hub,
+        "agent-1",
+        StudyCommand::Conclude { study: id("dated") },
+    ))
+    .metadata["text"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let label = &revision.as_str()[..12];
+    assert!(
+        packet.contains(&format!(
+            "Candidate {label}: its figures were computed when it was added, at {START} ms"
+        )),
+        "{packet}"
+    );
+    assert!(
+        packet.contains(&format!(
+            "Candidate {label}: cost_at_1_cents_ex_gst was 100 when it was added; computed now it is 200."
+        )),
+        "{packet}"
+    );
+}
+
+#[test]
+fn a_study_whose_fixed_requirement_was_withdrawn_says_so_when_a_candidate_is_added() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START));
+    let hub = open(dir.path(), &clock);
+    let requirement = fixture(&hub);
+    ok(open_study(&hub, "withdrawn", content(&[&requirement], 10)));
+    ok(product(
+        &hub,
+        "mario",
+        ProductCommand::Verify(VerificationCommand::WithdrawRequirement {
+            requirement,
+            reason: "Not needed.".into(),
+        }),
+    ));
+    let revision = revise(&hub, None, design(1).lines);
+    refused(
+        &add(&hub, "withdrawn", &revision, Spend::default()),
+        "study withdrawn has a fixed requirement",
+    );
+}
+
+#[test]
+fn a_forged_conclusion_is_refused_on_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START));
+    let hub = open(dir.path(), &clock);
+    fixture(&hub);
+    let first = revise(&hub, None, design(1).lines);
+    let second = revise(&hub, Some(first.clone()), design(0).lines);
+    ok(open_study(&hub, "honest", content(&[], 10)));
+    ok(add(&hub, "honest", &first, Spend::default()));
+    ok(add(&hub, "honest", &second, Spend::default()));
+    let packet = ok(hub.execute(
+        &actor("agent-1"),
+        Command::AddArtifact {
+            bytes: b"# a packet".to_vec(),
+            media_type: "text/markdown".into(),
+            name: None,
+        },
+    ))
+    .artifacts[0]
+        .clone();
+    let tenant = actor("mario").tenant;
+    let log = FsEventLog::new(dir.path());
+    let mut events = log.read(&tenant).unwrap();
+    // The second candidate is ranked first, which its recorded figures do not give.
+    events.append(
+        &mut log
+            .append_all(
+                &tenant,
+                &ActorId::parse("agent-1").unwrap(),
+                START,
+                None,
+                vec![EventKind::Product {
+                    record: ProductEvent::Study {
+                        record: StudyEvent::Concluded {
+                            study: id("honest"),
+                            ranking: vec![second.clone(), first.clone()],
+                            finalists: vec![second],
+                            unranked: Vec::new(),
+                            packet,
+                        },
+                    },
+                }],
+            )
+            .unwrap(),
+    );
+    let error = TenantState::replay(&events).unwrap_err().to_string();
+    assert!(
+        error.contains("not what the recorded evaluations give"),
+        "{error}"
     );
 }

@@ -13,13 +13,15 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use harness_core::assembly::{
-    AssemblyCommand, AssemblyFacts, AssemblyWorker, Hole, InstanceFacts, Overlap, PartFacts,
-    PlacedPart, TreePart,
+    AssemblyCommand, AssemblyEvent, AssemblyFacts, AssemblyWorker, Hole, InstanceFacts, Overlap,
+    PartFacts, PlacedPart, TreePart,
 };
 use harness_core::design::{FileBytes, WorkerId};
+use harness_core::event::{EventKind, FsEventLog};
 use harness_core::hub::Clock;
-use harness_core::product::ProductCommand;
+use harness_core::product::{ProductCommand, ProductEvent};
 use harness_core::sourcing::SourcingCommand;
+use harness_core::state::TenantState;
 use harness_core::verification::VerificationCommand;
 use harness_core::{
     ActorId, CatalogueId, Command, Context, Digest, Error, Hub, PartId, ProductId, Role, TenantId,
@@ -84,11 +86,16 @@ impl AssemblyWorker for StandIn {
                 .map(|h| std::f64::consts::PI * h[3] * h[3] / 4.0 * h[4])
                 .sum();
             facts.parts.push(PartFacts {
-                valid: true,
+                // A shape marked "invalid" stands in for a solid that is not closed.
+                valid: shape.get("invalid").is_none(),
                 volume_mm3: size[0] * size[1] * size[2] - drilled,
             });
             for (number, placement) in part.placements.iter().enumerate() {
                 let at = [placement[0][3], placement[1][3], placement[2][3]];
+                // Turns a point or a direction with the raw matrix, not normalised, as the real worker does.
+                let turn = |v: [f64; 3]| -> [f64; 3] {
+                    [0, 1, 2].map(|row| (0..3).map(|col| placement[row][col] * v[col]).sum())
+                };
                 boxes.push((
                     [
                         at[0] - size[0] / 2.0,
@@ -106,11 +113,18 @@ impl AssemblyWorker for StandIn {
                     placement: number,
                     holes: holes
                         .iter()
-                        .map(|h| Hole {
-                            origin_mm: [h[0] + at[0], h[1] + at[1], h[2] + at[2]],
-                            axis: [0.0, 0.0, 1.0],
-                            diameter_mm: h[3],
-                            length_mm: h[4],
+                        .map(|h| {
+                            let origin = turn([h[0], h[1], h[2]]);
+                            Hole {
+                                origin_mm: [
+                                    origin[0] + at[0],
+                                    origin[1] + at[1],
+                                    origin[2] + at[2],
+                                ],
+                                axis: turn([0.0, 0.0, 1.0]),
+                                diameter_mm: h[3],
+                                length_mm: h[4],
+                            }
                         })
                         .collect(),
                 });
@@ -412,16 +426,24 @@ fn a_sound_assembly_passes_and_each_check_fails_on_its_planted_fault() {
 
     // The cover sits on the base: base top at z = 6, cover from 6 to 16.
     let (sound, result) = check(&hub, &f.base, &f.cover, json!([0, 0, 11]), "m5x16");
-    assert_eq!(result.metadata["passed"], true, "{result:#?}");
-    for name in [
-        "completeness",
-        "interference",
-        "interface:cover-to-base",
-        "fastener:cover-to-base",
-        "mass",
-    ] {
+    for name in ["interface:cover-to-base", "fastener:cover-to-base", "mass"] {
         assert!(passed(&result, name), "{name}: {result:#?}");
     }
+    // The screws are a catalogue item with no geometry: the hub cannot place
+    // them, so completeness and interference are uncertain, not passed.
+    assert_eq!(result.metadata["passed"], false, "{result:#?}");
+    let screws = "the hub cannot check this line: F1 (a catalogue item, with no geometry)";
+    assert_eq!(
+        outcome(&result, "completeness"),
+        ("uncertain".to_owned(), format!("Not checked: {screws}."))
+    );
+    assert_eq!(
+        outcome(&result, "interference"),
+        (
+            "uncertain".to_owned(),
+            format!("No clash among the placed items, but not checked: {screws}.")
+        )
+    );
     // A known mass. Base: 72000 less four holes of pi * 2.1^2 * 10. Cover: 60000 less four of pi * 2.75^2 * 10.
     // In 6061 at 2700 kg/m3, plus four screws of 2.5 g.
     let pi = std::f64::consts::PI;
@@ -468,7 +490,7 @@ fn a_sound_assembly_passes_and_each_check_fails_on_its_planted_fault() {
     );
     // With the pattern wrong the joint is not judged: it does not pass by default.
     assert_eq!(outcome(&pattern, "fastener:cover-to-base").0, "uncertain");
-    assert!(passed(&pattern, "interference"));
+    assert_eq!(outcome(&pattern, "interference").0, "uncertain");
 
     // Planted short screw: 12 mm through a 10 mm cover leaves 2 mm engaged; 5 is needed.
     let (_, short) = check(&hub, &f.base, &f.cover, json!([0, 0, 11]), "m5x12");
@@ -490,7 +512,7 @@ fn a_sound_assembly_passes_and_each_check_fails_on_its_planted_fault() {
         outcome(&unplaced, "completeness"),
         (
             "uncertain".to_owned(),
-            "Not checked: A2 (not placed).".to_owned()
+            "Not checked: not placed: A2; the hub cannot check this line: F1 (a catalogue item, with no geometry).".to_owned()
         )
     );
     assert_eq!(outcome(&unplaced, "interference").0, "uncertain");
@@ -585,7 +607,8 @@ fn requirements_are_verified_from_the_assembly_check_of_the_exact_revision() {
 
     let (sound, _) = check(&hub, &f.base, &f.cover, json!([0, 0, 11]), "m5x16");
     let on_sound = states(&sound);
-    assert_eq!(on_sound[clear.as_str()], "verified_by_analysis");
+    // The screws have no geometry, so interference is not proved with them in.
+    assert_eq!(on_sound[clear.as_str()], "uncertain");
     assert_eq!(on_sound[joints.as_str()], "verified_by_analysis");
     assert_eq!(on_sound[light.as_str()], "verified_by_analysis");
     assert_eq!(on_sound[lighter.as_str()], "failed");
@@ -594,6 +617,31 @@ fn requirements_are_verified_from_the_assembly_check_of_the_exact_revision() {
     let on_sunk = states(&sunk);
     assert_eq!(on_sunk[clear.as_str()], "failed");
     assert_eq!(on_sunk[joints.as_str()], "failed");
+
+    // With only placed parts, no clash is proved.
+    let parts_only = digest(
+        &ok(product(
+            &hub,
+            ProductCommand::Revise {
+                change: None,
+                product: ProductId::parse("box").unwrap(),
+                parent: Some(sunk.clone()),
+                lines: serde_json::from_value(json!([
+                    { "designator": "A1", "item": { "part_revision": f.base }, "quantity": { "value": 1, "unit": "each" }, "route": "make", "placements": [{ "at": [0, 0, 0] }] },
+                    { "designator": "A2", "item": { "part_revision": f.cover }, "quantity": { "value": 1, "unit": "each" }, "route": "make", "placements": [{ "at": [0, 0, 11] }] }
+                ]))
+                .unwrap(),
+            },
+        )),
+        "product_revision",
+    );
+    ok(assembly(
+        &hub,
+        AssemblyCommand::Check {
+            revision: parts_only.clone(),
+        },
+    ));
+    assert_eq!(states(&parts_only)[clear.as_str()], "verified_by_analysis");
 
     // A revision nobody has run the assembly checks on proves nothing.
     let unchecked = digest(
@@ -836,4 +884,528 @@ fn bad_interfaces_placements_and_worker_facts_are_refused_and_write_nothing() {
         })),
     );
     refused(&closed, "staff only");
+}
+
+/// Appends `record`, signed by `who`, straight to the log and replays it.
+fn forge(root: &Path, who: &str, record: AssemblyEvent) -> Result<TenantState, Error> {
+    let tenant = mario().tenant;
+    let log = FsEventLog::new(root);
+    let mut events = log.read(&tenant).unwrap();
+    let mut forged = log
+        .append_all(
+            &tenant,
+            &ActorId::parse(who).unwrap(),
+            FixedClock.now_ms(),
+            None,
+            vec![EventKind::Product {
+                record: ProductEvent::Assembly { record },
+            }],
+        )
+        .unwrap();
+    events.append(&mut forged);
+    TenantState::replay(&events)
+}
+
+#[test]
+fn a_check_is_out_of_date_once_the_interfaces_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path(), Some(StandIn { broken: false }));
+    let f = fixture(&hub);
+    let (sound, _) = check(&hub, &f.base, &f.cover, json!([0, 0, 11]), "m5x16");
+    let product = ProductId::parse("box").unwrap();
+    let current = |hub: &Hub| {
+        hub.state(&mario().tenant)
+            .unwrap()
+            .products
+            .assembly
+            .is_current(&sound, &product)
+    };
+    assert!(current(&hub));
+    let state = hub.state(&mario().tenant).unwrap();
+    assert!(state
+        .products
+        .assembly
+        .latest(&sound)
+        .unwrap()
+        .content
+        .interfaces
+        .is_some());
+
+    // The joint is redefined with two holes: the stored check was judged against four.
+    ok(assembly(
+        &hub,
+        AssemblyCommand::DefineInterface {
+            content: serde_json::from_value(json!({
+                "product": "box", "name": "cover-to-base", "a": "A2", "b": "A1", "holes": 2
+            }))
+            .unwrap(),
+        },
+    ));
+    assert!(!current(&hub));
+    // A new interface also makes it out of date.
+    ok(assembly(
+        &hub,
+        AssemblyCommand::Check {
+            revision: sound.clone(),
+        },
+    ));
+    assert!(current(&hub));
+    ok(assembly(
+        &hub,
+        AssemblyCommand::DefineInterface {
+            content: serde_json::from_value(json!({
+                "product": "box", "name": "side", "a": "A2", "b": "A1", "holes": 1
+            }))
+            .unwrap(),
+        },
+    ));
+    assert!(!current(&hub));
+    // A revision never checked is not current either.
+    assert!(!hub
+        .state(&mario().tenant)
+        .unwrap()
+        .products
+        .assembly
+        .is_current(&Digest::of(b"never"), &product));
+
+    // A record that names other interfaces, or no checks, fails replay.
+    let state = hub.state(&mario().tenant).unwrap();
+    let mut content = state
+        .products
+        .assembly
+        .latest(&sound)
+        .unwrap()
+        .content
+        .clone();
+    content.interfaces = None;
+    let error = forge(
+        dir.path(),
+        "mario",
+        AssemblyEvent::Checked {
+            content: content.clone(),
+        },
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("other than the product's interfaces"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_forged_check_with_no_checks_fails_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path(), Some(StandIn { broken: false }));
+    let f = fixture(&hub);
+    let (sound, _) = check(&hub, &f.base, &f.cover, json!([0, 0, 11]), "m5x16");
+    let state = hub.state(&mario().tenant).unwrap();
+    let mut content = state
+        .products
+        .assembly
+        .latest(&sound)
+        .unwrap()
+        .content
+        .clone();
+    content.checks.clear();
+    let error = forge(dir.path(), "mario", AssemblyEvent::Checked { content }).unwrap_err();
+    assert!(error.to_string().contains("records no checks"), "{error}");
+}
+
+#[test]
+fn lines_the_hub_cannot_check_or_nothing_placed_are_uncertain_not_passed() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path(), Some(StandIn { broken: false }));
+    fixture(&hub);
+    // Only bought screws: nothing is placed and nothing is checked.
+    let revision = digest(
+        &ok(product(
+            &hub,
+            ProductCommand::Revise {
+                change: None,
+                product: ProductId::parse("box").unwrap(),
+                parent: None,
+                lines: serde_json::from_value(json!([
+                    { "designator": "F1", "item": { "catalogue": "m5x16" }, "quantity": { "value": 4, "unit": "each" }, "route": "buy" }
+                ]))
+                .unwrap(),
+            },
+        )),
+        "product_revision",
+    );
+    let checked = ok(assembly(&hub, AssemblyCommand::Check { revision }));
+    assert_eq!(checked.metadata["passed"], false);
+    let (state_of, finding) = outcome(&checked, "completeness");
+    assert_eq!(state_of, "uncertain");
+    assert!(
+        finding.contains("the hub cannot check this line: F1 (a catalogue item")
+            && finding.contains("nothing was placed"),
+        "{finding}"
+    );
+    assert_eq!(outcome(&checked, "interference").0, "uncertain");
+}
+
+#[test]
+fn only_a_named_person_redefines_an_interface_when_planned_and_on_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path(), Some(StandIn { broken: false }));
+    fixture(&hub);
+    let agent = actor("lightspeed", "agent-1");
+    let define = |who: &Context, content: Value| {
+        hub.execute(
+            who,
+            Command::Product(ProductCommand::Assembly(AssemblyCommand::DefineInterface {
+                content: serde_json::from_value(content).unwrap(),
+            })),
+        )
+    };
+    let weaker =
+        json!({ "product": "box", "name": "cover-to-base", "a": "A2", "b": "A1", "holes": 2 });
+    // An agent may define a new interface, but not loosen one already defined.
+    ok(define(
+        &agent,
+        json!({ "product": "box", "name": "side", "a": "A2", "b": "A1", "holes": 1 }),
+    ));
+    let seq = hub.state(&mario().tenant).unwrap().seq;
+    refused(&define(&agent, weaker.clone()), "not a declared approver");
+    assert_eq!(hub.state(&mario().tenant).unwrap().seq, seq);
+
+    // The same redefinition written straight to the log fails replay.
+    let error = forge(
+        dir.path(),
+        "agent-1",
+        AssemblyEvent::InterfaceDefined {
+            content: serde_json::from_value(weaker.clone()).unwrap(),
+        },
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("not a declared approver"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_named_person_may_redefine_an_interface() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path(), Some(StandIn { broken: false }));
+    fixture(&hub);
+    ok(assembly(
+        &hub,
+        AssemblyCommand::DefineInterface {
+            content: serde_json::from_value(json!({ "product": "box", "name": "cover-to-base", "a": "A2", "b": "A1", "holes": 2 })).unwrap(),
+        },
+    ));
+    hub.verify(&mario().tenant).unwrap();
+}
+
+#[test]
+fn holes_of_turned_parts_pair_when_the_rotation_is_written_to_four_places() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path(), Some(StandIn { broken: false }));
+    let f = fixture(&hub);
+    // Both parts turned 30 degrees about X, the rotation written to four
+    // decimals; the cover sits 11 mm along the turned Z axis.
+    let turned = json!([[1, 0, 0], [0, 0.866, -0.5], [0, 0.5, 0.866]]);
+    let revision = digest(
+        &ok(product(
+            &hub,
+            ProductCommand::Revise {
+                change: None,
+                product: ProductId::parse("box").unwrap(),
+                parent: None,
+                lines: serde_json::from_value(json!([
+                    { "designator": "A1", "item": { "part_revision": f.base }, "quantity": { "value": 1, "unit": "each" }, "route": "make", "placements": [{ "at": [0, 0, 0], "rotation": turned }] },
+                    { "designator": "A2", "item": { "part_revision": f.cover }, "quantity": { "value": 1, "unit": "each" }, "route": "make", "placements": [{ "at": [0, -5.5, 9.526], "rotation": turned }] }
+                ]))
+                .unwrap(),
+            },
+        )),
+        "product_revision",
+    );
+    let checked = ok(assembly(&hub, AssemblyCommand::Check { revision }));
+    let (state_of, finding) = outcome(&checked, "interface:cover-to-base");
+    assert_eq!(state_of, "passed", "{finding}");
+    assert!(finding.starts_with("4 pair(s)"), "{finding}");
+}
+
+fn import_stack(hub: &Hub, parts: Value) -> ToolResult {
+    assembly(
+        hub,
+        AssemblyCommand::ImportStep {
+            change: None,
+            product: ProductId::parse("stack").unwrap(),
+            step: FileBytes(serde_json::to_vec(&json!({ "parts": parts })).unwrap()),
+        },
+    )
+}
+
+fn create_stack(hub: &Hub) {
+    ok(product(
+        hub,
+        ProductCommand::Create {
+            product: ProductId::parse("stack").unwrap(),
+            name: "Stack".into(),
+        },
+    ));
+}
+
+#[test]
+fn a_step_assembly_of_a_thousand_parts_imports_in_designator_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path(), Some(StandIn { broken: false }));
+    create_stack(&hub);
+    let parts: Vec<Value> = (0..1000)
+        .map(|index| {
+            let size = 10.0 + f64::from(index) / 100.0;
+            json!({ "name": format!("p{index}"), "shape": { "size": [size, 10.0, 1.0], "holes": [] }, "at": [[0, 0, index * 2]] })
+        })
+        .collect();
+    let imported = ok(import_stack(&hub, json!(parts)));
+    let revision = digest(&imported, "product_revision");
+    let state = hub.state(&mario().tenant).unwrap();
+    let lines = &state.products.revisions[&revision].lines;
+    assert_eq!(lines.len(), 1000);
+    assert!(lines
+        .windows(2)
+        .all(|pair| pair[0].designator < pair[1].designator));
+    assert!(lines.iter().any(|line| line.designator.as_str() == "A1000"));
+}
+
+#[test]
+fn a_re_import_keeps_designators_and_names_the_lines_it_did_not_carry_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path(), Some(StandIn { broken: false }));
+    fixture(&hub);
+    create_stack(&hub);
+    let shape = |bytes: Vec<u8>| serde_json::from_slice::<Value>(&bytes).unwrap();
+    let base_part = json!({ "name": "Base", "shape": shape(base(0.0)), "at": [[0, 0, 0]] });
+    let cover_part = json!({ "name": "Cover", "shape": shape(cover()), "at": [[0, 0, 11]] });
+    let first = ok(import_stack(&hub, json!([base_part, cover_part])));
+    let first_revision = digest(&first, "product_revision");
+    // A person adds the screws by hand.
+    let state = hub.state(&mario().tenant).unwrap();
+    let mut lines = serde_json::to_value(&state.products.revisions[&first_revision].lines).unwrap();
+    lines.as_array_mut().unwrap().push(json!({ "designator": "F1", "item": { "catalogue": "m5x16" }, "quantity": { "value": 4, "unit": "each" }, "route": "buy" }));
+    ok(product(
+        &hub,
+        ProductCommand::Revise {
+            change: None,
+            product: ProductId::parse("stack").unwrap(),
+            parent: Some(first_revision),
+            lines: serde_json::from_value(lines).unwrap(),
+        },
+    ));
+
+    // The CAD file gains a part, listed first.
+    let washer = json!({ "name": "Washer", "shape": { "size": [5.0, 5.0, 1.0], "holes": [] }, "at": [[0, 0, 20]] });
+    let again = ok(import_stack(&hub, json!([washer, base_part, cover_part])));
+    let by_name: BTreeMap<String, String> = again.metadata["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|line| {
+            (
+                line["name"].as_str().unwrap().to_owned(),
+                line["designator"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(by_name["Base"], "A001");
+    assert_eq!(by_name["Cover"], "A002");
+    assert_eq!(by_name["Washer"], "A003");
+    assert_eq!(again.metadata["not_carried_over"], json!(["F1"]));
+    assert!(
+        again.findings.iter().any(|finding| finding.contains("F1")),
+        "{again:#?}"
+    );
+}
+
+#[test]
+fn two_interfaces_on_one_screw_line_need_screws_for_both() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path(), Some(StandIn { broken: false }));
+    let f = fixture(&hub);
+    ok(assembly(
+        &hub,
+        AssemblyCommand::DefineInterface {
+            content: serde_json::from_value(json!({
+                "product": "box", "name": "again", "a": "A2", "b": "A1", "holes": 4,
+                "fastener": { "screw": "F1", "min_engagement_mm": 5 }
+            }))
+            .unwrap(),
+        },
+    ));
+    let (_, checked) = check(&hub, &f.base, &f.cover, json!([0, 0, 11]), "m5x16");
+    for name in ["fastener:cover-to-base", "fastener:again"] {
+        let (state_of, finding) = outcome(&checked, name);
+        assert_eq!(state_of, "failed", "{name}: {finding}");
+        assert!(
+            finding.contains("4 screw(s) for 8 hole pair(s)"),
+            "{finding}"
+        );
+    }
+}
+
+#[test]
+fn a_mass_too_large_to_hold_is_not_known_and_planning_does_not_panic() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path(), Some(StandIn { broken: false }));
+    let f = fixture(&hub);
+    let huge = part(&hub, "huge", block([1e200, 1.0, 1.0], &[]), None);
+    let revision = digest(
+        &ok(product(
+            &hub,
+            ProductCommand::Revise {
+                change: None,
+                product: ProductId::parse("box").unwrap(),
+                parent: None,
+                lines: serde_json::from_value(json!([
+                    { "designator": "A1", "item": { "part_revision": huge }, "quantity": { "value": 2, "unit": "each" }, "route": "make", "placements": [{ "at": [0, 0, 0] }, { "at": [0, 0, 10] }] },
+                    { "designator": "A2", "item": { "part_revision": f.cover }, "quantity": { "value": 1, "unit": "each" }, "route": "make", "placements": [{ "at": [0, 0, 20] }] }
+                ]))
+                .unwrap(),
+            },
+        )),
+        "product_revision",
+    );
+    let checked = ok(assembly(&hub, AssemblyCommand::Check { revision }));
+    let (state_of, finding) = outcome(&checked, "mass");
+    assert_eq!(state_of, "uncertain");
+    assert!(finding.contains("too large"), "{finding}");
+    assert_eq!(checked.metadata["mass_g"], Value::Null);
+}
+
+#[test]
+fn imported_geometry_is_exact_whatever_media_type_its_bytes_were_first_stored_under() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path(), Some(StandIn { broken: false }));
+    create_stack(&hub);
+    let shape: Value = serde_json::from_slice(&cover()).unwrap();
+    // The same bytes were stored earlier as something else.
+    ok(hub.execute(
+        &mario(),
+        Command::AddArtifact {
+            bytes: serde_json::to_vec(&shape).unwrap(),
+            media_type: "application/octet-stream".into(),
+            name: None,
+        },
+    ));
+    let imported = ok(import_stack(
+        &hub,
+        json!([{ "name": "Cover", "shape": shape, "at": [[0, 0, 0]] }]),
+    ));
+    let checked = ok(assembly(
+        &hub,
+        AssemblyCommand::Check {
+            revision: digest(&imported, "product_revision"),
+        },
+    ));
+    assert!(passed(&checked, "completeness"), "{checked:#?}");
+}
+
+#[test]
+fn a_long_clash_list_is_cut_and_says_how_many_more_pairs_there_were() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path(), Some(StandIn { broken: false }));
+    let f = fixture(&hub);
+    // A hundred covers in one place: 4950 pairs share volume.
+    let placements: Vec<Value> = (0..100).map(|_| json!({ "at": [0, 0, 0] })).collect();
+    let revision = digest(
+        &ok(product(
+            &hub,
+            ProductCommand::Revise {
+                change: None,
+                product: ProductId::parse("box").unwrap(),
+                parent: None,
+                lines: serde_json::from_value(json!([
+                    { "designator": "A2", "item": { "part_revision": f.cover }, "quantity": { "value": 100, "unit": "each" }, "route": "make", "placements": placements }
+                ]))
+                .unwrap(),
+            },
+        )),
+        "product_revision",
+    );
+    let checked = ok(assembly(&hub, AssemblyCommand::Check { revision }));
+    let (state_of, finding) = outcome(&checked, "interference");
+    assert_eq!(state_of, "failed");
+    assert!(finding.len() < 1200, "{} bytes", finding.len());
+    assert!(finding.contains(" more pair(s)"), "{finding}");
+}
+
+#[test]
+fn an_invalid_solid_fails_interference_and_a_part_with_no_material_has_no_mass() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path(), Some(StandIn { broken: false }));
+    let f = fixture(&hub);
+    let mut open_box: Value = serde_json::from_slice(&cover()).unwrap();
+    open_box["invalid"] = json!(true);
+    let broken = part(
+        &hub,
+        "open-box",
+        serde_json::to_vec(&open_box).unwrap(),
+        None,
+    );
+    let plain = PartId::parse("plain").unwrap();
+    ok(hub.execute(
+        &mario(),
+        Command::CreatePart {
+            part: plain.clone(),
+            name: "plain".into(),
+        },
+    ));
+    let geometry = ok(hub.execute(
+        &mario(),
+        Command::AddArtifact {
+            bytes: block([10.0, 10.0, 10.0], &[]),
+            media_type: "model/step".into(),
+            name: None,
+        },
+    ))
+    .artifacts[0]
+        .clone();
+    let unmade = digest(
+        &ok(hub.execute(
+            &mario(),
+            Command::CreateRevision {
+                part: plain,
+                parent: None,
+                artifacts: BTreeMap::from([("geometry".to_owned(), geometry)]),
+                material: None,
+                quantity: None,
+                units: BTreeMap::new(),
+            },
+        )),
+        "revision",
+    );
+    let revision = digest(
+        &ok(product(
+            &hub,
+            ProductCommand::Revise {
+                change: None,
+                product: ProductId::parse("box").unwrap(),
+                parent: None,
+                lines: serde_json::from_value(json!([
+                    { "designator": "A1", "item": { "part_revision": f.base }, "quantity": { "value": 1, "unit": "each" }, "route": "make", "placements": [{ "at": [0, 0, 0] }] },
+                    { "designator": "A2", "item": { "part_revision": broken }, "quantity": { "value": 1, "unit": "each" }, "route": "make", "placements": [{ "at": [0, 0, 11] }] },
+                    { "designator": "A3", "item": { "part_revision": unmade }, "quantity": { "value": 1, "unit": "each" }, "route": "make", "placements": [{ "at": [0, 0, 50] }] }
+                ]))
+                .unwrap(),
+            },
+        )),
+        "product_revision",
+    );
+    let checked = ok(assembly(&hub, AssemblyCommand::Check { revision }));
+    assert_eq!(
+        outcome(&checked, "interference"),
+        ("failed".to_owned(), "Not valid solids: A2.".to_owned())
+    );
+    let (state_of, finding) = outcome(&checked, "mass");
+    assert_eq!(state_of, "uncertain");
+    assert!(
+        finding.starts_with("No mass is known for this line: A3."),
+        "{finding}"
+    );
+    assert_eq!(checked.metadata["mass_g"], Value::Null);
 }

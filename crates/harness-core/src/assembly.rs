@@ -24,8 +24,19 @@ use crate::verification::Outcome;
 pub const OVERLAP_TOLERANCE_MM3: f64 = 0.001;
 /// Two holes are in line when their axes are this close, in millimetres.
 pub const COAXIAL_TOLERANCE_MM: f64 = 0.05;
-/// Two axes are parallel when the cosine of their angle is this close to one.
+/// Two axes are parallel when the cosine of their angle is this close to one:
+/// an angle of up to about 1.4 milliradians.
 pub const PARALLEL_TOLERANCE: f64 = 1e-6;
+/// How far the rows of a placement's rotation may be from unit vectors at
+/// right angles, as a dot product. Such a rotation turns a direction by at
+/// most about 0.2 milliradians from the true one, well inside
+/// `PARALLEL_TOLERANCE`, once the hub has made each hole axis a unit vector.
+pub const ROTATION_TOLERANCE: f64 = 1e-4;
+/// How far from one the length of a hole axis a worker reports may be. A
+/// rotation within `ROTATION_TOLERANCE` stretches a direction by less than
+/// this; the hub refuses a longer or shorter axis and makes the rest unit
+/// vectors before pairing holes.
+pub const AXIS_TOLERANCE: f64 = 1e-3;
 
 const MICRO: i64 = 1_000_000;
 
@@ -39,7 +50,13 @@ impl SignedDecimal {
             Some(rest) => (true, rest),
             None => (false, text),
         };
-        let value = i64::try_from(Decimal::parse(digits)?.micro())
+        let magnitude = Decimal::parse(digits).map_err(|_| {
+            Error::invalid(
+                "number",
+                format!("{text:?} is not a number with at most six decimal places, such as 4, -12.5 or 0.25"),
+            )
+        })?;
+        let value = i64::try_from(magnitude.micro())
             .map_err(|_| Error::invalid("number", format!("{text} is too large")))?;
         Ok(Self(if negative { -value } else { value }))
     }
@@ -144,13 +161,26 @@ impl Placement {
         for a in 0..3 {
             for b in a..3 {
                 let want = if a == b { 1.0 } else { 0.0 };
-                if (dot(row(a), row(b)) - want).abs() > 1e-4 {
+                if (dot(row(a), row(b)) - want).abs() > ROTATION_TOLERANCE {
                     return Err(Error::invalid(
                         "placement",
                         "its rotation is not a rotation: rows must be unit vectors at right angles",
                     ));
                 }
             }
+        }
+        // The third row is the cross product of the first two, not its opposite.
+        let (x, y) = (row(0), row(1));
+        let cross = [
+            x[1] * y[2] - x[2] * y[1],
+            x[2] * y[0] - x[0] * y[2],
+            x[0] * y[1] - x[1] * y[0],
+        ];
+        if dot(cross, row(2)) <= 0.0 {
+            return Err(Error::invalid(
+                "placement",
+                "its rotation is a mirror image, not a rotation: model the mirrored part as its own part",
+            ));
         }
         Ok(())
     }
@@ -249,7 +279,7 @@ pub struct InterfaceContent {
 }
 
 impl InterfaceContent {
-    fn key(&self) -> String {
+    pub(crate) fn key(&self) -> String {
         format!("{}/{}", self.product, self.name)
     }
 }
@@ -280,6 +310,11 @@ pub struct AssemblyCheckContent {
     pub checks: Vec<CheckResult>,
     /// The mass in milligrams, when every line's mass is known.
     pub mass_mg: Option<u64>,
+    /// The digest of the product's interfaces the checks were judged
+    /// against: `AssemblyState::interface_digest`. Left out when the product
+    /// had none, as in checks recorded before this was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interfaces: Option<Digest>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -349,6 +384,28 @@ impl AssemblyState {
             .find(|record| &record.content.product_revision == revision)
     }
 
+    /// The digest of every interface of `product`, in key order, or `None`
+    /// when it has none.
+    pub fn interface_digest(&self, product: &ProductId) -> Result<Option<Digest>> {
+        let interfaces: Vec<&InterfaceContent> = self.interfaces_of(product).collect();
+        if interfaces.is_empty() {
+            return Ok(None);
+        }
+        crate::canonical::digest(&interfaces).map(Some)
+    }
+
+    /// Whether the latest assembly check of `revision` (a revision of
+    /// `product`) was judged against the product's interfaces as they are
+    /// now. False when no check is recorded, or the interfaces have been
+    /// defined or redefined since. A check recorded before the interface
+    /// digest was kept is current only while the product has no interfaces.
+    pub fn is_current(&self, revision: &Digest, product: &ProductId) -> bool {
+        match (self.latest(revision), self.interface_digest(product)) {
+            (Some(record), Ok(now)) => record.content.interfaces == now,
+            _ => false,
+        }
+    }
+
     pub fn interfaces_of<'a>(
         &'a self,
         product: &'a ProductId,
@@ -403,14 +460,26 @@ impl AssemblyState {
                 Ok(())
             }
             AssemblyEvent::Checked { content } => {
-                if !products.revisions.contains_key(&content.product_revision) {
-                    return Err(Error::not_found(
-                        "product revision",
-                        &content.product_revision,
-                    ));
-                }
+                let revision = products
+                    .revisions
+                    .get(&content.product_revision)
+                    .ok_or_else(|| {
+                        Error::not_found("product revision", &content.product_revision)
+                    })?;
                 if !artifacts.contains_key(&content.facts) {
                     return Err(Error::not_found("assembly facts", &content.facts));
+                }
+                if content.checks.is_empty() {
+                    return Err(Error::invalid(
+                        "assembly check",
+                        "it records no checks; run assembly.check",
+                    ));
+                }
+                if content.interfaces != self.interface_digest(&revision.product)? {
+                    return Err(Error::invalid(
+                        "assembly check",
+                        "it names interfaces other than the product's interfaces when it was recorded",
+                    ));
                 }
                 Ok(())
             }
@@ -512,13 +581,14 @@ pub fn length_mm(attributes: &BTreeMap<String, AttrValue>, key: &str) -> Option<
     let AttrValue::Measure { value, unit } = attributes.get(key)? else {
         return None;
     };
-    let scale = match unit.trim().to_lowercase().as_str() {
+    // Read as written: "Mm" is a megametre, not a millimetre.
+    let scale = match unit.trim() {
         "mm" => 1.0,
         "cm" => 10.0,
         "m" => 1000.0,
         _ => return None,
     };
-    Some(value.micro() as f64 / 1_000_000.0 * scale)
+    Some(value.as_f64() * scale)
 }
 
 /// A catalogue item's `mass` attribute in milligrams.
@@ -526,13 +596,15 @@ pub fn mass_mg(attributes: &BTreeMap<String, AttrValue>) -> Option<u128> {
     let AttrValue::Measure { value, unit } = attributes.get("mass")? else {
         return None;
     };
-    let per_unit: u128 = match unit.trim().to_lowercase().as_str() {
+    // Read as written: "Mg" is a megagram, not a milligram.
+    let per_unit: u128 = match unit.trim() {
         "mg" => 1,
         "g" => 1000,
         "kg" => 1_000_000,
         _ => return None,
     };
-    Some(u128::from(value.micro()) * per_unit / 1_000_000)
+    // To the nearest milligram.
+    Some((u128::from(value.micro()) * per_unit + 500_000) / 1_000_000)
 }
 
 /// Judges one screwed joint from its pairs of holes. Returns the first
@@ -611,6 +683,10 @@ mod tests {
             assert_eq!(SignedDecimal::parse(text).unwrap().to_string(), canonical);
         }
         assert!(SignedDecimal::parse("--1").is_err());
+        // The refusal names the text as given, sign and all, and what a number looks like.
+        let refusal = SignedDecimal::parse("-1.5x").unwrap_err().to_string();
+        assert!(refusal.contains("-1.5x"), "{refusal}");
+        assert!(refusal.contains("-12.5"), "{refusal}");
         assert!(SignedDecimal::parse("1e3").is_err());
         let moved: Placement = serde_json::from_str(r#"{"at":[10,-5.5,"0"]}"#).unwrap();
         assert_eq!(
@@ -633,6 +709,18 @@ mod tests {
         ])
         .unwrap();
         assert!(skewed.validate().is_err());
+        // A mirror keeps lengths but is not a rotation.
+        let mirrored = Placement::from_matrix(&[
+            [-1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ])
+        .unwrap();
+        assert!(mirrored
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("mirror"));
     }
 
     #[test]
@@ -707,5 +795,16 @@ mod tests {
                 .unwrap();
         assert_eq!(thread_mm(&vague), None);
         assert_eq!(mass_mg(&vague), None);
+        // Unit symbols are read as written: "Mg" is a megagram and "Mm" a megametre.
+        let big: BTreeMap<String, AttrValue> = serde_json::from_str(
+            r#"{"length":{"value":1,"unit":"Mm"},"mass":{"value":1,"unit":"Mg"}}"#,
+        )
+        .unwrap();
+        assert_eq!(length_mm(&big, "length"), None);
+        assert_eq!(mass_mg(&big), None);
+        // A fraction of a milligram rounds to the nearest milligram.
+        let light: BTreeMap<String, AttrValue> =
+            serde_json::from_str(r#"{"mass":{"value":0.7,"unit":"mg"}}"#).unwrap();
+        assert_eq!(mass_mg(&light), Some(1));
     }
 }

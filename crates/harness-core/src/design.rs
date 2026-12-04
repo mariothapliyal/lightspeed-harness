@@ -22,6 +22,8 @@ pub const MAX_SOURCE_FILES: usize = 64;
 pub const MAX_SOURCE_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum number of outputs one submission may declare.
 pub const MAX_OUTPUTS: usize = 64;
+/// Maximum number of parameters one submission may give.
+pub const MAX_PARAMETERS: usize = 64;
 /// A predicted volume must agree with the measured one to this fraction.
 pub const PREDICTION_RELATIVE: f64 = 0.005;
 /// A predicted bounding box must agree with the measured one to this many millimetres.
@@ -237,8 +239,33 @@ impl DesignState {
                         format!("an identical submission {submission} is already recorded"),
                     ));
                 }
-                if content.outputs.is_empty() {
-                    return Err(Error::invalid("design submission", "it has no outputs"));
+                // The same rules planning applies before the worker runs.
+                if content.outputs.is_empty() || content.outputs.len() > MAX_OUTPUTS {
+                    return Err(Error::invalid(
+                        "design submission",
+                        format!("declare 1 to {MAX_OUTPUTS} outputs"),
+                    ));
+                }
+                for name in content.outputs.keys() {
+                    check_output_name(name)?;
+                }
+                let parts: std::collections::BTreeSet<_> = content
+                    .outputs
+                    .values()
+                    .map(|output| &output.part)
+                    .collect();
+                if parts.len() != content.outputs.len() {
+                    return Err(Error::invalid(
+                        "design submission",
+                        "two outputs name the same part; one output is one part",
+                    ));
+                }
+                check_parameters(&content.parameters)?;
+                if content.kind == SourceKind::Exact && !content.parameters.is_empty() {
+                    return Err(Error::invalid(
+                        "design submission",
+                        "exact geometry has no recipe, so it takes no parameters",
+                    ));
                 }
                 match (content.kind, &content.tree, &content.worker) {
                     (SourceKind::Script, Some(tree), Some(_)) => {
@@ -369,6 +396,12 @@ pub fn check_output_name(name: &str) -> Result<()> {
 }
 
 pub fn check_parameters(parameters: &BTreeMap<String, Parameter>) -> Result<()> {
+    if parameters.len() > MAX_PARAMETERS {
+        return Err(Error::invalid(
+            "design submission",
+            format!("give at most {MAX_PARAMETERS} parameters"),
+        ));
+    }
     for (name, parameter) in parameters {
         check_output_name(name).map_err(|_| {
             Error::invalid(
@@ -376,6 +409,12 @@ pub fn check_parameters(parameters: &BTreeMap<String, Parameter>) -> Result<()> 
                 format!("{name:?} is not 1 to 64 letters, digits, '_' and '-'"),
             )
         })?;
+        if parameter.unit.len() > MAX_FIELD_LEN {
+            return Err(Error::invalid(
+                "parameter",
+                format!("the unit of {name} is longer than {MAX_FIELD_LEN} bytes"),
+            ));
+        }
         if parameter.unit.trim().is_empty() {
             return Err(Error::invalid(
                 "parameter",

@@ -666,6 +666,14 @@ fn bad_sourcing_records_are_refused_and_write_nothing() {
         &with(&|p| p["fx"]["usd"] = p["fx"]["USD"].clone()),
         "three-letter code",
     );
+    // A rate is read as NZD per unit of a currency with 100 minor units; a
+    // currency such as JPY or KWD would be costed wrong, so it is refused.
+    for currency in ["JPY", "KWD", "XYZ"] {
+        refused(
+            &with(&|p| p["fx"][currency] = p["fx"]["USD"].clone()),
+            "100 minor units",
+        );
+    }
     ok(sourcing(hub, "mario", policy()));
     refused(&sourcing(hub, "mario", policy()), "already current");
     let before = hub.state(&actor("mario").tenant).unwrap();
@@ -677,6 +685,10 @@ fn bad_sourcing_records_are_refused_and_write_nothing() {
     };
     let cases = [
         (sourcing(hub, "mario", screw()), "already exists"),
+        (
+            sourcing(hub, "agent-1", screw_offer("fastener-co", 1150, 16, "")),
+            "capture is empty",
+        ),
         (
             offer(&|s| s["item"] = json!({ "catalogue": "missing" })),
             "not found",
@@ -692,6 +704,18 @@ fn bad_sourcing_records_are_refused_and_write_nothing() {
             "three-letter code",
         ),
         (offer(&|s| s["pack"]["value"] = json!(0)), "zero"),
+        (
+            offer(&|s| s["attributes"]["material"] = json!({ "text": "x".repeat(300) })),
+            "maximum length",
+        ),
+        (
+            offer(&|s| s["attributes"]["length"]["unit"] = json!("m".repeat(300))),
+            "maximum length",
+        ),
+        (
+            offer(&|s| s["attributes"]["k".repeat(300)] = json!({ "text": "x" })),
+            "maximum length",
+        ),
         (
             sourcing(
                 hub,
@@ -788,4 +812,79 @@ fn sourcing_records_replay_from_the_log_with_who_and_when() {
         })),
     );
     assert_eq!(ok(result).metadata["offers"], json!([]));
+}
+
+const SCREW: &str = "M5 x 16 socket head cap screw";
+
+#[test]
+fn an_offer_with_no_rate_or_a_pack_in_another_unit_is_left_out_with_its_reason() {
+    let w = world();
+    let (_, revision) = stand(&w.hub);
+    let mut euros = screw_offer("euro-co", 900, 16, "<html>EUR</html>");
+    euros["spec"]["price"]["currency"] = json!("EUR");
+    offer_id(sourcing(&w.hub, "agent-1", euros));
+    let mut by_length = screw_offer("length-co", 900, 16, "<html>per metre</html>");
+    by_length["spec"]["pack"] = json!({ "value": 1000, "unit": "mm" });
+    offer_id(sourcing(&w.hub, "agent-1", by_length));
+    let result = cost(&w.hub, &revision, &[1]);
+    let screws = line(&result.metadata["builds"][0], SCREW);
+    assert_eq!(screws["basis"], "none");
+    assert_eq!(
+        screws["missing"],
+        "an offer's pack is in mm, not each; no exchange rate is declared for EUR"
+    );
+}
+
+#[test]
+fn a_current_offer_beats_a_cheaper_stale_one() {
+    let w = world();
+    let (_, revision) = stand(&w.hub);
+    offer_id(sourcing(
+        &w.hub,
+        "agent-1",
+        screw_offer("cheap-co", 575, 16, "<html>cheap, December</html>"),
+    ));
+    w.clock.store(START + 30 * DAY_MS, Ordering::Relaxed);
+    let dear = offer_id(sourcing(
+        &w.hub,
+        "agent-1",
+        screw_offer("dear-co", 2300, 16, "<html>dear, January</html>"),
+    ));
+    let result = cost(&w.hub, &revision, &[1]);
+    let screws = line(&result.metadata["builds"][0], SCREW);
+    assert_eq!(screws["source"]["offer"], dear.as_str());
+    assert_eq!(screws["stale"], false);
+    assert_eq!(screws["to_buy"], amount(2000, 300, 2300));
+}
+
+#[test]
+fn a_cost_too_large_to_hold_is_refused_not_wrapped() {
+    let w = world();
+    let (bracket, revision) = stand(&w.hub);
+    // One line whose own cost overflows is left out with its reason.
+    let mut huge = screw_offer("huge-co", u64::MAX, 16, "<html>huge</html>");
+    huge["spec"]["pack"] = json!({ "value": 1, "unit": "each" });
+    offer_id(sourcing(&w.hub, "agent-1", huge));
+    let result = cost(&w.hub, &revision, &[1]);
+    assert_eq!(
+        line(&result.metadata["builds"][0], SCREW)["missing"],
+        "an offer's cost is too large to hold"
+    );
+    // Two lines that each fit but whose total does not: the roll-up is refused.
+    offer_id(sourcing(
+        &w.hub,
+        "agent-1",
+        screw_offer("big-co", 10_000_000_000_000_000_000, 16, "<html>big</html>"),
+    ));
+    let mut dear_bracket = bracket_offer(&bracket);
+    dear_bracket["spec"]["price"]["minor_units"] = json!(6_000_000_000_000_000_000u64);
+    offer_id(sourcing(&w.hub, "agent-1", dear_bracket));
+    refused(
+        &sourcing(
+            &w.hub,
+            "agent-1",
+            json!({ "do": "cost", "revision": revision, "quantities": [1] }),
+        ),
+        "too large to hold",
+    );
 }

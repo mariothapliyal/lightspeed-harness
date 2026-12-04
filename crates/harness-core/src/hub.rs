@@ -26,7 +26,7 @@ use crate::ids::{ActorId, Digest, PartId, TenantId};
 use crate::intake::{self, Proposal};
 use crate::ledger::{LedgerCommand, LedgerEvent, RunMeasureEvents};
 use crate::lots::UnitCommand;
-use crate::product::ProductCommand;
+use crate::product::{ProductCommand, ProductEvent};
 use crate::requirement::{Measure, QuestionContent, RequirementContent, RequirementKind, Source};
 use crate::research::ResearchCommand;
 use crate::result::ToolResult;
@@ -41,6 +41,42 @@ use crate::verification::VerificationCommand;
 mod assembly_commands;
 mod design_commands;
 mod shop_commands;
+
+/// The media type the hub stores STEP geometry under.
+const STEP_MEDIA_TYPE: &str = "model/step";
+
+/// The most bytes of listed items one hub-written finding holds.
+const MAX_FINDING_BYTES: usize = 1024;
+
+/// Joins `items` with `separator`, keeping the text within
+/// `MAX_FINDING_BYTES`. When items are left out it is cut on a character
+/// boundary and ends with how many more there were, as `and N more {what}`.
+fn bounded_list(items: &[String], separator: &str, what: &str) -> String {
+    let mut text = String::new();
+    for (index, item) in items.iter().enumerate() {
+        let gap = if index == 0 { "" } else { separator };
+        if text.len() + gap.len() + item.len() > MAX_FINDING_BYTES {
+            let mut shown = index;
+            if index == 0 {
+                let mut end = MAX_FINDING_BYTES;
+                while !item.is_char_boundary(end) {
+                    end -= 1;
+                }
+                text.push_str(item.get(..end).unwrap_or_default());
+                text.push('…');
+                shown = 1;
+            }
+            let more = items.len() - shown;
+            if more > 0 {
+                text.push_str(&format!("{separator}and {more} more {what}"));
+            }
+            return text;
+        }
+        text.push_str(gap);
+        text.push_str(item);
+    }
+    text
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
@@ -161,7 +197,8 @@ macro_rules! command_kinds {
             }
         }
 
-        pub(crate) fn is_known_kind(name: &str) -> bool {
+        /// Whether `name` is the name of a hub command.
+        pub fn is_known_kind(name: &str) -> bool {
             matches!(
                 name,
                 $($name)|+
@@ -292,18 +329,10 @@ impl Command {
                     | Self::GetQuote { .. }
                     | Self::CompareQuotes { .. }
                     | Self::GetCapabilities
-                    | Self::Product(ProductCommand::Sourcing(SourcingCommand::RollUp { .. }))
-                    | Self::Product(ProductCommand::Export { .. })
                     | Self::Product(ProductCommand::Assembly(AssemblyCommand::Check { .. }))
-                    | Self::Product(ProductCommand::Verify(_))
-                    | Self::Product(ProductCommand::Study(_))
-                    | Self::Product(ProductCommand::Gate(_))
-                    | Self::Product(ProductCommand::Impact { .. })
-                    | Self::Product(ProductCommand::Revise { .. })
-                    | Self::Product(ProductCommand::Update { .. })
-                    | Self::Product(ProductCommand::Import { .. })
                     | Self::Product(ProductCommand::Assembly(AssemblyCommand::ImportStep { .. }))
             )
+            || matches!(self, Self::Product(command) if command.reads_quotes())
     }
 }
 
@@ -311,7 +340,25 @@ impl Command {
 mod tests {
     use std::collections::BTreeSet;
 
-    use super::Command;
+    use super::{bounded_list, Command, MAX_FINDING_BYTES};
+
+    #[test]
+    fn a_bounded_list_is_cut_on_a_character_boundary_and_counts_the_rest() {
+        let short = vec!["A1".to_owned(), "A2".to_owned()];
+        assert_eq!(bounded_list(&short, ", ", "line(s)"), "A1, A2");
+        let many: Vec<String> = (0..1000).map(|n| format!("A{n:04}")).collect();
+        let text = bounded_list(&many, ", ", "line(s)");
+        assert!(text.len() < MAX_FINDING_BYTES + 32, "{}", text.len());
+        assert!(text.starts_with("A0000, A0001"));
+        assert!(text.ends_with(" more line(s)"), "{text}");
+        // One item longer than the limit, of two-byte characters, cut at an odd byte.
+        let wide = vec![
+            format!("x{}", "é".repeat(MAX_FINDING_BYTES)),
+            "A1".to_owned(),
+        ];
+        let text = bounded_list(&wide, "; ", "pair(s)");
+        assert!(text.ends_with("…; and 1 more pair(s)"), "{text}");
+    }
 
     #[test]
     fn every_implemented_command_kind_is_known_and_unique() {
@@ -342,6 +389,16 @@ impl Plan {
 
     fn event(mut self, kind: EventKind) -> Self {
         self.kinds.push(kind);
+        self
+    }
+
+    /// Adds each product record as an event, in order.
+    fn product_events(mut self, records: Vec<ProductEvent>) -> Self {
+        self.kinds.extend(
+            records
+                .into_iter()
+                .map(|record| EventKind::Product { record }),
+        );
         self
     }
 
@@ -475,6 +532,19 @@ impl Hub {
         let slot = self.slot(tenant)?;
         let mut cached = Self::lock(&slot)?;
         Ok(self.loaded(&mut cached, tenant)?.clone())
+    }
+
+    /// Whether `actor` is a declared approver in the tenant's sourcing policy now.
+    pub fn is_approver(&self, tenant: &TenantId, actor: &ActorId) -> Result<bool> {
+        let slot = self.slot(tenant)?;
+        let mut cached = Self::lock(&slot)?;
+        Ok(self
+            .loaded(&mut cached, tenant)?
+            .products
+            .sourcing
+            .policy
+            .as_ref()
+            .is_some_and(|policy| policy.approvers.contains(actor)))
     }
 
     /// Reads run starts, outcomes and approval timestamps from one committed tenant log.
@@ -626,6 +696,19 @@ impl Hub {
             "The shop declarations changed again while this command was being planned.",
             "Retry the command against the current shop declarations.",
         ))
+    }
+
+    /// The bytes of a report the tenant has stored, read by the hub itself.
+    fn stored_report(
+        &self,
+        context: &Context,
+        state: &TenantState,
+        report: &Digest,
+    ) -> Result<Vec<u8>> {
+        if !state.artifacts.contains_key(report) {
+            return Err(Error::not_found("artifact", report));
+        }
+        self.artifacts.get(&context.tenant, report)
     }
 
     /// What a product command may know besides the tenant's records: the
@@ -982,16 +1065,24 @@ impl Hub {
                     }
                     ProductCommand::Autonomy(AutonomyCommand::RecordSuiteRun { report }) => {
                         // The hub reads the stored report itself; the caller states nothing.
-                        if !state.artifacts.contains_key(&report) {
-                            return Err(Error::not_found("artifact", &report));
+                        // Too large a report is refused before it is read.
+                        if state.artifacts.get(&report).is_some_and(|info| {
+                            info.size > crate::autonomy::MAX_REPORT_BYTES as u64
+                        }) {
+                            return Err(Error::invalid(
+                                "suite report",
+                                format!(
+                                    "it is larger than {} bytes",
+                                    crate::autonomy::MAX_REPORT_BYTES
+                                ),
+                            ));
                         }
-                        let bytes = self.artifacts.get(&context.tenant, &report)?;
-                        let (records, result) = state.products.plan_suite_run(report, &bytes)?;
-                        let mut plan = Plan::new(result);
-                        for record in records {
-                            plan = plan.event(EventKind::Product { record });
-                        }
-                        return Ok(plan);
+                        let bytes = self.stored_report(context, state, &report)?;
+                        let (records, result) =
+                            state
+                                .products
+                                .plan_suite_run(&context.actor, report, &bytes)?;
+                        return Ok(Plan::new(result).product_events(records));
                     }
                     ProductCommand::Assembly(assembly) => {
                         return self.plan_assembly(context, state, shop, assembly);
@@ -1001,35 +1092,28 @@ impl Hub {
                         report,
                     }) => {
                         // The hub reads the stored report itself; the caller states nothing.
-                        if !state.artifacts.contains_key(&report) {
-                            return Err(Error::not_found("artifact", &report));
+                        // Too large a report is refused before it is read.
+                        if state.artifacts.get(&report).is_some_and(|info| {
+                            info.size > crate::autonomy::MAX_REPORT_BYTES as u64
+                        }) {
+                            return Err(Error::invalid(
+                                "suite report",
+                                format!(
+                                    "it is larger than {} bytes",
+                                    crate::autonomy::MAX_REPORT_BYTES
+                                ),
+                            ));
                         }
-                        let bytes = self.artifacts.get(&context.tenant, &report)?;
+                        let bytes = self.stored_report(context, state, &report)?;
                         let (records, result) =
                             state
                                 .products
                                 .plan_structural(product_revision, report, &bytes)?;
-                        let mut plan = Plan::new(result);
-                        for record in records {
-                            plan = plan.event(EventKind::Product { record });
-                        }
-                        return Ok(plan);
+                        return Ok(Plan::new(result).product_events(records));
                     }
                     other => other,
                 };
-                let reads_quotes = matches!(
-                    command,
-                    ProductCommand::Sourcing(SourcingCommand::RollUp { .. })
-                        | ProductCommand::Export { .. }
-                        | ProductCommand::Verify(_)
-                        | ProductCommand::Study(_)
-                        | ProductCommand::Gate(_)
-                        | ProductCommand::Impact { .. }
-                        | ProductCommand::Revise { .. }
-                        | ProductCommand::Update { .. }
-                        | ProductCommand::Import { .. }
-                );
-                let env = self.product_env(context, state, shop, reads_quotes)?;
+                let env = self.product_env(context, state, shop, command.reads_quotes())?;
                 let command = match command {
                     ProductCommand::Study(study) => {
                         let (records, result, packet) =
@@ -1038,10 +1122,7 @@ impl Hub {
                         if let Some(bytes) = packet {
                             plan.add_artifact(state, bytes, "text/markdown", "review-packet.md");
                         }
-                        for record in records {
-                            plan = plan.event(EventKind::Product { record });
-                        }
-                        return Ok(plan);
+                        return Ok(plan.product_events(records));
                     }
                     other => other,
                 };
@@ -1053,10 +1134,7 @@ impl Hub {
                 if let Some((bytes, media_type)) = capture {
                     plan.add_artifact(state, bytes, &media_type, "listing-capture");
                 }
-                for record in record {
-                    plan = plan.event(EventKind::Product { record });
-                }
-                plan
+                plan.product_events(record)
             }
             Command::DeclareMachineProfile { content } => {
                 self.plan_declare_profile(context, state, content)?

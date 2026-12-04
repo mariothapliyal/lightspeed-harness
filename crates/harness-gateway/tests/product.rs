@@ -22,6 +22,7 @@ use serde_json::{json, Value};
 const CREDENTIALS: &[u8] = br#"{
     "staff-token": {"tenant": "lightspeed", "actor": "agent-1", "role": "staff"},
     "other-staff": {"tenant": "other", "actor": "agent-2", "role": "staff"},
+    "approver-token": {"tenant": "lightspeed", "actor": "mario", "role": "staff"},
     "buyer-token": {"tenant": "buyer", "actor": "agent"}
 }"#;
 
@@ -356,12 +357,23 @@ fn a_staff_token_drives_a_product_over_http_and_people_decide_on_the_hub() {
             json!({"build": "b1", "revision": revision, "quantity": 1}),
         ));
         let line = json!({"item": {"catalogue": "m5x16-cap-screw"}});
-        let (status, _) = post(
-            staff,
-            "build.set_status",
-            json!({"build": "b1", "line": line, "status": "received"}),
-        );
-        assert_eq!(status, 400);
+        // Saying that items are in hand is refused before the hub, for its
+        // reason, not for a bad argument.
+        for status in ["received", "made"] {
+            let (code, refusal) = post(
+                staff,
+                "build.set_status",
+                json!({"build": "b1", "line": line, "status": status,
+                "source": {"from": "stock", "note": "Shelf B2."}}),
+            );
+            assert_eq!(code, 400, "{refusal:#}");
+            assert!(
+                refusal["summary"].as_str().unwrap().contains(
+                    "Only a person named in the sourcing policy may mark a line received or made"
+                ),
+                "{refusal:#}"
+            );
+        }
         ok(post(
             staff,
             "build.set_status",
@@ -577,4 +589,225 @@ fn a_bad_credentials_file_is_refused_at_load() {
         assert!(Credentials::from_json(bad.as_bytes()).is_err(), "{bad}");
     }
     assert!(Credentials::from_json(CREDENTIALS).is_ok());
+}
+
+/// Every dotted hub command name in a result's guidance.
+fn named_commands(result: &harness_core::ToolResult) -> Vec<String> {
+    result
+        .next_actions
+        .iter()
+        .chain(&result.recovery_hint)
+        .flat_map(|text| {
+            text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'))
+                .map(|word| word.trim_end_matches('.').to_owned())
+                .filter(|word| word.contains('.') && Command::is_known_kind(word))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+#[test]
+fn staff_guidance_names_only_tools_the_caller_can_use() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Hub::open(dir.path());
+    declare_policy(&hub);
+    let identity = Identity::staff(tenant("lightspeed"), ActorId::parse("agent-1").unwrap());
+    let run = |name: &str, arguments: Value| {
+        let result = call(&hub, &identity, name, &arguments).unwrap();
+        assert!(result.ok, "{result:#?}");
+        for named in named_commands(&result) {
+            assert!(
+                STAFF_TOOLS.contains(&named.as_str()),
+                "{name}: guidance names {named}, which is not a staff tool: {result:#?}"
+            );
+        }
+        result
+    };
+    run(
+        "product.create",
+        json!({"product": "stand", "name": "Stand"}),
+    );
+    run(
+        "catalogue.add",
+        json!({"item": "m5-screw", "content": {"name": "M5 screw", "class": "screw",
+            "attributes": {"length": {"value": 16, "unit": "mm"}}}}),
+    );
+    // A longer screw: an alternate that waits for a named approver.
+    let offer = run(
+        "offer.record",
+        json!({
+            "offer": {"item": {"catalogue": "m5-screw"}, "supplier": "fastener-co",
+                "url": "https://example.com/m5", "attributes": {"length": {"value": 20, "unit": "mm"}}},
+            "capture_base64": STANDARD.encode(b"<html>M5 x 20</html>"),
+            "media_type": "text/html"
+        }),
+    );
+    assert_eq!(offer.metadata["standing"], "alternate_needs_approval");
+    assert!(
+        offer
+            .next_actions
+            .iter()
+            .any(|text| text.contains("a command run outside the gateway")),
+        "{offer:#?}"
+    );
+    let revision = run(
+        "product.revise",
+        json!({"product": "stand", "lines": [{"designator": "F1", "item": {"catalogue": "m5-screw"},
+            "quantity": {"value": 4, "unit": "each"}, "route": "buy"}]}),
+    )
+    .metadata["product_revision"]
+        .clone();
+    run(
+        "build.start",
+        json!({"build": "b1", "revision": revision, "quantity": 1}),
+    );
+    run(
+        "build.plan_assembly",
+        json!({"revision": revision, "steps": [{"title": "Drive the screws", "tool": "by hand", "items": [{"catalogue": "m5-screw"}]}]}),
+    );
+}
+
+#[test]
+fn an_approver_identity_is_refused_by_the_gateway_on_every_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Hub::open(dir.path());
+    declare_policy(&hub);
+    let named = "named-person identities do not act through the gateway";
+    let before = hub.state(&tenant("lightspeed")).unwrap().seq;
+    // Over HTTP, with a staff token whose actor is an approver.
+    with_server(&hub, |post, _| {
+        for (tool, body) in [
+            (
+                "product.create",
+                json!({"product": "stand", "name": "Stand"}),
+            ),
+            ("autonomy.show", json!({})),
+        ] {
+            let (status, refusal) = post("approver-token", tool, body);
+            assert_eq!(
+                (status, &refusal["ok"]),
+                (200, &json!(false)),
+                "{refusal:#}"
+            );
+            assert!(
+                refusal["summary"].as_str().unwrap().contains(named),
+                "{refusal:#}"
+            );
+        }
+        // An agent's token on the same tenant still works.
+        ok(post(
+            "staff-token",
+            "product.create",
+            json!({"product": "stand", "name": "Stand"}),
+        ));
+    });
+    // Over MCP, with `lsh serve-mcp --staff` run as the approver.
+    let mario = Identity::staff(tenant("lightspeed"), ActorId::parse("mario").unwrap());
+    let responses = mcp_session(
+        &hub,
+        &mario,
+        &[rpc(
+            1,
+            "tools/call",
+            json!({"name": "product.create", "arguments": {"product": "lamp", "name": "Lamp"}}),
+        )],
+    );
+    assert_eq!(
+        responses[0]["result"]["isError"], true,
+        "{:#}",
+        responses[0]
+    );
+    assert!(
+        responses[0]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(named),
+        "{:#}",
+        responses[0]
+    );
+    // Only the agent's product was written.
+    assert_eq!(hub.state(&tenant("lightspeed")).unwrap().seq, before + 1);
+    // Checked per call: once mario is no longer an approver, he may call.
+    as_person(
+        &hub,
+        "mario",
+        Command::Product(ProductCommand::Sourcing(SourcingCommand::DeclarePolicy {
+            content: serde_json::from_value(json!({
+                "offer_validity_days": 30, "gst_basis_points": 1500, "approvers": ["priya"], "fx": {}
+            }))
+            .unwrap(),
+        })),
+    );
+    let shown = call(&hub, &mario, "autonomy.show", &json!({})).unwrap();
+    assert!(shown.ok, "{shown:#?}");
+    let priya = Identity::staff(tenant("lightspeed"), ActorId::parse("priya").unwrap());
+    let refused = call(&hub, &priya, "autonomy.show", &json!({})).unwrap();
+    assert!(
+        !refused.ok && refused.summary.contains(named),
+        "{refused:#?}"
+    );
+}
+
+#[test]
+fn a_candidate_reports_the_spend_its_study_budgets() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Hub::open(dir.path());
+    declare_policy(&hub);
+    let identity = Identity::staff(tenant("lightspeed"), ActorId::parse("agent-1").unwrap());
+    assert!(
+        call(
+            &hub,
+            &identity,
+            "product.create",
+            &json!({"product": "stand", "name": "Stand"})
+        )
+        .unwrap()
+        .ok
+    );
+    let open = |study: &str, budget: Value| {
+        let opened = call(
+            &hub,
+            &identity,
+            "study.open",
+            &json!({"study": study, "content": {
+                "product": "stand", "question": "Which hardware is cheapest?", "fixed": [],
+                "measures": [{ "measure": "distinct_items", "better": "lower" }],
+                "budget": budget
+            }}),
+        )
+        .unwrap();
+        assert!(opened.ok, "{opened:#?}");
+    };
+    open(
+        "limited",
+        json!({"max_candidates": 5, "wall_minutes": 60, "max_worker_seconds": 60, "max_model_cents": 100}),
+    );
+    open("open", json!({"max_candidates": 5, "wall_minutes": 60}));
+    let revision = Digest::of(b"any revision").as_str().to_owned();
+    for (left_out, given) in [
+        ("worker_seconds", json!({"model_cents": 1})),
+        ("model_cents", json!({"worker_seconds": 1})),
+    ] {
+        let mut arguments = json!({"study": "limited", "revision": revision});
+        arguments
+            .as_object_mut()
+            .unwrap()
+            .extend(given.as_object().unwrap().clone());
+        match call(&hub, &identity, "study.add_candidate", &arguments) {
+            Err(CallError::InvalidArguments(message)) => assert!(
+                message.contains(&format!("Missing argument {left_out:?}"))
+                    && message.contains("budget"),
+                "{message}"
+            ),
+            other => panic!("{other:?}"),
+        }
+    }
+    // Both given, or a study with no such budget: the call reaches the hub.
+    for arguments in [
+        json!({"study": "limited", "revision": revision, "worker_seconds": 1, "model_cents": 1}),
+        json!({"study": "open", "revision": revision}),
+    ] {
+        let reached = call(&hub, &identity, "study.add_candidate", &arguments).unwrap();
+        assert!(reached.summary.contains("not found"), "{reached:#?}");
+    }
 }
