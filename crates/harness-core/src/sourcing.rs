@@ -17,7 +17,7 @@ use crate::ids::{ActorId, CatalogueId, Digest};
 use crate::product::{Decimal, Item, ProductState, Quantity, Route, Unit};
 use crate::result::ToolResult;
 use crate::shop::{QuoteContent, DAY_MS};
-use crate::state::{TenantState, MAX_FIELD_LEN};
+use crate::state::{nonblank, TenantState, MAX_FIELD_LEN};
 
 const MICRO: u128 = 1_000_000;
 /// The currency every cost is reported in.
@@ -108,19 +108,6 @@ fn check_attributes(attributes: &BTreeMap<String, AttrValue>) -> Result<()> {
     Ok(())
 }
 
-fn check_text(what: &'static str, value: &str) -> Result<()> {
-    if value.trim().is_empty() {
-        return Err(Error::invalid(what, "it is empty"));
-    }
-    if value.len() > MAX_FIELD_LEN {
-        return Err(Error::invalid(
-            what,
-            format!("exceeds maximum length of {MAX_FIELD_LEN} bytes"),
-        ));
-    }
-    Ok(())
-}
-
 /// What a bought-in item must be. It says what is needed, not where to buy it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -199,8 +186,8 @@ impl SourcingPolicy {
                     format!("{currency} needs a rate above zero and is not {BASE_CURRENCY}"),
                 ));
             }
-            check_text("exchange rate source", &rate.source)?;
-            check_text("exchange rate date", &rate.as_of)?;
+            nonblank("exchange rate source", &rate.source)?;
+            nonblank("exchange rate date", &rate.as_of)?;
         }
         Ok(())
     }
@@ -581,10 +568,10 @@ impl SourcingState {
                         format!("catalogue item {item} already exists; a changed specification is a new item"),
                     ));
                 }
-                check_text("catalogue item name", &content.name)?;
-                check_text("catalogue item class", &content.class)?;
+                nonblank("catalogue item name", &content.name)?;
+                nonblank("catalogue item class", &content.class)?;
                 if let Some(standard) = &content.standard {
-                    check_text("standard", standard)?;
+                    nonblank("standard", standard)?;
                 }
                 check_attributes(&content.attributes)
             }
@@ -632,8 +619,8 @@ impl SourcingState {
                 if !tenant.artifacts.contains_key(&content.capture) {
                     return Err(Error::not_found("listing capture", &content.capture));
                 }
-                check_text("supplier", &spec.supplier)?;
-                check_text("offer link", &spec.url)?;
+                nonblank("supplier", &spec.supplier)?;
+                nonblank("offer link", &spec.url)?;
                 if !(spec.url.starts_with("https://") || spec.url.starts_with("http://")) {
                     return Err(Error::invalid(
                         "offer link",
@@ -685,14 +672,14 @@ impl SourcingState {
                         format!("{offer} is already rejected"),
                     ));
                 }
-                check_text("reason", reason)
+                nonblank("reason", reason)
             }
             SourcingEvent::EstimateRecorded { content } => {
                 self.check_item(&content.item, products, tenant)?;
                 if content.per.value.micro() == 0 {
                     return Err(Error::invalid("estimate", "the amount it is for is zero"));
                 }
-                check_text("estimate reason", &content.reason)
+                nonblank("estimate reason", &content.reason)
             }
         }
     }

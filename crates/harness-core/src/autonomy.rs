@@ -21,7 +21,7 @@ use crate::error::{Error, Result};
 use crate::ids::{ActorId, DesignClassId, Digest, PartId, ProductId};
 use crate::product::{Decimal, Item, ProductEvent, ProductState};
 use crate::result::ToolResult;
-use crate::state::{TenantState, MAX_FIELD_LEN};
+use crate::state::{check_text, TenantState, MAX_FIELD_LEN};
 use crate::verification::Signed;
 
 /// The schema name a suite report must carry.
@@ -116,7 +116,7 @@ impl Versions {
             ("harness version", &self.harness),
             ("skills version", &self.skills),
         ] {
-            text(what, value, MAX_FIELD_LEN)?;
+            check_text(what, value, MAX_FIELD_LEN)?;
         }
         Ok(())
     }
@@ -180,7 +180,7 @@ impl SuiteReport {
                 format!("its schema is {}, not {SUITE_SCHEMA}", self.schema),
             ));
         }
-        text("suite report agent", &self.agent, MAX_FIELD_LEN)?;
+        check_text("suite report agent", &self.agent, MAX_FIELD_LEN)?;
         self.versions.validate()?;
         if self.tools.len() > MAX_ENTRIES || self.budgets.len() > MAX_ENTRIES {
             return Err(Error::invalid(
@@ -189,8 +189,8 @@ impl SuiteReport {
             ));
         }
         for (name, version) in &self.tools {
-            text("tool name", name, MAX_FIELD_LEN)?;
-            text("tool version", version, MAX_FIELD_LEN)?;
+            check_text("tool name", name, MAX_FIELD_LEN)?;
+            check_text("tool version", version, MAX_FIELD_LEN)?;
         }
         if self.budgets.is_empty() {
             return Err(Error::invalid(
@@ -199,7 +199,7 @@ impl SuiteReport {
             ));
         }
         for name in self.budgets.keys() {
-            text("budget name", name, MAX_FIELD_LEN)?;
+            check_text("budget name", name, MAX_FIELD_LEN)?;
         }
         if self.tasks.is_empty() || self.tasks.len() > MAX_TASKS {
             return Err(Error::invalid(
@@ -210,7 +210,7 @@ impl SuiteReport {
         let mut seen = BTreeSet::new();
         let one: u64 = 1_000_000;
         for task in &self.tasks {
-            text("task id", &task.task, MAX_FIELD_LEN)?;
+            check_text("task id", &task.task, MAX_FIELD_LEN)?;
             if !seen.insert(task.task.as_str()) {
                 return Err(Error::invalid(
                     "suite report",
@@ -233,7 +233,7 @@ impl SuiteReport {
                 ));
             }
             for gate in &task.failed_gates {
-                text("failed gate", gate, MAX_FIELD_LEN)?;
+                check_text("failed gate", gate, MAX_FIELD_LEN)?;
             }
             if !task.failed_gates.is_empty() && (task.passed || task.score.micro() != 0) {
                 return Err(Error::invalid(
@@ -292,21 +292,8 @@ impl SuiteReport {
     }
 }
 
-fn text(what: &'static str, value: &str, max: usize) -> Result<()> {
-    if value.trim().is_empty() {
-        return Err(Error::invalid(what, "it is empty"));
-    }
-    if value.len() > max {
-        return Err(Error::invalid(
-            what,
-            format!("exceeds maximum length of {max} bytes"),
-        ));
-    }
-    Ok(())
-}
-
 fn statement(what: &'static str, value: &str) -> Result<()> {
-    text(what, value, MAX_FIELD_LEN * 4)
+    check_text(what, value, MAX_FIELD_LEN * 4)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

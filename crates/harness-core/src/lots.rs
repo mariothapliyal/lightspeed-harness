@@ -21,7 +21,7 @@ use crate::ids::{ActorId, BuildId, Digest, LotId, SerialId};
 use crate::product::{micro_text, Decimal, Item, ProductEvent, ProductState, Unit};
 use crate::result::ToolResult;
 use crate::sourcing::Env;
-use crate::state::{TenantState, MAX_FIELD_LEN};
+use crate::state::{nonblank, TenantState};
 
 /// Maximum number of steps in an assembly plan: the drafted procedure adds a
 /// start and a finish step, and must fit what the run ledger accepts.
@@ -130,19 +130,6 @@ pub enum UnitCommand {
     },
     /// Confirms the plan with this digest, as `build.plan_assembly` returned it.
     ConfirmAssembly { revision: Digest, plan: Digest },
-}
-
-fn nonblank(what: &'static str, value: &str) -> Result<()> {
-    if value.trim().is_empty() {
-        return Err(Error::invalid(what, "it is empty"));
-    }
-    if value.len() > MAX_FIELD_LEN {
-        return Err(Error::invalid(
-            what,
-            format!("exceeds maximum length of {MAX_FIELD_LEN} bytes"),
-        ));
-    }
-    Ok(())
 }
 
 /// The digest of an assembly plan's steps, which a confirmation names.

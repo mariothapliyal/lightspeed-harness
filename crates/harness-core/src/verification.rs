@@ -460,16 +460,7 @@ fn cut_finding(text: String, max: usize) -> String {
 }
 
 pub(crate) fn nonblank(what: &'static str, value: &str) -> Result<()> {
-    if value.trim().is_empty() {
-        return Err(Error::invalid(what, "it is empty"));
-    }
-    if value.len() > MAX_FINDING_LEN {
-        return Err(Error::invalid(
-            what,
-            format!("exceeds maximum length of {MAX_FINDING_LEN} bytes"),
-        ));
-    }
-    Ok(())
+    crate::state::check_text(what, value, MAX_FINDING_LEN)
 }
 
 impl VerificationState {

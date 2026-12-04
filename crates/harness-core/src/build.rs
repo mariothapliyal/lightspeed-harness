@@ -20,7 +20,7 @@ use crate::lots::{AssemblyPlan, Delivery, Install, UnitCommand, UnitEvent};
 use crate::product::{micro_text, Decimal, Item, ProductEvent, ProductState, Route, Unit};
 use crate::result::ToolResult;
 use crate::sourcing::Env;
-use crate::state::{TenantState, MAX_FIELD_LEN};
+use crate::state::{nonblank, TenantState};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -314,19 +314,6 @@ pub(crate) fn check_source(
         }
         Source::Stock { note } => nonblank("stock note", note),
     }
-}
-
-fn nonblank(what: &'static str, value: &str) -> Result<()> {
-    if value.trim().is_empty() {
-        return Err(Error::invalid(what, "it is empty"));
-    }
-    if value.len() > MAX_FIELD_LEN {
-        return Err(Error::invalid(
-            what,
-            format!("exceeds maximum length of {MAX_FIELD_LEN} bytes"),
-        ));
-    }
-    Ok(())
 }
 
 impl BuildState {
