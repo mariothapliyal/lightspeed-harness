@@ -1058,8 +1058,14 @@ impl ProductState {
                     .map(|(key, value)| match value {
                         // A unit the suffixes cover is written as cad-to-bom
                         // writes it; any other is kept exactly as recorded.
+                        // So is one whose suffixed key is the name of another
+                        // attribute, or the key would be written twice.
                         AttrValue::Measure { value, unit }
-                            if SPEC_UNITS.contains(&unit.as_str()) =>
+                            if SPEC_UNITS.contains(&unit.as_str())
+                                && !record
+                                    .content
+                                    .attributes
+                                    .contains_key(&format!("{key}_{unit}")) =>
                         {
                             format!("{} = {value}", toml_string(&format!("{key}_{unit}")))
                         }

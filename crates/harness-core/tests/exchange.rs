@@ -554,6 +554,56 @@ fn an_export_keeps_a_catalogue_id_as_written() {
     assert_eq!(theirs, ours, "{toml}");
 }
 
+/// A measure `bore` in mm would be written `bore_mm`, the key of a separate
+/// text attribute: the export writes the measure in its long form instead, and
+/// another tenant reads back the same two attributes.
+#[test]
+fn a_bom_toml_export_never_writes_one_spec_key_twice() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let me = ctx("lightspeed", "mario");
+    ok(product(
+        &hub,
+        &me,
+        ProductCommand::Sourcing(SourcingCommand::AddCatalogueItem {
+            item: CatalogueId::parse("bearing").unwrap(),
+            content: serde_json::from_value(json!({
+                "name": "Bearing", "class": "bearing",
+                "attributes": {
+                    "bore": { "value": 8, "unit": "mm" },
+                    "bore_mm": { "text": "H7 fit" },
+                    "od": { "value": 22, "unit": "mm" }
+                }
+            }))
+            .unwrap(),
+        }),
+    ));
+    create(&hub, &me, "held");
+    let revision = revision_of(&ok(product(
+        &hub,
+        &me,
+        ProductCommand::Revise {
+            product: ProductId::parse("held").unwrap(),
+            parent: None,
+            lines: vec![serde_json::from_value(json!({
+                "designator": "A1", "item": { "catalogue": "bearing" },
+                "quantity": { "value": "1", "unit": "each" }, "route": "buy"
+            }))
+            .unwrap()],
+            change: None,
+        },
+    )));
+    let toml = text_of(export(&hub, &me, &revision, Format::BomToml, None));
+    assert!(toml.parse::<toml::Table>().is_ok(), "{toml}");
+    let them = ctx("other", "sam");
+    create(&hub, &them, "copy");
+    let copied = ok(import(&hub, &them, "copy", Format::BomToml, &toml));
+    assert_eq!(copied.metadata["not_imported"], json!([]), "{toml}");
+    let ours = hub.state(&me.tenant).unwrap().products.sourcing.catalogue;
+    let theirs = hub.state(&them.tenant).unwrap().products.sourcing.catalogue;
+    assert_eq!(theirs, ours, "{toml}");
+}
+
 #[test]
 fn a_file_saved_with_a_byte_order_mark_reads_its_first_column() {
     let dir = tempfile::tempdir().unwrap();
