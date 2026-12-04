@@ -1558,7 +1558,6 @@ struct ProductLine: Identifiable, Sendable, Equatable {
 struct ProductRevisionRecord: Identifiable, Sendable, Equatable {
     let id: String
     let product: String
-    let parent: String?
     let lines: [ProductLine]
 }
 
@@ -1599,7 +1598,6 @@ struct BuildLineRecord: Identifiable, Sendable, Equatable {
     let substitute: ItemRef?
 
     var id: Int { index }
-    var substituted: Bool { substitute != nil }
     /// The item a source must be for. Commands still name the designed item.
     var usedItem: ItemRef { substitute ?? item }
     var inHand: Bool { status == "received" || status == "made" }
@@ -1636,7 +1634,6 @@ struct ProductsModel: Sendable, Equatable {
         revisions = (json["revisions"]?.object ?? [:]).reduce(into: [:]) { result, entry in
             result[entry.key] = ProductRevisionRecord(
                 id: entry.key, product: entry.value["product"]?.string ?? "",
-                parent: entry.value["parent"]?.string,
                 lines: (entry.value["lines"]?.array ?? []).compactMap(ProductLine.init(json:))
             )
         }
