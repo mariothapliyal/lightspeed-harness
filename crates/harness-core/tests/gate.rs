@@ -30,10 +30,11 @@ use harness_core::hub::Clock;
 use harness_core::product::{Item, ProductCommand, ProductEvent};
 use harness_core::sourcing::SourcingCommand;
 use harness_core::state::TenantState;
+use harness_core::study::{Spend, StudyCommand};
 use harness_core::verification::VerificationCommand;
 use harness_core::{
     ActorId, BuildId, CatalogueId, Command, Context, Digest, Error, Hub, PartId, ProductId, Role,
-    TenantId, ToolResult,
+    StudyId, TenantId, ToolResult,
 };
 use serde_json::{json, Value};
 
@@ -1637,4 +1638,78 @@ fn impact_between_sibling_revisions_keeps_shared_assumptions_and_shows_no_other_
     assert_eq!(open[0]["also_under_new_revision"], true);
     // The new revision's change starts from the first revision, not from b.
     assert_eq!(impact.metadata["change"], Value::Null);
+}
+
+#[test]
+fn impact_names_what_depends_on_the_old_revision() {
+    let w = world();
+    let hub = &w.hub;
+    let f = fixture(hub);
+    let first = digest(
+        &ok(revise(hub, None, lines(&f.plate, 4), None)),
+        "product_revision",
+    );
+    ok(assembly_check(hub, &first));
+    // A kit holds the first revision as a sub-assembly.
+    ok(product(
+        hub,
+        "mario",
+        ProductCommand::Create {
+            product: ProductId::parse("kit").unwrap(),
+            name: "Kit".into(),
+        },
+    ));
+    let kit = digest(
+        &ok(product(
+            hub,
+            "agent-1",
+            ProductCommand::Revise {
+                product: ProductId::parse("kit").unwrap(),
+                parent: None,
+                lines: serde_json::from_value(json!([{ "designator": "S1", "item": { "product_revision": first }, "quantity": { "value": 1, "unit": "each" }, "route": "make" }])).unwrap(),
+                change: None,
+            },
+        )),
+        "product_revision",
+    );
+    // A study names it as a candidate.
+    let study = |command| product(hub, "agent-1", ProductCommand::Study(command));
+    ok(study(StudyCommand::Open {
+        study: StudyId::parse("screws").unwrap(),
+        content: serde_json::from_value(json!({
+            "product": "box", "question": "How many screws?", "fixed": [],
+            "measures": [{ "measure": "distinct_items", "better": "lower" }],
+            "budget": { "max_candidates": 5, "wall_minutes": 60 }
+        }))
+        .unwrap(),
+    }));
+    ok(study(StudyCommand::AddCandidate {
+        study: StudyId::parse("screws").unwrap(),
+        revision: first.clone(),
+        spend: Spend::default(),
+        note: None,
+    }));
+    let second = digest(
+        &ok(revise(hub, Some(&first), lines(&f.plate, 6), None)),
+        "product_revision",
+    );
+    let impact = ok(product(
+        hub,
+        "agent-1",
+        ProductCommand::Impact {
+            from: first,
+            to: second,
+        },
+    ));
+    let m = &impact.metadata;
+    assert_eq!(
+        m["holders_of_old_revision"][0]["product_revision"],
+        json!(kit)
+    );
+    assert_eq!(m["holders_of_old_revision"][0]["product"], "kit");
+    assert_eq!(m["holders_of_old_revision"][0]["holds"], Value::Null);
+    assert_eq!(m["studies_naming_old_revision"][0]["study"], "screws");
+    assert_eq!(m["studies_naming_old_revision"][0]["concluded"], false);
+    assert!(m["assembly_check_of_old_revision"]["facts"].is_string());
+    assert_eq!(m["structural_records_of_old_revision"], json!([]));
 }

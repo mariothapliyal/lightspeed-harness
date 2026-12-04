@@ -1916,6 +1916,58 @@ impl ProductState {
             .changes
             .get(to)
             .filter(|change| &change.content.from == from);
+        // What depends on the old revision: products that hold it as a
+        // sub-assembly (at any depth), studies that name it, and its own
+        // assembly check and structural records.
+        let holders: Vec<Value> = self
+            .holders(&BTreeSet::from([from.clone()]))
+            .into_iter()
+            .map(|holder| {
+                let unfinished: Vec<&BuildId> = self
+                    .builds
+                    .builds
+                    .iter()
+                    .filter(|(_, build)| {
+                        &build.product_revision == holder && build.finished.is_none()
+                    })
+                    .map(|(id, _)| id)
+                    .collect();
+                json!({
+                    "product_revision": holder,
+                    "product": self.revisions.get(holder).map(|content| &content.product),
+                    "holds": self.gates.top(holder),
+                    "unfinished_builds": unfinished,
+                })
+            })
+            .collect();
+        let studies: Vec<Value> = self
+            .studies
+            .studies
+            .iter()
+            .filter(|(_, record)| record.candidates.iter().any(|candidate| &candidate.revision == from))
+            .map(|(study, record)| {
+                json!({
+                    "study": study,
+                    "concluded": record.conclusion.is_some(),
+                    "finalist": record.conclusion.as_ref().is_some_and(|conclusion| conclusion.finalists.contains(from)),
+                    "chosen": record.choice.as_ref().is_some_and(|(chosen, _)| chosen == from),
+                })
+            })
+            .collect();
+        let assembly = self.assembly.latest(from).map(|record| {
+            json!({
+                "facts": record.content.facts,
+                "at_ms": record.at_ms,
+                "checks": record.content.checks.iter().map(|check| json!({ "check": check.check, "outcome": check.outcome })).collect::<Vec<_>>(),
+            })
+        });
+        let structural: Vec<Value> = self
+            .verification
+            .structural
+            .iter()
+            .filter(|record| &record.content.product_revision == from)
+            .map(|record| json!({ "feature": record.content.feature, "part_revision": record.content.part_revision, "report": record.content.report, "converged": record.content.converged }))
+            .collect();
         let again = requirements
             .iter()
             .filter(|row| row["class"] != "no_result")
@@ -1942,6 +1994,10 @@ impl ProductState {
         .meta("builds_of_old_revision", builds)
         .meta("old_revision_levels", levels)
         .meta("open_assumptions_on_old_revision", assumptions)
+        .meta("holders_of_old_revision", holders)
+        .meta("studies_naming_old_revision", studies)
+        .meta("assembly_check_of_old_revision", json!(assembly))
+        .meta("structural_records_of_old_revision", structural)
         .meta("change", json!(change));
         result.findings.push(
             "A result counts only for the exact revision it was recorded on, so no result of the old revision verifies the new one."
