@@ -283,12 +283,8 @@ struct PrimaryButtonStyle: ButtonStyle {
     }
 }
 
-/// The emphasised action of a screen. Uses the theme's primary colour.
-struct AccentButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        ButtonChrome(label: configuration.label, kind: .primary, compact: false, isPressed: configuration.isPressed)
-    }
-}
+/// The emphasised action of a screen. Uses the theme's primary colour, as the primary style does.
+typealias AccentButtonStyle = PrimaryButtonStyle
 
 struct GhostButtonStyle: ButtonStyle {
     var compact = false
