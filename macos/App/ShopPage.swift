@@ -167,7 +167,7 @@ private struct PriceBookPanel: View {
                         KeyValueRow(key: "Setup per job", value: "\(Amount.dollars(book.setup_cents)) ex GST")
                         KeyValueRow(key: "Time per hole", value: "\(book.per_hole_minutes.formatted()) min")
                         KeyValueRow(key: "Stock allowance", value: "\(Format.mm(book.stock_allowance_mm_per_side)) mm per side")
-                        KeyValueRow(key: "GST", value: "\((Double(book.gst_basis_points) / 100).formatted())%")
+                        KeyValueRow(key: "GST", value: "\(Format.percentText(basisPoints: book.gst_basis_points))%")
                         KeyValueRow(key: "Quote validity", value: "\(book.validity_days) days")
                     }
                     .frame(width: 300)

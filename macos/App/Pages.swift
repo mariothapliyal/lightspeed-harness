@@ -225,7 +225,7 @@ private struct ShopReadiness: View {
                 row("Price book", value: store.priceBook == nil ? "Not declared" : "Declared", ok: store.priceBook != nil)
                 row("Materials priced", value: store.priceBook.map { "\($0.materials.count)" } ?? "—", ok: (store.priceBook?.materials.isEmpty == false))
                 if let book = store.priceBook {
-                    row("GST", value: "\((Double(book.gst_basis_points) / 100).formatted())%", ok: true)
+                    row("GST", value: "\(Format.percentText(basisPoints: book.gst_basis_points))%", ok: true)
                     row("Quote validity", value: "\(book.validity_days) days", ok: true)
                 }
                 if store.profiles.isEmpty || store.priceBook == nil {
