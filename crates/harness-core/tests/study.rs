@@ -671,3 +671,63 @@ fn a_study_stops_at_its_time_and_spend_and_refuses_what_it_cannot_judge() {
         "not found",
     );
 }
+
+#[test]
+fn a_reported_spend_too_large_to_add_is_refused_and_show_says_it_is_not_known() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START));
+    let hub = open(dir.path(), &clock);
+    fixture(&hub);
+    let mut limited = content(&[], 10);
+    limited["budget"]["max_model_cents"] = json!(100);
+    ok(open_study(&hub, "limited", limited));
+    let first = revise(&hub, None, design(0).lines);
+    let second = revise(&hub, Some(first.clone()), design(1).lines);
+    let third = revise(&hub, Some(second.clone()), design(2).lines);
+    ok(add(
+        &hub,
+        "limited",
+        &first,
+        Spend {
+            worker_seconds: 0,
+            model_cents: 60,
+        },
+    ));
+    // 60 + this wraps to 44 in u64, under the limit of 100.
+    refused(
+        &add(
+            &hub,
+            "limited",
+            &second,
+            Spend {
+                worker_seconds: 0,
+                model_cents: 18_446_744_073_709_551_600,
+            },
+        ),
+        "too large",
+    );
+
+    // With no limit, two large spends are recorded and shown as not known.
+    ok(open_study(&hub, "open", content(&[], 10)));
+    let large = Spend {
+        worker_seconds: u64::MAX,
+        model_cents: u64::MAX,
+    };
+    ok(add(&hub, "open", &first, large));
+    ok(add(&hub, "open", &third, large));
+    let shown = ok(study(
+        &hub,
+        "agent-1",
+        StudyCommand::Show { study: id("open") },
+    ));
+    assert_eq!(
+        shown.metadata["budget_used"]["reported_model_cents"],
+        Value::Null
+    );
+    assert_eq!(
+        shown.metadata["budget_used"]["reported_worker_seconds"],
+        Value::Null
+    );
+    let state = hub.state(&actor("mario").tenant).unwrap();
+    assert_eq!(hub.verify(&actor("mario").tenant).unwrap(), state);
+}

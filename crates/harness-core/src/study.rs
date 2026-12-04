@@ -286,6 +286,14 @@ fn short(digest: &Digest) -> &str {
     digest.as_str().get(..12).unwrap_or(digest.as_str())
 }
 
+/// The sum of what callers reported for a study's candidates, or `None`
+/// when it is too large to hold.
+fn spent(candidates: &[Candidate], pick: fn(&Spend) -> u64) -> Option<u64> {
+    candidates.iter().try_fold(0u64, |total, candidate| {
+        total.checked_add(pick(&candidate.spend))
+    })
+}
+
 fn cell(text: &str) -> String {
     text.replace('|', "\\|").replace(['\n', '\r'], " ")
 }
@@ -490,35 +498,36 @@ impl StudyState {
                 ),
             ));
         }
-        let used = |pick: fn(&Spend) -> u64| -> u64 {
-            found
-                .candidates
-                .iter()
-                .map(|candidate| pick(&candidate.spend))
-                .sum::<u64>()
-                + pick(spend)
+        // Reported figures are caller-supplied: a total too large to hold is refused.
+        let used = |pick: fn(&Spend) -> u64, what: &str| -> Result<u64> {
+            spent(&found.candidates, pick)
+                .and_then(|total| total.checked_add(pick(spend)))
+                .ok_or_else(|| {
+                    Error::invalid(
+                        "study budget",
+                        format!("the reported {what} of study {study} would be too large to add up; report the real figure"),
+                    )
+                })
         };
-        if budget
-            .max_worker_seconds
-            .is_some_and(|limit| used(|s| s.worker_seconds) > limit)
-        {
-            return Err(Error::invalid(
-                "study budget",
-                format!(
-                    "this candidate would take study {study} over its worker time; conclude it"
-                ),
-            ));
+        if let Some(limit) = budget.max_worker_seconds {
+            if used(|s| s.worker_seconds, "worker time")? > limit {
+                return Err(Error::invalid(
+                    "study budget",
+                    format!(
+                        "this candidate would take study {study} over its worker time; conclude it"
+                    ),
+                ));
+            }
         }
-        if budget
-            .max_model_cents
-            .is_some_and(|limit| used(|s| s.model_cents) > limit)
-        {
-            return Err(Error::invalid(
-                "study budget",
-                format!(
-                    "this candidate would take study {study} over its model spend; conclude it"
-                ),
-            ));
+        if let Some(limit) = budget.max_model_cents {
+            if used(|s| s.model_cents, "model spend")? > limit {
+                return Err(Error::invalid(
+                    "study budget",
+                    format!(
+                        "this candidate would take study {study} over its model spend; conclude it"
+                    ),
+                ));
+            }
         }
         Ok(())
     }
@@ -865,9 +874,6 @@ impl ProductState {
                 let found = self.studies.study(&study)?;
                 let (ranking, finalists, unranked) =
                     rank(&found.content.measures, &found.candidates);
-                let spent = |pick: fn(&Spend) -> u64| -> u64 {
-                    found.candidates.iter().map(|c| pick(&c.spend)).sum()
-                };
                 Ok((
                     Vec::new(),
                     ToolResult::success(format!(
@@ -891,8 +897,9 @@ impl ProductState {
                         json!({
                             "candidates": found.candidates.len(),
                             "minutes": env.now_ms.saturating_sub(found.opened.at_ms) / MINUTE_MS,
-                            "reported_worker_seconds": spent(|s| s.worker_seconds),
-                            "reported_model_cents": spent(|s| s.model_cents),
+                            // Not known (null) when the reported figures are too large to add up.
+                            "reported_worker_seconds": spent(&found.candidates, |s| s.worker_seconds),
+                            "reported_model_cents": spent(&found.candidates, |s| s.model_cents),
                         }),
                     ),
                     None,
