@@ -1082,11 +1082,15 @@ impl AutonomyState {
     }
 
     fn show(&self) -> ToolResult {
+        let mut differ = 0;
         let classes: Vec<Value> = self
             .classes
             .iter()
             .map(|(class, record)| {
                 let effective = self.effective(class);
+                if effective.as_ref().is_some_and(|e| e.effective != e.set) {
+                    differ += 1;
+                }
                 let products: Vec<&ProductId> = self
                     .assignments
                     .iter()
@@ -1119,11 +1123,6 @@ impl AutonomyState {
                 })
             })
             .collect();
-        let differ = self
-            .classes
-            .keys()
-            .filter(|class| self.effective(class).is_some_and(|e| e.effective != e.set))
-            .count();
         let mut result = ToolResult::success(format!(
             "{} design class(es); {differ} with an effective level below the level set. Products not in a class are not restricted by level: on them an agent is refused only the decisions a named person makes.",
             self.classes.len()
