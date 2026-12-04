@@ -58,8 +58,6 @@ enum HarnessError: LocalizedError {
 /// The one-shot inspection the packaged smoke test exercises. It keeps each
 /// file in its own throwaway part so a quick check never touches a workspace.
 struct Harness: Sendable {
-    private struct Revision: Decodable { let revision: String }
-
     let executable: URL
     let storage: URL
 
