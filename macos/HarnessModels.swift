@@ -1485,8 +1485,9 @@ enum Format {
                 lastWasDash = true
             }
         }
-        while result.hasSuffix("-") { result.removeLast() }
-        return result.isEmpty ? fallback : String(result.prefix(48))
+        var cut = String(result.prefix(48))
+        while cut.hasSuffix("-") { cut.removeLast() }
+        return cut.isEmpty ? fallback : cut
     }
 }
 

@@ -117,6 +117,9 @@ struct HarnessSmokeTest {
         precondition(!Format.isIdentifier("John") && !Format.isIdentifier("") && !Format.isIdentifier("a b")
                      && !Format.isIdentifier("é") && !Format.isIdentifier(String(repeating: "a", count: 65)),
                      "Anything else is refused, never rewritten")
+        let cut = String(repeating: "a", count: 47) + " b"
+        precondition(Format.slug(cut) == String(repeating: "a", count: 47) && Format.isIdentifier(Format.slug(cut)),
+                     "A slug that is cut at 48 characters never ends in a dash: \(Format.slug(cut))")
         precondition(Format.slug("台灯", fallback: "") == "" && Format.slug("Stand A") == "stand-a",
                      "A name with no ASCII letters suggests no identifier")
 
