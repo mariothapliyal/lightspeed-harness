@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::json;
 
-use super::{Context, Hub, Plan};
+use super::{Context, Hub, Plan, STEP_MEDIA_TYPE};
 use crate::canonical;
 use crate::design::{
     check_output_name, check_parameters, check_source_path, DesignCommand, DesignEvent, Measured,
@@ -21,8 +21,6 @@ use crate::product::{Decimal, ProductEvent};
 use crate::result::ToolResult;
 use crate::revision::RevisionContent;
 use crate::state::TenantState;
-
-const STEP_MEDIA_TYPE: &str = "model/step";
 
 fn decimal(value: f64) -> Option<Decimal> {
     (value.is_finite() && value >= 0.0)

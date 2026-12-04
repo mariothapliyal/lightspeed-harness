@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::json;
 
-use super::{Context, Hub, Plan};
+use super::{Context, Hub, Plan, STEP_MEDIA_TYPE};
 use crate::assembly::{
     fastener_problem, hole_pairs, length_mm, mass_mg, thread_mm, AssemblyCheckContent,
     AssemblyCommand, AssemblyEvent, AssemblyFacts, AssemblyWorker, CheckResult, Hole,
@@ -24,8 +24,6 @@ use crate::result::ToolResult;
 use crate::revision::RevisionContent;
 use crate::state::TenantState;
 use crate::verification::Outcome;
-
-const STEP_MEDIA_TYPE: &str = "model/step";
 
 fn result(check: impl Into<String>, outcome: Outcome, finding: impl Into<String>) -> CheckResult {
     CheckResult {

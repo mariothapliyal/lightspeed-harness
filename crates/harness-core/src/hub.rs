@@ -42,6 +42,9 @@ mod assembly_commands;
 mod design_commands;
 mod shop_commands;
 
+/// The media type the hub stores STEP geometry under.
+const STEP_MEDIA_TYPE: &str = "model/step";
+
 /// The most bytes of listed items one hub-written finding holds.
 const MAX_FINDING_BYTES: usize = 1024;
 
