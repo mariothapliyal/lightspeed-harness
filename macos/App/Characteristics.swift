@@ -54,10 +54,10 @@ private struct CharacteristicRow: View {
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                Text(row.nominal.map { Format.mm($0) } ?? "—").frame(width: 76, alignment: .trailing)
+                Text(row.nominalText).lineLimit(1).frame(width: 76, alignment: .trailing)
                 Text(row.toleranceText).lineLimit(1).frame(width: 138, alignment: .trailing)
                 Text(row.measured.map { Format.mm($0) } ?? "—").frame(width: 84, alignment: .trailing)
-                ToleranceBand(position: row.bandPosition).frame(width: 104, height: 14)
+                ToleranceBand(position: row.bandPosition, status: row.status).frame(width: 104, height: 14)
                 statusLabel.frame(width: 104, alignment: .leading)
             }
             .font(Typeface.mono(12))
@@ -77,6 +77,7 @@ private struct CharacteristicRow: View {
         switch row.status {
         case .met: label("Met", Palette.positive)
         case .notMet: label("Not met", Palette.critical)
+        case .notChecked: label("Not checked", Palette.secondary)
         case .unconfirmed: label("Unconfirmed", Palette.warning)
         case .reference: Text("Reference").font(Typeface.ui(12)).foregroundStyle(Palette.secondary)
         }
@@ -105,16 +106,17 @@ struct Balloon: View {
 }
 
 /// The tolerance band with the measured value marked. Shown only when there is a band.
+/// Its colour is the hub's verdict; the app never decides in or out itself.
 struct ToleranceBand: View {
     let position: Double?
+    let status: Characteristic.Status
 
     var body: some View {
         Canvas { context, size in
             guard let position else { return }
             let inset: CGFloat = 12
             let band = CGRect(x: inset, y: size.height / 2 - 3, width: size.width - inset * 2, height: 6)
-            let ok = position >= -1e-9 && position <= 1 + 1e-9
-            let color = ok ? Palette.positive : Palette.critical
+            let color = status == .met ? Palette.positive : (status == .notMet ? Palette.critical : Palette.secondary)
             context.fill(Path(band), with: .color(color.opacity(0.15)))
             context.stroke(Path(band), with: .color(color), lineWidth: 0.8)
             let x = band.minX + band.width * CGFloat(min(max(position, -0.15), 1.15))

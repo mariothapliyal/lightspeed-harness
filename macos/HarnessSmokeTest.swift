@@ -32,6 +32,7 @@ struct HarnessSmokeTest {
         let gateLine = Data(#"{"seq":1,"kind":{"type":"product","record":{"record":{"gate_event":"passed"}}}}"#.utf8)
         precondition(LedgerEvent(line: gateLine)?.title == "Product: passed", "A gate event reads as a sentence in Activity")
         formRules()
+        characteristicRules()
 
         let app = URL(fileURLWithPath: CommandLine.arguments[1])
         let root = URL(fileURLWithPath: CommandLine.arguments[2])
@@ -160,6 +161,63 @@ struct HarnessSmokeTest {
         precondition(gated.heldLevel(of: "r2") == "prototype" && gated.heldLevel(of: "r1") == "pilot"
                      && gated.heldLevel(of: "r3") == nil, "The highest level a revision holds is read from the state")
         precondition(gated.product("p").map(gated.changeNeedsReason) == true, "A new revision after a held level needs a reason")
+    }
+
+    /// The Inspect table: bands in mm whatever the stated unit, the hub's verdict, every requirement shown.
+    static func characteristicRules() {
+        func length(_ value: Double, _ unit: String) -> JSON { .object(["value": .number(value), "unit": .string(unit)]) }
+        func requirement(_ id: String, nominal: JSON, upper: JSON, lower: JSON, confirmedBy: String?) -> RequirementRecord {
+            var record: [String: JSON] = ["content": .object([
+                "part": .string("plate"), "feature": .string("f1"),
+                "source": .object(["text": .string("Bore"), "by": .string("customer")]),
+                "requirement": .object(["kind": .string("dimension"), "measure": .string("diameter"),
+                                        "nominal": nominal, "upper": upper, "lower": lower])
+            ])]
+            if let confirmedBy { record["confirmed_by"] = .string(confirmedBy) }
+            return RequirementRecord(id: id, json: .object(record))
+        }
+        let inspection = InspectionReport(json: .object(["features": .array([
+            .object(["id": .string("f1"), "kind": .string("hole"), "diameter_mm": .number(20.0), "through": .bool(true)])
+        ])]))
+        let inches = requirement("a-inch", nominal: length(0.7874, "in"), upper: length(0.0008, "in"), lower: length(0, "in"),
+                                 confirmedBy: "mario")
+        let microns = requirement("b-um", nominal: length(20, "mm"), upper: length(21, "um"), lower: length(0, "um"),
+                                  confirmedBy: "mario")
+        let unconfirmed = requirement("c-new", nominal: length(20, "mm"), upper: length(0.1, "mm"), lower: length(-0.1, "mm"),
+                                      confirmedBy: nil)
+        let outcomes: [JSON] = [
+            .object(["requirement": .string("a-inch"), "confirmed": .bool(true), "status": .string("met")]),
+            .object(["requirement": .string("b-um"), "confirmed": .bool(false), "status": .string("met")])
+        ]
+        let rows = Characteristic.rows(inspection: inspection, requirements: [inches, microns, unconfirmed], outcomes: outcomes)
+        let featureRows = rows.filter { $0.featureID == "f1" }
+        precondition(featureRows.count == 3 && Set(featureRows.map(\.id)).count == 3,
+                     "Every requirement on a feature gets its own row: \(featureRows.map(\.id))")
+        guard let inch = featureRows.first(where: { $0.id.hasSuffix("a-inch") }),
+              let micron = featureRows.first(where: { $0.id.hasSuffix("b-um") }),
+              let fresh = featureRows.first(where: { $0.id.hasSuffix("c-new") }) else {
+            preconditionFailure("Each requirement's row is found by its id")
+        }
+        guard let position = inch.bandPosition, position >= 0, position <= 1 else {
+            preconditionFailure("0.7874 in +0.0008/-0 holds a 20.0 mm bore: \(String(describing: inch.bandPosition))")
+        }
+        precondition(abs(position - (20.0 - 19.99996) / 0.02032) < 1e-6, "The band is computed in mm")
+        precondition(inch.status == .met && inch.nominalText == "0.7874 in" && inch.toleranceText == "+0.0008 / −0 in",
+                     "The stated figures are shown as stated, with their unit: \(inch.nominalText) \(inch.toleranceText)")
+        precondition(micron.status == .notChecked,
+                     "An outcome recorded before the requirement was confirmed is not a verdict on it")
+        precondition(micron.bandPosition.map { abs($0) < 1e-9 } == true, "A 20 mm bore sits at the bottom of 20 mm +21/-0 µm")
+        precondition(fresh.status == .unconfirmed, "An unconfirmed requirement reads as unconfirmed")
+        let unchecked = Characteristic.rows(inspection: inspection, requirements: [inches], outcomes: [
+            .object(["requirement": .string("a-inch"), "confirmed": .bool(true), "status": .string("unchecked")])
+        ])
+        precondition(unchecked.first?.status == .notChecked, "The hub's \"unchecked\" is not \"not met\"")
+        let none = Characteristic.rows(inspection: inspection, requirements: [inches], outcomes: [])
+        precondition(none.first?.status == .notChecked, "A confirmed requirement with no check yet is not checked")
+        let odd = requirement("d-odd", nominal: length(20, "furlong"), upper: length(1, "furlong"), lower: length(0, "furlong"),
+                              confirmedBy: "mario")
+        precondition(Characteristic.rows(inspection: inspection, requirements: [odd], outcomes: []).first?.bandPosition == nil,
+                     "A unit the app does not know draws no band")
     }
 
     /// The Products screens' cache: answers expire, a failed run never replaces a

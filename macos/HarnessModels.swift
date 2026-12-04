@@ -199,9 +199,15 @@ struct EvidenceRecord: Identifiable, Sendable, Equatable {
     }
 }
 
+/// A length exactly as the hub stored it: the stated number and its unit symbol.
 struct Tolerance: Sendable, Equatable {
     let value: Double
     let unit: String
+
+    init(value: Double, unit: String) {
+        self.value = value
+        self.unit = unit
+    }
 
     init?(_ json: JSON?) {
         guard let json, let value = json["value"]?.double else { return nil }
@@ -209,7 +215,24 @@ struct Tolerance: Sendable, Equatable {
         unit = json["unit"]?.string ?? "mm"
     }
 
-    var text: String { "\(Inspection.formatMeasurement(value)) \(unit)" }
+    /// The stated figure in full, never rounded, with its unit.
+    var text: String { "\(Format.exact(value)) \(unit)" }
+
+    /// Millimetres in one of a unit the hub writes (`units.rs`), or nil for any other.
+    static func mmPerUnit(_ unit: String) -> Double? {
+        switch unit {
+        case "um", "µm": 0.001
+        case "mm": 1
+        case "cm": 10
+        case "m": 1000
+        case "in": 25.4
+        case "ft": 304.8
+        default: nil
+        }
+    }
+
+    /// The length in millimetres, as the hub compares it, or nil for an unknown unit.
+    var mm: Double? { Self.mmPerUnit(unit).map { value * $0 } }
 }
 
 struct RequirementRecord: Identifiable, Sendable, Equatable {
@@ -246,7 +269,7 @@ struct RequirementRecord: Identifiable, Sendable, Equatable {
             let lower = Tolerance(detail["lower"])
             var text = "\(measure.capitalized) \(nominal?.text ?? "?")"
             if let upper, let lower {
-                text += "  +\(Inspection.formatMeasurement(upper.value)) / −\(Inspection.formatMeasurement(abs(lower.value))) \(upper.unit)"
+                text += "  +\(Format.exact(upper.value)) / −\(Format.exact(abs(lower.value))) \(upper.unit)"
             }
             return text
         case "material":
@@ -539,45 +562,53 @@ struct DesignOption: Identifiable, Sendable, Equatable {
 
 /// One measured characteristic, numbered to match the balloons on the drawing.
 struct Characteristic: Identifiable, Sendable {
-    enum Status: Sendable { case met, notMet, unconfirmed, reference }
+    /// `notChecked`: confirmed, but the latest requirements check gave no verdict on it as confirmed.
+    enum Status: Sendable { case met, notMet, notChecked, unconfirmed, reference }
 
     let id: String
     let balloon: String
     let title: String
     let detail: String?
     let featureID: String?
-    let nominal: Double?
-    let upper: Double?
-    let lower: Double?
+    /// The requirement's figures as stated, with their own unit.
+    let stated: (nominal: Tolerance, upper: Tolerance, lower: Tolerance)?
     let measured: Double?
     let status: Status
 
+    var nominalText: String { stated.map { $0.nominal.text } ?? "—" }
+
     var toleranceText: String {
-        guard let upper, let lower else { return "—" }
-        return "+\(Format.mm(upper)) / −\(Format.mm(abs(lower)))"
+        guard let stated else { return "—" }
+        let unit = stated.upper.unit == stated.lower.unit ? " \(stated.upper.unit)" : ""
+        let upper = unit.isEmpty ? stated.upper.text : Format.exact(stated.upper.value)
+        let lower = unit.isEmpty ? Tolerance(value: abs(stated.lower.value), unit: stated.lower.unit).text : Format.exact(abs(stated.lower.value))
+        return "+\(upper) / −\(lower)\(unit)"
     }
 
-    /// Where the measurement sits in its tolerance band, 0 at the lower limit and 1 at the upper.
+    /// Where the measurement sits in its tolerance band, 0 at the lower limit and 1 at the upper,
+    /// worked out in millimetres. Nil when there is no band or a unit is not known.
     var bandPosition: Double? {
-        guard let nominal, let upper, let lower, let measured, upper - lower > 1e-12 else { return nil }
+        guard let stated, let measured, let nominal = stated.nominal.mm, let upper = stated.upper.mm,
+              let lower = stated.lower.mm, upper - lower > 1e-12 else { return nil }
         return (measured - (nominal + lower)) / (upper - lower)
     }
 
     /// Builds the rows from the inspection, the part's requirements and the latest check outcomes.
+    /// A feature gets one row per requirement on it, or one reference row when it has none.
     static func rows(inspection: InspectionReport, requirements: [RequirementRecord], outcomes: [JSON]) -> [Characteristic] {
         var rows: [Characteristic] = []
         for (index, feature) in inspection.features.enumerated() {
             let number = "\(index + 1)"
-            let diameterRequirement = requirements.first {
+            let diameter = requirements.filter {
                 $0.feature == feature.id && $0.kind == "dimension" && ($0.detail["measure"]?.string ?? "diameter") == "diameter"
             }
-            rows.append(row(number, "\(feature.title) ⌀", feature, measured: feature.diameter, requirement: diameterRequirement, outcomes: outcomes))
+            rows += group(number, "\(feature.title) ⌀", feature, measured: feature.diameter, requirements: diameter, outcomes: outcomes)
             if let length = feature.length {
-                let depthRequirement = requirements.first {
+                let depth = requirements.filter {
                     $0.feature == feature.id && $0.kind == "dimension" && $0.detail["measure"]?.string == "length"
                 }
-                rows.append(row(number, feature.through == true ? "Bore length · through" : "Depth", feature,
-                                measured: length, requirement: depthRequirement, outcomes: outcomes, suffix: "-depth"))
+                rows += group(number, feature.through == true ? "Bore length · through" : "Depth", feature,
+                              measured: length, requirements: depth, outcomes: outcomes, suffix: "-depth")
             }
         }
         let size = inspection.size
@@ -586,37 +617,47 @@ struct Characteristic: Identifiable, Sendable {
             for axis in 0..<3 {
                 rows.append(Characteristic(
                     id: "envelope-\(axis)", balloon: "\(inspection.features.count + axis + 1)", title: names[axis],
-                    detail: "Bounding box", featureID: nil, nominal: nil, upper: nil, lower: nil, measured: size[axis],
-                    status: .reference
+                    detail: "Bounding box", featureID: nil, stated: nil, measured: size[axis], status: .reference
                 ))
             }
         }
         return rows
     }
 
-    private static func row(
+    private static func group(
         _ balloon: String, _ title: String, _ feature: InspectionReport.Feature, measured: Double,
-        requirement: RequirementRecord?, outcomes: [JSON], suffix: String = ""
-    ) -> Characteristic {
-        var status = Status.reference
-        var detail: String? = feature.id
-        if let requirement {
-            detail = "“\(requirement.sourceText)” · \(requirement.isConfirmed ? "confirmed by \(requirement.confirmedBy ?? "")" : "not confirmed")"
-            if !requirement.isConfirmed {
-                status = .unconfirmed
-            } else if let outcome = outcomes.first(where: { $0["requirement"]?.string == requirement.id })?["status"]?.string {
-                status = outcome == "met" ? .met : .notMet
-            } else {
-                status = .unconfirmed
-            }
+        requirements: [RequirementRecord], outcomes: [JSON], suffix: String = ""
+    ) -> [Characteristic] {
+        guard !requirements.isEmpty else {
+            return [Characteristic(id: feature.id + suffix, balloon: balloon, title: title, detail: feature.id,
+                                   featureID: feature.id, stated: nil, measured: measured, status: .reference)]
         }
-        return Characteristic(
-            id: feature.id + suffix, balloon: balloon, title: title, detail: detail, featureID: feature.id,
-            nominal: Tolerance(requirement?.detail["nominal"])?.value,
-            upper: Tolerance(requirement?.detail["upper"])?.value,
-            lower: Tolerance(requirement?.detail["lower"])?.value,
-            measured: measured, status: status
-        )
+        return requirements.map { requirement in
+            let detail = "“\(requirement.sourceText)” · \(requirement.isConfirmed ? "confirmed by \(requirement.confirmedBy ?? "")" : "not confirmed")"
+            var stated: (Tolerance, Tolerance, Tolerance)?
+            if let nominal = Tolerance(requirement.detail["nominal"]), let upper = Tolerance(requirement.detail["upper"]),
+               let lower = Tolerance(requirement.detail["lower"]) {
+                stated = (nominal, upper, lower)
+            }
+            return Characteristic(
+                id: "\(feature.id)\(suffix)-\(requirement.id)", balloon: balloon, title: title, detail: detail,
+                featureID: feature.id, stated: stated, measured: measured,
+                status: status(of: requirement, outcomes: outcomes)
+            )
+        }
+    }
+
+    /// The hub's verdict on a requirement, from the latest check. An outcome recorded while
+    /// the requirement was still unconfirmed says nothing about it as confirmed.
+    static func status(of requirement: RequirementRecord, outcomes: [JSON]) -> Status {
+        guard requirement.isConfirmed else { return .unconfirmed }
+        guard let outcome = outcomes.first(where: { $0["requirement"]?.string == requirement.id }),
+              outcome["confirmed"]?.bool == true else { return .notChecked }
+        switch outcome["status"]?.string {
+        case "met": return .met
+        case "not_met": return .notMet
+        default: return .notChecked
+        }
     }
 }
 
@@ -858,6 +899,16 @@ enum Format {
     static func mm(_ value: Double?) -> String {
         guard let value else { return "—" }
         return Inspection.formatMeasurement(value)
+    }
+
+    /// A number as plain text that reads back exactly: POSIX digits, no grouping, no
+    /// rounding and no exponent, such as "1016", "1.5875" or "0.00001". "—" when not finite.
+    static func exact(_ value: Double) -> String {
+        guard value.isFinite else { return "—" }
+        if value == value.rounded(), value.magnitude < 1e15 { return String(Int64(value)) }
+        let text = String(value)
+        guard text.contains("e") else { return text }
+        return Decimal(string: text).map { NSDecimalNumber(decimal: $0).stringValue } ?? text
     }
 
     /// The largest magnitude a Double holds with every whole number exact.
