@@ -255,6 +255,18 @@ struct HarnessSmokeTest {
                      == Date(timeIntervalSince1970: 2), "The status is asked again when the next valid quote runs out")
         precondition(QuoteRecord.nextExpiry(quotes, statuses: ["a": QuoteRecord.unknownStatus]) == nil,
                      "A quote whose status is unknown is not treated as valid")
+
+        func record(_ check: String, _ passed: Bool, _ findings: [String]) -> JSON {
+            .object(["revision": .string("r"), "check": .string(check), "passed": .bool(passed), "findings": .array(findings.map(JSON.string))])
+        }
+        let superseded = WorkspaceState(json: .object([
+            "evidence": .object(["e1": record("dfm.check", false, ["No machine"]), "e2": record("geometry.inspect", true, []),
+                                 "e3": record("dfm.check", true, [])]),
+            "evidence_order": .array([.string("e1"), .string("e2"), .string("e3")])
+        ]))
+        precondition(superseded.latestEvidence(for: "r").map(\.id) == ["e3", "e2"]
+                     && superseded.latestEvidence(for: "r").allSatisfy(\.passed),
+                     "Alerts come from the latest run of each check, not from superseded ones")
     }
 
     /// The machine and price book editors: an edit round trip changes nothing, and what the hub would refuse is refused here.

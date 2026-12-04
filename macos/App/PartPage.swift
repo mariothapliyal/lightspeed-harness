@@ -470,14 +470,16 @@ private struct PartRail: View {
     }
 
     private var subline: String {
-        let checks = store.state.evidence(for: revision.id)
+        let checks = store.state.latestEvidence(for: revision.id)
         let passed = checks.filter(\.passed).count
-        return checks.isEmpty ? "Run the steps on the left to build its evidence." : "\(passed) of \(checks.count) recorded checks passed on this revision."
+        return checks.isEmpty ? "Run the steps on the left to build its evidence." : "\(passed) of \(checks.count) checks pass on this revision, by their latest run."
     }
 
+    /// What needs attention: open questions, unconfirmed requirements and the findings of
+    /// the latest run of each check. A superseded run's findings are not repeated.
     private var findings: [(String, Tone, String)] {
         var result: [(String, Tone, String)] = []
-        for evidence in store.state.evidence(for: revision.id) {
+        for evidence in store.state.latestEvidence(for: revision.id) {
             let tone: Tone = evidence.passed ? .neutral : .warning
             for finding in evidence.findings {
                 result.append((finding, tone, evidence.checkTitle))

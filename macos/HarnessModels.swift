@@ -406,6 +406,12 @@ struct WorkspaceState: Sendable, Equatable {
         evidenceOrder.reversed().compactMap { evidence[$0] }.filter { $0.revision == revision }
     }
 
+    /// The newest record of each check kind for a revision, newest first. Older runs are superseded.
+    func latestEvidence(for revision: String) -> [EvidenceRecord] {
+        var seen = Set<String>()
+        return evidence(for: revision).filter { seen.insert($0.check).inserted }
+    }
+
     func requirements(for part: String) -> [RequirementRecord] { requirements.filter { $0.part == part } }
     func questions(for part: String) -> [QuestionRecord] { questions.filter { $0.part == part } }
 
