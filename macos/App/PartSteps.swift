@@ -875,7 +875,8 @@ struct QuoteStatusPill: View {
         case "valid": StatusPill(text: "VALID", tone: .positive)
         case "expired": StatusPill(text: "EXPIRED", tone: .warning)
         case "void": StatusPill(text: "VOID", tone: .critical)
-        default: StatusPill(text: "CHECKING", tone: .neutral)
+        case nil: StatusPill(text: "CHECKING", tone: .neutral)
+        default: StatusPill(text: "UNKNOWN", tone: .neutral)
         }
     }
 }

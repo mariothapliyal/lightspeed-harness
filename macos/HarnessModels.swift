@@ -321,6 +321,16 @@ struct QuoteRecord: Identifiable, Sendable, Equatable {
     }
 }
 
+extension QuoteRecord {
+    /// What the app records when the hub could not be asked about a quote. It never reads as valid.
+    static let unknownStatus = "unknown"
+
+    /// When the next quote the hub last called valid runs out, so its status is asked again then.
+    static func nextExpiry(_ quotes: [QuoteRecord], statuses: [String: String]) -> Date? {
+        quotes.filter { statuses[$0.id] == "valid" }.compactMap(\.expiresAt).min()
+    }
+}
+
 struct WorkspaceState: Sendable, Equatable {
     let seq: Int
     let parts: [PartRecord]

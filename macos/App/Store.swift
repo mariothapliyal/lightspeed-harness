@@ -95,6 +95,10 @@ final class WorkspaceStore: ObservableObject {
     var hubCache = HubCache()
 
     private var refreshOrder = ReadOrder()
+    /// Quote status reads in the order they were asked; only the newest lands.
+    private var statusOrder = 0
+    /// Asks for quote statuses again when the next valid quote runs out.
+    private var expiryCheck: Task<Void, Never>?
     /// The workspace the state on screen was read from.
     private var stateWorkspace: String?
     private var shopWorkspace: String?
@@ -156,6 +160,7 @@ final class WorkspaceStore: ObservableObject {
         drawingCache.removeAll()
         options.removeAll()
         quoteStatus.removeAll()
+        expiryCheck?.cancel()
         verifyResult = nil
         selectedRevision.removeAll()
         objectWillChange.send()
@@ -333,6 +338,7 @@ final class WorkspaceStore: ObservableObject {
     func perform<T: Sendable>(
         _ key: String, _ message: String, success: String? = nil,
         as identity: HarnessClient? = nil,
+        changesState: Bool = true,
         _ work: @escaping @Sendable (HarnessClient) throws -> T
     ) async -> T? {
         guard let runner = identity ?? client else {
@@ -347,11 +353,15 @@ final class WorkspaceStore: ObservableObject {
             let value = try await Task.detached { try work(runner) }.value
             if let success { banner = Banner(kind: .success, title: success) }
             await refresh()
+            // Any change can void or replace a quote: the hub is asked again.
+            if changesState { await refreshQuoteStatuses() }
             return value
         } catch {
             let hint = (error as? HarnessError)?.recoveryHint
             banner = Banner(kind: .failure, title: error.localizedDescription, detail: hint)
             await refresh()
+            // A command can fail after part of it was recorded, such as an import whose inspection failed.
+            if changesState { await refreshQuoteStatuses() }
             return nil
         }
     }
@@ -516,18 +526,36 @@ final class WorkspaceStore: ObservableObject {
         }
     }
 
-    /// Asks the hub whether each quote is valid, expired or void.
+    /// Asks the hub whether each quote is valid, expired or void. A quote it could not
+    /// be asked about is "unknown", never left showing an older answer.
     func refreshQuoteStatuses() async {
-        guard let client, !state.quotes.isEmpty else { return }
+        guard let client else { return }
+        statusOrder += 1
+        let ticket = statusOrder
+        let workspace = workspaceKey
         let ids = state.quotes.map(\.id)
         let statuses = await Task.detached { () -> [String: String] in
             var result: [String: String] = [:]
             for id in ids {
-                if let status = try? client.getQuote(id).metadata["status"]?.string { result[id] = status }
+                result[id] = (try? client.getQuote(id).metadata["status"]?.string) ?? QuoteRecord.unknownStatus
             }
             return result
         }.value
-        quoteStatus.merge(statuses) { _, new in new }
+        guard ticket == statusOrder, workspace == workspaceKey else { return }
+        quoteStatus = statuses
+        scheduleExpiryCheck()
+    }
+
+    private func scheduleExpiryCheck() {
+        expiryCheck?.cancel()
+        guard let next = QuoteRecord.nextExpiry(state.quotes, statuses: quoteStatus) else { return }
+        // A second past the end, as the hub counts a quote expired from its expiry instant; at most a day ahead.
+        let seconds = min(max(next.timeIntervalSinceNow, 0) + 1, 86_400)
+        expiryCheck = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            await self?.refreshQuoteStatuses()
+        }
     }
 
     // MARK: Shop
@@ -574,7 +602,7 @@ final class WorkspaceStore: ObservableObject {
     }
 
     func verify() async {
-        let result: VerifyResult? = await perform("verify", "Verifying the log and stored files…") { client in
+        let result: VerifyResult? = await perform("verify", "Verifying the log and stored files…", changesState: false) { client in
             try client.verify()
         }
         if let result {

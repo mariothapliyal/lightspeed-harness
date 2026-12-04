@@ -245,6 +245,15 @@ struct HarnessSmokeTest {
         precondition(DimensionDraft(nominal: prefilled, unit: "in").arguments != nil && Double(prefilled) == 20 / 25.4,
                      "A prefilled size is in the chosen unit and can be sent as it is: \(prefilled)")
         precondition(DimensionDraft(unit: "mm").prefill(mm: 1234.5) == "1234.5", "A prefilled size is never grouped")
+
+        func quote(_ id: String, expires: Double) -> QuoteRecord {
+            QuoteRecord(id: id, json: .object(["revision": .string("r"), "expires_at_ms": .number(expires)]))
+        }
+        let quotes = [quote("a", expires: 5_000), quote("b", expires: 2_000), quote("c", expires: 1_000)]
+        precondition(QuoteRecord.nextExpiry(quotes, statuses: ["a": "valid", "b": "valid", "c": "expired"])
+                     == Date(timeIntervalSince1970: 2), "The status is asked again when the next valid quote runs out")
+        precondition(QuoteRecord.nextExpiry(quotes, statuses: ["a": QuoteRecord.unknownStatus]) == nil,
+                     "A quote whose status is unknown is not treated as valid")
     }
 
     /// The Products screens' cache: answers expire, a failed run never replaces a
