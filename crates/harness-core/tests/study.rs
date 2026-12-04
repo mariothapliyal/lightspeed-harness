@@ -1021,3 +1021,56 @@ fn a_study_whose_fixed_requirement_was_withdrawn_says_so_when_a_candidate_is_add
         "study withdrawn has a fixed requirement",
     );
 }
+
+#[test]
+fn a_forged_conclusion_is_refused_on_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START));
+    let hub = open(dir.path(), &clock);
+    fixture(&hub);
+    let first = revise(&hub, None, design(1).lines);
+    let second = revise(&hub, Some(first.clone()), design(0).lines);
+    ok(open_study(&hub, "honest", content(&[], 10)));
+    ok(add(&hub, "honest", &first, Spend::default()));
+    ok(add(&hub, "honest", &second, Spend::default()));
+    let packet = ok(hub.execute(
+        &actor("agent-1"),
+        Command::AddArtifact {
+            bytes: b"# a packet".to_vec(),
+            media_type: "text/markdown".into(),
+            name: None,
+        },
+    ))
+    .artifacts[0]
+        .clone();
+    let tenant = actor("mario").tenant;
+    let log = FsEventLog::new(dir.path());
+    let mut events = log.read(&tenant).unwrap();
+    // The second candidate is ranked first, which its recorded figures do not give.
+    events.append(
+        &mut log
+            .append_all(
+                &tenant,
+                &ActorId::parse("agent-1").unwrap(),
+                START,
+                None,
+                vec![EventKind::Product {
+                    record: ProductEvent::Study {
+                        record: StudyEvent::Concluded {
+                            study: id("honest"),
+                            ranking: vec![second.clone(), first.clone()],
+                            finalists: vec![second],
+                            unranked: Vec::new(),
+                            packet,
+                        },
+                    },
+                }],
+            )
+            .unwrap(),
+    );
+    let error = TenantState::replay(&events).unwrap_err().to_string();
+    assert!(
+        error.contains("not what the recorded evaluations give"),
+        "{error}"
+    );
+}

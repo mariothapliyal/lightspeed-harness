@@ -1730,3 +1730,26 @@ fn impact_names_what_depends_on_the_old_revision() {
     assert!(m["assembly_check_of_old_revision"]["facts"].is_string());
     assert_eq!(m["structural_records_of_old_revision"], json!([]));
 }
+
+#[test]
+fn an_acceptance_counts_only_for_its_exact_revision() {
+    let w = world();
+    let hub = &w.hub;
+    let f = fixture(hub);
+    let (first, cost) = ready_for_pilot(hub, &f);
+    let second = digest(
+        &ok(revise(
+            hub,
+            Some(&first),
+            lines(&f.plate, 6),
+            Some(ChangeRequest {
+                reason: "Two more screws.".into(),
+                closes: Vec::new(),
+            }),
+        )),
+        "product_revision",
+    );
+    let not_measured = format!("requirement:{cost}:not_measured");
+    assert!(keys(&check(hub, &second, Level::Pilot), "missing").contains(&not_measured));
+    assert!(keys(&check(hub, &first, Level::Pilot), "met").contains(&not_measured));
+}
