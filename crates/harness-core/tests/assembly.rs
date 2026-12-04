@@ -1275,3 +1275,31 @@ fn a_mass_too_large_to_hold_is_not_known_and_planning_does_not_panic() {
     assert!(finding.contains("too large"), "{finding}");
     assert_eq!(checked.metadata["mass_g"], Value::Null);
 }
+
+#[test]
+fn imported_geometry_is_exact_whatever_media_type_its_bytes_were_first_stored_under() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path(), Some(StandIn { broken: false }));
+    create_stack(&hub);
+    let shape: Value = serde_json::from_slice(&cover()).unwrap();
+    // The same bytes were stored earlier as something else.
+    ok(hub.execute(
+        &mario(),
+        Command::AddArtifact {
+            bytes: serde_json::to_vec(&shape).unwrap(),
+            media_type: "application/octet-stream".into(),
+            name: None,
+        },
+    ));
+    let imported = ok(import_stack(
+        &hub,
+        json!([{ "name": "Cover", "shape": shape, "at": [[0, 0, 0]] }]),
+    ));
+    let checked = ok(assembly(
+        &hub,
+        AssemblyCommand::Check {
+            revision: digest(&imported, "product_revision"),
+        },
+    ));
+    assert!(passed(&checked, "completeness"), "{checked:#?}");
+}

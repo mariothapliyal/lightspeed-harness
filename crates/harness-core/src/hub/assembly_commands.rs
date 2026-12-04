@@ -186,15 +186,27 @@ impl Hub {
         for (index, line) in lines.iter().enumerate() {
             match &line.item {
                 Item::PartRevision(part_revision) => {
-                    let geometry = state
-                        .revisions
-                        .get(part_revision)
+                    // Exact when the hub made the revision from STEP (a design
+                    // submission or an import), whatever media type the bytes
+                    // were first stored under; otherwise when its geometry is
+                    // stored as STEP.
+                    let revision = state.revisions.get(part_revision);
+                    let made_by_hub = revision
+                        .is_some_and(|revision| revision.artifacts.contains_key("assembly_source"))
+                        || state.products.designs.submissions.values().any(|record| {
+                            record
+                                .content
+                                .outputs
+                                .values()
+                                .any(|output| &output.revision == part_revision)
+                        });
+                    let geometry = revision
                         .and_then(|revision| revision.artifacts.get("geometry"))
                         .filter(|digest| {
-                            state
-                                .artifacts
-                                .get(*digest)
-                                .is_some_and(|info| info.media_type.to_lowercase().contains("step"))
+                            made_by_hub
+                                || state.artifacts.get(*digest).is_some_and(|info| {
+                                    info.media_type.to_lowercase().contains("step")
+                                })
                         });
                     let Some(geometry) = geometry else {
                         not_exact.push(line.designator.to_string());
