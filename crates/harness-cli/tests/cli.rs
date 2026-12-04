@@ -1086,3 +1086,21 @@ fn a_study_with_a_spend_budget_refuses_a_candidate_whose_spend_is_left_out_from_
         "0",
     ]);
 }
+
+/// `--confirm` and `--answer` are one choice: given together they are refused
+/// before anything reaches the hub, never read as the answer alone.
+#[test]
+fn an_assumption_is_not_both_confirmed_and_answered_differently() {
+    let lsh = Lsh::new();
+    let assumption = "a".repeat(64);
+    for args in [
+        ["--confirm", "--answer", "no"],
+        ["--answer", "no", "--confirm"],
+    ] {
+        let mut command = vec!["assume", "answer", assumption.as_str()];
+        command.extend(args);
+        let (code, value) = lsh.run(&command);
+        assert_eq!(code, 2, "{args:?}: {value:#}");
+        assert_eq!(value, Value::Null, "{args:?}");
+    }
+}
