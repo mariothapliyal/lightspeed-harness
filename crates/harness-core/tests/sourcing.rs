@@ -836,6 +836,24 @@ fn an_offer_with_no_rate_or_a_pack_in_another_unit_is_left_out_with_its_reason()
 }
 
 #[test]
+fn an_offer_in_a_currency_that_cannot_have_a_rate_yet_says_so() {
+    let w = world();
+    let (_, revision) = stand(&w.hub);
+    let mut yen = screw_offer("yen-co", 900, 16, "<html>JPY</html>");
+    yen["spec"]["price"]["currency"] = json!("JPY");
+    offer_id(sourcing(&w.hub, "agent-1", yen));
+    let result = cost(&w.hub, &revision, &[1]);
+    let screws = line(&result.metadata["builds"][0], SCREW);
+    assert_eq!(screws["basis"], "none");
+    let missing = screws["missing"].as_str().unwrap();
+    assert!(
+        missing.contains("no exchange rate can be declared for JPY yet")
+            && missing.contains("100 minor units"),
+        "{missing}"
+    );
+}
+
+#[test]
 fn a_current_offer_beats_a_cheaper_stale_one() {
     let w = world();
     let (_, revision) = stand(&w.hub);

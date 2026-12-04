@@ -1004,6 +1004,13 @@ impl SourcingState {
                 MICRO
             } else if let Some(rate) = fx {
                 u128::from(rate.nzd_per_unit.micro())
+            } else if !two_decimal(&price.currency) {
+                reasons.insert(format!(
+                    "no exchange rate can be declared for {} yet: the cost roll-up converts prices as hundredths, so only currencies with 100 minor units to the unit may have one ({})",
+                    price.currency,
+                    TWO_DECIMAL_CURRENCIES.join(", ")
+                ));
+                continue;
             } else {
                 reasons.insert(format!(
                     "no exchange rate is declared for {}",
