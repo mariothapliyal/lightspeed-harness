@@ -540,10 +540,9 @@ impl StudyState {
             );
         }
         for gate in &evaluation.gates {
-            let latest = products.verification.results.iter().rev().find(|result| {
-                result.content.requirement == gate.requirement
-                    && &result.content.product_revision == revision
-            });
+            let latest = products
+                .verification
+                .latest_result(&gate.requirement, revision);
             let recorded = latest.is_some_and(|result| {
                 result.content.by_hub
                     && result.content.outcome == gate.outcome

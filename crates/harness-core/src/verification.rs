@@ -480,6 +480,18 @@ impl VerificationState {
             && self.structural.is_empty()
     }
 
+    /// The latest result for a requirement on one exact product revision.
+    pub(crate) fn latest_result(
+        &self,
+        requirement: &Digest,
+        revision: &Digest,
+    ) -> Option<&ResultRecord> {
+        self.results.iter().rev().find(|result| {
+            &result.content.requirement == requirement
+                && &result.content.product_revision == revision
+        })
+    }
+
     /// The latest structural record for a product revision and a feature.
     pub(crate) fn latest_structural(
         &self,

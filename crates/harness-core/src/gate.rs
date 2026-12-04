@@ -431,10 +431,7 @@ impl ProductState {
         env: Option<&Env<'_>>,
     ) -> Result<(Condition, bool, Option<Digest>, Vec<Digest>)> {
         let statement = &record.content.statement;
-        let latest = self.verification.results.iter().rev().find(|result| {
-            &result.content.requirement == requirement
-                && &result.content.product_revision == revision
-        });
+        let latest = self.verification.latest_result(requirement, revision);
         let not_measured = |why: String| {
             Condition {
             key: not_measured_key(requirement),
@@ -1148,13 +1145,7 @@ impl ProductState {
         for requirement in self.verification.requirements.keys() {
             let failed = self
                 .verification
-                .results
-                .iter()
-                .rev()
-                .find(|result| {
-                    &result.content.requirement == requirement
-                        && &result.content.product_revision == revision
-                })
+                .latest_result(requirement, revision)
                 .is_some_and(|result| result.content.outcome == Outcome::Failed);
             if failed {
                 keys.insert(requirement.to_string());
@@ -1785,10 +1776,7 @@ impl ProductState {
         let mut requirements = Vec::new();
         let mut counts: BTreeMap<&str, u32> = BTreeMap::new();
         for (requirement, record) in self.confirmed_requirements(&old.product) {
-            let latest = self.verification.results.iter().rev().find(|result| {
-                &result.content.requirement == requirement
-                    && &result.content.product_revision == from
-            });
+            let latest = self.verification.latest_result(requirement, from);
             let (class, causes, reason): (&str, Vec<String>, String) = match latest {
                 None => (
                     "no_result",
