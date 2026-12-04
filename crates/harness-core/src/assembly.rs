@@ -588,7 +588,7 @@ pub fn length_mm(attributes: &BTreeMap<String, AttrValue>, key: &str) -> Option<
         "m" => 1000.0,
         _ => return None,
     };
-    Some(value.micro() as f64 / 1_000_000.0 * scale)
+    Some(value.as_f64() * scale)
 }
 
 /// A catalogue item's `mass` attribute in milligrams.

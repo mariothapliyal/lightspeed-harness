@@ -84,6 +84,11 @@ impl Decimal {
     pub fn whole(self) -> Option<u64> {
         self.0.is_multiple_of(MICRO).then_some(self.0 / MICRO)
     }
+
+    /// The value as a float, for comparing with measured figures only.
+    pub fn as_f64(self) -> f64 {
+        self.0 as f64 / MICRO as f64
+    }
 }
 
 /// Writes millionths as a decimal with no trailing zeros.

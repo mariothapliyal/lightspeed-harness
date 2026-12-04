@@ -28,15 +28,11 @@ fn decimal(value: f64) -> Option<Decimal> {
         .flatten()
 }
 
-fn as_f64(value: Decimal) -> f64 {
-    value.micro() as f64 / 1_000_000.0
-}
-
 /// Where a prediction and a measurement disagree beyond the tolerances.
 fn compare(name: &str, prediction: &Prediction, measured: &Measured) -> Vec<String> {
     let mut findings = Vec::new();
     if let Some(predicted) = prediction.volume_mm3 {
-        let (a, b) = (as_f64(predicted), as_f64(measured.volume_mm3));
+        let (a, b) = (predicted.as_f64(), measured.volume_mm3.as_f64());
         if (a - b).abs() > a.abs().max(b.abs()) * PREDICTION_RELATIVE {
             findings.push(format!(
                 "Output {name}: predicted volume {predicted} mm3, measured {}.",
@@ -49,7 +45,7 @@ fn compare(name: &str, prediction: &Prediction, measured: &Measured) -> Vec<Stri
             .iter()
             .zip(predicted.iter().zip(&measured.bbox_mm))
         {
-            if (as_f64(*want) - as_f64(*got)).abs() > PREDICTION_ABSOLUTE_MM {
+            if (want.as_f64() - got.as_f64()).abs() > PREDICTION_ABSOLUTE_MM {
                 findings.push(format!(
                     "Output {name}: predicted {axis} size {want} mm, measured {got}."
                 ));

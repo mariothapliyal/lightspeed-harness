@@ -637,7 +637,7 @@ impl Hub {
                 ),
             );
         }
-        let engagement = fastener.min_engagement_mm.micro() as f64 / 1_000_000.0;
+        let engagement = fastener.min_engagement_mm.as_f64();
         match fastener_problem(pairs, thread, length, engagement) {
             Err(reason) => result(name, Outcome::Uncertain, reason),
             Ok(Some(problem)) => result(name, Outcome::Failed, format!("{problem}.")),
