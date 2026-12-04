@@ -26,7 +26,7 @@ use crate::ids::{ActorId, Digest, PartId, TenantId};
 use crate::intake::{self, Proposal};
 use crate::ledger::{LedgerCommand, LedgerEvent, RunMeasureEvents};
 use crate::lots::UnitCommand;
-use crate::product::ProductCommand;
+use crate::product::{ProductCommand, ProductEvent};
 use crate::requirement::{Measure, QuestionContent, RequirementContent, RequirementKind, Source};
 use crate::research::ResearchCommand;
 use crate::result::ToolResult;
@@ -391,6 +391,16 @@ impl Plan {
         self
     }
 
+    /// Adds each product record as an event, in order.
+    fn product_events(mut self, records: Vec<ProductEvent>) -> Self {
+        self.kinds.extend(
+            records
+                .into_iter()
+                .map(|record| EventKind::Product { record }),
+        );
+        self
+    }
+
     /// Adds an artifact unless the tenant already has it, and returns its digest.
     fn add_artifact(
         &mut self,
@@ -672,6 +682,19 @@ impl Hub {
             "The shop declarations changed again while this command was being planned.",
             "Retry the command against the current shop declarations.",
         ))
+    }
+
+    /// The bytes of a report the tenant has stored, read by the hub itself.
+    fn stored_report(
+        &self,
+        context: &Context,
+        state: &TenantState,
+        report: &Digest,
+    ) -> Result<Vec<u8>> {
+        if !state.artifacts.contains_key(report) {
+            return Err(Error::not_found("artifact", report));
+        }
+        self.artifacts.get(&context.tenant, report)
     }
 
     /// What a product command may know besides the tenant's records: the
@@ -1028,16 +1051,9 @@ impl Hub {
                     }
                     ProductCommand::Autonomy(AutonomyCommand::RecordSuiteRun { report }) => {
                         // The hub reads the stored report itself; the caller states nothing.
-                        if !state.artifacts.contains_key(&report) {
-                            return Err(Error::not_found("artifact", &report));
-                        }
-                        let bytes = self.artifacts.get(&context.tenant, &report)?;
+                        let bytes = self.stored_report(context, state, &report)?;
                         let (records, result) = state.products.plan_suite_run(report, &bytes)?;
-                        let mut plan = Plan::new(result);
-                        for record in records {
-                            plan = plan.event(EventKind::Product { record });
-                        }
-                        return Ok(plan);
+                        return Ok(Plan::new(result).product_events(records));
                     }
                     ProductCommand::Assembly(assembly) => {
                         return self.plan_assembly(context, state, shop, assembly);
@@ -1047,19 +1063,12 @@ impl Hub {
                         report,
                     }) => {
                         // The hub reads the stored report itself; the caller states nothing.
-                        if !state.artifacts.contains_key(&report) {
-                            return Err(Error::not_found("artifact", &report));
-                        }
-                        let bytes = self.artifacts.get(&context.tenant, &report)?;
+                        let bytes = self.stored_report(context, state, &report)?;
                         let (records, result) =
                             state
                                 .products
                                 .plan_structural(product_revision, report, &bytes)?;
-                        let mut plan = Plan::new(result);
-                        for record in records {
-                            plan = plan.event(EventKind::Product { record });
-                        }
-                        return Ok(plan);
+                        return Ok(Plan::new(result).product_events(records));
                     }
                     other => other,
                 };
@@ -1072,10 +1081,7 @@ impl Hub {
                         if let Some(bytes) = packet {
                             plan.add_artifact(state, bytes, "text/markdown", "review-packet.md");
                         }
-                        for record in records {
-                            plan = plan.event(EventKind::Product { record });
-                        }
-                        return Ok(plan);
+                        return Ok(plan.product_events(records));
                     }
                     other => other,
                 };
@@ -1087,10 +1093,7 @@ impl Hub {
                 if let Some((bytes, media_type)) = capture {
                     plan.add_artifact(state, bytes, &media_type, "listing-capture");
                 }
-                for record in record {
-                    plan = plan.event(EventKind::Product { record });
-                }
-                plan
+                plan.product_events(record)
             }
             Command::DeclareMachineProfile { content } => {
                 self.plan_declare_profile(context, state, content)?

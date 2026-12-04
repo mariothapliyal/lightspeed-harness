@@ -829,9 +829,6 @@ impl Hub {
             &env,
         )?;
         plan.result = result;
-        for record in records {
-            plan = plan.event(EventKind::Product { record });
-        }
-        Ok(plan)
+        Ok(plan.product_events(records))
     }
 }
