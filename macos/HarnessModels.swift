@@ -777,6 +777,13 @@ struct DimensionDraft: Sendable, Equatable {
         return found
     }
 
+    /// Fills the nominal from the chosen feature's size until the person has typed one. With no size
+    /// to offer (whole part, or a feature without that measure) a prefilled value is cleared, not kept.
+    mutating func prefillNominal(mm: Double?, edited: Bool) {
+        guard !edited else { return }
+        nominal = mm.map(prefill(mm:)) ?? ""
+    }
+
     /// A measured size in millimetres written in this draft's unit, in full, for a field.
     func prefill(mm: Double) -> String {
         guard let per = Tolerance.mmPerUnit(unit), per > 0 else { return "" }

@@ -352,9 +352,8 @@ private struct DimensionForm: View {
     /// Fills the nominal from the chosen feature, in the chosen unit, until the person types one.
     private func prefill() {
         defer { keep() }
-        guard !nominalEdited, let feature = inspection?.features.first(where: { $0.id == feature }),
-              let size = measure == "diameter" ? feature.diameter : feature.length else { return }
-        draft.nominal = draft.prefill(mm: size)
+        let chosen = inspection?.features.first(where: { $0.id == feature })
+        draft.prefillNominal(mm: measure == "diameter" ? chosen?.diameter : chosen?.length, edited: nominalEdited)
     }
 
     private func submit() {

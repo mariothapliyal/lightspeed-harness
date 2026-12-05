@@ -304,6 +304,14 @@ struct HarnessSmokeTest {
         let prefilled = DimensionDraft(unit: "in").prefill(mm: 20)
         precondition(DimensionDraft(nominal: prefilled, unit: "in").arguments != nil && Double(prefilled) == 20 / 25.4,
                      "A prefilled size is in the chosen unit and can be sent as it is: \(prefilled)")
+        var stale = DimensionDraft(nominal: "20", unit: "mm")
+        stale.prefillNominal(mm: nil, edited: false)
+        var typed = DimensionDraft(nominal: "18", unit: "mm")
+        typed.prefillNominal(mm: nil, edited: true)
+        var filled = DimensionDraft(unit: "mm")
+        filled.prefillNominal(mm: 12.5, edited: false)
+        precondition(stale.nominal == "" && typed.nominal == "18" && filled.nominal == "12.5",
+                     "A prefilled nominal is cleared when the new choice has no size, and a typed one is kept")
         precondition(DimensionDraft(unit: "mm").prefill(mm: 1234.5) == "1234.5", "A prefilled size is never grouped")
 
         func quote(_ id: String, expires: Double) -> QuoteRecord {
