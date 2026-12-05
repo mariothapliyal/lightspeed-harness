@@ -39,6 +39,14 @@ pub(crate) fn nonblank(what: &'static str, value: &str) -> Result<()> {
     check_text(what, value, MAX_FIELD_LEN)
 }
 
+/// The longest statement, reason or finding a record may hold, in bytes.
+pub(crate) const MAX_STATEMENT_LEN: usize = MAX_FIELD_LEN * 4;
+
+/// A statement, reason or finding: not blank, at most `MAX_STATEMENT_LEN`.
+pub(crate) fn statement(what: &'static str, value: &str) -> Result<()> {
+    check_text(what, value, MAX_STATEMENT_LEN)
+}
+
 fn check_field_len(what: &'static str, value: &str) -> Result<()> {
     if value.len() > MAX_FIELD_LEN {
         return Err(Error::invalid(

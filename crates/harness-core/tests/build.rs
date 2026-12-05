@@ -101,29 +101,19 @@ fn fixture(hub: &Hub) -> Fixture {
             .unwrap(),
     )
     .unwrap();
-    ok(sourcing(
-        hub,
-        &me,
-        SourcingCommand::DeclarePolicy {
-            content: serde_json::from_value(json!({ "offer_validity_days": 30, "gst_basis_points": 1500, "approvers": ["mario", "priya"] })).unwrap(),
-        },
-    ));
+    ok(declare_policy(hub, "mario", &["mario", "priya"]));
     let mut offers = Vec::new();
     for (item, name, length) in [
         ("m5x16", "M5 x 16 screw", 16),
         ("m5x20", "M5 x 20 screw", 20),
     ] {
-        ok(sourcing(
+        catalogue(
             hub,
-            &me,
-            SourcingCommand::AddCatalogueItem {
-                item: CatalogueId::parse(item).unwrap(),
-                content: serde_json::from_value(json!({
-                    "name": name, "class": "screw", "attributes": { "length": { "value": length, "unit": "mm" } }
-                }))
-                .unwrap(),
-            },
-        ));
+            item,
+            json!({
+                "name": name, "class": "screw", "attributes": { "length": { "value": length, "unit": "mm" } }
+            }),
+        );
         let recorded = ok(sourcing(
             hub,
             &actor("agent-1"),

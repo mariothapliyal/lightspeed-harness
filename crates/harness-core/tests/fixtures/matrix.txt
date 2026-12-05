@@ -1,0 +1,1391 @@
+== matrix proposal only
+{
+  "ok": true,
+  "summary": "Product stand revision c8109e972c532ebc5168bada25c0207d5fb2d0f2a4fbd165ab02010a3c541106: 0 confirmed requirement(s), not all verified.",
+  "artifacts": [],
+  "findings": [
+    "1 requirement(s) are proposals and count for nothing until confirmed."
+  ],
+  "next_actions": [],
+  "recovery_hint": null,
+  "metadata": {
+    "all_verified": false,
+    "counts": {},
+    "open_assumptions": [],
+    "product": "stand",
+    "product_revision": "c8109e972c532ebc5168bada25c0207d5fb2d0f2a4fbd165ab02010a3c541106",
+    "proposals": [
+      {
+        "requirement": "6099ca1429f1bb8bed708539ba034308736524b6e21ba1f48957c7ea59da7a55",
+        "statement": "One stand costs at most $12.00 ex GST to buy."
+      }
+    ],
+    "rejected_assumptions": [],
+    "requirements": []
+  }
+}
+== matrix nothing verified
+{
+  "ok": true,
+  "summary": "Product stand revision c8109e972c532ebc5168bada25c0207d5fb2d0f2a4fbd165ab02010a3c541106: 5 confirmed requirement(s), not all verified.",
+  "artifacts": [],
+  "findings": [
+    "1 assumption(s) are open. No gate passes with an open assumption.",
+    "1 requirement(s) are proposals and count for nothing until confirmed."
+  ],
+  "next_actions": [],
+  "recovery_hint": null,
+  "metadata": {
+    "all_verified": false,
+    "counts": {
+      "no_method": 1,
+      "not_verified": 4
+    },
+    "open_assumptions": [
+      {
+        "assumed": "Timber studs.",
+        "assumption": "5028b468ff22309a309688cf4cdcc186c08b1d7c44286414e125974269e6294f",
+        "question": "What is the wall made of?"
+      }
+    ],
+    "product": "stand",
+    "product_revision": "c8109e972c532ebc5168bada25c0207d5fb2d0f2a4fbd165ab02010a3c541106",
+    "proposals": [
+      {
+        "requirement": "500d1761be00f475e8c1a1006196b5ab7a7ab1d160a63874f78729e6f5f69579",
+        "statement": "Weighs under 1 kg."
+      }
+    ],
+    "rejected_assumptions": [],
+    "requirements": [
+      {
+        "check": null,
+        "method": null,
+        "reason": "the requirement names no verification method",
+        "requirement": "41f3889f04820aca9f733cc5e363541c917c99ce7bc6912a621272f0e9d02fbd",
+        "result": null,
+        "source": "Mario",
+        "state": "no_method",
+        "statement": "Looks tidy."
+      },
+      {
+        "check": {
+          "build_quantity": 1,
+          "cents_ex_gst": 1200,
+          "check": "cost_at_most"
+        },
+        "method": "analysis",
+        "reason": "no result is recorded",
+        "requirement": "6099ca1429f1bb8bed708539ba034308736524b6e21ba1f48957c7ea59da7a55",
+        "result": null,
+        "source": "Brief, section 2",
+        "state": "not_verified",
+        "statement": "One stand costs at most $12.00 ex GST to buy."
+      },
+      {
+        "check": null,
+        "method": "demonstration",
+        "reason": "no result is recorded",
+        "requirement": "9cd20ffe38328a5e3986aa19adab77144515f07af82e019ed906da034e84a989",
+        "result": null,
+        "source": "Mario",
+        "state": "not_verified",
+        "statement": "Fits the bench."
+      },
+      {
+        "check": null,
+        "method": "test",
+        "reason": "no result is recorded",
+        "requirement": "b08eafcb3bba7d60546bff851962d5c78501f73cb055f1cf72341654a9cc3873",
+        "result": null,
+        "source": "Brief, section 3",
+        "state": "not_verified",
+        "statement": "Holds 200 N without slipping."
+      },
+      {
+        "check": {
+          "build_quantity": 1,
+          "check": "lead_time_at_most",
+          "days": 5
+        },
+        "method": "analysis",
+        "reason": "no result is recorded",
+        "requirement": "e296c1f5b898d61acee991b41858b6295d34e37042bf9ba0c69b049ac68eba18",
+        "result": null,
+        "source": "Brief, section 4",
+        "state": "not_verified",
+        "statement": "Arrives within 5 days."
+      }
+    ]
+  }
+}
+== matrix verified
+{
+  "ok": true,
+  "summary": "Product stand revision c8109e972c532ebc5168bada25c0207d5fb2d0f2a4fbd165ab02010a3c541106: 5 confirmed requirement(s), not all verified.",
+  "artifacts": [],
+  "findings": [
+    "1 assumption(s) are open. No gate passes with an open assumption.",
+    "1 requirement(s) are proposals and count for nothing until confirmed."
+  ],
+  "next_actions": [],
+  "recovery_hint": null,
+  "metadata": {
+    "all_verified": false,
+    "counts": {
+      "no_method": 1,
+      "verified_by_analysis": 2,
+      "verified_by_demonstration": 1,
+      "verified_by_measurement": 1
+    },
+    "open_assumptions": [
+      {
+        "assumed": "Timber studs.",
+        "assumption": "5028b468ff22309a309688cf4cdcc186c08b1d7c44286414e125974269e6294f",
+        "question": "What is the wall made of?"
+      }
+    ],
+    "product": "stand",
+    "product_revision": "c8109e972c532ebc5168bada25c0207d5fb2d0f2a4fbd165ab02010a3c541106",
+    "proposals": [
+      {
+        "requirement": "500d1761be00f475e8c1a1006196b5ab7a7ab1d160a63874f78729e6f5f69579",
+        "statement": "Weighs under 1 kg."
+      }
+    ],
+    "rejected_assumptions": [],
+    "requirements": [
+      {
+        "check": null,
+        "method": null,
+        "reason": "the requirement names no verification method",
+        "requirement": "41f3889f04820aca9f733cc5e363541c917c99ce7bc6912a621272f0e9d02fbd",
+        "result": null,
+        "source": "Mario",
+        "state": "no_method",
+        "statement": "Looks tidy."
+      },
+      {
+        "check": {
+          "build_quantity": 1,
+          "cents_ex_gst": 1200,
+          "check": "cost_at_most"
+        },
+        "method": "analysis",
+        "reason": "Cost to buy 1 is $10.00 ex GST; the limit is $12.00 ex GST.",
+        "requirement": "6099ca1429f1bb8bed708539ba034308736524b6e21ba1f48957c7ea59da7a55",
+        "result": {
+          "content": {
+            "artifact": null,
+            "assumptions": [
+              "5028b468ff22309a309688cf4cdcc186c08b1d7c44286414e125974269e6294f"
+            ],
+            "bound": {
+              "offers": [
+                "62601778402ed299d7bcca421b83dbc3c5cf14c2e20fabb9ba6b8b8fda741a03"
+              ],
+              "sourcing_policy": "34bb95b39b674029e3b3858b8b749081ff72551c4fc31a248e1aa560579a3205"
+            },
+            "build": null,
+            "by_hub": true,
+            "finding": "Cost to buy 1 is $10.00 ex GST; the limit is $12.00 ex GST.",
+            "method": "analysis",
+            "outcome": "passed",
+            "product_revision": "c8109e972c532ebc5168bada25c0207d5fb2d0f2a4fbd165ab02010a3c541106",
+            "requirement": "6099ca1429f1bb8bed708539ba034308736524b6e21ba1f48957c7ea59da7a55",
+            "truth": "inferred"
+          },
+          "recorded": {
+            "at_ms": 1796000000000,
+            "by": "agent-1"
+          }
+        },
+        "source": "Brief, section 2",
+        "state": "verified_by_analysis",
+        "statement": "One stand costs at most $12.00 ex GST to buy."
+      },
+      {
+        "check": null,
+        "method": "demonstration",
+        "reason": "Fitted on bench 2.",
+        "requirement": "9cd20ffe38328a5e3986aa19adab77144515f07af82e019ed906da034e84a989",
+        "result": {
+          "content": {
+            "artifact": null,
+            "bound": {},
+            "build": null,
+            "by_hub": false,
+            "finding": "Fitted on bench 2.",
+            "method": "demonstration",
+            "outcome": "passed",
+            "product_revision": "c8109e972c532ebc5168bada25c0207d5fb2d0f2a4fbd165ab02010a3c541106",
+            "requirement": "9cd20ffe38328a5e3986aa19adab77144515f07af82e019ed906da034e84a989",
+            "truth": "reported"
+          },
+          "recorded": {
+            "at_ms": 1796000000000,
+            "by": "priya"
+          }
+        },
+        "source": "Mario",
+        "state": "verified_by_demonstration",
+        "statement": "Fits the bench."
+      },
+      {
+        "check": null,
+        "method": "test",
+        "reason": "Held 240 N for 60 s; no slip.",
+        "requirement": "b08eafcb3bba7d60546bff851962d5c78501f73cb055f1cf72341654a9cc3873",
+        "result": {
+          "content": {
+            "artifact": "720ee2b52a8f1aab60f2176dafa2716c2f7c7be694b24a307505d7d9fcd96149",
+            "bound": {},
+            "build": "unit-1",
+            "by_hub": false,
+            "finding": "Held 240 N for 60 s; no slip.",
+            "method": "test",
+            "outcome": "passed",
+            "product_revision": "c8109e972c532ebc5168bada25c0207d5fb2d0f2a4fbd165ab02010a3c541106",
+            "requirement": "b08eafcb3bba7d60546bff851962d5c78501f73cb055f1cf72341654a9cc3873",
+            "truth": "measured"
+          },
+          "recorded": {
+            "at_ms": 1796000000000,
+            "by": "agent-1"
+          }
+        },
+        "source": "Brief, section 3",
+        "state": "verified_by_measurement",
+        "statement": "Holds 200 N without slipping."
+      },
+      {
+        "check": {
+          "build_quantity": 1,
+          "check": "lead_time_at_most",
+          "days": 5
+        },
+        "method": "analysis",
+        "reason": "The longest lead time is 3 day(s); the limit is 5.",
+        "requirement": "e296c1f5b898d61acee991b41858b6295d34e37042bf9ba0c69b049ac68eba18",
+        "result": {
+          "content": {
+            "artifact": null,
+            "assumptions": [
+              "5028b468ff22309a309688cf4cdcc186c08b1d7c44286414e125974269e6294f"
+            ],
+            "bound": {
+              "offers": [
+                "62601778402ed299d7bcca421b83dbc3c5cf14c2e20fabb9ba6b8b8fda741a03"
+              ],
+              "sourcing_policy": "34bb95b39b674029e3b3858b8b749081ff72551c4fc31a248e1aa560579a3205"
+            },
+            "build": null,
+            "by_hub": true,
+            "finding": "The longest lead time is 3 day(s); the limit is 5.",
+            "method": "analysis",
+            "outcome": "passed",
+            "product_revision": "c8109e972c532ebc5168bada25c0207d5fb2d0f2a4fbd165ab02010a3c541106",
+            "requirement": "e296c1f5b898d61acee991b41858b6295d34e37042bf9ba0c69b049ac68eba18",
+            "truth": "inferred"
+          },
+          "recorded": {
+            "at_ms": 1796000000000,
+            "by": "agent-1"
+          }
+        },
+        "source": "Brief, section 4",
+        "state": "verified_by_analysis",
+        "statement": "Arrives within 5 days."
+      }
+    ]
+  }
+}
+== matrix changed
+{
+  "ok": true,
+  "summary": "Product stand revision ede371ba696e51f98aabbbd9041c5b7fe840389fb6d18d6e38423492a26b774c: 5 confirmed requirement(s), not all verified.",
+  "artifacts": [],
+  "findings": [
+    "1 assumption(s) are open. No gate passes with an open assumption.",
+    "1 requirement(s) are proposals and count for nothing until confirmed."
+  ],
+  "next_actions": [],
+  "recovery_hint": null,
+  "metadata": {
+    "all_verified": false,
+    "counts": {
+      "no_method": 1,
+      "stale": 4
+    },
+    "open_assumptions": [
+      {
+        "assumed": "Timber studs.",
+        "assumption": "5028b468ff22309a309688cf4cdcc186c08b1d7c44286414e125974269e6294f",
+        "question": "What is the wall made of?"
+      }
+    ],
+    "product": "stand",
+    "product_revision": "ede371ba696e51f98aabbbd9041c5b7fe840389fb6d18d6e38423492a26b774c",
+    "proposals": [
+      {
+        "requirement": "500d1761be00f475e8c1a1006196b5ab7a7ab1d160a63874f78729e6f5f69579",
+        "statement": "Weighs under 1 kg."
+      }
+    ],
+    "rejected_assumptions": [],
+    "requirements": [
+      {
+        "check": null,
+        "method": null,
+        "reason": "the requirement names no verification method",
+        "requirement": "41f3889f04820aca9f733cc5e363541c917c99ce7bc6912a621272f0e9d02fbd",
+        "result": null,
+        "source": "Mario",
+        "state": "no_method",
+        "statement": "Looks tidy."
+      },
+      {
+        "check": {
+          "build_quantity": 1,
+          "cents_ex_gst": 1200,
+          "check": "cost_at_most"
+        },
+        "method": "analysis",
+        "reason": "the latest result is for product revision c8109e972c532ebc5168bada25c0207d5fb2d0f2a4fbd165ab02010a3c541106, not this one",
+        "requirement": "6099ca1429f1bb8bed708539ba034308736524b6e21ba1f48957c7ea59da7a55",
+        "result": null,
+        "source": "Brief, section 2",
+        "state": "stale",
+        "statement": "One stand costs at most $12.00 ex GST to buy."
+      },
+      {
+        "check": null,
+        "method": "demonstration",
+        "reason": "the latest result is for product revision c8109e972c532ebc5168bada25c0207d5fb2d0f2a4fbd165ab02010a3c541106, not this one",
+        "requirement": "9cd20ffe38328a5e3986aa19adab77144515f07af82e019ed906da034e84a989",
+        "result": null,
+        "source": "Mario",
+        "state": "stale",
+        "statement": "Fits the bench."
+      },
+      {
+        "check": null,
+        "method": "test",
+        "reason": "the latest result is for product revision c8109e972c532ebc5168bada25c0207d5fb2d0f2a4fbd165ab02010a3c541106, not this one",
+        "requirement": "b08eafcb3bba7d60546bff851962d5c78501f73cb055f1cf72341654a9cc3873",
+        "result": null,
+        "source": "Brief, section 3",
+        "state": "stale",
+        "statement": "Holds 200 N without slipping."
+      },
+      {
+        "check": {
+          "build_quantity": 1,
+          "check": "lead_time_at_most",
+          "days": 5
+        },
+        "method": "analysis",
+        "reason": "the latest result is for product revision c8109e972c532ebc5168bada25c0207d5fb2d0f2a4fbd165ab02010a3c541106, not this one",
+        "requirement": "e296c1f5b898d61acee991b41858b6295d34e37042bf9ba0c69b049ac68eba18",
+        "result": null,
+        "source": "Brief, section 4",
+        "state": "stale",
+        "statement": "Arrives within 5 days."
+      }
+    ]
+  }
+}
+== matrix uncertain and failed
+{
+  "ok": true,
+  "summary": "Product stand revision ede371ba696e51f98aabbbd9041c5b7fe840389fb6d18d6e38423492a26b774c: 5 confirmed requirement(s), not all verified.",
+  "artifacts": [],
+  "findings": [
+    "1 assumption(s) are open. No gate passes with an open assumption.",
+    "1 requirement(s) are proposals and count for nothing until confirmed."
+  ],
+  "next_actions": [],
+  "recovery_hint": null,
+  "metadata": {
+    "all_verified": false,
+    "counts": {
+      "failed": 1,
+      "no_method": 1,
+      "uncertain": 2,
+      "verified_by_demonstration": 1
+    },
+    "open_assumptions": [
+      {
+        "assumed": "Timber studs.",
+        "assumption": "5028b468ff22309a309688cf4cdcc186c08b1d7c44286414e125974269e6294f",
+        "question": "What is the wall made of?"
+      }
+    ],
+    "product": "stand",
+    "product_revision": "ede371ba696e51f98aabbbd9041c5b7fe840389fb6d18d6e38423492a26b774c",
+    "proposals": [
+      {
+        "requirement": "500d1761be00f475e8c1a1006196b5ab7a7ab1d160a63874f78729e6f5f69579",
+        "statement": "Weighs under 1 kg."
+      }
+    ],
+    "rejected_assumptions": [],
+    "requirements": [
+      {
+        "check": null,
+        "method": null,
+        "reason": "the requirement names no verification method",
+        "requirement": "41f3889f04820aca9f733cc5e363541c917c99ce7bc6912a621272f0e9d02fbd",
+        "result": null,
+        "source": "Mario",
+        "state": "no_method",
+        "statement": "Looks tidy."
+      },
+      {
+        "check": {
+          "build_quantity": 1,
+          "cents_ex_gst": 1200,
+          "check": "cost_at_most"
+        },
+        "method": "analysis",
+        "reason": "The cost is incomplete ($10.00 ex GST priced so far), so it cannot be compared with the limit of $12.00 ex GST.",
+        "requirement": "6099ca1429f1bb8bed708539ba034308736524b6e21ba1f48957c7ea59da7a55",
+        "result": {
+          "content": {
+            "artifact": null,
+            "assumptions": [
+              "5028b468ff22309a309688cf4cdcc186c08b1d7c44286414e125974269e6294f"
+            ],
+            "bound": {
+              "offers": [
+                "62601778402ed299d7bcca421b83dbc3c5cf14c2e20fabb9ba6b8b8fda741a03"
+              ],
+              "sourcing_policy": "34bb95b39b674029e3b3858b8b749081ff72551c4fc31a248e1aa560579a3205"
+            },
+            "build": null,
+            "by_hub": true,
+            "finding": "The cost is incomplete ($10.00 ex GST priced so far), so it cannot be compared with the limit of $12.00 ex GST.",
+            "method": "analysis",
+            "outcome": "uncertain",
+            "product_revision": "ede371ba696e51f98aabbbd9041c5b7fe840389fb6d18d6e38423492a26b774c",
+            "requirement": "6099ca1429f1bb8bed708539ba034308736524b6e21ba1f48957c7ea59da7a55",
+            "truth": "inferred"
+          },
+          "recorded": {
+            "at_ms": 1796000000000,
+            "by": "agent-1"
+          }
+        },
+        "source": "Brief, section 2",
+        "state": "uncertain",
+        "statement": "One stand costs at most $12.00 ex GST to buy."
+      },
+      {
+        "check": null,
+        "method": "demonstration",
+        "reason": "Fitted on bench 3.",
+        "requirement": "9cd20ffe38328a5e3986aa19adab77144515f07af82e019ed906da034e84a989",
+        "result": {
+          "content": {
+            "artifact": null,
+            "assumptions": [
+              "1af0730c651abfcdf55ace5aaf0b7265102d9aece41b4f36ae29876d8e76fdfd"
+            ],
+            "bound": {},
+            "build": null,
+            "by_hub": false,
+            "finding": "Fitted on bench 3.",
+            "method": "demonstration",
+            "outcome": "passed",
+            "product_revision": "ede371ba696e51f98aabbbd9041c5b7fe840389fb6d18d6e38423492a26b774c",
+            "requirement": "9cd20ffe38328a5e3986aa19adab77144515f07af82e019ed906da034e84a989",
+            "truth": "reported"
+          },
+          "recorded": {
+            "at_ms": 1796000000000,
+            "by": "priya"
+          }
+        },
+        "source": "Mario",
+        "state": "verified_by_demonstration",
+        "statement": "Fits the bench."
+      },
+      {
+        "check": null,
+        "method": "test",
+        "reason": "Held 240 N for 60 s; no slip.",
+        "requirement": "b08eafcb3bba7d60546bff851962d5c78501f73cb055f1cf72341654a9cc3873",
+        "result": {
+          "content": {
+            "artifact": "d2833f5e53aafe15a0b53cdb6f6bc71fa136dbaa1c874d5ba45660e34f1be956",
+            "bound": {},
+            "build": "unit-2",
+            "by_hub": false,
+            "finding": "Held 240 N for 60 s; no slip.",
+            "method": "test",
+            "outcome": "failed",
+            "product_revision": "ede371ba696e51f98aabbbd9041c5b7fe840389fb6d18d6e38423492a26b774c",
+            "requirement": "b08eafcb3bba7d60546bff851962d5c78501f73cb055f1cf72341654a9cc3873",
+            "truth": "measured"
+          },
+          "recorded": {
+            "at_ms": 1796000000000,
+            "by": "agent-1"
+          }
+        },
+        "source": "Brief, section 3",
+        "state": "failed",
+        "statement": "Holds 200 N without slipping."
+      },
+      {
+        "check": {
+          "build_quantity": 1,
+          "check": "lead_time_at_most",
+          "days": 5
+        },
+        "method": "analysis",
+        "reason": "1 line(s) state no lead time, so the longest cannot be compared with 5 day(s).",
+        "requirement": "e296c1f5b898d61acee991b41858b6295d34e37042bf9ba0c69b049ac68eba18",
+        "result": {
+          "content": {
+            "artifact": null,
+            "assumptions": [
+              "5028b468ff22309a309688cf4cdcc186c08b1d7c44286414e125974269e6294f"
+            ],
+            "bound": {
+              "offers": [
+                "62601778402ed299d7bcca421b83dbc3c5cf14c2e20fabb9ba6b8b8fda741a03"
+              ],
+              "sourcing_policy": "34bb95b39b674029e3b3858b8b749081ff72551c4fc31a248e1aa560579a3205"
+            },
+            "build": null,
+            "by_hub": true,
+            "finding": "1 line(s) state no lead time, so the longest cannot be compared with 5 day(s).",
+            "method": "analysis",
+            "outcome": "uncertain",
+            "product_revision": "ede371ba696e51f98aabbbd9041c5b7fe840389fb6d18d6e38423492a26b774c",
+            "requirement": "e296c1f5b898d61acee991b41858b6295d34e37042bf9ba0c69b049ac68eba18",
+            "truth": "inferred"
+          },
+          "recorded": {
+            "at_ms": 1796000000000,
+            "by": "agent-1"
+          }
+        },
+        "source": "Brief, section 4",
+        "state": "uncertain",
+        "statement": "Arrives within 5 days."
+      }
+    ]
+  }
+}
+== packet
+# Review packet: study cost
+
+**Question:** Which is cheapest?
+
+Product `stand`. 2 candidate(s) of a budget of 5: 1 ranked, 1 finalist(s), 1 not ranked. Opened by agent-1.
+
+## What is not proven
+
+- Every figure here is computed from records. A cost comes from supplier offers and shop quotes, not from money paid.
+- Reported worker time and model spend are what callers stated; the hub did not observe them.
+- No renders are included: the harness does not draw assemblies yet.
+- The packet is not compared with an earlier baseline: maturity gates do not feed the packet yet.
+- Candidate c8109e972c53: its figures were computed when it was added, at 2026-11-30 00:53:20 UTC (1796000000000 ms Unix time).
+- Candidate c8109e972c53: requirement "Looks tidy." is no_method.
+- Candidate c8109e972c53: requirement "Fits the bench." is verified_by_demonstration.
+- Candidate c8109e972c53: 2 requirement(s) are verified by analysis only. Nothing was measured.
+- Candidate c8109e972c53 rests on an open assumption: What is the wall made of?
+- Candidate c8109e972c53: a build was started but not finished, so no unit has been built.
+- Candidate c8109e972c53: no assembly check was run, so fit and clashes are not checked.
+
+## Finalists
+
+The candidates that no other candidate beats on every measure.
+
+| Candidate | cost_at_1_cents_ex_gst (lower is better) | Note |
+|---|---|---|
+| `c8109e972c53` | 1000 |  |
+
+## Verification of each finalist
+
+### Candidate c8109e972c53
+
+| Requirement | Method | State | Finding |
+|---|---|---|---|
+| Looks tidy. | none | no_method | the requirement names no verification method |
+| One stand costs at most $12.00 ex GST to buy. | analysis | verified_by_analysis | Cost to buy 1 is $10.00 ex GST; the limit is $12.00 ex GST. |
+| Fits the bench. | demonstration | verified_by_demonstration | Fitted on bench 2. |
+| Holds 200 N without slipping. | test | verified_by_measurement | Held 240 N for 60 s; no slip. |
+| Arrives within 5 days. | analysis | verified_by_analysis | The longest lead time is 3 day(s); the limit is 5. |
+
+## Open questions and assumptions
+
+- Question: What is the wall made of? Assumed: Timber studs.
+
+## Not ranked
+
+Kept on record so the same dead end is not explored again.
+
+| Candidate | Why |
+|---|---|
+| `ede371ba696e` | measure cost\_at\_1\_cents\_ex\_gst is not known: the cost is incomplete: a line has no price, an estimate or a stale offer |
+
+## Ranking
+
+Best first, by the measures in their declared order.
+
+1. `c8109e972c53`
+
+== conclude
+{
+  "ok": true,
+  "summary": "Concluded study cost: 1 ranked, 1 finalist(s), 1 not ranked. The review packet says what is not proven first.",
+  "artifacts": [
+    "1e9019d209b6dca087c8856e4dc42bf03982b8558d075163270f1bff2b4e9339"
+  ],
+  "findings": [],
+  "next_actions": [
+    "A named person reads the packet and picks a finalist with study.choose."
+  ],
+  "recovery_hint": null,
+  "metadata": {
+    "event_digest": "74398183622002d39f2399c5f5d1ca7097fade6658453f3ce00bef5460def74c",
+    "event_seq": 39,
+    "finalists": [
+      "c8109e972c532ebc5168bada25c0207d5fb2d0f2a4fbd165ab02010a3c541106"
+    ],
+    "packet": "1e9019d209b6dca087c8856e4dc42bf03982b8558d075163270f1bff2b4e9339",
+    "ranking": [
+      "c8109e972c532ebc5168bada25c0207d5fb2d0f2a4fbd165ab02010a3c541106"
+    ],
+    "study": "cost",
+    "text": "# Review packet: study cost\n\n**Question:** Which is cheapest?\n\nProduct `stand`. 2 candidate(s) of a budget of 5: 1 ranked, 1 finalist(s), 1 not ranked. Opened by agent-1.\n\n## What is not proven\n\n- Every figure here is computed from records. A cost comes from supplier offers and shop quotes, not from money paid.\n- Reported worker time and model spend are what callers stated; the hub did not observe them.\n- No renders are included: the harness does not draw assemblies yet.\n- The packet is not compared with an earlier baseline: maturity gates do not feed the packet yet.\n- Candidate c8109e972c53: its figures were computed when it was added, at 2026-11-30 00:53:20 UTC (1796000000000 ms Unix time).\n- Candidate c8109e972c53: requirement \"Looks tidy.\" is no_method.\n- Candidate c8109e972c53: requirement \"Fits the bench.\" is verified_by_demonstration.\n- Candidate c8109e972c53: 2 requirement(s) are verified by analysis only. Nothing was measured.\n- Candidate c8109e972c53 rests on an open assumption: What is the wall made of?\n- Candidate c8109e972c53: a build was started but not finished, so no unit has been built.\n- Candidate c8109e972c53: no assembly check was run, so fit and clashes are not checked.\n\n## Finalists\n\nThe candidates that no other candidate beats on every measure.\n\n| Candidate | cost_at_1_cents_ex_gst (lower is better) | Note |\n|---|---|---|\n| `c8109e972c53` | 1000 |  |\n\n## Verification of each finalist\n\n### Candidate c8109e972c53\n\n| Requirement | Method | State | Finding |\n|---|---|---|---|\n| Looks tidy. | none | no_method | the requirement names no verification method |\n| One stand costs at most $12.00 ex GST to buy. | analysis | verified_by_analysis | Cost to buy 1 is $10.00 ex GST; the limit is $12.00 ex GST. |\n| Fits the bench. | demonstration | verified_by_demonstration | Fitted on bench 2. |\n| Holds 200 N without slipping. | test | verified_by_measurement | Held 240 N for 60 s; no slip. |\n| Arrives within 5 days. | analysis | verified_by_analysis | The longest lead time is 3 day(s); the limit is 5. |\n\n## Open questions and assumptions\n\n- Question: What is the wall made of? Assumed: Timber studs.\n\n## Not ranked\n\nKept on record so the same dead end is not explored again.\n\n| Candidate | Why |\n|---|---|\n| `ede371ba696e` | measure cost\\_at\\_1\\_cents\\_ex\\_gst is not known: the cost is incomplete: a line has no price, an estimate or a stale offer |\n\n## Ranking\n\nBest first, by the measures in their declared order.\n\n1. `c8109e972c53`\n",
+    "unranked": [
+      "ede371ba696e51f98aabbbd9041c5b7fe840389fb6d18d6e38423492a26b774c"
+    ]
+  }
+}
+== matrix aged first
+{
+  "ok": true,
+  "summary": "Product stand revision c8109e972c532ebc5168bada25c0207d5fb2d0f2a4fbd165ab02010a3c541106: 5 confirmed requirement(s), not all verified.",
+  "artifacts": [],
+  "findings": [
+    "1 assumption(s) are open. No gate passes with an open assumption.",
+    "1 requirement(s) are proposals and count for nothing until confirmed."
+  ],
+  "next_actions": [],
+  "recovery_hint": null,
+  "metadata": {
+    "all_verified": false,
+    "counts": {
+      "no_method": 1,
+      "stale": 2,
+      "verified_by_demonstration": 1,
+      "verified_by_measurement": 1
+    },
+    "open_assumptions": [
+      {
+        "assumed": "Timber studs.",
+        "assumption": "5028b468ff22309a309688cf4cdcc186c08b1d7c44286414e125974269e6294f",
+        "question": "What is the wall made of?"
+      }
+    ],
+    "product": "stand",
+    "product_revision": "c8109e972c532ebc5168bada25c0207d5fb2d0f2a4fbd165ab02010a3c541106",
+    "proposals": [
+      {
+        "requirement": "500d1761be00f475e8c1a1006196b5ab7a7ab1d160a63874f78729e6f5f69579",
+        "statement": "Weighs under 1 kg."
+      }
+    ],
+    "rejected_assumptions": [],
+    "requirements": [
+      {
+        "check": null,
+        "method": null,
+        "reason": "the requirement names no verification method",
+        "requirement": "41f3889f04820aca9f733cc5e363541c917c99ce7bc6912a621272f0e9d02fbd",
+        "result": null,
+        "source": "Mario",
+        "state": "no_method",
+        "statement": "Looks tidy."
+      },
+      {
+        "check": {
+          "build_quantity": 1,
+          "cents_ex_gst": 1200,
+          "check": "cost_at_most"
+        },
+        "method": "analysis",
+        "reason": "the offers, quotes, sourcing policy, structural record or assembly check the check used have changed or expired; run verification.check again",
+        "requirement": "6099ca1429f1bb8bed708539ba034308736524b6e21ba1f48957c7ea59da7a55",
+        "result": {
+          "content": {
+            "artifact": null,
+            "assumptions": [
+              "5028b468ff22309a309688cf4cdcc186c08b1d7c44286414e125974269e6294f"
+            ],
+            "bound": {
+              "offers": [
+                "62601778402ed299d7bcca421b83dbc3c5cf14c2e20fabb9ba6b8b8fda741a03"
+              ],
+              "sourcing_policy": "34bb95b39b674029e3b3858b8b749081ff72551c4fc31a248e1aa560579a3205"
+            },
+            "build": null,
+            "by_hub": true,
+            "finding": "Cost to buy 1 is $10.00 ex GST; the limit is $12.00 ex GST.",
+            "method": "analysis",
+            "outcome": "passed",
+            "product_revision": "c8109e972c532ebc5168bada25c0207d5fb2d0f2a4fbd165ab02010a3c541106",
+            "requirement": "6099ca1429f1bb8bed708539ba034308736524b6e21ba1f48957c7ea59da7a55",
+            "truth": "inferred"
+          },
+          "recorded": {
+            "at_ms": 1796000000000,
+            "by": "agent-1"
+          }
+        },
+        "source": "Brief, section 2",
+        "state": "stale",
+        "statement": "One stand costs at most $12.00 ex GST to buy."
+      },
+      {
+        "check": null,
+        "method": "demonstration",
+        "reason": "Fitted on bench 2.",
+        "requirement": "9cd20ffe38328a5e3986aa19adab77144515f07af82e019ed906da034e84a989",
+        "result": {
+          "content": {
+            "artifact": null,
+            "bound": {},
+            "build": null,
+            "by_hub": false,
+            "finding": "Fitted on bench 2.",
+            "method": "demonstration",
+            "outcome": "passed",
+            "product_revision": "c8109e972c532ebc5168bada25c0207d5fb2d0f2a4fbd165ab02010a3c541106",
+            "requirement": "9cd20ffe38328a5e3986aa19adab77144515f07af82e019ed906da034e84a989",
+            "truth": "reported"
+          },
+          "recorded": {
+            "at_ms": 1796000000000,
+            "by": "priya"
+          }
+        },
+        "source": "Mario",
+        "state": "verified_by_demonstration",
+        "statement": "Fits the bench."
+      },
+      {
+        "check": null,
+        "method": "test",
+        "reason": "Held 240 N for 60 s; no slip.",
+        "requirement": "b08eafcb3bba7d60546bff851962d5c78501f73cb055f1cf72341654a9cc3873",
+        "result": {
+          "content": {
+            "artifact": "720ee2b52a8f1aab60f2176dafa2716c2f7c7be694b24a307505d7d9fcd96149",
+            "bound": {},
+            "build": "unit-1",
+            "by_hub": false,
+            "finding": "Held 240 N for 60 s; no slip.",
+            "method": "test",
+            "outcome": "passed",
+            "product_revision": "c8109e972c532ebc5168bada25c0207d5fb2d0f2a4fbd165ab02010a3c541106",
+            "requirement": "b08eafcb3bba7d60546bff851962d5c78501f73cb055f1cf72341654a9cc3873",
+            "truth": "measured"
+          },
+          "recorded": {
+            "at_ms": 1796000000000,
+            "by": "agent-1"
+          }
+        },
+        "source": "Brief, section 3",
+        "state": "verified_by_measurement",
+        "statement": "Holds 200 N without slipping."
+      },
+      {
+        "check": {
+          "build_quantity": 1,
+          "check": "lead_time_at_most",
+          "days": 5
+        },
+        "method": "analysis",
+        "reason": "the offers, quotes, sourcing policy, structural record or assembly check the check used have changed or expired; run verification.check again",
+        "requirement": "e296c1f5b898d61acee991b41858b6295d34e37042bf9ba0c69b049ac68eba18",
+        "result": {
+          "content": {
+            "artifact": null,
+            "assumptions": [
+              "5028b468ff22309a309688cf4cdcc186c08b1d7c44286414e125974269e6294f"
+            ],
+            "bound": {
+              "offers": [
+                "62601778402ed299d7bcca421b83dbc3c5cf14c2e20fabb9ba6b8b8fda741a03"
+              ],
+              "sourcing_policy": "34bb95b39b674029e3b3858b8b749081ff72551c4fc31a248e1aa560579a3205"
+            },
+            "build": null,
+            "by_hub": true,
+            "finding": "The longest lead time is 3 day(s); the limit is 5.",
+            "method": "analysis",
+            "outcome": "passed",
+            "product_revision": "c8109e972c532ebc5168bada25c0207d5fb2d0f2a4fbd165ab02010a3c541106",
+            "requirement": "e296c1f5b898d61acee991b41858b6295d34e37042bf9ba0c69b049ac68eba18",
+            "truth": "inferred"
+          },
+          "recorded": {
+            "at_ms": 1796000000000,
+            "by": "agent-1"
+          }
+        },
+        "source": "Brief, section 4",
+        "state": "stale",
+        "statement": "Arrives within 5 days."
+      }
+    ]
+  }
+}
+== matrix aged second
+{
+  "ok": true,
+  "summary": "Product stand revision ede371ba696e51f98aabbbd9041c5b7fe840389fb6d18d6e38423492a26b774c: 5 confirmed requirement(s), not all verified.",
+  "artifacts": [],
+  "findings": [
+    "1 assumption(s) are open. No gate passes with an open assumption.",
+    "1 requirement(s) are proposals and count for nothing until confirmed."
+  ],
+  "next_actions": [],
+  "recovery_hint": null,
+  "metadata": {
+    "all_verified": false,
+    "counts": {
+      "failed": 1,
+      "no_method": 1,
+      "stale": 2,
+      "verified_by_demonstration": 1
+    },
+    "open_assumptions": [
+      {
+        "assumed": "Timber studs.",
+        "assumption": "5028b468ff22309a309688cf4cdcc186c08b1d7c44286414e125974269e6294f",
+        "question": "What is the wall made of?"
+      }
+    ],
+    "product": "stand",
+    "product_revision": "ede371ba696e51f98aabbbd9041c5b7fe840389fb6d18d6e38423492a26b774c",
+    "proposals": [
+      {
+        "requirement": "500d1761be00f475e8c1a1006196b5ab7a7ab1d160a63874f78729e6f5f69579",
+        "statement": "Weighs under 1 kg."
+      }
+    ],
+    "rejected_assumptions": [],
+    "requirements": [
+      {
+        "check": null,
+        "method": null,
+        "reason": "the requirement names no verification method",
+        "requirement": "41f3889f04820aca9f733cc5e363541c917c99ce7bc6912a621272f0e9d02fbd",
+        "result": null,
+        "source": "Mario",
+        "state": "no_method",
+        "statement": "Looks tidy."
+      },
+      {
+        "check": {
+          "build_quantity": 1,
+          "cents_ex_gst": 1200,
+          "check": "cost_at_most"
+        },
+        "method": "analysis",
+        "reason": "the offers, quotes, sourcing policy, structural record or assembly check the check used have changed or expired; run verification.check again",
+        "requirement": "6099ca1429f1bb8bed708539ba034308736524b6e21ba1f48957c7ea59da7a55",
+        "result": {
+          "content": {
+            "artifact": null,
+            "assumptions": [
+              "5028b468ff22309a309688cf4cdcc186c08b1d7c44286414e125974269e6294f"
+            ],
+            "bound": {
+              "offers": [
+                "62601778402ed299d7bcca421b83dbc3c5cf14c2e20fabb9ba6b8b8fda741a03"
+              ],
+              "sourcing_policy": "34bb95b39b674029e3b3858b8b749081ff72551c4fc31a248e1aa560579a3205"
+            },
+            "build": null,
+            "by_hub": true,
+            "finding": "The cost is incomplete ($10.00 ex GST priced so far), so it cannot be compared with the limit of $12.00 ex GST.",
+            "method": "analysis",
+            "outcome": "uncertain",
+            "product_revision": "ede371ba696e51f98aabbbd9041c5b7fe840389fb6d18d6e38423492a26b774c",
+            "requirement": "6099ca1429f1bb8bed708539ba034308736524b6e21ba1f48957c7ea59da7a55",
+            "truth": "inferred"
+          },
+          "recorded": {
+            "at_ms": 1796000000000,
+            "by": "agent-1"
+          }
+        },
+        "source": "Brief, section 2",
+        "state": "stale",
+        "statement": "One stand costs at most $12.00 ex GST to buy."
+      },
+      {
+        "check": null,
+        "method": "demonstration",
+        "reason": "Fitted on bench 3.",
+        "requirement": "9cd20ffe38328a5e3986aa19adab77144515f07af82e019ed906da034e84a989",
+        "result": {
+          "content": {
+            "artifact": null,
+            "assumptions": [
+              "1af0730c651abfcdf55ace5aaf0b7265102d9aece41b4f36ae29876d8e76fdfd"
+            ],
+            "bound": {},
+            "build": null,
+            "by_hub": false,
+            "finding": "Fitted on bench 3.",
+            "method": "demonstration",
+            "outcome": "passed",
+            "product_revision": "ede371ba696e51f98aabbbd9041c5b7fe840389fb6d18d6e38423492a26b774c",
+            "requirement": "9cd20ffe38328a5e3986aa19adab77144515f07af82e019ed906da034e84a989",
+            "truth": "reported"
+          },
+          "recorded": {
+            "at_ms": 1796000000000,
+            "by": "priya"
+          }
+        },
+        "source": "Mario",
+        "state": "verified_by_demonstration",
+        "statement": "Fits the bench."
+      },
+      {
+        "check": null,
+        "method": "test",
+        "reason": "Held 240 N for 60 s; no slip.",
+        "requirement": "b08eafcb3bba7d60546bff851962d5c78501f73cb055f1cf72341654a9cc3873",
+        "result": {
+          "content": {
+            "artifact": "d2833f5e53aafe15a0b53cdb6f6bc71fa136dbaa1c874d5ba45660e34f1be956",
+            "bound": {},
+            "build": "unit-2",
+            "by_hub": false,
+            "finding": "Held 240 N for 60 s; no slip.",
+            "method": "test",
+            "outcome": "failed",
+            "product_revision": "ede371ba696e51f98aabbbd9041c5b7fe840389fb6d18d6e38423492a26b774c",
+            "requirement": "b08eafcb3bba7d60546bff851962d5c78501f73cb055f1cf72341654a9cc3873",
+            "truth": "measured"
+          },
+          "recorded": {
+            "at_ms": 1796000000000,
+            "by": "agent-1"
+          }
+        },
+        "source": "Brief, section 3",
+        "state": "failed",
+        "statement": "Holds 200 N without slipping."
+      },
+      {
+        "check": {
+          "build_quantity": 1,
+          "check": "lead_time_at_most",
+          "days": 5
+        },
+        "method": "analysis",
+        "reason": "the offers, quotes, sourcing policy, structural record or assembly check the check used have changed or expired; run verification.check again",
+        "requirement": "e296c1f5b898d61acee991b41858b6295d34e37042bf9ba0c69b049ac68eba18",
+        "result": {
+          "content": {
+            "artifact": null,
+            "assumptions": [
+              "5028b468ff22309a309688cf4cdcc186c08b1d7c44286414e125974269e6294f"
+            ],
+            "bound": {
+              "offers": [
+                "62601778402ed299d7bcca421b83dbc3c5cf14c2e20fabb9ba6b8b8fda741a03"
+              ],
+              "sourcing_policy": "34bb95b39b674029e3b3858b8b749081ff72551c4fc31a248e1aa560579a3205"
+            },
+            "build": null,
+            "by_hub": true,
+            "finding": "1 line(s) state no lead time, so the longest cannot be compared with 5 day(s).",
+            "method": "analysis",
+            "outcome": "uncertain",
+            "product_revision": "ede371ba696e51f98aabbbd9041c5b7fe840389fb6d18d6e38423492a26b774c",
+            "requirement": "e296c1f5b898d61acee991b41858b6295d34e37042bf9ba0c69b049ac68eba18",
+            "truth": "inferred"
+          },
+          "recorded": {
+            "at_ms": 1796000000000,
+            "by": "agent-1"
+          }
+        },
+        "source": "Brief, section 4",
+        "state": "stale",
+        "statement": "Arrives within 5 days."
+      }
+    ]
+  }
+}
+== matrix result rests on rejected
+{
+  "ok": true,
+  "summary": "Product stand revision ede371ba696e51f98aabbbd9041c5b7fe840389fb6d18d6e38423492a26b774c: 5 confirmed requirement(s), not all verified.",
+  "artifacts": [],
+  "findings": [
+    "1 assumption(s) are open. No gate passes with an open assumption.",
+    "1 requirement(s) are proposals and count for nothing until confirmed."
+  ],
+  "next_actions": [],
+  "recovery_hint": null,
+  "metadata": {
+    "all_verified": false,
+    "counts": {
+      "failed": 1,
+      "no_method": 1,
+      "stale": 3
+    },
+    "open_assumptions": [
+      {
+        "assumed": "Timber studs.",
+        "assumption": "5028b468ff22309a309688cf4cdcc186c08b1d7c44286414e125974269e6294f",
+        "question": "What is the wall made of?"
+      }
+    ],
+    "product": "stand",
+    "product_revision": "ede371ba696e51f98aabbbd9041c5b7fe840389fb6d18d6e38423492a26b774c",
+    "proposals": [
+      {
+        "requirement": "500d1761be00f475e8c1a1006196b5ab7a7ab1d160a63874f78729e6f5f69579",
+        "statement": "Weighs under 1 kg."
+      }
+    ],
+    "rejected_assumptions": [],
+    "requirements": [
+      {
+        "check": null,
+        "method": null,
+        "reason": "the requirement names no verification method",
+        "requirement": "41f3889f04820aca9f733cc5e363541c917c99ce7bc6912a621272f0e9d02fbd",
+        "result": null,
+        "source": "Mario",
+        "state": "no_method",
+        "statement": "Looks tidy."
+      },
+      {
+        "check": {
+          "build_quantity": 1,
+          "cents_ex_gst": 1200,
+          "check": "cost_at_most"
+        },
+        "method": "analysis",
+        "reason": "the offers, quotes, sourcing policy, structural record or assembly check the check used have changed or expired; run verification.check again",
+        "requirement": "6099ca1429f1bb8bed708539ba034308736524b6e21ba1f48957c7ea59da7a55",
+        "result": {
+          "content": {
+            "artifact": null,
+            "assumptions": [
+              "5028b468ff22309a309688cf4cdcc186c08b1d7c44286414e125974269e6294f"
+            ],
+            "bound": {
+              "offers": [
+                "62601778402ed299d7bcca421b83dbc3c5cf14c2e20fabb9ba6b8b8fda741a03"
+              ],
+              "sourcing_policy": "34bb95b39b674029e3b3858b8b749081ff72551c4fc31a248e1aa560579a3205"
+            },
+            "build": null,
+            "by_hub": true,
+            "finding": "The cost is incomplete ($10.00 ex GST priced so far), so it cannot be compared with the limit of $12.00 ex GST.",
+            "method": "analysis",
+            "outcome": "uncertain",
+            "product_revision": "ede371ba696e51f98aabbbd9041c5b7fe840389fb6d18d6e38423492a26b774c",
+            "requirement": "6099ca1429f1bb8bed708539ba034308736524b6e21ba1f48957c7ea59da7a55",
+            "truth": "inferred"
+          },
+          "recorded": {
+            "at_ms": 1796000000000,
+            "by": "agent-1"
+          }
+        },
+        "source": "Brief, section 2",
+        "state": "stale",
+        "statement": "One stand costs at most $12.00 ex GST to buy."
+      },
+      {
+        "check": null,
+        "method": "demonstration",
+        "reason": "the result rests on an assumption that was answered differently",
+        "requirement": "9cd20ffe38328a5e3986aa19adab77144515f07af82e019ed906da034e84a989",
+        "result": {
+          "content": {
+            "artifact": null,
+            "assumptions": [
+              "1af0730c651abfcdf55ace5aaf0b7265102d9aece41b4f36ae29876d8e76fdfd"
+            ],
+            "bound": {},
+            "build": null,
+            "by_hub": false,
+            "finding": "Fitted on bench 3.",
+            "method": "demonstration",
+            "outcome": "passed",
+            "product_revision": "ede371ba696e51f98aabbbd9041c5b7fe840389fb6d18d6e38423492a26b774c",
+            "requirement": "9cd20ffe38328a5e3986aa19adab77144515f07af82e019ed906da034e84a989",
+            "truth": "reported"
+          },
+          "recorded": {
+            "at_ms": 1796000000000,
+            "by": "priya"
+          }
+        },
+        "source": "Mario",
+        "state": "stale",
+        "statement": "Fits the bench."
+      },
+      {
+        "check": null,
+        "method": "test",
+        "reason": "Held 240 N for 60 s; no slip.",
+        "requirement": "b08eafcb3bba7d60546bff851962d5c78501f73cb055f1cf72341654a9cc3873",
+        "result": {
+          "content": {
+            "artifact": "d2833f5e53aafe15a0b53cdb6f6bc71fa136dbaa1c874d5ba45660e34f1be956",
+            "bound": {},
+            "build": "unit-2",
+            "by_hub": false,
+            "finding": "Held 240 N for 60 s; no slip.",
+            "method": "test",
+            "outcome": "failed",
+            "product_revision": "ede371ba696e51f98aabbbd9041c5b7fe840389fb6d18d6e38423492a26b774c",
+            "requirement": "b08eafcb3bba7d60546bff851962d5c78501f73cb055f1cf72341654a9cc3873",
+            "truth": "measured"
+          },
+          "recorded": {
+            "at_ms": 1796000000000,
+            "by": "agent-1"
+          }
+        },
+        "source": "Brief, section 3",
+        "state": "failed",
+        "statement": "Holds 200 N without slipping."
+      },
+      {
+        "check": {
+          "build_quantity": 1,
+          "check": "lead_time_at_most",
+          "days": 5
+        },
+        "method": "analysis",
+        "reason": "the offers, quotes, sourcing policy, structural record or assembly check the check used have changed or expired; run verification.check again",
+        "requirement": "e296c1f5b898d61acee991b41858b6295d34e37042bf9ba0c69b049ac68eba18",
+        "result": {
+          "content": {
+            "artifact": null,
+            "assumptions": [
+              "5028b468ff22309a309688cf4cdcc186c08b1d7c44286414e125974269e6294f"
+            ],
+            "bound": {
+              "offers": [
+                "62601778402ed299d7bcca421b83dbc3c5cf14c2e20fabb9ba6b8b8fda741a03"
+              ],
+              "sourcing_policy": "34bb95b39b674029e3b3858b8b749081ff72551c4fc31a248e1aa560579a3205"
+            },
+            "build": null,
+            "by_hub": true,
+            "finding": "1 line(s) state no lead time, so the longest cannot be compared with 5 day(s).",
+            "method": "analysis",
+            "outcome": "uncertain",
+            "product_revision": "ede371ba696e51f98aabbbd9041c5b7fe840389fb6d18d6e38423492a26b774c",
+            "requirement": "e296c1f5b898d61acee991b41858b6295d34e37042bf9ba0c69b049ac68eba18",
+            "truth": "inferred"
+          },
+          "recorded": {
+            "at_ms": 1796000000000,
+            "by": "agent-1"
+          }
+        },
+        "source": "Brief, section 4",
+        "state": "stale",
+        "statement": "Arrives within 5 days."
+      }
+    ]
+  }
+}
+== matrix assumption rejected
+{
+  "ok": true,
+  "summary": "Product stand revision c8109e972c532ebc5168bada25c0207d5fb2d0f2a4fbd165ab02010a3c541106: 5 confirmed requirement(s), not all verified.",
+  "artifacts": [],
+  "findings": [
+    "An assumption this revision rests on was answered differently. Revise the product and verify the new revision.",
+    "1 requirement(s) are proposals and count for nothing until confirmed."
+  ],
+  "next_actions": [],
+  "recovery_hint": null,
+  "metadata": {
+    "all_verified": false,
+    "counts": {
+      "stale": 5
+    },
+    "open_assumptions": [],
+    "product": "stand",
+    "product_revision": "c8109e972c532ebc5168bada25c0207d5fb2d0f2a4fbd165ab02010a3c541106",
+    "proposals": [
+      {
+        "requirement": "500d1761be00f475e8c1a1006196b5ab7a7ab1d160a63874f78729e6f5f69579",
+        "statement": "Weighs under 1 kg."
+      }
+    ],
+    "rejected_assumptions": [
+      "5028b468ff22309a309688cf4cdcc186c08b1d7c44286414e125974269e6294f"
+    ],
+    "requirements": [
+      {
+        "check": null,
+        "method": null,
+        "reason": "the product revision rests on an assumption that was answered differently",
+        "requirement": "41f3889f04820aca9f733cc5e363541c917c99ce7bc6912a621272f0e9d02fbd",
+        "result": null,
+        "source": "Mario",
+        "state": "stale",
+        "statement": "Looks tidy."
+      },
+      {
+        "check": {
+          "build_quantity": 1,
+          "cents_ex_gst": 1200,
+          "check": "cost_at_most"
+        },
+        "method": "analysis",
+        "reason": "the product revision rests on an assumption that was answered differently",
+        "requirement": "6099ca1429f1bb8bed708539ba034308736524b6e21ba1f48957c7ea59da7a55",
+        "result": {
+          "content": {
+            "artifact": null,
+            "assumptions": [
+              "5028b468ff22309a309688cf4cdcc186c08b1d7c44286414e125974269e6294f"
+            ],
+            "bound": {
+              "offers": [
+                "62601778402ed299d7bcca421b83dbc3c5cf14c2e20fabb9ba6b8b8fda741a03"
+              ],
+              "sourcing_policy": "34bb95b39b674029e3b3858b8b749081ff72551c4fc31a248e1aa560579a3205"
+            },
+            "build": null,
+            "by_hub": true,
+            "finding": "Cost to buy 1 is $10.00 ex GST; the limit is $12.00 ex GST.",
+            "method": "analysis",
+            "outcome": "passed",
+            "product_revision": "c8109e972c532ebc5168bada25c0207d5fb2d0f2a4fbd165ab02010a3c541106",
+            "requirement": "6099ca1429f1bb8bed708539ba034308736524b6e21ba1f48957c7ea59da7a55",
+            "truth": "inferred"
+          },
+          "recorded": {
+            "at_ms": 1796000000000,
+            "by": "agent-1"
+          }
+        },
+        "source": "Brief, section 2",
+        "state": "stale",
+        "statement": "One stand costs at most $12.00 ex GST to buy."
+      },
+      {
+        "check": null,
+        "method": "demonstration",
+        "reason": "the product revision rests on an assumption that was answered differently",
+        "requirement": "9cd20ffe38328a5e3986aa19adab77144515f07af82e019ed906da034e84a989",
+        "result": {
+          "content": {
+            "artifact": null,
+            "bound": {},
+            "build": null,
+            "by_hub": false,
+            "finding": "Fitted on bench 2.",
+            "method": "demonstration",
+            "outcome": "passed",
+            "product_revision": "c8109e972c532ebc5168bada25c0207d5fb2d0f2a4fbd165ab02010a3c541106",
+            "requirement": "9cd20ffe38328a5e3986aa19adab77144515f07af82e019ed906da034e84a989",
+            "truth": "reported"
+          },
+          "recorded": {
+            "at_ms": 1796000000000,
+            "by": "priya"
+          }
+        },
+        "source": "Mario",
+        "state": "stale",
+        "statement": "Fits the bench."
+      },
+      {
+        "check": null,
+        "method": "test",
+        "reason": "the product revision rests on an assumption that was answered differently",
+        "requirement": "b08eafcb3bba7d60546bff851962d5c78501f73cb055f1cf72341654a9cc3873",
+        "result": {
+          "content": {
+            "artifact": "720ee2b52a8f1aab60f2176dafa2716c2f7c7be694b24a307505d7d9fcd96149",
+            "bound": {},
+            "build": "unit-1",
+            "by_hub": false,
+            "finding": "Held 240 N for 60 s; no slip.",
+            "method": "test",
+            "outcome": "passed",
+            "product_revision": "c8109e972c532ebc5168bada25c0207d5fb2d0f2a4fbd165ab02010a3c541106",
+            "requirement": "b08eafcb3bba7d60546bff851962d5c78501f73cb055f1cf72341654a9cc3873",
+            "truth": "measured"
+          },
+          "recorded": {
+            "at_ms": 1796000000000,
+            "by": "agent-1"
+          }
+        },
+        "source": "Brief, section 3",
+        "state": "stale",
+        "statement": "Holds 200 N without slipping."
+      },
+      {
+        "check": {
+          "build_quantity": 1,
+          "check": "lead_time_at_most",
+          "days": 5
+        },
+        "method": "analysis",
+        "reason": "the product revision rests on an assumption that was answered differently",
+        "requirement": "e296c1f5b898d61acee991b41858b6295d34e37042bf9ba0c69b049ac68eba18",
+        "result": {
+          "content": {
+            "artifact": null,
+            "assumptions": [
+              "5028b468ff22309a309688cf4cdcc186c08b1d7c44286414e125974269e6294f"
+            ],
+            "bound": {
+              "offers": [
+                "62601778402ed299d7bcca421b83dbc3c5cf14c2e20fabb9ba6b8b8fda741a03"
+              ],
+              "sourcing_policy": "34bb95b39b674029e3b3858b8b749081ff72551c4fc31a248e1aa560579a3205"
+            },
+            "build": null,
+            "by_hub": true,
+            "finding": "The longest lead time is 3 day(s); the limit is 5.",
+            "method": "analysis",
+            "outcome": "passed",
+            "product_revision": "c8109e972c532ebc5168bada25c0207d5fb2d0f2a4fbd165ab02010a3c541106",
+            "requirement": "e296c1f5b898d61acee991b41858b6295d34e37042bf9ba0c69b049ac68eba18",
+            "truth": "inferred"
+          },
+          "recorded": {
+            "at_ms": 1796000000000,
+            "by": "agent-1"
+          }
+        },
+        "source": "Brief, section 4",
+        "state": "stale",
+        "statement": "Arrives within 5 days."
+      }
+    ]
+  }
+}

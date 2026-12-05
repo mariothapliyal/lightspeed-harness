@@ -12,23 +12,18 @@ use harness_core::build::BuildCommand;
 use harness_core::product::ProductCommand;
 use harness_core::sourcing::SourcingCommand;
 use harness_core::verification::VerificationCommand;
-use harness_core::{
-    ActorId, BuildId, CatalogueId, Command, Context, Digest, Hub, ProductId, TenantId, ToolResult,
-};
+use harness_core::{BuildId, Command, Context, Digest, Hub, ProductId, TenantId, ToolResult};
 use serde_json::{json, Value};
 
 mod common;
 use common::*;
 
 fn catalogue(hub: &Hub, id: &str, name: &str) {
-    ok(product(
+    common::catalogue(
         hub,
-        "mario",
-        ProductCommand::Sourcing(SourcingCommand::AddCatalogueItem {
-            item: CatalogueId::parse(id).unwrap(),
-            content: serde_json::from_value(json!({ "name": name, "class": "hardware", "attributes": { "size": { "text": "M5" } } })).unwrap(),
-        }),
-    ));
+        id,
+        json!({ "name": name, "class": "hardware", "attributes": { "size": { "text": "M5" } } }),
+    );
 }
 
 fn screw_line() -> Value {
@@ -37,13 +32,7 @@ fn screw_line() -> Value {
 
 /// A stand of four screws, with a matching offer: one pack costs $10.00 ex GST and takes 3 days.
 fn fixture(hub: &Hub) -> Digest {
-    ok(product(
-        hub,
-        "mario",
-        ProductCommand::Sourcing(SourcingCommand::DeclarePolicy {
-            content: serde_json::from_value(json!({ "offer_validity_days": 30, "gst_basis_points": 1500, "approvers": ["mario", "priya"] })).unwrap(),
-        }),
-    ));
+    ok(declare_policy(hub, "mario", &["mario", "priya"]));
     catalogue(hub, "screw", "M5 screw");
     ok(product(
         hub,
@@ -69,26 +58,6 @@ fn fixture(hub: &Hub) -> Digest {
         },
     ));
     revise(hub, None, json!([screw_line()]))
-}
-
-/// Proposes a requirement as an agent and has Mario confirm it.
-fn require(hub: &Hub, content: Value) -> Digest {
-    let added = ok(verify(
-        hub,
-        "agent-1",
-        VerificationCommand::AddRequirement {
-            content: serde_json::from_value(content).unwrap(),
-        },
-    ));
-    let requirement = digest(&added, "requirement");
-    ok(verify(
-        hub,
-        "mario",
-        VerificationCommand::ConfirmRequirement {
-            requirement: requirement.clone(),
-        },
-    ));
-    requirement
 }
 
 fn cost_requirement() -> Value {
@@ -720,7 +689,6 @@ fn a_rejected_assumption_stops_at_the_first_revision_recorded_after_the_answer()
 
 #[test]
 fn a_forged_result_whose_kind_of_truth_does_not_fit_its_method_fails_replay() {
-    use harness_core::event::{EventKind, FsEventLog};
     use harness_core::product::ProductEvent;
     use harness_core::state::TenantState;
     use harness_core::verification::{
@@ -736,27 +704,20 @@ fn a_forged_result_whose_kind_of_truth_does_not_fit_its_method_fails_replay() {
         &hub,
         json!({ "product": "stand", "statement": "Fits the bench.", "source": "Mario", "method": "demonstration" }),
     );
-    let tenant = actor("mario").tenant;
-    let log = FsEventLog::new(dir.path());
-    let honest = log.read(&tenant).unwrap();
+    let honest = honest(dir.path());
     // Each forged entry is replayed on its own after the honest log.
     let forge = |content: ResultContent| {
-        let mut events = honest.clone();
-        let mut forged = log
-            .append_all(
-                &tenant,
-                &ActorId::parse("priya").unwrap(),
-                START,
-                None,
-                vec![EventKind::Product {
-                    record: ProductEvent::Verification {
-                        record: VerificationEvent::ResultRecorded { content },
-                    },
-                }],
-            )
-            .unwrap();
-        events.append(&mut forged);
-        TenantState::replay(&events).unwrap_err().to_string()
+        TenantState::replay(&forged(
+            dir.path(),
+            &honest,
+            "priya",
+            START,
+            vec![ProductEvent::Verification {
+                record: VerificationEvent::ResultRecorded { content },
+            }],
+        ))
+        .unwrap_err()
+        .to_string()
     };
     let result = |requirement: &Digest, method, outcome, truth, by_hub| ResultContent {
         requirement: requirement.clone(),

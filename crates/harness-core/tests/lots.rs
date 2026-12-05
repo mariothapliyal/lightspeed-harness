@@ -14,7 +14,7 @@ use harness_core::lots::UnitCommand;
 use harness_core::product::{Decimal, Item, ProductCommand};
 use harness_core::sourcing::SourcingCommand;
 use harness_core::{
-    ActorId, CatalogueId, Command, Digest, Hub, LotId, PartId, ProductId, SerialId, ToolResult,
+    CatalogueId, Command, Digest, Hub, LotId, PartId, ProductId, SerialId, ToolResult,
 };
 use serde_json::{json, Value};
 
@@ -90,21 +90,12 @@ fn fixture(hub: &Hub) -> Fixture {
             .unwrap(),
     )
     .unwrap();
-    ok(product(
+    ok(declare_policy(hub, "mario", &["mario", "priya"]));
+    catalogue(
         hub,
-        "mario",
-        ProductCommand::Sourcing(SourcingCommand::DeclarePolicy {
-            content: serde_json::from_value(json!({ "offer_validity_days": 30, "gst_basis_points": 1500, "approvers": ["mario", "priya"] })).unwrap(),
-        }),
-    ));
-    ok(product(
-        hub,
-        "mario",
-        ProductCommand::Sourcing(SourcingCommand::AddCatalogueItem {
-            item: CatalogueId::parse("m5x16").unwrap(),
-            content: serde_json::from_value(json!({ "name": "M5 x 16 screw", "class": "screw", "attributes": { "length": { "value": 16, "unit": "mm" } } })).unwrap(),
-        }),
-    ));
+        "m5x16",
+        json!({ "name": "M5 x 16 screw", "class": "screw", "attributes": { "length": { "value": 16, "unit": "mm" } } }),
+    );
     let offer = Digest::parse(
         ok(product(
             hub,
@@ -513,14 +504,11 @@ fn a_substitution_is_refused_once_items_arrived_and_a_mistaken_one_is_withdrawn(
     let dir = tempfile::tempdir().unwrap();
     let hub = hub(dir.path());
     let f = fixture(&hub);
-    ok(product(
+    catalogue(
         &hub,
-        "mario",
-        ProductCommand::Sourcing(SourcingCommand::AddCatalogueItem {
-            item: CatalogueId::parse("m5x20").unwrap(),
-            content: serde_json::from_value(json!({ "name": "M5 x 20 screw", "class": "screw", "attributes": { "length": { "value": 20, "unit": "mm" } } })).unwrap(),
-        }),
-    ));
+        "m5x20",
+        json!({ "name": "M5 x 20 screw", "class": "screw", "attributes": { "length": { "value": 20, "unit": "mm" } } }),
+    );
     let longer = Item::Catalogue(CatalogueId::parse("m5x20").unwrap());
     for name in ["b1", "b2"] {
         ok(build(
@@ -713,17 +701,11 @@ fn a_drafted_procedure_never_has_more_steps_than_the_run_ledger_takes() {
     let mut lines = Vec::new();
     for n in 1..=63 {
         let item = format!("part-{n:03}");
-        ok(product(
+        catalogue(
             &hub,
-            "mario",
-            ProductCommand::Sourcing(SourcingCommand::AddCatalogueItem {
-                item: CatalogueId::parse(&item).unwrap(),
-                content: serde_json::from_value(
-                    json!({ "name": item, "class": "hardware", "attributes": {} }),
-                )
-                .unwrap(),
-            }),
-        ));
+            &item,
+            json!({ "name": item, "class": "hardware", "attributes": {} }),
+        );
         lines.push(json!({ "designator": format!("F{n}"), "item": { "catalogue": item }, "quantity": { "value": 1, "unit": "each" }, "route": "buy" }));
     }
     let wide = Digest::parse(
@@ -796,10 +778,9 @@ fn a_drafted_procedure_never_has_more_steps_than_the_run_ledger_takes() {
 #[test]
 fn a_forged_assembly_confirmation_that_names_no_plan_fails_replay() {
     use harness_core::build::BuildEvent;
-    use harness_core::event::{EventKind, FsEventLog};
+
     use harness_core::lots::UnitEvent;
     use harness_core::product::ProductEvent;
-    use harness_core::state::TenantState;
 
     let dir = tempfile::tempdir().unwrap();
     let hub = hub(dir.path());
@@ -815,29 +796,20 @@ fn a_forged_assembly_confirmation_that_names_no_plan_fails_replay() {
                 .unwrap(),
         },
     ));
-    let tenant = actor("mario").tenant;
-    let log = FsEventLog::new(dir.path());
-    let mut events = log.read(&tenant).unwrap();
-    let mut forged = log
-        .append_all(
-            &tenant,
-            &ActorId::parse("mario").unwrap(),
-            1_796_000_000_000,
-            None,
-            vec![EventKind::Product {
-                record: ProductEvent::Build {
-                    record: BuildEvent::Units {
-                        record: UnitEvent::AssemblyConfirmed {
-                            revision: f.stand.clone(),
-                            plan: None,
-                        },
-                    },
+    let error = forge(
+        dir.path(),
+        "mario",
+        ProductEvent::Build {
+            record: BuildEvent::Units {
+                record: UnitEvent::AssemblyConfirmed {
+                    revision: f.stand.clone(),
+                    plan: None,
                 },
-            }],
-        )
-        .unwrap();
-    events.append(&mut forged);
-    let error = TenantState::replay(&events).unwrap_err().to_string();
+            },
+        },
+    )
+    .unwrap_err()
+    .to_string();
     assert!(error.contains("names no plan"), "{error}");
 }
 

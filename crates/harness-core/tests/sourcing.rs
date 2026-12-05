@@ -872,7 +872,6 @@ fn a_cost_too_large_to_hold_is_refused_not_wrapped() {
 /// rates, when it is declared and when its log entry is read back.
 #[test]
 fn a_policy_with_too_many_approvers_or_rates_is_refused_when_planned_and_on_replay() {
-    use harness_core::event::{EventKind, FsEventLog};
     use harness_core::product::ProductEvent;
     use harness_core::sourcing::{SourcingEvent, MAX_APPROVERS, MAX_EXCHANGE_RATES};
     use harness_core::state::TenantState;
@@ -903,23 +902,16 @@ fn a_policy_with_too_many_approvers_or_rates_is_refused_when_planned_and_on_repl
         let w = world();
         refused(&sourcing(&w.hub, "mario", content.clone()), needle);
         let dir = tempfile::tempdir().unwrap();
-        let tenant = actor("mario").tenant;
-        let log = FsEventLog::new(dir.path());
-        let events = log
-            .append_all(
-                &tenant,
-                &ActorId::parse("mario").unwrap(),
-                START,
-                None,
-                vec![EventKind::Product {
-                    record: ProductEvent::Sourcing {
-                        record: SourcingEvent::PolicyDeclared {
-                            content: serde_json::from_value(content["content"].clone()).unwrap(),
-                        },
-                    },
-                }],
-            )
-            .unwrap();
+        let events = append_forged(
+            dir.path(),
+            "mario",
+            START,
+            vec![ProductEvent::Sourcing {
+                record: SourcingEvent::PolicyDeclared {
+                    content: serde_json::from_value(content["content"].clone()).unwrap(),
+                },
+            }],
+        );
         let error = TenantState::replay(&events).unwrap_err();
         assert!(error.to_string().contains(needle), "{error}");
     }

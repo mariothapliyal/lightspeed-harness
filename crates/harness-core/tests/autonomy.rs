@@ -22,11 +22,9 @@ use harness_core::build::{BuildCommand, LineRef, Source, Status};
 use harness_core::design::{
     DesignCommand, DesignWorker, FileBytes, RebuildInput, SourceInput, SubmitInput, WorkerId,
 };
-use harness_core::event::{EventKind, FsEventLog};
 use harness_core::gate::{Basis, GateCommand, GateEvent, Level};
 use harness_core::product::{ProductCommand, ProductEvent};
 use harness_core::sourcing::SourcingCommand;
-use harness_core::state::TenantState;
 use harness_core::study::{Reported, StudyCommand};
 use harness_core::verification::VerificationCommand;
 use harness_core::{
@@ -144,73 +142,7 @@ fn revise(hub: &Hub, who: &str, parent: &Digest, screws: u64, plate: &Digest) ->
 }
 
 fn fixture(hub: &Hub) -> Fixture {
-    ok(hub.execute(
-        &Context {
-            tenant: TenantId::parse("shop").unwrap(),
-            ..actor("mario")
-        },
-        Command::DeclarePriceBook {
-            content: serde_json::from_value(json!({
-                "materials": { "6061-T6": { "density_kg_m3": 2700.0, "price_per_kg_cents": 1000, "removal_rate_mm3_min": 5000.0 } },
-                "machine_rate_cents_per_hour": { "mill": 6000 }, "setup_cents": 250, "per_hole_minutes": 0.25,
-                "stock_allowance_mm_per_side": 1.0, "gst_basis_points": 1500, "validity_days": 2
-            }))
-            .unwrap(),
-        },
-    ));
-    ok(product(
-        hub,
-        "mario",
-        ProductCommand::Sourcing(SourcingCommand::DeclarePolicy {
-            content: serde_json::from_value(json!({ "offer_validity_days": 30, "gst_basis_points": 1500, "approvers": ["mario"] })).unwrap(),
-        }),
-    ));
-    ok(product(
-        hub,
-        "mario",
-        ProductCommand::Sourcing(SourcingCommand::AddCatalogueItem {
-            item: CatalogueId::parse("screw").unwrap(),
-            content: serde_json::from_value(json!({
-                "name": "M5 x 16 screw", "class": "screw",
-                "attributes": { "thread": { "text": "M5" }, "length": { "value": 16, "unit": "mm" }, "mass": { "value": 2.5, "unit": "g" } }
-            }))
-            .unwrap(),
-        }),
-    ));
-    offer(
-        hub,
-        json!({
-            "item": { "catalogue": "screw" }, "supplier": "fastener-co", "url": "https://example.com/screw",
-            "price": { "minor_units": 115, "currency": "NZD", "gst": "included" },
-            "pack": { "value": 10, "unit": "each" }, "lead_time_days": 3,
-            "attributes": { "thread": { "text": "M5" }, "length": { "value": 16, "unit": "mm" }, "mass": { "value": 2.5, "unit": "g" } }
-        }),
-        "<html>screws</html>",
-    );
-    let submitted = ok(submit(hub, "agent-1", "plate", "plate = box(100, 60, 10)"));
-    let plate = Digest::parse(
-        submitted.metadata["outputs"]["plate"]["revision"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap();
-    offer(
-        hub,
-        json!({
-            "item": { "part_revision": plate }, "supplier": "cnc-co", "url": "https://example.com/plate",
-            "price": { "minor_units": 5000, "currency": "NZD", "gst": "excluded" },
-            "pack": { "value": 1, "unit": "each" }, "lead_time_days": 10
-        }),
-        "<html>plate</html>",
-    );
-    ok(product(
-        hub,
-        "mario",
-        ProductCommand::Create {
-            product: box_id(),
-            name: "Plate with screws".into(),
-        },
-    ));
+    let plate = box_fixture(hub).plate;
     let first = digest(
         &ok(product(
             hub,
@@ -262,28 +194,13 @@ fn placed_plate_only(hub: &Hub, f: &Fixture) -> Digest {
 }
 
 fn require_cost(hub: &Hub) -> Digest {
-    let requirement = digest(
-        &ok(product(
-            hub,
-            "agent-1",
-            ProductCommand::Verify(VerificationCommand::AddRequirement {
-                content: serde_json::from_value(json!({
-                    "product": "box", "statement": "Costs at most $100.00 ex GST to buy one.", "source": "Brief",
-                    "method": "analysis", "check": { "check": "cost_at_most", "build_quantity": 1, "cents_ex_gst": 10000 }
-                }))
-                .unwrap(),
-            }),
-        )),
-        "requirement",
-    );
-    ok(product(
+    require(
         hub,
-        "mario",
-        ProductCommand::Verify(VerificationCommand::ConfirmRequirement {
-            requirement: requirement.clone(),
+        json!({
+            "product": "box", "statement": "Costs at most $100.00 ex GST to buy one.", "source": "Brief",
+            "method": "analysis", "check": { "check": "cost_at_most", "build_quantity": 1, "cents_ex_gst": 10000 }
         }),
-    ));
-    requirement
+    )
 }
 
 fn declare(hub: &Hub, class: &str, level: &str) -> ToolResult {
@@ -1264,17 +1181,11 @@ fn at_d4_an_agent_still_cannot_do_what_needs_a_person() {
         before,
     );
     // An offer for an item on no classed product: anyone may still reject it, as in step 2.
-    ok(product(
+    catalogue(
         hub,
-        "mario",
-        ProductCommand::Sourcing(SourcingCommand::AddCatalogueItem {
-            item: CatalogueId::parse("washer").unwrap(),
-            content: serde_json::from_value(
-                json!({ "name": "M5 washer", "class": "washer", "attributes": {} }),
-            )
-            .unwrap(),
-        }),
-    ));
+        "washer",
+        json!({ "name": "M5 washer", "class": "washer", "attributes": {} }),
+    );
     let washer = offer(
         hub,
         json!({
@@ -1355,24 +1266,6 @@ fn at_d4_an_agent_still_cannot_do_what_needs_a_person() {
     hub.verify(&actor("mario").tenant).unwrap();
 }
 
-/// Appends `record`, signed by `who`, after the honest log and replays it.
-fn forge(w: &World, who: &str, record: ProductEvent) -> Result<TenantState, Error> {
-    let tenant = actor("mario").tenant;
-    let log = FsEventLog::new(w.root.path());
-    let mut events = log.read(&tenant).unwrap();
-    let mut forged = log
-        .append_all(
-            &tenant,
-            &ActorId::parse(who).unwrap(),
-            START,
-            None,
-            vec![EventKind::Product { record }],
-        )
-        .unwrap();
-    events.append(&mut forged);
-    TenantState::replay(&events)
-}
-
 fn forged_pass(revision: &Digest, level: Level, approver: &str, basis: Basis) -> ProductEvent {
     ProductEvent::Gate {
         record: GateEvent::Passed {
@@ -1394,7 +1287,7 @@ fn a_forged_agent_pass_fails_replay() {
         require_cost(hub);
         class_at(hub, DesignLevel::D4);
         let error = forge(
-            &w,
+            w.root.path(),
             "agent-1",
             forged_pass(&f.first, Level::Pilot, "agent-1", Basis::default()),
         )
@@ -1425,7 +1318,7 @@ fn a_forged_agent_pass_fails_replay() {
     };
     let (w, first, basis) = at_d2();
     let error = forge(
-        &w,
+        w.root.path(),
         "agent-1",
         forged_pass(&first, Level::Concept, "agent-1", basis),
     )
@@ -1434,7 +1327,7 @@ fn a_forged_agent_pass_fails_replay() {
     // The same pass in a person's name is refused when an agent signed it.
     let (w, first, basis) = at_d2();
     let error = forge(
-        &w,
+        w.root.path(),
         "agent-1",
         forged_pass(&first, Level::Concept, "mario", basis),
     )
@@ -1443,7 +1336,7 @@ fn a_forged_agent_pass_fails_replay() {
     // Signed by the person it names, it replays.
     let (w, first, basis) = at_d2();
     forge(
-        &w,
+        w.root.path(),
         "mario",
         forged_pass(&first, Level::Concept, "mario", basis),
     )
@@ -1457,7 +1350,7 @@ fn a_forged_autonomy_decision_by_an_agent_fails_replay() {
     fixture(hub);
     ok(declare(hub, "bolted", "D1"));
     let error = forge(
-        &w,
+        w.root.path(),
         "agent-1",
         ProductEvent::Autonomy {
             record: serde_json::from_value(json!({
@@ -1610,7 +1503,7 @@ fn a_forged_level_above_the_ceiling_fails_replay() {
     fixture(hub);
     let run = class_at(hub, DesignLevel::D2);
     let error = forge(
-        &w,
+        w.root.path(),
         "mario",
         ProductEvent::Autonomy {
             record: serde_json::from_value(json!({
@@ -1621,19 +1514,6 @@ fn a_forged_level_above_the_ceiling_fails_replay() {
     )
     .unwrap_err();
     assert!(error.to_string().contains("autonomy ceiling"), "{error}");
-}
-
-fn declare_policy(hub: &Hub, who: &str, approvers: &[&str]) -> ToolResult {
-    product(
-        hub,
-        who,
-        ProductCommand::Sourcing(SourcingCommand::DeclarePolicy {
-            content: serde_json::from_value(
-                json!({ "offer_validity_days": 30, "gst_basis_points": 1500, "approvers": approvers }),
-            )
-            .unwrap(),
-        }),
-    )
 }
 
 #[test]
@@ -1663,7 +1543,7 @@ fn only_a_current_approver_changes_the_sourcing_policy() {
 
     // A forged redeclaration by a non-approver fails replay.
     let error = forge(
-        &w,
+        w.root.path(),
         "agent-1",
         ProductEvent::Sourcing {
             record: serde_json::from_value(json!({
@@ -1684,18 +1564,14 @@ fn only_a_current_approver_changes_the_sourcing_policy() {
 /// longer screw recorded by mario: an alternate that waits for an approver.
 fn alternate_waiting(hub: &Hub) -> Digest {
     ok(declare_policy(hub, "mario", &["mario", "priya"]));
-    ok(product(
+    catalogue(
         hub,
-        "mario",
-        ProductCommand::Sourcing(SourcingCommand::AddCatalogueItem {
-            item: CatalogueId::parse("m5-screw").unwrap(),
-            content: serde_json::from_value(json!({
-                "name": "M5 screw", "class": "screw",
-                "attributes": { "length": { "value": 16, "unit": "mm" } }
-            }))
-            .unwrap(),
+        "m5-screw",
+        json!({
+            "name": "M5 screw", "class": "screw",
+            "attributes": { "length": { "value": 16, "unit": "mm" } }
         }),
-    ));
+    );
     let offer = ok(product(
         hub,
         "mario",
@@ -1725,12 +1601,12 @@ fn a_forged_approval_by_the_offers_recorder_fails_replay() {
     let w = world();
     let offer = alternate_waiting(&w.hub);
     let approval = json!({ "sourcing": "alternate_approved", "offer": offer });
-    let error = forge(&w, "mario", forged_sourcing(approval.clone())).unwrap_err();
+    let error = forge(w.root.path(), "mario", forged_sourcing(approval.clone())).unwrap_err();
     assert!(error.to_string().contains("recorded this offer"), "{error}");
     // Signed by an agent, it is refused as not a named person.
     let w = world();
     alternate_waiting(&w.hub);
-    let error = forge(&w, "agent-1", forged_sourcing(approval.clone())).unwrap_err();
+    let error = forge(w.root.path(), "agent-1", forged_sourcing(approval.clone())).unwrap_err();
     assert!(
         error.to_string().contains("not a declared approver"),
         "{error}"
@@ -1738,7 +1614,7 @@ fn a_forged_approval_by_the_offers_recorder_fails_replay() {
     // Signed by another approver, it replays.
     let w = world();
     alternate_waiting(&w.hub);
-    let state = forge(&w, "priya", forged_sourcing(approval)).unwrap();
+    let state = forge(w.root.path(), "priya", forged_sourcing(approval)).unwrap();
     assert_eq!(
         state.products.sourcing.offers[&offer]
             .approved_by
@@ -1754,7 +1630,12 @@ fn a_forged_preference_set_by_a_non_approver_fails_replay() {
         json!({ "sourcing": "catalogue_preference_set", "item": "m5-screw", "preferred": true });
     let w = world();
     alternate_waiting(&w.hub);
-    let error = forge(&w, "agent-1", forged_sourcing(preference.clone())).unwrap_err();
+    let error = forge(
+        w.root.path(),
+        "agent-1",
+        forged_sourcing(preference.clone()),
+    )
+    .unwrap_err();
     assert!(
         error.to_string().contains("set a preferred item"),
         "{error}"
@@ -1762,7 +1643,7 @@ fn a_forged_preference_set_by_a_non_approver_fails_replay() {
     // Signed by an approver, it replays.
     let w = world();
     alternate_waiting(&w.hub);
-    let state = forge(&w, "mario", forged_sourcing(preference)).unwrap();
+    let state = forge(w.root.path(), "mario", forged_sourcing(preference)).unwrap();
     assert!(state.products.sourcing.catalogue[&CatalogueId::parse("m5-screw").unwrap()].preferred);
 }
 
@@ -1774,7 +1655,9 @@ fn person_only(setup: impl Fn(&Hub, &Fixture) -> ProductEvent, action: &str) {
     let w = world();
     let f = fixture(&w.hub);
     let record = setup(&w.hub, &f);
-    let error = forge(&w, "agent-1", record).unwrap_err().to_string();
+    let error = forge(w.root.path(), "agent-1", record)
+        .unwrap_err()
+        .to_string();
     assert!(
         error.contains("not a declared approver") && error.contains(action),
         "{error}"
@@ -1782,7 +1665,7 @@ fn person_only(setup: impl Fn(&Hub, &Fixture) -> ProductEvent, action: &str) {
     let w = world();
     let f = fixture(&w.hub);
     let record = setup(&w.hub, &f);
-    forge(&w, "mario", record).unwrap();
+    forge(w.root.path(), "mario", record).unwrap();
 }
 
 /// Starts build `b1` of the fixture's first revision, as a named person.
@@ -1870,7 +1753,7 @@ fn a_forged_line_in_hand_by_an_agent_fails_replay() {
     let w = world();
     let f = fixture(&w.hub);
     let record = set("ordered")(&w.hub, &f);
-    forge(&w, "agent-1", record).unwrap();
+    forge(w.root.path(), "agent-1", record).unwrap();
 }
 
 #[test]
@@ -2209,7 +2092,7 @@ fn a_forged_suite_run_or_ceiling_that_breaks_its_rule_fails_replay() {
     ok(declare(&w.hub, "bolted", "D1"));
     let content = report("bolted", "strong", "model-a", STRONG);
     let error = forge(
-        &w,
+        w.root.path(),
         "mario",
         ProductEvent::Autonomy {
             record: serde_json::from_value(json!({
@@ -2226,7 +2109,7 @@ fn a_forged_suite_run_or_ceiling_that_breaks_its_rule_fails_replay() {
     let w = world();
     fixture(&w.hub);
     let error = forge(
-        &w,
+        w.root.path(),
         "mario",
         ProductEvent::Autonomy {
             record: serde_json::from_value(json!({

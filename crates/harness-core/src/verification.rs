@@ -20,7 +20,7 @@ use crate::ids::{ActorId, BuildId, Digest, ProductId};
 use crate::product::{Decimal, Item, ProductEvent, ProductState};
 use crate::result::ToolResult;
 use crate::sourcing::{dollars_text, BuildCost, Env};
-use crate::state::{TenantState, MAX_FIELD_LEN};
+use crate::state::{statement, TenantState, MAX_STATEMENT_LEN};
 
 /// How a requirement is verified.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,6 +34,28 @@ pub enum Method {
     Test,
     /// A named person witnessed it work.
     Demonstration,
+}
+
+impl Method {
+    /// The name a record writes for it.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Analysis => "analysis",
+            Self::Inspection => "inspection",
+            Self::Test => "test",
+            Self::Demonstration => "demonstration",
+        }
+    }
+
+    /// The kind of truth a result by this method is, when no hub check
+    /// decides it.
+    fn truth(self) -> Truth {
+        match self {
+            Self::Analysis => Truth::Simulated,
+            Self::Inspection | Self::Test => Truth::Measured,
+            Self::Demonstration => Truth::Reported,
+        }
+    }
 }
 
 /// A check the hub can run by itself on a product revision.
@@ -207,6 +229,17 @@ pub enum Outcome {
     Uncertain,
 }
 
+impl Outcome {
+    /// Passed when `passed`, else failed.
+    pub(crate) fn of(passed: bool) -> Self {
+        if passed {
+            Self::Passed
+        } else {
+            Self::Failed
+        }
+    }
+}
+
 /// The kind of truth a result is. Kinds are never mixed silently.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -230,13 +263,23 @@ pub struct Bound {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub structural_report: Option<Digest>,
     /// The stored facts of the assembly check an assembly check read. Results
-    /// recorded before `assembly_check` was kept name only this.
+    /// recorded before `assembly_check` was kept name only this; such a
+    /// result is no longer current once an assembly check exists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assembly_facts: Option<Digest>,
     /// The digest of the whole content of the assembly check an assembly
     /// check read: facts, price book, outcomes, mass and interfaces.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assembly_check: Option<Digest>,
+}
+
+/// Why a requirement's latest result no longer counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stale {
+    /// It rests on an assumption that was answered differently.
+    RestsOnRejected,
+    /// A hub result whose offers, quotes, policy or read record changed.
+    Superseded,
 }
 
 /// One result for one requirement on one exact product revision.
@@ -260,6 +303,31 @@ pub struct ResultContent {
     /// Assumptions the result rests on.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assumptions: Vec<Digest>,
+}
+
+impl ResultContent {
+    /// The result of a hub check of `revision`, as `run_check` gives it.
+    pub(crate) fn by_hub(
+        requirement: Digest,
+        revision: Digest,
+        check: &Check,
+        (outcome, finding, bound): (Outcome, String, Bound),
+        assumptions: Vec<Digest>,
+    ) -> Self {
+        Self {
+            requirement,
+            product_revision: revision,
+            method: Method::Analysis,
+            outcome,
+            truth: check.truth(),
+            by_hub: true,
+            finding,
+            bound,
+            build: None,
+            artifact: None,
+            assumptions,
+        }
+    }
 }
 
 /// A result a caller states. The hub fills in the rest.
@@ -442,7 +510,7 @@ pub struct VerificationState {
 }
 
 /// The longest text field of a verification record, in bytes.
-const MAX_FINDING_LEN: usize = MAX_FIELD_LEN * 4;
+const MAX_FINDING_LEN: usize = MAX_STATEMENT_LEN;
 
 /// Cuts a finding the hub wrote to at most `max` bytes, on a character
 /// boundary, ending with how many bytes were left out.
@@ -462,10 +530,6 @@ fn cut_finding(text: String, max: usize) -> String {
         text.get(..cut).unwrap_or_default(),
         text.len().saturating_sub(cut)
     )
-}
-
-pub(crate) fn nonblank(what: &'static str, value: &str) -> Result<()> {
-    crate::state::check_text(what, value, MAX_FINDING_LEN)
 }
 
 impl VerificationState {
@@ -571,11 +635,9 @@ impl VerificationState {
                         format!("an identical requirement {requirement} already exists"),
                     ));
                 }
-                if !products.products.contains_key(&content.product) {
-                    return Err(Error::not_found("product", &content.product));
-                }
-                nonblank("requirement statement", &content.statement)?;
-                nonblank("requirement source", &content.source)?;
+                products.product(&content.product)?;
+                statement("requirement statement", &content.statement)?;
+                statement("requirement source", &content.source)?;
                 match (&content.check, content.method) {
                     (Some(_), Some(Method::Analysis)) | (None, _) => {}
                     (Some(_), _) => {
@@ -595,7 +657,7 @@ impl VerificationState {
                     Some(
                         Check::DeflectionAtMost { feature, .. }
                         | Check::FirstFrequencyAtLeast { feature, .. },
-                    ) => nonblank("check feature", feature),
+                    ) => statement("check feature", feature),
                     _ => Ok(()),
                 }
             }
@@ -618,10 +680,10 @@ impl VerificationState {
                 if !tenant.artifacts.contains_key(&content.report) {
                     return Err(Error::not_found("artifact", &content.report));
                 }
-                nonblank("feature", &content.feature)?;
-                nonblank("engine name", &content.engine.name)?;
-                nonblank("engine version", &content.engine.version)?;
-                nonblank("engine sha256", &content.engine.sha256)?;
+                statement("feature", &content.feature)?;
+                statement("engine name", &content.engine.name)?;
+                statement("engine version", &content.engine.version)?;
+                statement("engine sha256", &content.engine.sha256)?;
                 if content.converged != content.failure.is_none() {
                     return Err(Error::invalid(
                         "structural report",
@@ -629,7 +691,7 @@ impl VerificationState {
                     ));
                 }
                 if let Some(failure) = &content.failure {
-                    nonblank("failure", failure)?;
+                    statement("failure", failure)?;
                 }
                 Ok(())
             }
@@ -653,12 +715,12 @@ impl VerificationState {
                         format!("{requirement} is already withdrawn"),
                     ));
                 }
-                nonblank("reason", reason)
+                statement("reason", reason)
             }
             VerificationEvent::ResultRecorded { content } => {
                 let requirement = self.in_force(&content.requirement)?;
                 revision_of(&content.product_revision, &requirement.content.product)?;
-                nonblank("finding", &content.finding)?;
+                statement("finding", &content.finding)?;
                 match requirement.content.method {
                     Some(method) if method == content.method => {}
                     Some(method) => {
@@ -686,9 +748,7 @@ impl VerificationState {
                 // The kind of truth follows from the check or the method, as planning sets it.
                 let truth = match (&requirement.content.check, content.method) {
                     (Some(check), _) => check.truth(),
-                    (None, Method::Analysis) => Truth::Simulated,
-                    (None, Method::Inspection | Method::Test) => Truth::Measured,
-                    (None, Method::Demonstration) => Truth::Reported,
+                    (None, method) => method.truth(),
                 };
                 if content.truth != truth {
                     return Err(Error::invalid(
@@ -760,11 +820,9 @@ impl VerificationState {
                         format!("an identical assumption {assumption} already exists"),
                     ));
                 }
-                if !products.products.contains_key(&content.product) {
-                    return Err(Error::not_found("product", &content.product));
-                }
-                nonblank("question", &content.question)?;
-                nonblank("assumed answer", &content.assumed)
+                products.product(&content.product)?;
+                statement("question", &content.question)?;
+                statement("assumed answer", &content.assumed)
             }
             VerificationEvent::AssumptionRestedOn {
                 assumption,
@@ -799,7 +857,7 @@ impl VerificationState {
                 }
                 match (confirmed, answer) {
                     (true, None) => Ok(()),
-                    (false, Some(answer)) => nonblank("answer", answer),
+                    (false, Some(answer)) => statement("answer", answer),
                     _ => Err(Error::invalid(
                         "answer",
                         "confirm the assumption, or give the different answer",
@@ -985,29 +1043,17 @@ impl ProductState {
         env: &Env<'_>,
     ) -> Result<(Outcome, String, Bound)> {
         let costed = |build: u32| -> std::result::Result<(BuildCost, Bound), String> {
-            let rolled = self
+            let (build, read) = self
                 .sourcing
-                .roll_up(revision, &[build], self, tenant, env)
+                .cost_at(revision, build, self, tenant, env)
                 .map_err(|error| error.to_string())?;
             let bound = Bound {
-                sourcing_policy: Some(rolled.bound.sourcing_policy),
-                offers: rolled.bound.offers.into_iter().collect(),
-                quotes: rolled.bound.quotes.into_iter().collect(),
+                sourcing_policy: Some(read.sourcing_policy),
+                offers: read.offers.into_iter().collect(),
+                quotes: read.quotes.into_iter().collect(),
                 ..Bound::default()
             };
-            let build = rolled
-                .builds
-                .into_iter()
-                .next()
-                .ok_or_else(|| "the roll-up returned no build".to_owned())?;
             Ok((build, bound))
-        };
-        let decide = |passed: bool| {
-            if passed {
-                Outcome::Passed
-            } else {
-                Outcome::Failed
-            }
         };
         Ok(match check {
             Check::CostAtMost {
@@ -1023,7 +1069,7 @@ impl ProductState {
                     let total = build.priced_to_buy.ex_gst_cents;
                     if build.complete {
                         (
-                            decide(total <= *cents_ex_gst),
+                            Outcome::of(total <= *cents_ex_gst),
                             format!("Cost to buy {build_quantity} is {} ex GST; the limit is {} ex GST.", dollars_text(total), dollars_text(*cents_ex_gst)),
                             bound,
                         )
@@ -1055,7 +1101,7 @@ impl ProductState {
                             bound,
                         ),
                         Some(longest) if not_stated == 0 => (
-                            decide(longest <= u64::from(*days)),
+                            Outcome::of(longest <= u64::from(*days)),
                             format!("The longest lead time is {longest} day(s); the limit is {days}."),
                             bound,
                         ),
@@ -1095,7 +1141,7 @@ impl ProductState {
             })?,
             Check::MassAtMost { grams } => self.decide_from_assembly(revision, |record| match record.content.mass_mg {
                 Some(mg) => (
-                    decide(u128::from(mg) * 1000 <= u128::from(grams.micro())),
+                    Outcome::of(u128::from(mg) * 1000 <= u128::from(grams.micro())),
                     format!("The assembly weighs {:.3} g; the limit is {grams} g.", mg as f64 / 1000.0),
                 ),
                 None => (
@@ -1104,7 +1150,7 @@ impl ProductState {
                 ),
             })?,
             Check::DeflectionAtMost { feature, mm } => self.decide_from_structural(revision, feature, |measured, label| (
-                decide(measured.deflection_mm.unsigned_abs_micro() <= mm.micro()),
+                Outcome::of(measured.deflection_mm.unsigned_abs_micro() <= mm.micro()),
                 format!(
                     "{label}: deflection {} mm; the limit is {mm} mm either way.",
                     measured.deflection_mm
@@ -1112,7 +1158,7 @@ impl ProductState {
             )),
             Check::FirstFrequencyAtLeast { feature, hz } => self.decide_from_structural(revision, feature, |measured, label| match measured.first_frequency_hz {
                 Some(found) => (
-                    decide(found.micro() >= hz.micro()),
+                    Outcome::of(found.micro() >= hz.micro()),
                     format!("{label}: first natural frequency {found} Hz; the least allowed is {hz} Hz."),
                 ),
                 None => (
@@ -1127,7 +1173,7 @@ impl ProductState {
                     .map(|(item, _, _)| item)
                     .collect();
                 (
-                    decide(items.len() <= *count as usize),
+                    Outcome::of(items.len() <= *count as usize),
                     format!(
                         "The product has {} different item(s); the limit is {count}.",
                         items.len()
@@ -1221,28 +1267,53 @@ impl ProductState {
     }
 
     /// Whether the assembly check a result read is the latest one of
-    /// `revision`. A result recorded before the whole check was bound names
-    /// only its facts.
+    /// `revision`. A result that read no check is current only while there is
+    /// none.
     pub(crate) fn read_latest_assembly_check(
         &self,
         revision: &Digest,
         bound: &Bound,
     ) -> Result<bool> {
         let latest = self.assembly.latest(revision);
-        Ok(match &bound.assembly_check {
-            Some(read) => {
-                latest
-                    .map(|record| canonical::digest(&record.content))
-                    .transpose()?
-                    .as_ref()
-                    == Some(read)
+        Ok(latest
+            .map(|record| canonical::digest(&record.content))
+            .transpose()?
+            == bound.assembly_check)
+    }
+
+    /// Why a requirement's latest result no longer counts, tested in this
+    /// order: it rests on an assumption answered differently, or it is a hub
+    /// result whose bound is not current. With no `env` (a gate acceptance on
+    /// replay) only the first is tested.
+    pub(crate) fn result_stale(
+        &self,
+        check: Option<&Check>,
+        revision: &Digest,
+        result: &ResultContent,
+        env: Option<&Env<'_>>,
+    ) -> Result<Option<Stale>> {
+        let rests_on_rejected = result.assumptions.iter().any(|assumption| {
+            self.verification
+                .assumptions
+                .get(assumption)
+                .is_some_and(AssumptionRecord::is_rejected)
+        });
+        if rests_on_rejected {
+            return Ok(Some(Stale::RestsOnRejected));
+        }
+        Ok(match env {
+            Some(env)
+                if result.by_hub
+                    && !self.bound_is_current(check, revision, &result.bound, env)? =>
+            {
+                Some(Stale::Superseded)
             }
-            None => latest.map(|record| &record.content.facts) == bound.assembly_facts.as_ref(),
+            _ => None,
         })
     }
 
-    /// Whether what a hub result was computed from is still current: for a
-    /// structural or assembly check, the latest record it reads is the one it read.
+    /// Whether what a hub result was computed from is still current: nothing
+    /// `read_changes` or `sourcing_changes` would list.
     pub(crate) fn bound_is_current(
         &self,
         check: Option<&Check>,
@@ -1250,6 +1321,21 @@ impl ProductState {
         bound: &Bound,
         env: &Env<'_>,
     ) -> Result<bool> {
+        Ok(self.read_changes(check, revision, bound)?.is_empty()
+            && self.sourcing_changes(bound, env)?.is_empty())
+    }
+
+    /// Why the record a structural or assembly check result read no longer
+    /// stands for `revision`: a newer structural record or assembly check is
+    /// recorded, or the product's interfaces changed since the latest
+    /// assembly check.
+    pub(crate) fn read_changes(
+        &self,
+        check: Option<&Check>,
+        revision: &Digest,
+        bound: &Bound,
+    ) -> Result<Vec<String>> {
+        let mut causes = Vec::new();
         match check {
             Some(
                 Check::DeflectionAtMost { feature, .. }
@@ -1260,19 +1346,27 @@ impl ProductState {
                     .latest_structural(revision, feature)
                     .map(|record| &record.content.report);
                 if latest != bound.structural_report.as_ref() {
-                    return Ok(false);
+                    causes.push(format!("a newer structural record for feature \"{feature}\" on the old revision is recorded than the one the result read"));
                 }
             }
             Some(Check::NoInterference | Check::InterfacesMatch | Check::MassAtMost { .. }) => {
-                let latest = self.assembly.latest(revision);
-                let same = self.read_latest_assembly_check(revision, bound)?;
+                if !self.read_latest_assembly_check(revision, bound)? {
+                    causes.push(
+                        "a newer assembly check of the old revision is recorded than the one the result read"
+                            .to_owned(),
+                    );
+                }
                 // A check judged against interfaces that have changed since is not current.
-                let current = latest.is_none()
-                    || self.revisions.get(revision).is_some_and(|content| {
-                        self.assembly.is_current(revision, &content.product)
-                    });
-                if !same || !current {
-                    return Ok(false);
+                if self.assembly.latest(revision).is_some()
+                    && !self
+                        .revisions
+                        .get(revision)
+                        .is_some_and(|content| self.assembly.is_current(revision, &content.product))
+                {
+                    causes.push(
+                        "the product's interfaces changed after the latest assembly check of the old revision"
+                            .to_owned(),
+                    );
                 }
             }
             Some(
@@ -1282,6 +1376,12 @@ impl ProductState {
             )
             | None => {}
         }
+        Ok(causes)
+    }
+
+    /// The offers, quotes and policy a hub check used that are no longer current.
+    pub(crate) fn sourcing_changes(&self, bound: &Bound, env: &Env<'_>) -> Result<Vec<String>> {
+        let mut causes = Vec::new();
         if let Some(policy) = &bound.sourcing_policy {
             let current = self
                 .sourcing
@@ -1290,19 +1390,36 @@ impl ProductState {
                 .map(crate::sourcing::SourcingPolicy::id)
                 .transpose()?;
             if current.as_ref() != Some(policy) {
-                return Ok(false);
+                causes.push(format!(
+                    "the sourcing policy {} it used was replaced",
+                    policy.short()
+                ));
             }
         }
-        let offers_current = bound.offers.iter().all(|offer| {
-            self.sourcing.offers.get(offer).is_some_and(|record| {
-                record.rejected.is_none() && !self.sourcing.is_stale(record, env.now_ms)
-            })
-        });
-        let quotes_current = bound
-            .quotes
-            .iter()
-            .all(|quote| env.valid_quotes.iter().any(|(digest, _)| *digest == quote));
-        Ok(offers_current && quotes_current)
+        for offer in &bound.offers {
+            match self.sourcing.offers.get(offer) {
+                Some(record) if record.rejected.is_some() => {
+                    causes.push(format!("offer {} it used was rejected", offer.short()));
+                }
+                Some(record) if self.sourcing.is_stale(record, env.now_ms) => {
+                    causes.push(format!(
+                        "offer {} it used is past its validity period",
+                        offer.short()
+                    ));
+                }
+                Some(_) => {}
+                None => causes.push(format!("offer {} it used is not recorded", offer.short())),
+            }
+        }
+        for quote in &bound.quotes {
+            if !env.valid_quotes.iter().any(|(digest, _)| *digest == quote) {
+                causes.push(format!(
+                    "quote {} it used is no longer valid",
+                    quote.short()
+                ));
+            }
+        }
+        Ok(causes)
     }
 
     /// Works out what a verification command will record and what it replies.
@@ -1335,8 +1452,6 @@ impl ProductState {
                 ))
             }
             VerificationCommand::ConfirmRequirement { requirement } => {
-                self.sourcing
-                    .require_approver(env.actor, "confirm a product requirement")?;
                 let result =
                     ToolResult::success(format!("Confirmed product requirement {requirement}."))
                         .meta("requirement", requirement.as_str());
@@ -1351,8 +1466,6 @@ impl ProductState {
                 requirement,
                 reason,
             } => {
-                self.sourcing
-                    .require_approver(env.actor, "withdraw a product requirement")?;
                 let result =
                     ToolResult::success(format!("Withdrew product requirement {requirement}."));
                 Ok((
@@ -1388,19 +1501,13 @@ impl ProductState {
                     all_passed &= outcome == Outcome::Passed;
                     ran.push(json!({ "requirement": requirement, "statement": record.content.statement, "outcome": outcome, "finding": finding }));
                     events.push(event(VerificationEvent::ResultRecorded {
-                        content: ResultContent {
-                            requirement: requirement.clone(),
-                            product_revision: revision.clone(),
-                            method: Method::Analysis,
-                            outcome,
-                            truth: check.truth(),
-                            by_hub: true,
-                            finding,
-                            bound,
-                            build: None,
-                            artifact: None,
-                            assumptions: assumptions.clone(),
-                        },
+                        content: ResultContent::by_hub(
+                            requirement.clone(),
+                            revision.clone(),
+                            check,
+                            (outcome, finding, bound),
+                            assumptions.clone(),
+                        ),
                     }));
                 }
                 if events.is_empty() {
@@ -1429,20 +1536,12 @@ impl ProductState {
                 let method = requirement.content.method.ok_or_else(|| {
                     Error::invalid("result", "the requirement names no verification method yet")
                 })?;
-                let truth = match method {
-                    Method::Analysis => Truth::Simulated,
-                    Method::Inspection | Method::Test => Truth::Measured,
-                    Method::Demonstration => {
-                        self.sourcing
-                            .require_approver(env.actor, "witness a demonstration")?;
-                        Truth::Reported
-                    }
-                };
-                let outcome = if content.passed {
-                    Outcome::Passed
-                } else {
-                    Outcome::Failed
-                };
+                if method == Method::Demonstration {
+                    self.sourcing
+                        .require_approver(env.actor, "witness a demonstration")?;
+                }
+                let truth = method.truth();
+                let outcome = Outcome::of(content.passed);
                 let result = ToolResult::success(format!(
                     "Recorded a {truth:?} result for requirement {}: {outcome:?}.",
                     content.requirement
@@ -1555,9 +1654,7 @@ impl ProductState {
                 ))
             }
             VerificationCommand::ListAssumptions { product, open_only } => {
-                if !self.products.contains_key(&product) {
-                    return Err(Error::not_found("product", &product));
-                }
+                self.product(&product)?;
                 let listed: Vec<Value> = state
                     .assumptions
                     .iter()
@@ -1588,9 +1685,7 @@ impl ProductState {
         report: Digest,
         bytes: &[u8],
     ) -> Result<(Vec<ProductEvent>, ToolResult)> {
-        if !self.revisions.contains_key(&product_revision) {
-            return Err(Error::not_found("product revision", &product_revision));
-        }
+        self.revision(&product_revision)?;
         let parsed: Report = serde_json::from_slice(bytes).map_err(|error| {
             Error::invalid(
                 "structural report",
@@ -1693,6 +1788,15 @@ impl ProductState {
 
     /// Each confirmed requirement's state for one exact product revision.
     pub(crate) fn matrix(&self, revision: &Digest, env: &Env<'_>) -> Result<ToolResult> {
+        Ok(self.matrix_rows(revision, env)?.into_result())
+    }
+
+    /// The matrix as typed rows, read by `matrix` and the review packet.
+    pub(crate) fn matrix_rows<'a>(
+        &'a self,
+        revision: &'a Digest,
+        env: &Env<'_>,
+    ) -> Result<Matrix<'a>> {
         let content = self.revision(revision)?;
         let state = &self.verification;
         let under = self.assumptions_under(revision);
@@ -1701,10 +1805,10 @@ impl ProductState {
             .filter(|(_, record)| record.is_rejected())
             .map(|(digest, _)| *digest)
             .collect();
-        let open: Vec<Value> = under
+        let open: Vec<(&Digest, &AssumptionRecord)> = under
             .iter()
             .filter(|(_, record)| record.is_open())
-            .map(|(digest, record)| json!({ "assumption": digest, "question": record.content.question, "assumed": record.content.assumed }))
+            .copied()
             .collect();
         // The latest result of each requirement, and its latest for this
         // revision, found in one pass.
@@ -1718,15 +1822,13 @@ impl ProductState {
         }
         let mut rows = Vec::new();
         let mut proposals = Vec::new();
-        let mut counts: BTreeMap<&str, u32> = BTreeMap::new();
+        let mut counts: BTreeMap<&'static str, u32> = BTreeMap::new();
         for (requirement, record) in &state.requirements {
             if record.content.product != content.product || record.withdrawn.is_some() {
                 continue;
             }
             if record.confirmed.is_none() {
-                proposals.push(
-                    json!({ "requirement": requirement, "statement": record.content.statement }),
-                );
+                proposals.push((requirement, record));
                 continue;
             }
             let latest = for_revision.get(requirement).copied();
@@ -1743,28 +1845,14 @@ impl ProductState {
                 )
             } else if let Some(result) = latest {
                 let result = &result.content;
-                let rests_on_rejected = result.assumptions.iter().any(|assumption| {
-                    state
-                        .assumptions
-                        .get(assumption)
-                        .is_some_and(AssumptionRecord::is_rejected)
-                });
-                if rests_on_rejected {
-                    (
+                match self.result_stale(record.content.check.as_ref(), revision, result, Some(env))? {
+                    Some(Stale::RestsOnRejected) => (
                         "stale",
                         "the result rests on an assumption that was answered differently"
                             .to_owned(),
-                    )
-                } else if result.by_hub
-                    && !self.bound_is_current(
-                        record.content.check.as_ref(),
-                        revision,
-                        &result.bound,
-                        env,
-                    )?
-                {
-                    ("stale", "the offers, quotes, sourcing policy, structural record or assembly check the check used have changed or expired; run verification.check again".to_owned())
-                } else {
+                    ),
+                    Some(Stale::Superseded) => ("stale", "the offers, quotes, sourcing policy, structural record or assembly check the check used have changed or expired; run verification.check again".to_owned()),
+                    None => {
                     let status = match (result.outcome, result.truth) {
                         (Outcome::Failed, _) => "failed",
                         (Outcome::Uncertain, _) => "uncertain",
@@ -1775,6 +1863,7 @@ impl ProductState {
                         }
                     };
                     (status, result.finding.clone())
+                }
                 }
             } else if let Some(other) = last.get(requirement) {
                 (
@@ -1788,26 +1877,99 @@ impl ProductState {
                 ("not_verified", "no result is recorded".to_owned())
             };
             *counts.entry(status).or_default() += 1;
-            rows.push(json!({
-                "requirement": requirement,
-                "statement": record.content.statement,
-                "source": record.content.source,
-                "method": record.content.method,
-                "check": record.content.check,
-                "state": status,
-                "reason": reason,
-                "result": latest.map(|result| json!({ "content": result.content, "recorded": result.recorded })),
-            }));
+            rows.push(MatrixRow {
+                requirement,
+                record,
+                state: status,
+                reason,
+                latest,
+            });
         }
-        let verified = rows.iter().all(|row| {
-            row["state"]
-                .as_str()
-                .is_some_and(|state| state.starts_with("verified"))
-        });
-        let all_verified = verified && !rows.is_empty();
+        Ok(Matrix {
+            product: &content.product,
+            revision,
+            rows,
+            proposals,
+            counts,
+            open,
+            rejected,
+        })
+    }
+}
+
+/// One confirmed requirement's row of the matrix.
+pub(crate) struct MatrixRow<'a> {
+    pub(crate) requirement: &'a Digest,
+    pub(crate) record: &'a RequirementRecord,
+    pub(crate) state: &'static str,
+    pub(crate) reason: String,
+    /// Its latest result for this revision.
+    pub(crate) latest: Option<&'a ResultRecord>,
+}
+
+/// The verification matrix of one product revision.
+pub(crate) struct Matrix<'a> {
+    pub(crate) product: &'a ProductId,
+    pub(crate) revision: &'a Digest,
+    pub(crate) rows: Vec<MatrixRow<'a>>,
+    /// Requirements not yet confirmed.
+    pub(crate) proposals: Vec<(&'a Digest, &'a RequirementRecord)>,
+    pub(crate) counts: BTreeMap<&'static str, u32>,
+    /// Open assumptions the revision rests on.
+    pub(crate) open: Vec<(&'a Digest, &'a AssumptionRecord)>,
+    /// Assumptions it rests on that were answered differently.
+    pub(crate) rejected: Vec<&'a Digest>,
+}
+
+impl Matrix<'_> {
+    /// Every row is verified, and there is at least one.
+    pub(crate) fn all_verified(&self) -> bool {
+        !self.rows.is_empty()
+            && self
+                .rows
+                .iter()
+                .all(|row| row.state.starts_with("verified"))
+    }
+
+    /// The matrix as the hub replies with it.
+    pub(crate) fn into_result(self) -> ToolResult {
+        let all_verified = self.all_verified();
+        let Matrix {
+            product,
+            revision,
+            rows,
+            proposals,
+            counts,
+            open,
+            rejected,
+        } = self;
+        let rows: Vec<Value> = rows
+            .iter()
+            .map(|row| {
+                let record = row.record;
+                json!({
+                    "requirement": row.requirement,
+                    "statement": record.content.statement,
+                    "source": record.content.source,
+                    "method": record.content.method,
+                    "check": record.content.check,
+                    "state": row.state,
+                    "reason": row.reason,
+                    "result": row.latest.map(|result| json!({ "content": result.content, "recorded": result.recorded })),
+                })
+            })
+            .collect();
+        let proposals: Vec<Value> = proposals
+            .iter()
+            .map(|(requirement, record)| json!({ "requirement": requirement, "statement": record.content.statement }))
+            .collect();
+        let open: Vec<Value> = open
+            .iter()
+            .map(|(digest, record)| json!({ "assumption": digest, "question": record.content.question, "assumed": record.content.assumed }))
+            .collect();
         let mut result = ToolResult::success(format!(
             "Product {} revision {revision}: {} confirmed requirement(s), {}.",
-            content.product,
+            product,
             rows.len(),
             if all_verified {
                 "all verified"
@@ -1815,7 +1977,7 @@ impl ProductState {
                 "not all verified"
             }
         ))
-        .meta("product", content.product.as_str())
+        .meta("product", product.as_str())
         .meta("product_revision", revision.as_str())
         .meta("all_verified", all_verified)
         .meta("counts", json!(counts))
@@ -1838,6 +2000,6 @@ impl ProductState {
                 proposals.len()
             ));
         }
-        Ok(result)
+        result
     }
 }

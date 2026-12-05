@@ -21,7 +21,7 @@ use crate::error::{Error, Result};
 use crate::ids::{ActorId, DesignClassId, Digest, PartId, ProductId};
 use crate::product::{Decimal, Item, ProductEvent, ProductState};
 use crate::result::ToolResult;
-use crate::state::{check_text, TenantState, MAX_FIELD_LEN};
+use crate::state::{check_text, statement, TenantState, MAX_FIELD_LEN};
 use crate::verification::Signed;
 
 /// The schema name a suite report must carry.
@@ -299,10 +299,6 @@ impl SuiteReport {
     }
 }
 
-fn statement(what: &'static str, value: &str) -> Result<()> {
-    check_text(what, value, MAX_FIELD_LEN * 4)
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClassContent {
@@ -375,9 +371,13 @@ impl AutonomyEvent {
 }
 
 /// The product events only a named person may record, with the action a
-/// refusal names. Checked on replay by `check_actor`, so a log signed by an
-/// agent cannot make these decisions. Planning refuses them earlier, in each
-/// module, with the same words. `products` is the state before the event.
+/// refusal names. Checked by `check_actor`, which runs first for every event,
+/// both in the commit trial before anything is written and on replay, so a
+/// log signed by an agent cannot make these decisions. This table is the one
+/// source of the rule; three planning arms (items received, an assumption
+/// answered, a gate finding accepted) and a witnessed demonstration also
+/// refuse earlier so that the approver refusal comes before their other
+/// checks. `products` is the state before the event.
 fn needs_person(record: &ProductEvent, products: &ProductState) -> Option<&'static str> {
     use crate::assembly::AssemblyEvent;
     use crate::build::BuildEvent;
@@ -504,6 +504,16 @@ pub struct SuiteRunRecord {
     /// Position among the runs and findings, in log order.
     pub order: u64,
     pub recorded: Signed,
+}
+
+/// Why a suite run no longer stands for a class at a level.
+enum Lapse<'a> {
+    NoVersions,
+    /// The versions in force, which differ from the run's.
+    VersionsDiffer(&'a Versions),
+    LaterFinding(&'a FindingRecord),
+    /// A later run, its record and why it does not qualify the class.
+    LaterRun(&'a Digest, &'a SuiteRunRecord, String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -653,24 +663,58 @@ impl AutonomyState {
                 "the level rests on no recorded suite run".to_owned(),
             ));
         };
-        match &self.versions {
+        let reason = match self.lapse(class, run, set) {
             None => {
-                return Some(capped(format!(
-                    "no versions are declared in force, so suite run {} cannot be matched to them",
-                    digest.short()
-                )))
+                return Some(Effective {
+                    set,
+                    effective: set,
+                    reason: None,
+                })
             }
+            Some(Lapse::NoVersions) => format!(
+                "no versions are declared in force, so suite run {} cannot be matched to them",
+                digest.short()
+            ),
+            Some(Lapse::VersionsDiffer(current)) => format!(
+                "the versions in force (model {}, harness {}, skills {}) differ from those of suite run {} (model {}, harness {}, skills {}); run the suite again with the versions in force",
+                current.model,
+                current.harness,
+                current.skills,
+                digest.short(),
+                run.content.versions.model,
+                run.content.versions.harness,
+                run.content.versions.skills
+            ),
+            Some(Lapse::LaterFinding(finding)) => format!(
+                "a serious finding was recorded after suite run {}: {}",
+                digest.short(),
+                finding.statement
+            ),
+            Some(Lapse::LaterRun(later, found, why)) => format!(
+                "suite run {}, recorded by {} after suite run {} with the versions in force, does not qualify the class for {}: {why}; a named person names a qualifying run with autonomy.set_level",
+                later.short(),
+                found.recorded.by,
+                digest.short(),
+                set.as_str()
+            ),
+        };
+        Some(capped(reason))
+    }
+
+    /// Why suite run `run` no longer stands for `class` at `level`, tested in
+    /// this order: no versions are declared in force, the versions in force
+    /// differ from the run's, a serious finding was recorded after it, or a
+    /// later run with the same versions does not qualify the class.
+    fn lapse(
+        &self,
+        class: &DesignClassId,
+        run: &SuiteRunRecord,
+        level: DesignLevel,
+    ) -> Option<Lapse<'_>> {
+        match &self.versions {
+            None => return Some(Lapse::NoVersions),
             Some(current) if current.versions != run.content.versions => {
-                return Some(capped(format!(
-                    "the versions in force (model {}, harness {}, skills {}) differ from those of suite run {} (model {}, harness {}, skills {}); run the suite again with the versions in force",
-                    current.versions.model,
-                    current.versions.harness,
-                    current.versions.skills,
-                    digest.short(),
-                    run.content.versions.model,
-                    run.content.versions.harness,
-                    run.content.versions.skills
-                )))
+                return Some(Lapse::VersionsDiffer(&current.versions))
             }
             Some(_) => {}
         }
@@ -678,28 +722,10 @@ impl AutonomyState {
             .latest_finding(class)
             .filter(|finding| finding.order > run.order)
         {
-            return Some(capped(format!(
-                "a serious finding was recorded after suite run {}: {}",
-                digest.short(),
-                finding.statement
-            )));
+            return Some(Lapse::LaterFinding(finding));
         }
-        if let Some((later, found, why)) =
-            self.later_unqualified(class, run.order, &run.content.versions, set)
-        {
-            return Some(capped(format!(
-                "suite run {}, recorded by {} after suite run {} with the versions in force, does not qualify the class for {}: {why}; a named person names a qualifying run with autonomy.set_level",
-                later.short(),
-                found.recorded.by,
-                digest.short(),
-                set.as_str()
-            )));
-        }
-        Some(Effective {
-            set,
-            effective: set,
-            reason: None,
-        })
+        self.later_unqualified(class, run.order, &run.content.versions, level)
+            .map(|(later, found, why)| Lapse::LaterRun(later, found, why))
     }
 
     /// The latest suite run for `class` recorded after `order` with
@@ -759,9 +785,7 @@ impl AutonomyState {
                 Ok(())
             }
             AutonomyEvent::Assigned { product, class } => {
-                if !products.products.contains_key(product) {
-                    return Err(Error::not_found("product", product));
-                }
+                products.product(product)?;
                 self.class(class)?;
                 if self.assignments.get(product) == Some(class) {
                     return Err(Error::invalid(
@@ -945,42 +969,37 @@ impl AutonomyState {
         if &found.content.class != class {
             return Err(refuse(format!("it is for class {}", found.content.class)));
         }
-        match &self.versions {
-            None => {
+        match self.lapse(class, found, level) {
+            None => {}
+            Some(Lapse::NoVersions) => {
                 return Err(refuse(
                     "no versions are declared in force; declare them first".to_owned(),
                 ))
             }
-            Some(current) if current.versions != found.content.versions => {
+            Some(Lapse::VersionsDiffer(current)) => {
                 return Err(refuse(format!(
                     "it was run with model {}, harness {}, skills {}, not the versions in force (model {}, harness {}, skills {})",
                     found.content.versions.model,
                     found.content.versions.harness,
                     found.content.versions.skills,
-                    current.versions.model,
-                    current.versions.harness,
-                    current.versions.skills
+                    current.model,
+                    current.harness,
+                    current.skills
                 )))
             }
-            Some(_) => {}
-        }
-        if let Some(finding) = self
-            .latest_finding(class)
-            .filter(|finding| finding.order > found.order)
-        {
-            return Err(refuse(format!(
-                "it was recorded before the latest serious finding against the class ({})",
-                finding.statement
-            )));
-        }
-        if let Some((later, run, why)) =
-            self.later_unqualified(class, found.order, &found.content.versions, level)
-        {
-            return Err(refuse(format!(
-                "suite run {later}, recorded by {} after it with the versions in force, does not qualify the class for {}: {why}",
-                run.recorded.by,
-                level.as_str()
-            )));
+            Some(Lapse::LaterFinding(finding)) => {
+                return Err(refuse(format!(
+                    "it was recorded before the latest serious finding against the class ({})",
+                    finding.statement
+                )))
+            }
+            Some(Lapse::LaterRun(later, run, why)) => {
+                return Err(refuse(format!(
+                    "suite run {later}, recorded by {} after it with the versions in force, does not qualify the class for {}: {why}",
+                    run.recorded.by,
+                    level.as_str()
+                )))
+            }
         }
         found.content.qualifies(level).map_err(refuse)
     }
@@ -1145,10 +1164,7 @@ impl AutonomyState {
 impl ProductState {
     /// Whether `actor` is a named person in the sourcing policy.
     fn named(&self, actor: &ActorId) -> bool {
-        self.sourcing
-            .policy
-            .as_ref()
-            .is_some_and(|policy| policy.approvers.contains(actor))
+        self.sourcing.is_approver(actor)
     }
 
     /// Refuses an agent when the product's class is below `needed`.
@@ -1180,29 +1196,46 @@ impl ProductState {
         ))
     }
 
-    /// Products in a class whose revisions use a revision of `part`, on a direct line.
-    fn classed_products_using(&self, part: &PartId, tenant: &TenantState) -> Vec<&ProductId> {
+    /// Products in a class, among those `wanted` keeps, with a revision
+    /// that has a direct line whose item `holds`; in product order.
+    fn classed_products_where(
+        &self,
+        wanted: impl Fn(&ProductId) -> bool,
+        holds: impl Fn(&Item) -> bool,
+    ) -> Vec<&ProductId> {
+        self.autonomy
+            .assignments
+            .keys()
+            .filter(|product| {
+                wanted(product)
+                    && self.products.get(*product).is_some_and(|record| {
+                        record.revisions.iter().any(|revision| {
+                            self.revisions.get(revision).is_some_and(|content| {
+                                content.lines.iter().any(|line| holds(&line.item))
+                            })
+                        })
+                    })
+            })
+            .collect()
+    }
+
+    /// Products in a class, among those `wanted` keeps, whose revisions use a
+    /// revision of `part`, on a direct line.
+    fn classed_products_using(
+        &self,
+        part: &PartId,
+        tenant: &TenantState,
+        wanted: impl Fn(&ProductId) -> bool,
+    ) -> Vec<&ProductId> {
         // The part's revisions, taken once rather than looked up per line.
         let Some(record) = tenant.parts.get(part) else {
             return Vec::new();
         };
         let revisions: BTreeSet<&Digest> = record.revisions.iter().collect();
-        self.autonomy
-            .assignments
-            .keys()
-            .filter(|product| {
-                self.products.get(*product).is_some_and(|record| {
-                    record.revisions.iter().any(|revision| {
-                        self.revisions.get(revision).is_some_and(|content| {
-                            content.lines.iter().any(|line| match &line.item {
-                                Item::PartRevision(digest) => revisions.contains(digest),
-                                _ => false,
-                            })
-                        })
-                    })
-                })
-            })
-            .collect()
+        self.classed_products_where(
+            wanted,
+            |item| matches!(item, Item::PartRevision(digest) if revisions.contains(digest)),
+        )
     }
 
     /// Products in a class whose revisions name `item` on a direct line; for
@@ -1210,23 +1243,11 @@ impl ProductState {
     fn classed_products_with(&self, item: &Item, tenant: &TenantState) -> Vec<&ProductId> {
         if let Item::PartRevision(revision) = item {
             return match tenant.revisions.get(revision) {
-                Some(found) => self.classed_products_using(&found.part, tenant),
+                Some(found) => self.classed_products_using(&found.part, tenant, |_| true),
                 None => Vec::new(),
             };
         }
-        self.autonomy
-            .assignments
-            .keys()
-            .filter(|product| {
-                self.products.get(*product).is_some_and(|record| {
-                    record.revisions.iter().any(|revision| {
-                        self.revisions.get(revision).is_some_and(|content| {
-                            content.lines.iter().any(|line| &line.item == item)
-                        })
-                    })
-                })
-            })
-            .collect()
+        self.classed_products_where(|_| true, |found| found == item)
     }
 
     /// Refuses a design submission by an agent when any part it makes is used
@@ -1240,8 +1261,14 @@ impl ProductState {
         if self.named(actor) {
             return Ok(());
         }
+        // Only a class below D1 refuses, so only such products' lines are read.
+        let below_d1 = |product: &ProductId| {
+            self.autonomy
+                .class_of(product)
+                .is_some_and(|(_, level)| level.effective < DesignLevel::D1)
+        };
         for part in parts {
-            for product in self.classed_products_using(part, tenant) {
+            for product in self.classed_products_using(part, tenant, below_d1) {
                 self.agent_needs(
                     actor,
                     product,

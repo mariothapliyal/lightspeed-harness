@@ -18,7 +18,7 @@ use crate::ids::{ActorId, Digest, ProductId, StudyId};
 use crate::product::{ProductEvent, ProductState};
 use crate::result::ToolResult;
 use crate::sourcing::{BuildCost, Env};
-use crate::state::{TenantState, MAX_FIELD_LEN};
+use crate::state::{TenantState, MAX_STATEMENT_LEN};
 use crate::verification::{Method, Outcome, ResultContent, Signed, VerificationEvent};
 
 /// Maximum number of measures a study ranks by.
@@ -304,15 +304,23 @@ pub fn rank(
         }
     }
     ranked.sort();
-    let beaten = |mine: &[i128]| {
-        ranked.iter().any(|(other, _)| {
-            other.iter().zip(mine).all(|(a, b)| a <= b)
-                && other.iter().zip(mine).any(|(a, b)| a < b)
-        })
+    let beats = |other: &[i128], mine: &[i128]| {
+        other.iter().zip(mine).all(|(a, b)| a <= b) && other.iter().zip(mine).any(|(a, b)| a < b)
     };
-    let finalists = ranked
-        .iter()
-        .filter(|(key, _)| !beaten(key))
+    // Anything that beats a candidate sorts before it, and beating is
+    // transitive, so a candidate beaten by anyone is beaten by a finalist
+    // found before it.
+    let mut finalists: Vec<&(Vec<i128>, &Digest)> = Vec::new();
+    for entry in &ranked {
+        if !finalists
+            .iter()
+            .any(|finalist| beats(&finalist.0, &entry.0))
+        {
+            finalists.push(entry);
+        }
+    }
+    let finalists = finalists
+        .into_iter()
         .map(|(_, revision)| (*revision).clone())
         .collect();
     let ranking = ranked
@@ -415,10 +423,8 @@ impl StudyState {
                         format!("study {study} already exists"),
                     ));
                 }
-                if !products.products.contains_key(&content.product) {
-                    return Err(Error::not_found("product", &content.product));
-                }
-                if content.question.trim().is_empty() || content.question.len() > MAX_FIELD_LEN * 4
+                products.product(&content.product)?;
+                if content.question.trim().is_empty() || content.question.len() > MAX_STATEMENT_LEN
                 {
                     return Err(Error::invalid("study question", "it is empty or too long"));
                 }
@@ -659,24 +665,25 @@ impl StudyState {
                     )
                 })
         };
-        if let Some(limit) = budget.max_worker_seconds {
-            if used(|s| s.worker_seconds, "worker time")? > limit {
-                return Err(Error::invalid(
-                    "study budget",
-                    format!(
-                        "this candidate would take study {study} over its worker time; conclude it"
-                    ),
-                ));
-            }
-        }
-        if let Some(limit) = budget.max_model_cents {
-            if used(|s| s.model_cents, "model spend")? > limit {
-                return Err(Error::invalid(
-                    "study budget",
-                    format!(
-                        "this candidate would take study {study} over its model spend; conclude it"
-                    ),
-                ));
+        type Pick = fn(&Spend) -> u64;
+        let figures: [(Option<u64>, Pick, &str); 2] = [
+            (
+                budget.max_worker_seconds,
+                |s| s.worker_seconds,
+                "worker time",
+            ),
+            (budget.max_model_cents, |s| s.model_cents, "model spend"),
+        ];
+        for (limit, pick, what) in figures {
+            if let Some(limit) = limit {
+                if used(pick, what)? > limit {
+                    return Err(Error::invalid(
+                        "study budget",
+                        format!(
+                            "this candidate would take study {study} over its {what}; conclude it"
+                        ),
+                    ));
+                }
             }
         }
         Ok(())
@@ -754,12 +761,9 @@ impl ProductState {
     ) -> Result<std::result::Result<u64, String>> {
         let costed = |build: u32| -> std::result::Result<BuildCost, String> {
             self.sourcing
-                .roll_up(revision, &[build], self, tenant, env)
-                .map_err(|error| error.to_string())?
-                .builds
-                .into_iter()
-                .next()
-                .ok_or_else(|| "the roll-up returned no build".to_owned())
+                .cost_at(revision, build, self, tenant, env)
+                .map(|(build, _)| build)
+                .map_err(|error| error.to_string())
         };
         Ok(match kind {
             MeasureKind::CostAt { build_quantity } => costed(*build_quantity).and_then(|build| {
@@ -843,19 +847,13 @@ impl ProductState {
                 finding: finding.clone(),
             });
             results.push(VerificationEvent::ResultRecorded {
-                content: ResultContent {
-                    requirement: requirement.clone(),
-                    product_revision: revision.clone(),
-                    method: Method::Analysis,
-                    outcome,
-                    truth: check.truth(),
-                    by_hub: true,
-                    finding,
-                    bound,
-                    build: None,
-                    artifact: None,
-                    assumptions: resting.clone(),
-                },
+                content: ResultContent::by_hub(
+                    requirement.clone(),
+                    revision.clone(),
+                    check,
+                    (outcome, finding, bound),
+                    resting.clone(),
+                ),
             });
         }
         let mut measures = Vec::new();
@@ -1008,8 +1006,6 @@ impl ProductState {
                 ))
             }
             StudyCommand::Choose { study, revision } => {
-                self.sourcing
-                    .require_approver(env.actor, "choose a finalist")?;
                 let result = ToolResult::success(format!(
                     "Chose candidate {} of study {study}.",
                     revision.short()
@@ -1112,21 +1108,17 @@ impl ProductState {
                     }
                 }
             }
-            let matrix = self.matrix(revision, env)?;
+            let matrix = self.matrix_rows(revision, env)?;
             sections.push_str(&format!("\n### Candidate {label}\n\n| Requirement | Method | State | Finding |\n|---|---|---|---|\n"));
             let mut by_analysis = 0;
-            for row in matrix.metadata["requirements"]
-                .as_array()
-                .into_iter()
-                .flatten()
-            {
-                let state = row["state"].as_str().unwrap_or_default();
-                let statement = row["statement"].as_str().unwrap_or_default();
+            for row in &matrix.rows {
+                let state = row.state;
+                let statement = &row.record.content.statement;
                 sections.push_str(&format!(
                     "| {} | {} | {state} | {} |\n",
                     cell(statement),
-                    row["method"].as_str().unwrap_or("none"),
-                    cell(row["reason"].as_str().unwrap_or_default())
+                    row.record.content.method.map_or("none", Method::as_str),
+                    cell(&row.reason)
                 ));
                 match state {
                     "verified_by_measurement" => {}
@@ -1142,23 +1134,16 @@ impl ProductState {
                     "Candidate {label}: {by_analysis} requirement(s) are verified by analysis only. Nothing was measured."
                 ));
             }
-            if matrix.metadata["requirements"]
-                .as_array()
-                .is_none_or(Vec::is_empty)
-            {
+            if matrix.rows.is_empty() {
                 sections.push_str("| (the product has no confirmed requirement) | | | |\n");
                 not_proven.push(format!("Candidate {label}: the product has no confirmed requirement, so nothing is verified."));
             }
-            for open in matrix.metadata["open_assumptions"]
-                .as_array()
-                .into_iter()
-                .flatten()
-            {
-                let question = cell(open["question"].as_str().unwrap_or_default());
+            for (_, open) in &matrix.open {
+                let question = cell(&open.content.question);
                 not_proven.push(format!(
                     "Candidate {label} rests on an open assumption: {question}"
                 ));
-                questions.insert(question, cell(open["assumed"].as_str().unwrap_or_default()));
+                questions.insert(question, cell(&open.content.assumed));
             }
             let mut builds = self
                 .builds

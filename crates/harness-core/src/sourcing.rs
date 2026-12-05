@@ -762,14 +762,22 @@ impl SourcingState {
 
     /// Whether every wanted attribute is stated and agrees. A catalogue item
     /// with no attributes gives code nothing to compare, so a person decides.
+    /// The same answer as every verdict of `compare` being a match, without
+    /// building the map.
     fn full_match(&self, spec: &OfferSpec) -> bool {
-        let comparison = self.compare(spec);
-        if comparison.is_empty() && matches!(spec.item, Item::Catalogue(_)) {
+        let Item::Catalogue(id) = &spec.item else {
+            return true;
+        };
+        let Some(wanted) = self.catalogue.get(id) else {
             return false;
-        }
-        comparison
-            .values()
-            .all(|verdict| *verdict == Verdict::Match)
+        };
+        let attributes = &wanted.content.attributes;
+        !attributes.is_empty()
+            && attributes.iter().all(|(key, want)| {
+                spec.attributes
+                    .get(key)
+                    .is_some_and(|stated| want.matches(stated))
+            })
     }
 
     fn expires_at_ms(&self, record: &OfferRecord) -> Option<u64> {
@@ -811,6 +819,14 @@ impl SourcingState {
         })
     }
 
+    /// Whether `actor` is a named person in the sourcing policy; false when
+    /// no policy is declared.
+    pub(crate) fn is_approver(&self, actor: &ActorId) -> bool {
+        self.policy
+            .as_ref()
+            .is_some_and(|policy| policy.approvers.contains(actor))
+    }
+
     pub(crate) fn require_approver(&self, actor: &ActorId, action: &str) -> Result<()> {
         if self.policy()?.approvers.contains(actor) {
             Ok(())
@@ -841,7 +857,6 @@ impl SourcingState {
                 ))
             }
             SourcingCommand::Prefer { item, preferred } => {
-                self.require_approver(env.actor, "set a preferred item")?;
                 let result = ToolResult::success(format!(
                     "Catalogue item {item} is {} preferred.",
                     if preferred { "now" } else { "no longer" }
@@ -899,14 +914,7 @@ impl SourcingState {
                 ))
             }
             SourcingCommand::ApproveAlternate { offer } => {
-                let record = self.offer(&offer)?;
-                self.require_approver(env.actor, "approve an alternate")?;
-                if &record.recorded_by == env.actor {
-                    return Err(Error::invalid(
-                        "approver",
-                        format!("{} recorded this offer and cannot approve it; another named approver must", env.actor),
-                    ));
-                }
+                self.offer(&offer)?;
                 let result =
                     ToolResult::success(format!("Approved offer {offer} as an alternate."))
                         .meta("offer", offer.as_str());
@@ -1182,6 +1190,24 @@ impl SourcingState {
                 .estimated(item, need_micro, unit, policy)
                 .unwrap_or_else(|| LineCost::none(reason)),
         }
+    }
+
+    /// The roll-up at one build quantity: that build and what it read.
+    pub(crate) fn cost_at(
+        &self,
+        revision: &Digest,
+        quantity: u32,
+        products: &ProductState,
+        tenant: &TenantState,
+        env: &Env<'_>,
+    ) -> Result<(BuildCost, RollUpBound)> {
+        let rolled = self.roll_up(revision, &[quantity], products, tenant, env)?;
+        let build = rolled
+            .builds
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::invalid("cost", "the roll-up returned no build"))?;
+        Ok((build, rolled.bound))
     }
 
     pub(crate) fn roll_up(

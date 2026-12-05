@@ -4,8 +4,6 @@
 #![allow(clippy::unwrap_used)]
 
 use std::collections::BTreeSet;
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
@@ -18,6 +16,9 @@ use harness_core::{
 use harness_gateway::http::{Credentials, HttpServer};
 use harness_gateway::{call, mcp, registered, tools, tools_for, CallError, Identity};
 use serde_json::{json, Value};
+
+mod common;
+use common::request;
 
 const CREDENTIALS: &[u8] = br#"{
     "staff-token": {"tenant": "lightspeed", "actor": "agent-1", "role": "staff"},
@@ -135,21 +136,6 @@ fn declare_policy(hub: &Hub) {
     );
 }
 
-fn request(address: SocketAddr, route: &str, token: &str, body: Option<&Value>) -> (u16, Value) {
-    let mut client = TcpStream::connect_timeout(&address, Duration::from_secs(5)).unwrap();
-    client
-        .set_read_timeout(Some(Duration::from_secs(30)))
-        .unwrap();
-    let method = if body.is_some() { "POST" } else { "GET" };
-    let body = body.map(Value::to_string).unwrap_or_default();
-    write!(client, "{method} {route} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
-    let mut response = String::new();
-    client.read_to_string(&mut response).unwrap();
-    let (head, body) = response.split_once("\r\n\r\n").unwrap();
-    let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
-    (status, serde_json::from_str(body).unwrap())
-}
-
 /// Serves HTTP for the length of `run`, which gets a POST and a GET helper.
 fn with_server(
     hub: &Hub,
@@ -178,10 +164,15 @@ fn with_server(
         });
         let _stop = Stop(&done);
         let post = |token: &str, tool: &str, body: Value| {
-            request(address, &format!("/v1/tools/{tool}"), token, Some(&body))
+            request(
+                address,
+                &format!("/v1/tools/{tool}"),
+                Some(token),
+                Some(&body),
+            )
         };
         let list = |token: &str| {
-            let (status, listed) = request(address, "/v1/tools", token, None);
+            let (status, listed) = request(address, "/v1/tools", Some(token), None);
             assert_eq!(status, 200);
             listed["tools"].clone()
         };

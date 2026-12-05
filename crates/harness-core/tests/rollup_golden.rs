@@ -17,7 +17,7 @@ use harness_core::product::ProductCommand;
 use harness_core::sourcing::SourcingCommand;
 use harness_core::study::StudyCommand;
 use harness_core::verification::VerificationCommand;
-use harness_core::{CatalogueId, Digest, Hub, StudyId, ToolResult};
+use harness_core::{Digest, Hub, StudyId, ToolResult};
 use serde_json::{json, Value};
 
 mod common;
@@ -28,18 +28,14 @@ fn sourcing(hub: &Hub, who: &str, command: SourcingCommand) -> ToolResult {
 }
 
 fn item(hub: &Hub, id: &str, name: &str) {
-    ok(sourcing(
+    catalogue(
         hub,
-        "mario",
-        SourcingCommand::AddCatalogueItem {
-            item: CatalogueId::parse(id).unwrap(),
-            content: serde_json::from_value(json!({
-                "name": name, "class": "hardware",
-                "attributes": { "size": { "text": "m5" } }
-            }))
-            .unwrap(),
-        },
-    ));
+        id,
+        json!({
+            "name": name, "class": "hardware",
+            "attributes": { "size": { "text": "m5" } }
+        }),
+    );
 }
 
 fn offer(hub: &Hub, id: &str, supplier: &str, price: Value, pack: u32, lead: Option<u32>) {
@@ -78,26 +74,13 @@ fn result(out: &mut String, title: &str, result: ToolResult) -> ToolResult {
 }
 
 fn requirement(hub: &Hub, check: Value) -> Digest {
-    let added = ok(product(
+    require(
         hub,
-        "agent-1",
-        ProductCommand::Verify(VerificationCommand::AddRequirement {
-            content: serde_json::from_value(json!({
-                "product": "stand", "statement": "A limit the roll-up decides.",
-                "source": "Brief", "method": "analysis", "check": check
-            }))
-            .unwrap(),
+        json!({
+            "product": "stand", "statement": "A limit the roll-up decides.",
+            "source": "Brief", "method": "analysis", "check": check
         }),
-    ));
-    let id = digest(&added, "requirement");
-    ok(product(
-        hub,
-        "mario",
-        ProductCommand::Verify(VerificationCommand::ConfirmRequirement {
-            requirement: id.clone(),
-        }),
-    ));
-    id
+    )
 }
 
 fn scenario(root: &Path) -> String {

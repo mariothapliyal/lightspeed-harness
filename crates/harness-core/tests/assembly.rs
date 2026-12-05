@@ -17,15 +17,11 @@ use harness_core::assembly::{
     PartFacts, PlacedPart, TreePart,
 };
 use harness_core::design::{FileBytes, WorkerId};
-use harness_core::event::{EventKind, FsEventLog};
-use harness_core::hub::Clock;
 use harness_core::product::{ProductCommand, ProductEvent};
-use harness_core::sourcing::SourcingCommand;
 use harness_core::state::TenantState;
 use harness_core::verification::VerificationCommand;
 use harness_core::{
-    ActorId, CatalogueId, Command, Context, Digest, Error, Hub, PartId, ProductId, Role, TenantId,
-    ToolResult,
+    ActorId, Command, Context, Digest, Error, Hub, PartId, ProductId, Role, TenantId, ToolResult,
 };
 use serde_json::{json, Value};
 
@@ -288,28 +284,20 @@ fn fixture(hub: &Hub) -> Fixture {
             .unwrap(),
         },
     ));
-    ok(product(
-        hub,
-        ProductCommand::Sourcing(SourcingCommand::DeclarePolicy {
-            content: serde_json::from_value(json!({ "offer_validity_days": 30, "gst_basis_points": 1500, "approvers": ["mario"] })).unwrap(),
-        }),
-    ));
+    ok(declare_policy(hub, "mario", &["mario"]));
     for (id, length, thread) in [
         ("m5x16", 16, "M5"),
         ("m5x12", 12, "M5"),
         ("m7x16", 16, "M7"),
     ] {
-        ok(product(
+        catalogue(
             hub,
-            ProductCommand::Sourcing(SourcingCommand::AddCatalogueItem {
-                item: CatalogueId::parse(id).unwrap(),
-                content: serde_json::from_value(json!({
-                    "name": id, "class": "screw",
-                    "attributes": { "thread": { "text": thread }, "length": { "value": length, "unit": "mm" }, "mass": { "value": 2.5, "unit": "g" } }
-                }))
-                .unwrap(),
+            id,
+            json!({
+                "name": id, "class": "screw",
+                "attributes": { "thread": { "text": thread }, "length": { "value": length, "unit": "mm" }, "mass": { "value": 2.5, "unit": "g" } }
             }),
-        ));
+        );
     }
     ok(product(
         hub,
@@ -864,22 +852,7 @@ fn bad_interfaces_placements_and_worker_facts_are_refused_and_write_nothing() {
 
 /// Appends `record`, signed by `who`, straight to the log and replays it.
 fn forge(root: &Path, who: &str, record: AssemblyEvent) -> Result<TenantState, Error> {
-    let tenant = mario().tenant;
-    let log = FsEventLog::new(root);
-    let mut events = log.read(&tenant).unwrap();
-    let mut forged = log
-        .append_all(
-            &tenant,
-            &ActorId::parse(who).unwrap(),
-            FixedClock.now_ms(),
-            None,
-            vec![EventKind::Product {
-                record: ProductEvent::Assembly { record },
-            }],
-        )
-        .unwrap();
-    events.append(&mut forged);
-    TenantState::replay(&events)
+    common::forge(root, who, ProductEvent::Assembly { record })
 }
 
 #[test]
@@ -1479,17 +1452,14 @@ fn unit_symbols_in_capitals_are_read_and_a_unit_not_understood_is_named() {
     let hub = hub(dir.path(), Some(StandIn { broken: false }));
     let f = fixture(&hub);
     for (id, length, mass) in [("m5x16-caps", "MM", "G"), ("m5x16-odd", "Mm", "Mg")] {
-        ok(product(
+        catalogue(
             &hub,
-            ProductCommand::Sourcing(SourcingCommand::AddCatalogueItem {
-                item: CatalogueId::parse(id).unwrap(),
-                content: serde_json::from_value(json!({
-                    "name": id, "class": "screw",
-                    "attributes": { "thread": { "text": "M5" }, "length": { "value": 16, "unit": length }, "mass": { "value": 2.5, "unit": mass } }
-                }))
-                .unwrap(),
+            id,
+            json!({
+                "name": id, "class": "screw",
+                "attributes": { "thread": { "text": "M5" }, "length": { "value": 16, "unit": length }, "mass": { "value": 2.5, "unit": mass } }
             }),
-        ));
+        );
     }
     let (_, caps) = check(&hub, &f.base, &f.cover, json!([0, 0, 11]), "m5x16-caps");
     assert!(passed(&caps, "fastener:cover-to-base"), "{caps:#?}");

@@ -89,9 +89,7 @@ impl Hub {
                 Ok(Plan::new(result).event(event(AssemblyEvent::InterfaceDefined { content })))
             }
             AssemblyCommand::Show { revision } => {
-                if !state.products.revisions.contains_key(&revision) {
-                    return Err(Error::not_found("product revision", &revision));
-                }
+                state.products.revision(&revision)?;
                 let record = state.products.assembly.latest(&revision).ok_or_else(|| {
                     Error::invalid(
                         "assembly check",
@@ -174,9 +172,18 @@ impl Hub {
 
         let mut files: Vec<Vec<u8>> = Vec::new();
         let mut part_of_line: BTreeMap<usize, usize> = BTreeMap::new();
-        let (mut unplaced, mut not_exact, mut cannot) = (Vec::new(), Vec::new(), Vec::new());
+        let mut cannot = Vec::new();
         // The same lines by designator, for the record.
         let mut because = Uncertain::default();
+        // Every part revision a design submission made.
+        let submitted: BTreeSet<&Digest> = state
+            .products
+            .designs
+            .submissions
+            .values()
+            .flat_map(|record| record.content.outputs.values())
+            .map(|output| &output.revision)
+            .collect();
         for (index, line) in lines.iter().enumerate() {
             match &line.item {
                 Item::PartRevision(part_revision) => {
@@ -187,13 +194,7 @@ impl Hub {
                     let revision = state.revisions.get(part_revision);
                     let made_by_hub = revision
                         .is_some_and(|revision| revision.artifacts.contains_key("assembly_source"))
-                        || state.products.designs.submissions.values().any(|record| {
-                            record
-                                .content
-                                .outputs
-                                .values()
-                                .any(|output| &output.revision == part_revision)
-                        });
+                        || submitted.contains(part_revision);
                     let geometry = revision
                         .and_then(|revision| revision.artifacts.get("geometry"))
                         .filter(|digest| {
@@ -203,14 +204,12 @@ impl Hub {
                                 })
                         });
                     let Some(geometry) = geometry else {
-                        not_exact.push(line.designator.to_string());
                         because.not_exact.push(line.designator.clone());
                         continue;
                     };
                     part_of_line.insert(index, files.len());
                     files.push(self.artifacts.get(&context.tenant, geometry)?);
                     if line.placements.is_empty() {
-                        unplaced.push(line.designator.to_string());
                         because.not_placed.push(line.designator.clone());
                     }
                 }
@@ -280,15 +279,17 @@ impl Hub {
             |designator: &Designator| lines.iter().position(|line| &line.designator == designator);
         // Lines the checks could not see, each group led by its reason.
         let mut unchecked = Vec::new();
+        let names =
+            |lines: &[Designator]| lines.iter().map(ToString::to_string).collect::<Vec<_>>();
         for (what, names) in [
-            ("not placed", &unplaced),
-            ("not exact geometry", &not_exact),
-            ("the hub cannot check this line", &cannot),
+            ("not placed", names(&because.not_placed)),
+            ("not exact geometry", names(&because.not_exact)),
+            ("the hub cannot check this line", cannot),
         ] {
             if !names.is_empty() {
                 unchecked.push(format!(
                     "{what}: {}",
-                    super::bounded_list(names, ", ", "line(s)")
+                    super::bounded_list(&names, ", ", "line(s)")
                 ));
             }
         }
@@ -421,11 +422,7 @@ impl Hub {
             let matched = pairs.len() == interface.holes as usize;
             checks.push(result(
                 name,
-                if matched {
-                    Outcome::Passed
-                } else {
-                    Outcome::Failed
-                },
+                Outcome::of(matched),
                 format!(
                     "{} pair(s) of holes are in line between {} and {}; the interface declares {}.",
                     pairs.len(),
@@ -696,11 +693,7 @@ impl Hub {
         step: Vec<u8>,
         change: Option<ChangeRequest>,
     ) -> Result<Plan> {
-        let record = state
-            .products
-            .products
-            .get(&product)
-            .ok_or_else(|| Error::not_found("product", &product))?;
+        let record = state.products.product(&product)?;
         let tree = self.assembly_worker()?.read_assembly(&step)?;
         if tree.is_empty() || tree.len() > MAX_LINES {
             return Err(Error::invalid(
@@ -879,7 +872,7 @@ impl Hub {
             lines,
         };
         let revision = content.id()?;
-        plan.result = ToolResult::success(format!(
+        let mut result = ToolResult::success(format!(
             "Imported a STEP assembly into product {product} as revision {revision}: {} line(s), one per distinct part.",
             content.lines.len()
         ))
@@ -889,12 +882,11 @@ impl Hub {
         .meta("not_carried_over", json!(dropped))
         .next("Run assembly.check on the new product revision.");
         if !dropped.is_empty() {
-            plan.result.findings.push(format!(
+            result.findings.push(format!(
                 "Lines of the parent revision not carried over: {}. Add back any that still belong with product.revise.",
                 super::bounded_list(&dropped, ", ", "line(s)")
             ));
         }
-        let mut result = std::mem::replace(&mut plan.result, ToolResult::success(""));
         let records = state.products.with_change(
             vec![ProductEvent::RevisionCreated { revision, content }],
             change,

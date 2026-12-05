@@ -28,11 +28,16 @@ use serde_json::{json, Value};
 use crate::registry::{decode, invalid, schema, Args, ArgsResult, Audience, Tool};
 
 /// The levels a gateway caller may ask the hub to pass. The hub still decides.
-pub(crate) const GATEWAY_LEVELS: [&str; 2] = ["concept", "prototype"];
+pub(crate) const GATEWAY_LEVELS: [Level; 2] = [Level::Concept, Level::Prototype];
 
 /// Line statuses a gateway caller may set. `received` and `made` say that items
 /// are in hand, which only a named person may say.
-const GATEWAY_STATUSES: [&str; 4] = ["to_get", "ordered", "to_make", "in_work"];
+const GATEWAY_STATUSES: [Status; 4] = [
+    Status::ToGet,
+    Status::Ordered,
+    Status::ToMake,
+    Status::InWork,
+];
 
 fn parse<T: DeserializeOwned>(a: &Args<'_>, key: &str) -> ArgsResult<T> {
     serde_json::from_value(a.value(key)?.clone())
@@ -244,7 +249,7 @@ fn set_status(a: &Args<'_>) -> ArgsResult<Command> {
 
 fn pass(a: &Args<'_>) -> ArgsResult<Command> {
     let level: Level = parse(a, "level")?;
-    if !matches!(level, Level::Concept | Level::Prototype) {
+    if !GATEWAY_LEVELS.contains(&level) {
         return Err(invalid(
             "Over the gateway a gate may be passed at concept or prototype only",
         ));
@@ -314,7 +319,7 @@ pub(crate) fn tools() -> Vec<Tool> {
             "additionalProperties": false,
         })
     };
-    let all_levels = || json!({"enum": ["concept", "prototype", "pilot", "production"]});
+    let all_levels = || json!({"enum": Level::ALL});
     let format = || json!({"enum": ["csv", "markdown", "bom_toml"]});
     vec![
         // Products

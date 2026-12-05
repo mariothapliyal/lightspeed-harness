@@ -15,9 +15,7 @@ use std::sync::Arc;
 
 use harness_core::assembly::AssemblyCommand;
 use harness_core::build::{BuildCommand, LineRef, Source, Status};
-use harness_core::design::{
-    DesignCommand, DesignWorker, FileBytes, RebuildInput, SourceInput, SubmitInput, WorkerId,
-};
+use harness_core::design::{DesignCommand, DesignWorker, RebuildInput, WorkerId};
 use harness_core::event::{EventKind, FsEventLog};
 use harness_core::exchange::{self, Format};
 use harness_core::gate::{
@@ -159,116 +157,6 @@ fn set(items: &[&str]) -> BTreeSet<String> {
     items.iter().map(|item| (*item).to_owned()).collect()
 }
 
-struct Fixture {
-    plate: Digest,
-    submission: Digest,
-    plate_offer: Digest,
-    screw_offer: Digest,
-}
-
-fn screw_offer(hub: &Hub, capture: &str) -> Digest {
-    offer(
-        hub,
-        json!({
-            "item": { "catalogue": "screw" }, "supplier": "fastener-co", "url": "https://example.com/screw",
-            "price": { "minor_units": 115, "currency": "NZD", "gst": "included" },
-            "pack": { "value": 10, "unit": "each" }, "lead_time_days": 3,
-            "attributes": { "thread": { "text": "M5" }, "length": { "value": 16, "unit": "mm" }, "mass": { "value": 2.5, "unit": "g" } }
-        }),
-        capture,
-    )
-}
-
-fn plate_offer(hub: &Hub, plate: &Digest, capture: &str) -> Digest {
-    offer(
-        hub,
-        json!({
-            "item": { "part_revision": plate }, "supplier": "cnc-co", "url": "https://example.com/plate",
-            "price": { "minor_units": 5000, "currency": "NZD", "gst": "excluded" },
-            "pack": { "value": 1, "unit": "each" }, "lead_time_days": 10
-        }),
-        capture,
-    )
-}
-
-/// A shop price book, a sourcing policy, a screw with an offer, a plate
-/// from a design submission with an offer to make it, and the product.
-fn fixture(hub: &Hub) -> Fixture {
-    ok(hub.execute(
-        &Context {
-            tenant: TenantId::parse("shop").unwrap(),
-            ..actor("mario")
-        },
-        Command::DeclarePriceBook {
-            content: serde_json::from_value(json!({
-                "materials": { "6061-T6": { "density_kg_m3": 2700.0, "price_per_kg_cents": 1000, "removal_rate_mm3_min": 5000.0 } },
-                "machine_rate_cents_per_hour": { "mill": 6000 }, "setup_cents": 250, "per_hole_minutes": 0.25,
-                "stock_allowance_mm_per_side": 1.0, "gst_basis_points": 1500, "validity_days": 2
-            }))
-            .unwrap(),
-        },
-    ));
-    ok(product(
-        hub,
-        "mario",
-        ProductCommand::Sourcing(SourcingCommand::DeclarePolicy {
-            content: serde_json::from_value(json!({ "offer_validity_days": 30, "gst_basis_points": 1500, "approvers": ["mario"] })).unwrap(),
-        }),
-    ));
-    ok(product(
-        hub,
-        "mario",
-        ProductCommand::Sourcing(SourcingCommand::AddCatalogueItem {
-            item: CatalogueId::parse("screw").unwrap(),
-            content: serde_json::from_value(json!({
-                "name": "M5 x 16 screw", "class": "screw",
-                "attributes": { "thread": { "text": "M5" }, "length": { "value": 16, "unit": "mm" }, "mass": { "value": 2.5, "unit": "g" } }
-            }))
-            .unwrap(),
-        }),
-    ));
-    let screw_offer = screw_offer(hub, "<html>screws</html>");
-    let submitted = ok(product(
-        hub,
-        "agent-1",
-        ProductCommand::Design(DesignCommand::Submit(Box::new(SubmitInput {
-            source: SourceInput::Script {
-                files: BTreeMap::from([(
-                    "plate.py".to_owned(),
-                    FileBytes(b"plate = box(100, 60, 10)".to_vec()),
-                )]),
-                entry: "plate.py".into(),
-            },
-            parameters: BTreeMap::new(),
-            outputs: BTreeMap::from([("plate".to_owned(), PartId::parse("plate").unwrap())]),
-            materials: BTreeMap::from([("plate".to_owned(), "6061-T6".to_owned())]),
-            predictions: BTreeMap::new(),
-            claimed: BTreeMap::new(),
-        }))),
-    ));
-    let plate = Digest::parse(
-        submitted.metadata["outputs"]["plate"]["revision"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap();
-    let plate_offer = plate_offer(hub, &plate, "<html>plate</html>");
-    ok(product(
-        hub,
-        "mario",
-        ProductCommand::Create {
-            product: box_id(),
-            name: "Plate with screws".into(),
-        },
-    ));
-    Fixture {
-        submission: digest(&submitted, "submission"),
-        plate,
-        plate_offer,
-        screw_offer,
-    }
-}
-
 fn revise(
     hub: &Hub,
     parent: Option<&Digest>,
@@ -285,28 +173,6 @@ fn revise(
             change,
         },
     )
-}
-
-/// Proposes a requirement and has a named person confirm it.
-fn require(hub: &Hub, content: Value) -> Digest {
-    let requirement = digest(
-        &ok(product(
-            hub,
-            "agent-1",
-            ProductCommand::Verify(VerificationCommand::AddRequirement {
-                content: serde_json::from_value(content).unwrap(),
-            }),
-        )),
-        "requirement",
-    );
-    ok(product(
-        hub,
-        "mario",
-        ProductCommand::Verify(VerificationCommand::ConfirmRequirement {
-            requirement: requirement.clone(),
-        }),
-    ));
-    requirement
 }
 
 fn cost_requirement() -> Value {
@@ -440,7 +306,7 @@ fn inspect(hub: &Hub, requirement: &Digest, revision: &Digest, build: &BuildId, 
 fn each_level_lists_what_is_missing_refuses_until_it_holds_and_passes_in_order() {
     let w = world();
     let hub = &w.hub;
-    let f = fixture(hub);
+    let f = box_fixture(hub);
     let first = digest(
         &ok(revise(hub, None, lines(&f.plate, 4), None)),
         "product_revision",
@@ -734,7 +600,7 @@ fn each_level_lists_what_is_missing_refuses_until_it_holds_and_passes_in_order()
 fn a_change_after_a_baseline_needs_a_reason_and_marks_exactly_the_dependent_evidence_stale() {
     let w = world();
     let hub = &w.hub;
-    let f = fixture(hub);
+    let f = box_fixture(hub);
     let first = digest(
         &ok(revise(hub, None, lines(&f.plate, 4), None)),
         "product_revision",
@@ -984,42 +850,31 @@ fn a_change_after_a_baseline_needs_a_reason_and_marks_exactly_the_dependent_evid
 fn a_forged_pass_whose_gate_was_not_met_fails_replay() {
     let w = world();
     let hub = &w.hub;
-    let f = fixture(hub);
+    let f = box_fixture(hub);
     let first = digest(
         &ok(revise(hub, None, lines(&f.plate, 4), None)),
         "product_revision",
     );
     let tenant = actor("mario").tenant;
-    let log = FsEventLog::new(w.root.path());
     let mario = ActorId::parse("mario").unwrap();
-    let forge = |record: GateEvent| {
-        let mut events = log.read(&tenant).unwrap();
-        let mut forged = log
-            .append_all(
-                &tenant,
-                &mario,
-                START,
-                None,
-                vec![EventKind::Product {
-                    record: ProductEvent::Gate { record },
-                }],
-            )
-            .unwrap();
-        events.append(&mut forged);
-        events
-    };
 
     // A concept pass with no confirmed requirement was never allowed.
-    let events = forge(GateEvent::Passed {
-        product_revision: first.clone(),
-        level: Level::Concept,
-        approver: mario.clone(),
-        basis: Box::new(Basis {
-            as_of_ms: START,
-            ..Basis::default()
-        }),
-    });
-    let error = TenantState::replay(&events).unwrap_err();
+    let error = forge(
+        w.root.path(),
+        "mario",
+        ProductEvent::Gate {
+            record: GateEvent::Passed {
+                product_revision: first.clone(),
+                level: Level::Concept,
+                approver: mario.clone(),
+                basis: Box::new(Basis {
+                    as_of_ms: START,
+                    ..Basis::default()
+                }),
+            },
+        },
+    )
+    .unwrap_err();
     assert!(
         error.to_string().contains("requirements:none_confirmed"),
         "{error}"
@@ -1031,33 +886,24 @@ fn a_forged_pass_whose_gate_was_not_met_fails_replay() {
 fn a_tampered_basis_or_acceptance_fails_replay() {
     let w = world();
     let hub = &w.hub;
-    let f = fixture(hub);
+    let f = box_fixture(hub);
     let first = digest(
         &ok(revise(hub, None, lines(&f.plate, 4), None)),
         "product_revision",
     );
     require(hub, cost_requirement());
-    let tenant = actor("mario").tenant;
     let mario = ActorId::parse("mario").unwrap();
-    let log = FsEventLog::new(w.root.path());
-    let honest = log.read(&tenant).unwrap();
+    let honest = honest(w.root.path());
     // Each forged entry is written to the log after the honest ones and
     // replayed on its own after them.
     let with = |record: GateEvent| {
-        let mut events = honest.clone();
-        let mut forged = log
-            .append_all(
-                &tenant,
-                &mario,
-                START,
-                None,
-                vec![EventKind::Product {
-                    record: ProductEvent::Gate { record },
-                }],
-            )
-            .unwrap();
-        events.append(&mut forged);
-        events
+        forged(
+            w.root.path(),
+            &honest,
+            "mario",
+            START,
+            vec![ProductEvent::Gate { record }],
+        )
     };
 
     // The conditions hold and the basis is the honest one, except that it
@@ -1121,7 +967,7 @@ fn a_tampered_basis_or_acceptance_fails_replay() {
 fn another_tenant_cannot_read_or_pass_a_gate() {
     let w = world();
     let hub = &w.hub;
-    let f = fixture(hub);
+    let f = box_fixture(hub);
     let first = digest(
         &ok(revise(hub, None, lines(&f.plate, 4), None)),
         "product_revision",
@@ -1188,7 +1034,7 @@ fn another_tenant_cannot_read_or_pass_a_gate() {
 /// A revision that holds prototype, with a finished build, a measured pass
 /// for the flatness requirement and a cost requirement verified by analysis
 /// that a named person accepted. Returns the revision and the cost requirement.
-fn ready_for_pilot(hub: &Hub, f: &Fixture) -> (Digest, Digest) {
+fn ready_for_pilot(hub: &Hub, f: &BoxFixture) -> (Digest, Digest) {
     let first = digest(
         &ok(revise(hub, None, lines(&f.plate, 4), None)),
         "product_revision",
@@ -1234,7 +1080,7 @@ fn ready_for_pilot(hub: &Hub, f: &Fixture) -> (Digest, Digest) {
 fn pilot_does_not_count_a_hub_result_whose_offers_changed() {
     let w = world();
     let hub = &w.hub;
-    let f = fixture(hub);
+    let f = box_fixture(hub);
     let (first, cost) = ready_for_pilot(hub, &f);
 
     // The plate's offer is rejected and a dearer one recorded: the cost
@@ -1287,15 +1133,12 @@ fn pilot_does_not_count_a_hub_result_whose_offers_changed() {
 
 /// The fixture's product with a label that states no mass, so the
 /// assembly check cannot weigh it. Concept is passed.
-fn with_unweighed_label(hub: &Hub, f: &Fixture) -> Digest {
-    ok(product(
+fn with_unweighed_label(hub: &Hub, f: &BoxFixture) -> Digest {
+    catalogue(
         hub,
-        "mario",
-        ProductCommand::Sourcing(SourcingCommand::AddCatalogueItem {
-            item: CatalogueId::parse("label").unwrap(),
-            content: serde_json::from_value(json!({ "name": "Label", "class": "label", "attributes": { "colour": { "text": "white" } } })).unwrap(),
-        }),
-    ));
+        "label",
+        json!({ "name": "Label", "class": "label", "attributes": { "colour": { "text": "white" } } }),
+    );
     offer(
         hub,
         json!({
@@ -1317,7 +1160,7 @@ fn with_unweighed_label(hub: &Hub, f: &Fixture) -> Digest {
 fn prototype_lets_a_person_accept_a_mass_the_hub_cannot_know() {
     let w = world();
     let hub = &w.hub;
-    let f = fixture(hub);
+    let f = box_fixture(hub);
     let first = with_unweighed_label(hub, &f);
     let checked = ok(assembly_check(hub, &first));
     assert_eq!(checked.metadata["passed"], false, "{checked:#?}");
@@ -1364,7 +1207,7 @@ fn prototype_lets_a_person_accept_a_mass_the_hub_cannot_know() {
 fn prototype_does_not_let_a_person_accept_an_interface_the_hub_could_not_judge() {
     let w = world();
     let hub = &w.hub;
-    let f = fixture(hub);
+    let f = box_fixture(hub);
     let first = with_unweighed_label(hub, &f);
     // The screws are a catalogue item, not a placed part: the interface cannot be judged.
     ok(product(
@@ -1394,34 +1237,23 @@ fn prototype_does_not_let_a_person_accept_an_interface_the_hub_could_not_judge()
     );
 
     // A forged acceptance of it fails replay.
-    let tenant = actor("mario").tenant;
-    let log = FsEventLog::new(w.root.path());
-    let mut events = log.read(&tenant).unwrap();
     let content = AcceptanceContent {
         product_revision: first,
         level: Level::Prototype,
         key: key.into(),
         reason: "Looks fine.".into(),
     };
-    events.append(
-        &mut log
-            .append_all(
-                &tenant,
-                &ActorId::parse("mario").unwrap(),
-                START,
-                None,
-                vec![EventKind::Product {
-                    record: ProductEvent::Gate {
-                        record: GateEvent::Accepted {
-                            acceptance: content.id().unwrap(),
-                            content,
-                        },
-                    },
-                }],
-            )
-            .unwrap(),
-    );
-    let error = TenantState::replay(&events).unwrap_err();
+    let error = forge(
+        w.root.path(),
+        "mario",
+        ProductEvent::Gate {
+            record: GateEvent::Accepted {
+                acceptance: content.id().unwrap(),
+                content,
+            },
+        },
+    )
+    .unwrap_err();
     assert!(
         error
             .to_string()
@@ -1434,7 +1266,7 @@ fn prototype_does_not_let_a_person_accept_an_interface_the_hub_could_not_judge()
 fn a_forged_pass_decided_at_another_time_fails_replay() {
     let w = world();
     let hub = &w.hub;
-    let f = fixture(hub);
+    let f = box_fixture(hub);
     let first = digest(
         &ok(revise(hub, None, lines(&f.plate, 4), None)),
         "product_revision",
@@ -1443,33 +1275,24 @@ fn a_forged_pass_decided_at_another_time_fails_replay() {
     let decided = check(hub, &first, Level::Concept);
     assert_eq!(decided.metadata["passed"], true);
     let basis: Basis = serde_json::from_value(decided.metadata["basis"].clone()).unwrap();
-    let tenant = actor("mario").tenant;
     let mario = ActorId::parse("mario").unwrap();
-    let log = FsEventLog::new(w.root.path());
-    let honest = log.read(&tenant).unwrap();
+    let honest = honest(w.root.path());
     let replay = |at_ms: u64, basis: Basis| {
-        let mut events = honest.clone();
-        events.append(
-            &mut log
-                .append_all(
-                    &tenant,
-                    &mario,
-                    at_ms,
-                    None,
-                    vec![EventKind::Product {
-                        record: ProductEvent::Gate {
-                            record: GateEvent::Passed {
-                                product_revision: first.clone(),
-                                level: Level::Concept,
-                                approver: mario.clone(),
-                                basis: Box::new(basis),
-                            },
-                        },
-                    }],
-                )
-                .unwrap(),
-        );
-        TenantState::replay(&events).map(|_| ())
+        TenantState::replay(&forged(
+            w.root.path(),
+            &honest,
+            "mario",
+            at_ms,
+            vec![ProductEvent::Gate {
+                record: GateEvent::Passed {
+                    product_revision: first.clone(),
+                    level: Level::Concept,
+                    approver: mario.clone(),
+                    basis: Box::new(basis),
+                },
+            }],
+        ))
+        .map(|_| ())
     };
     replay(START, basis.clone()).unwrap();
     for (at_ms, as_of_ms) in [(START + DAY, START), (START, START + 1)] {
@@ -1489,7 +1312,7 @@ fn a_forged_pass_decided_at_another_time_fails_replay() {
 fn production_does_not_count_an_offer_the_cost_roll_up_cannot_price() {
     let w = world();
     let hub = &w.hub;
-    let f = fixture(hub);
+    let f = box_fixture(hub);
     let first = digest(
         &ok(revise(hub, None, lines(&f.plate, 4), None)),
         "product_revision",
@@ -1524,7 +1347,7 @@ fn production_does_not_count_an_offer_the_cost_roll_up_cannot_price() {
 fn impact_between_sibling_revisions_keeps_shared_assumptions_and_shows_no_other_change() {
     let w = world();
     let hub = &w.hub;
-    let f = fixture(hub);
+    let f = box_fixture(hub);
     let first = digest(
         &ok(revise(hub, None, lines(&f.plate, 4), None)),
         "product_revision",
@@ -1562,7 +1385,7 @@ fn impact_between_sibling_revisions_keeps_shared_assumptions_and_shows_no_other_
 fn impact_names_what_depends_on_the_old_revision() {
     let w = world();
     let hub = &w.hub;
-    let f = fixture(hub);
+    let f = box_fixture(hub);
     let first = digest(
         &ok(revise(hub, None, lines(&f.plate, 4), None)),
         "product_revision",
@@ -1639,7 +1462,7 @@ fn impact_names_what_depends_on_the_old_revision() {
 fn an_acceptance_counts_only_for_its_exact_revision() {
     let w = world();
     let hub = &w.hub;
-    let f = fixture(hub);
+    let f = box_fixture(hub);
     let (first, cost) = ready_for_pilot(hub, &f);
     let second = digest(
         &ok(revise(
@@ -1681,7 +1504,7 @@ fn matrix_state(hub: &Hub, revision: &Digest, requirement: &Digest) -> String {
 /// `ready_for_pilot` plus a mass requirement the hub checks from the
 /// assembly check, accepted at pilot. Returns the revision and the mass
 /// requirement.
-fn ready_for_pilot_with_mass(hub: &Hub, f: &Fixture) -> (Digest, Digest) {
+fn ready_for_pilot_with_mass(hub: &Hub, f: &BoxFixture) -> (Digest, Digest) {
     let (first, _) = ready_for_pilot(hub, f);
     let mass = require(
         hub,
@@ -1743,7 +1566,7 @@ fn assert_mass_stale(w: &World, first: &Digest, mass: &Digest) {
 #[test]
 fn an_assembly_result_is_stale_after_a_re_check_that_follows_an_interface_change() {
     let w = world();
-    let f = fixture(&w.hub);
+    let f = box_fixture(&w.hub);
     let (first, mass) = ready_for_pilot_with_mass(&w.hub, &f);
     define_joint(&w.hub, 4);
     ok(assembly_check(&w.hub, &first));
@@ -1753,7 +1576,7 @@ fn an_assembly_result_is_stale_after_a_re_check_that_follows_an_interface_change
 #[test]
 fn an_assembly_result_is_stale_after_a_re_check_that_gives_another_mass() {
     let w = world();
-    let f = fixture(&w.hub);
+    let f = box_fixture(&w.hub);
     let (first, mass) = ready_for_pilot_with_mass(&w.hub, &f);
     // The shop corrects the density: the same facts give another mass.
     ok(w.hub.execute(
@@ -1778,7 +1601,7 @@ fn an_assembly_result_is_stale_after_a_re_check_that_gives_another_mass() {
 #[test]
 fn an_assembly_result_is_stale_once_an_interface_is_defined_with_no_re_check() {
     let w = world();
-    let f = fixture(&w.hub);
+    let f = box_fixture(&w.hub);
     let (first, mass) = ready_for_pilot_with_mass(&w.hub, &f);
     define_joint(&w.hub, 4);
     assert_mass_stale(&w, &first, &mass);
@@ -1836,7 +1659,7 @@ fn assert_not_acceptable(hub: &Hub, revision: &Digest, keys: &[&str]) {
 fn prototype_does_not_let_a_person_accept_an_unplaced_part_line() {
     let w = world();
     let hub = &w.hub;
-    let f = fixture(hub);
+    let f = box_fixture(hub);
     let (revision, _) = prototype_condition(
         hub,
         json!([screws_line(), plate_line(&f.plate, false)]),
@@ -1849,7 +1672,7 @@ fn prototype_does_not_let_a_person_accept_an_unplaced_part_line() {
 fn prototype_does_not_let_a_person_accept_a_placed_line_with_no_exact_geometry() {
     let w = world();
     let hub = &w.hub;
-    let f = fixture(hub);
+    let f = box_fixture(hub);
     // A part whose geometry is stored as plain text, not STEP.
     let sketch = PartId::parse("sketch").unwrap();
     ok(hub.execute(
@@ -1899,7 +1722,7 @@ fn prototype_does_not_let_a_person_accept_a_placed_line_with_no_exact_geometry()
 fn prototype_does_not_let_a_person_accept_an_assembly_check_where_nothing_was_placed() {
     let w = world();
     let hub = &w.hub;
-    fixture(hub);
+    box_fixture(hub);
     // Only bought lines: the hub cannot open any, and nothing is checked at all.
     let (revision, _) = prototype_condition(
         hub,
@@ -1913,15 +1736,12 @@ fn prototype_does_not_let_a_person_accept_an_assembly_check_where_nothing_was_pl
 fn prototype_does_not_let_a_person_accept_a_mass_too_large_to_hold() {
     let w = world();
     let hub = &w.hub;
-    let f = fixture(hub);
-    ok(product(
+    let f = box_fixture(hub);
+    catalogue(
         hub,
-        "mario",
-        ProductCommand::Sourcing(SourcingCommand::AddCatalogueItem {
-            item: CatalogueId::parse("anvil").unwrap(),
-            content: serde_json::from_value(json!({ "name": "Anvil", "class": "anvil", "attributes": { "mass": { "value": 10_000_000_000_000_u64, "unit": "kg" } } })).unwrap(),
-        }),
-    ));
+        "anvil",
+        json!({ "name": "Anvil", "class": "anvil", "attributes": { "mass": { "value": 10_000_000_000_000_u64, "unit": "kg" } } }),
+    );
     let (revision, mass) = prototype_condition(
         hub,
         json!([
@@ -1949,7 +1769,7 @@ fn prototype_does_not_let_a_person_accept_a_mass_too_large_to_hold() {
 fn an_assembly_check_recorded_without_its_reasons_is_never_acceptable() {
     let w = world();
     let hub = &w.hub;
-    let f = fixture(hub);
+    let f = box_fixture(hub);
     let (revision, found) =
         prototype_condition(hub, lines(&f.plate, 4), "assembly:completeness:uncertain");
     assert_eq!(found["acceptable"], true);
@@ -1987,7 +1807,7 @@ fn an_assembly_check_recorded_without_its_reasons_is_never_acceptable() {
 fn prototype_reports_an_out_of_date_assembly_check_and_refuses_to_accept_it() {
     let w = world();
     let hub = &w.hub;
-    let f = fixture(hub);
+    let f = box_fixture(hub);
     let first = digest(
         &ok(revise(hub, None, lines(&f.plate, 4), None)),
         "product_revision",
@@ -2037,7 +1857,7 @@ fn prototype_reports_an_out_of_date_assembly_check_and_refuses_to_accept_it() {
 fn a_cut_assembly_finding_keeps_its_assembly_facts_suffix() {
     let w = world();
     let hub = &w.hub;
-    let f = fixture(hub);
+    let f = box_fixture(hub);
     // Many bought lines with long designators and an unplaced part: the
     // interference finding is longer than a result's finding may be.
     let mut many = vec![plate_line(&f.plate, false)];
@@ -2097,7 +1917,7 @@ fn a_cut_assembly_finding_keeps_its_assembly_facts_suffix() {
 fn impact_names_a_newer_assembly_check_or_changed_interfaces_as_a_cause() {
     let w = world();
     let hub = &w.hub;
-    let f = fixture(hub);
+    let f = box_fixture(hub);
     let first = digest(
         &ok(revise(hub, None, lines(&f.plate, 4), None)),
         "product_revision",
@@ -2187,7 +2007,7 @@ fn a_pass_uses_one_clock_read_for_its_basis_and_its_record() {
     .with_design_worker(Box::new(Designer {
         drift: Arc::new(AtomicBool::new(false)),
     }));
-    let f = fixture(&hub);
+    let f = box_fixture(&hub);
     let first = digest(
         &ok(revise(&hub, None, lines(&f.plate, 4), None)),
         "product_revision",

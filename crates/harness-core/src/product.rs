@@ -625,10 +625,7 @@ impl ProductState {
                 "its identifier is not the hash of its contents",
             ));
         }
-        let product = self
-            .products
-            .get(&content.product)
-            .ok_or_else(|| Error::not_found("product", &content.product))?;
+        let product = self.product(&content.product)?;
         if self.revisions.contains_key(revision) {
             return Err(Error::invalid(
                 "product revision",
@@ -805,6 +802,12 @@ impl ProductState {
                 self.revisions.insert(revision.clone(), content.clone());
             }
         }
+    }
+
+    pub(crate) fn product(&self, product: &ProductId) -> Result<&Product> {
+        self.products
+            .get(product)
+            .ok_or_else(|| Error::not_found("product", product))
     }
 
     pub(crate) fn revision(&self, revision: &Digest) -> Result<&ProductRevisionContent> {
@@ -1242,9 +1245,7 @@ impl ProductState {
                 .map(Item::PartRevision)
                 .collect(),
             Target::Product(product) => self
-                .products
-                .get(product)
-                .ok_or_else(|| Error::not_found("product", product))?
+                .product(product)?
                 .revisions
                 .iter()
                 .cloned()
