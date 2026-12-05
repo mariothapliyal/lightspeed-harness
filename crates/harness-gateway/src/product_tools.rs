@@ -275,10 +275,7 @@ pub(crate) fn tools() -> Vec<Tool> {
         schema: schema(fields),
         command,
     };
-    let text = || json!({"type": "string"});
-    let name = || json!({"type": "string", "pattern": "^[a-z0-9_-]{1,64}$"});
-    let digest = || json!({"type": "string", "pattern": "^[0-9a-f]{64}$"});
-    let count = || json!({"type": "integer", "minimum": 1, "maximum": u32::MAX});
+    use crate::registry::field::{count, digest, name, rev, text};
     let base64 = || json!({"type": "string", "contentEncoding": "base64"});
     let files_schema = || json!({"type": "object", "additionalProperties": base64()});
     let object = |description: &str| json!({"type": "object", "description": description});
@@ -319,7 +316,6 @@ pub(crate) fn tools() -> Vec<Tool> {
     };
     let all_levels = || json!({"enum": ["concept", "prototype", "pilot", "production"]});
     let format = || json!({"enum": ["csv", "markdown", "bom_toml"]});
-    let rev = || [("revision", digest(), true)];
     vec![
         // Products
         staff(
