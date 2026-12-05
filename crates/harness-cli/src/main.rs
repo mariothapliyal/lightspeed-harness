@@ -1858,12 +1858,17 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
         Some(shop) => hub.with_shop(TenantId::parse(&shop)?),
         None => hub,
     };
-    // A worker is loaded only for a command that may run one, so a bad
-    // declaration does not stop `state`, `verify` or any other command.
+    // A worker is loaded only for a command that may run one (a script
+    // submitted or rebuilt, an assembly checked or imported, or a server), so
+    // a bad declaration does not stop `state`, `verify` or any other command.
     let uses_workers = matches!(
         cli.action,
-        Action::Design(_)
-            | Action::Assembly(_)
+        Action::Design(Design::Submit {
+            source: Some(_),
+            ..
+        }) | Action::Design(Design::Rebuild { .. })
+            | Action::Assembly(Assembly::Check { .. })
+            | Action::Assembly(Assembly::Import { .. })
             | Action::ServeMcp { .. }
             | Action::ServeHttp { .. }
     );

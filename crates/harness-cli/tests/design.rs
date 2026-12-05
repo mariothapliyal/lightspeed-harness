@@ -359,7 +359,25 @@ fn a_bad_worker_declaration_blocks_only_the_commands_that_use_a_worker() {
         let (code, value) = run(args);
         assert_eq!(code, 0, "{args:?}: {value:#}");
     }
+    // A design or assembly command that runs no worker is not stopped either.
     for args in [&["design", "show", "0"][..], &["assembly", "show", "0"][..]] {
+        let (_, value) = run(args);
+        assert!(
+            !value["summary"]
+                .as_str()
+                .unwrap()
+                .contains("cannot be read"),
+            "{args:?}: {value:#}"
+        );
+    }
+    lsh.write("src/main.py", "x\n");
+    let spec = lsh.spec();
+    let source = lsh.path("src");
+    for args in [
+        &["design", "submit", &spec, "--source", &source][..],
+        &["design", "rebuild", "0"][..],
+        &["assembly", "check", "0"][..],
+    ] {
         let (code, value) = run(args);
         assert_eq!(code, 1, "{args:?}: {value:#}");
         assert!(
