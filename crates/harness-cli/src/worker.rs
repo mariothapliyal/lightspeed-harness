@@ -10,6 +10,7 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use harness_core::artifact::MAX_ARTIFACT_BYTES;
@@ -53,7 +54,10 @@ struct Config {
 
 pub struct ProcessWorker {
     what: &'static str,
-    id: WorkerId,
+    /// The worker as recorded. Its version is set again before each run.
+    id: Mutex<WorkerId>,
+    /// The version as declared, before any hash is added.
+    declared: String,
     command: Vec<String>,
     sandbox: Sandbox,
     /// What the sandbox lets the worker read beyond the system's own folders.
@@ -64,16 +68,40 @@ pub struct ProcessWorker {
     /// records the old version for a changed script.
     pins: Vec<PathBuf>,
     pinned: Digest,
+    /// Files whose contents go into the version on each run, with the pins:
+    /// the program unless it is a system program, and every file the command
+    /// names by its full path.
+    ///
+    /// The version still does not describe: the interpreter a script runs
+    /// under when it is a system program, the libraries the program loads
+    /// (build123d and its kernel), code given inline (`-c "..."`), a module
+    /// named with `-m`, a file named inside an argument (`--script=/x.py`) or
+    /// by a relative path, a program found on the path, and any file that
+    /// changes between the hash and the start of the run.
+    hashed: Vec<PathBuf>,
 }
 
-/// The digest of the pinned files' contents, in order.
+/// Folders whose programs belong to the system, not to a worker.
+const SYSTEM_PROGRAMS: [&str; 6] = [
+    "/bin",
+    "/sbin",
+    "/usr/bin",
+    "/usr/sbin",
+    "/usr/libexec",
+    "/System",
+];
+
+/// The digest of the files' contents, in order.
 fn pin_digest(pins: &[PathBuf], what: &'static str) -> Result<Digest, Error> {
     let mut digests = String::new();
     for pin in pins {
         let bytes = fs::read(pin).map_err(|error| {
             Error::invalid(
                 what,
-                format!("pinned file {} cannot be read: {error}", pin.display()),
+                format!(
+                    "the file {} it pins or names cannot be read: {error}",
+                    pin.display()
+                ),
             )
         })?;
         digests.push_str(Digest::of(&bytes).as_str());
@@ -307,44 +335,69 @@ impl ProcessWorker {
         };
         let pins: Vec<PathBuf> = config.pin.iter().map(|pin| base.join(pin)).collect();
         let pinned = pin_digest(&pins, what)?;
-        // Every file the command names (its script) must be pinned, or the
-        // version would not describe what runs.
-        let real_pins: Vec<PathBuf> = pins
+        // The program (a relative one is found on the path and not hashed)
+        // and every file the command names go into the version on each run.
+        let program = config
+            .command
             .iter()
-            .filter_map(|pin| fs::canonicalize(pin).ok())
-            .collect();
-        for argument in config.command.iter().skip(1).map(Path::new) {
-            if argument.is_absolute() && argument.is_file() {
-                let pinned_here = fs::canonicalize(argument)
-                    .map(|real| real_pins.contains(&real))
-                    .unwrap_or(false);
-                if !pinned_here {
-                    return Err(bad(format!(
-                        "its command names {}, which is not pinned; add it to \"pin\" so its contents are part of the version",
-                        argument.display()
-                    )));
-                }
-            }
-        }
-        let version = if config.pin.is_empty() {
-            config.version
-        } else {
-            format!("{}+{}", config.version, pinned.short())
-        };
-        Ok(Self {
+            .take(1)
+            .map(PathBuf::from)
+            .filter(|program| {
+                program.is_absolute()
+                    && !SYSTEM_PROGRAMS
+                        .iter()
+                        .any(|system| program.starts_with(system))
+            });
+        let named = config
+            .command
+            .iter()
+            .skip(1)
+            .map(PathBuf::from)
+            .filter(|argument| argument.is_absolute() && argument.is_file());
+        let hashed: Vec<PathBuf> = program.chain(named).collect();
+        let mut worker = Self {
             what,
-            id: WorkerId {
+            id: Mutex::new(WorkerId {
                 name: config.name,
-                version,
+                version: String::new(),
                 sandboxed: config.sandbox != Sandbox::None,
-            },
+            }),
+            declared: config.version,
             command: config.command,
             sandbox: config.sandbox,
             reads,
             timeout: Duration::from_secs(config.timeout_seconds),
             pins,
             pinned,
-        })
+            hashed,
+        };
+        let version = worker.version()?;
+        if let Ok(id) = worker.id.get_mut() {
+            id.version = version;
+        }
+        Ok(worker)
+    }
+
+    /// The declared version, plus a hash of the pinned and named files as
+    /// they are now.
+    fn version(&self) -> Result<String, Error> {
+        if self.pins.is_empty() && self.hashed.is_empty() {
+            return Ok(self.declared.clone());
+        }
+        let files: Vec<PathBuf> = self.pins.iter().chain(&self.hashed).cloned().collect();
+        Ok(format!(
+            "{}+{}",
+            self.declared,
+            pin_digest(&files, self.what)?.short()
+        ))
+    }
+
+    /// The worker as recorded for its latest run.
+    fn current(&self) -> WorkerId {
+        match self.id.lock() {
+            Ok(id) => id.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
     }
 
     /// The command to run, and `lsh`'s own handle to the worker's stderr file.
@@ -403,6 +456,13 @@ impl ProcessWorker {
             return Err(self.bad(
                 "a pinned file changed after the worker was loaded; start lsh again so that records carry the new version",
             ));
+        }
+        // The version recorded for this run describes the files as they are
+        // now. (Two runs at once, under `serve-http`, share one record of it.)
+        let version = self.version()?;
+        match self.id.lock() {
+            Ok(mut id) => id.version = version,
+            Err(poisoned) => poisoned.into_inner().version = version,
         }
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -668,7 +728,7 @@ fn stop_group(child: &mut Child) {
 
 impl DesignWorker for ProcessWorker {
     fn id(&self) -> WorkerId {
-        self.id.clone()
+        self.current()
     }
 
     fn rebuild(&self, input: &RebuildInput<'_>) -> Result<BTreeMap<String, Vec<u8>>, Error> {
@@ -724,7 +784,7 @@ struct TreeEntry {
 
 impl AssemblyWorker for ProcessWorker {
     fn id(&self) -> WorkerId {
-        self.id.clone()
+        self.current()
     }
 
     fn facts(&self, parts: &[PlacedPart<'_>]) -> Result<AssemblyFacts, Error> {
@@ -801,5 +861,41 @@ mod tests {
             .run("design source", |_| Ok(()), |_| Ok(()))
             .unwrap_err();
         assert!(refused.to_string().contains("changed"), "{refused}");
+    }
+
+    /// The program and every file the command names go into the version on
+    /// each run, pinned or not, so a changed script is never recorded under
+    /// the old version.
+    #[test]
+    fn the_program_and_the_files_it_names_are_hashed_into_the_version_on_each_run() {
+        let folder = tempfile::tempdir().unwrap();
+        let program = folder.path().join("worker.sh");
+        fs::write(&program, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(
+            &program,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        let data = folder.path().join("data.txt");
+        fs::write(&data, "one").unwrap();
+        let declaration = folder.path().join("worker.json");
+        let text = serde_json::json!({
+            "name": "w", "version": "1", "command": [program, data],
+            "sandbox": "none", "timeout_seconds": 5
+        });
+        fs::write(&declaration, text.to_string()).unwrap();
+        // Neither file is pinned: the worker is still accepted.
+        let worker = ProcessWorker::load("design worker", &declaration).unwrap();
+        let version = || DesignWorker::id(&worker).version;
+        worker.run("design source", |_| Ok(()), |_| Ok(())).unwrap();
+        let first = version();
+        assert!(first.starts_with("1+"), "{first}");
+        fs::write(&data, "two").unwrap();
+        worker.run("design source", |_| Ok(()), |_| Ok(())).unwrap();
+        let second = version();
+        assert_ne!(first, second);
+        fs::write(&program, "#!/bin/sh\n# changed\nexit 0\n").unwrap();
+        worker.run("design source", |_| Ok(()), |_| Ok(())).unwrap();
+        assert_ne!(version(), second);
     }
 }

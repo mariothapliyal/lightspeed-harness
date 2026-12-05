@@ -271,14 +271,23 @@ fn a_failing_slow_or_misdeclared_worker_is_refused_with_its_reason() {
         json!({ "name": "x", "version": "1", "command": ["/bin/sh"], "sandbox": "none", "timeout_seconds": 0 }),
         json!({ "name": "x", "version": "1", "command": ["/bin/sh"], "pin": ["missing.sh"], "sandbox": "none", "timeout_seconds": 5 }),
         json!({ "name": "x", "version": "1", "command": ["/bin/sh"], "sandbox": "jail", "timeout_seconds": 5 }),
-        // The script the command runs is not pinned, so the version would not describe it.
-        json!({ "name": "x", "version": "1", "command": ["/bin/sh", unpinned], "sandbox": "none", "timeout_seconds": 5 }),
     ] {
         let declaration = lsh.write("bad.json", &bad.to_string());
         let (code, refused) = submit(&declaration);
         assert_eq!(code, 1, "{bad}: {refused:#}");
         assert_eq!(refused["ok"], false);
     }
+    // A script the command names but does not pin is still hashed into the version.
+    let declaration = lsh.write(
+        "unpinned.json",
+        &json!({ "name": "x", "version": "1", "command": ["/bin/sh", unpinned], "sandbox": "none", "timeout_seconds": 5 }).to_string(),
+    );
+    let (code, taken) = submit(&declaration);
+    assert_eq!(code, 0, "{taken:#}");
+    assert!(taken["metadata"]["worker"]["version"]
+        .as_str()
+        .unwrap()
+        .starts_with("1+"));
 
     // Exact geometry needs no worker.
     let exact = lsh.write(
