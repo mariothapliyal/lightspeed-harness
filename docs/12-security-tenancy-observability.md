@@ -1,7 +1,7 @@
 ---
 title: "Harness: security, tenancy and observability"
 status: Current
-last_updated_utc: "2026-12-04"
+last_updated_utc: "2026-12-05"
 ---
 
 # Security, tenancy and observability
@@ -38,7 +38,7 @@ A credentials file with any other role, or any other set of keys, is refused at 
 
 What a staff token cannot do is listed in the [left-out table](19-product-development.md#built-so-far) under step 11's gateway tools: declaring the sourcing policy, every decision the hub keeps for a named approver, and every change to design autonomy. It can read the levels with `autonomy.show`. It also cannot declare shop machine profiles or price books, or confirm part requirements.
 
-The limit that a named actor's token can make those decisions is stated once, in [limits of the gateway](19-product-development.md#limits-of-the-gateway). Tokens do not expire. These were tested in `crates/harness-gateway/tests/product.rs`; nothing was run against a deployed server.
+The gateway refuses every call by a staff token whose actor is a declared approver, so such a token cannot make those decisions. What the hub cannot tell, a person from an agent, is stated once, in [limits of the gateway](19-product-development.md#limits-of-the-gateway). Tokens do not expire. These were tested in `crates/harness-gateway/tests/product.rs`; nothing was run against a deployed server.
 
 ## Threats and controls
 
