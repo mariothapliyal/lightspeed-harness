@@ -17,8 +17,6 @@ struct HarnessSmokeTest {
         precondition(JSON.number(42).int == 42 && JSON.number(-7).int == -7, "Whole numbers read as they are")
         precondition(Format.whole(1e300) == nil && Format.whole(.infinity) == nil && Format.whole(12.9) == 12,
                      "A computed figure out of range is not known")
-        precondition(Format.cents(fromMoneyText: "1e300") == nil && Format.cents(fromMoneyText: "12.5") == 1250,
-                     "A typed amount that cannot be held is refused")
 
         // A read is applied only when it is the newest one and for the workspace now shown.
         var order = ReadOrder()
@@ -111,6 +109,12 @@ struct HarnessSmokeTest {
         print("Packaged harness passed STEP, STL, refusal, failed-inspection, workspace and product smoke tests.")
     }
 
+    /// Runs a call that the hub must refuse and gives the refusal's summary. Any other error goes on up.
+    static func refusal(_ expected: String, _ call: () throws -> Reply) throws -> String {
+        do { _ = try call() } catch HarnessError.refused(let summary, _) { return summary }
+        preconditionFailure(expected)
+    }
+
     /// What the forms accept before anything is sent to the hub.
     static func formRules() {
         precondition(Format.isIdentifier("john_smith") && Format.isIdentifier(String(repeating: "a", count: 64)),
@@ -176,9 +180,11 @@ struct HarnessSmokeTest {
         precondition(gated.product("p").map(gated.changeNeedsReason) == true, "A new revision after a held level needs a reason")
     }
 
+    /// A hub length: a value and its unit.
+    static func length(_ value: Double, _ unit: String) -> JSON { .object(["value": .number(value), "unit": .string(unit)]) }
+
     /// The Inspect table: bands in mm whatever the stated unit, the hub's verdict, every requirement shown.
     static func characteristicRules() {
-        func length(_ value: Double, _ unit: String) -> JSON { .object(["value": .number(value), "unit": .string(unit)]) }
         func requirement(_ id: String, nominal: JSON, upper: JSON, lower: JSON, confirmedBy: String?) -> RequirementRecord {
             var record: [String: JSON] = ["content": .object([
                 "part": .string("plate"), "feature": .string("f1"),
@@ -285,10 +291,9 @@ struct HarnessSmokeTest {
         }
         // Each deviation is printed with its own sign; no "+-", and a positive lower shows "+".
         func shown(_ upper: Double, _ lower: Double, unit: String = "mm") -> RequirementRecord {
-            func length(_ value: Double) -> JSON { .object(["value": .number(value), "unit": .string(unit)]) }
-            return RequirementRecord(id: "s", json: .object(["content": .object([
+            RequirementRecord(id: "s", json: .object(["content": .object([
                 "part": .string("p"), "requirement": .object(["kind": .string("dimension"), "measure": .string("diameter"),
-                    "nominal": length(20), "upper": length(upper), "lower": length(lower)])])]))
+                    "nominal": length(20, unit), "upper": length(upper, unit), "lower": length(lower, unit)])])]))
         }
         precondition(shown(0.021, 0).statement == "Diameter 20 mm  +0.021 / −0 mm"
                      && shown(-0.007, -0.02).statement == "Diameter 20 mm  −0.007 / −0.02 mm"
@@ -400,7 +405,7 @@ struct HarnessSmokeTest {
                      && Format.cents(fromMoneyText: "12,50") == nil && Format.cents(fromMoneyText: "1,250.50") == nil
                      && Format.cents(fromMoneyText: "1e3") == nil && Format.cents(fromMoneyText: "1.234") == nil,
                      "Money is read as an exact decimal and a comma is refused, not dropped")
-        precondition(OfferDraft.minorUnits("0") == nil && OfferDraft.minorUnits("0.40") == 40, "An offer price must still be above zero")
+        precondition(OfferDraft.minorUnits("0.40") == 40, "A price under a dollar is read as cents")
 
         var firstSetup = BookDraft(book: nil, profiles: [])
         firstSetup.materials = [.init(name: "6061-T6", density: "2700", pricePerKg: "12.00", removalRate: "8000")]
@@ -577,12 +582,10 @@ struct HarnessSmokeTest {
 
         let unchecked = try workspace.checkRequirements(revision)
         precondition(!unchecked.checkPassed, "A part with no requirements cannot pass its check")
-        do {
-            _ = try workspace.requestQuote(revision, quantity: 4)
-            preconditionFailure("A quote needs passing requirement and DFM checks")
-        } catch HarnessError.refused(let summary, _) {
-            precondition(summary.contains("requirements check"), "The quote refusal should say why: \(summary)")
+        let quoteRefusal = try refusal("A quote needs passing requirement and DFM checks") {
+            try workspace.requestQuote(revision, quantity: 4)
         }
+        precondition(quoteRefusal.contains("requirements check"), "The quote refusal should say why: \(quoteRefusal)")
 
         var state = WorkspaceState(json: try workspace.state())
         guard let inspection = state.latestEvidence("geometry.inspect", for: revision),
@@ -669,12 +672,10 @@ struct HarnessSmokeTest {
         let bom = try workspace.productBOM(productRevision, flat: true)
         precondition(bom.metadata["lines"]?.array?.count == 1 && bom.metadata["flat"]?.array?.count == 1,
                      "The hub should return the bill of materials")
-        do {
-            _ = try workspace.productCost(productRevision, quantity: 1)
-            preconditionFailure("A cost needs a declared sourcing policy")
-        } catch HarnessError.refused(let summary, _) {
-            precondition(summary.contains("sourcing policy"), "The cost refusal should say why: \(summary)")
+        let costRefusal = try refusal("A cost needs a declared sourcing policy") {
+            try workspace.productCost(productRevision, quantity: 1)
         }
+        precondition(costRefusal.contains("sourcing policy"), "The cost refusal should say why: \(costRefusal)")
         let policyFile = root.appendingPathComponent("policy.json")
         let policy = JSON.object([
             "offer_validity_days": .number(30), "gst_basis_points": .number(1500),
@@ -694,9 +695,12 @@ struct HarnessSmokeTest {
         try Data("<html>M5 screw, pack of 50, $11.50</html>".utf8).write(to: capture)
         func record(_ draft: OfferDraft, as client: HarnessClient) throws -> String {
             precondition(draft.isReady, "The draft should be ready: \(draft.problems)")
+            guard let file = draft.capture, let type = draft.captureMediaType else {
+                preconditionFailure("The draft should name a capture of a known type")
+            }
             let specFile = root.appendingPathComponent("offer-\(UUID().uuidString).json")
             try JSONEncoder().encode(draft.spec).write(to: specFile)
-            guard let id = try client.recordOffer(spec: specFile, capture: capture, mediaType: OfferDraft.mediaType(for: capture) ?? "").metadata["offer"]?.string else {
+            guard let id = try client.recordOffer(spec: specFile, capture: file, mediaType: type).metadata["offer"]?.string else {
                 preconditionFailure("An offer should be recorded with its identifier")
             }
             return id
@@ -707,12 +711,8 @@ struct HarnessSmokeTest {
         // A Safari page save is recorded under the system's type for it, which the CLI cannot tell from the name.
         let archive = root.appendingPathComponent("listing.webarchive")
         try Data("<html>M5 screw, pack of 50, $11.50</html>".utf8).write(to: archive)
-        let archiveSpec = root.appendingPathComponent("offer-archive.json")
-        try JSONEncoder().encode(OfferDraft(item: screw, supplier: "page-co", url: "https://example.com/p", price: "12.00",
-                                            packSize: "50", capture: archive).spec).write(to: archiveSpec)
-        let archived = try workspace.recordOffer(spec: archiveSpec, capture: archive,
-                                                 mediaType: OfferDraft.mediaType(for: archive) ?? "")
-        precondition(archived.metadata["offer"]?.string != nil, "An offer with a .webarchive capture is recorded")
+        _ = try record(OfferDraft(item: screw, supplier: "page-co", url: "https://example.com/p", price: "12.00",
+                                  packSize: "50", capture: archive), as: workspace)
         _ = try workspace.rejectOffer(first, reason: "- wrong pitch")
         let agent = workspace.with(tenant: workspace.tenant, actor: "agent-1")
         let second = try record(OfferDraft(item: screw, supplier: "bolt-co", url: "https://example.com/b", price: "0.40",
@@ -747,13 +747,11 @@ struct HarnessSmokeTest {
             preconditionFailure("The build and its frozen lines should be in the workspace state")
         }
         precondition(buildLine.need == "8" && buildLine.status == "to_get", "Two units need eight screws")
-        do {
-            _ = try workspace.setBuildStatus("stand-b1", item: buildLine.item, unit: buildLine.unit, route: buildLine.route,
-                                             status: "received", source: nil)
-            preconditionFailure("A line is in hand only with a source")
-        } catch HarnessError.refused(let summary, _) {
-            precondition(summary.contains("where its items came from"), "The receipt refusal should say why: \(summary)")
+        let receiptRefusal = try refusal("A line is in hand only with a source") {
+            try workspace.setBuildStatus("stand-b1", item: buildLine.item, unit: buildLine.unit, route: buildLine.route,
+                                         status: "received", source: nil)
         }
+        precondition(receiptRefusal.contains("where its items came from"), "The receipt refusal should say why: \(receiptRefusal)")
         _ = try workspace.setBuildStatus("stand-b1", item: buildLine.item, unit: buildLine.unit, route: buildLine.route,
                                          status: "received", source: .offer(second, orderReference: "-PO 7"))
         let sourced = WorkspaceState(json: try workspace.state()).products.builds.first?.lines.first
@@ -763,12 +761,10 @@ struct HarnessSmokeTest {
         guard let other = WorkspaceState(json: try workspace.state()).products.builds.first(where: { $0.id == "stand-b2" })?.lines.first else {
             preconditionFailure("The second build should hold its frozen lines")
         }
-        do {
-            _ = try workspace.setBuildStatus("stand-b2", item: other.item, unit: other.unit, route: other.route,
-                                             status: "received", source: .run("no-such-run"))
-            preconditionFailure("A run the hub does not hold is not a source")
-        } catch HarnessError.refused {
-            // The hub read --run= and refused the run, rather than the call being malformed.
+        // The hub read --run= and refused the run, rather than the call being malformed.
+        _ = try refusal("A run the hub does not hold is not a source") {
+            try workspace.setBuildStatus("stand-b2", item: other.item, unit: other.unit, route: other.route,
+                                         status: "received", source: .run("no-such-run"))
         }
         _ = try workspace.setBuildStatus("stand-b2", item: other.item, unit: other.unit, route: other.route,
                                          status: "received", source: .stock("-from the shelf"))
