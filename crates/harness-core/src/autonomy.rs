@@ -1174,6 +1174,11 @@ impl ProductState {
 
     /// Products in a class whose revisions use a revision of `part`, on a direct line.
     fn classed_products_using(&self, part: &PartId, tenant: &TenantState) -> Vec<&ProductId> {
+        // The part's revisions, taken once rather than looked up per line.
+        let Some(record) = tenant.parts.get(part) else {
+            return Vec::new();
+        };
+        let revisions: BTreeSet<&Digest> = record.revisions.iter().collect();
         self.autonomy
             .assignments
             .keys()
@@ -1182,10 +1187,7 @@ impl ProductState {
                     record.revisions.iter().any(|revision| {
                         self.revisions.get(revision).is_some_and(|content| {
                             content.lines.iter().any(|line| match &line.item {
-                                Item::PartRevision(digest) => tenant
-                                    .revisions
-                                    .get(digest)
-                                    .is_some_and(|found| &found.part == part),
+                                Item::PartRevision(digest) => revisions.contains(digest),
                                 _ => false,
                             })
                         })
