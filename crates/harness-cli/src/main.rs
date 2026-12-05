@@ -1858,28 +1858,39 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
         Some(shop) => hub.with_shop(TenantId::parse(&shop)?),
         None => hub,
     };
-    // A worker is loaded only for a command that may run one (a script
-    // submitted or rebuilt, an assembly checked or imported, or a server), so
-    // a bad declaration does not stop `state`, `verify` or any other command.
-    let uses_workers = matches!(
+    // A worker is loaded only for a command that may run it (a script
+    // submitted or rebuilt runs the design worker, an assembly checked or
+    // imported the assembly worker, a server either), so a bad declaration
+    // does not stop `state`, `verify` or any other command.
+    let serves = matches!(
         cli.action,
-        Action::Design(Design::Submit {
-            source: Some(_),
-            ..
-        }) | Action::Design(Design::Rebuild { .. })
-            | Action::Assembly(Assembly::Check { .. })
-            | Action::Assembly(Assembly::Import { .. })
-            | Action::ServeMcp { .. }
-            | Action::ServeHttp { .. }
+        Action::ServeMcp { .. } | Action::ServeHttp { .. }
     );
-    let hub = match cli.design_worker.as_ref().filter(|_| uses_workers) {
+    let uses_design_worker = serves
+        || matches!(
+            cli.action,
+            Action::Design(Design::Submit {
+                source: Some(_),
+                ..
+            }) | Action::Design(Design::Rebuild { .. })
+        );
+    let uses_assembly_worker = serves
+        || matches!(
+            cli.action,
+            Action::Assembly(Assembly::Check { .. }) | Action::Assembly(Assembly::Import { .. })
+        );
+    let hub = match cli.design_worker.as_ref().filter(|_| uses_design_worker) {
         Some(declaration) => hub.with_design_worker(Box::new(worker::ProcessWorker::load(
             "design worker",
             declaration,
         )?)),
         None => hub,
     };
-    let hub = match cli.assembly_worker.as_ref().filter(|_| uses_workers) {
+    let hub = match cli
+        .assembly_worker
+        .as_ref()
+        .filter(|_| uses_assembly_worker)
+    {
         Some(declaration) => hub.with_assembly_worker(Box::new(worker::ProcessWorker::load(
             "assembly worker",
             declaration,
