@@ -355,7 +355,10 @@ struct HarnessSmokeTest {
         // The sheet view at Studio's default size: 400 pt high, 54 pt inset. A cube's views are 340 by 340 in the render.
         let cube = SheetLayout.rows(height: 400, topHeight: 340, frontHeight: 340, inset: 54)
         precondition(cube.top == 200 && cube.front == 200, "A cube's top and front rows are the same height: \(cube)")
-        let cubeScale = min((cube.top - 108) / 340, (cube.front - 108) / 340)
+        let cubeScale = min(
+            SheetLayout.fitScale(extentWidth: 340, extentHeight: 340, width: 400, height: cube.top, inset: 54),
+            SheetLayout.fitScale(extentWidth: 340, extentHeight: 340, width: 400, height: cube.front, inset: 54)
+        )
         precondition(abs(cubeScale * 340 - 92) < 0.5, "A cube is drawn about 92 pt square, not 36: \(cubeScale * 340)")
         let plate = SheetLayout.rows(height: 400, topHeight: 204, frontHeight: 34, inset: 54)
         precondition(abs(plate.top + plate.front - 400) < 1e-9 && abs((plate.top - 108) / 204 - (plate.front - 108) / 34) < 1e-9,
@@ -720,6 +723,23 @@ struct HarnessSmokeTest {
                                          status: "received", source: .offer(second, orderReference: "-PO 7"))
         let sourced = WorkspaceState(json: try workspace.state()).products.builds.first?.lines.first
         precondition(sourced?.inHand == true, "A line received from an approved offer is in hand")
+        // The other two sources are run too: stock with a note that starts with "-", and a run the hub does not know.
+        _ = try workspace.startBuild("stand-b2", revision: productRevision, quantity: 1)
+        guard let other = WorkspaceState(json: try workspace.state()).products.builds.first(where: { $0.id == "stand-b2" })?.lines.first else {
+            preconditionFailure("The second build should hold its frozen lines")
+        }
+        do {
+            _ = try workspace.setBuildStatus("stand-b2", item: other.item, unit: other.unit, route: other.route,
+                                             status: "received", source: .run("no-such-run"))
+            preconditionFailure("A run the hub does not hold is not a source")
+        } catch HarnessError.refused {
+            // The hub read --run= and refused the run, rather than the call being malformed.
+        }
+        _ = try workspace.setBuildStatus("stand-b2", item: other.item, unit: other.unit, route: other.route,
+                                         status: "received", source: .stock("-from the shelf"))
+        let fromStock = WorkspaceState(json: try workspace.state()).products.builds.first(where: { $0.id == "stand-b2" })?.lines.first
+        precondition(fromStock?.inHand == true,
+                     "A line received from stock is in hand, with its note as written")
         _ = try workspace.finishBuild("stand-b1")
         let built = try workspace.asBuilt("stand-b1")
         precondition(built.metadata["all_lines_in_hand"]?.bool == true && built.metadata["differences"]?.array?.isEmpty == true,
@@ -727,7 +747,7 @@ struct HarnessSmokeTest {
         let matrix = try workspace.requirementMatrix(productRevision)
         precondition(matrix.metadata["all_verified"]?.bool == false, "A product with no requirement is not verified")
         state = WorkspaceState(json: try workspace.state())
-        precondition(state.products.builds.first?.finished == true, "The finished build should be in the workspace state")
+        precondition(state.products.builds.first(where: { $0.id == "stand-b1" })?.finished == true, "The finished build should be in the workspace state")
         let productEvents = LedgerEvent.read(from: data.appendingPathComponent("workspace/events.jsonl"))
         precondition(productEvents.count == state.seq && productEvents.contains { $0.title == "Created product Stand" },
                      "Product events should read as sentences in the log")

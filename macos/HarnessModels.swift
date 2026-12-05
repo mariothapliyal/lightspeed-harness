@@ -882,6 +882,12 @@ enum SheetLayout {
         guard drawn > 0, total > 0, topHeight >= 0, frontHeight >= 0 else { return (height * 0.64, height * 0.36) }
         return (2 * inset + drawn * topHeight / total, 2 * inset + drawn * frontHeight / total)
     }
+
+    /// The scale that fits a drawing of the given extent into a view, keeping `inset` on every side.
+    /// The app's drawing canvas uses this same function.
+    static func fitScale(extentWidth: Double, extentHeight: Double, width: Double, height: Double, inset: Double) -> Double {
+        max(0.01, min((width - inset * 2) / max(extentWidth, 1), (height - inset * 2) / max(extentHeight, 1)))
+    }
 }
 
 // MARK: - Theme colours

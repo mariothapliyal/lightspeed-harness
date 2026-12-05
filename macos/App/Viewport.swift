@@ -248,8 +248,8 @@ private struct PartCanvas: View {
 
     static func fitScale(_ lines: Drawing.Lines, in size: CGSize, inset: CGFloat) -> CGFloat {
         guard !lines.bounds.isNull else { return 1 }
-        return max(0.01, min((size.width - inset * 2) / max(lines.bounds.width, 1),
-                             (size.height - inset * 2) / max(lines.bounds.height, 1)))
+        return SheetLayout.fitScale(extentWidth: lines.bounds.width, extentHeight: lines.bounds.height,
+                                    width: size.width, height: size.height, inset: inset)
     }
 
     var body: some View {
