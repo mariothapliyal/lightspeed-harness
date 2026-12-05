@@ -841,7 +841,6 @@ impl SourcingState {
                 ))
             }
             SourcingCommand::Prefer { item, preferred } => {
-                self.require_approver(env.actor, "set a preferred item")?;
                 let result = ToolResult::success(format!(
                     "Catalogue item {item} is {} preferred.",
                     if preferred { "now" } else { "no longer" }
@@ -899,14 +898,7 @@ impl SourcingState {
                 ))
             }
             SourcingCommand::ApproveAlternate { offer } => {
-                let record = self.offer(&offer)?;
-                self.require_approver(env.actor, "approve an alternate")?;
-                if &record.recorded_by == env.actor {
-                    return Err(Error::invalid(
-                        "approver",
-                        format!("{} recorded this offer and cannot approve it; another named approver must", env.actor),
-                    ));
-                }
+                self.offer(&offer)?;
                 let result =
                     ToolResult::success(format!("Approved offer {offer} as an alternate."))
                         .meta("offer", offer.as_str());

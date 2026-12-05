@@ -590,8 +590,6 @@ impl ProductState {
                 ))
             }
             UnitCommand::ConfirmAssembly { revision, plan } => {
-                self.sourcing
-                    .require_approver(env.actor, "confirm an assembly order")?;
                 let result = ToolResult::success(format!(
                     "Confirmed assembly plan {plan} for product revision {revision}."
                 ))

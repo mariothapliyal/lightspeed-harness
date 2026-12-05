@@ -1335,8 +1335,6 @@ impl ProductState {
                 ))
             }
             VerificationCommand::ConfirmRequirement { requirement } => {
-                self.sourcing
-                    .require_approver(env.actor, "confirm a product requirement")?;
                 let result =
                     ToolResult::success(format!("Confirmed product requirement {requirement}."))
                         .meta("requirement", requirement.as_str());
@@ -1351,8 +1349,6 @@ impl ProductState {
                 requirement,
                 reason,
             } => {
-                self.sourcing
-                    .require_approver(env.actor, "withdraw a product requirement")?;
                 let result =
                     ToolResult::success(format!("Withdrew product requirement {requirement}."));
                 Ok((

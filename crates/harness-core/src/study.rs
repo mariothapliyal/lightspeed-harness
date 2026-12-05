@@ -1008,8 +1008,6 @@ impl ProductState {
                 ))
             }
             StudyCommand::Choose { study, revision } => {
-                self.sourcing
-                    .require_approver(env.actor, "choose a finalist")?;
                 let result = ToolResult::success(format!(
                     "Chose candidate {} of study {study}.",
                     revision.short()

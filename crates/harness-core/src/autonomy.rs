@@ -375,9 +375,13 @@ impl AutonomyEvent {
 }
 
 /// The product events only a named person may record, with the action a
-/// refusal names. Checked on replay by `check_actor`, so a log signed by an
-/// agent cannot make these decisions. Planning refuses them earlier, in each
-/// module, with the same words. `products` is the state before the event.
+/// refusal names. Checked by `check_actor`, which runs first for every event,
+/// both in the commit trial before anything is written and on replay, so a
+/// log signed by an agent cannot make these decisions. This table is the one
+/// source of the rule; three planning arms (items received, an assumption
+/// answered, a gate finding accepted) and a witnessed demonstration also
+/// refuse earlier so that the approver refusal comes before their other
+/// checks. `products` is the state before the event.
 fn needs_person(record: &ProductEvent, products: &ProductState) -> Option<&'static str> {
     use crate::assembly::AssemblyEvent;
     use crate::build::BuildEvent;

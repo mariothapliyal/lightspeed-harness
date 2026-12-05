@@ -728,11 +728,6 @@ impl ProductState {
                 source,
             } => {
                 let index = self.builds.resolve(&build, &line)?;
-                if status.is_done() {
-                    // Only a named person says that items are in hand.
-                    self.sourcing
-                        .require_approver(env.actor, "mark a line received or made")?;
-                }
                 let result = ToolResult::success(format!(
                     "Line {index} of build {build} is now {}.",
                     status.as_str()
@@ -774,8 +769,6 @@ impl ProductState {
                 ))
             }
             BuildCommand::Finish { build } => {
-                self.sourcing
-                    .require_approver(env.actor, "finish a build")?;
                 let result = ToolResult::success(format!("Finished build {build}."))
                     .meta("build", build.as_str())
                     .next("Read what went into it with build.as_built.");
