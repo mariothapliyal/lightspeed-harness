@@ -131,6 +131,8 @@ final class WorkspaceStore: ObservableObject {
     private var inspectionCache: [String: InspectionReport] = [:]
     private var drawingCache: [String: Drawing] = [:]
     private var rendering: Set<String> = []
+    /// A render finished since the state was last read; the read waits until the batch of renders ends.
+    private var renderFinished = false
     private var declarations = Declarations()
 
     init() {
@@ -403,6 +405,11 @@ final class WorkspaceStore: ObservableObject {
         if let result {
             renderIndex[geometry] = result
             defaults.set(renderIndex, forKey: renderIndexKey)
+            renderFinished = true
+        }
+        // The drawing shows from the render index; the state is read once, when the batch of renders ends.
+        if rendering.isEmpty, renderFinished {
+            renderFinished = false
             await refresh()
         }
     }
