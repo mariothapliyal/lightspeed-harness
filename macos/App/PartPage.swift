@@ -230,27 +230,9 @@ private struct PartHeader: View {
     private var dot: some View { Circle().fill(Palette.tertiary).frame(width: 3, height: 3) }
 
     private var revisionMenu: some View {
-        Menu {
-            ForEach(Array(part.revisions.enumerated().reversed()), id: \.element) { index, id in
-                Button {
-                    store.selectedRevision[part.id] = id
-                } label: {
-                    Text("Rev \(index + 1) · \(Format.short(id))\(id == part.revisions.last ? " · latest" : "")")
-                }
-            }
-        } label: {
-            HStack(spacing: 6) {
-                Circle().fill(isLatest ? Palette.positive : Palette.warning).frame(width: 6, height: 6)
-                Text("REV \(revisionNumber) · \(Format.short(revision.id))").font(Typeface.mono(11, .medium))
-            }
+        RevisionMenu(revisions: part.revisions, shown: revision.id, number: revisionNumber, isLatest: isLatest) {
+            store.selectedRevision[part.id] = $0
         }
-        .menuStyle(.borderlessButton)
-        .fixedSize()
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Palette.raised))
-        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Palette.hairline))
-        .hoverWash()
         .help(isLatest ? "Latest revision" : "An older revision; quotes need the latest")
         .accessibilityLabel("Revision")
     }

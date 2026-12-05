@@ -354,6 +354,39 @@ struct CommandButton: View {
     }
 }
 
+/// The picker for which revision of a part or product is shown. The callers add their own help and label.
+struct RevisionMenu: View {
+    let revisions: [String]
+    let shown: String
+    let number: Int
+    let isLatest: Bool
+    let pick: (String) -> Void
+
+    var body: some View {
+        Menu {
+            ForEach(Array(revisions.enumerated().reversed()), id: \.element) { index, id in
+                Button {
+                    pick(id)
+                } label: {
+                    Text("Rev \(index + 1) · \(Format.short(id))\(id == revisions.last ? " · latest" : "")")
+                }
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Circle().fill(isLatest ? Palette.positive : Palette.warning).frame(width: 6, height: 6)
+                Text("REV \(number) · \(Format.short(shown))").font(Typeface.mono(11, .medium))
+            }
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Palette.raised))
+        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Palette.hairline))
+        .hoverWash()
+    }
+}
+
 // MARK: - Segmented controls
 
 /// Pill-shaped segmented control. The selection slides between options.

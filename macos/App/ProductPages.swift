@@ -322,25 +322,9 @@ struct ProductPage: View {
     }
 
     private func revisionMenu(_ product: ProductRecord, _ revision: ProductRevisionRecord, number: Int, isLatest: Bool) -> some View {
-        Menu {
-            ForEach(Array(product.revisions.enumerated().reversed()), id: \.element) { index, id in
-                Button("Rev \(index + 1) · \(Format.short(id))\(id == product.revisions.last ? " · latest" : "")") {
-                    store.selectedRevision["product:\(product.id)"] = id
-                }
-            }
-        } label: {
-            HStack(spacing: 6) {
-                Circle().fill(isLatest ? Palette.positive : Palette.warning).frame(width: 6, height: 6)
-                Text("REV \(number) · \(Format.short(revision.id))").font(Typeface.mono(11, .medium))
-            }
+        RevisionMenu(revisions: product.revisions, shown: revision.id, number: number, isLatest: isLatest) {
+            store.selectedRevision["product:\(product.id)"] = $0
         }
-        .menuStyle(.borderlessButton)
-        .fixedSize()
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Palette.raised))
-        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Palette.hairline))
-        .hoverWash()
         .help(isLatest ? "Latest revision" : "An older revision")
         .accessibilityLabel("Product revision")
     }
