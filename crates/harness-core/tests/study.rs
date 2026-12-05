@@ -336,7 +336,7 @@ fn fifty_candidates_are_ranked_the_failed_ones_are_not_and_the_packet_says_what_
         &format!("Candidate {first}: no unit has been built."),
         &format!("Candidate {first}: no assembly check was run"),
         &format!("Candidate {first} rests on an open assumption: Is the stand used outdoors?"),
-        "- Is the stand used outdoors? Assumed: No.",
+        "- Question: Is the stand used outdoors? Assumed: No.",
         "No renders are included",
     ] {
         assert!(packet.contains(needle), "the packet does not say {needle:?}:\n{packet}");
@@ -808,6 +808,13 @@ fn the_packet_says_when_a_finalists_build_was_started_but_not_finished() {
     ));
     let packet = concluded_packet(&hub, "started", std::slice::from_ref(&revision));
     let label = &revision.as_str()[..12];
+    // A time is printed as a UTC date and time beside the milliseconds.
+    assert!(
+        packet.contains(&format!(
+            "Candidate {label}: its figures were computed when it was added, at 2026-11-30 00:53:20 UTC ({START} ms Unix time)."
+        )),
+        "{packet}"
+    );
     assert!(
         packet.contains(&format!(
             "Candidate {label}: a build was started but not finished, so no unit has been built."
@@ -978,7 +985,7 @@ fn the_packet_says_when_figures_were_computed_and_flags_one_that_changed() {
     let label = &revision.as_str()[..12];
     assert!(
         packet.contains(&format!(
-            "Candidate {label}: its figures were computed when it was added, at {START} ms"
+            "Candidate {label}: its figures were computed when it was added, at 2026-11-30 00:53:20 UTC ({START} ms"
         )),
         "{packet}"
     );
@@ -1062,5 +1069,39 @@ fn a_forged_conclusion_is_refused_on_replay() {
     assert!(
         error.contains("not what the recorded evaluations give"),
         "{error}"
+    );
+}
+
+#[test]
+fn record_text_never_starts_a_list_item_in_the_review_packet() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START));
+    let hub = open(dir.path(), &clock);
+    fixture(&hub);
+    let revision = revise(&hub, None, design(0).lines);
+    for question in ["~~~", "1. x"] {
+        ok(product(
+            &hub,
+            "agent-1",
+            ProductCommand::Verify(VerificationCommand::RecordAssumption {
+                content: serde_json::from_value(
+                    json!({ "product": "stand", "question": question, "assumed": "Yes." }),
+                )
+                .unwrap(),
+                revisions: vec![revision.clone()],
+            }),
+        ));
+    }
+    let packet = concluded_packet(&hub, "markers", &[revision]);
+    let questions =
+        &packet[packet.find("## Open questions").unwrap()..packet.find("## Not ranked").unwrap()];
+    let bullets: Vec<&str> = questions
+        .lines()
+        .filter(|line| line.starts_with("- "))
+        .collect();
+    assert_eq!(bullets.len(), 2, "{packet}");
+    assert!(
+        bullets.iter().all(|line| line.starts_with("- Question: ")),
+        "{packet}"
     );
 }
