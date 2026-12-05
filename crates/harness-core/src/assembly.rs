@@ -619,19 +619,50 @@ pub fn thread_mm(attributes: &BTreeMap<String, AttrValue>) -> Option<f64> {
     digits.parse().ok().filter(|size: &f64| *size > 0.0)
 }
 
+/// Millimetres per unit of a length symbol. Exact SI symbols, and the
+/// all-capital forms that cannot be confused; "Mm" is a megametre, so it is
+/// not read as a millimetre.
+fn mm_per(unit: &str) -> Option<f64> {
+    match unit.trim() {
+        "mm" | "MM" => Some(1.0),
+        "cm" | "CM" => Some(10.0),
+        "m" => Some(1000.0),
+        _ => None,
+    }
+}
+
+/// Milligrams per unit of a mass symbol. Exact SI symbols, and the
+/// all-capital forms that cannot be confused; "Mg" is a megagram and "MG"
+/// could be either, so neither is read.
+fn mg_per(unit: &str) -> Option<u128> {
+    match unit.trim() {
+        "mg" => Some(1),
+        "g" | "G" => Some(1000),
+        "kg" | "KG" => Some(1_000_000),
+        _ => None,
+    }
+}
+
+/// The unit of a catalogue attribute that is a measure in a unit not
+/// understood as a length (or, for `mass`, a mass), to name in a finding.
+pub fn unknown_unit(attributes: &BTreeMap<String, AttrValue>, key: &str) -> Option<String> {
+    let AttrValue::Measure { unit, .. } = attributes.get(key)? else {
+        return None;
+    };
+    let understood = if key == "mass" {
+        mg_per(unit).is_some()
+    } else {
+        mm_per(unit).is_some()
+    };
+    (!understood).then(|| unit.clone())
+}
+
 /// A catalogue attribute as millimetres, if it is a length.
 pub fn length_mm(attributes: &BTreeMap<String, AttrValue>, key: &str) -> Option<f64> {
     let AttrValue::Measure { value, unit } = attributes.get(key)? else {
         return None;
     };
-    // Read as written: "Mm" is a megametre, not a millimetre.
-    let scale = match unit.trim() {
-        "mm" => 1.0,
-        "cm" => 10.0,
-        "m" => 1000.0,
-        _ => return None,
-    };
-    Some(value.as_f64() * scale)
+    Some(value.as_f64() * mm_per(unit)?)
 }
 
 /// A catalogue item's `mass` attribute in milligrams.
@@ -639,13 +670,7 @@ pub fn mass_mg(attributes: &BTreeMap<String, AttrValue>) -> Option<u128> {
     let AttrValue::Measure { value, unit } = attributes.get("mass")? else {
         return None;
     };
-    // Read as written: "Mg" is a megagram, not a milligram.
-    let per_unit: u128 = match unit.trim() {
-        "mg" => 1,
-        "g" => 1000,
-        "kg" => 1_000_000,
-        _ => return None,
-    };
+    let per_unit = mg_per(unit)?;
     // To the nearest milligram.
     Some((u128::from(value.micro()) * per_unit + 500_000) / 1_000_000)
 }
@@ -849,5 +874,20 @@ mod tests {
         let light: BTreeMap<String, AttrValue> =
             serde_json::from_str(r#"{"mass":{"value":0.7,"unit":"mg"}}"#).unwrap();
         assert_eq!(mass_mg(&light), Some(1));
+        // All-capital symbols that cannot be confused are read too.
+        let capitals: BTreeMap<String, AttrValue> = serde_json::from_str(
+            r#"{"length":{"value":16,"unit":"MM"},"width":{"value":2,"unit":"CM"},"mass":{"value":2.5,"unit":"G"},"heavy":{"value":1,"unit":"KG"}}"#,
+        )
+        .unwrap();
+        assert_eq!(length_mm(&capitals, "length"), Some(16.0));
+        assert_eq!(length_mm(&capitals, "width"), Some(20.0));
+        assert_eq!(mass_mg(&capitals), Some(2500));
+        assert_eq!(unknown_unit(&capitals, "mass"), None);
+        // "MG" could be a milligram or a megagram, so it is not read, and is named.
+        let unclear: BTreeMap<String, AttrValue> =
+            serde_json::from_str(r#"{"mass":{"value":1,"unit":"MG"}}"#).unwrap();
+        assert_eq!(mass_mg(&unclear), None);
+        assert_eq!(unknown_unit(&unclear, "mass").as_deref(), Some("MG"));
+        assert_eq!(unknown_unit(&big, "length").as_deref(), Some("Mm"));
     }
 }

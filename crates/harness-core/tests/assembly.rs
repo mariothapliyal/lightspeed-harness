@@ -1472,3 +1472,33 @@ fn an_invalid_solid_fails_interference_and_a_part_with_no_material_has_no_mass()
     );
     assert_eq!(checked.metadata["mass_g"], Value::Null);
 }
+
+#[test]
+fn unit_symbols_in_capitals_are_read_and_a_unit_not_understood_is_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path(), Some(StandIn { broken: false }));
+    let f = fixture(&hub);
+    for (id, length, mass) in [("m5x16-caps", "MM", "G"), ("m5x16-odd", "Mm", "Mg")] {
+        ok(product(
+            &hub,
+            ProductCommand::Sourcing(SourcingCommand::AddCatalogueItem {
+                item: CatalogueId::parse(id).unwrap(),
+                content: serde_json::from_value(json!({
+                    "name": id, "class": "screw",
+                    "attributes": { "thread": { "text": "M5" }, "length": { "value": 16, "unit": length }, "mass": { "value": 2.5, "unit": mass } }
+                }))
+                .unwrap(),
+            }),
+        ));
+    }
+    let (_, caps) = check(&hub, &f.base, &f.cover, json!([0, 0, 11]), "m5x16-caps");
+    assert!(passed(&caps, "fastener:cover-to-base"), "{caps:#?}");
+    assert!(passed(&caps, "mass"), "{caps:#?}");
+    let (_, odd) = check(&hub, &f.base, &f.cover, json!([0, 0, 11]), "m5x16-odd");
+    let (state_of, finding) = outcome(&odd, "fastener:cover-to-base");
+    assert_eq!(state_of, "uncertain");
+    assert!(finding.contains("\"Mm\""), "{finding}");
+    let (state_of, finding) = outcome(&odd, "mass");
+    assert_eq!(state_of, "uncertain");
+    assert!(finding.contains("\"Mg\""), "{finding}");
+}

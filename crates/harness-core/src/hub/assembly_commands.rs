@@ -7,9 +7,10 @@ use serde_json::json;
 
 use super::{Context, Hub, Plan, STEP_MEDIA_TYPE};
 use crate::assembly::{
-    fastener_problem, hole_pairs, length_mm, mass_mg, thread_mm, AssemblyCheckContent,
-    AssemblyCommand, AssemblyEvent, AssemblyFacts, AssemblyWorker, CheckResult, Fastener, Hole,
-    InterfaceContent, PlacedPart, Placement, Uncertain, AXIS_TOLERANCE, OVERLAP_TOLERANCE_MM3,
+    fastener_problem, hole_pairs, length_mm, mass_mg, thread_mm, unknown_unit,
+    AssemblyCheckContent, AssemblyCommand, AssemblyEvent, AssemblyFacts, AssemblyWorker,
+    CheckResult, Fastener, Hole, InterfaceContent, PlacedPart, Placement, Uncertain,
+    AXIS_TOLERANCE, OVERLAP_TOLERANCE_MM3,
 };
 use crate::canonical;
 use crate::error::{Error, Result};
@@ -478,7 +479,23 @@ impl Hub {
                     });
                 }
                 _ => {
-                    unknown.push(line.designator.to_string());
+                    // A mass in a unit not understood says which unit.
+                    let unit = match &line.item {
+                        Item::Catalogue(id) => state
+                            .products
+                            .sourcing
+                            .catalogue
+                            .get(id)
+                            .and_then(|record| unknown_unit(&record.content.attributes, "mass")),
+                        _ => None,
+                    };
+                    unknown.push(match unit {
+                        Some(unit) => format!(
+                            "{} (its mass unit \"{unit}\" is not understood; use mg, g or kg)",
+                            line.designator
+                        ),
+                        None => line.designator.to_string(),
+                    });
                     no_mass.push(line.designator.clone());
                 }
             }
@@ -625,10 +642,13 @@ impl Hub {
         };
         let (Some(thread), Some(length)) = (thread_mm(attributes), length_mm(attributes, "length"))
         else {
+            let unit = unknown_unit(attributes, "length").map_or(String::new(), |unit| {
+                format!(" Its length unit \"{unit}\" is not understood; use mm, cm or m.")
+            });
             return result(
                 name,
                 Outcome::Uncertain,
-                format!("The screw on line {} needs a thread attribute such as M5 and a length attribute in mm.", fastener.screw),
+                format!("The screw on line {} needs a thread attribute such as M5 and a length attribute in mm.{unit}", fastener.screw),
             );
         };
         let count = line.quantity.count().unwrap_or(0);
