@@ -4,6 +4,7 @@
 
 #![allow(dead_code, clippy::unwrap_used, clippy::panic)]
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -12,7 +13,7 @@ use harness_core::assembly::{
     AssemblyFacts, AssemblyWorker, InstanceFacts, Overlap, PartFacts, PlacedPart, TreePart,
 };
 use harness_core::build::LineRef;
-use harness_core::design::WorkerId;
+use harness_core::design::{DesignCommand, FileBytes, SourceInput, SubmitInput, WorkerId};
 use harness_core::event::{Event, EventKind, FsEventLog};
 use harness_core::hub::Clock;
 use harness_core::product::{Item, ProductCommand, ProductEvent};
@@ -20,7 +21,8 @@ use harness_core::sourcing::SourcingCommand;
 use harness_core::state::TenantState;
 use harness_core::verification::VerificationCommand;
 use harness_core::{
-    ActorId, BuildId, Command, Context, Digest, Error, Hub, ProductId, Role, TenantId, ToolResult,
+    ActorId, BuildId, CatalogueId, Command, Context, Digest, Error, Hub, PartId, ProductId, Role,
+    TenantId, ToolResult,
 };
 use serde_json::{json, Value};
 
@@ -256,4 +258,115 @@ pub fn forged(
 /// the whole.
 pub fn forge(root: &Path, who: &str, record: ProductEvent) -> Result<TenantState, Error> {
     TenantState::replay(&forged(root, &honest(root), who, START, vec![record]))
+}
+
+/// What `box_fixture` made.
+pub struct BoxFixture {
+    pub plate: Digest,
+    pub submission: Digest,
+    pub plate_offer: Digest,
+    pub screw_offer: Digest,
+}
+
+pub fn screw_offer(hub: &Hub, capture: &str) -> Digest {
+    offer(
+        hub,
+        json!({
+            "item": { "catalogue": "screw" }, "supplier": "fastener-co", "url": "https://example.com/screw",
+            "price": { "minor_units": 115, "currency": "NZD", "gst": "included" },
+            "pack": { "value": 10, "unit": "each" }, "lead_time_days": 3,
+            "attributes": { "thread": { "text": "M5" }, "length": { "value": 16, "unit": "mm" }, "mass": { "value": 2.5, "unit": "g" } }
+        }),
+        capture,
+    )
+}
+
+pub fn plate_offer(hub: &Hub, plate: &Digest, capture: &str) -> Digest {
+    offer(
+        hub,
+        json!({
+            "item": { "part_revision": plate }, "supplier": "cnc-co", "url": "https://example.com/plate",
+            "price": { "minor_units": 5000, "currency": "NZD", "gst": "excluded" },
+            "pack": { "value": 1, "unit": "each" }, "lead_time_days": 10
+        }),
+        capture,
+    )
+}
+
+/// A shop price book, a sourcing policy, a screw with an offer, a plate
+/// from a design submission with an offer to make it, and the product.
+pub fn box_fixture(hub: &Hub) -> BoxFixture {
+    ok(hub.execute(
+        &Context {
+            tenant: TenantId::parse("shop").unwrap(),
+            ..actor("mario")
+        },
+        Command::DeclarePriceBook {
+            content: serde_json::from_value(json!({
+                "materials": { "6061-T6": { "density_kg_m3": 2700.0, "price_per_kg_cents": 1000, "removal_rate_mm3_min": 5000.0 } },
+                "machine_rate_cents_per_hour": { "mill": 6000 }, "setup_cents": 250, "per_hole_minutes": 0.25,
+                "stock_allowance_mm_per_side": 1.0, "gst_basis_points": 1500, "validity_days": 2
+            }))
+            .unwrap(),
+        },
+    ));
+    ok(product(
+        hub,
+        "mario",
+        ProductCommand::Sourcing(SourcingCommand::DeclarePolicy {
+            content: serde_json::from_value(json!({ "offer_validity_days": 30, "gst_basis_points": 1500, "approvers": ["mario"] })).unwrap(),
+        }),
+    ));
+    ok(product(
+        hub,
+        "mario",
+        ProductCommand::Sourcing(SourcingCommand::AddCatalogueItem {
+            item: CatalogueId::parse("screw").unwrap(),
+            content: serde_json::from_value(json!({
+                "name": "M5 x 16 screw", "class": "screw",
+                "attributes": { "thread": { "text": "M5" }, "length": { "value": 16, "unit": "mm" }, "mass": { "value": 2.5, "unit": "g" } }
+            }))
+            .unwrap(),
+        }),
+    ));
+    let screw_offer = screw_offer(hub, "<html>screws</html>");
+    let submitted = ok(product(
+        hub,
+        "agent-1",
+        ProductCommand::Design(DesignCommand::Submit(Box::new(SubmitInput {
+            source: SourceInput::Script {
+                files: BTreeMap::from([(
+                    "plate.py".to_owned(),
+                    FileBytes(b"plate = box(100, 60, 10)".to_vec()),
+                )]),
+                entry: "plate.py".into(),
+            },
+            parameters: BTreeMap::new(),
+            outputs: BTreeMap::from([("plate".to_owned(), PartId::parse("plate").unwrap())]),
+            materials: BTreeMap::from([("plate".to_owned(), "6061-T6".to_owned())]),
+            predictions: BTreeMap::new(),
+            claimed: BTreeMap::new(),
+        }))),
+    ));
+    let plate = Digest::parse(
+        submitted.metadata["outputs"]["plate"]["revision"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let plate_offer = plate_offer(hub, &plate, "<html>plate</html>");
+    ok(product(
+        hub,
+        "mario",
+        ProductCommand::Create {
+            product: box_id(),
+            name: "Plate with screws".into(),
+        },
+    ));
+    BoxFixture {
+        submission: digest(&submitted, "submission"),
+        plate,
+        plate_offer,
+        screw_offer,
+    }
 }

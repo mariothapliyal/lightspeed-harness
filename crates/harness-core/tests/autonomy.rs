@@ -142,73 +142,7 @@ fn revise(hub: &Hub, who: &str, parent: &Digest, screws: u64, plate: &Digest) ->
 }
 
 fn fixture(hub: &Hub) -> Fixture {
-    ok(hub.execute(
-        &Context {
-            tenant: TenantId::parse("shop").unwrap(),
-            ..actor("mario")
-        },
-        Command::DeclarePriceBook {
-            content: serde_json::from_value(json!({
-                "materials": { "6061-T6": { "density_kg_m3": 2700.0, "price_per_kg_cents": 1000, "removal_rate_mm3_min": 5000.0 } },
-                "machine_rate_cents_per_hour": { "mill": 6000 }, "setup_cents": 250, "per_hole_minutes": 0.25,
-                "stock_allowance_mm_per_side": 1.0, "gst_basis_points": 1500, "validity_days": 2
-            }))
-            .unwrap(),
-        },
-    ));
-    ok(product(
-        hub,
-        "mario",
-        ProductCommand::Sourcing(SourcingCommand::DeclarePolicy {
-            content: serde_json::from_value(json!({ "offer_validity_days": 30, "gst_basis_points": 1500, "approvers": ["mario"] })).unwrap(),
-        }),
-    ));
-    ok(product(
-        hub,
-        "mario",
-        ProductCommand::Sourcing(SourcingCommand::AddCatalogueItem {
-            item: CatalogueId::parse("screw").unwrap(),
-            content: serde_json::from_value(json!({
-                "name": "M5 x 16 screw", "class": "screw",
-                "attributes": { "thread": { "text": "M5" }, "length": { "value": 16, "unit": "mm" }, "mass": { "value": 2.5, "unit": "g" } }
-            }))
-            .unwrap(),
-        }),
-    ));
-    offer(
-        hub,
-        json!({
-            "item": { "catalogue": "screw" }, "supplier": "fastener-co", "url": "https://example.com/screw",
-            "price": { "minor_units": 115, "currency": "NZD", "gst": "included" },
-            "pack": { "value": 10, "unit": "each" }, "lead_time_days": 3,
-            "attributes": { "thread": { "text": "M5" }, "length": { "value": 16, "unit": "mm" }, "mass": { "value": 2.5, "unit": "g" } }
-        }),
-        "<html>screws</html>",
-    );
-    let submitted = ok(submit(hub, "agent-1", "plate", "plate = box(100, 60, 10)"));
-    let plate = Digest::parse(
-        submitted.metadata["outputs"]["plate"]["revision"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap();
-    offer(
-        hub,
-        json!({
-            "item": { "part_revision": plate }, "supplier": "cnc-co", "url": "https://example.com/plate",
-            "price": { "minor_units": 5000, "currency": "NZD", "gst": "excluded" },
-            "pack": { "value": 1, "unit": "each" }, "lead_time_days": 10
-        }),
-        "<html>plate</html>",
-    );
-    ok(product(
-        hub,
-        "mario",
-        ProductCommand::Create {
-            product: box_id(),
-            name: "Plate with screws".into(),
-        },
-    ));
+    let plate = box_fixture(hub).plate;
     let first = digest(
         &ok(product(
             hub,
