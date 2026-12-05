@@ -210,7 +210,7 @@ struct ActivityPage: View {
                 Text(result.map { $0.ok ? (current ? "Ledger verified" : "Ledger verified at event \($0.eventCount)") : "Verification failed" }
                      ?? "Not verified this session")
                     .font(Typeface.headline).foregroundStyle(Palette.text)
-                Text(result.map { $0.ok && !current
+                Text(result.map { $0.ok && !current && seq > $0.eventCount
                         ? "\(seq - $0.eventCount) events were added since. Verify again to cover them." : $0.summary }
                      ?? "Verification rebuilds the state from the log and re-checks the hash of every stored file.")
                     .font(Typeface.caption).foregroundStyle(Palette.secondary)
