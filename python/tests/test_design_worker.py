@@ -54,6 +54,16 @@ class ParameterTest(unittest.TestCase):
             {"wall": 25.4, "depth": 3.0, "span": 1200.0, "hole": 8.0, "angle": 30.0},
         )
 
+    def test_a_count_or_a_ratio_reaches_the_script_as_a_bare_number(self):
+        # The hub asks for "count" or "ratio" where a parameter has no unit.
+        self.assertEqual(
+            worker.parameters({
+                "teeth": {"value": "12", "unit": "count"},
+                "scale": {"value": "0.5", "unit": "ratio"},
+            }),
+            {"teeth": 12.0, "scale": 0.5},
+        )
+
     def test_a_unit_the_worker_does_not_convert_is_refused_before_anything_runs(self):
         with self.assertRaises(ValueError):
             worker.parameters({"wall": {"value": "1", "unit": "furlong"}})

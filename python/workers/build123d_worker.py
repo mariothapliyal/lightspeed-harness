@@ -42,8 +42,9 @@ def _normalise(text: str) -> str:
     return _FILE_NAME.sub(fix, text, count=1)
 
 
-# What one of each unit is in the kernel's units: millimetres, or degrees.
-_UNITS = {"mm": 1.0, "cm": 10.0, "m": 1000.0, "in": 25.4, "deg": 1.0}
+# What one of each unit is in the kernel's units: millimetres, degrees, or a bare
+# number for "count" and "ratio" (the units the hub asks for where there is none).
+_UNITS = {"mm": 1.0, "cm": 10.0, "m": 1000.0, "in": 25.4, "deg": 1.0, "count": 1.0, "ratio": 1.0}
 
 
 def parameters(given: dict) -> dict[str, float]:
