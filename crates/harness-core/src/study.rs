@@ -19,7 +19,7 @@ use crate::product::{ProductEvent, ProductState};
 use crate::result::ToolResult;
 use crate::sourcing::{BuildCost, Env};
 use crate::state::{TenantState, MAX_STATEMENT_LEN};
-use crate::verification::{Method, Outcome, ResultContent, Signed, VerificationEvent};
+use crate::verification::{Outcome, ResultContent, Signed, VerificationEvent};
 
 /// Maximum number of measures a study ranks by.
 pub const MAX_MEASURES: usize = 8;
@@ -838,19 +838,13 @@ impl ProductState {
                 finding: finding.clone(),
             });
             results.push(VerificationEvent::ResultRecorded {
-                content: ResultContent {
-                    requirement: requirement.clone(),
-                    product_revision: revision.clone(),
-                    method: Method::Analysis,
-                    outcome,
-                    truth: check.truth(),
-                    by_hub: true,
-                    finding,
-                    bound,
-                    build: None,
-                    artifact: None,
-                    assumptions: resting.clone(),
-                },
+                content: ResultContent::by_hub(
+                    requirement.clone(),
+                    revision.clone(),
+                    check,
+                    (outcome, finding, bound),
+                    resting.clone(),
+                ),
             });
         }
         let mut measures = Vec::new();

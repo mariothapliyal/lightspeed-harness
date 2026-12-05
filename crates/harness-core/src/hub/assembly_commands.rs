@@ -419,11 +419,7 @@ impl Hub {
             let matched = pairs.len() == interface.holes as usize;
             checks.push(result(
                 name,
-                if matched {
-                    Outcome::Passed
-                } else {
-                    Outcome::Failed
-                },
+                Outcome::of(matched),
                 format!(
                     "{} pair(s) of holes are in line between {} and {}; the interface declares {}.",
                     pairs.len(),

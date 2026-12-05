@@ -36,6 +36,18 @@ pub enum Method {
     Demonstration,
 }
 
+impl Method {
+    /// The kind of truth a result by this method is, when no hub check
+    /// decides it.
+    fn truth(self) -> Truth {
+        match self {
+            Self::Analysis => Truth::Simulated,
+            Self::Inspection | Self::Test => Truth::Measured,
+            Self::Demonstration => Truth::Reported,
+        }
+    }
+}
+
 /// A check the hub can run by itself on a product revision.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "check", rename_all = "snake_case")]
@@ -207,6 +219,17 @@ pub enum Outcome {
     Uncertain,
 }
 
+impl Outcome {
+    /// Passed when `passed`, else failed.
+    pub(crate) fn of(passed: bool) -> Self {
+        if passed {
+            Self::Passed
+        } else {
+            Self::Failed
+        }
+    }
+}
+
 /// The kind of truth a result is. Kinds are never mixed silently.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -269,6 +292,31 @@ pub struct ResultContent {
     /// Assumptions the result rests on.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assumptions: Vec<Digest>,
+}
+
+impl ResultContent {
+    /// The result of a hub check of `revision`, as `run_check` gives it.
+    pub(crate) fn by_hub(
+        requirement: Digest,
+        revision: Digest,
+        check: &Check,
+        (outcome, finding, bound): (Outcome, String, Bound),
+        assumptions: Vec<Digest>,
+    ) -> Self {
+        Self {
+            requirement,
+            product_revision: revision,
+            method: Method::Analysis,
+            outcome,
+            truth: check.truth(),
+            by_hub: true,
+            finding,
+            bound,
+            build: None,
+            artifact: None,
+            assumptions,
+        }
+    }
 }
 
 /// A result a caller states. The hub fills in the rest.
@@ -689,9 +737,7 @@ impl VerificationState {
                 // The kind of truth follows from the check or the method, as planning sets it.
                 let truth = match (&requirement.content.check, content.method) {
                     (Some(check), _) => check.truth(),
-                    (None, Method::Analysis) => Truth::Simulated,
-                    (None, Method::Inspection | Method::Test) => Truth::Measured,
-                    (None, Method::Demonstration) => Truth::Reported,
+                    (None, method) => method.truth(),
                 };
                 if content.truth != truth {
                     return Err(Error::invalid(
@@ -998,13 +1044,6 @@ impl ProductState {
             };
             Ok((build, bound))
         };
-        let decide = |passed: bool| {
-            if passed {
-                Outcome::Passed
-            } else {
-                Outcome::Failed
-            }
-        };
         Ok(match check {
             Check::CostAtMost {
                 build_quantity,
@@ -1019,7 +1058,7 @@ impl ProductState {
                     let total = build.priced_to_buy.ex_gst_cents;
                     if build.complete {
                         (
-                            decide(total <= *cents_ex_gst),
+                            Outcome::of(total <= *cents_ex_gst),
                             format!("Cost to buy {build_quantity} is {} ex GST; the limit is {} ex GST.", dollars_text(total), dollars_text(*cents_ex_gst)),
                             bound,
                         )
@@ -1051,7 +1090,7 @@ impl ProductState {
                             bound,
                         ),
                         Some(longest) if not_stated == 0 => (
-                            decide(longest <= u64::from(*days)),
+                            Outcome::of(longest <= u64::from(*days)),
                             format!("The longest lead time is {longest} day(s); the limit is {days}."),
                             bound,
                         ),
@@ -1091,7 +1130,7 @@ impl ProductState {
             })?,
             Check::MassAtMost { grams } => self.decide_from_assembly(revision, |record| match record.content.mass_mg {
                 Some(mg) => (
-                    decide(u128::from(mg) * 1000 <= u128::from(grams.micro())),
+                    Outcome::of(u128::from(mg) * 1000 <= u128::from(grams.micro())),
                     format!("The assembly weighs {:.3} g; the limit is {grams} g.", mg as f64 / 1000.0),
                 ),
                 None => (
@@ -1100,7 +1139,7 @@ impl ProductState {
                 ),
             })?,
             Check::DeflectionAtMost { feature, mm } => self.decide_from_structural(revision, feature, |measured, label| (
-                decide(measured.deflection_mm.unsigned_abs_micro() <= mm.micro()),
+                Outcome::of(measured.deflection_mm.unsigned_abs_micro() <= mm.micro()),
                 format!(
                     "{label}: deflection {} mm; the limit is {mm} mm either way.",
                     measured.deflection_mm
@@ -1108,7 +1147,7 @@ impl ProductState {
             )),
             Check::FirstFrequencyAtLeast { feature, hz } => self.decide_from_structural(revision, feature, |measured, label| match measured.first_frequency_hz {
                 Some(found) => (
-                    decide(found.micro() >= hz.micro()),
+                    Outcome::of(found.micro() >= hz.micro()),
                     format!("{label}: first natural frequency {found} Hz; the least allowed is {hz} Hz."),
                 ),
                 None => (
@@ -1123,7 +1162,7 @@ impl ProductState {
                     .map(|(item, _, _)| item)
                     .collect();
                 (
-                    decide(items.len() <= *count as usize),
+                    Outcome::of(items.len() <= *count as usize),
                     format!(
                         "The product has {} different item(s); the limit is {count}.",
                         items.len()
@@ -1451,19 +1490,13 @@ impl ProductState {
                     all_passed &= outcome == Outcome::Passed;
                     ran.push(json!({ "requirement": requirement, "statement": record.content.statement, "outcome": outcome, "finding": finding }));
                     events.push(event(VerificationEvent::ResultRecorded {
-                        content: ResultContent {
-                            requirement: requirement.clone(),
-                            product_revision: revision.clone(),
-                            method: Method::Analysis,
-                            outcome,
-                            truth: check.truth(),
-                            by_hub: true,
-                            finding,
-                            bound,
-                            build: None,
-                            artifact: None,
-                            assumptions: assumptions.clone(),
-                        },
+                        content: ResultContent::by_hub(
+                            requirement.clone(),
+                            revision.clone(),
+                            check,
+                            (outcome, finding, bound),
+                            assumptions.clone(),
+                        ),
                     }));
                 }
                 if events.is_empty() {
@@ -1492,20 +1525,12 @@ impl ProductState {
                 let method = requirement.content.method.ok_or_else(|| {
                     Error::invalid("result", "the requirement names no verification method yet")
                 })?;
-                let truth = match method {
-                    Method::Analysis => Truth::Simulated,
-                    Method::Inspection | Method::Test => Truth::Measured,
-                    Method::Demonstration => {
-                        self.sourcing
-                            .require_approver(env.actor, "witness a demonstration")?;
-                        Truth::Reported
-                    }
-                };
-                let outcome = if content.passed {
-                    Outcome::Passed
-                } else {
-                    Outcome::Failed
-                };
+                if method == Method::Demonstration {
+                    self.sourcing
+                        .require_approver(env.actor, "witness a demonstration")?;
+                }
+                let truth = method.truth();
+                let outcome = Outcome::of(content.passed);
                 let result = ToolResult::success(format!(
                     "Recorded a {truth:?} result for requirement {}: {outcome:?}.",
                     content.requirement
