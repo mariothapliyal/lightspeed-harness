@@ -265,6 +265,19 @@ impl SuiteReport {
 
     /// Whether this report is evidence for `level`, or why not.
     fn qualifies(&self, level: DesignLevel) -> std::result::Result<(), String> {
+        self.failed_at_or_below(level)?;
+        if !self.tasks.iter().any(|task| task.level == level) {
+            return Err(format!(
+                "it has no task that qualifies for {}",
+                level.as_str()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether this report failed a task at `level` or below, and which. A
+    /// report with no task at a level says nothing against it.
+    fn failed_at_or_below(&self, level: DesignLevel) -> std::result::Result<(), String> {
         let failed: Vec<&str> = self
             .tasks
             .iter()
@@ -276,12 +289,6 @@ impl SuiteReport {
                 "it failed task(s) that qualify for {} or below: {}",
                 level.as_str(),
                 failed.join(", ")
-            ));
-        }
-        if !self.tasks.iter().any(|task| task.level == level) {
-            return Err(format!(
-                "it has no task that qualifies for {}",
-                level.as_str()
             ));
         }
         Ok(())
@@ -696,7 +703,8 @@ impl AutonomyState {
     }
 
     /// The latest suite run for `class` recorded after `order` with
-    /// `versions` that does not qualify the class for `level`, with why.
+    /// `versions` that failed a task at `level` or below, with why. A run
+    /// with no task at that level does not count against it.
     fn later_unqualified(
         &self,
         class: &DesignClassId,
@@ -713,7 +721,7 @@ impl AutonomyState {
             })
             .filter_map(|(digest, run)| {
                 run.content
-                    .qualifies(level)
+                    .failed_at_or_below(level)
                     .err()
                     .map(|why| (digest, run, why))
             })
