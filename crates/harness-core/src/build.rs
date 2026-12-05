@@ -806,9 +806,7 @@ impl ProductState {
         let mut open = Vec::new();
         for (index, line) in record.lines.iter().enumerate() {
             let mut entry = self.describe(&line.planned.item, tenant);
-            let name = entry["name"]
-                .as_str()
-                .map_or_else(|| line.planned.item.reference(), str::to_owned);
+            let name = ProductState::label(&entry, &line.planned.item);
             entry["line"] = json!(index);
             entry["route"] = json!(line.planned.route);
             entry["need"] = json!({ "value": line.planned.need, "unit": line.planned.unit });
@@ -899,9 +897,7 @@ impl ProductState {
         let mut steps = Vec::new();
         for (index, line) in lines.iter().enumerate() {
             let described: Value = self.describe(&line.item, tenant);
-            let name = described["name"]
-                .as_str()
-                .map_or_else(|| line.item.reference(), str::to_owned);
+            let name = ProductState::label(&described, &line.item);
             let verb = if line.route == Route::Make {
                 "Make"
             } else {

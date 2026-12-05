@@ -969,6 +969,13 @@ impl ProductState {
         found
     }
 
+    /// The name in an item's description, or else its reference.
+    pub(crate) fn label(described: &Value, item: &Item) -> String {
+        described["name"]
+            .as_str()
+            .map_or_else(|| item.reference(), str::to_owned)
+    }
+
     pub(crate) fn describe(&self, item: &Item, tenant: &TenantState) -> Value {
         let mut value = json!({ "item": item });
         match item {

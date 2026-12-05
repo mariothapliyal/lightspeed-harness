@@ -1224,9 +1224,7 @@ impl SourcingState {
                     .ok_or_else(too_large)?;
                 let cost = self.line_cost(item, *route, need, quantity.unit, policy, env);
                 let mut entry = products.describe(item, tenant);
-                let label = entry["name"]
-                    .as_str()
-                    .map_or_else(|| item.reference(), str::to_owned);
+                let label = ProductState::label(&entry, item);
                 entry["route"] = json!(route);
                 entry["need"] =
                     json!({ "value": crate::product::micro_text(need), "unit": quantity.unit });
