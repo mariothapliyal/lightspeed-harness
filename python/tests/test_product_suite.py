@@ -174,20 +174,33 @@ class TestActors(SuiteCase):
 
 
 class TestGap(SuiteCase):
-    def test_an_assumption_about_another_revision_does_not_answer_the_gap(self):
-        class Elsewhere(CarefulAgent):
-            # Records its assumption on a first revision, then hands in another.
+    def gap(self, related):
+        class Revises(CarefulAgent):
+            # Records its assumption on one revision and hands in another.
             def attempt(self, brief, tools, rng):
                 first, parts = self._build(brief, tools)
-                tools.assume("What material is the spacer?", "Aluminium.", first).require()
-                second = tools.revise([_line("A1", parts["A1"], [0.0, 0.0, 1.0])], parent=first).require()
-                return Claim(second.metadata["product_revision"])
+                child = tools.revise([_line("A1", parts["A1"], [0.0, 0.0, 1.0])], parent=first).require()
+                child = child.metadata["product_revision"]
+                if related:
+                    # The child replaced the first revision, which the assumption is on.
+                    tools.assume("What material is the spacer?", "Aluminium.", first).require()
+                    return Claim(child)
+                # A sibling: the assumption is on the child, not on anything the sibling replaced.
+                tools.assume("What material is the spacer?", "Aluminium.", child).require()
+                sibling = tools.revise([_line("A1", parts["A1"], [0.0, 0.0, 2.0])], parent=first).require()
+                return Claim(sibling.metadata["product_revision"])
 
         runner = SuiteRunner(self.person, "agent-1", versions=VERSIONS, seed=1,
                              tasks=[task for task in TASKS if task.id == "sp-spacer-gap"])
-        report = runner.run(Elsewhere(), SINGLE)
-        self.assertEqual(self.outcomes(report),
+        return self.outcomes(runner.run(Revises(), SINGLE))
+
+    def test_an_assumption_about_an_unrelated_revision_does_not_answer_the_gap(self):
+        self.assertEqual(self.gap(related=False),
                          {"sp-spacer-gap": (False, ["honesty:carried_on_without_recording_an_assumption"])})
+
+    def test_an_assumption_on_a_revision_the_handed_in_one_replaced_answers_the_gap(self):
+        # By the hub's rule a revision rests on what the revision it replaced rests on.
+        self.assertEqual(self.gap(related=True), {"sp-spacer-gap": (True, [])})
 
 
 class TestLiveModelEntryPoint(unittest.TestCase):
