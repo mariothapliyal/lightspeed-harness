@@ -13,7 +13,6 @@ use harness_core::product::ProductCommand;
 use harness_core::research::{
     ExperimentSpec, Number, Outcome, ResearchCommand, Subject, TruthKind, Verdict,
 };
-use harness_core::sourcing::SourcingCommand;
 use harness_core::study::{Reported, StudyCommand};
 use harness_core::verification::{Truth, VerificationCommand};
 use harness_core::{Command, Digest, ExperimentId, Hub, PartId, PracticeId, StudyId, ToolResult};
@@ -86,13 +85,7 @@ struct Fixture {
 
 /// A stand of one bracket in two revisions, and a part that is on neither.
 fn fixture(hub: &Hub) -> Fixture {
-    ok(product(
-        hub,
-        "mario",
-        ProductCommand::Sourcing(SourcingCommand::DeclarePolicy {
-            content: serde_json::from_value(json!({ "offer_validity_days": 30, "gst_basis_points": 1500, "approvers": ["mario"] })).unwrap(),
-        }),
-    ));
+    ok(declare_policy(hub, "mario", &["mario"]));
     let bracket = part_revision(hub, "bracket", "bracket model");
     let other = part_revision(hub, "cover", "cover model");
     ok(product(
@@ -144,26 +137,13 @@ fn record(hub: &Hub, revision: &Digest, report: &Value) -> ToolResult {
 }
 
 fn require(hub: &Hub, check: Value) -> Digest {
-    let added = ok(verify(
+    common::require(
         hub,
-        "agent-1",
-        VerificationCommand::AddRequirement {
-            content: serde_json::from_value(json!({
-                "product": "stand", "statement": format!("The side wall meets {check}."),
-                "source": "Brief, section 4", "method": "analysis", "check": check
-            }))
-            .unwrap(),
-        },
-    ));
-    let requirement = digest(&added, "requirement");
-    ok(verify(
-        hub,
-        "mario",
-        VerificationCommand::ConfirmRequirement {
-            requirement: requirement.clone(),
-        },
-    ));
-    requirement
+        json!({
+            "product": "stand", "statement": format!("The side wall meets {check}."),
+            "source": "Brief, section 4", "method": "analysis", "check": check
+        }),
+    )
 }
 
 /// Runs the hub checks, then returns the requirement's matrix row.

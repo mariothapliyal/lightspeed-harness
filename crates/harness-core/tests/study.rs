@@ -15,7 +15,7 @@ use harness_core::sourcing::SourcingCommand;
 use harness_core::state::TenantState;
 use harness_core::study::{Evaluation, Reported, Spend, StudyCommand, StudyContent, StudyEvent};
 use harness_core::verification::{Outcome, VerificationCommand, VerificationEvent};
-use harness_core::{BuildId, CatalogueId, Command, Digest, Hub, ProductId, StudyId, ToolResult};
+use harness_core::{BuildId, Command, Digest, Hub, ProductId, StudyId, ToolResult};
 use serde_json::{json, Value};
 
 mod common;
@@ -32,27 +32,18 @@ fn id(text: &str) -> StudyId {
 /// Four catalogue items. Three have a matching offer; the bracket has none.
 /// Screws: 10 for $1.00 ex GST. Washers: 100 for $2.00. Nuts: 20 for $3.00.
 fn fixture(hub: &Hub) -> Digest {
-    ok(product(
-        hub,
-        "mario",
-        ProductCommand::Sourcing(SourcingCommand::DeclarePolicy {
-            content: serde_json::from_value(json!({ "offer_validity_days": 30, "gst_basis_points": 1500, "approvers": ["mario"] })).unwrap(),
-        }),
-    ));
+    ok(declare_policy(hub, "mario", &["mario"]));
     for (item, offer) in [
         ("screw", Some((115, 10))),
         ("washer", Some((230, 100))),
         ("nut", Some((345, 20))),
         ("bracket", None),
     ] {
-        ok(product(
+        catalogue(
             hub,
-            "mario",
-            ProductCommand::Sourcing(SourcingCommand::AddCatalogueItem {
-                item: CatalogueId::parse(item).unwrap(),
-                content: serde_json::from_value(json!({ "name": item, "class": "hardware", "attributes": { "size": { "text": "M5" } } })).unwrap(),
-            }),
-        ));
+            item,
+            json!({ "name": item, "class": "hardware", "attributes": { "size": { "text": "M5" } } }),
+        );
         if let Some((cents, pack)) = offer {
             ok(product(
                 hub,
@@ -78,26 +69,13 @@ fn fixture(hub: &Hub) -> Digest {
             name: "Stand".into(),
         },
     ));
-    let added = ok(product(
+    require(
         hub,
-        "agent-1",
-        ProductCommand::Verify(VerificationCommand::AddRequirement {
-            content: serde_json::from_value(json!({
-                "product": "stand", "statement": "No more than two different items.", "source": "Brief",
-                "method": "analysis", "check": { "check": "distinct_items_at_most", "count": 2 }
-            }))
-            .unwrap(),
+        json!({
+            "product": "stand", "statement": "No more than two different items.", "source": "Brief",
+            "method": "analysis", "check": { "check": "distinct_items_at_most", "count": 2 }
         }),
-    ));
-    let requirement = digest(&added, "requirement");
-    ok(product(
-        hub,
-        "mario",
-        ProductCommand::Verify(VerificationCommand::ConfirmRequirement {
-            requirement: requirement.clone(),
-        }),
-    ));
-    requirement
+    )
 }
 
 fn content(fixed: &[&Digest], max_candidates: u32) -> Value {

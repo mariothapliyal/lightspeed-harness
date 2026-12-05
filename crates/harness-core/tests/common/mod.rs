@@ -310,25 +310,15 @@ pub fn box_fixture(hub: &Hub) -> BoxFixture {
             .unwrap(),
         },
     ));
-    ok(product(
+    ok(declare_policy(hub, "mario", &["mario"]));
+    catalogue(
         hub,
-        "mario",
-        ProductCommand::Sourcing(SourcingCommand::DeclarePolicy {
-            content: serde_json::from_value(json!({ "offer_validity_days": 30, "gst_basis_points": 1500, "approvers": ["mario"] })).unwrap(),
+        "screw",
+        json!({
+            "name": "M5 x 16 screw", "class": "screw",
+            "attributes": { "thread": { "text": "M5" }, "length": { "value": 16, "unit": "mm" }, "mass": { "value": 2.5, "unit": "g" } }
         }),
-    ));
-    ok(product(
-        hub,
-        "mario",
-        ProductCommand::Sourcing(SourcingCommand::AddCatalogueItem {
-            item: CatalogueId::parse("screw").unwrap(),
-            content: serde_json::from_value(json!({
-                "name": "M5 x 16 screw", "class": "screw",
-                "attributes": { "thread": { "text": "M5" }, "length": { "value": 16, "unit": "mm" }, "mass": { "value": 2.5, "unit": "g" } }
-            }))
-            .unwrap(),
-        }),
-    ));
+    );
     let screw_offer = screw_offer(hub, "<html>screws</html>");
     let submitted = ok(product(
         hub,
@@ -369,4 +359,52 @@ pub fn box_fixture(hub: &Hub) -> BoxFixture {
         plate_offer,
         screw_offer,
     }
+}
+
+/// An agent proposes a requirement and mario confirms it; returns its digest.
+pub fn require(hub: &Hub, content: Value) -> Digest {
+    let requirement = digest(
+        &ok(verify(
+            hub,
+            "agent-1",
+            VerificationCommand::AddRequirement {
+                content: serde_json::from_value(content).unwrap(),
+            },
+        )),
+        "requirement",
+    );
+    ok(verify(
+        hub,
+        "mario",
+        VerificationCommand::ConfirmRequirement {
+            requirement: requirement.clone(),
+        },
+    ));
+    requirement
+}
+
+/// `who` declares a sourcing policy naming `approvers`.
+pub fn declare_policy(hub: &Hub, who: &str, approvers: &[&str]) -> ToolResult {
+    product(
+        hub,
+        who,
+        ProductCommand::Sourcing(SourcingCommand::DeclarePolicy {
+            content: serde_json::from_value(
+                json!({ "offer_validity_days": 30, "gst_basis_points": 1500, "approvers": approvers }),
+            )
+            .unwrap(),
+        }),
+    )
+}
+
+/// mario adds catalogue item `id` with `content`.
+pub fn catalogue(hub: &Hub, id: &str, content: Value) {
+    ok(product(
+        hub,
+        "mario",
+        ProductCommand::Sourcing(SourcingCommand::AddCatalogueItem {
+            item: CatalogueId::parse(id).unwrap(),
+            content: serde_json::from_value(content).unwrap(),
+        }),
+    ));
 }

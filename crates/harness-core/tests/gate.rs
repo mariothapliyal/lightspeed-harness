@@ -175,28 +175,6 @@ fn revise(
     )
 }
 
-/// Proposes a requirement and has a named person confirm it.
-fn require(hub: &Hub, content: Value) -> Digest {
-    let requirement = digest(
-        &ok(product(
-            hub,
-            "agent-1",
-            ProductCommand::Verify(VerificationCommand::AddRequirement {
-                content: serde_json::from_value(content).unwrap(),
-            }),
-        )),
-        "requirement",
-    );
-    ok(product(
-        hub,
-        "mario",
-        ProductCommand::Verify(VerificationCommand::ConfirmRequirement {
-            requirement: requirement.clone(),
-        }),
-    ));
-    requirement
-}
-
 fn cost_requirement() -> Value {
     json!({ "product": "box", "statement": "Costs at most $100.00 ex GST to buy one.", "source": "Brief",
             "method": "analysis", "check": { "check": "cost_at_most", "build_quantity": 1, "cents_ex_gst": 10000 } })
@@ -1156,14 +1134,11 @@ fn pilot_does_not_count_a_hub_result_whose_offers_changed() {
 /// The fixture's product with a label that states no mass, so the
 /// assembly check cannot weigh it. Concept is passed.
 fn with_unweighed_label(hub: &Hub, f: &BoxFixture) -> Digest {
-    ok(product(
+    catalogue(
         hub,
-        "mario",
-        ProductCommand::Sourcing(SourcingCommand::AddCatalogueItem {
-            item: CatalogueId::parse("label").unwrap(),
-            content: serde_json::from_value(json!({ "name": "Label", "class": "label", "attributes": { "colour": { "text": "white" } } })).unwrap(),
-        }),
-    ));
+        "label",
+        json!({ "name": "Label", "class": "label", "attributes": { "colour": { "text": "white" } } }),
+    );
     offer(
         hub,
         json!({
@@ -1762,14 +1737,11 @@ fn prototype_does_not_let_a_person_accept_a_mass_too_large_to_hold() {
     let w = world();
     let hub = &w.hub;
     let f = box_fixture(hub);
-    ok(product(
+    catalogue(
         hub,
-        "mario",
-        ProductCommand::Sourcing(SourcingCommand::AddCatalogueItem {
-            item: CatalogueId::parse("anvil").unwrap(),
-            content: serde_json::from_value(json!({ "name": "Anvil", "class": "anvil", "attributes": { "mass": { "value": 10_000_000_000_000_u64, "unit": "kg" } } })).unwrap(),
-        }),
-    ));
+        "anvil",
+        json!({ "name": "Anvil", "class": "anvil", "attributes": { "mass": { "value": 10_000_000_000_000_u64, "unit": "kg" } } }),
+    );
     let (revision, mass) = prototype_condition(
         hub,
         json!([

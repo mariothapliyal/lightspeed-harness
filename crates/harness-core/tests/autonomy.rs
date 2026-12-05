@@ -194,28 +194,13 @@ fn placed_plate_only(hub: &Hub, f: &Fixture) -> Digest {
 }
 
 fn require_cost(hub: &Hub) -> Digest {
-    let requirement = digest(
-        &ok(product(
-            hub,
-            "agent-1",
-            ProductCommand::Verify(VerificationCommand::AddRequirement {
-                content: serde_json::from_value(json!({
-                    "product": "box", "statement": "Costs at most $100.00 ex GST to buy one.", "source": "Brief",
-                    "method": "analysis", "check": { "check": "cost_at_most", "build_quantity": 1, "cents_ex_gst": 10000 }
-                }))
-                .unwrap(),
-            }),
-        )),
-        "requirement",
-    );
-    ok(product(
+    require(
         hub,
-        "mario",
-        ProductCommand::Verify(VerificationCommand::ConfirmRequirement {
-            requirement: requirement.clone(),
+        json!({
+            "product": "box", "statement": "Costs at most $100.00 ex GST to buy one.", "source": "Brief",
+            "method": "analysis", "check": { "check": "cost_at_most", "build_quantity": 1, "cents_ex_gst": 10000 }
         }),
-    ));
-    requirement
+    )
 }
 
 fn declare(hub: &Hub, class: &str, level: &str) -> ToolResult {
@@ -1196,17 +1181,11 @@ fn at_d4_an_agent_still_cannot_do_what_needs_a_person() {
         before,
     );
     // An offer for an item on no classed product: anyone may still reject it, as in step 2.
-    ok(product(
+    catalogue(
         hub,
-        "mario",
-        ProductCommand::Sourcing(SourcingCommand::AddCatalogueItem {
-            item: CatalogueId::parse("washer").unwrap(),
-            content: serde_json::from_value(
-                json!({ "name": "M5 washer", "class": "washer", "attributes": {} }),
-            )
-            .unwrap(),
-        }),
-    ));
+        "washer",
+        json!({ "name": "M5 washer", "class": "washer", "attributes": {} }),
+    );
     let washer = offer(
         hub,
         json!({
@@ -1537,19 +1516,6 @@ fn a_forged_level_above_the_ceiling_fails_replay() {
     assert!(error.to_string().contains("autonomy ceiling"), "{error}");
 }
 
-fn declare_policy(hub: &Hub, who: &str, approvers: &[&str]) -> ToolResult {
-    product(
-        hub,
-        who,
-        ProductCommand::Sourcing(SourcingCommand::DeclarePolicy {
-            content: serde_json::from_value(
-                json!({ "offer_validity_days": 30, "gst_basis_points": 1500, "approvers": approvers }),
-            )
-            .unwrap(),
-        }),
-    )
-}
-
 #[test]
 fn only_a_current_approver_changes_the_sourcing_policy() {
     let w = world();
@@ -1598,18 +1564,14 @@ fn only_a_current_approver_changes_the_sourcing_policy() {
 /// longer screw recorded by mario: an alternate that waits for an approver.
 fn alternate_waiting(hub: &Hub) -> Digest {
     ok(declare_policy(hub, "mario", &["mario", "priya"]));
-    ok(product(
+    catalogue(
         hub,
-        "mario",
-        ProductCommand::Sourcing(SourcingCommand::AddCatalogueItem {
-            item: CatalogueId::parse("m5-screw").unwrap(),
-            content: serde_json::from_value(json!({
-                "name": "M5 screw", "class": "screw",
-                "attributes": { "length": { "value": 16, "unit": "mm" } }
-            }))
-            .unwrap(),
+        "m5-screw",
+        json!({
+            "name": "M5 screw", "class": "screw",
+            "attributes": { "length": { "value": 16, "unit": "mm" } }
         }),
-    ));
+    );
     let offer = ok(product(
         hub,
         "mario",
