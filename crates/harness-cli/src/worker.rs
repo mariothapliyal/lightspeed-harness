@@ -391,7 +391,8 @@ impl ProcessWorker {
     }
 
     /// Runs the worker once: `prepare` fills the work area, the command
-    /// runs, and `collect` reads what it left. The work area is then removed.
+    /// runs, and `collect` reads what it left in `out` (given the folder `out`
+    /// was moved to). The work area is then removed.
     fn run<T>(
         &self,
         failed: &'static str,
@@ -415,17 +416,25 @@ impl ProcessWorker {
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
         builder.create(&area)?;
         // The sandbox profile names the real path, not a link to it.
-        let work = fs::canonicalize(&area)?;
-        let mut sentinel = match Sentinel::start(&work) {
+        let area = fs::canonicalize(&area)?;
+        // The worker writes only in `work`. `held` sits beside it, where the
+        // profile gives the worker no write access: `out` is moved there
+        // before anything in it is read.
+        let work = area.join("work");
+        let held = area.join("held");
+        let mut sentinel = match Sentinel::start(&area) {
             Ok(sentinel) => sentinel,
             Err(error) => {
-                let _ = fs::remove_dir_all(&work);
+                let _ = fs::remove_dir_all(&area);
                 return Err(self.bad(format!(
                     "the process that cleans up after it could not be started: {error}"
                 )));
             }
         };
         let result = (|| {
+            for folder in [&work, &held] {
+                builder.create(folder)?;
+            }
             for folder in ["out", "tmp"] {
                 fs::create_dir_all(work.join(folder))?;
             }
@@ -466,25 +475,56 @@ impl ProcessWorker {
                     format!("the worker failed ({status}): {last}"),
                 ));
             }
-            collect(&work)
+            // A process the worker started in a group of its own survives the
+            // kill. `out` is moved out of its reach, and must be a folder,
+            // not a link to one, before anything in it is read.
+            let out = held.join("out");
+            fs::rename(work.join("out"), &out).map_err(|error| {
+                self.bad(format!("its output folder out cannot be taken: {error}"))
+            })?;
+            if !fs::symlink_metadata(&out)?.file_type().is_dir() {
+                return Err(self.bad("its output folder out is not a folder"));
+            }
+            collect(&out)
         })();
-        let _ = fs::remove_dir_all(&work);
+        let _ = fs::remove_dir_all(&area);
         sentinel.finish();
         result
     }
 
     /// Reads a file the worker left, if it is a regular file (not a link, a
-    /// pipe or a device) of at most `limit` bytes.
+    /// pipe or a device) of at most `limit` bytes. The file opened must be
+    /// the one looked at: same device and inode, so nothing was swapped in
+    /// between.
     fn read_left(&self, path: &Path, what: &str, limit: u64) -> Result<Vec<u8>, Error> {
+        let not_regular = || self.bad(format!("its {what} {} is not a regular file", shown(path)));
         let meta = fs::symlink_metadata(path)
             .map_err(|_| self.bad(format!("it left no {what} {}", shown(path))))?;
         if !meta.file_type().is_file() {
-            return Err(self.bad(format!("its {what} {} is not a regular file", shown(path))));
+            return Err(not_regular());
+        }
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        // Never follow a link, and never wait on a pipe swapped in after the look.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(
+            &mut options,
+            libc::O_NOFOLLOW | libc::O_NONBLOCK,
+        );
+        let file = options.open(path).map_err(|_| not_regular())?;
+        let opened = file.metadata()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if (opened.dev(), opened.ino()) != (meta.dev(), meta.ino()) {
+                return Err(not_regular());
+            }
+        }
+        if !opened.file_type().is_file() {
+            return Err(not_regular());
         }
         let mut bytes = Vec::new();
-        fs::File::open(path)?
-            .take(limit.saturating_add(1))
-            .read_to_end(&mut bytes)?;
+        file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
         if bytes.len() as u64 > limit {
             return Err(self.bad(format!(
                 "its {what} {} is larger than {limit} bytes",
@@ -544,7 +584,7 @@ struct Sentinel {
     watching: bool,
 }
 
-/// `$1` is the work area. The first line read is the worker's process group
+/// `$1` is the folder that holds the work area. The first line read is the worker's process group
 /// (empty when no worker was started), the second is `done` after a normal end.
 const SENTINEL: &str = "trap '' INT HUP TERM
 group=''; done=''
@@ -561,11 +601,11 @@ fi
 
 impl Sentinel {
     #[cfg(unix)]
-    fn start(work: &Path) -> std::io::Result<Self> {
+    fn start(area: &Path) -> std::io::Result<Self> {
         let mut command = Command::new("/bin/sh");
         command
             .args(["-c", SENTINEL, "lsh-worker-sentinel"])
-            .arg(work)
+            .arg(area)
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .stdin(Stdio::piped())
@@ -582,7 +622,7 @@ impl Sentinel {
     }
 
     #[cfg(not(unix))]
-    fn start(_work: &Path) -> std::io::Result<Self> {
+    fn start(_area: &Path) -> std::io::Result<Self> {
         Ok(Self {
             child: None,
             pipe: None,
@@ -646,9 +686,9 @@ impl DesignWorker for ProcessWorker {
                     serde_json::json!({ "entry": input.entry, "parameters": input.parameters });
                 write_request(work, &request)
             },
-            |work| {
+            |out| {
                 let mut outputs = BTreeMap::new();
-                for entry in fs::read_dir(work.join("out"))? {
+                for entry in fs::read_dir(out)? {
                     let path = entry?.path();
                     let name = path.file_stem().and_then(|stem| stem.to_str());
                     let is_step = path
@@ -701,7 +741,7 @@ impl AssemblyWorker for ProcessWorker {
                 let request = serde_json::json!({ "mode": "facts", "parts": listed });
                 write_request(work, &request)
             },
-            |work| self.read_report(&work.join("out").join("facts.json")),
+            |out| self.read_report(&out.join("facts.json")),
         )
     }
 
@@ -713,8 +753,8 @@ impl AssemblyWorker for ProcessWorker {
                 let request = serde_json::json!({ "mode": "read", "file": "assembly.step" });
                 write_request(work, &request)
             },
-            |work| {
-                let tree: TreeFile = self.read_report(&work.join("out").join("tree.json"))?;
+            |out| {
+                let tree: TreeFile = self.read_report(&out.join("tree.json"))?;
                 let mut parts = Vec::new();
                 for entry in tree.parts {
                     let plain = !entry.file.is_empty()
@@ -727,7 +767,7 @@ impl AssemblyWorker for ProcessWorker {
                     }
                     parts.push(TreePart {
                         name: entry.name,
-                        step: self.read_step(&work.join("out").join(&entry.file))?,
+                        step: self.read_step(&out.join(&entry.file))?,
                         placements: entry.placements,
                     });
                 }

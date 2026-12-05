@@ -599,6 +599,93 @@ fn an_output_that_is_not_a_regular_file_is_refused() {
     }
 }
 
+/// A worker that replaces its `out` folder with a link to another folder
+/// does not get that folder's STEP files taken as its outputs.
+#[test]
+fn an_output_folder_replaced_by_a_link_is_refused() {
+    let lsh = Lsh::new();
+    lsh.write("src/main.py", "x\n");
+    let spec = lsh.spec();
+    let elsewhere = lsh.path("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::copy(fixture(), lsh.path("elsewhere/plate.step")).unwrap();
+    let worker = lsh.worker(
+        "none",
+        &format!("rmdir \"$1/out\"\nln -s '{elsewhere}' \"$1/out\"\n"),
+    );
+    let (code, refused) = lsh.run(
+        Some(&worker),
+        &["design", "submit", &spec, "--source", &lsh.path("src")],
+    );
+    assert_eq!(code, 1, "{refused:#}");
+    assert!(
+        refused["summary"]
+            .as_str()
+            .unwrap()
+            .contains("is not a folder"),
+        "{refused:#}"
+    );
+}
+
+/// A process the worker started in a process group of its own outlives the
+/// group kill. Its outputs are moved out of its reach before they are read,
+/// so it cannot swap one for a link to another file while `lsh` reads it.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_process_left_running_by_a_sandboxed_worker_cannot_swap_its_outputs() {
+    let lsh = Lsh::new();
+    lsh.write("src/main.py", "x\n");
+    std::fs::copy(fixture(), lsh.path("src/plate.step")).unwrap();
+    let spec = lsh.spec();
+    let block = fixture().with_file_name("block.step");
+    // `set -m` gives the background loop a process group of its own, out of
+    // reach of the kill sent to the worker's group.
+    let body = format!(
+        "cp \"$1/source/plate.step\" \"$1/out/plate.step\"\n\
+         set -m\n\
+         (i=0; while [ $i -lt 2000 ]; do i=$((i+1));\n\
+           rm -f \"$1/out/plate.step\"; ln -s '{}' \"$1/out/plate.step\" 2>/dev/null;\n\
+           rm -f \"$1/out/plate.step\"; cp \"$1/source/plate.step\" \"$1/out/plate.step\" 2>/dev/null || exit 0;\n\
+         done) >/dev/null 2>&1 &\n\
+         sleep 1\n",
+        block.display()
+    );
+    let worker = lsh.worker("macos", &body);
+    for _ in 0..5 {
+        let (code, submitted) = lsh.run(
+            Some(&worker),
+            &["design", "submit", &spec, "--source", &lsh.path("src")],
+        );
+        match code {
+            0 => assert_eq!(
+                submitted["metadata"]["outputs"]["plate"]["measured"]["bbox_mm"],
+                json!(["100", "60", "10"]),
+                "{submitted:#}"
+            ),
+            _ => assert!(
+                // A copy caught half written is the worker's own bytes, not another file's.
+                [
+                    "not a regular file",
+                    "do not match",
+                    "cannot be read as STEP"
+                ]
+                .iter()
+                .any(|said| submitted["summary"].as_str().unwrap().contains(said)),
+                "{submitted:#}"
+            ),
+        }
+        lsh.write("src/main.py", &format!("# {}\n", rand_note()));
+    }
+}
+
+/// Something that differs on each call, so that each submission is new.
+fn rand_note() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
+}
+
 /// The reason given for a failed worker is the last line it wrote, however
 /// long its traceback, even when a character spans the cut.
 #[test]
