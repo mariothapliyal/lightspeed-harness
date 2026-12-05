@@ -19,7 +19,7 @@ use crate::product::{ProductEvent, ProductState};
 use crate::result::ToolResult;
 use crate::sourcing::{BuildCost, Env};
 use crate::state::{TenantState, MAX_STATEMENT_LEN};
-use crate::verification::{Outcome, ResultContent, Signed, VerificationEvent};
+use crate::verification::{Method, Outcome, ResultContent, Signed, VerificationEvent};
 
 /// Maximum number of measures a study ranks by.
 pub const MAX_MEASURES: usize = 8;
@@ -1108,21 +1108,17 @@ impl ProductState {
                     }
                 }
             }
-            let matrix = self.matrix(revision, env)?;
+            let matrix = self.matrix_rows(revision, env)?;
             sections.push_str(&format!("\n### Candidate {label}\n\n| Requirement | Method | State | Finding |\n|---|---|---|---|\n"));
             let mut by_analysis = 0;
-            for row in matrix.metadata["requirements"]
-                .as_array()
-                .into_iter()
-                .flatten()
-            {
-                let state = row["state"].as_str().unwrap_or_default();
-                let statement = row["statement"].as_str().unwrap_or_default();
+            for row in &matrix.rows {
+                let state = row.state;
+                let statement = &row.record.content.statement;
                 sections.push_str(&format!(
                     "| {} | {} | {state} | {} |\n",
                     cell(statement),
-                    row["method"].as_str().unwrap_or("none"),
-                    cell(row["reason"].as_str().unwrap_or_default())
+                    row.record.content.method.map_or("none", Method::as_str),
+                    cell(&row.reason)
                 ));
                 match state {
                     "verified_by_measurement" => {}
@@ -1138,23 +1134,16 @@ impl ProductState {
                     "Candidate {label}: {by_analysis} requirement(s) are verified by analysis only. Nothing was measured."
                 ));
             }
-            if matrix.metadata["requirements"]
-                .as_array()
-                .is_none_or(Vec::is_empty)
-            {
+            if matrix.rows.is_empty() {
                 sections.push_str("| (the product has no confirmed requirement) | | | |\n");
                 not_proven.push(format!("Candidate {label}: the product has no confirmed requirement, so nothing is verified."));
             }
-            for open in matrix.metadata["open_assumptions"]
-                .as_array()
-                .into_iter()
-                .flatten()
-            {
-                let question = cell(open["question"].as_str().unwrap_or_default());
+            for (_, open) in &matrix.open {
+                let question = cell(&open.content.question);
                 not_proven.push(format!(
                     "Candidate {label} rests on an open assumption: {question}"
                 ));
-                questions.insert(question, cell(open["assumed"].as_str().unwrap_or_default()));
+                questions.insert(question, cell(&open.content.assumed));
             }
             let mut builds = self
                 .builds

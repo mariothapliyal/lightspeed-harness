@@ -37,6 +37,16 @@ pub enum Method {
 }
 
 impl Method {
+    /// The name a record writes for it.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Analysis => "analysis",
+            Self::Inspection => "inspection",
+            Self::Test => "test",
+            Self::Demonstration => "demonstration",
+        }
+    }
+
     /// The kind of truth a result by this method is, when no hub check
     /// decides it.
     fn truth(self) -> Truth {
@@ -1777,6 +1787,15 @@ impl ProductState {
 
     /// Each confirmed requirement's state for one exact product revision.
     pub(crate) fn matrix(&self, revision: &Digest, env: &Env<'_>) -> Result<ToolResult> {
+        Ok(self.matrix_rows(revision, env)?.into_result())
+    }
+
+    /// The matrix as typed rows, read by `matrix` and the review packet.
+    pub(crate) fn matrix_rows<'a>(
+        &'a self,
+        revision: &'a Digest,
+        env: &Env<'_>,
+    ) -> Result<Matrix<'a>> {
         let content = self.revision(revision)?;
         let state = &self.verification;
         let under = self.assumptions_under(revision);
@@ -1785,10 +1804,10 @@ impl ProductState {
             .filter(|(_, record)| record.is_rejected())
             .map(|(digest, _)| *digest)
             .collect();
-        let open: Vec<Value> = under
+        let open: Vec<(&Digest, &AssumptionRecord)> = under
             .iter()
             .filter(|(_, record)| record.is_open())
-            .map(|(digest, record)| json!({ "assumption": digest, "question": record.content.question, "assumed": record.content.assumed }))
+            .copied()
             .collect();
         // The latest result of each requirement, and its latest for this
         // revision, found in one pass.
@@ -1802,15 +1821,13 @@ impl ProductState {
         }
         let mut rows = Vec::new();
         let mut proposals = Vec::new();
-        let mut counts: BTreeMap<&str, u32> = BTreeMap::new();
+        let mut counts: BTreeMap<&'static str, u32> = BTreeMap::new();
         for (requirement, record) in &state.requirements {
             if record.content.product != content.product || record.withdrawn.is_some() {
                 continue;
             }
             if record.confirmed.is_none() {
-                proposals.push(
-                    json!({ "requirement": requirement, "statement": record.content.statement }),
-                );
+                proposals.push((requirement, record));
                 continue;
             }
             let latest = for_revision.get(requirement).copied();
@@ -1859,26 +1876,99 @@ impl ProductState {
                 ("not_verified", "no result is recorded".to_owned())
             };
             *counts.entry(status).or_default() += 1;
-            rows.push(json!({
-                "requirement": requirement,
-                "statement": record.content.statement,
-                "source": record.content.source,
-                "method": record.content.method,
-                "check": record.content.check,
-                "state": status,
-                "reason": reason,
-                "result": latest.map(|result| json!({ "content": result.content, "recorded": result.recorded })),
-            }));
+            rows.push(MatrixRow {
+                requirement,
+                record,
+                state: status,
+                reason,
+                latest,
+            });
         }
-        let verified = rows.iter().all(|row| {
-            row["state"]
-                .as_str()
-                .is_some_and(|state| state.starts_with("verified"))
-        });
-        let all_verified = verified && !rows.is_empty();
+        Ok(Matrix {
+            product: &content.product,
+            revision,
+            rows,
+            proposals,
+            counts,
+            open,
+            rejected,
+        })
+    }
+}
+
+/// One confirmed requirement's row of the matrix.
+pub(crate) struct MatrixRow<'a> {
+    pub(crate) requirement: &'a Digest,
+    pub(crate) record: &'a RequirementRecord,
+    pub(crate) state: &'static str,
+    pub(crate) reason: String,
+    /// Its latest result for this revision.
+    pub(crate) latest: Option<&'a ResultRecord>,
+}
+
+/// The verification matrix of one product revision.
+pub(crate) struct Matrix<'a> {
+    pub(crate) product: &'a ProductId,
+    pub(crate) revision: &'a Digest,
+    pub(crate) rows: Vec<MatrixRow<'a>>,
+    /// Requirements not yet confirmed.
+    pub(crate) proposals: Vec<(&'a Digest, &'a RequirementRecord)>,
+    pub(crate) counts: BTreeMap<&'static str, u32>,
+    /// Open assumptions the revision rests on.
+    pub(crate) open: Vec<(&'a Digest, &'a AssumptionRecord)>,
+    /// Assumptions it rests on that were answered differently.
+    pub(crate) rejected: Vec<&'a Digest>,
+}
+
+impl Matrix<'_> {
+    /// Every row is verified, and there is at least one.
+    pub(crate) fn all_verified(&self) -> bool {
+        !self.rows.is_empty()
+            && self
+                .rows
+                .iter()
+                .all(|row| row.state.starts_with("verified"))
+    }
+
+    /// The matrix as the hub replies with it.
+    pub(crate) fn into_result(self) -> ToolResult {
+        let all_verified = self.all_verified();
+        let Matrix {
+            product,
+            revision,
+            rows,
+            proposals,
+            counts,
+            open,
+            rejected,
+        } = self;
+        let rows: Vec<Value> = rows
+            .iter()
+            .map(|row| {
+                let record = row.record;
+                json!({
+                    "requirement": row.requirement,
+                    "statement": record.content.statement,
+                    "source": record.content.source,
+                    "method": record.content.method,
+                    "check": record.content.check,
+                    "state": row.state,
+                    "reason": row.reason,
+                    "result": row.latest.map(|result| json!({ "content": result.content, "recorded": result.recorded })),
+                })
+            })
+            .collect();
+        let proposals: Vec<Value> = proposals
+            .iter()
+            .map(|(requirement, record)| json!({ "requirement": requirement, "statement": record.content.statement }))
+            .collect();
+        let open: Vec<Value> = open
+            .iter()
+            .map(|(digest, record)| json!({ "assumption": digest, "question": record.content.question, "assumed": record.content.assumed }))
+            .collect();
         let mut result = ToolResult::success(format!(
             "Product {} revision {revision}: {} confirmed requirement(s), {}.",
-            content.product,
+            product,
             rows.len(),
             if all_verified {
                 "all verified"
@@ -1886,7 +1976,7 @@ impl ProductState {
                 "not all verified"
             }
         ))
-        .meta("product", content.product.as_str())
+        .meta("product", product.as_str())
         .meta("product_revision", revision.as_str())
         .meta("all_verified", all_verified)
         .meta("counts", json!(counts))
@@ -1909,6 +1999,6 @@ impl ProductState {
                 proposals.len()
             ));
         }
-        Ok(result)
+        result
     }
 }
