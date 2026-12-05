@@ -92,10 +92,10 @@ const SYSTEM_PROGRAMS: [&str; 6] = [
     "/System",
 ];
 
-/// The digest of the files' contents, in order.
-fn pin_digest(pins: &[PathBuf], what: &'static str) -> Result<Digest, Error> {
+/// The digests of the files' contents, in order, as one text.
+fn file_digests(files: &[PathBuf], what: &'static str) -> Result<String, Error> {
     let mut digests = String::new();
-    for pin in pins {
+    for pin in files {
         let bytes = fs::read(pin).map_err(|error| {
             Error::invalid(
                 what,
@@ -107,7 +107,15 @@ fn pin_digest(pins: &[PathBuf], what: &'static str) -> Result<Digest, Error> {
         })?;
         digests.push_str(Digest::of(&bytes).as_str());
     }
-    Ok(Digest::of(digests.as_bytes()))
+    Ok(digests)
+}
+
+/// The files the command names by their full path (its script, say).
+fn named_files(arguments: &[String]) -> impl Iterator<Item = PathBuf> + '_ {
+    arguments
+        .iter()
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute() && path.is_file())
 }
 
 /// The real paths (links resolved) the sandbox lets a worker read or run.
@@ -212,16 +220,23 @@ fn above_bin(program: &Path) -> Option<&Path> {
 
 impl Reads {
     /// Works out what a sandboxed worker may read and run from its declaration.
-    fn of(config: &Config, base: &Path, what: &'static str) -> Result<Self, Error> {
+    /// `pins` are the pinned files and `files_named` the files the command names.
+    fn of(
+        config: &Config,
+        base: &Path,
+        pins: &[PathBuf],
+        files_named: &[PathBuf],
+        what: &'static str,
+    ) -> Result<Self, Error> {
         let bad = |reason: String| Error::invalid(what, reason);
         let real = |path: &Path| {
             fs::canonicalize(path)
                 .map_err(|error| bad(format!("{} cannot be found: {error}", path.display())))
         };
         let mut reads = Self::default();
-        let (program, arguments) = config
+        let program = config
             .command
-            .split_first()
+            .first()
             .ok_or_else(|| bad("its declaration needs a command".to_owned()))?;
         let program = Path::new(program);
         if !program.is_absolute() {
@@ -296,13 +311,8 @@ impl Reads {
         reads.programs.dedup();
         // Files the command names (its script) and the files that pin the
         // worker, with a listing of their folders so imports can be found.
-        let named_files = arguments
-            .iter()
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute() && path.is_file());
-        let pinned = config.pin.iter().map(|pin| base.join(pin));
-        for file in named_files.chain(pinned) {
-            let file = real(&file)?;
+        for file in files_named.iter().chain(pins) {
+            let file = real(file)?;
             if let Some(folder) = file.parent() {
                 reads.files.push(folder.to_path_buf());
             }
@@ -334,16 +344,16 @@ impl Reads {
             }
             Ok(text)
         };
-        let system: Vec<&Path> = SYSTEM_FOLDERS.iter().map(Path::new).collect();
-        let installs: Vec<&Path> = self.installs.iter().map(PathBuf::as_path).collect();
-        let folders: Vec<&Path> = self.folders.iter().map(PathBuf::as_path).collect();
         let runnable: Vec<&Path> = self.programs.iter().map(PathBuf::as_path).collect();
         let mut files: Vec<&Path> = SYSTEM_FILES.iter().map(Path::new).collect();
         files.extend(self.files.iter().map(PathBuf::as_path));
         files.extend(&runnable);
-        let mut readable: Vec<&Path> = system.clone();
-        readable.extend(&installs);
-        readable.extend(&folders);
+        let readable: Vec<&Path> = SYSTEM_FOLDERS
+            .iter()
+            .map(Path::new)
+            .chain(self.installs.iter().map(PathBuf::as_path))
+            .chain(self.folders.iter().map(PathBuf::as_path))
+            .collect();
         // Every folder above a readable path may be looked at (not listed),
         // because the interpreter checks each step of a path it opens.
         let mut above: Vec<&Path> = SYSTEM_LINKS.iter().map(Path::new).collect();
@@ -357,13 +367,12 @@ impl Reads {
              (allow process-fork)\
              (allow process-exec{exec})\
              (allow file-read*{read}{work_rule}{files})\
-             (allow file-map-executable{read}{programs})\
+             (allow file-map-executable{read}{exec})\
              (allow file-read-metadata{above})\
              (allow file-write*{work_rule})\
              (allow file-write-data (literal \"/dev/null\"))\
              (allow sysctl-read)",
             exec = rule("literal", &runnable)?,
-            programs = rule("literal", &runnable)?,
             read = rule("subpath", &readable)?,
             work_rule = rule("subpath", &[work])?,
             files = rule("literal", &files)?,
@@ -406,13 +415,16 @@ impl ProcessWorker {
             ));
         }
         let base = path.parent().unwrap_or(Path::new("."));
+        let pins: Vec<PathBuf> = config.pin.iter().map(|pin| base.join(pin)).collect();
+        let named: Vec<PathBuf> =
+            named_files(config.command.get(1..).unwrap_or_default()).collect();
         let reads = if config.sandbox == Sandbox::Macos {
-            Reads::of(&config, base, what)?
+            Reads::of(&config, base, &pins, &named, what)?
         } else {
             Reads::default()
         };
-        let pins: Vec<PathBuf> = config.pin.iter().map(|pin| base.join(pin)).collect();
-        let pinned = pin_digest(&pins, what)?;
+        let pins_text = file_digests(&pins, what)?;
+        let pinned = Digest::of(pins_text.as_bytes());
         // The program (a relative one is found on the path and not hashed)
         // and every file the command names go into the version on each run.
         let program = config
@@ -426,12 +438,6 @@ impl ProcessWorker {
                         .iter()
                         .any(|system| program.starts_with(system))
             });
-        let named = config
-            .command
-            .iter()
-            .skip(1)
-            .map(PathBuf::from)
-            .filter(|argument| argument.is_absolute() && argument.is_file());
         let hashed: Vec<PathBuf> = program.chain(named).collect();
         let mut worker = Self {
             what,
@@ -449,7 +455,7 @@ impl ProcessWorker {
             pinned,
             hashed,
         };
-        let version = worker.version()?;
+        let version = worker.version(&pins_text)?;
         if let Ok(id) = worker.id.get_mut() {
             id.version = version;
         }
@@ -457,25 +463,30 @@ impl ProcessWorker {
     }
 
     /// The declared version, plus a hash of the pinned and named files as
-    /// they are now.
-    fn version(&self) -> Result<String, Error> {
+    /// they are now, given the pins' digests as just read.
+    fn version(&self, pins_text: &str) -> Result<String, Error> {
         if self.pins.is_empty() && self.hashed.is_empty() {
             return Ok(self.declared.clone());
         }
-        let files: Vec<PathBuf> = self.pins.iter().chain(&self.hashed).cloned().collect();
+        let mut text = pins_text.to_owned();
+        text.push_str(&file_digests(&self.hashed, self.what)?);
         Ok(format!(
             "{}+{}",
             self.declared,
-            pin_digest(&files, self.what)?.short()
+            Digest::of(text.as_bytes()).short()
         ))
+    }
+
+    /// The worker as recorded, even if a run panicked while holding it.
+    fn recorded(&self) -> std::sync::MutexGuard<'_, WorkerId> {
+        self.id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// The worker as recorded for its latest run.
     fn current(&self) -> WorkerId {
-        match self.id.lock() {
-            Ok(id) => id.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
-        }
+        self.recorded().clone()
     }
 
     /// The command to run, and `lsh`'s own handle to the worker's stderr file.
@@ -539,18 +550,16 @@ impl ProcessWorker {
         prepare: impl FnOnce(&Path) -> Result<(), Error>,
         collect: impl FnOnce(&Path) -> Result<T, Error>,
     ) -> Result<T, Error> {
-        if pin_digest(&self.pins, self.what)? != self.pinned {
+        let pins_text = file_digests(&self.pins, self.what)?;
+        if Digest::of(pins_text.as_bytes()) != self.pinned {
             return Err(self.bad(
                 "a pinned file changed after the worker was loaded; start lsh again so that records carry the new version",
             ));
         }
         // The version recorded for this run describes the files as they are
         // now. (Two runs at once, under `serve-http`, share one record of it.)
-        let version = self.version()?;
-        match self.id.lock() {
-            Ok(mut id) => id.version = version,
-            Err(poisoned) => poisoned.into_inner().version = version,
-        }
+        let version = self.version(&pins_text)?;
+        self.recorded().version = version;
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|elapsed| elapsed.as_nanos())
