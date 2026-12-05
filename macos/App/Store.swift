@@ -437,22 +437,24 @@ final class WorkspaceStore: ObservableObject {
         defer { busy[key] = nil }
         // Taken before the command runs: another read may land its event while it works.
         let seen = (state.seq, shopState.seq)
-        do {
-            let value = try await Task.detached { try work(runner) }.value
+        let outcome = await Task.detached { Result { try work(runner) } }.value
+        // The banner is set before the state is read again, whether the command worked or not.
+        let value: T?
+        switch outcome {
+        case .success(let result):
             if let success { banner = Banner(kind: .success, title: success) }
-            await refresh()
-            // Any change can void or replace a quote: the hub is asked again, after the command
-            // returns, so the command's own wait does not include one status read per quote.
-            if changesState, (state.seq, shopState.seq) != seen { Task { await self.refreshQuoteStatuses() } }
-            return value
-        } catch {
+            value = result
+        case .failure(let error):
             let hint = (error as? HarnessError)?.recoveryHint
             banner = Banner(kind: .failure, title: error.localizedDescription, detail: hint)
-            await refresh()
-            // A command can fail after part of it was recorded, such as an import whose inspection failed.
-            if changesState, (state.seq, shopState.seq) != seen { Task { await self.refreshQuoteStatuses() } }
-            return nil
+            value = nil
         }
+        await refresh()
+        // Any change can void or replace a quote: the hub is asked again, after the command returns, so
+        // the command's own wait does not include one status read per quote. A command can also fail after
+        // part of it was recorded, such as an import whose inspection failed.
+        if changesState, (state.seq, shopState.seq) != seen { Task { await self.refreshQuoteStatuses() } }
+        return value
     }
 
     // MARK: Parts
