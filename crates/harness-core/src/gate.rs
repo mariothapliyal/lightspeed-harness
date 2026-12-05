@@ -688,32 +688,24 @@ impl ProductState {
         Ok(())
     }
 
-    /// Whether the latest assembly check of a revision still describes the
-    /// product's interfaces and fasteners: the interface set recorded with the
-    /// check is the product's interface set now.
-    fn assembly_is_current(&self, revision: &Digest, product: &ProductId) -> bool {
-        self.assembly.is_current(revision, product)
-    }
-
     /// Whether a person may accept an uncertain assembly check at
-    /// `prototype`: only where the hub cannot check a line, or knows no mass
-    /// for one. Decided from the check's name and the revision's lines, not
-    /// from the finding's words: `mass` always; `completeness` and
-    /// `interference` only when every part line is placed, so what is left
-    /// unchecked is a line the hub cannot open; an interface or a fastener
-    /// never.
-    fn assembly_uncertain_acceptable(
-        check: &CheckResult,
-        content: &ProductRevisionContent,
-    ) -> bool {
+    /// `prototype`: only where the hub cannot open a line, or knows no mass
+    /// for one. Decided from the reasons the check recorded, not from the
+    /// finding's words: `completeness` and `interference` only when the only
+    /// reason is lines the hub cannot open and something was placed and
+    /// checked; `mass` only when the only reason is lines with no known mass;
+    /// an interface or a fastener never. A check recorded with no reasons
+    /// (before they were kept) never.
+    fn assembly_uncertain_acceptable(check: &CheckResult) -> bool {
         if check.outcome != Outcome::Uncertain {
             return false;
         }
+        let Some(because) = &check.because else {
+            return false;
+        };
         match check.check.as_str() {
-            "mass" => true,
-            "completeness" | "interference" => content.lines.iter().all(|line| {
-                !matches!(line.item, Item::PartRevision(_)) || !line.placements.is_empty()
-            }),
+            "mass" => because.only_unknown_masses(),
+            "completeness" | "interference" => because.only_lines_the_hub_cannot_open(),
             _ => false,
         }
     }
@@ -733,10 +725,12 @@ impl ProductState {
         else {
             return false;
         };
-        self.assembly_is_current(revision, &content.product)
-            && record.content.checks.iter().any(|check| {
-                check.check == name && Self::assembly_uncertain_acceptable(check, content)
-            })
+        self.assembly.is_current(revision, &content.product)
+            && record
+                .content
+                .checks
+                .iter()
+                .any(|check| check.check == name && Self::assembly_uncertain_acceptable(check))
     }
 
     fn gate_prototype(
@@ -752,7 +746,7 @@ impl ProductState {
                 "assembly:not_checked",
                 "No assembly check is recorded for this exact revision. Run assembly.check on it.",
             ),
-            Some(record) if !self.assembly_is_current(revision, &content.product) => {
+            Some(record) if !self.assembly.is_current(revision, &content.product) => {
                 out.assembly_check = Some(record.content.facts.clone());
                 out.missing(
                     "assembly:out_of_date",
@@ -765,13 +759,19 @@ impl ProductState {
                 for check in &record.content.checks {
                     if check.outcome != Outcome::Passed {
                         all = false;
-                        let acceptable = Self::assembly_uncertain_acceptable(check, content);
+                        let acceptable = Self::assembly_uncertain_acceptable(check);
                         out.missing.push(Condition {
                             key: format!("assembly:{}:{}", check.check, outcome_word(check.outcome)),
                             text: if acceptable {
                                 format!(
-                                    "Assembly check {} is uncertain: {} The hub cannot check this line, or knows no mass for it; a named person may accept it with gate.accept.",
-                                    check.check, check.finding
+                                    "Assembly check {} is uncertain: {} {}; a named person may accept it with gate.accept.",
+                                    check.check,
+                                    check.finding,
+                                    if check.check == "mass" {
+                                        "The hub knows no mass for a line"
+                                    } else {
+                                        "The hub cannot open a line"
+                                    }
                                 )
                             } else {
                                 format!(
@@ -1761,11 +1761,16 @@ impl ProductState {
                             .map(|item| format!("item {} is {} the new revision", item.reference(), if new_items.contains(item) { "added in" } else { "not on" }))
                             .collect(),
                         Some(Check::NoInterference | Check::InterfacesMatch | Check::MassAtMost { .. }) => {
-                            touching(&["item", "quantity", "placement"])
+                            let mut causes = touching(&["item", "quantity", "placement"]);
+                            causes.extend(self.assembly_changes(from, &old.product, &result.content.bound)?);
+                            causes
                         }
                         Some(Check::DeflectionAtMost { feature, .. } | Check::FirstFrequencyAtLeast { feature, .. }) => {
                             let parts = self.verification.structural_parts(from, feature);
-                            match self.verification.latest_structural(from, feature) {
+                            let latest = self.verification.latest_structural(from, feature);
+                            let newer = (latest.map(|record| &record.content.report) != result.content.bound.structural_report.as_ref())
+                                .then(|| format!("a newer structural record for feature \"{feature}\" on the old revision is recorded than the one the result read"));
+                            let mut causes: Vec<String> = match latest {
                                 Some(_) if parts.len() > 1 => vec![format!(
                                     "structural records for feature \"{feature}\" on the old revision name more than one part revision ({}), so the hub cannot tell which part the result rests on",
                                     parts.iter().map(|part| part.as_str()).collect::<Vec<_>>().join(", ")
@@ -1775,7 +1780,9 @@ impl ProductState {
                                     structural.content.part_revision
                                 )],
                                 _ => Vec::new(),
-                            }
+                            };
+                            causes.extend(newer);
+                            causes
                         }
                         None => Vec::new(),
                     };
@@ -1930,6 +1937,32 @@ impl ProductState {
             result.findings.push("Some results were measured, witnessed or read from an outside report. Requirements are not tied to items, so the hub cannot say which changed lines they depend on.".to_owned());
         }
         Ok(result)
+    }
+
+    /// Why the assembly check an assembly-family result read no longer
+    /// stands for `revision`: a newer check is recorded, or the product's
+    /// interfaces changed since the latest check.
+    fn assembly_changes(
+        &self,
+        revision: &Digest,
+        product: &ProductId,
+        bound: &crate::verification::Bound,
+    ) -> Result<Vec<String>> {
+        let mut causes = Vec::new();
+        if !self.read_latest_assembly_check(revision, bound)? {
+            causes.push(
+                "a newer assembly check of the old revision is recorded than the one the result read"
+                    .to_owned(),
+            );
+        }
+        if self.assembly.latest(revision).is_some() && !self.assembly.is_current(revision, product)
+        {
+            causes.push(
+                "the product's interfaces changed after the latest assembly check of the old revision"
+                    .to_owned(),
+            );
+        }
+        Ok(causes)
     }
 
     /// The offers, quotes and policy a hub check used that are no longer current.

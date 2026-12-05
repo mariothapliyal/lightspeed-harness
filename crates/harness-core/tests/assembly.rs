@@ -944,7 +944,8 @@ fn a_check_is_out_of_date_once_the_interfaces_change() {
         .assembly
         .is_current(&Digest::of(b"never"), &product));
 
-    // A record that names other interfaces, or no checks, fails replay.
+    // A record with no interface digest, as builds before it was kept wrote
+    // it, replays, and is out of date while the product has interfaces.
     let state = hub.state(&mario().tenant).unwrap();
     let mut content = state
         .products
@@ -954,14 +955,19 @@ fn a_check_is_out_of_date_once_the_interfaces_change() {
         .content
         .clone();
     content.interfaces = None;
-    let error = forge(
+    let replayed = forge(
         dir.path(),
         "mario",
         AssemblyEvent::Checked {
             content: content.clone(),
         },
     )
-    .unwrap_err();
+    .unwrap();
+    assert!(!replayed.products.assembly.is_current(&sound, &product));
+
+    // A record that names other interfaces fails replay.
+    content.interfaces = Some(Digest::of(b"other interfaces"));
+    let error = forge(dir.path(), "mario", AssemblyEvent::Checked { content }).unwrap_err();
     assert!(
         error
             .to_string()
@@ -1193,9 +1199,90 @@ fn a_re_import_keeps_designators_and_names_the_lines_it_did_not_carry_over() {
     assert_eq!(by_name["Washer"], "A003");
     assert_eq!(again.metadata["not_carried_over"], json!(["F1"]));
     assert!(
-        again.findings.iter().any(|finding| finding.contains("F1")),
+        again
+            .findings
+            .iter()
+            .any(|finding| finding.contains("F1") && finding.contains("product.revise")),
         "{again:#?}"
     );
+}
+
+/// The designator each named part of an import was given.
+fn designators(imported: &ToolResult) -> BTreeMap<String, String> {
+    imported.metadata["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|line| {
+            (
+                line["name"].as_str().unwrap().to_owned(),
+                line["designator"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_new_part_never_takes_a_designator_an_interface_names_or_an_earlier_revision_used() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path(), Some(StandIn { broken: false }));
+    create_stack(&hub);
+    let boxed = |name: &str, size: f64, z: f64| json!({ "name": name, "shape": { "size": [size, 10.0, 1.0], "holes": [] }, "at": [[0, 0, z]] });
+    let (p, q, r, s) = (
+        boxed("P", 10.0, 0.0),
+        boxed("Q", 11.0, 2.0),
+        boxed("R", 12.0, 4.0),
+        boxed("S", 13.0, 6.0),
+    );
+    let first = designators(&ok(import_stack(&hub, json!([p, q, r]))));
+    assert_eq!(first["Q"], "A002");
+    ok(assembly(
+        &hub,
+        AssemblyCommand::DefineInterface {
+            content: serde_json::from_value(
+                json!({ "product": "stack", "name": "p-to-q", "a": "A001", "b": "A002", "holes": 1 }),
+            )
+            .unwrap(),
+        },
+    ));
+    // Q leaves the file, then a new part S is listed before Q returns.
+    let second = ok(import_stack(&hub, json!([p, r])));
+    assert_eq!(second.metadata["not_carried_over"], json!(["A002"]));
+    let third = designators(&ok(import_stack(&hub, json!([s, p, r, q]))));
+    assert_eq!(third["P"], "A001");
+    assert_eq!(third["R"], "A003");
+    assert_ne!(third["S"], "A002", "{third:?}");
+    assert_ne!(third["Q"], "A002", "{third:?}");
+}
+
+#[test]
+fn a_kept_designator_is_matched_on_the_exact_part_revision_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path(), Some(StandIn { broken: false }));
+    let f = fixture(&hub);
+    create_stack(&hub);
+    // Two lines hold two revisions of one part; the file holds only the second.
+    let shifted = part(&hub, "base", base(2.0), Some(f.base.clone()));
+    ok(product(
+        &hub,
+        ProductCommand::Revise {
+            change: None,
+            product: ProductId::parse("stack").unwrap(),
+            parent: None,
+            lines: serde_json::from_value(json!([
+                { "designator": "A1", "item": { "part_revision": f.base }, "quantity": { "value": 1, "unit": "each" }, "route": "make", "placements": [{ "at": [0, 0, 0] }] },
+                { "designator": "A5", "item": { "part_revision": shifted }, "quantity": { "value": 1, "unit": "each" }, "route": "make", "placements": [{ "at": [0, 0, 20] }] }
+            ]))
+            .unwrap(),
+        },
+    ));
+    let shape: Value = serde_json::from_slice(&base(2.0)).unwrap();
+    let imported = ok(import_stack(
+        &hub,
+        json!([{ "name": "Base", "shape": shape, "at": [[0, 0, 20]] }]),
+    ));
+    assert_eq!(designators(&imported)["Base"], "A5", "{imported:#?}");
+    assert_eq!(imported.metadata["not_carried_over"], json!(["A1"]));
 }
 
 #[test]
@@ -1384,4 +1471,34 @@ fn an_invalid_solid_fails_interference_and_a_part_with_no_material_has_no_mass()
         "{finding}"
     );
     assert_eq!(checked.metadata["mass_g"], Value::Null);
+}
+
+#[test]
+fn unit_symbols_in_capitals_are_read_and_a_unit_not_understood_is_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path(), Some(StandIn { broken: false }));
+    let f = fixture(&hub);
+    for (id, length, mass) in [("m5x16-caps", "MM", "G"), ("m5x16-odd", "Mm", "Mg")] {
+        ok(product(
+            &hub,
+            ProductCommand::Sourcing(SourcingCommand::AddCatalogueItem {
+                item: CatalogueId::parse(id).unwrap(),
+                content: serde_json::from_value(json!({
+                    "name": id, "class": "screw",
+                    "attributes": { "thread": { "text": "M5" }, "length": { "value": 16, "unit": length }, "mass": { "value": 2.5, "unit": mass } }
+                }))
+                .unwrap(),
+            }),
+        ));
+    }
+    let (_, caps) = check(&hub, &f.base, &f.cover, json!([0, 0, 11]), "m5x16-caps");
+    assert!(passed(&caps, "fastener:cover-to-base"), "{caps:#?}");
+    assert!(passed(&caps, "mass"), "{caps:#?}");
+    let (_, odd) = check(&hub, &f.base, &f.cover, json!([0, 0, 11]), "m5x16-odd");
+    let (state_of, finding) = outcome(&odd, "fastener:cover-to-base");
+    assert_eq!(state_of, "uncertain");
+    assert!(finding.contains("\"Mm\""), "{finding}");
+    let (state_of, finding) = outcome(&odd, "mass");
+    assert_eq!(state_of, "uncertain");
+    assert!(finding.contains("\"Mg\""), "{finding}");
 }

@@ -249,12 +249,19 @@ impl Hub {
                     bytes: &bytes,
                     declared_unit: None,
                 }) {
-                    // Bytes the geometry worker cannot read as STEP are not stored.
+                    // Bytes that are not STEP at all are not stored; STEP the
+                    // worker cannot read or measure is stored, unmeasured.
                     Err(error) => {
-                        return Err(Error::invalid(
-                            "design submission",
-                            format!("output {name} cannot be read as STEP ({error}); only STEP outputs are recorded"),
-                        ));
+                        if let Err(not_step) = worker.parse_step(&bytes) {
+                            return Err(Error::invalid(
+                                "design submission",
+                                format!("output {name} is not STEP ({not_step}); only STEP outputs are recorded"),
+                            ));
+                        }
+                        if prediction.is_some() {
+                            findings.push(format!("Output {name}: not measured ({error})."));
+                        }
+                        None
                     }
                     Ok(report) if !report.valid => {
                         return Err(Error::invalid(

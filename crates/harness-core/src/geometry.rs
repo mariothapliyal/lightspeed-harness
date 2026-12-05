@@ -24,6 +24,20 @@ pub trait GeometryWorker: Send + Sync {
     /// Checks validity, measures, and finds features. An unreadable file is an
     /// error; a readable but invalid one is a report with `valid` false.
     fn inspect(&self, input: &GeometryInput<'_>) -> Result<GeometryReport>;
+    /// Whether `bytes` are STEP at all: an ISO-10303-21 file whose text this
+    /// worker can parse, whether or not it can measure what the file
+    /// describes. The default checks only the header.
+    fn parse_step(&self, bytes: &[u8]) -> Result<()> {
+        let text = String::from_utf8_lossy(bytes.get(..64).unwrap_or(bytes));
+        if text.trim_start().starts_with("ISO-10303-21;") {
+            Ok(())
+        } else {
+            Err(crate::error::Error::invalid(
+                "STEP file",
+                "it does not start with ISO-10303-21;",
+            ))
+        }
+    }
     /// Draws the model as SVG, for display only.
     fn render(&self, input: &GeometryInput<'_>) -> Result<Vec<u8>>;
 }

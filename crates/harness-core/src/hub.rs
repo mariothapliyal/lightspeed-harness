@@ -521,10 +521,31 @@ impl Hub {
     /// Runs one command. Never panics; a failure comes back as a refusal
     /// that says what went wrong and what to do about it.
     pub fn execute(&self, context: &Context, command: Command) -> ToolResult {
-        match self.run(context, command) {
+        match self.run(context, command, false) {
             Ok(result) => result,
             Err(error) => refusal(&error),
         }
+    }
+
+    /// Runs one command that came through the gateway. A named person
+    /// decides through `lsh` on the hub, never through the gateway, so a
+    /// staff actor who is a declared approver is refused, judged under the
+    /// tenant lock against the state the command is planned on.
+    pub fn execute_via_gateway(&self, context: &Context, command: Command) -> ToolResult {
+        match self.run(context, command, true) {
+            Ok(result) => result,
+            Err(error) => refusal(&error),
+        }
+    }
+
+    /// The refusal of a gateway call whose actor is a declared approver.
+    pub fn gateway_approver_refusal(tenant: &TenantId, actor: &ActorId) -> ToolResult {
+        ToolResult::refusal(
+            format!(
+                "Refused: {actor} is a declared approver of tenant {tenant}, and named-person identities do not act through the gateway."
+            ),
+            "Use a staff identity that is not named in the sourcing policy, or run the command with lsh on the hub as the named person.",
+        )
     }
 
     /// The tenant's current state.
@@ -606,10 +627,10 @@ impl Hub {
             .ok_or_else(|| Error::not_found("tenant", tenant))
     }
 
-    fn run(&self, context: &Context, command: Command) -> Result<ToolResult> {
+    fn run(&self, context: &Context, command: Command, via_gateway: bool) -> Result<ToolResult> {
         if let Some(shop) = &self.shop {
             if command.records_shop_bindings() && shop != &context.tenant {
-                return self.run_shop_bound(context, shop, command);
+                return self.run_shop_bound(context, shop, command, via_gateway);
             }
         }
         let shop = self.shop.as_ref().filter(|_| command.reads_shop());
@@ -624,11 +645,13 @@ impl Hub {
         let mut cached = Self::lock(&slot)?;
         let state = self.loaded(&mut cached, &context.tenant)?;
         let shop = shop.map(|shop| (shop, shop_snapshot.as_ref().unwrap_or(state)));
-        let plan = self.plan(context, state, shop, command)?;
+        // One clock read: planning decides at the time the commit records.
+        let at_ms = self.clock.now_ms();
+        let plan = self.plan(context, state, shop, command, at_ms, via_gateway)?;
         if plan.kinds.is_empty() {
             return Ok(plan.result);
         }
-        self.commit_plan(&mut cached, context, &writer, self.clock.now_ms(), plan)
+        self.commit_plan(&mut cached, context, &writer, at_ms, plan)
     }
 
     fn run_shop_bound(
@@ -636,6 +659,7 @@ impl Hub {
         context: &Context,
         shop: &TenantId,
         command: Command,
+        via_gateway: bool,
     ) -> Result<ToolResult> {
         let customer_slot = self.slot(&context.tenant)?;
         let shop_slot = self.slot(shop)?;
@@ -644,6 +668,8 @@ impl Hub {
                 let mut cached = Self::lock(&shop_slot)?;
                 self.loaded(&mut cached, shop)?.clone()
             };
+            // One clock read: planning decides at the time the commit records.
+            let at_ms = self.clock.now_ms();
             let (base_seq, plan) = {
                 let mut cached = Self::lock(&customer_slot)?;
                 let state = self.loaded(&mut cached, &context.tenant)?;
@@ -652,13 +678,14 @@ impl Hub {
                     state,
                     Some((shop, &shop_snapshot)),
                     command.clone(),
+                    at_ms,
+                    via_gateway,
                 )?;
                 (state.seq, plan)
             };
             if !plan.result.ok {
                 return Ok(plan.result);
             }
-            let at_ms = self.clock.now_ms();
 
             // Take both locks in tenant order; another hub can use these tenants
             // in the opposite roles. Keep the shop locked through the append.
@@ -712,15 +739,16 @@ impl Hub {
     }
 
     /// What a product command may know besides the tenant's records: the
-    /// clock, the actor, and when asked, the quotes that are valid now.
+    /// time the command is recorded at, the actor, and when asked, the quotes
+    /// that are valid then.
     pub(crate) fn product_env<'a>(
         &self,
         context: &'a Context,
         state: &'a TenantState,
         shop: Option<(&TenantId, &TenantState)>,
         reads_quotes: bool,
+        now_ms: u64,
     ) -> Result<Env<'a>> {
-        let now_ms = self.clock.now_ms();
         let mut valid_quotes = Vec::new();
         if reads_quotes {
             for (digest, quote) in &state.quotes {
@@ -824,7 +852,24 @@ impl Hub {
         state: &TenantState,
         shop: Option<(&TenantId, &TenantState)>,
         command: Command,
+        now_ms: u64,
+        via_gateway: bool,
     ) -> Result<Plan> {
+        // Judged on the state planned on: the commit refuses if it changed.
+        if via_gateway
+            && context.role == Role::Staff
+            && state
+                .products
+                .sourcing
+                .policy
+                .as_ref()
+                .is_some_and(|policy| policy.approvers.contains(&context.actor))
+        {
+            return Ok(Plan::new(Self::gateway_approver_refusal(
+                &context.tenant,
+                &context.actor,
+            )));
+        }
         if let Some(link) = &context.run {
             if let Command::Ledger(LedgerCommand::DecideApproval { run, .. }) = &command {
                 state.ledger.check_approval_link(run, link)?;
@@ -1085,25 +1130,13 @@ impl Hub {
                         return Ok(Plan::new(result).product_events(records));
                     }
                     ProductCommand::Assembly(assembly) => {
-                        return self.plan_assembly(context, state, shop, assembly);
+                        return self.plan_assembly(context, state, shop, assembly, now_ms);
                     }
                     ProductCommand::Verify(VerificationCommand::RecordStructural {
                         product_revision,
                         report,
                     }) => {
                         // The hub reads the stored report itself; the caller states nothing.
-                        // Too large a report is refused before it is read.
-                        if state.artifacts.get(&report).is_some_and(|info| {
-                            info.size > crate::autonomy::MAX_REPORT_BYTES as u64
-                        }) {
-                            return Err(Error::invalid(
-                                "suite report",
-                                format!(
-                                    "it is larger than {} bytes",
-                                    crate::autonomy::MAX_REPORT_BYTES
-                                ),
-                            ));
-                        }
                         let bytes = self.stored_report(context, state, &report)?;
                         let (records, result) =
                             state
@@ -1113,7 +1146,7 @@ impl Hub {
                     }
                     other => other,
                 };
-                let env = self.product_env(context, state, shop, command.reads_quotes())?;
+                let env = self.product_env(context, state, shop, command.reads_quotes(), now_ms)?;
                 let command = match command {
                     ProductCommand::Study(study) => {
                         let (records, result, packet) =

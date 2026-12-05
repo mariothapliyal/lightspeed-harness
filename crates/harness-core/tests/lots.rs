@@ -607,8 +607,8 @@ fn a_substitution_is_refused_once_items_arrived_and_a_mistaken_one_is_withdrawn(
         order_reference: None,
     };
     ok(set(Status::Ordered, Some(offer.clone())));
-    refused(&set(Status::ToGet, Some(offer)), "names no source");
-    ok(set(Status::ToGet, None));
+    // Moving back clears the source, even one named with the move.
+    ok(set(Status::ToGet, Some(offer)));
     let b2 = ok(build(
         &hub,
         "agent-1",
@@ -746,10 +746,51 @@ fn a_drafted_procedure_never_has_more_steps_than_the_run_ledger_takes() {
         &build(
             &hub,
             "agent-1",
-            BuildCommand::DraftProcedure { revision: wide },
+            BuildCommand::DraftProcedure {
+                revision: wide.clone(),
+            },
         ),
         "build.plan_assembly",
     );
+
+    // An agent proposes an order that groups the lines; a named person reads
+    // the plan and its digest from the hub before confirming it.
+    let items: Vec<Value> = (1..=63)
+        .map(|n| json!({ "catalogue": format!("part-{n:03}") }))
+        .collect();
+    let proposed = ok(units(
+        &hub,
+        "agent-1",
+        UnitCommand::PlanAssembly {
+            revision: wide.clone(),
+            steps: serde_json::from_value(json!([
+                { "title": "Fit the first half", "tool": "by hand", "items": items[..32] },
+                { "title": "Fit the rest", "tool": "by hand", "items": items[32..] }
+            ]))
+            .unwrap(),
+        },
+    ));
+    let read = ok(build(
+        &hub,
+        "mario",
+        BuildCommand::DraftProcedure {
+            revision: wide.clone(),
+        },
+    ));
+    let plan = &read.metadata["proposed_plan"];
+    assert_eq!(plan["plan"], proposed.metadata["plan"], "{read:#?}");
+    assert_eq!(plan["steps"].as_array().unwrap().len(), 2);
+    assert_eq!(plan["proposed"]["by"], "agent-1");
+    assert!(read.metadata.get("procedure").is_none());
+    let digest = Digest::parse(plan["plan"].as_str().unwrap()).unwrap();
+    ok(units(
+        &hub,
+        "mario",
+        UnitCommand::ConfirmAssembly {
+            revision: wide,
+            plan: digest,
+        },
+    ));
 }
 
 #[test]

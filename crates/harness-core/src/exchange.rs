@@ -669,6 +669,7 @@ impl ProductState {
                 refuse(format!("the item is already line {}", line.designator));
                 if let Item::Catalogue(id) = &item {
                     adding.remove(id);
+                    classed_part.remove(id);
                 }
                 continue;
             }
@@ -679,6 +680,7 @@ impl ProductState {
                         refuse(format!("designator {designator} is already used"));
                         if let Item::Catalogue(id) = &item {
                             adding.remove(id);
+                            classed_part.remove(id);
                         }
                         continue;
                     }
@@ -686,6 +688,7 @@ impl ProductState {
                         refuse(error.to_string());
                         if let Item::Catalogue(id) = &item {
                             adding.remove(id);
+                            classed_part.remove(id);
                         }
                         continue;
                     }
@@ -707,6 +710,7 @@ impl ProductState {
                         refuse(format!("route {stated:?} is not make, buy or buy_custom"));
                         if let Item::Catalogue(id) = &item {
                             adding.remove(id);
+                            classed_part.remove(id);
                         }
                         continue;
                     }
@@ -746,6 +750,7 @@ impl ProductState {
                 refuse(error.to_string());
                 if let Item::Catalogue(id) = &line.item {
                     adding.remove(id);
+                    classed_part.remove(id);
                 }
                 continue;
             }

@@ -924,3 +924,44 @@ fn a_policy_with_too_many_approvers_or_rates_is_refused_when_planned_and_on_repl
         assert!(error.to_string().contains(needle), "{error}");
     }
 }
+
+#[test]
+fn the_hub_refuses_a_declared_approver_on_a_gateway_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let declare = |who: &str| {
+        Command::Product(ProductCommand::Sourcing(SourcingCommand::DeclarePolicy {
+            content: serde_json::from_value(
+                json!({ "offer_validity_days": 30, "gst_basis_points": 1500, "approvers": [who] }),
+            )
+            .unwrap(),
+        }))
+    };
+    // The policy is declared first; a call through the gateway then runs as
+    // that approver. The hub, under the tenant lock, refuses it.
+    ok(hub.execute(&actor("mario"), declare("mario")));
+    let before = seq(&hub);
+    let refused = hub.execute_via_gateway(&actor("mario"), declare("anna"));
+    assert!(!refused.ok, "{refused:#?}");
+    assert_eq!(
+        refused.summary,
+        "Refused: mario is a declared approver of tenant lightspeed, and named-person identities do not act through the gateway."
+    );
+    assert!(refused.recovery_hint.is_some());
+    assert_eq!(seq(&hub), before);
+    // A staff identity that is not an approver may use the gateway, and the
+    // approver still decides on the hub directly.
+    ok(hub.execute_via_gateway(
+        &actor("agent-1"),
+        Command::Product(ProductCommand::Sourcing(
+            SourcingCommand::AddCatalogueItem {
+                item: harness_core::CatalogueId::parse("screw").unwrap(),
+                content: serde_json::from_value(
+                    json!({ "name": "Screw", "class": "screw", "attributes": {} }),
+                )
+                .unwrap(),
+            },
+        )),
+    ));
+    ok(hub.execute(&actor("mario"), declare("anna")));
+}

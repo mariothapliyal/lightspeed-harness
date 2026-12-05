@@ -811,3 +811,25 @@ fn a_bom_toml_export_writes_no_price_it_cannot_read_as_hundredths() {
     assert!(!toml.contains("JPY"), "{toml}");
     assert_eq!(toml.matches("price = ").count(), 1, "{toml}");
 }
+
+#[test]
+fn a_refused_row_does_not_mark_its_item_as_given_the_class_part() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let me = ctx("lightspeed", "mario");
+    create(&hub, &me, "frame");
+    // The first bolt row has no class and is refused; the second states one.
+    let result = ok(import(
+        &hub,
+        &me,
+        "frame",
+        Format::Csv,
+        "Name,Qty,Route,Class\nBolt,2,sideways,\nBolt,4,,screw\n",
+    ));
+    assert_eq!(result.metadata["catalogue_items_added"], json!(["bolt"]));
+    assert_eq!(
+        result.metadata["catalogue_items_given_class_part"],
+        json!([]),
+        "{result:#?}"
+    );
+}

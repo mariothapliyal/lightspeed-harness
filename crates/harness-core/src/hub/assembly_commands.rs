@@ -7,9 +7,10 @@ use serde_json::json;
 
 use super::{Context, Hub, Plan, STEP_MEDIA_TYPE};
 use crate::assembly::{
-    fastener_problem, hole_pairs, length_mm, mass_mg, thread_mm, AssemblyCheckContent,
-    AssemblyCommand, AssemblyEvent, AssemblyFacts, AssemblyWorker, CheckResult, Fastener, Hole,
-    InterfaceContent, PlacedPart, Placement, AXIS_TOLERANCE, OVERLAP_TOLERANCE_MM3,
+    fastener_problem, hole_pairs, length_mm, mass_mg, thread_mm, unknown_unit,
+    AssemblyCheckContent, AssemblyCommand, AssemblyEvent, AssemblyFacts, AssemblyWorker,
+    CheckResult, Fastener, Hole, InterfaceContent, PlacedPart, Placement, Uncertain,
+    AXIS_TOLERANCE, OVERLAP_TOLERANCE_MM3,
 };
 use crate::canonical;
 use crate::error::{Error, Result};
@@ -30,6 +31,15 @@ fn result(check: impl Into<String>, outcome: Outcome, finding: impl Into<String>
         check: check.into(),
         outcome,
         finding: finding.into(),
+        because: None,
+    }
+}
+
+/// An uncertain check with the reasons it records.
+fn uncertain(check: &str, finding: String, because: Uncertain) -> CheckResult {
+    CheckResult {
+        because: Some(because),
+        ..result(check, Outcome::Uncertain, finding)
     }
 }
 
@@ -64,6 +74,7 @@ impl Hub {
         state: &TenantState,
         shop: Option<(&TenantId, &TenantState)>,
         command: AssemblyCommand,
+        now_ms: u64,
     ) -> Result<Plan> {
         let event = |record| EventKind::Product {
             record: ProductEvent::Assembly { record },
@@ -141,7 +152,10 @@ impl Hub {
                 product,
                 step,
                 change,
-            } => self.plan_assembly_import(context, state, shop, product, step.0, change),
+            } => {
+                let env = self.product_env(context, state, shop, true, now_ms)?;
+                self.plan_assembly_import(state, &env, product, step.0, change)
+            }
         }
     }
 
@@ -161,6 +175,8 @@ impl Hub {
         let mut files: Vec<Vec<u8>> = Vec::new();
         let mut part_of_line: BTreeMap<usize, usize> = BTreeMap::new();
         let (mut unplaced, mut not_exact, mut cannot) = (Vec::new(), Vec::new(), Vec::new());
+        // The same lines by designator, for the record.
+        let mut because = Uncertain::default();
         for (index, line) in lines.iter().enumerate() {
             match &line.item {
                 Item::PartRevision(part_revision) => {
@@ -188,25 +204,30 @@ impl Hub {
                         });
                     let Some(geometry) = geometry else {
                         not_exact.push(line.designator.to_string());
+                        because.not_exact.push(line.designator.clone());
                         continue;
                     };
                     part_of_line.insert(index, files.len());
                     files.push(self.artifacts.get(&context.tenant, geometry)?);
                     if line.placements.is_empty() {
                         unplaced.push(line.designator.to_string());
+                        because.not_placed.push(line.designator.clone());
                     }
                 }
                 Item::ProductRevision(_) => {
                     cannot.push(format!("{} (a sub-assembly, not opened)", line.designator));
+                    because.cannot_open.push(line.designator.clone());
                 }
                 Item::Catalogue(_) => {
                     cannot.push(format!(
                         "{} (a catalogue item, with no geometry)",
                         line.designator
                     ));
+                    because.cannot_open.push(line.designator.clone());
                 }
                 Item::External(_) => {
                     cannot.push(format!("{} (an external file, not read)", line.designator));
+                    because.cannot_open.push(line.designator.clone());
                 }
             }
         }
@@ -273,6 +294,7 @@ impl Hub {
         }
         if facts.instances.is_empty() {
             unchecked.push("nothing was placed, so nothing was checked".to_owned());
+            because.nothing_placed = true;
         }
         let mut checks = Vec::new();
 
@@ -288,10 +310,10 @@ impl Hub {
                 ),
             )
         } else {
-            result(
+            uncertain(
                 "completeness",
-                Outcome::Uncertain,
                 format!("Not checked: {}.", unchecked.join("; ")),
+                because.clone(),
             )
         });
 
@@ -336,13 +358,13 @@ impl Hub {
                 format!("{}.", super::bounded_list(&clashes, "; ", "pair(s)")),
             )
         } else if !unchecked.is_empty() {
-            result(
+            uncertain(
                 "interference",
-                Outcome::Uncertain,
                 format!(
                     "No clash among the placed items, but not checked: {}.",
                     unchecked.join("; ")
                 ),
+                because,
             )
         } else {
             result(
@@ -431,6 +453,7 @@ impl Hub {
         // `None` once the total no longer fits; a saturated part mass fails the same way.
         let mut total_mg: Option<u128> = Some(0);
         let mut unknown = Vec::new();
+        let mut no_mass = Vec::new();
         for (index, line) in lines.iter().enumerate() {
             let count = line.quantity.count();
             let each_mg: Option<u128> = match &line.item {
@@ -455,25 +478,51 @@ impl Hub {
                             .and_then(|mg| total.checked_add(mg))
                     });
                 }
-                _ => unknown.push(line.designator.to_string()),
+                _ => {
+                    // A mass in a unit not understood says which unit.
+                    let unit = match &line.item {
+                        Item::Catalogue(id) => state
+                            .products
+                            .sourcing
+                            .catalogue
+                            .get(id)
+                            .and_then(|record| unknown_unit(&record.content.attributes, "mass")),
+                        _ => None,
+                    };
+                    unknown.push(match unit {
+                        Some(unit) => format!(
+                            "{} (its mass unit \"{unit}\" is not understood; use mg, g or kg)",
+                            line.designator
+                        ),
+                        None => line.designator.to_string(),
+                    });
+                    no_mass.push(line.designator.clone());
+                }
             }
         }
         let total = total_mg.and_then(|mg| u64::try_from(mg).ok());
         let mass = if unknown.is_empty() { total } else { None };
         checks.push(match mass {
             Some(mg) => result("mass", Outcome::Passed, format!("The assembly weighs {:.3} g.", mg as f64 / 1000.0)),
-            None if !unknown.is_empty() => result(
+            None if !unknown.is_empty() => uncertain(
                 "mass",
-                Outcome::Uncertain,
                 format!(
                     "No mass is known for this line: {}. A part needs a material with a declared density in the shop price book, a catalogue item needs a mass attribute, and each needs a whole count.",
                     super::bounded_list(&unknown, ", ", "line(s)")
                 ),
+                Uncertain {
+                    no_mass,
+                    mass_too_large: total.is_none(),
+                    ..Uncertain::default()
+                },
             ),
-            None => result(
+            None => uncertain(
                 "mass",
-                Outcome::Uncertain,
-                "The total mass is too large to hold in milligrams, so it is not reported; check the part volumes the worker measured.",
+                "The total mass is too large to hold in milligrams, so it is not reported; check the part volumes the worker measured.".to_owned(),
+                Uncertain {
+                    mass_too_large: true,
+                    ..Uncertain::default()
+                },
             ),
         });
 
@@ -593,10 +642,13 @@ impl Hub {
         };
         let (Some(thread), Some(length)) = (thread_mm(attributes), length_mm(attributes, "length"))
         else {
+            let unit = unknown_unit(attributes, "length").map_or(String::new(), |unit| {
+                format!(" Its length unit \"{unit}\" is not understood; use mm, cm or m.")
+            });
             return result(
                 name,
                 Outcome::Uncertain,
-                format!("The screw on line {} needs a thread attribute such as M5 and a length attribute in mm.", fastener.screw),
+                format!("The screw on line {} needs a thread attribute such as M5 and a length attribute in mm.{unit}", fastener.screw),
             );
         };
         let count = line.quantity.count().unwrap_or(0);
@@ -638,9 +690,8 @@ impl Hub {
 
     fn plan_assembly_import(
         &self,
-        context: &Context,
         state: &TenantState,
-        shop: Option<(&TenantId, &TenantState)>,
+        env: &crate::sourcing::Env<'_>,
         product: ProductId,
         step: Vec<u8>,
         change: Option<ChangeRequest>,
@@ -664,25 +715,27 @@ impl Hub {
         let source = plan.add_artifact(state, step, STEP_MEDIA_TYPE, "assembly.step");
         let mut taken: BTreeSet<PartId> = state.parts.keys().cloned().collect();
         // Interfaces name lines by designator, so a part the parent revision
-        // already holds keeps its designator; new parts take numbers no line
-        // of the parent uses.
+        // already holds keeps its designator, matched on the exact part
+        // revision first, then on the part; new parts take numbers that no
+        // revision of the product used and no interface of it names.
         let parent_lines: &[Line] = record
             .revisions
             .last()
             .and_then(|parent| state.products.revisions.get(parent))
             .map_or(&[], |content| content.lines.as_slice());
-        let mut held: BTreeMap<PartId, Designator> = BTreeMap::new();
-        for line in parent_lines.iter().rev() {
-            if let Item::PartRevision(revision) = &line.item {
-                if let Some(content) = state.revisions.get(revision) {
-                    held.insert(content.part.clone(), line.designator.clone());
-                }
+        let mut used: BTreeSet<Designator> = record
+            .revisions
+            .iter()
+            .filter_map(|revision| state.products.revisions.get(revision))
+            .flat_map(|content| content.lines.iter().map(|line| line.designator.clone()))
+            .collect();
+        for interface in state.products.assembly.interfaces_of(&product) {
+            used.insert(interface.a.clone());
+            used.insert(interface.b.clone());
+            if let Some(fastener) = &interface.fastener {
+                used.insert(fastener.screw.clone());
             }
         }
-        let mut used: BTreeSet<Designator> = parent_lines
-            .iter()
-            .map(|line| line.designator.clone())
-            .collect();
         let mut kept: BTreeSet<Designator> = BTreeSet::new();
         let mut next_number = 0_usize;
         // The first recorded revision of each geometry, as a scan in digest order would find it.
@@ -692,8 +745,8 @@ impl Hub {
                 by_geometry.entry(geometry).or_insert((revision, content));
             }
         }
-        let mut lines = Vec::new();
-        let mut summary = Vec::new();
+        // Each part's line without its designator, given after every part is known.
+        let mut pending = Vec::new();
         for part in tree {
             if part.placements.is_empty() {
                 return Err(Error::invalid(
@@ -751,11 +804,46 @@ impl Hub {
                 .collect::<Result<Vec<_>>>()?;
             let count = Decimal::from_whole(placements.len() as u64)
                 .ok_or_else(|| Error::invalid("STEP assembly", "a part has too many instances"))?;
-            let designator = match held.remove(&part_id) {
-                Some(designator) => {
-                    kept.insert(designator.clone());
-                    designator
+            pending.push((part.name, part_id, revision, reused, count, placements));
+        }
+        // A parent line not yet kept that holds `wanted`.
+        let held = |kept: &BTreeSet<Designator>, wanted: &dyn Fn(&Digest) -> bool| {
+            parent_lines
+                .iter()
+                .filter(|line| !kept.contains(&line.designator))
+                .find(|line| matches!(&line.item, Item::PartRevision(held) if wanted(held)))
+                .map(|line| line.designator.clone())
+        };
+        let mut designators: Vec<Option<Designator>> = vec![None; pending.len()];
+        // The exact part revision first, then any revision of the part.
+        for exact in [true, false] {
+            for (slot, (_, part_id, revision, ..)) in designators.iter_mut().zip(&pending) {
+                if slot.is_some() {
+                    continue;
                 }
+                let found = held(&kept, &|held: &Digest| {
+                    if exact {
+                        held == revision
+                    } else {
+                        state
+                            .revisions
+                            .get(held)
+                            .is_some_and(|content| &content.part == part_id)
+                    }
+                });
+                if let Some(designator) = found {
+                    kept.insert(designator.clone());
+                    *slot = Some(designator);
+                }
+            }
+        }
+        let mut lines = Vec::new();
+        let mut summary = Vec::new();
+        for (slot, (name, part_id, revision, reused, count, placements)) in
+            designators.into_iter().zip(pending)
+        {
+            let designator = match slot {
+                Some(designator) => designator,
                 None => loop {
                     next_number += 1;
                     let candidate = Designator::parse(&format!("A{next_number:03}"))?;
@@ -764,7 +852,7 @@ impl Hub {
                     }
                 },
             };
-            summary.push(json!({ "designator": designator, "part": part_id, "name": part.name, "quantity": placements.len(), "part_revision": revision, "reused": reused }));
+            summary.push(json!({ "designator": designator, "part": part_id, "name": name, "quantity": placements.len(), "part_revision": revision, "reused": reused }));
             lines.push(Line {
                 designator,
                 item: Item::PartRevision(revision),
@@ -802,18 +890,17 @@ impl Hub {
         .next("Run assembly.check on the new product revision.");
         if !dropped.is_empty() {
             plan.result.findings.push(format!(
-                "Lines of the parent revision not carried over: {}. Add back any that still belong with product.update.",
+                "Lines of the parent revision not carried over: {}. Add back any that still belong with product.revise.",
                 super::bounded_list(&dropped, ", ", "line(s)")
             ));
         }
-        let env = self.product_env(context, state, shop, true)?;
         let mut result = std::mem::replace(&mut plan.result, ToolResult::success(""));
         let records = state.products.with_change(
             vec![ProductEvent::RevisionCreated { revision, content }],
             change,
             &mut result,
             state,
-            &env,
+            env,
         )?;
         plan.result = result;
         Ok(plan.product_events(records))

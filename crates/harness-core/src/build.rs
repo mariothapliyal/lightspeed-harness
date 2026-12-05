@@ -397,16 +397,6 @@ impl BuildState {
                         ),
                     ));
                 }
-                let backward = matches!(status, Status::ToGet | Status::ToMake);
-                if backward && source.is_some() {
-                    return Err(Error::invalid(
-                        "source",
-                        format!(
-                            "a line moved back to {} names no source: its order or job was cancelled",
-                            status.as_str()
-                        ),
-                    ));
-                }
                 if status.is_done() && !found.deliveries.is_empty() {
                     let need = u128::from(found.planned.need.micro());
                     if found.received_micro() < need {
@@ -884,7 +874,27 @@ impl ProductState {
         }
         let content = self.revision(revision)?;
         let lines = planned_lines(self, revision, 1)?;
+        // A proposed order that no named person has confirmed yet, to read before confirming.
+        let proposed = self
+            .builds
+            .assembly
+            .get(revision)
+            .map(|plan| -> Result<Value> {
+                Ok(json!({ "plan": crate::lots::plan_digest(&plan.steps)?, "steps": plan.steps, "proposed": plan.proposed }))
+            })
+            .transpose()?;
         if lines.len() > crate::lots::MAX_ASSEMBLY_STEPS {
+            if let Some(proposed) = proposed {
+                // Too many lines for one step each, but the proposed order can still be read.
+                return Ok(ToolResult::success(format!(
+                    "The product revision has {} lines, more than the {} a procedure of one step per line holds, so no procedure is drafted until a named person confirms the proposed order. Here it is to read.",
+                    lines.len(),
+                    crate::lots::MAX_ASSEMBLY_STEPS
+                ))
+                .meta("product_revision", revision.as_str())
+                .meta("proposed_plan", proposed)
+                .next("A named person confirms the proposed order with build.confirm_assembly, naming its plan digest; then draft the procedure again."));
+            }
             return Err(Error::invalid(
                 "procedure",
                 format!(
@@ -922,12 +932,8 @@ impl ProductState {
         .meta("product_revision", revision.as_str())
         .meta("procedure", serde_json::to_value(&procedure)?)
         .next("Review it, then register it with the run ledger and start a run.");
-        // A proposed order that no named person has confirmed yet, to read before confirming.
-        if let Some(plan) = self.builds.assembly.get(revision) {
-            result = result.meta(
-                "proposed_plan",
-                json!({ "plan": crate::lots::plan_digest(&plan.steps)?, "steps": plan.steps, "proposed": plan.proposed }),
-            );
+        if let Some(proposed) = proposed {
+            result = result.meta("proposed_plan", proposed);
         }
         Ok(result)
     }

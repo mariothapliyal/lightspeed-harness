@@ -14,7 +14,7 @@ use harness_core::research::{
     ExperimentSpec, Number, Outcome, ResearchCommand, Subject, TruthKind, Verdict,
 };
 use harness_core::sourcing::SourcingCommand;
-use harness_core::study::{Spend, StudyCommand};
+use harness_core::study::{Reported, StudyCommand};
 use harness_core::verification::{Truth, VerificationCommand};
 use harness_core::{Command, Digest, ExperimentId, Hub, PartId, PracticeId, StudyId, ToolResult};
 use serde_json::{json, Value};
@@ -552,7 +552,10 @@ fn a_study_gate_on_a_structural_check_records_a_simulated_result() {
         ProductCommand::Study(StudyCommand::AddCandidate {
             study,
             revision: fix.first.clone(),
-            spend: Spend::default().into(),
+            spend: Reported {
+                worker_seconds: Some(0),
+                model_cents: Some(0),
+            },
             note: None,
         }),
     ));
@@ -714,4 +717,106 @@ fn a_simulated_design_experiment_promotes_a_simulated_practice_found_by_lookup()
         0
     );
     assert_eq!(hub.verify(&tenant).unwrap(), state);
+}
+
+#[test]
+fn pilot_reports_a_result_stale_after_a_newer_structural_record() {
+    use harness_core::gate::{GateCommand, Level};
+    let root = tempfile::tempdir().unwrap();
+    let hub = open(root.path());
+    let fix = fixture(&hub);
+    let stiff = require(
+        &hub,
+        json!({ "check": "deflection_at_most", "feature": "side wall", "mm": "0.5" }),
+    );
+    ok(record(&hub, &fix.first, &report(&fix.bracket, -0.41, None)));
+    assert_eq!(
+        checked(&hub, &fix.first, &stiff)["state"],
+        "verified_by_analysis"
+    );
+    let pilot = |hub: &Hub| {
+        ok(product(
+            hub,
+            "agent-1",
+            ProductCommand::Gate(GateCommand::Check {
+                revision: fix.first.clone(),
+                level: Level::Pilot,
+            }),
+        ))
+    };
+    let stale = format!("requirement:{stiff}:stale");
+    let missing = |result: &ToolResult| -> Vec<Value> {
+        result.metadata["missing"].as_array().unwrap().clone()
+    };
+    assert!(!missing(&pilot(&hub))
+        .iter()
+        .any(|condition| condition["key"] == json!(stale)));
+    // A newer report on the same revision: pilot no longer counts the result.
+    ok(record(&hub, &fix.first, &report(&fix.bracket, -0.7, None)));
+    let found = missing(&pilot(&hub))
+        .into_iter()
+        .find(|condition| condition["key"] == json!(stale))
+        .unwrap();
+    assert_eq!(found["acceptable"], false);
+}
+
+#[test]
+fn impact_names_a_newer_structural_record_as_a_cause() {
+    let root = tempfile::tempdir().unwrap();
+    let hub = open(root.path());
+    let fix = fixture(&hub);
+    let stiff = require(
+        &hub,
+        json!({ "check": "deflection_at_most", "feature": "side wall", "mm": "0.5" }),
+    );
+    ok(record(&hub, &fix.first, &report(&fix.bracket, -0.41, None)));
+    assert_eq!(
+        checked(&hub, &fix.first, &stiff)["state"],
+        "verified_by_analysis"
+    );
+    // A newer report over the limit on the old revision, not checked again.
+    ok(record(&hub, &fix.first, &report(&fix.bracket, -0.7, None)));
+    let impact = ok(product(
+        &hub,
+        "agent-1",
+        ProductCommand::Impact {
+            from: fix.first.clone(),
+            to: fix.second.clone(),
+        },
+    ));
+    let row = impact.metadata["requirements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["requirement"] == stiff.as_str())
+        .unwrap()
+        .clone();
+    assert_eq!(row["class"], "basis_changed", "{row:#}");
+    assert!(
+        row["causes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|cause| cause.as_str().unwrap().contains("newer structural record")),
+        "{row:#}"
+    );
+}
+
+#[test]
+fn a_structural_report_is_not_held_to_the_suite_report_size_limit() {
+    let root = tempfile::tempdir().unwrap();
+    let hub = open(root.path());
+    let fix = fixture(&hub);
+    // Over 1 MiB, as a report with many mesh steps can be.
+    let mut bytes = serde_json::to_vec(&report(&fix.bracket, -0.41, None)).unwrap();
+    bytes.extend(std::iter::repeat_n(b' ', 1_100_000));
+    let stored = store(&hub, bytes, "application/json");
+    ok(verify(
+        &hub,
+        "agent-1",
+        VerificationCommand::RecordStructural {
+            product_revision: fix.first.clone(),
+            report: stored,
+        },
+    ));
 }

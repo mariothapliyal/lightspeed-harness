@@ -99,15 +99,6 @@ pub struct Reported {
     pub model_cents: Option<u64>,
 }
 
-impl From<Spend> for Reported {
-    fn from(spend: Spend) -> Self {
-        Self {
-            worker_seconds: Some(spend.worker_seconds),
-            model_cents: Some(spend.model_cents),
-        }
-    }
-}
-
 impl Reported {
     /// A study that states a worker-time or model-spend budget needs that
     /// figure: a left-out figure would count as zero and the budget would never
@@ -337,6 +328,35 @@ fn spent(candidates: &[Candidate], pick: fn(&Spend) -> u64) -> Option<u64> {
     candidates.iter().try_fold(0u64, |total, candidate| {
         total.checked_add(pick(&candidate.spend))
     })
+}
+
+/// Milliseconds since the Unix epoch as a UTC date and time,
+/// "2026-11-30 00:53:20 UTC". Days to a civil date by Howard Hinnant's
+/// algorithm, for the proleptic Gregorian calendar.
+fn utc_text(at_ms: u64) -> String {
+    let seconds = at_ms / 1000;
+    let (days, second_of_day) = (seconds / 86_400, seconds % 86_400);
+    // Shifted to start on 0000-03-01, so a leap day ends its year.
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let day_of_era = z % 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_index = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
+    let month = if month_index < 10 {
+        month_index + 3
+    } else {
+        month_index - 9
+    };
+    let year = year_of_era + era * 400 + u64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02} UTC",
+        second_of_day / 3600,
+        second_of_day % 3600 / 60,
+        second_of_day % 60
+    )
 }
 
 /// Puts a record's text into the review packet as plain words on one line:
@@ -1069,7 +1089,8 @@ impl ProductState {
             // and flag any that the records no longer give.
             if let Some(candidate) = by_revision.get(revision) {
                 not_proven.push(format!(
-                    "Candidate {label}: its figures were computed when it was added, at {} ms (Unix time).",
+                    "Candidate {label}: its figures were computed when it was added, at {} ({} ms Unix time).",
+                    utc_text(candidate.added.at_ms),
                     candidate.added.at_ms
                 ));
                 for (spec, measure) in content.measures.iter().zip(&candidate.evaluation.measures) {
@@ -1225,7 +1246,8 @@ impl ProductState {
             out.push_str("None are recorded for the finalists.\n");
         }
         for (question, assumed) in &questions {
-            out.push_str(&format!("- {question} Assumed: {assumed}\n"));
+            // Fixed words lead, so record text never starts a list item.
+            out.push_str(&format!("- Question: {question} Assumed: {assumed}\n"));
         }
         out.push_str("\n## Not ranked\n\nKept on record so the same dead end is not explored again.\n\n| Candidate | Why |\n|---|---|\n");
         for revision in unranked.iter().take(50) {
@@ -1247,5 +1269,18 @@ impl ProductState {
             out.push_str(&format!("{}. `{}`\n", place + 1, revision.short()));
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::utc_text;
+
+    #[test]
+    fn utc_text_gives_the_civil_date_and_time() {
+        assert_eq!(utc_text(0), "1970-01-01 00:00:00 UTC");
+        assert_eq!(utc_text(1_796_000_000_000), "2026-11-30 00:53:20 UTC");
+        assert_eq!(utc_text(951_868_799_999), "2000-02-29 23:59:59 UTC");
+        assert_eq!(utc_text(4_102_444_800_000), "2100-01-01 00:00:00 UTC");
     }
 }

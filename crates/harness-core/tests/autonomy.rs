@@ -27,7 +27,7 @@ use harness_core::gate::{Basis, GateCommand, GateEvent, Level};
 use harness_core::product::{ProductCommand, ProductEvent};
 use harness_core::sourcing::SourcingCommand;
 use harness_core::state::TenantState;
-use harness_core::study::{Spend, StudyCommand};
+use harness_core::study::{Reported, StudyCommand};
 use harness_core::verification::VerificationCommand;
 use harness_core::{
     ActorId, CatalogueId, Command, Context, DesignClassId, Digest, Error, Hub, PartId, ProductId,
@@ -999,7 +999,10 @@ fn add_candidate(hub: &Hub, who: &str, name: &str, revision: &Digest) -> ToolRes
         ProductCommand::Study(StudyCommand::AddCandidate {
             study: StudyId::parse(name).unwrap(),
             revision: revision.clone(),
-            spend: Spend::default().into(),
+            spend: Reported {
+                worker_seconds: Some(0),
+                model_cents: Some(0),
+            },
             note: None,
         }),
     )
@@ -2302,5 +2305,86 @@ fn a_suite_report_over_the_size_limit_is_refused() {
         ),
         "larger than 1048576 bytes",
         before,
+    );
+}
+
+#[test]
+fn a_later_run_counts_against_a_class_only_when_it_failed_a_task_at_or_below_the_level() {
+    let w = world();
+    let hub = &w.hub;
+    fixture(hub);
+    let full = class_at(hub, DesignLevel::D1);
+    // A smaller suite with no task at D2, every task passed: it neither
+    // qualifies the class for D2 nor contradicts the full run.
+    let small = digest(
+        &ok(record_run(
+            hub,
+            "agent-1",
+            &report(
+                "bolted",
+                "small",
+                "model-a",
+                &[("single-plate", "D1", true)],
+            ),
+        )),
+        "run",
+    );
+    refused(
+        &set_level(hub, "mario", "bolted", DesignLevel::D2, Some(&small)),
+        "has no task that qualifies for D2",
+    );
+    ok(set_level(
+        hub,
+        "mario",
+        "bolted",
+        DesignLevel::D2,
+        Some(&full),
+    ));
+    assert_eq!(shown(hub, "bolted")["effective_level"], "D2");
+    // Another one after the raise: the class stays at D2.
+    ok(record_run(
+        hub,
+        "agent-1",
+        &report(
+            "bolted",
+            "small-again",
+            "model-a",
+            &[("single-plate", "D1", true)],
+        ),
+    ));
+    // A run that fails only a task above the set level does not count either.
+    ok(record_run(
+        hub,
+        "agent-1",
+        &report(
+            "bolted",
+            "fair",
+            "model-a",
+            &[
+                ("single-plate", "D1", true),
+                ("bracket-pair", "D2", true),
+                ("plate-and-screws", "D3", false),
+            ],
+        ),
+    ));
+    assert_eq!(shown(hub, "bolted")["effective_level"], "D2");
+    // A run that fails a task at or below the set level caps the class.
+    ok(record_run(
+        hub,
+        "agent-1",
+        &report(
+            "bolted",
+            "small-weak",
+            "model-a",
+            &[("single-plate", "D1", false)],
+        ),
+    ));
+    let class = shown(hub, "bolted");
+    assert_eq!(class["effective_level"], "D1", "{class:#}");
+    assert!(class["reason"].as_str().unwrap().contains("single-plate"));
+    let live = hub.state(&actor("mario").tenant).unwrap();
+    assert_eq!(
+        open(w.root.path()).verify(&actor("mario").tenant).unwrap(),
+        live
     );
 }
