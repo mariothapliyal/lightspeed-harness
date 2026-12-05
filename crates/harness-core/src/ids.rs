@@ -97,6 +97,26 @@ impl From<Digest> for String {
     }
 }
 
+/// Lowercase letters, digits and single dashes from any text, cut to at most
+/// `max` characters, with no dash at either end. Empty when the text holds no
+/// letter or digit; each caller decides what that means.
+pub(crate) fn slug(text: &str, max: usize) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    let out = out.trim_end_matches('-');
+    // Only ASCII is pushed, so every byte index is a character boundary.
+    out.get(..out.len().min(max))
+        .unwrap_or_default()
+        .trim_end_matches('-')
+        .to_owned()
+}
+
 fn check_name(what: &'static str, text: &str) -> Result<()> {
     let valid = !text.is_empty()
         && text.len() <= 64

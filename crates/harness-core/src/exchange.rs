@@ -112,17 +112,9 @@ pub fn parse_quantity(text: &str, unit: Option<&str>) -> std::result::Result<Qua
 }
 
 /// Lowercase letters, digits and dashes from any text, for an identifier.
+/// `None` when the text holds no letter or digit.
 pub fn slug(text: &str) -> Option<CatalogueId> {
-    let mut out = String::new();
-    for c in text.chars() {
-        if c.is_ascii_alphanumeric() {
-            out.push(c.to_ascii_lowercase());
-        } else if !out.ends_with('-') && !out.is_empty() {
-            out.push('-');
-        }
-    }
-    let out = out.trim_end_matches('-');
-    CatalogueId::parse(out.get(..out.len().min(64))?.trim_end_matches('-')).ok()
+    CatalogueId::parse(&crate::ids::slug(text, 64)).ok()
 }
 
 fn toml_text(value: &toml::Value) -> Option<String> {
