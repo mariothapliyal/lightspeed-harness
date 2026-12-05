@@ -387,7 +387,7 @@ fn not_measured_key(requirement: &Digest) -> String {
     format!("requirement:{requirement}:not_measured")
 }
 
-const CLOSABLE_PREFIXES: [&str; 9] = [
+const CLOSABLE_PREFIXES: [&str; 10] = [
     "level:",
     "assumption:",
     "requirements:",
@@ -397,6 +397,7 @@ const CLOSABLE_PREFIXES: [&str; 9] = [
     "cost:",
     "build:",
     "offer:",
+    "part:",
 ];
 
 impl ProductState {
@@ -694,35 +695,13 @@ impl ProductState {
         }
     }
 
-    /// The uncertain check of the latest current assembly check that an
-    /// acceptance key `assembly:<check>:uncertain` names, when a person may
-    /// accept it.
-    fn acceptable_assembly_key(&self, revision: &Digest, key: &str) -> bool {
-        let Some(name) = key
-            .strip_prefix("assembly:")
-            .and_then(|rest| rest.strip_suffix(":uncertain"))
-        else {
-            return false;
-        };
-        let (Some(content), Some(record)) =
-            (self.revisions.get(revision), self.assembly.latest(revision))
-        else {
-            return false;
-        };
-        self.assembly.is_current(revision, &content.product)
-            && record
-                .content
-                .checks
-                .iter()
-                .any(|check| check.check == name && Self::assembly_uncertain_acceptable(check))
-    }
-
-    fn gate_prototype(
+    /// What the latest assembly check of `revision` adds to a prototype
+    /// gate: met when every check passed, else one finding per check that did
+    /// not, marked acceptable when a person may accept it.
+    fn gate_assembly(
         &self,
         content: &ProductRevisionContent,
         revision: &Digest,
-        tenant: &TenantState,
-        env: &Env<'_>,
         out: &mut Collect,
     ) {
         match self.assembly.latest(revision) {
@@ -780,6 +759,17 @@ impl ProductState {
                 }
             }
         }
+    }
+
+    fn gate_prototype(
+        &self,
+        content: &ProductRevisionContent,
+        revision: &Digest,
+        tenant: &TenantState,
+        env: &Env<'_>,
+        out: &mut Collect,
+    ) {
+        self.gate_assembly(content, revision, out);
         self.gate_cost(revision, true, tenant, env, out);
         let confirmed = self.confirmed_requirements(&content.product);
         out.requirements
@@ -1245,7 +1235,6 @@ impl ProductState {
                     let known = CLOSABLE_PREFIXES
                         .iter()
                         .any(|prefix| key.starts_with(prefix))
-                        || key.starts_with("part:")
                         || Digest::parse(key).is_ok_and(|digest| {
                             self.verification.requirements.contains_key(&digest)
                         });
@@ -1296,7 +1285,14 @@ impl ProductState {
                     )
                 };
                 if content.level == Level::Prototype {
-                    if !self.acceptable_assembly_key(&content.product_revision, &content.key) {
+                    // Only a finding the prototype gate reports as acceptable.
+                    let mut out = Collect::default();
+                    self.gate_assembly(revision, &content.product_revision, &mut out);
+                    if !out
+                        .missing
+                        .iter()
+                        .any(|condition| condition.key == content.key && condition.acceptable)
+                    {
                         return Err(refuse());
                     }
                     return Ok(());
