@@ -706,6 +706,8 @@ fn a_process_left_running_by_a_sandboxed_worker_cannot_swap_its_outputs() {
 }
 
 /// Something that differs on each call, so that each submission is new.
+/// Only the macOS sandbox test uses it.
+#[cfg(target_os = "macos")]
 fn rand_note() -> u128 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
