@@ -120,6 +120,18 @@ class AssemblyWorkerTest(unittest.TestCase):
         self.assertEqual(len(corner), 1)
         self.assertEqual(self.one_part(build123d.fillet(corner, 3)), [])
 
+    def test_a_full_hole_touched_end_to_end_by_a_half_round_face_is_still_a_hole(self):
+        # A 6 mm hole through a 10 mm block, and above it the same cylinder as a
+        # half-round groove in a 10 mm wall. The groove's cutter is turned, so
+        # the kernel keeps the two faces apart (as other CAD tools often do).
+        lower = Box(40, 20, 10) - Cylinder(3, 10)
+        upper = Pos(0, 5, 10) * Box(40, 10, 10) - Pos(0, 0, 10) * build123d.Rot(0, 0, 90) * Cylinder(3, 10)
+        holes = self.one_part(lower + upper)
+        self.assertEqual(len(holes), 1, holes)
+        self.assertAlmostEqual(holes[0]["length_mm"], 10, places=6)
+        self.assertAlmostEqual(holes[0]["origin_mm"][2], -5, places=6)
+        self.assertAlmostEqual(holes[0]["diameter_mm"], 6, places=6)
+
     def test_two_separate_shared_regions_are_added_together(self):
         export_step(Pos(-30, 0, 0) * Box(10, 10, 10) + Pos(30, 0, 0) * Box(10, 10, 10), str(self.work / "parts" / "0.step"))
         export_step(Box(80, 4, 4), str(self.work / "parts" / "1.step"))

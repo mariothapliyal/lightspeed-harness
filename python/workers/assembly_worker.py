@@ -90,18 +90,24 @@ def _holes(shape):
         found.setdefault(key, {"axis": d, "base": base, "radius": radius, "faces": []})["faces"].append((lo, hi, turn))
     holes = []
     for cylinder in found.values():
-        # Faces whose lengths along the axis touch or overlap make one run.
+        # Cut the axis at every face end; an interval is round when the faces
+        # over it turn a full circle between them (a fillet or a slot end does
+        # not). Round intervals that touch make one run.
+        cuts = sorted({end for lo, hi, _ in cylinder["faces"] for end in (lo, hi)})
         runs = []
-        for lo, hi, turn in sorted(cylinder["faces"]):
+        for lo, hi in zip(cuts, cuts[1:]):
+            if hi - lo <= _TOUCH_MM:
+                continue
+            middle = (lo + hi) / 2
+            turn = sum(t for a, b, t in cylinder["faces"] if a <= middle <= b)
+            if turn < 2 * math.pi * (1 - 1e-6):
+                continue  # does not go all the way round here
             if runs and lo <= runs[-1]["hi"] + _TOUCH_MM:
-                runs[-1]["hi"] = max(runs[-1]["hi"], hi)
-                runs[-1]["swept"] += turn * (hi - lo)
+                runs[-1]["hi"] = hi
             else:
-                runs.append({"lo": lo, "hi": hi, "swept": turn * (hi - lo)})
+                runs.append({"lo": lo, "hi": hi})
         for run in runs:
             length = run["hi"] - run["lo"]
-            if run["swept"] < 2 * math.pi * length * (1 - 1e-6):
-                continue  # does not go all the way round
             start = [cylinder["base"][i] + run["lo"] * cylinder["axis"][i] for i in range(3)]
             holes.append(
                 {"origin_mm": start, "axis": cylinder["axis"], "diameter_mm": 2 * cylinder["radius"], "length_mm": length}
