@@ -453,9 +453,13 @@ impl AssemblyState {
         &'a self,
         product: &'a ProductId,
     ) -> impl Iterator<Item = &'a InterfaceContent> + 'a {
+        // Keys are "{product}/{name}", so the product's interfaces are one
+        // key range; the product test keeps the answer exact whatever the ids hold.
+        let prefix = format!("{product}/");
         self.interfaces
-            .values()
-            .map(|record| &record.content)
+            .range::<String, _>(prefix.clone()..)
+            .take_while(move |(key, _)| key.starts_with(&prefix))
+            .map(|(_, record)| &record.content)
             .filter(move |content| &content.product == product)
     }
 
