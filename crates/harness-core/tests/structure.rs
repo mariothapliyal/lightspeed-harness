@@ -715,3 +715,44 @@ fn a_simulated_design_experiment_promotes_a_simulated_practice_found_by_lookup()
     );
     assert_eq!(hub.verify(&tenant).unwrap(), state);
 }
+
+#[test]
+fn pilot_reports_a_result_stale_after_a_newer_structural_record() {
+    use harness_core::gate::{GateCommand, Level};
+    let root = tempfile::tempdir().unwrap();
+    let hub = open(root.path());
+    let fix = fixture(&hub);
+    let stiff = require(
+        &hub,
+        json!({ "check": "deflection_at_most", "feature": "side wall", "mm": "0.5" }),
+    );
+    ok(record(&hub, &fix.first, &report(&fix.bracket, -0.41, None)));
+    assert_eq!(
+        checked(&hub, &fix.first, &stiff)["state"],
+        "verified_by_analysis"
+    );
+    let pilot = |hub: &Hub| {
+        ok(product(
+            hub,
+            "agent-1",
+            ProductCommand::Gate(GateCommand::Check {
+                revision: fix.first.clone(),
+                level: Level::Pilot,
+            }),
+        ))
+    };
+    let stale = format!("requirement:{stiff}:stale");
+    let missing = |result: &ToolResult| -> Vec<Value> {
+        result.metadata["missing"].as_array().unwrap().clone()
+    };
+    assert!(!missing(&pilot(&hub))
+        .iter()
+        .any(|condition| condition["key"] == json!(stale)));
+    // A newer report on the same revision: pilot no longer counts the result.
+    ok(record(&hub, &fix.first, &report(&fix.bracket, -0.7, None)));
+    let found = missing(&pilot(&hub))
+        .into_iter()
+        .find(|condition| condition["key"] == json!(stale))
+        .unwrap();
+    assert_eq!(found["acceptable"], false);
+}

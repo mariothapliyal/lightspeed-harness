@@ -1830,6 +1830,19 @@ fn assert_not_acceptable(hub: &Hub, revision: &Digest, keys: &[&str]) {
 }
 
 #[test]
+fn prototype_does_not_let_a_person_accept_an_unplaced_part_line() {
+    let w = world();
+    let hub = &w.hub;
+    let f = fixture(hub);
+    let (revision, _) = prototype_condition(
+        hub,
+        json!([screws_line(), plate_line(&f.plate, false)]),
+        "assembly:completeness:uncertain",
+    );
+    assert_not_acceptable(hub, &revision, &["assembly:completeness:uncertain"]);
+}
+
+#[test]
 fn prototype_does_not_let_a_person_accept_a_placed_line_with_no_exact_geometry() {
     let w = world();
     let hub = &w.hub;
@@ -1965,4 +1978,114 @@ fn an_assembly_check_recorded_without_its_reasons_is_never_acceptable() {
     .unwrap();
     let reopened = open(w.root.path(), &w.clock, &w.drift);
     assert_not_acceptable(&reopened, &revision, &UNCHECKED_LINES);
+}
+
+#[test]
+fn prototype_reports_an_out_of_date_assembly_check_and_refuses_to_accept_it() {
+    let w = world();
+    let hub = &w.hub;
+    let f = fixture(hub);
+    let first = digest(
+        &ok(revise(hub, None, lines(&f.plate, 4), None)),
+        "product_revision",
+    );
+    require(hub, cost_requirement());
+    ok(pass(hub, "mario", &first, Level::Concept));
+    ok(assembly_check(hub, &first));
+    define_joint(hub, 4);
+    let prototype = check(hub, &first, Level::Prototype);
+    let found = prototype.metadata["missing"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|condition| condition["key"] == "assembly:out_of_date")
+        .unwrap_or_else(|| panic!("no out_of_date in {prototype:#?}"))
+        .clone();
+    assert_eq!(found["acceptable"], false);
+    assert!(!keys(&prototype, "missing").contains("assembly:completeness:uncertain"));
+    refused(
+        &accept(
+            hub,
+            "mario",
+            &first,
+            Level::Prototype,
+            "assembly:out_of_date",
+        ),
+        "not a finding a person may accept",
+    );
+    // An acceptance needs a current check.
+    refused(
+        &accept(
+            hub,
+            "mario",
+            &first,
+            Level::Prototype,
+            "assembly:completeness:uncertain",
+        ),
+        "not a finding the hub reports now",
+    );
+    refused(
+        &pass(hub, "mario", &first, Level::Prototype),
+        "assembly:out_of_date",
+    );
+}
+
+#[test]
+fn a_cut_assembly_finding_keeps_its_assembly_facts_suffix() {
+    let w = world();
+    let hub = &w.hub;
+    let f = fixture(hub);
+    // Many bought lines with long designators and an unplaced part: the
+    // interference finding is longer than a result's finding may be.
+    let mut many = vec![plate_line(&f.plate, false)];
+    for number in 0..24 {
+        many.push(json!({ "designator": format!("F{number:0>31}"), "item": { "catalogue": "screw" }, "quantity": { "value": 1, "unit": "each" }, "route": "buy" }));
+    }
+    let revision = digest(
+        &ok(revise(hub, None, json!(many), None)),
+        "product_revision",
+    );
+    ok(assembly_check(hub, &revision));
+    let clear = require(
+        hub,
+        json!({ "product": "box", "statement": "No two parts clash.", "source": "Brief",
+                "method": "analysis", "check": { "check": "no_interference" } }),
+    );
+    ok(product(
+        hub,
+        "agent-1",
+        ProductCommand::Verify(VerificationCommand::RunChecks {
+            revision: revision.clone(),
+        }),
+    ));
+    let state = hub.state(&actor("mario").tenant).unwrap();
+    let facts = &state
+        .products
+        .assembly
+        .latest(&revision)
+        .unwrap()
+        .content
+        .facts;
+    let matrix = ok(product(
+        hub,
+        "agent-1",
+        ProductCommand::Verify(VerificationCommand::Matrix {
+            revision: revision.clone(),
+        }),
+    ));
+    let row = matrix.metadata["requirements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["requirement"] == json!(clear))
+        .unwrap()
+        .clone();
+    assert_eq!(row["state"], "uncertain", "{row:#}");
+    let finding = row["reason"].as_str().unwrap();
+    assert!(finding.len() <= 1024, "{}", finding.len());
+    assert!(finding.contains("more bytes"), "{finding}");
+    assert!(
+        finding.ends_with(&format!(" (assembly facts {facts})")),
+        "{finding}"
+    );
 }
