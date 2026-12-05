@@ -219,6 +219,13 @@ struct Tolerance: Sendable, Equatable {
     /// The stated figure in full, never rounded, with its unit.
     var text: String { "\(Format.exact(value)) \(unit)" }
 
+    /// A deviation with its own sign, such as "+0.021" or "−0.007". Zero takes the sign of its place:
+    /// "+0" as an upper deviation, "−0" as a lower one.
+    func deviation(upper: Bool, withUnit: Bool = false) -> String {
+        let sign = value < 0 ? "−" : (value > 0 ? "+" : (upper ? "+" : "−"))
+        return "\(sign)\(Format.exact(abs(value)))" + (withUnit ? " \(unit)" : "")
+    }
+
     /// Millimetres in one of a unit the hub writes (`units.rs`), or nil for any other.
     static func mmPerUnit(_ unit: String) -> Double? {
         switch unit {
@@ -271,7 +278,7 @@ struct RequirementRecord: Identifiable, Sendable, Equatable {
             let lower = Tolerance(detail["lower"])
             var text = "\(measure.capitalized) \(nominal?.text ?? "?")"
             if let upper, let lower {
-                text += "  +\(Format.exact(upper.value)) / −\(Format.exact(abs(lower.value))) \(upper.unit)"
+                text += "  \(upper.deviation(upper: true)) / \(lower.deviation(upper: false)) \(upper.unit)"
             }
             return text
         case "material":
@@ -602,10 +609,10 @@ struct Characteristic: Identifiable, Sendable {
 
     var toleranceText: String {
         guard let stated else { return "—" }
-        let unit = stated.upper.unit == stated.lower.unit ? " \(stated.upper.unit)" : ""
-        let upper = unit.isEmpty ? stated.upper.text : Format.exact(stated.upper.value)
-        let lower = unit.isEmpty ? Tolerance(value: abs(stated.lower.value), unit: stated.lower.unit).text : Format.exact(abs(stated.lower.value))
-        return "+\(upper) / −\(lower)\(unit)"
+        let shared = stated.upper.unit == stated.lower.unit
+        let upper = stated.upper.deviation(upper: true, withUnit: !shared)
+        let lower = stated.lower.deviation(upper: false, withUnit: !shared)
+        return "\(upper) / \(lower)" + (shared ? " \(stated.upper.unit)" : "")
     }
 
     /// Where the measurement sits in its tolerance band, 0 at the lower limit and 1 at the upper,
@@ -739,10 +746,11 @@ struct DimensionDraft: Sendable, Equatable {
     }
 
     /// The lower deviation, always below the nominal: "0.0015" and "-0.0015" both send "-0.0015".
+    /// An explicit "+" is refused, not turned into a minus.
     var lowerText: String? {
         let typed = lower.trimmingCharacters(in: .whitespaces)
         if typed.isEmpty { return "0 \(unit)" }
-        guard let digits = Self.magnitude(typed) else { return nil }
+        guard !typed.hasPrefix("+"), let digits = Self.magnitude(typed) else { return nil }
         return Self.isZero(digits) ? "0 \(unit)" : "-\(digits) \(unit)"
     }
 
@@ -758,7 +766,12 @@ struct DimensionDraft: Sendable, Equatable {
         if !nominal.trimmingCharacters(in: .whitespaces).isEmpty && nominalText == nil {
             found.append("The nominal must be a number such as 20 or 0.7874, with a point for decimals.")
         }
-        if upperText == nil || lowerText == nil {
+        let typedLower = lower.trimmingCharacters(in: .whitespaces)
+        let plusLower = typedLower.hasPrefix("+") && Self.magnitude(typedLower) != nil
+        if plusLower {
+            found.append("The lower deviation is sent as typed, below the nominal: write 0.008 or -0.008, not +0.008.")
+        }
+        if upperText == nil || (lowerText == nil && !plusLower) {
             found.append("Each deviation must be a number such as 0.021, with a point for decimals.")
         }
         return found

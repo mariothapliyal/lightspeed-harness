@@ -276,6 +276,31 @@ struct HarnessSmokeTest {
             precondition(DimensionDraft(nominal: bad, unit: "mm").arguments == nil
                          && !DimensionDraft(nominal: bad, unit: "mm").problems.isEmpty, "\(bad) is refused with a reason")
         }
+        // Each deviation is printed with its own sign; no "+-", and a positive lower shows "+".
+        func shown(_ upper: Double, _ lower: Double, unit: String = "mm") -> RequirementRecord {
+            func length(_ value: Double) -> JSON { .object(["value": .number(value), "unit": .string(unit)]) }
+            return RequirementRecord(id: "s", json: .object(["content": .object([
+                "part": .string("p"), "requirement": .object(["kind": .string("dimension"), "measure": .string("diameter"),
+                    "nominal": length(20), "upper": length(upper), "lower": length(lower)])])]))
+        }
+        precondition(shown(0.021, 0).statement == "Diameter 20 mm  +0.021 / −0 mm"
+                     && shown(-0.007, -0.02).statement == "Diameter 20 mm  −0.007 / −0.02 mm"
+                     && shown(0.03, 0.008).statement == "Diameter 20 mm  +0.03 / +0.008 mm",
+                     "A deviation is printed with its own sign: \(shown(-0.007, -0.02).statement)")
+        func tolerance(_ upper: Double, _ lower: Double) -> String {
+            let record = shown(upper, lower)
+            guard let stated = Tolerance(record.detail["upper"]).flatMap({ up in
+                Tolerance(record.detail["lower"]).map { (up, $0) } }) else { return "" }
+            return Characteristic(id: "x", balloon: "1", title: "", detail: nil, featureID: nil,
+                                  stated: (Tolerance(record.detail["nominal"]) ?? stated.0, stated.0, stated.1),
+                                  measured: nil, status: .reference).toleranceText
+        }
+        precondition(tolerance(-0.007, -0.02) == "−0.007 / −0.02 mm" && tolerance(0.021, 0) == "+0.021 / −0 mm"
+                     && tolerance(0.03, 0.008) == "+0.03 / +0.008 mm" && !tolerance(-0.007, -0.02).contains("+-"),
+                     "The Inspect table prints the same signs: \(tolerance(-0.007, -0.02))")
+        let plus = DimensionDraft(nominal: "20", upper: "0.021", lower: "+0.008", unit: "mm")
+        precondition(plus.arguments == nil && plus.problems.contains { $0.contains("sent as typed") && $0.contains("-0.008") },
+                     "An explicit + on the lower deviation is refused with how to write it: \(plus.problems)")
         let prefilled = DimensionDraft(unit: "in").prefill(mm: 20)
         precondition(DimensionDraft(nominal: prefilled, unit: "in").arguments != nil && Double(prefilled) == 20 / 25.4,
                      "A prefilled size is in the chosen unit and can be sent as it is: \(prefilled)")
