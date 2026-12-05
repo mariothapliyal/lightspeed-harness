@@ -33,6 +33,7 @@ struct ImportSheet: View {
         if existing == nil {
             if name.trimmingCharacters(in: .whitespaces).isEmpty { return "Give the part a name." }
             if partID.isEmpty { return "Give the part an identifier." }
+            if !Format.isIdentifier(partID) { return "The identifier must be 1 to 64 characters from a to z, 0 to 9, - and _." }
             if idTaken { return "A part called \(partID) already exists. Add a revision to it instead." }
         }
         if isSTL && stlUnit == nil { return "Choose the unit the STL was exported in." }
@@ -142,7 +143,7 @@ struct ImportSheet: View {
                     .onChange(of: name) { value in if !idEdited { partID = Format.slug(value) } }
             }
             LabeledField(label: "Identifier") {
-                TextField("pump-bracket", text: Binding(get: { partID }, set: { partID = Format.slug($0); idEdited = true }))
+                TextField("pump-bracket", text: Binding(get: { partID }, set: { partID = $0; idEdited = true }))
                     .fieldStyle()
                     .font(Typeface.mono(12))
             }
