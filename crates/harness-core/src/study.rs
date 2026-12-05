@@ -304,15 +304,23 @@ pub fn rank(
         }
     }
     ranked.sort();
-    let beaten = |mine: &[i128]| {
-        ranked.iter().any(|(other, _)| {
-            other.iter().zip(mine).all(|(a, b)| a <= b)
-                && other.iter().zip(mine).any(|(a, b)| a < b)
-        })
+    let beats = |other: &[i128], mine: &[i128]| {
+        other.iter().zip(mine).all(|(a, b)| a <= b) && other.iter().zip(mine).any(|(a, b)| a < b)
     };
-    let finalists = ranked
-        .iter()
-        .filter(|(key, _)| !beaten(key))
+    // Anything that beats a candidate sorts before it, and beating is
+    // transitive, so a candidate beaten by anyone is beaten by a finalist
+    // found before it.
+    let mut finalists: Vec<&(Vec<i128>, &Digest)> = Vec::new();
+    for entry in &ranked {
+        if !finalists
+            .iter()
+            .any(|finalist| beats(&finalist.0, &entry.0))
+        {
+            finalists.push(entry);
+        }
+    }
+    let finalists = finalists
+        .into_iter()
         .map(|(_, revision)| (*revision).clone())
         .collect();
     let ranking = ranked
