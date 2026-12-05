@@ -175,6 +175,15 @@ impl Hub {
         let mut cannot = Vec::new();
         // The same lines by designator, for the record.
         let mut because = Uncertain::default();
+        // Every part revision a design submission made.
+        let submitted: BTreeSet<&Digest> = state
+            .products
+            .designs
+            .submissions
+            .values()
+            .flat_map(|record| record.content.outputs.values())
+            .map(|output| &output.revision)
+            .collect();
         for (index, line) in lines.iter().enumerate() {
             match &line.item {
                 Item::PartRevision(part_revision) => {
@@ -185,13 +194,7 @@ impl Hub {
                     let revision = state.revisions.get(part_revision);
                     let made_by_hub = revision
                         .is_some_and(|revision| revision.artifacts.contains_key("assembly_source"))
-                        || state.products.designs.submissions.values().any(|record| {
-                            record
-                                .content
-                                .outputs
-                                .values()
-                                .any(|output| &output.revision == part_revision)
-                        });
+                        || submitted.contains(part_revision);
                     let geometry = revision
                         .and_then(|revision| revision.artifacts.get("geometry"))
                         .filter(|digest| {

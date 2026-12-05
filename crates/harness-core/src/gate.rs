@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 
 use crate::assembly::CheckResult;
 use crate::canonical;
-use crate::design::SourceKind;
+use crate::design::{SourceKind, SubmissionRecord};
 use crate::error::{Error, Result};
 use crate::hub::{INSPECT_CHECK, REQUIREMENTS_CHECK};
 use crate::ids::{ActorId, BuildId, Digest, ProductId};
@@ -609,19 +609,22 @@ impl ProductState {
                 _ => None,
             })
             .collect();
-        for part in &parts {
-            let submissions: Vec<_> = self
-                .designs
-                .submissions
-                .iter()
-                .filter(|(_, record)| {
-                    record
-                        .content
-                        .outputs
-                        .values()
-                        .any(|output| &output.revision == part)
-                })
+        // Each output revision with the submissions that made it, in
+        // submission order; a submission is listed once per revision.
+        let mut made_by: BTreeMap<&Digest, Vec<(&Digest, &SubmissionRecord)>> = BTreeMap::new();
+        for (digest, record) in &self.designs.submissions {
+            let outputs: BTreeSet<&Digest> = record
+                .content
+                .outputs
+                .values()
+                .map(|output| &output.revision)
                 .collect();
+            for output in outputs {
+                made_by.entry(output).or_default().push((digest, record));
+            }
+        }
+        for part in &parts {
+            let submissions = made_by.get(part).map_or(&[][..], Vec::as_slice);
             if submissions.is_empty() {
                 out.met(
                     format!("part:{part}:imported"),
@@ -631,7 +634,7 @@ impl ProductState {
                     ),
                 );
             }
-            for (digest, record) in submissions {
+            for &(digest, record) in submissions {
                 out.submissions.insert(digest.clone());
                 match (record.content.kind, record.rebuilds.last()) {
                     (SourceKind::Exact, _) => out.met(
