@@ -833,7 +833,7 @@ impl Hub {
         .next("Run assembly.check on the new product revision.");
         if !dropped.is_empty() {
             plan.result.findings.push(format!(
-                "Lines of the parent revision not carried over: {}. Add back any that still belong with product.update.",
+                "Lines of the parent revision not carried over: {}. Add back any that still belong with product.revise.",
                 super::bounded_list(&dropped, ", ", "line(s)")
             ));
         }

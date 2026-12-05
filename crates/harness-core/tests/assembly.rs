@@ -1199,7 +1199,10 @@ fn a_re_import_keeps_designators_and_names_the_lines_it_did_not_carry_over() {
     assert_eq!(by_name["Washer"], "A003");
     assert_eq!(again.metadata["not_carried_over"], json!(["F1"]));
     assert!(
-        again.findings.iter().any(|finding| finding.contains("F1")),
+        again
+            .findings
+            .iter()
+            .any(|finding| finding.contains("F1") && finding.contains("product.revise")),
         "{again:#?}"
     );
 }
