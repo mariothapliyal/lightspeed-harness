@@ -1,6 +1,5 @@
 """The build123d design worker: the parts that need no CAD kernel."""
 
-import importlib.util
 import json
 import pathlib
 import tempfile
@@ -11,10 +10,9 @@ try:
 except ImportError:  # pragma: no cover - the usual case in CI
     build123d = None
 
-_PATH = pathlib.Path(__file__).resolve().parents[1] / "workers" / "build123d_worker.py"
-_SPEC = importlib.util.spec_from_file_location("build123d_worker", _PATH)
-worker = importlib.util.module_from_spec(_SPEC)
-_SPEC.loader.exec_module(worker)
+from .worker_loader import load_worker
+
+worker = load_worker("build123d_worker")
 
 HEADER = (
     "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('Open CASCADE Model'),'2;1');\n"
@@ -77,11 +75,7 @@ class ParameterTest(unittest.TestCase):
             self.assertEqual(worker.main(["build123d_worker.py", str(work)]), 2)
 
 
-_STANDIN = importlib.util.spec_from_file_location(
-    "standin_design_worker", _PATH.parent / "standin_design_worker.py"
-)
-standin = importlib.util.module_from_spec(_STANDIN)
-_STANDIN.loader.exec_module(standin)
+standin = load_worker("standin_design_worker")
 
 
 class StandInTest(unittest.TestCase):
@@ -92,15 +86,9 @@ class StandInTest(unittest.TestCase):
                 (work / "source").mkdir()
                 (work / "out").mkdir()
                 (work / "request.json").write_text('{"entry": "design.json", "parameters": {}}')
-                (work / "source" / "design.json").write_text(json_text({"outputs": {name: "block"}}))
+                (work / "source" / "design.json").write_text(json.dumps({"outputs": {name: "block"}}))
                 self.assertEqual(standin.main(["standin_design_worker.py", str(work)]), 1, name)
                 self.assertEqual(list(work.rglob("*.step")), [], name)
-
-
-def json_text(value):
-    import json
-
-    return json.dumps(value)
 
 
 @unittest.skipUnless(build123d, "build123d is not installed")

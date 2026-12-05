@@ -4,7 +4,6 @@ skipped where that is not installed. Run it with an interpreter that has it:
     /path/to/venv/bin/python -m unittest tests.test_assembly_worker -v
 """
 
-import importlib.util
 import json
 import math
 import pathlib
@@ -17,10 +16,9 @@ try:
 except ImportError:  # pragma: no cover - the usual case in CI
     build123d = None
 
-_PATH = pathlib.Path(__file__).resolve().parents[1] / "workers" / "assembly_worker.py"
-_SPEC = importlib.util.spec_from_file_location("assembly_worker", _PATH)
-worker = importlib.util.module_from_spec(_SPEC)
-_SPEC.loader.exec_module(worker)
+from .worker_loader import load_worker
+
+worker = load_worker("assembly_worker")
 
 IDENTITY = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0]]
 PITCH = [(-40, -20), (-40, 20), (40, -20), (40, 20)]
