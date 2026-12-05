@@ -851,10 +851,7 @@ impl ProductState {
         tenant: &TenantState,
         env: &Env<'_>,
     ) -> Result<ToolResult> {
-        let content = self
-            .revisions
-            .get(revision)
-            .ok_or_else(|| Error::not_found("product revision", revision))?;
+        let content = self.revision(revision)?;
         let body =
             match (cost_at, format) {
                 (Some(_), Format::BomToml) => return Err(Error::invalid(

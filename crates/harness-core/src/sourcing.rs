@@ -1221,10 +1221,7 @@ impl SourcingState {
                 format!("give 1 to {MAX_BUILD_QUANTITIES} quantities, each above zero"),
             ));
         }
-        let content = products
-            .revisions
-            .get(revision)
-            .ok_or_else(|| Error::not_found("product revision", revision))?;
+        let content = products.revision(revision)?;
         let flat = products.flatten(revision)?;
         let too_large = || Error::invalid("cost", "a total is too large to hold");
         let mut builds = Vec::new();

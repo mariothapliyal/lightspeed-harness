@@ -844,10 +844,7 @@ impl AutonomyState {
             } => {
                 self.class(class)?;
                 statement("finding", what)?;
-                let content = products
-                    .revisions
-                    .get(product_revision)
-                    .ok_or_else(|| Error::not_found("product revision", product_revision))?;
+                let content = products.revision(product_revision)?;
                 if self.assignments.get(&content.product) != Some(class) {
                     return Err(Error::invalid(
                         "finding",

@@ -545,18 +545,9 @@ impl VerificationState {
         tenant: &TenantState,
     ) -> Result<()> {
         let revision_of = |revision: &Digest, product: &ProductId| {
-            let content = products
-                .revisions
-                .get(revision)
-                .ok_or_else(|| Error::not_found("product revision", revision))?;
-            if &content.product == product {
-                Ok(())
-            } else {
-                Err(Error::invalid(
-                    "product revision",
-                    format!("{revision} is not a revision of product {product}"),
-                ))
-            }
+            products
+                .revision_of(revision, product, "product revision")
+                .map(|_| ())
         };
         match record {
             VerificationEvent::RequirementAdded {
@@ -1349,10 +1340,7 @@ impl ProductState {
                 ))
             }
             VerificationCommand::RunChecks { revision } => {
-                let content = self
-                    .revisions
-                    .get(&revision)
-                    .ok_or_else(|| Error::not_found("product revision", &revision))?;
+                let content = self.revision(&revision)?;
                 let assumptions: Vec<Digest> = self
                     .assumptions_under(&revision)
                     .into_iter()
@@ -1681,10 +1669,7 @@ impl ProductState {
 
     /// Each confirmed requirement's state for one exact product revision.
     pub(crate) fn matrix(&self, revision: &Digest, env: &Env<'_>) -> Result<ToolResult> {
-        let content = self
-            .revisions
-            .get(revision)
-            .ok_or_else(|| Error::not_found("product revision", revision))?;
+        let content = self.revision(revision)?;
         let state = &self.verification;
         let under = self.assumptions_under(revision);
         let rejected: Vec<&Digest> = under

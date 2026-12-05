@@ -998,10 +998,7 @@ impl ProductState {
         tenant: &TenantState,
         env: &Env<'_>,
     ) -> Result<GateEvaluation> {
-        let content = self
-            .revisions
-            .get(revision)
-            .ok_or_else(|| Error::not_found("product revision", revision))?;
+        let content = self.revision(revision)?;
         let mut out = Collect::default();
         if let Some(previous) = level.previous() {
             if self.gates.holds(revision, previous) {
@@ -1253,19 +1250,7 @@ impl ProductState {
     pub(crate) fn check_gate(&self, record: &GateEvent, tenant: &TenantState) -> Result<()> {
         match record {
             GateEvent::ChangeRecorded { content } => {
-                let from = self
-                    .revisions
-                    .get(&content.from)
-                    .ok_or_else(|| Error::not_found("product revision", &content.from))?;
-                if from.product != content.product {
-                    return Err(Error::invalid(
-                        "change",
-                        format!(
-                            "{} is not a revision of product {}",
-                            content.from, content.product
-                        ),
-                    ));
-                }
+                self.revision_of(&content.from, &content.product, "change")?;
                 if self.revisions.contains_key(&content.to)
                     || self.gates.changes.contains_key(&content.to)
                 {
@@ -1325,12 +1310,7 @@ impl ProductState {
                     ));
                 }
                 nonblank("reason", &content.reason)?;
-                let revision = self
-                    .revisions
-                    .get(&content.product_revision)
-                    .ok_or_else(|| {
-                        Error::not_found("product revision", &content.product_revision)
-                    })?;
+                let revision = self.revision(&content.product_revision)?;
                 if self.gates.holds(&content.product_revision, content.level) {
                     return Err(Error::invalid(
                         "acceptance",
@@ -1608,11 +1588,7 @@ impl ProductState {
                     .clone(),
             ),
             GateTarget::Revision(revision) => (
-                self.revisions
-                    .get(revision)
-                    .ok_or_else(|| Error::not_found("product revision", revision))?
-                    .product
-                    .clone(),
+                self.revision(revision)?.product.clone(),
                 vec![revision.clone()],
             ),
         };
@@ -1657,14 +1633,8 @@ impl ProductState {
     /// What a change from one revision to another makes stale. Computed from
     /// hashes; the caller states nothing.
     pub(crate) fn impact(&self, from: &Digest, to: &Digest, env: &Env<'_>) -> Result<ToolResult> {
-        let old = self
-            .revisions
-            .get(from)
-            .ok_or_else(|| Error::not_found("product revision", from))?;
-        let new = self
-            .revisions
-            .get(to)
-            .ok_or_else(|| Error::not_found("product revision", to))?;
+        let old = self.revision(from)?;
+        let new = self.revision(to)?;
         if old.product != new.product || from == to {
             return Err(Error::invalid(
                 "impact",

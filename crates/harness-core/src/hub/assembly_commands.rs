@@ -163,11 +163,7 @@ impl Hub {
         shop: Option<(&TenantId, &TenantState)>,
         revision: &Digest,
     ) -> Result<(AssemblyCheckContent, Vec<u8>)> {
-        let content = state
-            .products
-            .revisions
-            .get(revision)
-            .ok_or_else(|| Error::not_found("product revision", revision))?;
+        let content = state.products.revision(revision)?;
         let worker = self.assembly_worker()?;
         let lines = &content.lines;
 

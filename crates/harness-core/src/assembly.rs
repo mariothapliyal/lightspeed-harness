@@ -460,12 +460,7 @@ impl AssemblyState {
                 Ok(())
             }
             AssemblyEvent::Checked { content } => {
-                let revision = products
-                    .revisions
-                    .get(&content.product_revision)
-                    .ok_or_else(|| {
-                        Error::not_found("product revision", &content.product_revision)
-                    })?;
+                let revision = products.revision(&content.product_revision)?;
                 if !artifacts.contains_key(&content.facts) {
                     return Err(Error::not_found("assembly facts", &content.facts));
                 }

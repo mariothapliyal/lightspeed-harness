@@ -658,10 +658,7 @@ impl ProductState {
         revision: &Digest,
         plan: &AssemblyPlan,
     ) -> Result<ToolResult> {
-        let content = self
-            .revisions
-            .get(revision)
-            .ok_or_else(|| Error::not_found("product revision", revision))?;
+        let content = self.revision(revision)?;
         let mut steps = Vec::new();
         for (index, step) in plan.steps.iter().enumerate() {
             let title = format!("{} (tool: {})", step.title.trim(), step.tool.trim());

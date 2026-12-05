@@ -467,19 +467,7 @@ impl StudyState {
                 ..
             } => {
                 let found = self.open(study)?;
-                let content = products
-                    .revisions
-                    .get(revision)
-                    .ok_or_else(|| Error::not_found("product revision", revision))?;
-                if content.product != found.content.product {
-                    return Err(Error::invalid(
-                        "candidate",
-                        format!(
-                            "{revision} is not a revision of product {}",
-                            found.content.product
-                        ),
-                    ));
-                }
+                products.revision_of(revision, &found.content.product, "candidate")?;
                 if found
                     .candidates
                     .iter()

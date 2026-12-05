@@ -804,10 +804,29 @@ impl ProductState {
         }
     }
 
-    fn revision(&self, revision: &Digest) -> Result<&ProductRevisionContent> {
+    pub(crate) fn revision(&self, revision: &Digest) -> Result<&ProductRevisionContent> {
         self.revisions
             .get(revision)
             .ok_or_else(|| Error::not_found("product revision", revision))
+    }
+
+    /// The revision, when it is a revision of `product`; refused as `what`
+    /// when it is of another product.
+    pub(crate) fn revision_of(
+        &self,
+        revision: &Digest,
+        product: &ProductId,
+        what: &'static str,
+    ) -> Result<&ProductRevisionContent> {
+        let content = self.revision(revision)?;
+        if &content.product == product {
+            Ok(content)
+        } else {
+            Err(Error::invalid(
+                what,
+                format!("{revision} is not a revision of product {product}"),
+            ))
+        }
     }
 
     fn latest(&self, product: &ProductId) -> Option<&Digest> {

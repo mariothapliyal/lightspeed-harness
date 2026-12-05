@@ -889,10 +889,7 @@ impl ProductState {
         {
             return self.draft_from_plan(revision, plan);
         }
-        let content = self
-            .revisions
-            .get(revision)
-            .ok_or_else(|| Error::not_found("product revision", revision))?;
+        let content = self.revision(revision)?;
         let lines = planned_lines(self, revision, 1)?;
         if lines.len() > crate::lots::MAX_ASSEMBLY_STEPS {
             return Err(Error::invalid(
