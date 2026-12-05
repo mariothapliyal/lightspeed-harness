@@ -1327,6 +1327,34 @@ struct ReadOrder: Sendable {
     }
 }
 
+/// At most one read of a kind in flight. A request made while one runs is not started; it marks the
+/// read dirty, and the read runs once more when it ends.
+struct SingleFlight: Sendable, Equatable {
+    private(set) var running = false
+    private(set) var dirty = false
+
+    /// True when the caller should start the read now; false when one is running and will run again.
+    mutating func request() -> Bool {
+        if running {
+            dirty = true
+            return false
+        }
+        running = true
+        dirty = false
+        return true
+    }
+
+    /// Called when a read ends: true when it must run once more.
+    mutating func finish() -> Bool {
+        if dirty {
+            dirty = false
+            return true
+        }
+        running = false
+        return false
+    }
+}
+
 // MARK: - What the hub computed for the Products screens
 
 /// One run of a hub query: the hub's answer (a result or a refusal), or a run

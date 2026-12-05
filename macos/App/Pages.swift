@@ -67,10 +67,7 @@ struct OverviewPage: View {
         }
     }
 
-    private func importSample() {
-        guard let sample = Bundle.main.url(forResource: "plate_with_hole", withExtension: "step") else { return }
-        store.importRequest = ImportRequest(file: sample)
-    }
+    private func importSample() { store.importSample() }
 }
 
 private struct WelcomeHero: View {
@@ -86,11 +83,7 @@ private struct WelcomeHero: View {
                 Text("Import a STEP or STL file. The harness measures it exactly, records each requirement you confirm, checks it against your declared machines and prices it, keeping every result tied to evidence in an append-only log.")
                     .font(Typeface.body).foregroundStyle(Palette.secondary).fixedSize(horizontal: false, vertical: true)
                 HStack(spacing: 8) {
-                    Button {
-                        if let sample = Bundle.main.url(forResource: "plate_with_hole", withExtension: "step") {
-                            store.importRequest = ImportRequest(file: sample)
-                        }
-                    } label: { Label("Import the sample plate", systemImage: "sparkles") }
+                    Button { store.importSample() } label: { Label("Import the sample plate", systemImage: "sparkles") }
                         .buttonStyle(AccentButtonStyle())
                     Button("Choose your own file…") { store.importRequest = ImportRequest() }
                         .buttonStyle(GhostButtonStyle())

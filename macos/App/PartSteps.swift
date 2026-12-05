@@ -138,6 +138,7 @@ struct RequirementsStep: View {
                 HStack(spacing: 8) {
                     Button { readRequest() } label: { Label("Read a request…", systemImage: "doc.text.magnifyingglass") }
                         .buttonStyle(GhostButtonStyle())
+                        .disabled(store.isBusy("requirements:\(part.id)"))
                         .help("Read a plain-text request into requirements and open questions")
                     Button {
                         Task { await store.checkRequirements(revision.id) }

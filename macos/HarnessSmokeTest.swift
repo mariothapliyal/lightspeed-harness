@@ -342,6 +342,11 @@ struct HarnessSmokeTest {
                      "Alerts come from the latest run of each check, not from superseded ones")
         precondition(superseded.latestEvidence("dfm.check", for: "r")?.id == "e3" && superseded.latestEvidence("dfm.check", for: "x") == nil,
                      "The latest record of a check is the last one in the log's order")
+        var flight = SingleFlight()
+        precondition(flight.request() && !flight.request() && !flight.request() && flight.dirty,
+                     "A second and third request while one read runs do not start another")
+        precondition(flight.finish() && !flight.finish() && flight.request(),
+                     "The read runs once more for the requests made meanwhile, then the gate opens")
         let verified = VerifyResult(ok: true, summary: "", eventCount: 50)
         precondition(verified.isCurrent(seq: 50) && verified.status(seq: 50) == "verified"
                      && !verified.isCurrent(seq: 57) && verified.status(seq: 57) == "verified at 50"

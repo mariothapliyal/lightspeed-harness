@@ -26,6 +26,8 @@ struct Banner: Identifiable, Equatable {
     let kind: Kind
     let title: String
     var detail: String?
+    /// True for the notice that a command was not started because another was still running.
+    var isBusyNotice = false
 }
 
 /// Keys for settings shared between the store and the Settings window.
@@ -97,8 +99,10 @@ final class WorkspaceStore: ObservableObject {
     var hubCache = HubCache()
 
     private var refreshOrder = ReadOrder()
-    /// Quote status reads in the order they were asked; only the newest lands.
-    private var statusOrder = 0
+    private var newestRead: Task<Void, Never>?
+    /// At most one quote status read runs; one asked for meanwhile runs once more when it ends.
+    private var statusFlight = SingleFlight()
+    private var wakeObservers: [NSObjectProtocol] = []
     /// Asks for quote statuses again when the next valid quote runs out.
     private var expiryCheck: Task<Void, Never>?
     /// The workspace the state on screen was read from.
@@ -163,9 +167,23 @@ final class WorkspaceStore: ObservableObject {
         harnessVersion = await Task.detached { [executable] in
             Self.version(executable)
         }.value
+        watchForWake()
         await refresh()
-        await refreshQuoteStatuses()
         loaded = true
+    }
+
+    /// A Mac that slept, or an app brought forward again, may hold a quote that ran out meanwhile.
+    private func watchForWake() {
+        guard wakeObservers.isEmpty else { return }
+        let ask: @Sendable (Notification) -> Void = { [weak self] _ in
+            Task { @MainActor in await self?.refreshQuoteStatuses() }
+        }
+        wakeObservers = [
+            NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didWakeNotification, object: nil, queue: .main, using: ask),
+            NotificationCenter.default.addObserver(
+                forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main, using: ask)
+        ]
     }
 
     /// Re-reads the workspace and shop state after settings change or a command runs.
@@ -195,13 +213,27 @@ final class WorkspaceStore: ObservableObject {
     var workspaceKey: String { "\(dataRoot.path)\n\(tenant)\n\(shopTenant)" }
 
     func refresh() async {
-        guard let client, let shopClient else {
+        guard client != nil, shopClient != nil else {
             banner = Banner(kind: .failure, title: "This copy of the app is missing its bundled harness.")
             return
         }
+        let ticket = refreshOrder.next(workspace: workspaceKey)
+        let mine = Task { await self.read(ticket) }
+        newestRead = mine
+        await mine.value
+        // A newer read replaced this one: wait for it, so a caller that looks at the state next sees
+        // what the command it just ran recorded.
+        var waited = mine
+        while let newer = newestRead, newer != waited {
+            waited = newer
+            await newer.value
+        }
+    }
+
+    private func read(_ ticket: ReadTicket) async {
+        guard let client, let shopClient else { return }
         let root = dataRoot
-        let workspace = workspaceKey
-        let ticket = refreshOrder.next(workspace: workspace)
+        let workspace = ticket.workspace
         let snapshot = await Task.detached { () -> Snapshot in
             Self.loadSnapshot(client: client, shopClient: shopClient, root: root)
         }.value
@@ -242,6 +274,10 @@ final class WorkspaceStore: ObservableObject {
             shopReadError = snapshot.shopError ?? "The shop could not be read."
         }
         if moved { invalidateProductInfo() }
+        // A quote that arrived without a command of ours (a render, another writer) has no status yet.
+        if state.quotes.contains(where: { quoteStatus[$0.id] == nil }) {
+            Task { await self.refreshQuoteStatuses() }
+        }
     }
 
     nonisolated private static func loadSnapshot(client: HarnessClient, shopClient: HarnessClient, root: URL) -> Snapshot {
@@ -373,28 +409,43 @@ final class WorkspaceStore: ObservableObject {
             return nil
         }
         // A second click while the first is still running does nothing.
-        guard busy[key] == nil else { return nil }
+        if let running = busy[key] {
+            banner = Banner(kind: .info, title: "Another command is still running",
+                            detail: "\(running) Try again when it has finished.", isBusyNotice: true)
+            return nil
+        }
         busy[key] = message
         defer { busy[key] = nil }
+        // Taken before the command runs: another read may land its event while it works.
+        let seen = (state.seq, shopState.seq)
         do {
             let value = try await Task.detached { try work(runner) }.value
             if let success { banner = Banner(kind: .success, title: success) }
             await refresh()
             // Any change can void or replace a quote: the hub is asked again, after the command
             // returns, so the command's own wait does not include one status read per quote.
-            if changesState { Task { await self.refreshQuoteStatuses() } }
+            if changesState, (state.seq, shopState.seq) != seen { Task { await self.refreshQuoteStatuses() } }
             return value
         } catch {
             let hint = (error as? HarnessError)?.recoveryHint
             banner = Banner(kind: .failure, title: error.localizedDescription, detail: hint)
             await refresh()
             // A command can fail after part of it was recorded, such as an import whose inspection failed.
-            if changesState { Task { await self.refreshQuoteStatuses() } }
+            if changesState, (state.seq, shopState.seq) != seen { Task { await self.refreshQuoteStatuses() } }
             return nil
         }
     }
 
     // MARK: Parts
+
+    /// Opens the import sheet on the sample plate, or says the sample is missing.
+    func importSample() {
+        guard let sample = Bundle.main.url(forResource: "plate_with_hole", withExtension: "step") else {
+            banner = Banner(kind: .failure, title: "The sample file is missing from this copy of the app.")
+            return
+        }
+        importRequest = ImportRequest(file: sample)
+    }
 
     func importPart(_ request: ImportDraft) async {
         let file = request.file
@@ -557,21 +608,23 @@ final class WorkspaceStore: ObservableObject {
     /// Asks the hub whether each quote is valid, expired or void. A quote it could not
     /// be asked about is "unknown", never left showing an older answer.
     func refreshQuoteStatuses() async {
-        guard let client else { return }
-        statusOrder += 1
-        let ticket = statusOrder
-        let workspace = workspaceKey
-        let ids = state.quotes.map(\.id)
-        let statuses = await Task.detached { () -> [String: String] in
-            var result: [String: String] = [:]
-            for id in ids {
-                result[id] = (try? client.getQuote(id).metadata["status"]?.string) ?? QuoteRecord.unknownStatus
+        guard let client, statusFlight.request() else { return }
+        repeat {
+            let workspace = workspaceKey
+            let ids = state.quotes.map(\.id)
+            let statuses = await Task.detached { () -> [String: String] in
+                var result: [String: String] = [:]
+                for id in ids {
+                    result[id] = (try? client.getQuote(id).metadata["status"]?.string) ?? QuoteRecord.unknownStatus
+                }
+                return result
+            }.value
+            // A read asked for meanwhile runs next and lands instead.
+            if workspace == workspaceKey, !statusFlight.dirty {
+                quoteStatus = statuses
+                scheduleExpiryCheck()
             }
-            return result
-        }.value
-        guard ticket == statusOrder, workspace == workspaceKey else { return }
-        quoteStatus = statuses
-        scheduleExpiryCheck()
+        } while statusFlight.finish()
     }
 
     private func scheduleExpiryCheck() {
@@ -580,7 +633,8 @@ final class WorkspaceStore: ObservableObject {
         // A second past the end, as the hub counts a quote expired from its expiry instant; at most a day ahead.
         let seconds = min(max(next.timeIntervalSinceNow, 0) + 1, 86_400)
         expiryCheck = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+            // The continuous clock keeps counting while the Mac sleeps.
+            try? await Task.sleep(until: .now + .seconds(seconds), clock: .continuous)
             guard !Task.isCancelled else { return }
             await self?.refreshQuoteStatuses()
         }

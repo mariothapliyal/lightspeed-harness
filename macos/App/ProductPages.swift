@@ -209,7 +209,7 @@ private struct NewProductSheet: View {
                 }
                 .buttonStyle(AccentButtonStyle())
                 .keyboardShortcut(.defaultAction)
-                .disabled(trimmed.isEmpty || !validIdentifier || taken || sending)
+                .disabled(trimmed.isEmpty || !validIdentifier || taken || sending || store.isBusy("product"))
             }
         }
         .padding(24)
@@ -382,6 +382,7 @@ struct ProductPage: View {
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
+        .disabled(store.isBusy("product"))
         .fixedSize()
         .padding(.horizontal, 4)
         .padding(.vertical, 3)

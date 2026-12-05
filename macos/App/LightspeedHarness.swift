@@ -85,13 +85,7 @@ struct HarnessCommands: Commands {
         }
     }
 
-    private func importSample() {
-        guard let sample = Bundle.main.url(forResource: "plate_with_hole", withExtension: "step") else {
-            store.banner = Banner(kind: .failure, title: "The sample file is missing from this copy of the app.")
-            return
-        }
-        store.importRequest = ImportRequest(file: sample)
-    }
+    private func importSample() { store.importSample() }
 }
 
 // MARK: - Root layout
