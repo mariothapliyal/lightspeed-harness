@@ -50,13 +50,27 @@ impl Lsh {
     }
 
     fn run(&self, worker: Option<&str>, args: &[&str]) -> (i32, Value) {
+        self.run_with("--design-worker", worker, &[], args)
+    }
+
+    /// Runs `lsh` with `worker` given by `flag`, no worker taken from the
+    /// environment except what `envs` sets.
+    fn run_with(
+        &self,
+        flag: &str,
+        worker: Option<&str>,
+        envs: &[(&str, &str)],
+        args: &[&str],
+    ) -> (i32, Value) {
         let mut command = Command::new(env!("CARGO_BIN_EXE_lsh"));
         command
             .args(["--root", &self.path("data")])
             .args(["--tenant", "lightspeed", "--actor", "mario"])
-            .env_remove("LSH_DESIGN_WORKER");
+            .env_remove("LSH_DESIGN_WORKER")
+            .env_remove("LSH_ASSEMBLY_WORKER")
+            .envs(envs.iter().copied());
         if let Some(worker) = worker {
-            command.args(["--design-worker", worker]);
+            command.args([flag, worker]);
         }
         // A worker that hangs the hub fails the test instead of hanging it.
         let stdout = self.root.path().join("stdout.json");
@@ -339,18 +353,11 @@ fn a_failing_slow_or_misdeclared_worker_is_refused_with_its_reason() {
 fn a_bad_worker_declaration_blocks_only_the_commands_that_use_a_worker() {
     let lsh = Lsh::new();
     let missing = lsh.path("no-such-worker.json");
-    let run = |args: &[&str]| {
-        let output = Command::new(env!("CARGO_BIN_EXE_lsh"))
-            .args(["--root", &lsh.path("data")])
-            .args(["--tenant", "lightspeed", "--actor", "mario"])
-            .env("LSH_DESIGN_WORKER", &missing)
-            .env("LSH_ASSEMBLY_WORKER", &missing)
-            .args(args)
-            .output()
-            .unwrap();
-        let value: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
-        (output.status.code().unwrap(), value)
-    };
+    let envs = [
+        ("LSH_DESIGN_WORKER", missing.as_str()),
+        ("LSH_ASSEMBLY_WORKER", missing.as_str()),
+    ];
+    let run = |args: &[&str]| lsh.run_with("--design-worker", None, &envs, args);
     for args in [
         &["product", "create", "p", "P"][..],
         &["state"][..],
@@ -928,21 +935,8 @@ fn an_assembly_worker_run_as_a_process_reports_facts_the_hub_judges() {
         "assembly.json",
         &json!({ "name": "facts-stand-in", "version": "1", "command": ["/bin/sh", script], "pin": ["assembly.sh"], "sandbox": "none", "timeout_seconds": 20 }).to_string(),
     );
-    let run = |worker: Option<&str>, args: &[&str]| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_lsh"));
-        command
-            .args(["--root", &lsh.path("data")])
-            .args(["--tenant", "lightspeed", "--actor", "mario"])
-            .env_remove("LSH_ASSEMBLY_WORKER");
-        if let Some(worker) = worker {
-            command.args(["--assembly-worker", worker]);
-        }
-        let output = command.args(args).output().unwrap();
-        (
-            output.status.code().unwrap(),
-            serde_json::from_slice::<Value>(&output.stdout).unwrap_or(Value::Null),
-        )
-    };
+    let run =
+        |worker: Option<&str>, args: &[&str]| lsh.run_with("--assembly-worker", worker, &[], args);
     let exact = lsh.write(
         "exact.json",
         &json!({ "outputs": { "plate": "plate" } }).to_string(),
