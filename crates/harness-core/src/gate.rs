@@ -454,36 +454,23 @@ impl ProductState {
             text,
             acceptable: false,
         };
-        let quotes = if content.by_hub {
-            content.bound.quotes.clone()
-        } else {
-            Vec::new()
-        };
-        Ok(match stale {
+        let (condition, met) = match stale {
             Some(Stale::RestsOnRejected) => (
                 condition("stale", format!("Requirement \"{statement}\": its latest result rests on an assumption that was answered differently. Verify it again.")),
                 false,
-                Some(digest),
-                Vec::new(),
             ),
             Some(Stale::Superseded) => (
                 condition("stale", format!("Requirement \"{statement}\": the offers, quotes, sourcing policy, structural record or assembly check its latest result used have changed or expired. Run verification.check again.")),
                 false,
-                Some(digest),
-                Vec::new(),
             ),
             None => match (content.outcome, content.truth) {
                 (Outcome::Failed, _) => (
                     condition("failed", format!("Requirement \"{statement}\" failed on this revision: {} Change the design and verify the new revision.", content.finding)),
                     false,
-                    Some(digest),
-                    quotes.clone(),
                 ),
                 (Outcome::Uncertain, _) => (
                     condition("uncertain", format!("Requirement \"{statement}\" could not be decided on this revision: {} An uncertain result blocks like a failure.", content.finding)),
                     false,
-                    Some(digest),
-                    quotes.clone(),
                 ),
                 (Outcome::Passed, Truth::Measured) => (
                     condition(
@@ -494,17 +481,20 @@ impl ProductState {
                         ),
                     ),
                     true,
-                    Some(digest),
-                    quotes.clone(),
                 ),
                 (Outcome::Passed, truth) => (
                     not_measured(format!("is verified by {} only, not by measurement", truth_word(truth))),
                     false,
-                    Some(digest),
-                    quotes.clone(),
                 ),
             },
-        })
+        };
+        // A stale result's quotes are not what the gate rests on.
+        let quotes = if content.by_hub && stale.is_none() {
+            content.bound.quotes.clone()
+        } else {
+            Vec::new()
+        };
+        Ok((condition, met, Some(digest), quotes))
     }
 
     fn gate_assumptions(&self, revision: &Digest, out: &mut Collect) {
