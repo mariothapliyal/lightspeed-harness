@@ -714,26 +714,10 @@ impl ProductState {
                 placement.validate()?;
             }
         }
+        self.require_item(&line.item, tenant)?;
         match &line.item {
-            Item::PartRevision(revision) => {
-                if !tenant.revisions.contains_key(revision) {
-                    return Err(Error::not_found("part revision", revision));
-                }
-            }
-            Item::External(artifact) => {
-                if !tenant.artifacts.contains_key(artifact) {
-                    return Err(Error::not_found("artifact", artifact));
-                }
-            }
-            Item::Catalogue(id) => {
-                if !self.sourcing.catalogue.contains_key(id) {
-                    return Err(Error::not_found("catalogue item", id));
-                }
-            }
+            Item::PartRevision(_) | Item::External(_) | Item::Catalogue(_) => {}
             Item::ProductRevision(child) => {
-                if !self.revisions.contains_key(child) {
-                    return Err(Error::not_found("product revision", child));
-                }
                 if line.quantity.unit != Unit::Each {
                     return Err(Error::invalid(
                         "quantity",
@@ -749,6 +733,25 @@ impl ProductState {
             }
         }
         Ok(())
+    }
+
+    /// Refuses an item that is not recorded in the tenant, naming its kind.
+    pub(crate) fn require_item(&self, item: &Item, tenant: &TenantState) -> Result<()> {
+        let known = match item {
+            Item::PartRevision(revision) => tenant.revisions.contains_key(revision),
+            Item::ProductRevision(revision) => self.revisions.contains_key(revision),
+            Item::External(artifact) => tenant.artifacts.contains_key(artifact),
+            Item::Catalogue(id) => self.sourcing.catalogue.contains_key(id),
+        };
+        if known {
+            return Ok(());
+        }
+        Err(match item {
+            Item::PartRevision(revision) => Error::not_found("part revision", revision),
+            Item::ProductRevision(revision) => Error::not_found("product revision", revision),
+            Item::External(artifact) => Error::not_found("artifact", artifact),
+            Item::Catalogue(id) => Error::not_found("catalogue item", id),
+        })
     }
 
     /// Whether `revision`, or anything nested inside it, is a revision of `product`.
@@ -1217,13 +1220,7 @@ impl ProductState {
     fn where_used(&self, target: &Target, tenant: &TenantState) -> Result<ToolResult> {
         let items: Vec<Item> = match target {
             Target::Item(item) => {
-                let known = match item {
-                    Item::PartRevision(revision) => tenant.revisions.contains_key(revision),
-                    Item::ProductRevision(revision) => self.revisions.contains_key(revision),
-                    Item::External(artifact) => tenant.artifacts.contains_key(artifact),
-                    Item::Catalogue(id) => self.sourcing.catalogue.contains_key(id),
-                };
-                if !known {
+                if self.require_item(item, tenant).is_err() {
                     return Err(Error::not_found("item", item.reference()));
                 }
                 vec![item.clone()]

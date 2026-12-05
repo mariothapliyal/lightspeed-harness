@@ -541,33 +541,13 @@ impl SourcingState {
 
     /// An offer or estimate is for something that exists and can be bought.
     fn check_item(&self, item: &Item, products: &ProductState, tenant: &TenantState) -> Result<()> {
+        products.require_item(item, tenant)?;
         match item {
-            Item::Catalogue(id) => self
-                .catalogue
-                .contains_key(id)
-                .then_some(())
-                .ok_or_else(|| Error::not_found("catalogue item", id)),
-            Item::PartRevision(revision) => tenant
-                .revisions
-                .contains_key(revision)
-                .then_some(())
-                .ok_or_else(|| Error::not_found("part revision", revision)),
-            Item::External(artifact) => tenant
-                .artifacts
-                .contains_key(artifact)
-                .then_some(())
-                .ok_or_else(|| Error::not_found("artifact", artifact)),
-            Item::ProductRevision(revision) => {
-                products
-                    .revisions
-                    .contains_key(revision)
-                    .then_some(())
-                    .ok_or_else(|| Error::not_found("product revision", revision))?;
-                Err(Error::invalid(
-                    "item",
-                    "a sub-assembly is costed from its own lines; price those instead",
-                ))
-            }
+            Item::ProductRevision(_) => Err(Error::invalid(
+                "item",
+                "a sub-assembly is costed from its own lines; price those instead",
+            )),
+            Item::Catalogue(_) | Item::PartRevision(_) | Item::External(_) => Ok(()),
         }
     }
 

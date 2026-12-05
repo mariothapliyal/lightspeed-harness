@@ -462,18 +462,13 @@ impl BuildState {
                     // Naming the designed item again withdraws the substitution.
                     return nonblank("reason", reason);
                 }
-                let known = match item {
-                    Item::PartRevision(revision) => tenant.revisions.contains_key(revision),
-                    Item::External(artifact) => tenant.artifacts.contains_key(artifact),
-                    Item::Catalogue(id) => products.sourcing.catalogue.contains_key(id),
-                    Item::ProductRevision(_) => {
-                        return Err(Error::invalid(
-                            "substitution",
-                            "a sub-assembly is built from its own lines; substitute those",
-                        ))
-                    }
-                };
-                if !known {
+                if let Item::ProductRevision(_) = item {
+                    return Err(Error::invalid(
+                        "substitution",
+                        "a sub-assembly is built from its own lines; substitute those",
+                    ));
+                }
+                if products.require_item(item, tenant).is_err() {
                     return Err(Error::not_found("item", item.reference()));
                 }
                 nonblank("reason", reason)
