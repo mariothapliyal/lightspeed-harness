@@ -331,6 +331,58 @@ fn a_parts_list_is_imported_from_a_file_and_exported_to_one() {
         .unwrap()
         .starts_with("Designator,Kind,"));
 
+    // --out may be a pipe or a device as well as a file: here the text goes
+    // to standard output (a pipe), ahead of the reply.
+    let piped = Command::new(env!("CARGO_BIN_EXE_lsh"))
+        .args(["--root", lsh.root.path().to_str().unwrap()])
+        .args(["--tenant", "acme", "--actor", "mario"])
+        .args(["product", "export", revision, "--format", "csv"])
+        .args(["--out", "/dev/stdout"])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&piped.stdout);
+    assert_eq!(piped.status.code(), Some(0), "{said}");
+    assert!(said.starts_with("Designator,Kind,"), "{said}");
+    assert!(said.contains("\"written_to\": \"/dev/stdout\""), "{said}");
+    // A refused export removes a file it created, and leaves a link that was
+    // there before (even one to nothing) where it was.
+    let unknown = "0".repeat(64);
+    let fresh = lsh.root.path().join("fresh.csv");
+    let dangling = lsh.root.path().join("dangling.csv");
+    std::os::unix::fs::symlink(lsh.root.path().join("nothing.csv"), &dangling).unwrap();
+    for out in [&fresh, &dangling] {
+        let (code, refused) = lsh.run(&[
+            "product",
+            "export",
+            &unknown,
+            "--format",
+            "csv",
+            "--out",
+            out.to_str().unwrap(),
+        ]);
+        assert_eq!(code, 1, "{refused:#}");
+    }
+    assert!(std::fs::symlink_metadata(&fresh).is_err());
+    assert!(std::fs::symlink_metadata(&dangling).is_ok());
+    // A write that fails after the hub answered keeps the text in the reply.
+    if Path::new("/dev/full").exists() {
+        let (code, failed) = lsh.run(&[
+            "product",
+            "export",
+            revision,
+            "--format",
+            "csv",
+            "--out",
+            "/dev/full",
+        ]);
+        assert_eq!(code, 1, "{failed:#}");
+        assert_eq!(failed["ok"], true);
+        assert!(failed["metadata"]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("Designator,Kind,"));
+    }
+
     let (code, _) = lsh.run(&[
         "product",
         "import",

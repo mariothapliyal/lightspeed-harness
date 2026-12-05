@@ -1922,7 +1922,8 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
         Request::Export(command, out) => {
             // The file is opened before the hub is asked, so a path that
             // cannot be written is refused with nothing changed.
-            let existed = out.exists();
+            // A link counts as there before, even one to nothing.
+            let existed = std::fs::symlink_metadata(&out).is_ok();
             let mut file = std::fs::OpenOptions::new()
                 .write(true)
                 .create(true)
@@ -1938,8 +1939,11 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
             }
             if result.ok {
                 if let Some(serde_json::Value::String(text)) = result.metadata.remove("text") {
+                    // Only a regular file is emptied first: a pipe or a
+                    // device (`/dev/stdout`) cannot be, and needs not be.
                     let written = file
-                        .set_len(0)
+                        .metadata()
+                        .and_then(|meta| if meta.is_file() { file.set_len(0) } else { Ok(()) })
                         .and_then(|()| file.write_all(text.as_bytes()));
                     result = match written {
                         Ok(()) => result.meta("written_to", out.to_string_lossy().into_owned()),
