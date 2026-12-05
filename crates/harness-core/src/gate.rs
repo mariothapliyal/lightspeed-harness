@@ -688,13 +688,6 @@ impl ProductState {
         Ok(())
     }
 
-    /// Whether the latest assembly check of a revision still describes the
-    /// product's interfaces and fasteners: the interface set recorded with the
-    /// check is the product's interface set now.
-    fn assembly_is_current(&self, revision: &Digest, product: &ProductId) -> bool {
-        self.assembly.is_current(revision, product)
-    }
-
     /// Whether a person may accept an uncertain assembly check at
     /// `prototype`: only where the hub cannot open a line, or knows no mass
     /// for one. Decided from the reasons the check recorded, not from the
@@ -732,7 +725,7 @@ impl ProductState {
         else {
             return false;
         };
-        self.assembly_is_current(revision, &content.product)
+        self.assembly.is_current(revision, &content.product)
             && record
                 .content
                 .checks
@@ -753,7 +746,7 @@ impl ProductState {
                 "assembly:not_checked",
                 "No assembly check is recorded for this exact revision. Run assembly.check on it.",
             ),
-            Some(record) if !self.assembly_is_current(revision, &content.product) => {
+            Some(record) if !self.assembly.is_current(revision, &content.product) => {
                 out.assembly_check = Some(record.content.facts.clone());
                 out.missing(
                     "assembly:out_of_date",
