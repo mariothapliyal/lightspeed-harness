@@ -681,7 +681,7 @@ fn planned_lines(
                 item,
                 unit: per_unit.unit,
                 route,
-                need: Decimal::parse(&micro_text(u128::from(total)))?,
+                need: Decimal::from_micro(total),
             })
         })
         .collect()
