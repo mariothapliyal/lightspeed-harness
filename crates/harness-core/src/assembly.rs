@@ -296,6 +296,50 @@ pub struct CheckResult {
     pub check: String,
     pub outcome: Outcome,
     pub finding: String,
+    /// Why the check is uncertain, as data the prototype gate decides from.
+    /// Set on `completeness`, `interference` and `mass` when uncertain; left
+    /// out on checks recorded before it was kept, which no person may accept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub because: Option<Uncertain>,
+}
+
+/// The reasons an assembly check could not decide, by line.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Uncertain {
+    /// Part lines with exact geometry and no placement.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_placed: Vec<Designator>,
+    /// Part lines whose geometry is not exact (not STEP).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_exact: Vec<Designator>,
+    /// Lines the hub cannot open: catalogue items, external files and sub-assemblies.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cannot_open: Vec<Designator>,
+    /// The worker was given no instance, so nothing was checked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub nothing_placed: bool,
+    /// Lines with no known mass.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub no_mass: Vec<Designator>,
+    /// The total mass does not fit in milligrams.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mass_too_large: bool,
+}
+
+impl Uncertain {
+    /// True when the only reason a completeness or interference check is
+    /// uncertain is lines the hub cannot open, and something was placed and checked.
+    pub fn only_lines_the_hub_cannot_open(&self) -> bool {
+        self.not_placed.is_empty()
+            && self.not_exact.is_empty()
+            && !self.cannot_open.is_empty()
+            && !self.nothing_placed
+    }
+
+    /// True when the only reason the mass is uncertain is lines with no known mass.
+    pub fn only_unknown_masses(&self) -> bool {
+        !self.no_mass.is_empty() && !self.mass_too_large
+    }
 }
 
 /// One run of the assembly checks on one exact product revision.

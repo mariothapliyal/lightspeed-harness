@@ -1780,3 +1780,189 @@ fn an_assembly_result_is_stale_once_an_interface_is_defined_with_no_re_check() {
     define_joint(&w.hub, 4);
     assert_mass_stale(&w, &first, &mass);
 }
+
+/// A revision of the fixture product with `lines`, its assembly check, and
+/// the prototype condition named `key`.
+fn prototype_condition(hub: &Hub, lines: Value, key: &str) -> (Digest, Value) {
+    let revision = digest(&ok(revise(hub, None, lines, None)), "product_revision");
+    ok(assembly_check(hub, &revision));
+    let prototype = check(hub, &revision, Level::Prototype);
+    let found = prototype.metadata["missing"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|condition| condition["key"] == key)
+        .unwrap_or_else(|| panic!("no {key} in {prototype:#?}"))
+        .clone();
+    (revision, found)
+}
+
+fn screws_line() -> Value {
+    json!({ "designator": "F1", "item": { "catalogue": "screw" }, "quantity": { "value": 4, "unit": "each" }, "route": "buy" })
+}
+
+fn plate_line(plate: &Digest, placed: bool) -> Value {
+    let mut line = json!({ "designator": "P1", "item": { "part_revision": plate }, "quantity": { "value": 1, "unit": "each" }, "route": "buy_custom" });
+    if placed {
+        line["placements"] = json!([{ "at": [0, 0, 0] }]);
+    }
+    line
+}
+
+/// Neither completeness nor interference may be accepted, and an
+/// acceptance of either is refused.
+fn assert_not_acceptable(hub: &Hub, revision: &Digest, keys: &[&str]) {
+    let prototype = check(hub, revision, Level::Prototype);
+    for key in keys {
+        let found = prototype.metadata["missing"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|condition| condition["key"] == *key)
+            .unwrap_or_else(|| panic!("no {key} in {prototype:#?}"))
+            .clone();
+        assert_eq!(found["acceptable"], false, "{found:#}");
+        refused(
+            &accept(hub, "mario", revision, Level::Prototype, key),
+            "not a finding a person may accept",
+        );
+    }
+}
+
+#[test]
+fn prototype_does_not_let_a_person_accept_a_placed_line_with_no_exact_geometry() {
+    let w = world();
+    let hub = &w.hub;
+    let f = fixture(hub);
+    // A part whose geometry is stored as plain text, not STEP.
+    let sketch = PartId::parse("sketch").unwrap();
+    ok(hub.execute(
+        &actor("mario"),
+        Command::CreatePart {
+            part: sketch.clone(),
+            name: "Sketch".into(),
+        },
+    ));
+    let geometry = ok(hub.execute(
+        &actor("mario"),
+        Command::AddArtifact {
+            bytes: b"a box, roughly".to_vec(),
+            media_type: "text/plain".into(),
+            name: None,
+        },
+    ))
+    .artifacts[0]
+        .clone();
+    let sketch_revision = digest(
+        &ok(hub.execute(
+            &actor("mario"),
+            Command::CreateRevision {
+                part: sketch,
+                parent: None,
+                artifacts: BTreeMap::from([("geometry".to_owned(), geometry)]),
+                material: None,
+                quantity: None,
+                units: BTreeMap::new(),
+            },
+        )),
+        "revision",
+    );
+    let (revision, _) = prototype_condition(
+        hub,
+        json!([
+            screws_line(),
+            plate_line(&f.plate, true),
+            { "designator": "P2", "item": { "part_revision": sketch_revision }, "quantity": { "value": 1, "unit": "each" }, "route": "make", "placements": [{ "at": [0, 0, 50] }] }
+        ]),
+        "assembly:completeness:uncertain",
+    );
+    assert_not_acceptable(hub, &revision, &UNCHECKED_LINES);
+}
+
+#[test]
+fn prototype_does_not_let_a_person_accept_an_assembly_check_where_nothing_was_placed() {
+    let w = world();
+    let hub = &w.hub;
+    fixture(hub);
+    // Only bought lines: the hub cannot open any, and nothing is checked at all.
+    let (revision, _) = prototype_condition(
+        hub,
+        json!([screws_line()]),
+        "assembly:completeness:uncertain",
+    );
+    assert_not_acceptable(hub, &revision, &UNCHECKED_LINES);
+}
+
+#[test]
+fn prototype_does_not_let_a_person_accept_a_mass_too_large_to_hold() {
+    let w = world();
+    let hub = &w.hub;
+    let f = fixture(hub);
+    ok(product(
+        hub,
+        "mario",
+        ProductCommand::Sourcing(SourcingCommand::AddCatalogueItem {
+            item: CatalogueId::parse("anvil").unwrap(),
+            content: serde_json::from_value(json!({ "name": "Anvil", "class": "anvil", "attributes": { "mass": { "value": 10_000_000_000_000_u64, "unit": "kg" } } })).unwrap(),
+        }),
+    ));
+    let (revision, mass) = prototype_condition(
+        hub,
+        json!([
+            plate_line(&f.plate, true),
+            { "designator": "W1", "item": { "catalogue": "anvil" }, "quantity": { "value": 2, "unit": "each" }, "route": "buy" }
+        ]),
+        "assembly:mass:uncertain",
+    );
+    assert!(
+        mass["text"].as_str().unwrap().contains("too large"),
+        "{mass:#}"
+    );
+    assert_not_acceptable(hub, &revision, &["assembly:mass:uncertain"]);
+    // The bought line the hub cannot open is still acceptable.
+    ok(accept(
+        hub,
+        "mario",
+        &revision,
+        Level::Prototype,
+        "assembly:completeness:uncertain",
+    ));
+}
+
+#[test]
+fn an_assembly_check_recorded_without_its_reasons_is_never_acceptable() {
+    let w = world();
+    let hub = &w.hub;
+    let f = fixture(hub);
+    let (revision, found) =
+        prototype_condition(hub, lines(&f.plate, 4), "assembly:completeness:uncertain");
+    assert_eq!(found["acceptable"], true);
+    // The same check, as a build before the reasons were kept wrote it.
+    let tenant = actor("mario").tenant;
+    let state = hub.state(&tenant).unwrap();
+    let mut content = state
+        .products
+        .assembly
+        .latest(&revision)
+        .unwrap()
+        .content
+        .clone();
+    for result in &mut content.checks {
+        result.because = None;
+    }
+    let log = FsEventLog::new(w.root.path());
+    log.append_all(
+        &tenant,
+        &ActorId::parse("agent-1").unwrap(),
+        START,
+        None,
+        vec![EventKind::Product {
+            record: ProductEvent::Assembly {
+                record: harness_core::assembly::AssemblyEvent::Checked { content },
+            },
+        }],
+    )
+    .unwrap();
+    let reopened = open(w.root.path(), &w.clock, &w.drift);
+    assert_not_acceptable(&reopened, &revision, &UNCHECKED_LINES);
+}

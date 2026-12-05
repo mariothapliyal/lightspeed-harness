@@ -9,7 +9,7 @@ use super::{Context, Hub, Plan, STEP_MEDIA_TYPE};
 use crate::assembly::{
     fastener_problem, hole_pairs, length_mm, mass_mg, thread_mm, AssemblyCheckContent,
     AssemblyCommand, AssemblyEvent, AssemblyFacts, AssemblyWorker, CheckResult, Fastener, Hole,
-    InterfaceContent, PlacedPart, Placement, AXIS_TOLERANCE, OVERLAP_TOLERANCE_MM3,
+    InterfaceContent, PlacedPart, Placement, Uncertain, AXIS_TOLERANCE, OVERLAP_TOLERANCE_MM3,
 };
 use crate::canonical;
 use crate::error::{Error, Result};
@@ -30,6 +30,15 @@ fn result(check: impl Into<String>, outcome: Outcome, finding: impl Into<String>
         check: check.into(),
         outcome,
         finding: finding.into(),
+        because: None,
+    }
+}
+
+/// An uncertain check with the reasons it records.
+fn uncertain(check: &str, finding: String, because: Uncertain) -> CheckResult {
+    CheckResult {
+        because: Some(because),
+        ..result(check, Outcome::Uncertain, finding)
     }
 }
 
@@ -161,6 +170,8 @@ impl Hub {
         let mut files: Vec<Vec<u8>> = Vec::new();
         let mut part_of_line: BTreeMap<usize, usize> = BTreeMap::new();
         let (mut unplaced, mut not_exact, mut cannot) = (Vec::new(), Vec::new(), Vec::new());
+        // The same lines by designator, for the record.
+        let mut because = Uncertain::default();
         for (index, line) in lines.iter().enumerate() {
             match &line.item {
                 Item::PartRevision(part_revision) => {
@@ -188,25 +199,30 @@ impl Hub {
                         });
                     let Some(geometry) = geometry else {
                         not_exact.push(line.designator.to_string());
+                        because.not_exact.push(line.designator.clone());
                         continue;
                     };
                     part_of_line.insert(index, files.len());
                     files.push(self.artifacts.get(&context.tenant, geometry)?);
                     if line.placements.is_empty() {
                         unplaced.push(line.designator.to_string());
+                        because.not_placed.push(line.designator.clone());
                     }
                 }
                 Item::ProductRevision(_) => {
                     cannot.push(format!("{} (a sub-assembly, not opened)", line.designator));
+                    because.cannot_open.push(line.designator.clone());
                 }
                 Item::Catalogue(_) => {
                     cannot.push(format!(
                         "{} (a catalogue item, with no geometry)",
                         line.designator
                     ));
+                    because.cannot_open.push(line.designator.clone());
                 }
                 Item::External(_) => {
                     cannot.push(format!("{} (an external file, not read)", line.designator));
+                    because.cannot_open.push(line.designator.clone());
                 }
             }
         }
@@ -273,6 +289,7 @@ impl Hub {
         }
         if facts.instances.is_empty() {
             unchecked.push("nothing was placed, so nothing was checked".to_owned());
+            because.nothing_placed = true;
         }
         let mut checks = Vec::new();
 
@@ -288,10 +305,10 @@ impl Hub {
                 ),
             )
         } else {
-            result(
+            uncertain(
                 "completeness",
-                Outcome::Uncertain,
                 format!("Not checked: {}.", unchecked.join("; ")),
+                because.clone(),
             )
         });
 
@@ -336,13 +353,13 @@ impl Hub {
                 format!("{}.", super::bounded_list(&clashes, "; ", "pair(s)")),
             )
         } else if !unchecked.is_empty() {
-            result(
+            uncertain(
                 "interference",
-                Outcome::Uncertain,
                 format!(
                     "No clash among the placed items, but not checked: {}.",
                     unchecked.join("; ")
                 ),
+                because,
             )
         } else {
             result(
@@ -431,6 +448,7 @@ impl Hub {
         // `None` once the total no longer fits; a saturated part mass fails the same way.
         let mut total_mg: Option<u128> = Some(0);
         let mut unknown = Vec::new();
+        let mut no_mass = Vec::new();
         for (index, line) in lines.iter().enumerate() {
             let count = line.quantity.count();
             let each_mg: Option<u128> = match &line.item {
@@ -455,25 +473,35 @@ impl Hub {
                             .and_then(|mg| total.checked_add(mg))
                     });
                 }
-                _ => unknown.push(line.designator.to_string()),
+                _ => {
+                    unknown.push(line.designator.to_string());
+                    no_mass.push(line.designator.clone());
+                }
             }
         }
         let total = total_mg.and_then(|mg| u64::try_from(mg).ok());
         let mass = if unknown.is_empty() { total } else { None };
         checks.push(match mass {
             Some(mg) => result("mass", Outcome::Passed, format!("The assembly weighs {:.3} g.", mg as f64 / 1000.0)),
-            None if !unknown.is_empty() => result(
+            None if !unknown.is_empty() => uncertain(
                 "mass",
-                Outcome::Uncertain,
                 format!(
                     "No mass is known for this line: {}. A part needs a material with a declared density in the shop price book, a catalogue item needs a mass attribute, and each needs a whole count.",
                     super::bounded_list(&unknown, ", ", "line(s)")
                 ),
+                Uncertain {
+                    no_mass,
+                    mass_too_large: total.is_none(),
+                    ..Uncertain::default()
+                },
             ),
-            None => result(
+            None => uncertain(
                 "mass",
-                Outcome::Uncertain,
-                "The total mass is too large to hold in milligrams, so it is not reported; check the part volumes the worker measured.",
+                "The total mass is too large to hold in milligrams, so it is not reported; check the part volumes the worker measured.".to_owned(),
+                Uncertain {
+                    mass_too_large: true,
+                    ..Uncertain::default()
+                },
             ),
         });
 

@@ -696,24 +696,23 @@ impl ProductState {
     }
 
     /// Whether a person may accept an uncertain assembly check at
-    /// `prototype`: only where the hub cannot check a line, or knows no mass
-    /// for one. Decided from the check's name and the revision's lines, not
-    /// from the finding's words: `mass` always; `completeness` and
-    /// `interference` only when every part line is placed, so what is left
-    /// unchecked is a line the hub cannot open; an interface or a fastener
-    /// never.
-    fn assembly_uncertain_acceptable(
-        check: &CheckResult,
-        content: &ProductRevisionContent,
-    ) -> bool {
+    /// `prototype`: only where the hub cannot open a line, or knows no mass
+    /// for one. Decided from the reasons the check recorded, not from the
+    /// finding's words: `completeness` and `interference` only when the only
+    /// reason is lines the hub cannot open and something was placed and
+    /// checked; `mass` only when the only reason is lines with no known mass;
+    /// an interface or a fastener never. A check recorded with no reasons
+    /// (before they were kept) never.
+    fn assembly_uncertain_acceptable(check: &CheckResult) -> bool {
         if check.outcome != Outcome::Uncertain {
             return false;
         }
+        let Some(because) = &check.because else {
+            return false;
+        };
         match check.check.as_str() {
-            "mass" => true,
-            "completeness" | "interference" => content.lines.iter().all(|line| {
-                !matches!(line.item, Item::PartRevision(_)) || !line.placements.is_empty()
-            }),
+            "mass" => because.only_unknown_masses(),
+            "completeness" | "interference" => because.only_lines_the_hub_cannot_open(),
             _ => false,
         }
     }
@@ -734,9 +733,11 @@ impl ProductState {
             return false;
         };
         self.assembly_is_current(revision, &content.product)
-            && record.content.checks.iter().any(|check| {
-                check.check == name && Self::assembly_uncertain_acceptable(check, content)
-            })
+            && record
+                .content
+                .checks
+                .iter()
+                .any(|check| check.check == name && Self::assembly_uncertain_acceptable(check))
     }
 
     fn gate_prototype(
@@ -765,13 +766,19 @@ impl ProductState {
                 for check in &record.content.checks {
                     if check.outcome != Outcome::Passed {
                         all = false;
-                        let acceptable = Self::assembly_uncertain_acceptable(check, content);
+                        let acceptable = Self::assembly_uncertain_acceptable(check);
                         out.missing.push(Condition {
                             key: format!("assembly:{}:{}", check.check, outcome_word(check.outcome)),
                             text: if acceptable {
                                 format!(
-                                    "Assembly check {} is uncertain: {} The hub cannot check this line, or knows no mass for it; a named person may accept it with gate.accept.",
-                                    check.check, check.finding
+                                    "Assembly check {} is uncertain: {} {}; a named person may accept it with gate.accept.",
+                                    check.check,
+                                    check.finding,
+                                    if check.check == "mass" {
+                                        "The hub knows no mass for a line"
+                                    } else {
+                                        "The hub cannot open a line"
+                                    }
                                 )
                             } else {
                                 format!(
