@@ -8,8 +8,8 @@ The work area holds:
   out/           this worker writes one <name>.step per output here
 
 The entry file is run with a global PARAMETERS (name -> float): lengths in
-millimetres (given in mm, cm, m or in), angles in degrees (deg). Any other
-unit is refused before the script runs. It must leave a global OUTPUTS: a dict
+millimetres (given in mm, cm, m or in), angles in degrees (deg), and bare
+numbers (count, ratio). Any other unit is refused before the script runs. It must leave a global OUTPUTS: a dict
 of output name -> build123d shape.
 
 The worker has no authority. It is expected to run with no network and with
