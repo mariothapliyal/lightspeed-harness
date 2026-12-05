@@ -44,7 +44,20 @@ enum JSON: Codable, Sendable, Equatable {
     }
 
     static func parse(_ data: Data) throws -> JSON {
-        try JSONDecoder().decode(JSON.self, from: data)
+        JSON(any: try JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]))
+    }
+
+    /// One value out of `JSONSerialization`. A JSON true or false is the system's boolean
+    /// object; a 1 or a 0 is an ordinary number and stays one.
+    private init(any value: Any) {
+        switch value {
+        case let text as String: self = .string(text)
+        case let number as NSNumber:
+            self = CFGetTypeID(number) == CFBooleanGetTypeID() ? .bool(number.boolValue) : .number(number.doubleValue)
+        case let items as [Any]: self = .array(items.map { JSON(any: $0) })
+        case let fields as [String: Any]: self = .object(fields.mapValues { JSON(any: $0) })
+        default: self = .null
+        }
     }
 
     subscript(key: String) -> JSON? {

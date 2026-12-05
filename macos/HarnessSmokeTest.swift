@@ -28,6 +28,7 @@ struct HarnessSmokeTest {
                      "An older read finishing last is dropped")
         precondition(!order.isCurrent(newer, workspace: "b"), "A read for another workspace is dropped")
 
+        try jsonRules()
         try hubCacheRules()
         let gateLine = Data(#"{"seq":1,"kind":{"type":"product","record":{"record":{"gate_event":"passed"}}}}"#.utf8)
         precondition(LedgerEvent(line: gateLine)?.title == "Product: passed", "A gate event reads as a sentence in Activity")
@@ -455,6 +456,31 @@ struct HarnessSmokeTest {
         }
     }
 
+    /// What the hub's JSON text becomes: a true is a bool and a 1 stays a number, and so on.
+    static func jsonRules() throws {
+        let cases: [(String, JSON)] = [
+            ("true", .bool(true)), ("false", .bool(false)), ("1", .number(1)), ("0", .number(0)),
+            ("[true,1,false,0]", .array([.bool(true), .number(1), .bool(false), .number(0)])),
+            ("null", .null), ("42", .number(42)), ("-7", .number(-7)), ("0.5", .number(0.5)), ("2.25e2", .number(225)),
+            ("9007199254740993", .number(9_007_199_254_740_992)),
+            ("18446744073709551615", .number(1.8446744073709552e19)),
+            ("{}", .object([:])), ("[]", .array([])), ("\"\"", .string("")),
+            ("\"123\"", .string("123")), ("\"true\"", .string("true")), ("\"null\"", .string("null")),
+            ("\"a\\u00e9\\n\"", .string("a\u{e9}\n")),
+            (#"{"a":{"b":[1,{"c":null},"x",[]],"d":false},"e":1.5,"f":"2"}"#,
+             .object(["a": .object(["b": .array([.number(1), .object(["c": .null]), .string("x"), .array([])]),
+                                    "d": .bool(false)]),
+                      "e": .number(1.5), "f": .string("2")])),
+        ]
+        for (text, expected) in cases {
+            let read = try JSON.parse(Data(text.utf8))
+            precondition(read == expected, "JSON text \(text) must read as \(expected)")
+        }
+        for text in ["", "{", "[1,", "nope", "{\"a\":}", "1 2"] {
+            precondition((try? JSON.parse(Data(text.utf8))) == nil, "JSON text \"\(text)\" is not JSON and must be refused")
+        }
+    }
+
     /// The Products screens' cache: answers expire, a failed run never replaces a
     /// good answer, and an answer loaded across a log change is dropped.
     static func hubCacheRules() throws {
@@ -598,6 +624,16 @@ struct HarnessSmokeTest {
         let events = LedgerEvent.read(from: data.appendingPathComponent("workspace/events.jsonl"))
         precondition(events.count == state.seq && events.last?.type == "quote_recorded",
                      "The event log should match the state")
+
+        // A real hub reply: the state dump reads as the same value after it is written out and read again.
+        let raw = try Lsh.run(app.appendingPathComponent("Contents/MacOS/lsh"),
+                              Lsh.arguments(identity: [.value("root", data.path), .value("tenant", "workspace"),
+                                                       .value("actor", "tester")], ["state"]), in: data)
+        let dump = try JSON.parse(raw.stdout)
+        precondition(dump["seq"]?.int == state.seq && dump.object?.isEmpty == false && dump["seq"]?.bool == nil,
+                     "A state dump keeps its sequence number as a number")
+        let again = try JSON.parse(Data(dump.prettyText.utf8))
+        precondition(again == dump, "A real hub reply reads the same after a round trip")
         let verified = try workspace.verify()
         precondition(verified.ok, "The workspace log and files should verify")
 
