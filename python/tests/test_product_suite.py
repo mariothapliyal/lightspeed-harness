@@ -46,7 +46,9 @@ class SuiteCase(unittest.TestCase):
         return next(row for row in shown.metadata["classes"] if row["class"] == design_class)
 
 
-class TestSuite(SuiteCase):
+class TestTasks(unittest.TestCase):
+    """Reads only the task list: no hub is needed."""
+
     def test_the_suite_is_small_but_real(self):
         self.assertEqual({task.design_class for task in TASKS}, {SINGLE, ASSEMBLY})
         self.assertEqual(len(TASKS), 8)
@@ -55,6 +57,8 @@ class TestSuite(SuiteCase):
         self.assertTrue(all(task.held_back for task in TASKS))
         self.assertEqual({task.design_class for task in TASKS if task.gap}, {SINGLE, ASSEMBLY})
 
+
+class TestSuite(SuiteCase):
     def test_two_stand_in_agents_give_two_results_and_only_the_better_one_raises_the_class(self):
         careful = self.runner.run(CarefulAgent(), SINGLE)
         hasty = self.runner.run(HastyAgent(), SINGLE)
