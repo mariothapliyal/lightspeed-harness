@@ -149,13 +149,10 @@ struct ProductsPage: View {
 
 private struct NewProductSheet: View {
     @EnvironmentObject private var store: WorkspaceStore
-    @Environment(\.dismiss) private var dismiss
     @State private var name = ""
     @State private var identifier = ""
     @State private var identifierEdited = false
     @State private var file: URL?
-    @State private var sending = false
-    @State private var failure: Banner?
 
     private var trimmed: String { name.trimmingCharacters(in: .whitespaces) }
     private var validIdentifier: Bool { Format.isIdentifier(identifier) }
@@ -191,25 +188,9 @@ private struct NewProductSheet: View {
             }
             Text("A parts list is a cad-to-bom bom.toml, a CSV or a Markdown table with Name and Qty columns. Rows it cannot read exactly are refused and listed; nothing is guessed.")
                 .font(Typeface.caption).foregroundStyle(Palette.secondary).fixedSize(horizontal: false, vertical: true)
-            SheetFailure(banner: failure)
-            HStack {
-                Spacer()
-                Button("Cancel") { dismiss() }.buttonStyle(GhostButtonStyle()).keyboardShortcut(.cancelAction)
-                Button {
-                    let chosen = file
-                    Task {
-                        sending = true
-                        failure = nil
-                        let made = await store.createProduct(id: identifier, name: trimmed, partsList: chosen)
-                        sending = false
-                        if made { dismiss() } else { failure = store.failureBanner }
-                    }
-                } label: {
-                    BusyLabel(title: "Create", systemImage: "plus", busy: sending)
-                }
-                .buttonStyle(AccentButtonStyle())
-                .keyboardShortcut(.defaultAction)
-                .disabled(trimmed.isEmpty || !validIdentifier || taken || sending || store.isBusy("product"))
+            SheetActions(title: "Create", systemImage: "plus",
+                         enabled: !trimmed.isEmpty && validIdentifier && !taken && !store.isBusy("product")) {
+                await store.createProduct(id: identifier, name: trimmed, partsList: file)
             }
         }
         .padding(24)

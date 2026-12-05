@@ -18,6 +18,42 @@ struct SheetFailure: View {
     }
 }
 
+/// The foot of a sheet that runs a command: the refusal that kept it open, Cancel, and the action. The action is
+/// off while the command runs; the sheet closes only when the command succeeds, else the refusal is shown here.
+/// `enabled` is the sheet's own condition, without the running state.
+struct SheetActions: View {
+    let title: String
+    let systemImage: String
+    var enabled = true
+    let submit: () async -> Bool
+    @EnvironmentObject private var store: WorkspaceStore
+    @Environment(\.dismiss) private var dismiss
+    @State private var sending = false
+    @State private var failure: Banner?
+
+    var body: some View {
+        SheetFailure(banner: failure)
+        HStack {
+            Spacer()
+            Button("Cancel") { dismiss() }.buttonStyle(GhostButtonStyle()).keyboardShortcut(.cancelAction)
+            Button {
+                Task {
+                    sending = true
+                    failure = nil
+                    let done = await submit()
+                    sending = false
+                    if done { dismiss() } else { failure = store.failureBanner }
+                }
+            } label: {
+                BusyLabel(title: title, systemImage: systemImage, busy: sending)
+            }
+            .buttonStyle(AccentButtonStyle())
+            .keyboardShortcut(.defaultAction)
+            .disabled(!enabled || sending)
+        }
+    }
+}
+
 /// Asks for one line of text, such as a reason. It stays open, with what was
 /// typed, until the command succeeds.
 struct TextPromptSheet: View {
@@ -26,36 +62,16 @@ struct TextPromptSheet: View {
     let placeholder: String
     let action: String
     let onSubmit: (String) async -> Bool
-    @EnvironmentObject private var store: WorkspaceStore
-    @Environment(\.dismiss) private var dismiss
     @State private var text = ""
-    @State private var sending = false
-    @State private var failure: Banner?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text(title).font(Typeface.title).foregroundStyle(Palette.text)
             Text(message).font(Typeface.caption).foregroundStyle(Palette.secondary).fixedSize(horizontal: false, vertical: true)
             TextField(placeholder, text: $text).textFieldStyle(.plain).fieldStyle()
-            SheetFailure(banner: failure)
-            HStack {
-                Spacer()
-                Button("Cancel") { dismiss() }.buttonStyle(GhostButtonStyle()).keyboardShortcut(.cancelAction)
-                Button {
-                    let value = text.trimmingCharacters(in: .whitespaces)
-                    Task {
-                        sending = true
-                        failure = nil
-                        let done = await onSubmit(value)
-                        sending = false
-                        if done { dismiss() } else { failure = store.failureBanner }
-                    }
-                } label: {
-                    BusyLabel(title: action, systemImage: "checkmark", busy: sending)
-                }
-                .buttonStyle(AccentButtonStyle())
-                .keyboardShortcut(.defaultAction)
-                .disabled(text.trimmingCharacters(in: .whitespaces).isEmpty || sending)
+            SheetActions(title: action, systemImage: "checkmark",
+                         enabled: !text.trimmingCharacters(in: .whitespaces).isEmpty) {
+                await onSubmit(text.trimmingCharacters(in: .whitespaces))
             }
         }
         .padding(24)
@@ -468,9 +484,6 @@ private struct PolicyPanel: View {
 private struct OfferSheet: View {
     @State var draft: OfferDraft
     @EnvironmentObject private var store: WorkspaceStore
-    @Environment(\.dismiss) private var dismiss
-    @State private var sending = false
-    @State private var failure: Banner?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -501,25 +514,8 @@ private struct OfferSheet: View {
             ForEach(draft.problems, id: \.self) { problem in
                 Text(problem).font(Typeface.caption).foregroundStyle(Palette.warning).fixedSize(horizontal: false, vertical: true)
             }
-            SheetFailure(banner: failure)
-            HStack {
-                Spacer()
-                Button("Cancel") { dismiss() }.buttonStyle(GhostButtonStyle()).keyboardShortcut(.cancelAction)
-                Button {
-                    let ready = draft
-                    Task {
-                        sending = true
-                        failure = nil
-                        let recorded = await store.recordOffer(ready)
-                        sending = false
-                        if recorded { dismiss() } else { failure = store.failureBanner }
-                    }
-                } label: {
-                    BusyLabel(title: "Record offer", systemImage: "plus", busy: sending)
-                }
-                .buttonStyle(AccentButtonStyle())
-                .keyboardShortcut(.defaultAction)
-                .disabled(!draft.isReady || sending)
+            SheetActions(title: "Record offer", systemImage: "plus", enabled: draft.isReady) {
+                await store.recordOffer(draft)
             }
         }
         .padding(24)
@@ -701,13 +697,10 @@ struct SourceRequest: Identifiable {
 private struct SourceSheet: View {
     let request: SourceRequest
     @EnvironmentObject private var store: WorkspaceStore
-    @Environment(\.dismiss) private var dismiss
     @State private var kind = "stock"
     @State private var note = ""
     @State private var offer = ""
     @State private var reference = ""
-    @State private var sending = false
-    @State private var failure: Banner?
 
     /// The hub's answer for the offers of the item actually used.
     private var answer: JSON? {
@@ -761,25 +754,8 @@ private struct SourceSheet: View {
             default:
                 LabeledField(label: "Which stock") { TextField("Bin 12, March batch", text: $note).textFieldStyle(.plain).fieldStyle() }
             }
-            SheetFailure(banner: failure)
-            HStack {
-                Spacer()
-                Button("Cancel") { dismiss() }.buttonStyle(GhostButtonStyle()).keyboardShortcut(.cancelAction)
-                Button {
-                    let chosen = source
-                    Task {
-                        sending = true
-                        failure = nil
-                        let done = await store.setBuildStatus(build: request.build, line: request.line, status: request.status, source: chosen)
-                        sending = false
-                        if done { dismiss() } else { failure = store.failureBanner }
-                    }
-                } label: {
-                    BusyLabel(title: "Mark \(readable(request.status))", systemImage: "checkmark", busy: sending)
-                }
-                .buttonStyle(AccentButtonStyle())
-                .keyboardShortcut(.defaultAction)
-                .disabled(source == nil || sending)
+            SheetActions(title: "Mark \(readable(request.status))", systemImage: "checkmark", enabled: source != nil) {
+                await store.setBuildStatus(build: request.build, line: request.line, status: request.status, source: source)
             }
         }
         .padding(24)
