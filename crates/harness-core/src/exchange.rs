@@ -539,6 +539,8 @@ impl ProductState {
         let mut classed_part = BTreeSet::new();
         for row in &doc.rows {
             let mut reusing = None;
+            // A new catalogue item is added only once its row is accepted.
+            let mut new_item = None;
             let mut refuse = |reason: String| {
                 refused.push(json!({ "at": row.at, "name": row.name, "reason": reason }))
             };
@@ -652,10 +654,7 @@ impl ProductState {
                                 continue;
                             }
                             if let SourcingEvent::CatalogueItemAdded { item, content } = added {
-                                if row.class.is_none() {
-                                    classed_part.insert(item.clone());
-                                }
-                                adding.insert(item, content);
+                                new_item = Some((item, content));
                             }
                         }
                     }
@@ -664,10 +663,6 @@ impl ProductState {
             };
             if let Some(line) = lines.iter().find(|line| line.item == item) {
                 refuse(format!("the item is already line {}", line.designator));
-                if let Item::Catalogue(id) = &item {
-                    adding.remove(id);
-                    classed_part.remove(id);
-                }
                 continue;
             }
             let designator = match row.designator.as_deref() {
@@ -675,18 +670,10 @@ impl ProductState {
                     Ok(designator) if !used.contains(&designator) => designator,
                     Ok(designator) => {
                         refuse(format!("designator {designator} is already used"));
-                        if let Item::Catalogue(id) = &item {
-                            adding.remove(id);
-                            classed_part.remove(id);
-                        }
                         continue;
                     }
                     Err(error) => {
                         refuse(error.to_string());
-                        if let Item::Catalogue(id) = &item {
-                            adding.remove(id);
-                            classed_part.remove(id);
-                        }
                         continue;
                     }
                 },
@@ -705,10 +692,6 @@ impl ProductState {
                     Ok(route) => route,
                     Err(_) => {
                         refuse(format!("route {stated:?} is not make, buy or buy_custom"));
-                        if let Item::Catalogue(id) = &item {
-                            adding.remove(id);
-                            classed_part.remove(id);
-                        }
                         continue;
                     }
                 },
@@ -745,10 +728,6 @@ impl ProductState {
             };
             if let Err(error) = checked {
                 refuse(error.to_string());
-                if let Item::Catalogue(id) = &line.item {
-                    adding.remove(id);
-                    classed_part.remove(id);
-                }
                 continue;
             }
             for link in &row.links {
@@ -758,6 +737,12 @@ impl ProductState {
             used.insert(line.designator.clone());
             imported.push(json!({ "at": row.at, "designator": line.designator, "item": line.item, "quantity": line.quantity }));
             lines.push(line);
+            if let Some((id, content)) = new_item {
+                if row.class.is_none() {
+                    classed_part.insert(id.clone());
+                }
+                adding.insert(id, content);
+            }
         }
         if imported.is_empty() {
             let first = refused.first().map_or_else(
@@ -773,11 +758,7 @@ impl ProductState {
             ));
         }
         let added: Vec<String> = adding.keys().map(ToString::to_string).collect();
-        let given_part: Vec<String> = classed_part
-            .iter()
-            .filter(|id| adding.contains_key(*id))
-            .map(ToString::to_string)
-            .collect();
+        let given_part: Vec<String> = classed_part.iter().map(ToString::to_string).collect();
         for (item, content) in adding {
             events.push(ProductEvent::Sourcing {
                 record: SourcingEvent::CatalogueItemAdded { item, content },
