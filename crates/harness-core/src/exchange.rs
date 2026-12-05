@@ -19,7 +19,7 @@ use crate::product::{
 };
 use crate::result::ToolResult;
 use crate::sourcing::{
-    dollars, two_decimal, AttrValue, CatalogueItem, Env, Gst, SourcingEvent, BASE_CURRENCY,
+    dollars, two_decimal, Amount, AttrValue, CatalogueItem, Env, Gst, SourcingEvent, BASE_CURRENCY,
 };
 use crate::state::{TenantState, MAX_FIELD_LEN};
 
@@ -904,44 +904,39 @@ impl ProductState {
         tenant: &TenantState,
         env: &Env<'_>,
     ) -> Result<String> {
-        let costed = self
+        let build = self
             .sourcing
-            .roll_up(revision, &[build], self, tenant, env)?;
-        let build = costed
-            .metadata
-            .get("builds")
-            .and_then(|builds| builds.get(0))
+            .roll_up(revision, &[build], self, tenant, env)?
+            .builds
+            .into_iter()
+            .next()
             .ok_or_else(|| Error::invalid("cost", "the roll-up returned no build to export"))?;
-        let money =
-            |amount: &Value, field: &str| amount[field].as_u64().map(dollars).unwrap_or_default();
-        let amounts = |amount: &Value| {
-            ["ex_gst_cents", "gst_cents", "incl_gst_cents"].map(|field| money(amount, field))
+        let amounts = |amount: Option<Amount>| match amount {
+            Some(amount) => {
+                [amount.ex_gst_cents, amount.gst_cents, amount.incl_gst_cents].map(dollars)
+            }
+            None => [String::new(), String::new(), String::new()],
         };
         let mut rows = Vec::new();
-        for line in build["lines"].as_array().into_iter().flatten() {
-            let (kind, reference) = serde_json::from_value::<Item>(line["item"].clone())
-                .map(|item| kind_and_reference(&item))
-                .map_or_else(
-                    |_| (String::new(), String::new()),
-                    |(kind, reference)| (kind.to_owned(), reference),
-                );
+        for line in &build.lines {
+            let (kind, reference) = kind_and_reference(&line.item);
             let mut row = vec![
-                text(&line["name"]),
-                kind,
+                text(&line.described["name"]),
+                kind.to_owned(),
                 reference,
-                text(&line["route"]),
-                text(&line["need"]["value"]),
-                text(&line["need"]["unit"]),
-                text(&line["basis"]),
+                text(&json!(line.route)),
+                crate::product::micro_text(line.need),
+                line.unit.as_str().to_owned(),
+                line.cost.basis.to_owned(),
             ];
-            row.extend(amounts(&line["to_buy"]));
-            row.extend(amounts(&line["consumed"]));
-            row.push(text(&line["source"]["supplier"]));
-            row.push(if line["stale"] == true { "yes" } else { "no" }.to_owned());
-            row.push(text(&line["missing"]));
+            row.extend(amounts(line.cost.to_buy));
+            row.extend(amounts(line.cost.consumed));
+            row.push(text(&line.cost.detail["supplier"]));
+            row.push(if line.cost.stale { "yes" } else { "no" }.to_owned());
+            row.push(line.cost.missing.clone().unwrap_or_default());
             rows.push(row);
         }
-        let complete = build["complete"] == true;
+        let complete = build.complete;
         let mut total = vec![
             format!(
                 "Priced total ({})",
@@ -950,20 +945,18 @@ impl ProductState {
             String::new(),
             String::new(),
             String::new(),
-            text(&build["build_quantity"]),
+            build.build_quantity.to_string(),
             "builds".to_owned(),
             String::new(),
         ];
-        total.extend(amounts(&build["priced_to_buy"]));
-        total.extend(amounts(&build["priced_consumed"]));
+        total.extend(amounts(Some(build.priced_to_buy)));
+        total.extend(amounts(Some(build.priced_consumed)));
         total.extend([String::new(), String::new(), String::new()]);
         if !complete {
             if let Some(last) = total.last_mut() {
                 *last = format!(
                     "{} unpriced, {} estimated, {} stale",
-                    text(&build["unpriced_lines"]),
-                    text(&build["estimated_lines"]),
-                    text(&build["stale_lines"])
+                    build.unpriced_lines, build.estimated_lines, build.stale_lines
                 );
             }
         }

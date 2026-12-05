@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 
 use crate::canonical;
 use crate::error::{Error, Result};
-use crate::ids::{ActorId, CatalogueId, Digest};
+use crate::ids::{ActorId, CatalogueId, Digest, ProductId};
 use crate::product::{Decimal, Item, ProductState, Quantity, Route, Unit};
 use crate::result::ToolResult;
 use crate::shop::{round_ratio, QuoteContent, DAY_MS, MICRO};
@@ -487,16 +487,16 @@ pub enum Verdict {
 /// What one flattened line costs at one build quantity.
 pub(crate) struct LineCost {
     pub(crate) basis: &'static str,
-    to_buy: Option<Amount>,
-    consumed: Option<Amount>,
+    pub(crate) to_buy: Option<Amount>,
+    pub(crate) consumed: Option<Amount>,
     pub(crate) stale: bool,
-    supplier: Option<String>,
-    lead_time_days: Option<u32>,
+    pub(crate) supplier: Option<String>,
+    pub(crate) lead_time_days: Option<u32>,
     pub(crate) detail: Value,
-    missing: Option<String>,
+    pub(crate) missing: Option<String>,
     /// The offer or quote it was costed from.
     pub(crate) offer: Option<Digest>,
-    quote: Option<Digest>,
+    pub(crate) quote: Option<Digest>,
 }
 
 impl LineCost {
@@ -955,7 +955,8 @@ impl SourcingState {
                 quantities,
             } => Ok((
                 None,
-                self.roll_up(&revision, &quantities, products, tenant, env)?,
+                self.roll_up(&revision, &quantities, products, tenant, env)?
+                    .into_result(),
             )),
         }
     }
@@ -1190,7 +1191,7 @@ impl SourcingState {
         products: &ProductState,
         tenant: &TenantState,
         env: &Env<'_>,
-    ) -> Result<ToolResult> {
+    ) -> Result<RollUp> {
         let policy = self.policy()?;
         if quantities.is_empty()
             || quantities.len() > MAX_BUILD_QUANTITIES
@@ -1210,7 +1211,7 @@ impl SourcingState {
         let mut quotes_used = BTreeSet::new();
         for &build in quantities {
             let mut lines = Vec::new();
-            let mut subtotals: BTreeMap<&str, Amount> = BTreeMap::new();
+            let mut subtotals: BTreeMap<&'static str, Amount> = BTreeMap::new();
             let mut to_buy = Amount::default();
             let mut consumed = Amount::default();
             let mut missing = Vec::new();
@@ -1223,19 +1224,9 @@ impl SourcingState {
                     .checked_mul(u128::from(build))
                     .ok_or_else(too_large)?;
                 let cost = self.line_cost(item, *route, need, quantity.unit, policy, env);
-                let mut entry = products.describe(item, tenant);
-                let label = ProductState::label(&entry, item);
-                entry["route"] = json!(route);
-                entry["need"] =
-                    json!({ "value": crate::product::micro_text(need), "unit": quantity.unit });
-                entry["basis"] = json!(cost.basis);
-                entry["to_buy"] = json!(cost.to_buy);
-                entry["consumed"] = json!(cost.consumed);
-                entry["stale"] = json!(cost.stale);
-                entry["lead_time_days"] = json!(cost.lead_time_days);
-                entry["source"] = cost.detail.clone();
+                let described = products.describe(item, tenant);
+                let label = ProductState::label(&described, item);
                 if let Some(reason) = &cost.missing {
-                    entry["missing"] = json!(reason);
                     missing.push(format!("{label}: {reason}"));
                 }
                 match cost.basis {
@@ -1261,42 +1252,169 @@ impl SourcingState {
                     Some(days) => longest = Some(longest.map_or(days, |known| known.max(days))),
                     None => lead_not_stated.push(label),
                 }
-                offers_used.extend(cost.offer);
-                quotes_used.extend(cost.quote);
-                lines.push(entry);
+                offers_used.extend(cost.offer.clone());
+                quotes_used.extend(cost.quote.clone());
+                lines.push(CostedLine {
+                    item: item.clone(),
+                    described,
+                    route: *route,
+                    need,
+                    unit: quantity.unit,
+                    cost,
+                });
             }
             let complete = unpriced == 0 && estimated == 0 && stale == 0;
             all_complete &= complete;
-            builds.push(json!({
-                "build_quantity": build,
-                "complete": complete,
-                "lines": lines,
-                "subtotals_to_buy": subtotals,
-                "priced_to_buy": to_buy,
-                "priced_consumed": consumed,
-                "unpriced_lines": unpriced,
-                "estimated_lines": estimated,
-                "stale_lines": stale,
-                "missing": missing,
-                "by_supplier": suppliers
-                    .into_iter()
-                    .map(|(supplier, (lines, to_buy))| json!({ "supplier": supplier, "lines": lines, "to_buy": to_buy }))
-                    .collect::<Vec<_>>(),
-                "lead_time": { "longest_stated_days": longest, "not_stated": lead_not_stated },
-            }));
+            builds.push(BuildCost {
+                build_quantity: build,
+                complete,
+                lines,
+                subtotals_to_buy: subtotals,
+                priced_to_buy: to_buy,
+                priced_consumed: consumed,
+                unpriced_lines: unpriced,
+                estimated_lines: estimated,
+                stale_lines: stale,
+                missing,
+                by_supplier: suppliers,
+                longest_stated_days: longest,
+                lead_not_stated,
+            });
         }
+        Ok(RollUp {
+            product: content.product.clone(),
+            revision: revision.clone(),
+            complete: all_complete,
+            builds,
+            bound: RollUpBound {
+                sourcing_policy: policy.id()?,
+                offers: offers_used,
+                quotes: quotes_used,
+            },
+        })
+    }
+}
+
+/// One flattened line of a cost roll-up: the item's description, what one
+/// build needs of it and what it costs.
+pub(crate) struct CostedLine {
+    pub(crate) item: Item,
+    pub(crate) described: Value,
+    pub(crate) route: Route,
+    /// Millionths of the unit.
+    pub(crate) need: u128,
+    pub(crate) unit: Unit,
+    pub(crate) cost: LineCost,
+}
+
+/// A cost roll-up at one build quantity.
+pub(crate) struct BuildCost {
+    pub(crate) build_quantity: u32,
+    /// No line is unpriced, estimated or stale.
+    pub(crate) complete: bool,
+    pub(crate) lines: Vec<CostedLine>,
+    pub(crate) subtotals_to_buy: BTreeMap<&'static str, Amount>,
+    pub(crate) priced_to_buy: Amount,
+    pub(crate) priced_consumed: Amount,
+    pub(crate) unpriced_lines: u32,
+    pub(crate) estimated_lines: u32,
+    pub(crate) stale_lines: u32,
+    /// "label: reason" for each line with no price.
+    pub(crate) missing: Vec<String>,
+    /// Lines and the amount to buy, by supplier.
+    pub(crate) by_supplier: BTreeMap<String, (u32, Amount)>,
+    pub(crate) longest_stated_days: Option<u32>,
+    /// The labels of the lines that state no lead time.
+    pub(crate) lead_not_stated: Vec<String>,
+}
+
+/// What a cost roll-up used.
+pub(crate) struct RollUpBound {
+    pub(crate) sourcing_policy: Digest,
+    pub(crate) offers: BTreeSet<Digest>,
+    pub(crate) quotes: BTreeSet<Digest>,
+}
+
+/// A cost roll-up of one product revision at one or more build quantities.
+pub(crate) struct RollUp {
+    pub(crate) product: ProductId,
+    pub(crate) revision: Digest,
+    /// Every build's total is complete.
+    pub(crate) complete: bool,
+    pub(crate) builds: Vec<BuildCost>,
+    pub(crate) bound: RollUpBound,
+}
+
+impl RollUp {
+    /// The reply the hub gives for a cost roll-up.
+    pub(crate) fn into_result(self) -> ToolResult {
+        let RollUp {
+            product,
+            revision,
+            complete: all_complete,
+            builds,
+            bound,
+        } = self;
+        let count = builds.len();
+        let builds: Vec<Value> = builds
+            .into_iter()
+            .map(|build| {
+                let lines: Vec<Value> = build
+                    .lines
+                    .into_iter()
+                    .map(|line| {
+                        let CostedLine {
+                            item: _,
+                            described: mut entry,
+                            route,
+                            need,
+                            unit,
+                            cost,
+                        } = line;
+                        entry["route"] = json!(route);
+                        entry["need"] =
+                            json!({ "value": crate::product::micro_text(need), "unit": unit });
+                        entry["basis"] = json!(cost.basis);
+                        entry["to_buy"] = json!(cost.to_buy);
+                        entry["consumed"] = json!(cost.consumed);
+                        entry["stale"] = json!(cost.stale);
+                        entry["lead_time_days"] = json!(cost.lead_time_days);
+                        entry["source"] = cost.detail;
+                        if let Some(reason) = &cost.missing {
+                            entry["missing"] = json!(reason);
+                        }
+                        entry
+                    })
+                    .collect();
+                json!({
+                    "build_quantity": build.build_quantity,
+                    "complete": build.complete,
+                    "lines": lines,
+                    "subtotals_to_buy": build.subtotals_to_buy,
+                    "priced_to_buy": build.priced_to_buy,
+                    "priced_consumed": build.priced_consumed,
+                    "unpriced_lines": build.unpriced_lines,
+                    "estimated_lines": build.estimated_lines,
+                    "stale_lines": build.stale_lines,
+                    "missing": build.missing,
+                    "by_supplier": build.by_supplier
+                        .into_iter()
+                        .map(|(supplier, (lines, to_buy))| json!({ "supplier": supplier, "lines": lines, "to_buy": to_buy }))
+                        .collect::<Vec<_>>(),
+                    "lead_time": { "longest_stated_days": build.longest_stated_days, "not_stated": build.lead_not_stated },
+                })
+            })
+            .collect();
         let mut result = ToolResult::success(format!(
-            "Costed product {} revision {revision} at {} build quantit{}: {}.",
-            content.product,
-            quantities.len(),
-            if quantities.len() == 1 { "y" } else { "ies" },
+            "Costed product {product} revision {revision} at {count} build quantit{}: {}.",
+            if count == 1 { "y" } else { "ies" },
             if all_complete {
                 "every total is complete"
             } else {
                 "at least one total is incomplete"
             }
         ))
-        .meta("product", content.product.as_str())
+        .meta("product", product.as_str())
         .meta("product_revision", revision.as_str())
         .meta("currency", BASE_CURRENCY)
         .meta("complete", all_complete)
@@ -1305,9 +1423,9 @@ impl SourcingState {
             "bound_to",
             json!({
                 "product_revision": revision,
-                "sourcing_policy": policy.id()?,
-                "offers": offers_used,
-                "quotes": quotes_used,
+                "sourcing_policy": bound.sourcing_policy,
+                "offers": bound.offers,
+                "quotes": bound.quotes,
             }),
         )
         .meta(
@@ -1326,7 +1444,7 @@ impl SourcingState {
             );
             result = result.next("Read each build's missing list, then record offers, request quotes or get an alternate approved.");
         }
-        Ok(result)
+        result
     }
 }
 

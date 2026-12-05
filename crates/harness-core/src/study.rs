@@ -11,13 +11,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::json;
 
 use crate::error::{Error, Result};
 use crate::ids::{ActorId, Digest, ProductId, StudyId};
 use crate::product::{ProductEvent, ProductState};
 use crate::result::ToolResult;
-use crate::sourcing::Env;
+use crate::sourcing::{BuildCost, Env};
 use crate::state::{TenantState, MAX_FIELD_LEN};
 use crate::verification::{Method, Outcome, ResultContent, Signed, VerificationEvent};
 
@@ -732,32 +732,31 @@ impl ProductState {
         tenant: &TenantState,
         env: &Env<'_>,
     ) -> Result<std::result::Result<u64, String>> {
-        let costed = |build: u32| -> std::result::Result<Value, String> {
+        let costed = |build: u32| -> std::result::Result<BuildCost, String> {
             self.sourcing
                 .roll_up(revision, &[build], self, tenant, env)
-                .map(|result| result.metadata["builds"][0].clone())
-                .map_err(|error| error.to_string())
+                .map_err(|error| error.to_string())?
+                .builds
+                .into_iter()
+                .next()
+                .ok_or_else(|| "the roll-up returned no build".to_owned())
         };
         Ok(match kind {
             MeasureKind::CostAt { build_quantity } => costed(*build_quantity).and_then(|build| {
-                match (
-                    build["complete"] == true,
-                    build["priced_to_buy"]["ex_gst_cents"].as_u64(),
-                ) {
-                    (true, Some(cents)) => Ok(cents),
-                    _ => Err(
+                if build.complete {
+                    Ok(build.priced_to_buy.ex_gst_cents)
+                } else {
+                    Err(
                         "the cost is incomplete: a line has no price, an estimate or a stale offer"
                             .to_owned(),
-                    ),
+                    )
                 }
             }),
             MeasureKind::LeadTimeAt { build_quantity } => {
                 costed(*build_quantity).and_then(|build| {
-                    let unstated = build["lead_time"]["not_stated"]
-                        .as_array()
-                        .map_or(0, Vec::len);
-                    match build["lead_time"]["longest_stated_days"].as_u64() {
-                        Some(days) if unstated == 0 => Ok(days),
+                    let unstated = build.lead_not_stated.len();
+                    match build.longest_stated_days {
+                        Some(days) if unstated == 0 => Ok(u64::from(days)),
                         _ => Err(format!("{unstated} line(s) state no lead time")),
                     }
                 })

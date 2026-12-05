@@ -563,32 +563,21 @@ impl ProductState {
                 return;
             }
         };
-        let bound = &rolled.metadata["bound_to"];
-        out.sourcing_policy = bound["sourcing_policy"]
-            .as_str()
-            .and_then(|text| Digest::parse(text).ok());
-        for (key, into) in [("offers", &mut out.offers), ("quotes", &mut out.quotes)] {
-            into.extend(
-                bound[key]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|value| Digest::parse(value.as_str()?).ok()),
+        out.sourcing_policy = Some(rolled.bound.sourcing_policy);
+        out.offers.extend(rolled.bound.offers);
+        out.quotes.extend(rolled.bound.quotes);
+        let Some(build) = rolled.builds.into_iter().next() else {
+            out.missing(
+                "cost:not_computed",
+                "The cost at a build quantity of 1 could not be computed: the roll-up returned no build.",
             );
-        }
-        let build = &rolled.metadata["builds"][0];
-        let count = |key: &str| build[key].as_u64().unwrap_or(0);
-        let missing_list = build["missing"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .collect::<Vec<_>>()
-            .join("; ");
+            return;
+        };
+        let missing_list = build.missing.join("; ");
         let (unpriced, estimated, stale) = (
-            count("unpriced_lines"),
-            count("estimated_lines"),
-            count("stale_lines"),
+            build.unpriced_lines,
+            build.estimated_lines,
+            build.stale_lines,
         );
         if unpriced > 0 {
             out.missing("cost:unpriced", format!("{unpriced} line(s) have no price at a build quantity of 1 ({missing_list}). Record an offer, request a quote or record an estimate."));
@@ -607,13 +596,12 @@ impl ProductState {
             }
         }
         if unpriced == 0 && stale == 0 {
-            let total = |key: &str| build["priced_to_buy"][key].as_u64().unwrap_or(0);
             out.met(
                 "cost:known",
                 format!(
                     "The cost to buy one is {} ex GST, {} incl GST{}.",
-                    dollars_text(total("ex_gst_cents")),
-                    dollars_text(total("incl_gst_cents")),
+                    dollars_text(build.priced_to_buy.ex_gst_cents),
+                    dollars_text(build.priced_to_buy.incl_gst_cents),
                     if estimated > 0 {
                         ", partly estimated"
                     } else {
