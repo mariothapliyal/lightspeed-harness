@@ -623,7 +623,6 @@ enum Study {
 }
 
 fn study(action: Study) -> Result<Request, Error> {
-    let wrap = |command| Command::Product(ProductCommand::Study(command));
     let id = |text: &str| StudyId::parse(text);
     let command = match action {
         Study::Open { study, content } => StudyCommand::Open {
@@ -646,11 +645,11 @@ fn study(action: Study) -> Result<Request, Error> {
             note,
         },
         Study::Conclude { study, out } => {
-            let command = wrap(StudyCommand::Conclude { study: id(&study)? });
-            return Ok(match out {
-                Some(out) => Request::Export(Box::new(command), out),
-                None => Request::Command(Box::new(command)),
-            });
+            let command = StudyCommand::Conclude { study: id(&study)? };
+            return Ok(export_or_command(
+                Command::Product(ProductCommand::Study(command)),
+                out,
+            ));
         }
         Study::Choose { study, revision } => StudyCommand::Choose {
             study: id(&study)?,
@@ -658,7 +657,7 @@ fn study(action: Study) -> Result<Request, Error> {
         },
         Study::Show { study } => StudyCommand::Show { study: id(&study)? },
     };
-    Ok(Request::Command(Box::new(wrap(command))))
+    product_request(ProductCommand::Study(command))
 }
 
 #[derive(Subcommand)]
@@ -942,14 +941,20 @@ fn design(action: Design) -> Result<Request, Error> {
             claimed,
         } => {
             let spec: DesignSpec = spec_file(&spec)?;
-            let named_file =
-                |what: &'static str, entry: &str| -> Result<(String, Vec<u8>), Error> {
+            // NAME=FILE entries, each file read; a name given twice is refused.
+            let named_files = |what: &'static str,
+                               entries: &[String]|
+             -> Result<BTreeMap<String, Vec<u8>>, Error> {
+                let mut files = BTreeMap::new();
+                for entry in entries {
                     let (name, file) = key_value(what, entry)?;
-                    Ok((
-                        name.to_owned(),
-                        read_bounded(Path::new(file), MAX_ARTIFACT_BYTES)?,
-                    ))
-                };
+                    let bytes = read_bounded(Path::new(file), MAX_ARTIFACT_BYTES)?;
+                    if files.insert(name.to_owned(), bytes).is_some() {
+                        return Err(Error::invalid(what, format!("{name} is given twice")));
+                    }
+                }
+                Ok(files)
+            };
             if source.is_none() && spec.entry.is_some() {
                 return Err(Error::invalid(
                     "design",
@@ -969,30 +974,17 @@ fn design(action: Design) -> Result<Request, Error> {
                         "give --source <folder> for a script, or --exact NAME=FILE.step for exact geometry",
                     ))
                 }
-                None => {
-                    let mut outputs = BTreeMap::new();
-                    for entry in &exact {
-                        let (name, bytes) = named_file("exact output", entry)?;
-                        if outputs.insert(name.clone(), FileBytes(bytes)).is_some() {
-                            return Err(Error::invalid(
-                                "exact output",
-                                format!("{name} is given twice"),
-                            ));
-                        }
-                    }
-                    SourceInput::Exact { outputs }
-                }
+                None => SourceInput::Exact {
+                    outputs: named_files("exact output", &exact)?
+                        .into_iter()
+                        .map(|(name, bytes)| (name, FileBytes(bytes)))
+                        .collect(),
+                },
             };
-            let mut claims = BTreeMap::new();
-            for entry in &claimed {
-                let (name, bytes) = named_file("claimed output", entry)?;
-                if claims.insert(name.clone(), Digest::of(&bytes)).is_some() {
-                    return Err(Error::invalid(
-                        "claimed output",
-                        format!("{name} is given twice"),
-                    ));
-                }
-            }
+            let claims = named_files("claimed output", &claimed)?
+                .into_iter()
+                .map(|(name, bytes)| (name, Digest::of(&bytes)))
+                .collect();
             let mut outputs = BTreeMap::new();
             for (name, part) in &spec.outputs {
                 outputs.insert(name.clone(), PartId::parse(part)?);
@@ -1196,6 +1188,14 @@ fn research(action: Research) -> Result<Request, Error> {
         }
     };
     Ok(Request::Command(Box::new(Command::Research(command))))
+}
+
+/// The command's reply written to `out` when given, or the command alone.
+fn export_or_command(command: Command, out: Option<PathBuf>) -> Request {
+    match out {
+        Some(out) => Request::Export(Box::new(command), out),
+        None => Request::Command(Box::new(command)),
+    }
 }
 
 fn product_request(command: ProductCommand) -> Result<Request, Error> {
@@ -1583,10 +1583,7 @@ fn product(action: Product) -> Result<Request, Error> {
                 format: format(&stated)?,
                 cost_at: cost_quantity,
             });
-            return Ok(match out {
-                Some(out) => Request::Export(Box::new(command), out),
-                None => Request::Command(Box::new(command)),
-            });
+            return Ok(export_or_command(command, out));
         }
         Product::Estimate { estimate } => {
             return sourcing(SourcingCommand::RecordEstimate {
