@@ -1,0 +1,1933 @@
+== cost full
+{
+  "artifacts": [],
+  "findings": [
+    "At least one total is incomplete: a line has no price, an estimate or a stale offer."
+  ],
+  "metadata": {
+    "assumptions": [
+      "Amounts are NZD cents: ex GST first, then GST and incl GST.",
+      "A priced total sums only the lines that have a price; it is the product's cost only when complete is true.",
+      "To buy counts whole packs. Consumed counts only what the build uses.",
+      "An offer priced without GST has GST added at the declared rate. Freight and duty are not included unless they are lines."
+    ],
+    "bound_to": {
+      "offers": [
+        "56853f42aac3dcd3e648f0e41fb82ae7b5f9c7cece99e1197d3d92b27fd5f740",
+        "8dc1b7a362c6dcd57e29786b90bab05a7d73d3e809344f3e2ddb9dfac2b696ca",
+        "c13d724c4a0c0e5d9bd48e29e27b88dd1f8b07118795a763824ab5ddd3e8620f",
+        "f834a5a8753cf58529aab7b5fd67225a4b6f2994bd85abfc1a737d4d702ce6b1"
+      ],
+      "product_revision": "2caa4d6d8c2b398da79479e05a35202b09014337c654dde68288fbc670f24e96",
+      "quotes": [],
+      "sourcing_policy": "989d7a57d941473cf3165818f5184a458b1739298f53b46ff38aee4233e96b3d"
+    },
+    "builds": [
+      {
+        "build_quantity": 1,
+        "by_supplier": [
+          {
+            "lines": 2,
+            "supplier": "fastener-co",
+            "to_buy": {
+              "ex_gst_cents": 1799,
+              "gst_cents": 270,
+              "incl_gst_cents": 2069
+            }
+          },
+          {
+            "lines": 1,
+            "supplier": "old-co",
+            "to_buy": {
+              "ex_gst_cents": 261,
+              "gst_cents": 39,
+              "incl_gst_cents": 300
+            }
+          },
+          {
+            "lines": 1,
+            "supplier": "us-co",
+            "to_buy": {
+              "ex_gst_cents": 680,
+              "gst_cents": 102,
+              "incl_gst_cents": 782
+            }
+          }
+        ],
+        "complete": false,
+        "estimated_lines": 1,
+        "lead_time": {
+          "longest_stated_days": 12,
+          "not_stated": [
+            "M5 bolt",
+            "M5 pin",
+            "M5 washer"
+          ]
+        },
+        "lines": [
+          {
+            "basis": "none",
+            "class": "hardware",
+            "consumed": null,
+            "item": {
+              "catalogue": "bolt"
+            },
+            "lead_time_days": null,
+            "missing": "no offer is recorded",
+            "name": "M5 bolt",
+            "need": {
+              "unit": "each",
+              "value": "2"
+            },
+            "preferred": false,
+            "route": "buy",
+            "source": null,
+            "stale": false,
+            "to_buy": null
+          },
+          {
+            "basis": "offered",
+            "class": "hardware",
+            "consumed": {
+              "ex_gst_cents": 128,
+              "gst_cents": 19,
+              "incl_gst_cents": 147
+            },
+            "item": {
+              "catalogue": "nut"
+            },
+            "lead_time_days": 12,
+            "name": "M5 nut",
+            "need": {
+              "unit": "each",
+              "value": "4"
+            },
+            "preferred": false,
+            "route": "buy",
+            "source": {
+              "nzd_per_unit": null,
+              "offer": "c13d724c4a0c0e5d9bd48e29e27b88dd1f8b07118795a763824ab5ddd3e8620f",
+              "pack": {
+                "unit": "each",
+                "value": "25"
+              },
+              "pack_price": {
+                "currency": "NZD",
+                "gst": "excluded",
+                "minor_units": 799
+              },
+              "packs": 1,
+              "standing": "match",
+              "supplier": "fastener-co"
+            },
+            "stale": false,
+            "to_buy": {
+              "ex_gst_cents": 799,
+              "gst_cents": 120,
+              "incl_gst_cents": 919
+            }
+          },
+          {
+            "basis": "estimated",
+            "class": "hardware",
+            "consumed": {
+              "ex_gst_cents": 25,
+              "gst_cents": 4,
+              "incl_gst_cents": 29
+            },
+            "item": {
+              "catalogue": "pin"
+            },
+            "lead_time_days": null,
+            "missing": "its cost is an estimate, not a quote or an offer",
+            "name": "M5 pin",
+            "need": {
+              "unit": "each",
+              "value": "1"
+            },
+            "preferred": false,
+            "route": "buy",
+            "source": {
+              "estimate": {
+                "at_ms": 1798678400000,
+                "by": "agent-1",
+                "content": {
+                  "cents_ex_gst": 2500,
+                  "item": {
+                    "catalogue": "pin"
+                  },
+                  "per": {
+                    "unit": "each",
+                    "value": "100"
+                  },
+                  "reason": "Typical price for M5 pins in packs of 100."
+                }
+              }
+            },
+            "stale": false,
+            "to_buy": {
+              "ex_gst_cents": 25,
+              "gst_cents": 4,
+              "incl_gst_cents": 29
+            }
+          },
+          {
+            "basis": "offered",
+            "class": "hardware",
+            "consumed": {
+              "ex_gst_cents": 80,
+              "gst_cents": 12,
+              "incl_gst_cents": 92
+            },
+            "item": {
+              "catalogue": "screw"
+            },
+            "lead_time_days": 3,
+            "name": "M5 screw",
+            "need": {
+              "unit": "each",
+              "value": "4"
+            },
+            "preferred": false,
+            "route": "buy",
+            "source": {
+              "nzd_per_unit": null,
+              "offer": "8dc1b7a362c6dcd57e29786b90bab05a7d73d3e809344f3e2ddb9dfac2b696ca",
+              "pack": {
+                "unit": "each",
+                "value": "50"
+              },
+              "pack_price": {
+                "currency": "NZD",
+                "gst": "included",
+                "minor_units": 1150
+              },
+              "packs": 1,
+              "standing": "match",
+              "supplier": "fastener-co"
+            },
+            "stale": false,
+            "to_buy": {
+              "ex_gst_cents": 1000,
+              "gst_cents": 150,
+              "incl_gst_cents": 1150
+            }
+          },
+          {
+            "basis": "offered",
+            "class": "hardware",
+            "consumed": {
+              "ex_gst_cents": 52,
+              "gst_cents": 8,
+              "incl_gst_cents": 60
+            },
+            "item": {
+              "catalogue": "spacer"
+            },
+            "lead_time_days": 9,
+            "missing": "its offer is past the declared validity period",
+            "name": "M5 spacer",
+            "need": {
+              "unit": "each",
+              "value": "2"
+            },
+            "preferred": false,
+            "route": "buy",
+            "source": {
+              "nzd_per_unit": null,
+              "offer": "56853f42aac3dcd3e648f0e41fb82ae7b5f9c7cece99e1197d3d92b27fd5f740",
+              "pack": {
+                "unit": "each",
+                "value": "10"
+              },
+              "pack_price": {
+                "currency": "NZD",
+                "gst": "included",
+                "minor_units": 300
+              },
+              "packs": 1,
+              "standing": "match",
+              "supplier": "old-co"
+            },
+            "stale": true,
+            "to_buy": {
+              "ex_gst_cents": 261,
+              "gst_cents": 39,
+              "incl_gst_cents": 300
+            }
+          },
+          {
+            "basis": "offered",
+            "class": "hardware",
+            "consumed": {
+              "ex_gst_cents": 54,
+              "gst_cents": 8,
+              "incl_gst_cents": 62
+            },
+            "item": {
+              "catalogue": "washer"
+            },
+            "lead_time_days": null,
+            "name": "M5 washer",
+            "need": {
+              "unit": "each",
+              "value": "8"
+            },
+            "preferred": false,
+            "route": "buy",
+            "source": {
+              "nzd_per_unit": {
+                "as_of": "2026-12-02",
+                "nzd_per_unit": "1.6",
+                "source": "bank rate sheet"
+              },
+              "offer": "f834a5a8753cf58529aab7b5fd67225a4b6f2994bd85abfc1a737d4d702ce6b1",
+              "pack": {
+                "unit": "each",
+                "value": "100"
+              },
+              "pack_price": {
+                "currency": "USD",
+                "gst": "excluded",
+                "minor_units": 425
+              },
+              "packs": 1,
+              "standing": "match",
+              "supplier": "us-co"
+            },
+            "stale": false,
+            "to_buy": {
+              "ex_gst_cents": 680,
+              "gst_cents": 102,
+              "incl_gst_cents": 782
+            }
+          }
+        ],
+        "missing": [
+          "M5 bolt: no offer is recorded",
+          "M5 pin: its cost is an estimate, not a quote or an offer",
+          "M5 spacer: its offer is past the declared validity period"
+        ],
+        "priced_consumed": {
+          "ex_gst_cents": 339,
+          "gst_cents": 51,
+          "incl_gst_cents": 390
+        },
+        "priced_to_buy": {
+          "ex_gst_cents": 2765,
+          "gst_cents": 415,
+          "incl_gst_cents": 3180
+        },
+        "stale_lines": 1,
+        "subtotals_to_buy": {
+          "estimated": {
+            "ex_gst_cents": 25,
+            "gst_cents": 4,
+            "incl_gst_cents": 29
+          },
+          "offered": {
+            "ex_gst_cents": 2740,
+            "gst_cents": 411,
+            "incl_gst_cents": 3151
+          }
+        },
+        "unpriced_lines": 1
+      },
+      {
+        "build_quantity": 10,
+        "by_supplier": [
+          {
+            "lines": 2,
+            "supplier": "fastener-co",
+            "to_buy": {
+              "ex_gst_cents": 2598,
+              "gst_cents": 390,
+              "incl_gst_cents": 2988
+            }
+          },
+          {
+            "lines": 1,
+            "supplier": "old-co",
+            "to_buy": {
+              "ex_gst_cents": 522,
+              "gst_cents": 78,
+              "incl_gst_cents": 600
+            }
+          },
+          {
+            "lines": 1,
+            "supplier": "us-co",
+            "to_buy": {
+              "ex_gst_cents": 680,
+              "gst_cents": 102,
+              "incl_gst_cents": 782
+            }
+          }
+        ],
+        "complete": false,
+        "estimated_lines": 1,
+        "lead_time": {
+          "longest_stated_days": 12,
+          "not_stated": [
+            "M5 bolt",
+            "M5 pin",
+            "M5 washer"
+          ]
+        },
+        "lines": [
+          {
+            "basis": "none",
+            "class": "hardware",
+            "consumed": null,
+            "item": {
+              "catalogue": "bolt"
+            },
+            "lead_time_days": null,
+            "missing": "no offer is recorded",
+            "name": "M5 bolt",
+            "need": {
+              "unit": "each",
+              "value": "20"
+            },
+            "preferred": false,
+            "route": "buy",
+            "source": null,
+            "stale": false,
+            "to_buy": null
+          },
+          {
+            "basis": "offered",
+            "class": "hardware",
+            "consumed": {
+              "ex_gst_cents": 1278,
+              "gst_cents": 192,
+              "incl_gst_cents": 1470
+            },
+            "item": {
+              "catalogue": "nut"
+            },
+            "lead_time_days": 12,
+            "name": "M5 nut",
+            "need": {
+              "unit": "each",
+              "value": "40"
+            },
+            "preferred": false,
+            "route": "buy",
+            "source": {
+              "nzd_per_unit": null,
+              "offer": "c13d724c4a0c0e5d9bd48e29e27b88dd1f8b07118795a763824ab5ddd3e8620f",
+              "pack": {
+                "unit": "each",
+                "value": "25"
+              },
+              "pack_price": {
+                "currency": "NZD",
+                "gst": "excluded",
+                "minor_units": 799
+              },
+              "packs": 2,
+              "standing": "match",
+              "supplier": "fastener-co"
+            },
+            "stale": false,
+            "to_buy": {
+              "ex_gst_cents": 1598,
+              "gst_cents": 240,
+              "incl_gst_cents": 1838
+            }
+          },
+          {
+            "basis": "estimated",
+            "class": "hardware",
+            "consumed": {
+              "ex_gst_cents": 250,
+              "gst_cents": 38,
+              "incl_gst_cents": 288
+            },
+            "item": {
+              "catalogue": "pin"
+            },
+            "lead_time_days": null,
+            "missing": "its cost is an estimate, not a quote or an offer",
+            "name": "M5 pin",
+            "need": {
+              "unit": "each",
+              "value": "10"
+            },
+            "preferred": false,
+            "route": "buy",
+            "source": {
+              "estimate": {
+                "at_ms": 1798678400000,
+                "by": "agent-1",
+                "content": {
+                  "cents_ex_gst": 2500,
+                  "item": {
+                    "catalogue": "pin"
+                  },
+                  "per": {
+                    "unit": "each",
+                    "value": "100"
+                  },
+                  "reason": "Typical price for M5 pins in packs of 100."
+                }
+              }
+            },
+            "stale": false,
+            "to_buy": {
+              "ex_gst_cents": 250,
+              "gst_cents": 38,
+              "incl_gst_cents": 288
+            }
+          },
+          {
+            "basis": "offered",
+            "class": "hardware",
+            "consumed": {
+              "ex_gst_cents": 800,
+              "gst_cents": 120,
+              "incl_gst_cents": 920
+            },
+            "item": {
+              "catalogue": "screw"
+            },
+            "lead_time_days": 3,
+            "name": "M5 screw",
+            "need": {
+              "unit": "each",
+              "value": "40"
+            },
+            "preferred": false,
+            "route": "buy",
+            "source": {
+              "nzd_per_unit": null,
+              "offer": "8dc1b7a362c6dcd57e29786b90bab05a7d73d3e809344f3e2ddb9dfac2b696ca",
+              "pack": {
+                "unit": "each",
+                "value": "50"
+              },
+              "pack_price": {
+                "currency": "NZD",
+                "gst": "included",
+                "minor_units": 1150
+              },
+              "packs": 1,
+              "standing": "match",
+              "supplier": "fastener-co"
+            },
+            "stale": false,
+            "to_buy": {
+              "ex_gst_cents": 1000,
+              "gst_cents": 150,
+              "incl_gst_cents": 1150
+            }
+          },
+          {
+            "basis": "offered",
+            "class": "hardware",
+            "consumed": {
+              "ex_gst_cents": 522,
+              "gst_cents": 78,
+              "incl_gst_cents": 600
+            },
+            "item": {
+              "catalogue": "spacer"
+            },
+            "lead_time_days": 9,
+            "missing": "its offer is past the declared validity period",
+            "name": "M5 spacer",
+            "need": {
+              "unit": "each",
+              "value": "20"
+            },
+            "preferred": false,
+            "route": "buy",
+            "source": {
+              "nzd_per_unit": null,
+              "offer": "56853f42aac3dcd3e648f0e41fb82ae7b5f9c7cece99e1197d3d92b27fd5f740",
+              "pack": {
+                "unit": "each",
+                "value": "10"
+              },
+              "pack_price": {
+                "currency": "NZD",
+                "gst": "included",
+                "minor_units": 300
+              },
+              "packs": 2,
+              "standing": "match",
+              "supplier": "old-co"
+            },
+            "stale": true,
+            "to_buy": {
+              "ex_gst_cents": 522,
+              "gst_cents": 78,
+              "incl_gst_cents": 600
+            }
+          },
+          {
+            "basis": "offered",
+            "class": "hardware",
+            "consumed": {
+              "ex_gst_cents": 544,
+              "gst_cents": 82,
+              "incl_gst_cents": 626
+            },
+            "item": {
+              "catalogue": "washer"
+            },
+            "lead_time_days": null,
+            "name": "M5 washer",
+            "need": {
+              "unit": "each",
+              "value": "80"
+            },
+            "preferred": false,
+            "route": "buy",
+            "source": {
+              "nzd_per_unit": {
+                "as_of": "2026-12-02",
+                "nzd_per_unit": "1.6",
+                "source": "bank rate sheet"
+              },
+              "offer": "f834a5a8753cf58529aab7b5fd67225a4b6f2994bd85abfc1a737d4d702ce6b1",
+              "pack": {
+                "unit": "each",
+                "value": "100"
+              },
+              "pack_price": {
+                "currency": "USD",
+                "gst": "excluded",
+                "minor_units": 425
+              },
+              "packs": 1,
+              "standing": "match",
+              "supplier": "us-co"
+            },
+            "stale": false,
+            "to_buy": {
+              "ex_gst_cents": 680,
+              "gst_cents": 102,
+              "incl_gst_cents": 782
+            }
+          }
+        ],
+        "missing": [
+          "M5 bolt: no offer is recorded",
+          "M5 pin: its cost is an estimate, not a quote or an offer",
+          "M5 spacer: its offer is past the declared validity period"
+        ],
+        "priced_consumed": {
+          "ex_gst_cents": 3394,
+          "gst_cents": 510,
+          "incl_gst_cents": 3904
+        },
+        "priced_to_buy": {
+          "ex_gst_cents": 4050,
+          "gst_cents": 608,
+          "incl_gst_cents": 4658
+        },
+        "stale_lines": 1,
+        "subtotals_to_buy": {
+          "estimated": {
+            "ex_gst_cents": 250,
+            "gst_cents": 38,
+            "incl_gst_cents": 288
+          },
+          "offered": {
+            "ex_gst_cents": 3800,
+            "gst_cents": 570,
+            "incl_gst_cents": 4370
+          }
+        },
+        "unpriced_lines": 1
+      },
+      {
+        "build_quantity": 200,
+        "by_supplier": [
+          {
+            "lines": 2,
+            "supplier": "fastener-co",
+            "to_buy": {
+              "ex_gst_cents": 41568,
+              "gst_cents": 6235,
+              "incl_gst_cents": 47803
+            }
+          },
+          {
+            "lines": 1,
+            "supplier": "old-co",
+            "to_buy": {
+              "ex_gst_cents": 10435,
+              "gst_cents": 1565,
+              "incl_gst_cents": 12000
+            }
+          },
+          {
+            "lines": 1,
+            "supplier": "us-co",
+            "to_buy": {
+              "ex_gst_cents": 10880,
+              "gst_cents": 1632,
+              "incl_gst_cents": 12512
+            }
+          }
+        ],
+        "complete": false,
+        "estimated_lines": 1,
+        "lead_time": {
+          "longest_stated_days": 12,
+          "not_stated": [
+            "M5 bolt",
+            "M5 pin",
+            "M5 washer"
+          ]
+        },
+        "lines": [
+          {
+            "basis": "none",
+            "class": "hardware",
+            "consumed": null,
+            "item": {
+              "catalogue": "bolt"
+            },
+            "lead_time_days": null,
+            "missing": "no offer is recorded",
+            "name": "M5 bolt",
+            "need": {
+              "unit": "each",
+              "value": "400"
+            },
+            "preferred": false,
+            "route": "buy",
+            "source": null,
+            "stale": false,
+            "to_buy": null
+          },
+          {
+            "basis": "offered",
+            "class": "hardware",
+            "consumed": {
+              "ex_gst_cents": 25568,
+              "gst_cents": 3835,
+              "incl_gst_cents": 29403
+            },
+            "item": {
+              "catalogue": "nut"
+            },
+            "lead_time_days": 12,
+            "name": "M5 nut",
+            "need": {
+              "unit": "each",
+              "value": "800"
+            },
+            "preferred": false,
+            "route": "buy",
+            "source": {
+              "nzd_per_unit": null,
+              "offer": "c13d724c4a0c0e5d9bd48e29e27b88dd1f8b07118795a763824ab5ddd3e8620f",
+              "pack": {
+                "unit": "each",
+                "value": "25"
+              },
+              "pack_price": {
+                "currency": "NZD",
+                "gst": "excluded",
+                "minor_units": 799
+              },
+              "packs": 32,
+              "standing": "match",
+              "supplier": "fastener-co"
+            },
+            "stale": false,
+            "to_buy": {
+              "ex_gst_cents": 25568,
+              "gst_cents": 3835,
+              "incl_gst_cents": 29403
+            }
+          },
+          {
+            "basis": "estimated",
+            "class": "hardware",
+            "consumed": {
+              "ex_gst_cents": 5000,
+              "gst_cents": 750,
+              "incl_gst_cents": 5750
+            },
+            "item": {
+              "catalogue": "pin"
+            },
+            "lead_time_days": null,
+            "missing": "its cost is an estimate, not a quote or an offer",
+            "name": "M5 pin",
+            "need": {
+              "unit": "each",
+              "value": "200"
+            },
+            "preferred": false,
+            "route": "buy",
+            "source": {
+              "estimate": {
+                "at_ms": 1798678400000,
+                "by": "agent-1",
+                "content": {
+                  "cents_ex_gst": 2500,
+                  "item": {
+                    "catalogue": "pin"
+                  },
+                  "per": {
+                    "unit": "each",
+                    "value": "100"
+                  },
+                  "reason": "Typical price for M5 pins in packs of 100."
+                }
+              }
+            },
+            "stale": false,
+            "to_buy": {
+              "ex_gst_cents": 5000,
+              "gst_cents": 750,
+              "incl_gst_cents": 5750
+            }
+          },
+          {
+            "basis": "offered",
+            "class": "hardware",
+            "consumed": {
+              "ex_gst_cents": 16000,
+              "gst_cents": 2400,
+              "incl_gst_cents": 18400
+            },
+            "item": {
+              "catalogue": "screw"
+            },
+            "lead_time_days": 3,
+            "name": "M5 screw",
+            "need": {
+              "unit": "each",
+              "value": "800"
+            },
+            "preferred": false,
+            "route": "buy",
+            "source": {
+              "nzd_per_unit": null,
+              "offer": "8dc1b7a362c6dcd57e29786b90bab05a7d73d3e809344f3e2ddb9dfac2b696ca",
+              "pack": {
+                "unit": "each",
+                "value": "50"
+              },
+              "pack_price": {
+                "currency": "NZD",
+                "gst": "included",
+                "minor_units": 1150
+              },
+              "packs": 16,
+              "standing": "match",
+              "supplier": "fastener-co"
+            },
+            "stale": false,
+            "to_buy": {
+              "ex_gst_cents": 16000,
+              "gst_cents": 2400,
+              "incl_gst_cents": 18400
+            }
+          },
+          {
+            "basis": "offered",
+            "class": "hardware",
+            "consumed": {
+              "ex_gst_cents": 10435,
+              "gst_cents": 1565,
+              "incl_gst_cents": 12000
+            },
+            "item": {
+              "catalogue": "spacer"
+            },
+            "lead_time_days": 9,
+            "missing": "its offer is past the declared validity period",
+            "name": "M5 spacer",
+            "need": {
+              "unit": "each",
+              "value": "400"
+            },
+            "preferred": false,
+            "route": "buy",
+            "source": {
+              "nzd_per_unit": null,
+              "offer": "56853f42aac3dcd3e648f0e41fb82ae7b5f9c7cece99e1197d3d92b27fd5f740",
+              "pack": {
+                "unit": "each",
+                "value": "10"
+              },
+              "pack_price": {
+                "currency": "NZD",
+                "gst": "included",
+                "minor_units": 300
+              },
+              "packs": 40,
+              "standing": "match",
+              "supplier": "old-co"
+            },
+            "stale": true,
+            "to_buy": {
+              "ex_gst_cents": 10435,
+              "gst_cents": 1565,
+              "incl_gst_cents": 12000
+            }
+          },
+          {
+            "basis": "offered",
+            "class": "hardware",
+            "consumed": {
+              "ex_gst_cents": 10880,
+              "gst_cents": 1632,
+              "incl_gst_cents": 12512
+            },
+            "item": {
+              "catalogue": "washer"
+            },
+            "lead_time_days": null,
+            "name": "M5 washer",
+            "need": {
+              "unit": "each",
+              "value": "1600"
+            },
+            "preferred": false,
+            "route": "buy",
+            "source": {
+              "nzd_per_unit": {
+                "as_of": "2026-12-02",
+                "nzd_per_unit": "1.6",
+                "source": "bank rate sheet"
+              },
+              "offer": "f834a5a8753cf58529aab7b5fd67225a4b6f2994bd85abfc1a737d4d702ce6b1",
+              "pack": {
+                "unit": "each",
+                "value": "100"
+              },
+              "pack_price": {
+                "currency": "USD",
+                "gst": "excluded",
+                "minor_units": 425
+              },
+              "packs": 16,
+              "standing": "match",
+              "supplier": "us-co"
+            },
+            "stale": false,
+            "to_buy": {
+              "ex_gst_cents": 10880,
+              "gst_cents": 1632,
+              "incl_gst_cents": 12512
+            }
+          }
+        ],
+        "missing": [
+          "M5 bolt: no offer is recorded",
+          "M5 pin: its cost is an estimate, not a quote or an offer",
+          "M5 spacer: its offer is past the declared validity period"
+        ],
+        "priced_consumed": {
+          "ex_gst_cents": 67883,
+          "gst_cents": 10182,
+          "incl_gst_cents": 78065
+        },
+        "priced_to_buy": {
+          "ex_gst_cents": 67883,
+          "gst_cents": 10182,
+          "incl_gst_cents": 78065
+        },
+        "stale_lines": 1,
+        "subtotals_to_buy": {
+          "estimated": {
+            "ex_gst_cents": 5000,
+            "gst_cents": 750,
+            "incl_gst_cents": 5750
+          },
+          "offered": {
+            "ex_gst_cents": 62883,
+            "gst_cents": 9432,
+            "incl_gst_cents": 72315
+          }
+        },
+        "unpriced_lines": 1
+      }
+    ],
+    "complete": false,
+    "currency": "NZD",
+    "product": "stand",
+    "product_revision": "2caa4d6d8c2b398da79479e05a35202b09014337c654dde68288fbc670f24e96"
+  },
+  "next_actions": [
+    "Read each build's missing list, then record offers, request quotes or get an alternate approved."
+  ],
+  "ok": true,
+  "recovery_hint": null,
+  "summary": "Costed product stand revision 2caa4d6d8c2b398da79479e05a35202b09014337c654dde68288fbc670f24e96 at 3 build quantities: at least one total is incomplete."
+}
+== export full Csv
+Name,Kind,Reference,Route,Need,Unit,Basis,To buy ex GST (NZD),To buy GST,To buy incl GST,Consumed ex GST (NZD),Consumed GST,Consumed incl GST,Supplier,Stale,Missing
+M5 bolt,catalogue,bolt,buy,20,each,none,,,,,,,,no,no offer is recorded
+M5 nut,catalogue,nut,buy,40,each,offered,15.98,2.40,18.38,12.78,1.92,14.70,fastener-co,no,
+M5 pin,catalogue,pin,buy,10,each,estimated,2.50,0.38,2.88,2.50,0.38,2.88,,no,"its cost is an estimate, not a quote or an offer"
+M5 screw,catalogue,screw,buy,40,each,offered,10.00,1.50,11.50,8.00,1.20,9.20,fastener-co,no,
+M5 spacer,catalogue,spacer,buy,20,each,offered,5.22,0.78,6.00,5.22,0.78,6.00,old-co,yes,its offer is past the declared validity period
+M5 washer,catalogue,washer,buy,80,each,offered,6.80,1.02,7.82,5.44,0.82,6.26,us-co,no,
+Priced total (INCOMPLETE),,,,10,builds,,40.50,6.08,46.58,33.94,5.10,39.04,,,"1 unpriced, 1 estimated, 1 stale"
+
+== export full Markdown
+| Name | Kind | Reference | Route | Need | Unit | Basis | To buy ex GST (NZD) | To buy GST | To buy incl GST | Consumed ex GST (NZD) | Consumed GST | Consumed incl GST | Supplier | Stale | Missing |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| M5 bolt | catalogue | bolt | buy | 20 | each | none |  |  |  |  |  |  |  | no | no offer is recorded |
+| M5 nut | catalogue | nut | buy | 40 | each | offered | 15.98 | 2.40 | 18.38 | 12.78 | 1.92 | 14.70 | fastener-co | no |  |
+| M5 pin | catalogue | pin | buy | 10 | each | estimated | 2.50 | 0.38 | 2.88 | 2.50 | 0.38 | 2.88 |  | no | its cost is an estimate, not a quote or an offer |
+| M5 screw | catalogue | screw | buy | 40 | each | offered | 10.00 | 1.50 | 11.50 | 8.00 | 1.20 | 9.20 | fastener-co | no |  |
+| M5 spacer | catalogue | spacer | buy | 20 | each | offered | 5.22 | 0.78 | 6.00 | 5.22 | 0.78 | 6.00 | old-co | yes | its offer is past the declared validity period |
+| M5 washer | catalogue | washer | buy | 80 | each | offered | 6.80 | 1.02 | 7.82 | 5.44 | 0.82 | 6.26 | us-co | no |  |
+| Priced total (INCOMPLETE) |  |  |  | 10 | builds |  | 40.50 | 6.08 | 46.58 | 33.94 | 5.10 | 39.04 |  |  | 1 unpriced, 1 estimated, 1 stale |
+
+== cost priced
+{
+  "artifacts": [],
+  "findings": [],
+  "metadata": {
+    "assumptions": [
+      "Amounts are NZD cents: ex GST first, then GST and incl GST.",
+      "A priced total sums only the lines that have a price; it is the product's cost only when complete is true.",
+      "To buy counts whole packs. Consumed counts only what the build uses.",
+      "An offer priced without GST has GST added at the declared rate. Freight and duty are not included unless they are lines."
+    ],
+    "bound_to": {
+      "offers": [
+        "8dc1b7a362c6dcd57e29786b90bab05a7d73d3e809344f3e2ddb9dfac2b696ca",
+        "c13d724c4a0c0e5d9bd48e29e27b88dd1f8b07118795a763824ab5ddd3e8620f"
+      ],
+      "product_revision": "2c3508892bc58f5e558a36321f0189268031bfe26532194ab30a6b048e218f34",
+      "quotes": [],
+      "sourcing_policy": "989d7a57d941473cf3165818f5184a458b1739298f53b46ff38aee4233e96b3d"
+    },
+    "builds": [
+      {
+        "build_quantity": 1,
+        "by_supplier": [
+          {
+            "lines": 2,
+            "supplier": "fastener-co",
+            "to_buy": {
+              "ex_gst_cents": 1799,
+              "gst_cents": 270,
+              "incl_gst_cents": 2069
+            }
+          }
+        ],
+        "complete": true,
+        "estimated_lines": 0,
+        "lead_time": {
+          "longest_stated_days": 12,
+          "not_stated": []
+        },
+        "lines": [
+          {
+            "basis": "offered",
+            "class": "hardware",
+            "consumed": {
+              "ex_gst_cents": 128,
+              "gst_cents": 19,
+              "incl_gst_cents": 147
+            },
+            "item": {
+              "catalogue": "nut"
+            },
+            "lead_time_days": 12,
+            "name": "M5 nut",
+            "need": {
+              "unit": "each",
+              "value": "4"
+            },
+            "preferred": false,
+            "route": "buy",
+            "source": {
+              "nzd_per_unit": null,
+              "offer": "c13d724c4a0c0e5d9bd48e29e27b88dd1f8b07118795a763824ab5ddd3e8620f",
+              "pack": {
+                "unit": "each",
+                "value": "25"
+              },
+              "pack_price": {
+                "currency": "NZD",
+                "gst": "excluded",
+                "minor_units": 799
+              },
+              "packs": 1,
+              "standing": "match",
+              "supplier": "fastener-co"
+            },
+            "stale": false,
+            "to_buy": {
+              "ex_gst_cents": 799,
+              "gst_cents": 120,
+              "incl_gst_cents": 919
+            }
+          },
+          {
+            "basis": "offered",
+            "class": "hardware",
+            "consumed": {
+              "ex_gst_cents": 80,
+              "gst_cents": 12,
+              "incl_gst_cents": 92
+            },
+            "item": {
+              "catalogue": "screw"
+            },
+            "lead_time_days": 3,
+            "name": "M5 screw",
+            "need": {
+              "unit": "each",
+              "value": "4"
+            },
+            "preferred": false,
+            "route": "buy",
+            "source": {
+              "nzd_per_unit": null,
+              "offer": "8dc1b7a362c6dcd57e29786b90bab05a7d73d3e809344f3e2ddb9dfac2b696ca",
+              "pack": {
+                "unit": "each",
+                "value": "50"
+              },
+              "pack_price": {
+                "currency": "NZD",
+                "gst": "included",
+                "minor_units": 1150
+              },
+              "packs": 1,
+              "standing": "match",
+              "supplier": "fastener-co"
+            },
+            "stale": false,
+            "to_buy": {
+              "ex_gst_cents": 1000,
+              "gst_cents": 150,
+              "incl_gst_cents": 1150
+            }
+          }
+        ],
+        "missing": [],
+        "priced_consumed": {
+          "ex_gst_cents": 208,
+          "gst_cents": 31,
+          "incl_gst_cents": 239
+        },
+        "priced_to_buy": {
+          "ex_gst_cents": 1799,
+          "gst_cents": 270,
+          "incl_gst_cents": 2069
+        },
+        "stale_lines": 0,
+        "subtotals_to_buy": {
+          "offered": {
+            "ex_gst_cents": 1799,
+            "gst_cents": 270,
+            "incl_gst_cents": 2069
+          }
+        },
+        "unpriced_lines": 0
+      },
+      {
+        "build_quantity": 10,
+        "by_supplier": [
+          {
+            "lines": 2,
+            "supplier": "fastener-co",
+            "to_buy": {
+              "ex_gst_cents": 2598,
+              "gst_cents": 390,
+              "incl_gst_cents": 2988
+            }
+          }
+        ],
+        "complete": true,
+        "estimated_lines": 0,
+        "lead_time": {
+          "longest_stated_days": 12,
+          "not_stated": []
+        },
+        "lines": [
+          {
+            "basis": "offered",
+            "class": "hardware",
+            "consumed": {
+              "ex_gst_cents": 1278,
+              "gst_cents": 192,
+              "incl_gst_cents": 1470
+            },
+            "item": {
+              "catalogue": "nut"
+            },
+            "lead_time_days": 12,
+            "name": "M5 nut",
+            "need": {
+              "unit": "each",
+              "value": "40"
+            },
+            "preferred": false,
+            "route": "buy",
+            "source": {
+              "nzd_per_unit": null,
+              "offer": "c13d724c4a0c0e5d9bd48e29e27b88dd1f8b07118795a763824ab5ddd3e8620f",
+              "pack": {
+                "unit": "each",
+                "value": "25"
+              },
+              "pack_price": {
+                "currency": "NZD",
+                "gst": "excluded",
+                "minor_units": 799
+              },
+              "packs": 2,
+              "standing": "match",
+              "supplier": "fastener-co"
+            },
+            "stale": false,
+            "to_buy": {
+              "ex_gst_cents": 1598,
+              "gst_cents": 240,
+              "incl_gst_cents": 1838
+            }
+          },
+          {
+            "basis": "offered",
+            "class": "hardware",
+            "consumed": {
+              "ex_gst_cents": 800,
+              "gst_cents": 120,
+              "incl_gst_cents": 920
+            },
+            "item": {
+              "catalogue": "screw"
+            },
+            "lead_time_days": 3,
+            "name": "M5 screw",
+            "need": {
+              "unit": "each",
+              "value": "40"
+            },
+            "preferred": false,
+            "route": "buy",
+            "source": {
+              "nzd_per_unit": null,
+              "offer": "8dc1b7a362c6dcd57e29786b90bab05a7d73d3e809344f3e2ddb9dfac2b696ca",
+              "pack": {
+                "unit": "each",
+                "value": "50"
+              },
+              "pack_price": {
+                "currency": "NZD",
+                "gst": "included",
+                "minor_units": 1150
+              },
+              "packs": 1,
+              "standing": "match",
+              "supplier": "fastener-co"
+            },
+            "stale": false,
+            "to_buy": {
+              "ex_gst_cents": 1000,
+              "gst_cents": 150,
+              "incl_gst_cents": 1150
+            }
+          }
+        ],
+        "missing": [],
+        "priced_consumed": {
+          "ex_gst_cents": 2078,
+          "gst_cents": 312,
+          "incl_gst_cents": 2390
+        },
+        "priced_to_buy": {
+          "ex_gst_cents": 2598,
+          "gst_cents": 390,
+          "incl_gst_cents": 2988
+        },
+        "stale_lines": 0,
+        "subtotals_to_buy": {
+          "offered": {
+            "ex_gst_cents": 2598,
+            "gst_cents": 390,
+            "incl_gst_cents": 2988
+          }
+        },
+        "unpriced_lines": 0
+      },
+      {
+        "build_quantity": 200,
+        "by_supplier": [
+          {
+            "lines": 2,
+            "supplier": "fastener-co",
+            "to_buy": {
+              "ex_gst_cents": 41568,
+              "gst_cents": 6235,
+              "incl_gst_cents": 47803
+            }
+          }
+        ],
+        "complete": true,
+        "estimated_lines": 0,
+        "lead_time": {
+          "longest_stated_days": 12,
+          "not_stated": []
+        },
+        "lines": [
+          {
+            "basis": "offered",
+            "class": "hardware",
+            "consumed": {
+              "ex_gst_cents": 25568,
+              "gst_cents": 3835,
+              "incl_gst_cents": 29403
+            },
+            "item": {
+              "catalogue": "nut"
+            },
+            "lead_time_days": 12,
+            "name": "M5 nut",
+            "need": {
+              "unit": "each",
+              "value": "800"
+            },
+            "preferred": false,
+            "route": "buy",
+            "source": {
+              "nzd_per_unit": null,
+              "offer": "c13d724c4a0c0e5d9bd48e29e27b88dd1f8b07118795a763824ab5ddd3e8620f",
+              "pack": {
+                "unit": "each",
+                "value": "25"
+              },
+              "pack_price": {
+                "currency": "NZD",
+                "gst": "excluded",
+                "minor_units": 799
+              },
+              "packs": 32,
+              "standing": "match",
+              "supplier": "fastener-co"
+            },
+            "stale": false,
+            "to_buy": {
+              "ex_gst_cents": 25568,
+              "gst_cents": 3835,
+              "incl_gst_cents": 29403
+            }
+          },
+          {
+            "basis": "offered",
+            "class": "hardware",
+            "consumed": {
+              "ex_gst_cents": 16000,
+              "gst_cents": 2400,
+              "incl_gst_cents": 18400
+            },
+            "item": {
+              "catalogue": "screw"
+            },
+            "lead_time_days": 3,
+            "name": "M5 screw",
+            "need": {
+              "unit": "each",
+              "value": "800"
+            },
+            "preferred": false,
+            "route": "buy",
+            "source": {
+              "nzd_per_unit": null,
+              "offer": "8dc1b7a362c6dcd57e29786b90bab05a7d73d3e809344f3e2ddb9dfac2b696ca",
+              "pack": {
+                "unit": "each",
+                "value": "50"
+              },
+              "pack_price": {
+                "currency": "NZD",
+                "gst": "included",
+                "minor_units": 1150
+              },
+              "packs": 16,
+              "standing": "match",
+              "supplier": "fastener-co"
+            },
+            "stale": false,
+            "to_buy": {
+              "ex_gst_cents": 16000,
+              "gst_cents": 2400,
+              "incl_gst_cents": 18400
+            }
+          }
+        ],
+        "missing": [],
+        "priced_consumed": {
+          "ex_gst_cents": 41568,
+          "gst_cents": 6235,
+          "incl_gst_cents": 47803
+        },
+        "priced_to_buy": {
+          "ex_gst_cents": 41568,
+          "gst_cents": 6235,
+          "incl_gst_cents": 47803
+        },
+        "stale_lines": 0,
+        "subtotals_to_buy": {
+          "offered": {
+            "ex_gst_cents": 41568,
+            "gst_cents": 6235,
+            "incl_gst_cents": 47803
+          }
+        },
+        "unpriced_lines": 0
+      }
+    ],
+    "complete": true,
+    "currency": "NZD",
+    "product": "stand",
+    "product_revision": "2c3508892bc58f5e558a36321f0189268031bfe26532194ab30a6b048e218f34"
+  },
+  "next_actions": [],
+  "ok": true,
+  "recovery_hint": null,
+  "summary": "Costed product stand revision 2c3508892bc58f5e558a36321f0189268031bfe26532194ab30a6b048e218f34 at 3 build quantities: every total is complete."
+}
+== export priced Csv
+Name,Kind,Reference,Route,Need,Unit,Basis,To buy ex GST (NZD),To buy GST,To buy incl GST,Consumed ex GST (NZD),Consumed GST,Consumed incl GST,Supplier,Stale,Missing
+M5 nut,catalogue,nut,buy,40,each,offered,15.98,2.40,18.38,12.78,1.92,14.70,fastener-co,no,
+M5 screw,catalogue,screw,buy,40,each,offered,10.00,1.50,11.50,8.00,1.20,9.20,fastener-co,no,
+Priced total (complete),,,,10,builds,,25.98,3.90,29.88,20.78,3.12,23.90,,,
+
+== export priced Markdown
+| Name | Kind | Reference | Route | Need | Unit | Basis | To buy ex GST (NZD) | To buy GST | To buy incl GST | Consumed ex GST (NZD) | Consumed GST | Consumed incl GST | Supplier | Stale | Missing |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| M5 nut | catalogue | nut | buy | 40 | each | offered | 15.98 | 2.40 | 18.38 | 12.78 | 1.92 | 14.70 | fastener-co | no |  |
+| M5 screw | catalogue | screw | buy | 40 | each | offered | 10.00 | 1.50 | 11.50 | 8.00 | 1.20 | 9.20 | fastener-co | no |  |
+| Priced total (complete) |  |  |  | 10 | builds |  | 25.98 | 3.90 | 29.88 | 20.78 | 3.12 | 23.90 |  |  |  |
+
+== checks full
+{
+  "artifacts": [],
+  "findings": [],
+  "metadata": {
+    "checks": [
+      {
+        "finding": "1 line(s) use a stale offer, so the lead time cannot be compared with 10 day(s); record current offers.",
+        "outcome": "uncertain",
+        "requirement": "0d5434dd8ef13dea465b1e14cc43b1690590e2e8fbac38e71b042ebd98691af0",
+        "statement": "A limit the roll-up decides."
+      },
+      {
+        "finding": "The cost is incomplete ($27.65 ex GST priced so far), so it cannot be compared with the limit of $50.00 ex GST.",
+        "outcome": "uncertain",
+        "requirement": "6a2da93c7255cb99453d6ad099979821c2e68f15ddf7d5320269bb620458f2e3",
+        "statement": "A limit the roll-up decides."
+      }
+    ],
+    "event_digest": "83a13005ba6eae78d7bba6ecf76a6fe96f81258504ce73af39fadf223b40061b",
+    "event_seq": 25,
+    "passed": false,
+    "product_revision": "2caa4d6d8c2b398da79479e05a35202b09014337c654dde68288fbc670f24e96"
+  },
+  "next_actions": [
+    "Read every requirement's state with verification.matrix."
+  ],
+  "ok": true,
+  "recovery_hint": null,
+  "summary": "Ran 2 check(s) on product revision 2caa4d6d8c2b398da79479e05a35202b09014337c654dde68288fbc670f24e96: not all passed."
+}
+== gate Concept full
+{
+  "artifacts": [],
+  "findings": [],
+  "metadata": {
+    "basis": {
+      "as_of_ms": 1798678400000,
+      "requirements": [
+        "0d5434dd8ef13dea465b1e14cc43b1690590e2e8fbac38e71b042ebd98691af0",
+        "6a2da93c7255cb99453d6ad099979821c2e68f15ddf7d5320269bb620458f2e3"
+      ]
+    },
+    "held": false,
+    "level": "concept",
+    "met": [
+      {
+        "acceptable": false,
+        "key": "requirements:confirmed",
+        "text": "2 confirmed requirement(s)."
+      },
+      {
+        "acceptable": false,
+        "key": "revision:lines",
+        "text": "The revision has 6 line(s)."
+      }
+    ],
+    "missing": [],
+    "passed": true,
+    "product_revision": "2caa4d6d8c2b398da79479e05a35202b09014337c654dde68288fbc670f24e96"
+  },
+  "next_actions": [
+    "A named person records it with gate.pass 2caa4d6d8c2b398da79479e05a35202b09014337c654dde68288fbc670f24e96 concept."
+  ],
+  "ok": true,
+  "recovery_hint": null,
+  "summary": "Gate concept for revision 2caa4d6d8c2b: nothing is missing; 2 condition(s) met, 0 missing."
+}
+== gate Prototype full
+{
+  "artifacts": [],
+  "findings": [
+    "This revision does not hold concept. Pass concept for this exact revision first; a level never carries over from another revision.",
+    "No assembly check is recorded for this exact revision. Run assembly.check on it.",
+    "1 line(s) have no price at a build quantity of 1 (M5 bolt: no offer is recorded; M5 pin: its cost is an estimate, not a quote or an offer; M5 spacer: its offer is past the declared validity period). Record an offer, request a quote or record an estimate.",
+    "1 line(s) are costed from an offer past its validity period. Record a current offer."
+  ],
+  "metadata": {
+    "basis": {
+      "as_of_ms": 1798678400000,
+      "offers": [
+        "56853f42aac3dcd3e648f0e41fb82ae7b5f9c7cece99e1197d3d92b27fd5f740",
+        "8dc1b7a362c6dcd57e29786b90bab05a7d73d3e809344f3e2ddb9dfac2b696ca",
+        "c13d724c4a0c0e5d9bd48e29e27b88dd1f8b07118795a763824ab5ddd3e8620f",
+        "f834a5a8753cf58529aab7b5fd67225a4b6f2994bd85abfc1a737d4d702ce6b1"
+      ],
+      "requirements": [
+        "0d5434dd8ef13dea465b1e14cc43b1690590e2e8fbac38e71b042ebd98691af0",
+        "6a2da93c7255cb99453d6ad099979821c2e68f15ddf7d5320269bb620458f2e3"
+      ],
+      "sourcing_policy": "989d7a57d941473cf3165818f5184a458b1739298f53b46ff38aee4233e96b3d"
+    },
+    "held": false,
+    "level": "prototype",
+    "met": [
+      {
+        "acceptable": false,
+        "key": "cost:estimated",
+        "text": "1 line(s) are costed from a declared estimate, which this level allows."
+      },
+      {
+        "acceptable": false,
+        "key": "requirements:methods",
+        "text": "Every one of 2 confirmed requirement(s) names a method."
+      },
+      {
+        "acceptable": false,
+        "key": "lines:routes",
+        "text": "Every line has a route: a line cannot be recorded without one."
+      }
+    ],
+    "missing": [
+      {
+        "acceptable": false,
+        "key": "level:concept:not_passed",
+        "text": "This revision does not hold concept. Pass concept for this exact revision first; a level never carries over from another revision."
+      },
+      {
+        "acceptable": false,
+        "key": "assembly:not_checked",
+        "text": "No assembly check is recorded for this exact revision. Run assembly.check on it."
+      },
+      {
+        "acceptable": false,
+        "key": "cost:unpriced",
+        "text": "1 line(s) have no price at a build quantity of 1 (M5 bolt: no offer is recorded; M5 pin: its cost is an estimate, not a quote or an offer; M5 spacer: its offer is past the declared validity period). Record an offer, request a quote or record an estimate."
+      },
+      {
+        "acceptable": false,
+        "key": "cost:stale",
+        "text": "1 line(s) are costed from an offer past its validity period. Record a current offer."
+      }
+    ],
+    "passed": false,
+    "product_revision": "2caa4d6d8c2b398da79479e05a35202b09014337c654dde68288fbc670f24e96"
+  },
+  "next_actions": [],
+  "ok": true,
+  "recovery_hint": null,
+  "summary": "Gate prototype for revision 2caa4d6d8c2b: not met; 3 condition(s) met, 4 missing."
+}
+== gate Pilot full
+{
+  "artifacts": [],
+  "findings": [
+    "This revision does not hold prototype. Pass prototype for this exact revision first; a level never carries over from another revision.",
+    "No finished build of this exact revision exists. Start one with build.start and close it with build.finish.",
+    "Requirement \"A limit the roll-up decides.\": the offers, quotes, sourcing policy, structural record or assembly check its latest result used have changed or expired. Run verification.check again.",
+    "Requirement \"A limit the roll-up decides.\": the offers, quotes, sourcing policy, structural record or assembly check its latest result used have changed or expired. Run verification.check again.",
+    "1 line(s) have no price at a build quantity of 1 (M5 bolt: no offer is recorded; M5 pin: its cost is an estimate, not a quote or an offer; M5 spacer: its offer is past the declared validity period). Record an offer, request a quote or record an estimate.",
+    "1 line(s) are costed from an offer past its validity period. Record a current offer.",
+    "1 line(s) are costed from an estimate, not a quote or an offer. Record an offer or request a quote."
+  ],
+  "metadata": {
+    "basis": {
+      "as_of_ms": 1798678400000,
+      "offers": [
+        "56853f42aac3dcd3e648f0e41fb82ae7b5f9c7cece99e1197d3d92b27fd5f740",
+        "8dc1b7a362c6dcd57e29786b90bab05a7d73d3e809344f3e2ddb9dfac2b696ca",
+        "c13d724c4a0c0e5d9bd48e29e27b88dd1f8b07118795a763824ab5ddd3e8620f",
+        "f834a5a8753cf58529aab7b5fd67225a4b6f2994bd85abfc1a737d4d702ce6b1"
+      ],
+      "requirements": [
+        "0d5434dd8ef13dea465b1e14cc43b1690590e2e8fbac38e71b042ebd98691af0",
+        "6a2da93c7255cb99453d6ad099979821c2e68f15ddf7d5320269bb620458f2e3"
+      ],
+      "results": [
+        "aeae3bd83417651d0c379ecc7c7b2a271fbada2661c065ece97a30bc5e1687e6",
+        "c1a1ee087ba2ab813469882d47135e2390c2b90a4597c18e936704ec9a3f585c"
+      ],
+      "sourcing_policy": "989d7a57d941473cf3165818f5184a458b1739298f53b46ff38aee4233e96b3d"
+    },
+    "held": false,
+    "level": "pilot",
+    "met": [],
+    "missing": [
+      {
+        "acceptable": false,
+        "key": "level:prototype:not_passed",
+        "text": "This revision does not hold prototype. Pass prototype for this exact revision first; a level never carries over from another revision."
+      },
+      {
+        "acceptable": false,
+        "key": "build:none_finished",
+        "text": "No finished build of this exact revision exists. Start one with build.start and close it with build.finish."
+      },
+      {
+        "acceptable": false,
+        "key": "requirement:0d5434dd8ef13dea465b1e14cc43b1690590e2e8fbac38e71b042ebd98691af0:stale",
+        "text": "Requirement \"A limit the roll-up decides.\": the offers, quotes, sourcing policy, structural record or assembly check its latest result used have changed or expired. Run verification.check again."
+      },
+      {
+        "acceptable": false,
+        "key": "requirement:6a2da93c7255cb99453d6ad099979821c2e68f15ddf7d5320269bb620458f2e3:stale",
+        "text": "Requirement \"A limit the roll-up decides.\": the offers, quotes, sourcing policy, structural record or assembly check its latest result used have changed or expired. Run verification.check again."
+      },
+      {
+        "acceptable": false,
+        "key": "cost:unpriced",
+        "text": "1 line(s) have no price at a build quantity of 1 (M5 bolt: no offer is recorded; M5 pin: its cost is an estimate, not a quote or an offer; M5 spacer: its offer is past the declared validity period). Record an offer, request a quote or record an estimate."
+      },
+      {
+        "acceptable": false,
+        "key": "cost:stale",
+        "text": "1 line(s) are costed from an offer past its validity period. Record a current offer."
+      },
+      {
+        "acceptable": false,
+        "key": "cost:estimated",
+        "text": "1 line(s) are costed from an estimate, not a quote or an offer. Record an offer or request a quote."
+      }
+    ],
+    "passed": false,
+    "product_revision": "2caa4d6d8c2b398da79479e05a35202b09014337c654dde68288fbc670f24e96"
+  },
+  "next_actions": [],
+  "ok": true,
+  "recovery_hint": null,
+  "summary": "Gate pilot for revision 2caa4d6d8c2b: not met; 0 condition(s) met, 7 missing."
+}
+== checks priced
+{
+  "artifacts": [],
+  "findings": [],
+  "metadata": {
+    "checks": [
+      {
+        "finding": "The longest lead time is 12 day(s); the limit is 10.",
+        "outcome": "failed",
+        "requirement": "0d5434dd8ef13dea465b1e14cc43b1690590e2e8fbac38e71b042ebd98691af0",
+        "statement": "A limit the roll-up decides."
+      },
+      {
+        "finding": "Cost to buy 1 is $17.99 ex GST; the limit is $50.00 ex GST.",
+        "outcome": "passed",
+        "requirement": "6a2da93c7255cb99453d6ad099979821c2e68f15ddf7d5320269bb620458f2e3",
+        "statement": "A limit the roll-up decides."
+      }
+    ],
+    "event_digest": "cfaa95c96daca7605d260b3ff37a8055752072e9b16b26b5d186d73b1552c8d9",
+    "event_seq": 27,
+    "passed": false,
+    "product_revision": "2c3508892bc58f5e558a36321f0189268031bfe26532194ab30a6b048e218f34"
+  },
+  "next_actions": [
+    "Read every requirement's state with verification.matrix."
+  ],
+  "ok": true,
+  "recovery_hint": null,
+  "summary": "Ran 2 check(s) on product revision 2c3508892bc58f5e558a36321f0189268031bfe26532194ab30a6b048e218f34: not all passed."
+}
+== gate Concept priced
+{
+  "artifacts": [],
+  "findings": [],
+  "metadata": {
+    "basis": {
+      "as_of_ms": 1798678400000,
+      "requirements": [
+        "0d5434dd8ef13dea465b1e14cc43b1690590e2e8fbac38e71b042ebd98691af0",
+        "6a2da93c7255cb99453d6ad099979821c2e68f15ddf7d5320269bb620458f2e3"
+      ]
+    },
+    "held": false,
+    "level": "concept",
+    "met": [
+      {
+        "acceptable": false,
+        "key": "requirements:confirmed",
+        "text": "2 confirmed requirement(s)."
+      },
+      {
+        "acceptable": false,
+        "key": "revision:lines",
+        "text": "The revision has 2 line(s)."
+      }
+    ],
+    "missing": [],
+    "passed": true,
+    "product_revision": "2c3508892bc58f5e558a36321f0189268031bfe26532194ab30a6b048e218f34"
+  },
+  "next_actions": [
+    "A named person records it with gate.pass 2c3508892bc58f5e558a36321f0189268031bfe26532194ab30a6b048e218f34 concept."
+  ],
+  "ok": true,
+  "recovery_hint": null,
+  "summary": "Gate concept for revision 2c3508892bc5: nothing is missing; 2 condition(s) met, 0 missing."
+}
+== gate Prototype priced
+{
+  "artifacts": [],
+  "findings": [
+    "This revision does not hold concept. Pass concept for this exact revision first; a level never carries over from another revision.",
+    "No assembly check is recorded for this exact revision. Run assembly.check on it."
+  ],
+  "metadata": {
+    "basis": {
+      "as_of_ms": 1798678400000,
+      "offers": [
+        "8dc1b7a362c6dcd57e29786b90bab05a7d73d3e809344f3e2ddb9dfac2b696ca",
+        "c13d724c4a0c0e5d9bd48e29e27b88dd1f8b07118795a763824ab5ddd3e8620f"
+      ],
+      "requirements": [
+        "0d5434dd8ef13dea465b1e14cc43b1690590e2e8fbac38e71b042ebd98691af0",
+        "6a2da93c7255cb99453d6ad099979821c2e68f15ddf7d5320269bb620458f2e3"
+      ],
+      "sourcing_policy": "989d7a57d941473cf3165818f5184a458b1739298f53b46ff38aee4233e96b3d"
+    },
+    "held": false,
+    "level": "prototype",
+    "met": [
+      {
+        "acceptable": false,
+        "key": "cost:known",
+        "text": "The cost to buy one is $17.99 ex GST, $20.69 incl GST."
+      },
+      {
+        "acceptable": false,
+        "key": "requirements:methods",
+        "text": "Every one of 2 confirmed requirement(s) names a method."
+      },
+      {
+        "acceptable": false,
+        "key": "lines:routes",
+        "text": "Every line has a route: a line cannot be recorded without one."
+      }
+    ],
+    "missing": [
+      {
+        "acceptable": false,
+        "key": "level:concept:not_passed",
+        "text": "This revision does not hold concept. Pass concept for this exact revision first; a level never carries over from another revision."
+      },
+      {
+        "acceptable": false,
+        "key": "assembly:not_checked",
+        "text": "No assembly check is recorded for this exact revision. Run assembly.check on it."
+      }
+    ],
+    "passed": false,
+    "product_revision": "2c3508892bc58f5e558a36321f0189268031bfe26532194ab30a6b048e218f34"
+  },
+  "next_actions": [],
+  "ok": true,
+  "recovery_hint": null,
+  "summary": "Gate prototype for revision 2c3508892bc5: not met; 3 condition(s) met, 2 missing."
+}
+== gate Pilot priced
+{
+  "artifacts": [],
+  "findings": [
+    "This revision does not hold prototype. Pass prototype for this exact revision first; a level never carries over from another revision.",
+    "No finished build of this exact revision exists. Start one with build.start and close it with build.finish.",
+    "Requirement \"A limit the roll-up decides.\" failed on this revision: The longest lead time is 12 day(s); the limit is 10. Change the design and verify the new revision.",
+    "Requirement \"A limit the roll-up decides.\" is verified by inferred analysis only, not by measurement. Record an inspection or test of a built unit of this revision, or a named person accepts it with gate.accept."
+  ],
+  "metadata": {
+    "basis": {
+      "as_of_ms": 1798678400000,
+      "offers": [
+        "8dc1b7a362c6dcd57e29786b90bab05a7d73d3e809344f3e2ddb9dfac2b696ca",
+        "c13d724c4a0c0e5d9bd48e29e27b88dd1f8b07118795a763824ab5ddd3e8620f"
+      ],
+      "requirements": [
+        "0d5434dd8ef13dea465b1e14cc43b1690590e2e8fbac38e71b042ebd98691af0",
+        "6a2da93c7255cb99453d6ad099979821c2e68f15ddf7d5320269bb620458f2e3"
+      ],
+      "results": [
+        "1207c175bd7797b048109cde16ac1668bc19559d988dfcf15b44e3e5f59ccb67",
+        "98b19724c3e1b6e99ba6038739359edbe8b7d2f2a749f50ae3ebca385fb634d6"
+      ],
+      "sourcing_policy": "989d7a57d941473cf3165818f5184a458b1739298f53b46ff38aee4233e96b3d"
+    },
+    "held": false,
+    "level": "pilot",
+    "met": [
+      {
+        "acceptable": false,
+        "key": "cost:known",
+        "text": "The cost to buy one is $17.99 ex GST, $20.69 incl GST."
+      }
+    ],
+    "missing": [
+      {
+        "acceptable": false,
+        "key": "level:prototype:not_passed",
+        "text": "This revision does not hold prototype. Pass prototype for this exact revision first; a level never carries over from another revision."
+      },
+      {
+        "acceptable": false,
+        "key": "build:none_finished",
+        "text": "No finished build of this exact revision exists. Start one with build.start and close it with build.finish."
+      },
+      {
+        "acceptable": false,
+        "key": "requirement:0d5434dd8ef13dea465b1e14cc43b1690590e2e8fbac38e71b042ebd98691af0:failed",
+        "text": "Requirement \"A limit the roll-up decides.\" failed on this revision: The longest lead time is 12 day(s); the limit is 10. Change the design and verify the new revision."
+      },
+      {
+        "acceptable": true,
+        "key": "requirement:6a2da93c7255cb99453d6ad099979821c2e68f15ddf7d5320269bb620458f2e3:not_measured",
+        "text": "Requirement \"A limit the roll-up decides.\" is verified by inferred analysis only, not by measurement. Record an inspection or test of a built unit of this revision, or a named person accepts it with gate.accept."
+      }
+    ],
+    "passed": false,
+    "product_revision": "2c3508892bc58f5e558a36321f0189268031bfe26532194ab30a6b048e218f34"
+  },
+  "next_actions": [
+    "A named person may accept a finding marked acceptable with gate.accept, giving a reason."
+  ],
+  "ok": true,
+  "recovery_hint": null,
+  "summary": "Gate pilot for revision 2c3508892bc5: not met; 1 condition(s) met, 4 missing."
+}
+== study candidate full
+{
+  "artifacts": [],
+  "findings": [
+    "measure cost_at_10_cents_ex_gst is not known: the cost is incomplete: a line has no price, an estimate or a stale offer",
+    "measure lead_time_at_10_days is not known: 3 line(s) state no lead time"
+  ],
+  "metadata": {
+    "candidates": 1,
+    "candidates_left": 4,
+    "evaluation": {
+      "gates": [],
+      "measures": [
+        {
+          "name": "cost_at_10_cents_ex_gst",
+          "note": "the cost is incomplete: a line has no price, an estimate or a stale offer",
+          "value": null
+        },
+        {
+          "name": "lead_time_at_10_days",
+          "note": "3 line(s) state no lead time",
+          "value": null
+        }
+      ],
+      "ranked": false,
+      "reasons": [
+        "measure cost_at_10_cents_ex_gst is not known: the cost is incomplete: a line has no price, an estimate or a stale offer",
+        "measure lead_time_at_10_days is not known: 3 line(s) state no lead time"
+      ]
+    },
+    "event_digest": "f8c19b32dc59598dcc99f710179b854409cc9ad778aa7c630ebb043b33bd60db",
+    "event_seq": 29,
+    "product_revision": "2caa4d6d8c2b398da79479e05a35202b09014337c654dde68288fbc670f24e96",
+    "ranked": false,
+    "study": "cost"
+  },
+  "next_actions": [],
+  "ok": true,
+  "recovery_hint": null,
+  "summary": "Added candidate 2caa4d6d8c2b to study cost: it is kept on record and not ranked."
+}
+== study candidate priced
+{
+  "artifacts": [],
+  "findings": [],
+  "metadata": {
+    "candidates": 2,
+    "candidates_left": 3,
+    "evaluation": {
+      "gates": [],
+      "measures": [
+        {
+          "name": "cost_at_10_cents_ex_gst",
+          "note": null,
+          "value": 2598
+        },
+        {
+          "name": "lead_time_at_10_days",
+          "note": null,
+          "value": 12
+        }
+      ],
+      "ranked": true,
+      "reasons": []
+    },
+    "event_digest": "b5d1dc63ac0eea6477c0f13c3a74f92e803e05bae8b37c03a1f1b2323d6a4e59",
+    "event_seq": 30,
+    "product_revision": "2c3508892bc58f5e558a36321f0189268031bfe26532194ab30a6b048e218f34",
+    "ranked": true,
+    "study": "cost"
+  },
+  "next_actions": [],
+  "ok": true,
+  "recovery_hint": null,
+  "summary": "Added candidate 2c3508892bc5 to study cost: it will be ranked."
+}
+== log
+{"seq":1,"at_ms":1796000000000,"tenant":"lightspeed","actor":"mario","kind":{"type":"product","record":{"kind":"sourcing","record":{"sourcing":"policy_declared","content":{"offer_validity_days":30,"gst_basis_points":1500,"approvers":["mario"],"fx":{"USD":{"nzd_per_unit":"1.6","source":"bank rate sheet","as_of":"2026-12-02"}}}}}},"prev":"0000000000000000000000000000000000000000000000000000000000000000","digest":"8313abe3c6cf3027242dac375eb6d448206eb8cd09783dfe54ce65cd5a373405"}
+{"seq":2,"at_ms":1796000000000,"tenant":"lightspeed","actor":"mario","kind":{"type":"product","record":{"kind":"sourcing","record":{"sourcing":"catalogue_item_added","item":"screw","content":{"name":"M5 screw","class":"hardware","attributes":{"size":{"text":"m5"}}}}}},"prev":"8313abe3c6cf3027242dac375eb6d448206eb8cd09783dfe54ce65cd5a373405","digest":"1505006df56ff1c0dcb40ba0f513a6c88e926252ac7051932c031fccb284277a"}
+{"seq":3,"at_ms":1796000000000,"tenant":"lightspeed","actor":"mario","kind":{"type":"product","record":{"kind":"sourcing","record":{"sourcing":"catalogue_item_added","item":"washer","content":{"name":"M5 washer","class":"hardware","attributes":{"size":{"text":"m5"}}}}}},"prev":"1505006df56ff1c0dcb40ba0f513a6c88e926252ac7051932c031fccb284277a","digest":"35edfb1ecd6d7d679e518c2ff5ebfac0816e3b1f63958ac21e99d8f491a519ff"}
+{"seq":4,"at_ms":1796000000000,"tenant":"lightspeed","actor":"mario","kind":{"type":"product","record":{"kind":"sourcing","record":{"sourcing":"catalogue_item_added","item":"nut","content":{"name":"M5 nut","class":"hardware","attributes":{"size":{"text":"m5"}}}}}},"prev":"35edfb1ecd6d7d679e518c2ff5ebfac0816e3b1f63958ac21e99d8f491a519ff","digest":"7d0b413aabfa47c1a491b7218020b9b64de288d07b2fedeb126b86b3fb6f9791"}
+{"seq":5,"at_ms":1796000000000,"tenant":"lightspeed","actor":"mario","kind":{"type":"product","record":{"kind":"sourcing","record":{"sourcing":"catalogue_item_added","item":"spacer","content":{"name":"M5 spacer","class":"hardware","attributes":{"size":{"text":"m5"}}}}}},"prev":"7d0b413aabfa47c1a491b7218020b9b64de288d07b2fedeb126b86b3fb6f9791","digest":"ba3e2bebf90876d4327107cf27e64dddf2cfa331656a923ba1996a44ec71323b"}
+{"seq":6,"at_ms":1796000000000,"tenant":"lightspeed","actor":"mario","kind":{"type":"product","record":{"kind":"sourcing","record":{"sourcing":"catalogue_item_added","item":"pin","content":{"name":"M5 pin","class":"hardware","attributes":{"size":{"text":"m5"}}}}}},"prev":"ba3e2bebf90876d4327107cf27e64dddf2cfa331656a923ba1996a44ec71323b","digest":"26335e04758ee3e46a065e5fe421a916197e4e6d250fe14c3194d64b2fd97f8a"}
+{"seq":7,"at_ms":1796000000000,"tenant":"lightspeed","actor":"mario","kind":{"type":"product","record":{"kind":"sourcing","record":{"sourcing":"catalogue_item_added","item":"bolt","content":{"name":"M5 bolt","class":"hardware","attributes":{"size":{"text":"m5"}}}}}},"prev":"26335e04758ee3e46a065e5fe421a916197e4e6d250fe14c3194d64b2fd97f8a","digest":"2052e560f6982060391d36603fc701b2c80ddd0966299730cf8cb84a854ddd5f"}
+{"seq":8,"at_ms":1796000000000,"tenant":"lightspeed","actor":"agent-1","kind":{"type":"artifact_added","artifact":"69afe9a8930f6ff75597571150506d6235a347464cc5f6892d28a5d327663530","size":26,"media_type":"text/html","name":"listing-capture"},"prev":"2052e560f6982060391d36603fc701b2c80ddd0966299730cf8cb84a854ddd5f","digest":"1b7a4608b87f869549cebf1732e4cb762d18b338a5c0302e9ed448ea0d46a0cb"}
+{"seq":9,"at_ms":1796000000000,"tenant":"lightspeed","actor":"agent-1","kind":{"type":"product","record":{"kind":"sourcing","record":{"sourcing":"offer_recorded","offer":"56853f42aac3dcd3e648f0e41fb82ae7b5f9c7cece99e1197d3d92b27fd5f740","content":{"spec":{"item":{"catalogue":"spacer"},"supplier":"old-co","url":"https://example.com/old-co/spacer","price":{"minor_units":300,"currency":"NZD","gst":"included"},"pack":{"value":"10","unit":"each"},"lead_time_days":9,"attributes":{"size":{"text":"m5"}}},"capture":"69afe9a8930f6ff75597571150506d6235a347464cc5f6892d28a5d327663530"}}}},"prev":"1b7a4608b87f869549cebf1732e4cb762d18b338a5c0302e9ed448ea0d46a0cb","digest":"e4bde9f520096bae2bdb9a627a886ba18b225ee0b498a3e8054369c37a939351"}
+{"seq":10,"at_ms":1798678400000,"tenant":"lightspeed","actor":"agent-1","kind":{"type":"artifact_added","artifact":"3b237b2f49fef530c1cd18be91c32258c9631e93a0a4a49be4aab08946d91a76","size":30,"media_type":"text/html","name":"listing-capture"},"prev":"e4bde9f520096bae2bdb9a627a886ba18b225ee0b498a3e8054369c37a939351","digest":"af08673a3a5accddc3314c1838608108710ac5e667966345528476f62f9ff735"}
+{"seq":11,"at_ms":1798678400000,"tenant":"lightspeed","actor":"agent-1","kind":{"type":"product","record":{"kind":"sourcing","record":{"sourcing":"offer_recorded","offer":"8dc1b7a362c6dcd57e29786b90bab05a7d73d3e809344f3e2ddb9dfac2b696ca","content":{"spec":{"item":{"catalogue":"screw"},"supplier":"fastener-co","url":"https://example.com/fastener-co/screw","price":{"minor_units":1150,"currency":"NZD","gst":"included"},"pack":{"value":"50","unit":"each"},"lead_time_days":3,"attributes":{"size":{"text":"m5"}}},"capture":"3b237b2f49fef530c1cd18be91c32258c9631e93a0a4a49be4aab08946d91a76"}}}},"prev":"af08673a3a5accddc3314c1838608108710ac5e667966345528476f62f9ff735","digest":"0358969b2af745d7f8657968f81f1a692641869e4599fbe0d768e3dead644035"}
+{"seq":12,"at_ms":1798678400000,"tenant":"lightspeed","actor":"agent-1","kind":{"type":"artifact_added","artifact":"5c6c16c04f88c7fa349130c6c517edf8b79e7cff9d4e1d6ed3ba34cda2745a35","size":25,"media_type":"text/html","name":"listing-capture"},"prev":"0358969b2af745d7f8657968f81f1a692641869e4599fbe0d768e3dead644035","digest":"d7e632145cfb8855ce52179c24a584a9b1810ca3f35ec44b6b634cffe67ccec2"}
+{"seq":13,"at_ms":1798678400000,"tenant":"lightspeed","actor":"agent-1","kind":{"type":"product","record":{"kind":"sourcing","record":{"sourcing":"offer_recorded","offer":"f834a5a8753cf58529aab7b5fd67225a4b6f2994bd85abfc1a737d4d702ce6b1","content":{"spec":{"item":{"catalogue":"washer"},"supplier":"us-co","url":"https://example.com/us-co/washer","price":{"minor_units":425,"currency":"USD","gst":"excluded"},"pack":{"value":"100","unit":"each"},"attributes":{"size":{"text":"m5"}}},"capture":"5c6c16c04f88c7fa349130c6c517edf8b79e7cff9d4e1d6ed3ba34cda2745a35"}}}},"prev":"d7e632145cfb8855ce52179c24a584a9b1810ca3f35ec44b6b634cffe67ccec2","digest":"b76e320da9790812253ef5adfa68a4e830a5e401930d2393206c64bbb25139ab"}
+{"seq":14,"at_ms":1798678400000,"tenant":"lightspeed","actor":"agent-1","kind":{"type":"artifact_added","artifact":"98f67eb06258ab987968a19d5db6fecf9770d35fd807578f2ec6ef8e4e518c6a","size":28,"media_type":"text/html","name":"listing-capture"},"prev":"b76e320da9790812253ef5adfa68a4e830a5e401930d2393206c64bbb25139ab","digest":"30c2603f0e94538089f7f1f0e6bd346913c0611984776e130973392006fb68d4"}
+{"seq":15,"at_ms":1798678400000,"tenant":"lightspeed","actor":"agent-1","kind":{"type":"product","record":{"kind":"sourcing","record":{"sourcing":"offer_recorded","offer":"c13d724c4a0c0e5d9bd48e29e27b88dd1f8b07118795a763824ab5ddd3e8620f","content":{"spec":{"item":{"catalogue":"nut"},"supplier":"fastener-co","url":"https://example.com/fastener-co/nut","price":{"minor_units":799,"currency":"NZD","gst":"excluded"},"pack":{"value":"25","unit":"each"},"lead_time_days":12,"attributes":{"size":{"text":"m5"}}},"capture":"98f67eb06258ab987968a19d5db6fecf9770d35fd807578f2ec6ef8e4e518c6a"}}}},"prev":"30c2603f0e94538089f7f1f0e6bd346913c0611984776e130973392006fb68d4","digest":"d9cfb56299d978e264a8d051a3d80bff6459c9be2e0ddecc68736d8f4a6fecbf"}
+{"seq":16,"at_ms":1798678400000,"tenant":"lightspeed","actor":"agent-1","kind":{"type":"product","record":{"kind":"sourcing","record":{"sourcing":"estimate_recorded","content":{"item":{"catalogue":"pin"},"per":{"value":"100","unit":"each"},"cents_ex_gst":2500,"reason":"Typical price for M5 pins in packs of 100."}}}},"prev":"d9cfb56299d978e264a8d051a3d80bff6459c9be2e0ddecc68736d8f4a6fecbf","digest":"2d01e21e7aa3e114a98c775f68fbcf72d062d209a4b7e9758130d18664143e43"}
+{"seq":17,"at_ms":1798678400000,"tenant":"lightspeed","actor":"mario","kind":{"type":"product","record":{"kind":"created","product":"stand","name":"Stand"}},"prev":"2d01e21e7aa3e114a98c775f68fbcf72d062d209a4b7e9758130d18664143e43","digest":"f048a510f20f9a675541ef285c5f8ef621a2df6b352d60d3dc45e51dc4f6c36d"}
+{"seq":18,"at_ms":1798678400000,"tenant":"lightspeed","actor":"mario","kind":{"type":"product","record":{"kind":"revision_created","revision":"2caa4d6d8c2b398da79479e05a35202b09014337c654dde68288fbc670f24e96","content":{"product":"stand","parent":null,"lines":[{"designator":"F1","item":{"catalogue":"screw"},"quantity":{"value":"4","unit":"each"},"route":"buy"},{"designator":"F2","item":{"catalogue":"washer"},"quantity":{"value":"8","unit":"each"},"route":"buy"},{"designator":"F3","item":{"catalogue":"nut"},"quantity":{"value":"4","unit":"each"},"route":"buy"},{"designator":"F4","item":{"catalogue":"spacer"},"quantity":{"value":"2","unit":"each"},"route":"buy"},{"designator":"F5","item":{"catalogue":"pin"},"quantity":{"value":"1","unit":"each"},"route":"buy"},{"designator":"F6","item":{"catalogue":"bolt"},"quantity":{"value":"2","unit":"each"},"route":"buy"}]}}},"prev":"f048a510f20f9a675541ef285c5f8ef621a2df6b352d60d3dc45e51dc4f6c36d","digest":"d679e57c2a9a4bab93731957b11faa2393fb71c0dec0fae09e47276fdd2feb80"}
+{"seq":19,"at_ms":1798678400000,"tenant":"lightspeed","actor":"mario","kind":{"type":"product","record":{"kind":"revision_created","revision":"2c3508892bc58f5e558a36321f0189268031bfe26532194ab30a6b048e218f34","content":{"product":"stand","parent":"2caa4d6d8c2b398da79479e05a35202b09014337c654dde68288fbc670f24e96","lines":[{"designator":"F1","item":{"catalogue":"screw"},"quantity":{"value":"4","unit":"each"},"route":"buy"},{"designator":"F3","item":{"catalogue":"nut"},"quantity":{"value":"4","unit":"each"},"route":"buy"}]}}},"prev":"d679e57c2a9a4bab93731957b11faa2393fb71c0dec0fae09e47276fdd2feb80","digest":"7d9eec70396ef6f9ed82cc8797a06612005558e6993bd199158230b7360a77a9"}
+{"seq":20,"at_ms":1798678400000,"tenant":"lightspeed","actor":"agent-1","kind":{"type":"product","record":{"kind":"verification","record":{"verification":"requirement_added","requirement":"6a2da93c7255cb99453d6ad099979821c2e68f15ddf7d5320269bb620458f2e3","content":{"product":"stand","statement":"A limit the roll-up decides.","source":"Brief","method":"analysis","check":{"check":"cost_at_most","build_quantity":1,"cents_ex_gst":5000}}}}},"prev":"7d9eec70396ef6f9ed82cc8797a06612005558e6993bd199158230b7360a77a9","digest":"a63726c049a8664511fcfd61d222ced82079427375e46a4b4cb13ffc2852a903"}
+{"seq":21,"at_ms":1798678400000,"tenant":"lightspeed","actor":"mario","kind":{"type":"product","record":{"kind":"verification","record":{"verification":"requirement_confirmed","requirement":"6a2da93c7255cb99453d6ad099979821c2e68f15ddf7d5320269bb620458f2e3"}}},"prev":"a63726c049a8664511fcfd61d222ced82079427375e46a4b4cb13ffc2852a903","digest":"2089dc1baf5fab00c5492207a6c553439a44bcc865bd0828567fc881cec24d5f"}
+{"seq":22,"at_ms":1798678400000,"tenant":"lightspeed","actor":"agent-1","kind":{"type":"product","record":{"kind":"verification","record":{"verification":"requirement_added","requirement":"0d5434dd8ef13dea465b1e14cc43b1690590e2e8fbac38e71b042ebd98691af0","content":{"product":"stand","statement":"A limit the roll-up decides.","source":"Brief","method":"analysis","check":{"check":"lead_time_at_most","build_quantity":10,"days":10}}}}},"prev":"2089dc1baf5fab00c5492207a6c553439a44bcc865bd0828567fc881cec24d5f","digest":"7ec5d6fdf0f2340643be7d563b99711abbb333986abeacd0516fd9dca48a6c44"}
+{"seq":23,"at_ms":1798678400000,"tenant":"lightspeed","actor":"mario","kind":{"type":"product","record":{"kind":"verification","record":{"verification":"requirement_confirmed","requirement":"0d5434dd8ef13dea465b1e14cc43b1690590e2e8fbac38e71b042ebd98691af0"}}},"prev":"7ec5d6fdf0f2340643be7d563b99711abbb333986abeacd0516fd9dca48a6c44","digest":"053edcff7119cdeb93c94c9b6644d1497cd79aa60f278dd05976399f5c21823f"}
+{"seq":24,"at_ms":1798678400000,"tenant":"lightspeed","actor":"agent-1","kind":{"type":"product","record":{"kind":"verification","record":{"verification":"result_recorded","content":{"requirement":"0d5434dd8ef13dea465b1e14cc43b1690590e2e8fbac38e71b042ebd98691af0","product_revision":"2caa4d6d8c2b398da79479e05a35202b09014337c654dde68288fbc670f24e96","method":"analysis","outcome":"uncertain","truth":"inferred","by_hub":true,"finding":"1 line(s) use a stale offer, so the lead time cannot be compared with 10 day(s); record current offers.","bound":{"sourcing_policy":"989d7a57d941473cf3165818f5184a458b1739298f53b46ff38aee4233e96b3d","offers":["56853f42aac3dcd3e648f0e41fb82ae7b5f9c7cece99e1197d3d92b27fd5f740","8dc1b7a362c6dcd57e29786b90bab05a7d73d3e809344f3e2ddb9dfac2b696ca","c13d724c4a0c0e5d9bd48e29e27b88dd1f8b07118795a763824ab5ddd3e8620f","f834a5a8753cf58529aab7b5fd67225a4b6f2994bd85abfc1a737d4d702ce6b1"]},"build":null,"artifact":null}}}},"prev":"053edcff7119cdeb93c94c9b6644d1497cd79aa60f278dd05976399f5c21823f","digest":"f2f1423abd4aa3d229c229ad0bb72ddbb4fc52bc60a541bdb7f42ad4925d98fb"}
+{"seq":25,"at_ms":1798678400000,"tenant":"lightspeed","actor":"agent-1","kind":{"type":"product","record":{"kind":"verification","record":{"verification":"result_recorded","content":{"requirement":"6a2da93c7255cb99453d6ad099979821c2e68f15ddf7d5320269bb620458f2e3","product_revision":"2caa4d6d8c2b398da79479e05a35202b09014337c654dde68288fbc670f24e96","method":"analysis","outcome":"uncertain","truth":"inferred","by_hub":true,"finding":"The cost is incomplete ($27.65 ex GST priced so far), so it cannot be compared with the limit of $50.00 ex GST.","bound":{"sourcing_policy":"989d7a57d941473cf3165818f5184a458b1739298f53b46ff38aee4233e96b3d","offers":["56853f42aac3dcd3e648f0e41fb82ae7b5f9c7cece99e1197d3d92b27fd5f740","8dc1b7a362c6dcd57e29786b90bab05a7d73d3e809344f3e2ddb9dfac2b696ca","c13d724c4a0c0e5d9bd48e29e27b88dd1f8b07118795a763824ab5ddd3e8620f","f834a5a8753cf58529aab7b5fd67225a4b6f2994bd85abfc1a737d4d702ce6b1"]},"build":null,"artifact":null}}}},"prev":"f2f1423abd4aa3d229c229ad0bb72ddbb4fc52bc60a541bdb7f42ad4925d98fb","digest":"83a13005ba6eae78d7bba6ecf76a6fe96f81258504ce73af39fadf223b40061b"}
+{"seq":26,"at_ms":1798678400000,"tenant":"lightspeed","actor":"agent-1","kind":{"type":"product","record":{"kind":"verification","record":{"verification":"result_recorded","content":{"requirement":"0d5434dd8ef13dea465b1e14cc43b1690590e2e8fbac38e71b042ebd98691af0","product_revision":"2c3508892bc58f5e558a36321f0189268031bfe26532194ab30a6b048e218f34","method":"analysis","outcome":"failed","truth":"inferred","by_hub":true,"finding":"The longest lead time is 12 day(s); the limit is 10.","bound":{"sourcing_policy":"989d7a57d941473cf3165818f5184a458b1739298f53b46ff38aee4233e96b3d","offers":["8dc1b7a362c6dcd57e29786b90bab05a7d73d3e809344f3e2ddb9dfac2b696ca","c13d724c4a0c0e5d9bd48e29e27b88dd1f8b07118795a763824ab5ddd3e8620f"]},"build":null,"artifact":null}}}},"prev":"83a13005ba6eae78d7bba6ecf76a6fe96f81258504ce73af39fadf223b40061b","digest":"e036c527fc13d897c9af64078f1cca9b9e487be067dfb0d55431ad378d1d7f24"}
+{"seq":27,"at_ms":1798678400000,"tenant":"lightspeed","actor":"agent-1","kind":{"type":"product","record":{"kind":"verification","record":{"verification":"result_recorded","content":{"requirement":"6a2da93c7255cb99453d6ad099979821c2e68f15ddf7d5320269bb620458f2e3","product_revision":"2c3508892bc58f5e558a36321f0189268031bfe26532194ab30a6b048e218f34","method":"analysis","outcome":"passed","truth":"inferred","by_hub":true,"finding":"Cost to buy 1 is $17.99 ex GST; the limit is $50.00 ex GST.","bound":{"sourcing_policy":"989d7a57d941473cf3165818f5184a458b1739298f53b46ff38aee4233e96b3d","offers":["8dc1b7a362c6dcd57e29786b90bab05a7d73d3e809344f3e2ddb9dfac2b696ca","c13d724c4a0c0e5d9bd48e29e27b88dd1f8b07118795a763824ab5ddd3e8620f"]},"build":null,"artifact":null}}}},"prev":"e036c527fc13d897c9af64078f1cca9b9e487be067dfb0d55431ad378d1d7f24","digest":"cfaa95c96daca7605d260b3ff37a8055752072e9b16b26b5d186d73b1552c8d9"}
+{"seq":28,"at_ms":1798678400000,"tenant":"lightspeed","actor":"agent-1","kind":{"type":"product","record":{"kind":"study","record":{"study_event":"opened","study":"cost","content":{"product":"stand","question":"Which is cheapest?","fixed":[],"measures":[{"measure":"cost_at","build_quantity":10,"better":"lower"},{"measure":"lead_time_at","build_quantity":10,"better":"lower"}],"budget":{"max_candidates":5,"wall_minutes":60}}}}},"prev":"cfaa95c96daca7605d260b3ff37a8055752072e9b16b26b5d186d73b1552c8d9","digest":"70c86616040911a69c569b5aee0b21522176c3239c366a66f6c9e87d7d844ae6"}
+{"seq":29,"at_ms":1798678400000,"tenant":"lightspeed","actor":"agent-1","kind":{"type":"product","record":{"kind":"study","record":{"study_event":"candidate_added","study":"cost","revision":"2caa4d6d8c2b398da79479e05a35202b09014337c654dde68288fbc670f24e96","evaluation":{"gates":[],"measures":[{"name":"cost_at_10_cents_ex_gst","value":null,"note":"the cost is incomplete: a line has no price, an estimate or a stale offer"},{"name":"lead_time_at_10_days","value":null,"note":"3 line(s) state no lead time"}],"ranked":false,"reasons":["measure cost_at_10_cents_ex_gst is not known: the cost is incomplete: a line has no price, an estimate or a stale offer","measure lead_time_at_10_days is not known: 3 line(s) state no lead time"]},"spend":{"worker_seconds":0,"model_cents":0},"note":null}}},"prev":"70c86616040911a69c569b5aee0b21522176c3239c366a66f6c9e87d7d844ae6","digest":"f8c19b32dc59598dcc99f710179b854409cc9ad778aa7c630ebb043b33bd60db"}
+{"seq":30,"at_ms":1798678400000,"tenant":"lightspeed","actor":"agent-1","kind":{"type":"product","record":{"kind":"study","record":{"study_event":"candidate_added","study":"cost","revision":"2c3508892bc58f5e558a36321f0189268031bfe26532194ab30a6b048e218f34","evaluation":{"gates":[],"measures":[{"name":"cost_at_10_cents_ex_gst","value":2598,"note":null},{"name":"lead_time_at_10_days","value":12,"note":null}],"ranked":true,"reasons":[]},"spend":{"worker_seconds":0,"model_cents":0},"note":null}}},"prev":"f8c19b32dc59598dcc99f710179b854409cc9ad778aa7c630ebb043b33bd60db","digest":"b5d1dc63ac0eea6477c0f13c3a74f92e803e05bae8b37c03a1f1b2323d6a4e59"}
