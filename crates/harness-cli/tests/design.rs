@@ -626,6 +626,39 @@ fn a_failed_worker_is_refused_with_the_last_line_it_wrote() {
     );
 }
 
+/// The reason is read from the file `lsh` gave the worker, never from the
+/// path: a worker that swaps `stderr.txt` for a link to a file outside its
+/// work area, or for a pipe nobody writes, gets its own last line back.
+#[test]
+fn a_worker_that_swaps_its_stderr_file_gets_only_its_own_words_back() {
+    let lsh = Lsh::new();
+    lsh.write("src/main.py", "x\n");
+    let spec = lsh.spec();
+    let secret = lsh.write("secret.txt", "SECRET LINE OUTSIDE THE WORK AREA\n");
+    for swap in [
+        format!("ln -s '{secret}' \"$1/stderr.txt\""),
+        "mkfifo \"$1/stderr.txt\"".to_owned(),
+    ] {
+        let worker = lsh.worker(
+            "none",
+            &format!(
+                "echo 'ValueError: the real reason' >&2\nrm \"$1/stderr.txt\"\n{swap}\nexit 1\n"
+            ),
+        );
+        let (code, failed) = lsh.run(
+            Some(&worker),
+            &["design", "submit", &spec, "--source", &lsh.path("src")],
+        );
+        assert_eq!(code, 1, "{swap}: {failed:#}");
+        let summary = failed["summary"].as_str().unwrap();
+        assert!(
+            summary.contains("ValueError: the real reason"),
+            "{failed:#}"
+        );
+        assert!(!failed.to_string().contains("SECRET"), "{failed:#}");
+    }
+}
+
 /// A worker that reads the hub's own tenant log, or a file in another
 /// temporary folder, could copy it into an output the hub stores.
 #[cfg(target_os = "macos")]

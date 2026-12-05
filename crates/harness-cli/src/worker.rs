@@ -347,7 +347,8 @@ impl ProcessWorker {
         })
     }
 
-    fn command_in(&self, work: &Path) -> Result<Command, Error> {
+    /// The command to run, and `lsh`'s own handle to the worker's stderr file.
+    fn command_in(&self, work: &Path) -> Result<(Command, fs::File), Error> {
         let work_text = work
             .to_str()
             .ok_or_else(|| self.bad("the work area path is not UTF-8"))?;
@@ -363,6 +364,14 @@ impl ProcessWorker {
             .ok_or_else(|| self.bad("it has no command"))?;
         let mut command = Command::new(program);
         let scratch = work.join("tmp");
+        // `lsh` keeps a handle to the file it gives the worker as stderr and
+        // reads the reason from that handle, never from the path: the worker
+        // may replace `stderr.txt` with a link or a pipe.
+        let stderr = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(work.join("stderr.txt"))?;
         command
             .args(arguments)
             .current_dir(work)
@@ -373,12 +382,12 @@ impl ProcessWorker {
             .env("PYTHONDONTWRITEBYTECODE", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(fs::File::create(work.join("stderr.txt"))?);
+            .stderr(stderr.try_clone()?);
         // The worker leads a process group of its own, so that it can be
         // stopped with everything it starts.
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut command, 0);
-        Ok(command)
+        Ok((command, stderr))
     }
 
     /// Runs the worker once: `prepare` fills the work area, the command
@@ -421,8 +430,8 @@ impl ProcessWorker {
                 fs::create_dir_all(work.join(folder))?;
             }
             prepare(&work)?;
-            let mut child = self
-                .command_in(&work)?
+            let (mut command, mut stderr) = self.command_in(&work)?;
+            let mut child = command
                 .spawn()
                 .map_err(|error| self.bad(format!("its command could not be started: {error}")))?;
             sentinel.watch(&child);
@@ -445,7 +454,7 @@ impl ProcessWorker {
             // before its outputs are read.
             stop_group(&mut child);
             if !status.success() {
-                let tail = last_bytes(&work.join("stderr.txt"), 4096);
+                let tail = last_bytes(&mut stderr, 4096);
                 let said = String::from_utf8_lossy(&tail);
                 let last = said
                     .lines()
@@ -511,15 +520,13 @@ fn shown(path: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// The last `count` bytes of a file, or nothing if it cannot be read.
-fn last_bytes(path: &Path, count: u64) -> Vec<u8> {
+/// The last `count` bytes of an open file, or nothing if it cannot be read.
+fn last_bytes(file: &mut fs::File, count: u64) -> Vec<u8> {
     let mut bytes = Vec::new();
-    if let Ok(mut file) = fs::File::open(path) {
-        let length = file.metadata().map(|meta| meta.len()).unwrap_or(0);
-        let start = length.saturating_sub(count);
-        if file.seek(SeekFrom::Start(start)).is_ok() {
-            let _ = file.take(count).read_to_end(&mut bytes);
-        }
+    let length = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+    let start = length.saturating_sub(count);
+    if file.seek(SeekFrom::Start(start)).is_ok() {
+        let _ = file.take(count).read_to_end(&mut bytes);
     }
     bytes
 }
