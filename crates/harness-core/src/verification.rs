@@ -1241,8 +1241,8 @@ impl ProductState {
         })
     }
 
-    /// Whether what a hub result was computed from is still current: for a
-    /// structural or assembly check, the latest record it reads is the one it read.
+    /// Whether what a hub result was computed from is still current: nothing
+    /// `read_changes` or `sourcing_changes` would list.
     pub(crate) fn bound_is_current(
         &self,
         check: Option<&Check>,
@@ -1250,6 +1250,21 @@ impl ProductState {
         bound: &Bound,
         env: &Env<'_>,
     ) -> Result<bool> {
+        Ok(self.read_changes(check, revision, bound)?.is_empty()
+            && self.sourcing_changes(bound, env)?.is_empty())
+    }
+
+    /// Why the record a structural or assembly check result read no longer
+    /// stands for `revision`: a newer structural record or assembly check is
+    /// recorded, or the product's interfaces changed since the latest
+    /// assembly check.
+    pub(crate) fn read_changes(
+        &self,
+        check: Option<&Check>,
+        revision: &Digest,
+        bound: &Bound,
+    ) -> Result<Vec<String>> {
+        let mut causes = Vec::new();
         match check {
             Some(
                 Check::DeflectionAtMost { feature, .. }
@@ -1260,19 +1275,27 @@ impl ProductState {
                     .latest_structural(revision, feature)
                     .map(|record| &record.content.report);
                 if latest != bound.structural_report.as_ref() {
-                    return Ok(false);
+                    causes.push(format!("a newer structural record for feature \"{feature}\" on the old revision is recorded than the one the result read"));
                 }
             }
             Some(Check::NoInterference | Check::InterfacesMatch | Check::MassAtMost { .. }) => {
-                let latest = self.assembly.latest(revision);
-                let same = self.read_latest_assembly_check(revision, bound)?;
+                if !self.read_latest_assembly_check(revision, bound)? {
+                    causes.push(
+                        "a newer assembly check of the old revision is recorded than the one the result read"
+                            .to_owned(),
+                    );
+                }
                 // A check judged against interfaces that have changed since is not current.
-                let current = latest.is_none()
-                    || self.revisions.get(revision).is_some_and(|content| {
-                        self.assembly.is_current(revision, &content.product)
-                    });
-                if !same || !current {
-                    return Ok(false);
+                if self.assembly.latest(revision).is_some()
+                    && !self
+                        .revisions
+                        .get(revision)
+                        .is_some_and(|content| self.assembly.is_current(revision, &content.product))
+                {
+                    causes.push(
+                        "the product's interfaces changed after the latest assembly check of the old revision"
+                            .to_owned(),
+                    );
                 }
             }
             Some(
@@ -1282,6 +1305,12 @@ impl ProductState {
             )
             | None => {}
         }
+        Ok(causes)
+    }
+
+    /// The offers, quotes and policy a hub check used that are no longer current.
+    pub(crate) fn sourcing_changes(&self, bound: &Bound, env: &Env<'_>) -> Result<Vec<String>> {
+        let mut causes = Vec::new();
         if let Some(policy) = &bound.sourcing_policy {
             let current = self
                 .sourcing
@@ -1290,19 +1319,36 @@ impl ProductState {
                 .map(crate::sourcing::SourcingPolicy::id)
                 .transpose()?;
             if current.as_ref() != Some(policy) {
-                return Ok(false);
+                causes.push(format!(
+                    "the sourcing policy {} it used was replaced",
+                    policy.short()
+                ));
             }
         }
-        let offers_current = bound.offers.iter().all(|offer| {
-            self.sourcing.offers.get(offer).is_some_and(|record| {
-                record.rejected.is_none() && !self.sourcing.is_stale(record, env.now_ms)
-            })
-        });
-        let quotes_current = bound
-            .quotes
-            .iter()
-            .all(|quote| env.valid_quotes.iter().any(|(digest, _)| *digest == quote));
-        Ok(offers_current && quotes_current)
+        for offer in &bound.offers {
+            match self.sourcing.offers.get(offer) {
+                Some(record) if record.rejected.is_some() => {
+                    causes.push(format!("offer {} it used was rejected", offer.short()));
+                }
+                Some(record) if self.sourcing.is_stale(record, env.now_ms) => {
+                    causes.push(format!(
+                        "offer {} it used is past its validity period",
+                        offer.short()
+                    ));
+                }
+                Some(_) => {}
+                None => causes.push(format!("offer {} it used is not recorded", offer.short())),
+            }
+        }
+        for quote in &bound.quotes {
+            if !env.valid_quotes.iter().any(|(digest, _)| *digest == quote) {
+                causes.push(format!(
+                    "quote {} it used is no longer valid",
+                    quote.short()
+                ));
+            }
+        }
+        Ok(causes)
     }
 
     /// Works out what a verification command will record and what it replies.

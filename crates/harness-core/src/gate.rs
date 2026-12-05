@@ -1753,7 +1753,7 @@ impl ProductState {
                     let mut causes = match &record.content.check {
                         Some(Check::CostAtMost { .. } | Check::LeadTimeAtMost { .. }) => {
                             let mut causes = touching(&["item", "quantity", "route"]);
-                            causes.extend(self.bound_changes(&result.content.bound, env)?);
+                            causes.extend(self.sourcing_changes(&result.content.bound, env)?);
                             causes
                         }
                         Some(Check::DistinctItemsAtMost { .. }) => old_items
@@ -1762,14 +1762,12 @@ impl ProductState {
                             .collect(),
                         Some(Check::NoInterference | Check::InterfacesMatch | Check::MassAtMost { .. }) => {
                             let mut causes = touching(&["item", "quantity", "placement"]);
-                            causes.extend(self.assembly_changes(from, &old.product, &result.content.bound)?);
+                            causes.extend(self.read_changes(record.content.check.as_ref(), from, &result.content.bound)?);
                             causes
                         }
                         Some(Check::DeflectionAtMost { feature, .. } | Check::FirstFrequencyAtLeast { feature, .. }) => {
                             let parts = self.verification.structural_parts(from, feature);
                             let latest = self.verification.latest_structural(from, feature);
-                            let newer = (latest.map(|record| &record.content.report) != result.content.bound.structural_report.as_ref())
-                                .then(|| format!("a newer structural record for feature \"{feature}\" on the old revision is recorded than the one the result read"));
                             let mut causes: Vec<String> = match latest {
                                 Some(_) if parts.len() > 1 => vec![format!(
                                     "structural records for feature \"{feature}\" on the old revision name more than one part revision ({}), so the hub cannot tell which part the result rests on",
@@ -1781,7 +1779,7 @@ impl ProductState {
                                 )],
                                 _ => Vec::new(),
                             };
-                            causes.extend(newer);
+                            causes.extend(self.read_changes(record.content.check.as_ref(), from, &result.content.bound)?);
                             causes
                         }
                         None => Vec::new(),
@@ -1937,78 +1935,5 @@ impl ProductState {
             result.findings.push("Some results were measured, witnessed or read from an outside report. Requirements are not tied to items, so the hub cannot say which changed lines they depend on.".to_owned());
         }
         Ok(result)
-    }
-
-    /// Why the assembly check an assembly-family result read no longer
-    /// stands for `revision`: a newer check is recorded, or the product's
-    /// interfaces changed since the latest check.
-    fn assembly_changes(
-        &self,
-        revision: &Digest,
-        product: &ProductId,
-        bound: &crate::verification::Bound,
-    ) -> Result<Vec<String>> {
-        let mut causes = Vec::new();
-        if !self.read_latest_assembly_check(revision, bound)? {
-            causes.push(
-                "a newer assembly check of the old revision is recorded than the one the result read"
-                    .to_owned(),
-            );
-        }
-        if self.assembly.latest(revision).is_some() && !self.assembly.is_current(revision, product)
-        {
-            causes.push(
-                "the product's interfaces changed after the latest assembly check of the old revision"
-                    .to_owned(),
-            );
-        }
-        Ok(causes)
-    }
-
-    /// The offers, quotes and policy a hub check used that are no longer current.
-    fn bound_changes(
-        &self,
-        bound: &crate::verification::Bound,
-        env: &Env<'_>,
-    ) -> Result<Vec<String>> {
-        let mut causes = Vec::new();
-        if let Some(policy) = &bound.sourcing_policy {
-            let current = self
-                .sourcing
-                .policy
-                .as_ref()
-                .map(crate::sourcing::SourcingPolicy::id)
-                .transpose()?;
-            if current.as_ref() != Some(policy) {
-                causes.push(format!(
-                    "the sourcing policy {} it used was replaced",
-                    policy.short()
-                ));
-            }
-        }
-        for offer in &bound.offers {
-            match self.sourcing.offers.get(offer) {
-                Some(record) if record.rejected.is_some() => {
-                    causes.push(format!("offer {} it used was rejected", offer.short()));
-                }
-                Some(record) if self.sourcing.is_stale(record, env.now_ms) => {
-                    causes.push(format!(
-                        "offer {} it used is past its validity period",
-                        offer.short()
-                    ));
-                }
-                Some(_) => {}
-                None => causes.push(format!("offer {} it used is not recorded", offer.short())),
-            }
-        }
-        for quote in &bound.quotes {
-            if !env.valid_quotes.iter().any(|(digest, _)| *digest == quote) {
-                causes.push(format!(
-                    "quote {} it used is no longer valid",
-                    quote.short()
-                ));
-            }
-        }
-        Ok(causes)
     }
 }
