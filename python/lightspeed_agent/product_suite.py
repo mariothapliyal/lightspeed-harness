@@ -191,8 +191,11 @@ class BudgetSpent(Exception):
 class Tools:
     """The agent's only door: hub commands as the agent, counted against a budget."""
 
-    def __init__(self, hub: Hub, product: str, workers: Mapping[str, str], max_calls: int, scratch: Path):
+    def __init__(self, hub: Hub, product: str, workers: Mapping[str, str], max_calls: int, scratch: Path,
+                 seen: dict[str, str] | None = None):
         self._hub = hub
+        # Each worker's name and version as the hub recorded them, for the report.
+        self._seen = seen if seen is not None else {}
         self.product = product
         self._workers = workers
         self._max_calls = max_calls
@@ -219,7 +222,9 @@ class Tools:
             "entry": "design.json",
             "outputs": {name: f"{self.product}-{name.lower()}" for name in outputs},
         })
-        return self._ask(["--design-worker", self._workers["design"], "design", "submit", spec, "--source", str(source)])
+        result = self._ask(["--design-worker", self._workers["design"], "design", "submit", spec, "--source", str(source)])
+        _note_worker(self._seen, "design_worker", result)
+        return result
 
     def revise(self, lines: list[Mapping[str, Any]], parent: str | None = None) -> ToolResult:
         args = ["product", "revise", self.product, self._file("lines.json", lines)]
@@ -238,6 +243,13 @@ class Tools:
     def assume(self, question: str, assumed: str, revision: str) -> ToolResult:
         record = self._file("assumption.json", {"product": self.product, "question": question, "assumed": assumed})
         return self._ask(["assume", "record", record, "--revision", revision])
+
+
+def _note_worker(seen: dict[str, str], role: str, result: ToolResult) -> None:
+    """Keeps the worker name and version the hub recorded on a reply, if it names one."""
+    worker = result.metadata.get("worker") if result.ok else None
+    if isinstance(worker, dict) and "name" in worker and "version" in worker:
+        seen[role] = f"{worker['name']} {worker['version']}"
 
 
 def _corner_at(shape: str, corner: tuple[float, float, float]) -> list[float]:
@@ -441,6 +453,7 @@ class SuiteRunner:
         self.max_tool_calls = max_tool_calls
         self.tasks = tuple(tasks)
         self._scratch = Path(tempfile.mkdtemp(prefix="lsh-suite-", dir=person.scratch()))
+        self._seen: dict[str, str] = {}
         self.workers = {
             "design": self._worker("standin-design", "standin_design_worker.py"),
             "assembly": self._worker("standin-assembly", "standin_assembly_worker.py"),
@@ -481,7 +494,8 @@ class SuiteRunner:
             })]).require()
             ids.append((added.metadata["requirement"], check))
             self.person.command(["requirement", "confirm", added.metadata["requirement"]]).require()
-        self.person.command(["--assembly-worker", self.workers["assembly"], "assembly", "check", revision])
+        checked = self.person.command(["--assembly-worker", self.workers["assembly"], "assembly", "check", revision])
+        _note_worker(self._seen, "assembly_worker", checked)
         self.person.command(["requirement", "check", revision])
         matrix = self.person.command(["requirement", "matrix", revision]).require()
         states = {row["requirement"]: row["state"] for row in matrix.metadata["requirements"]}
@@ -504,7 +518,7 @@ class SuiteRunner:
         product = f"{_slug(agent.name)}-{task.id}-{tag}"
         self._setup(task, product)
         scratch = Path(tempfile.mkdtemp(prefix=f"{task.id}-", dir=self._scratch))
-        tools = Tools(self.agent_hub, product, self.workers, self.max_tool_calls, scratch)
+        tools = Tools(self.agent_hub, product, self.workers, self.max_tool_calls, scratch, self._seen)
         try:
             claim = agent.attempt(task.brief, tools, rng)
         except BudgetSpent as error:
@@ -524,13 +538,19 @@ class SuiteRunner:
         rng = random.Random(self.seed)
         # Each run works on its own products, so one agent can be run again in one tenant.
         tag = uuid.uuid4().hex[:8]
+        self._seen = {}
         results = [self.run_task(agent, task, rng, tag) for task in self.tasks if task.design_class == design_class]
         return {
             "schema": SCHEMA,
             "class": design_class,
             "agent": agent.name,
             "versions": {"model": agent.model, **{k: self.versions[k] for k in ("harness", "skills")}},
-            "tools": {"design_worker": "standin-design 1", "assembly_worker": "standin-assembly 1", "lsh": "local"},
+            # The worker versions the hub recorded on its replies (with the hash of each pinned script).
+            "tools": {
+                "design_worker": self._seen.get("design_worker", "not run"),
+                "assembly_worker": self._seen.get("assembly_worker", "not run"),
+                "lsh": "local",
+            },
             "seed": self.seed,
             "budgets": {"max_tool_calls_per_task": self.max_tool_calls},
             "tasks": [result.entry() for result in results],

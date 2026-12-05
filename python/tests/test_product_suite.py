@@ -160,6 +160,9 @@ class TestModelAgentThroughTheHub(SuiteCase):
         report = runner.run(agent, SINGLE)
         self.assertEqual(self.outcomes(report), {"sp-plate": (True, [])})
         self.assertEqual(report["agent"], "Claude Opus 4.5: test")
+        # The worker versions are the ones the hub recorded, with each script's hash.
+        self.assertRegex(report["tools"]["design_worker"], r"^standin-design 1\+[0-9a-f]+$")
+        self.assertRegex(report["tools"]["assembly_worker"], r"^standin-assembly 1\+[0-9a-f]+$")
 
 
 class TestActors(SuiteCase):
