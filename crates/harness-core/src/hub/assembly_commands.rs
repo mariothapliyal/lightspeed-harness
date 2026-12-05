@@ -73,6 +73,7 @@ impl Hub {
         state: &TenantState,
         shop: Option<(&TenantId, &TenantState)>,
         command: AssemblyCommand,
+        now_ms: u64,
     ) -> Result<Plan> {
         let event = |record| EventKind::Product {
             record: ProductEvent::Assembly { record },
@@ -150,7 +151,10 @@ impl Hub {
                 product,
                 step,
                 change,
-            } => self.plan_assembly_import(context, state, shop, product, step.0, change),
+            } => {
+                let env = self.product_env(context, state, shop, true, now_ms)?;
+                self.plan_assembly_import(state, &env, product, step.0, change)
+            }
         }
     }
 
@@ -666,9 +670,8 @@ impl Hub {
 
     fn plan_assembly_import(
         &self,
-        context: &Context,
         state: &TenantState,
-        shop: Option<(&TenantId, &TenantState)>,
+        env: &crate::sourcing::Env<'_>,
         product: ProductId,
         step: Vec<u8>,
         change: Option<ChangeRequest>,
@@ -834,14 +837,13 @@ impl Hub {
                 super::bounded_list(&dropped, ", ", "line(s)")
             ));
         }
-        let env = self.product_env(context, state, shop, true)?;
         let mut result = std::mem::replace(&mut plan.result, ToolResult::success(""));
         let records = state.products.with_change(
             vec![ProductEvent::RevisionCreated { revision, content }],
             change,
             &mut result,
             state,
-            &env,
+            env,
         )?;
         plan.result = result;
         Ok(plan.product_events(records))

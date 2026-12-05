@@ -624,11 +624,13 @@ impl Hub {
         let mut cached = Self::lock(&slot)?;
         let state = self.loaded(&mut cached, &context.tenant)?;
         let shop = shop.map(|shop| (shop, shop_snapshot.as_ref().unwrap_or(state)));
-        let plan = self.plan(context, state, shop, command)?;
+        // One clock read: planning decides at the time the commit records.
+        let at_ms = self.clock.now_ms();
+        let plan = self.plan(context, state, shop, command, at_ms)?;
         if plan.kinds.is_empty() {
             return Ok(plan.result);
         }
-        self.commit_plan(&mut cached, context, &writer, self.clock.now_ms(), plan)
+        self.commit_plan(&mut cached, context, &writer, at_ms, plan)
     }
 
     fn run_shop_bound(
@@ -644,6 +646,8 @@ impl Hub {
                 let mut cached = Self::lock(&shop_slot)?;
                 self.loaded(&mut cached, shop)?.clone()
             };
+            // One clock read: planning decides at the time the commit records.
+            let at_ms = self.clock.now_ms();
             let (base_seq, plan) = {
                 let mut cached = Self::lock(&customer_slot)?;
                 let state = self.loaded(&mut cached, &context.tenant)?;
@@ -652,13 +656,13 @@ impl Hub {
                     state,
                     Some((shop, &shop_snapshot)),
                     command.clone(),
+                    at_ms,
                 )?;
                 (state.seq, plan)
             };
             if !plan.result.ok {
                 return Ok(plan.result);
             }
-            let at_ms = self.clock.now_ms();
 
             // Take both locks in tenant order; another hub can use these tenants
             // in the opposite roles. Keep the shop locked through the append.
@@ -712,15 +716,16 @@ impl Hub {
     }
 
     /// What a product command may know besides the tenant's records: the
-    /// clock, the actor, and when asked, the quotes that are valid now.
+    /// time the command is recorded at, the actor, and when asked, the quotes
+    /// that are valid then.
     pub(crate) fn product_env<'a>(
         &self,
         context: &'a Context,
         state: &'a TenantState,
         shop: Option<(&TenantId, &TenantState)>,
         reads_quotes: bool,
+        now_ms: u64,
     ) -> Result<Env<'a>> {
-        let now_ms = self.clock.now_ms();
         let mut valid_quotes = Vec::new();
         if reads_quotes {
             for (digest, quote) in &state.quotes {
@@ -824,6 +829,7 @@ impl Hub {
         state: &TenantState,
         shop: Option<(&TenantId, &TenantState)>,
         command: Command,
+        now_ms: u64,
     ) -> Result<Plan> {
         if let Some(link) = &context.run {
             if let Command::Ledger(LedgerCommand::DecideApproval { run, .. }) = &command {
@@ -1085,7 +1091,7 @@ impl Hub {
                         return Ok(Plan::new(result).product_events(records));
                     }
                     ProductCommand::Assembly(assembly) => {
-                        return self.plan_assembly(context, state, shop, assembly);
+                        return self.plan_assembly(context, state, shop, assembly, now_ms);
                     }
                     ProductCommand::Verify(VerificationCommand::RecordStructural {
                         product_revision,
@@ -1113,7 +1119,7 @@ impl Hub {
                     }
                     other => other,
                 };
-                let env = self.product_env(context, state, shop, command.reads_quotes())?;
+                let env = self.product_env(context, state, shop, command.reads_quotes(), now_ms)?;
                 let command = match command {
                     ProductCommand::Study(study) => {
                         let (records, result, packet) =

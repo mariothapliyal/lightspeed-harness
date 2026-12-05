@@ -2162,3 +2162,33 @@ fn impact_names_a_newer_assembly_check_or_changed_interfaces_as_a_cause() {
         "{found:?}"
     );
 }
+
+/// A clock that is stepped back a millisecond each time it is read.
+struct SteppingBack(Arc<AtomicU64>);
+
+impl harness_core::hub::Clock for SteppingBack {
+    fn now_ms(&self) -> u64 {
+        self.0.fetch_sub(1, Ordering::Relaxed)
+    }
+}
+
+#[test]
+fn a_pass_uses_one_clock_read_for_its_basis_and_its_record() {
+    let root = tempfile::tempdir().unwrap();
+    let hub = Hub::with_clock(
+        root.path(),
+        Box::new(SteppingBack(Arc::new(AtomicU64::new(START)))),
+    )
+    .with_shop(TenantId::parse("shop").unwrap())
+    .with_assembly_worker(Box::new(Boxes))
+    .with_design_worker(Box::new(Designer {
+        drift: Arc::new(AtomicBool::new(false)),
+    }));
+    let f = fixture(&hub);
+    let first = digest(
+        &ok(revise(&hub, None, lines(&f.plate, 4), None)),
+        "product_revision",
+    );
+    require(&hub, cost_requirement());
+    ok(pass(&hub, "mario", &first, Level::Concept));
+}
