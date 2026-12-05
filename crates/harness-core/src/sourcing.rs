@@ -762,14 +762,22 @@ impl SourcingState {
 
     /// Whether every wanted attribute is stated and agrees. A catalogue item
     /// with no attributes gives code nothing to compare, so a person decides.
+    /// The same answer as every verdict of `compare` being a match, without
+    /// building the map.
     fn full_match(&self, spec: &OfferSpec) -> bool {
-        let comparison = self.compare(spec);
-        if comparison.is_empty() && matches!(spec.item, Item::Catalogue(_)) {
+        let Item::Catalogue(id) = &spec.item else {
+            return true;
+        };
+        let Some(wanted) = self.catalogue.get(id) else {
             return false;
-        }
-        comparison
-            .values()
-            .all(|verdict| *verdict == Verdict::Match)
+        };
+        let attributes = &wanted.content.attributes;
+        !attributes.is_empty()
+            && attributes.iter().all(|(key, want)| {
+                spec.attributes
+                    .get(key)
+                    .is_some_and(|stated| want.matches(stated))
+            })
     }
 
     fn expires_at_ms(&self, record: &OfferRecord) -> Option<u64> {
