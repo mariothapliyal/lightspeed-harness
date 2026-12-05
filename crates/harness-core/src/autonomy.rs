@@ -1562,7 +1562,6 @@ impl ProductState {
         .meta("passed", passed)
         .meta("passed_tasks", content.passed_count())
         .meta("tasks", content.tasks.len())
-        .meta("set_level", record.level.as_str())
         .meta("qualifies_for", json!(qualifies))
         .meta("versions", json!(content.versions))
         .next("This is evidence, not a decision. A named person may set the level with autonomy.set_level, naming this run.");
