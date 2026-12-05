@@ -1220,6 +1220,27 @@ impl ProductState {
         (outcome, finding, bound)
     }
 
+    /// Whether the assembly check a result read is the latest one of
+    /// `revision`. A result recorded before the whole check was bound names
+    /// only its facts.
+    pub(crate) fn read_latest_assembly_check(
+        &self,
+        revision: &Digest,
+        bound: &Bound,
+    ) -> Result<bool> {
+        let latest = self.assembly.latest(revision);
+        Ok(match &bound.assembly_check {
+            Some(read) => {
+                latest
+                    .map(|record| canonical::digest(&record.content))
+                    .transpose()?
+                    .as_ref()
+                    == Some(read)
+            }
+            None => latest.map(|record| &record.content.facts) == bound.assembly_facts.as_ref(),
+        })
+    }
+
     /// Whether what a hub result was computed from is still current: for a
     /// structural or assembly check, the latest record it reads is the one it read.
     pub(crate) fn bound_is_current(
@@ -1244,19 +1265,7 @@ impl ProductState {
             }
             Some(Check::NoInterference | Check::InterfacesMatch | Check::MassAtMost { .. }) => {
                 let latest = self.assembly.latest(revision);
-                // A result recorded before the whole check was bound names only its facts.
-                let same = match &bound.assembly_check {
-                    Some(bound) => {
-                        latest
-                            .map(|record| canonical::digest(&record.content))
-                            .transpose()?
-                            .as_ref()
-                            == Some(bound)
-                    }
-                    None => {
-                        latest.map(|record| &record.content.facts) == bound.assembly_facts.as_ref()
-                    }
-                };
+                let same = self.read_latest_assembly_check(revision, bound)?;
                 // A check judged against interfaces that have changed since is not current.
                 let current = latest.is_none()
                     || self.revisions.get(revision).is_some_and(|content| {

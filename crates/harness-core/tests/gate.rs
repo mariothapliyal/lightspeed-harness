@@ -2089,3 +2089,76 @@ fn a_cut_assembly_finding_keeps_its_assembly_facts_suffix() {
         "{finding}"
     );
 }
+
+#[test]
+fn impact_names_a_newer_assembly_check_or_changed_interfaces_as_a_cause() {
+    let w = world();
+    let hub = &w.hub;
+    let f = fixture(hub);
+    let first = digest(
+        &ok(revise(hub, None, lines(&f.plate, 4), None)),
+        "product_revision",
+    );
+    let mass = require(
+        hub,
+        json!({ "product": "box", "statement": "Weighs at most 200 g.", "source": "Brief",
+                "method": "analysis", "check": { "check": "mass_at_most", "grams": 200 } }),
+    );
+    ok(assembly_check(hub, &first));
+    ok(product(
+        hub,
+        "agent-1",
+        ProductCommand::Verify(VerificationCommand::RunChecks {
+            revision: first.clone(),
+        }),
+    ));
+    let second = digest(
+        &ok(revise(hub, Some(&first), lines(&f.plate, 4), None)),
+        "product_revision",
+    );
+    let causes = |hub: &Hub| -> (String, Vec<String>) {
+        let impact = ok(product(
+            hub,
+            "agent-1",
+            ProductCommand::Impact {
+                from: first.clone(),
+                to: second.clone(),
+            },
+        ));
+        let row = impact.metadata["requirements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["requirement"] == json!(mass))
+            .unwrap()
+            .clone();
+        (
+            row["class"].as_str().unwrap().to_owned(),
+            row["causes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|cause| cause.as_str().unwrap().to_owned())
+                .collect(),
+        )
+    };
+    assert_eq!(causes(hub).0, "basis_unchanged");
+    // The interfaces change and nobody checks again.
+    define_joint(hub, 4);
+    let (class, found) = causes(hub);
+    assert_eq!(class, "basis_changed");
+    assert!(
+        found.iter().any(|cause| cause.contains("interfaces")),
+        "{found:?}"
+    );
+    // The assembly is checked again: the result read an older check.
+    ok(assembly_check(hub, &first));
+    let (class, found) = causes(hub);
+    assert_eq!(class, "basis_changed");
+    assert!(
+        found
+            .iter()
+            .any(|cause| cause.contains("newer assembly check")),
+        "{found:?}"
+    );
+}

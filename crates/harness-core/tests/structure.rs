@@ -756,3 +756,45 @@ fn pilot_reports_a_result_stale_after_a_newer_structural_record() {
         .unwrap();
     assert_eq!(found["acceptable"], false);
 }
+
+#[test]
+fn impact_names_a_newer_structural_record_as_a_cause() {
+    let root = tempfile::tempdir().unwrap();
+    let hub = open(root.path());
+    let fix = fixture(&hub);
+    let stiff = require(
+        &hub,
+        json!({ "check": "deflection_at_most", "feature": "side wall", "mm": "0.5" }),
+    );
+    ok(record(&hub, &fix.first, &report(&fix.bracket, -0.41, None)));
+    assert_eq!(
+        checked(&hub, &fix.first, &stiff)["state"],
+        "verified_by_analysis"
+    );
+    // A newer report over the limit on the old revision, not checked again.
+    ok(record(&hub, &fix.first, &report(&fix.bracket, -0.7, None)));
+    let impact = ok(product(
+        &hub,
+        "agent-1",
+        ProductCommand::Impact {
+            from: fix.first.clone(),
+            to: fix.second.clone(),
+        },
+    ));
+    let row = impact.metadata["requirements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["requirement"] == stiff.as_str())
+        .unwrap()
+        .clone();
+    assert_eq!(row["class"], "basis_changed", "{row:#}");
+    assert!(
+        row["causes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|cause| cause.as_str().unwrap().contains("newer structural record")),
+        "{row:#}"
+    );
+}

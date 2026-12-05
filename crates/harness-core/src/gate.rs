@@ -1761,11 +1761,16 @@ impl ProductState {
                             .map(|item| format!("item {} is {} the new revision", item.reference(), if new_items.contains(item) { "added in" } else { "not on" }))
                             .collect(),
                         Some(Check::NoInterference | Check::InterfacesMatch | Check::MassAtMost { .. }) => {
-                            touching(&["item", "quantity", "placement"])
+                            let mut causes = touching(&["item", "quantity", "placement"]);
+                            causes.extend(self.assembly_changes(from, &old.product, &result.content.bound)?);
+                            causes
                         }
                         Some(Check::DeflectionAtMost { feature, .. } | Check::FirstFrequencyAtLeast { feature, .. }) => {
                             let parts = self.verification.structural_parts(from, feature);
-                            match self.verification.latest_structural(from, feature) {
+                            let latest = self.verification.latest_structural(from, feature);
+                            let newer = (latest.map(|record| &record.content.report) != result.content.bound.structural_report.as_ref())
+                                .then(|| format!("a newer structural record for feature \"{feature}\" on the old revision is recorded than the one the result read"));
+                            let mut causes: Vec<String> = match latest {
                                 Some(_) if parts.len() > 1 => vec![format!(
                                     "structural records for feature \"{feature}\" on the old revision name more than one part revision ({}), so the hub cannot tell which part the result rests on",
                                     parts.iter().map(|part| part.as_str()).collect::<Vec<_>>().join(", ")
@@ -1775,7 +1780,9 @@ impl ProductState {
                                     structural.content.part_revision
                                 )],
                                 _ => Vec::new(),
-                            }
+                            };
+                            causes.extend(newer);
+                            causes
                         }
                         None => Vec::new(),
                     };
@@ -1930,6 +1937,32 @@ impl ProductState {
             result.findings.push("Some results were measured, witnessed or read from an outside report. Requirements are not tied to items, so the hub cannot say which changed lines they depend on.".to_owned());
         }
         Ok(result)
+    }
+
+    /// Why the assembly check an assembly-family result read no longer
+    /// stands for `revision`: a newer check is recorded, or the product's
+    /// interfaces changed since the latest check.
+    fn assembly_changes(
+        &self,
+        revision: &Digest,
+        product: &ProductId,
+        bound: &crate::verification::Bound,
+    ) -> Result<Vec<String>> {
+        let mut causes = Vec::new();
+        if !self.read_latest_assembly_check(revision, bound)? {
+            causes.push(
+                "a newer assembly check of the old revision is recorded than the one the result read"
+                    .to_owned(),
+            );
+        }
+        if self.assembly.latest(revision).is_some() && !self.assembly.is_current(revision, product)
+        {
+            causes.push(
+                "the product's interfaces changed after the latest assembly check of the old revision"
+                    .to_owned(),
+            );
+        }
+        Ok(causes)
     }
 
     /// The offers, quotes and policy a hub check used that are no longer current.
