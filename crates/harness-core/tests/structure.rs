@@ -14,7 +14,7 @@ use harness_core::research::{
     ExperimentSpec, Number, Outcome, ResearchCommand, Subject, TruthKind, Verdict,
 };
 use harness_core::sourcing::SourcingCommand;
-use harness_core::study::{Spend, StudyCommand};
+use harness_core::study::{Reported, StudyCommand};
 use harness_core::verification::{Truth, VerificationCommand};
 use harness_core::{Command, Digest, ExperimentId, Hub, PartId, PracticeId, StudyId, ToolResult};
 use serde_json::{json, Value};
@@ -552,7 +552,10 @@ fn a_study_gate_on_a_structural_check_records_a_simulated_result() {
         ProductCommand::Study(StudyCommand::AddCandidate {
             study,
             revision: fix.first.clone(),
-            spend: Spend::default().into(),
+            spend: Reported {
+                worker_seconds: Some(0),
+                model_cents: Some(0),
+            },
             note: None,
         }),
     ));

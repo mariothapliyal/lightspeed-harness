@@ -185,7 +185,10 @@ fn add(hub: &Hub, name: &str, revision: &Digest, spend: Spend) -> ToolResult {
         StudyCommand::AddCandidate {
             study: id(name),
             revision: revision.clone(),
-            spend: spend.into(),
+            spend: Reported {
+                worker_seconds: Some(spend.worker_seconds),
+                model_cents: Some(spend.model_cents),
+            },
             note: None,
         },
     )

@@ -99,15 +99,6 @@ pub struct Reported {
     pub model_cents: Option<u64>,
 }
 
-impl From<Spend> for Reported {
-    fn from(spend: Spend) -> Self {
-        Self {
-            worker_seconds: Some(spend.worker_seconds),
-            model_cents: Some(spend.model_cents),
-        }
-    }
-}
-
 impl Reported {
     /// A study that states a worker-time or model-spend budget needs that
     /// figure: a left-out figure would count as zero and the budget would never

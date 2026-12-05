@@ -288,7 +288,10 @@ fn scenario(root: &Path) -> String {
                 ProductCommand::Study(StudyCommand::AddCandidate {
                     study: StudyId::parse("cost").unwrap(),
                     revision: revision.clone(),
-                    spend: harness_core::study::Spend::default().into(),
+                    spend: harness_core::study::Reported {
+                        worker_seconds: Some(0),
+                        model_cents: Some(0),
+                    },
                     note: None,
                 }),
             ),

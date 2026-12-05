@@ -27,7 +27,7 @@ use harness_core::gate::{Basis, GateCommand, GateEvent, Level};
 use harness_core::product::{ProductCommand, ProductEvent};
 use harness_core::sourcing::SourcingCommand;
 use harness_core::state::TenantState;
-use harness_core::study::{Spend, StudyCommand};
+use harness_core::study::{Reported, StudyCommand};
 use harness_core::verification::VerificationCommand;
 use harness_core::{
     ActorId, CatalogueId, Command, Context, DesignClassId, Digest, Error, Hub, PartId, ProductId,
@@ -999,7 +999,10 @@ fn add_candidate(hub: &Hub, who: &str, name: &str, revision: &Digest) -> ToolRes
         ProductCommand::Study(StudyCommand::AddCandidate {
             study: StudyId::parse(name).unwrap(),
             revision: revision.clone(),
-            spend: Spend::default().into(),
+            spend: Reported {
+                worker_seconds: Some(0),
+                model_cents: Some(0),
+            },
             note: None,
         }),
     )

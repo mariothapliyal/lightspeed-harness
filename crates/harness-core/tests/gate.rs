@@ -26,7 +26,7 @@ use harness_core::gate::{
 use harness_core::product::{Item, ProductCommand, ProductEvent};
 use harness_core::sourcing::SourcingCommand;
 use harness_core::state::TenantState;
-use harness_core::study::{Spend, StudyCommand};
+use harness_core::study::{Reported, StudyCommand};
 use harness_core::verification::VerificationCommand;
 use harness_core::{
     ActorId, BuildId, CatalogueId, Command, Context, Digest, Error, Hub, PartId, ProductId, Role,
@@ -1604,7 +1604,10 @@ fn impact_names_what_depends_on_the_old_revision() {
     ok(study(StudyCommand::AddCandidate {
         study: StudyId::parse("screws").unwrap(),
         revision: first.clone(),
-        spend: Spend::default().into(),
+        spend: Reported {
+            worker_seconds: Some(0),
+            model_cents: Some(0),
+        },
         note: None,
     }));
     let second = digest(
