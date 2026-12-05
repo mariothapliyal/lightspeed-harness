@@ -157,7 +157,6 @@ impl Placement {
             return Ok(());
         };
         let row = |index: usize| rotation[index].map(SignedDecimal::as_f64);
-        let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
         for a in 0..3 {
             for b in a..3 {
                 let want = if a == b { 1.0 } else { 0.0 };
@@ -799,16 +798,16 @@ mod tests {
             hole(40.0, 0.0, 0.0, 4.2, 10.0),
             hole(0.0, 0.04, 0.0, 4.2, 10.0),
         ];
-        let refs = |holes: &'static [Hole]| holes.iter().collect::<Vec<_>>();
-        let (a, b): (&'static [Hole], &'static [Hole]) =
-            (Box::leak(Box::new(a)), Box::leak(Box::new(b)));
-        assert_eq!(hole_pairs(&refs(a), &refs(b)).len(), 2);
+        fn refs(holes: &[Hole]) -> Vec<&Hole> {
+            holes.iter().collect()
+        }
+        assert_eq!(hole_pairs(&refs(&a), &refs(&b)).len(), 2);
         // The planted fault: one hole of side B is 1 mm off.
-        let shifted: &'static [Hole] = Box::leak(Box::new([
+        let shifted = [
             hole(40.0, 0.0, 0.0, 4.2, 10.0),
             hole(1.0, 0.0, 0.0, 4.2, 10.0),
-        ]));
-        assert_eq!(hole_pairs(&refs(a), &refs(shifted)).len(), 1);
+        ];
+        assert_eq!(hole_pairs(&refs(&a), &refs(&shifted)).len(), 1);
         // A hole along another direction never pairs.
         let mut sideways = hole(0.0, 0.0, 0.0, 4.2, 10.0);
         sideways.axis = [1.0, 0.0, 0.0];

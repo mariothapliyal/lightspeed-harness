@@ -836,9 +836,7 @@ impl ProductState {
     ) -> Result<()> {
         for (item, route, quantity) in self.flatten(revision)? {
             let reference = item.reference();
-            let label = self.describe(&item, tenant)["name"]
-                .as_str()
-                .map_or_else(|| reference.clone(), str::to_owned);
+            let label = Self::label(&self.describe(&item, tenant), &item);
             match route {
                 Route::Buy | Route::BuyCustom => {
                     // The offer the cost roll-up would price this line from,
