@@ -65,8 +65,16 @@ private struct Snapshot: Sendable {
     let events: [LedgerEvent]
     let profiles: [MachineProfile]
     let priceBook: PriceBook?
+    let declarations: Declarations
     let error: String?
     let shopError: String?
+}
+
+/// The shop's machine profiles and price book as decoded, by the digest they are stored under. A stored
+/// file's name is the hash of its bytes, so the same digest is always the same value and is read once.
+private struct Declarations: Sendable {
+    var profiles: [String: MachineProfile] = [:]
+    var books: [String: PriceBook] = [:]
 }
 
 @MainActor
@@ -123,6 +131,7 @@ final class WorkspaceStore: ObservableObject {
     private var inspectionCache: [String: InspectionReport] = [:]
     private var drawingCache: [String: Drawing] = [:]
     private var rendering: Set<String> = []
+    private var declarations = Declarations()
 
     init() {
         loadRenderIndex()
@@ -233,8 +242,9 @@ final class WorkspaceStore: ObservableObject {
         guard let client, let shopClient else { return }
         let root = dataRoot
         let workspace = ticket.workspace
+        let known = declarations
         let snapshot = await Task.detached { () -> Snapshot in
-            Self.loadSnapshot(client: client, shopClient: shopClient, root: root)
+            Self.loadSnapshot(client: client, shopClient: shopClient, root: root, known: known)
         }.value
         // A newer read was asked for, or the workspace changed, while this one ran.
         guard refreshOrder.isCurrent(ticket, workspace: workspaceKey) else { return }
@@ -260,6 +270,7 @@ final class WorkspaceStore: ObservableObject {
             shopState = read
             profiles = snapshot.profiles
             priceBook = snapshot.priceBook
+            declarations = snapshot.declarations
             shopWorkspace = workspace
             shopReadError = nil
         } else {
@@ -279,7 +290,9 @@ final class WorkspaceStore: ObservableObject {
         }
     }
 
-    nonisolated private static func loadSnapshot(client: HarnessClient, shopClient: HarnessClient, root: URL) -> Snapshot {
+    nonisolated private static func loadSnapshot(
+        client: HarnessClient, shopClient: HarnessClient, root: URL, known: Declarations
+    ) -> Snapshot {
         var error: String?
         var shopError: String?
         var state: WorkspaceState?
@@ -290,15 +303,23 @@ final class WorkspaceStore: ObservableObject {
             from: root.appendingPathComponent(client.tenant).appendingPathComponent("events.jsonl")
         )
         let decoder = JSONDecoder()
+        var declarations = Declarations()
         let profiles = (shopState?.machineProfiles.values.map { $0 } ?? []).compactMap { digest -> MachineProfile? in
-            guard let data = readArtifact(root: root, tenant: shopClient.tenant, digest: digest) else { return nil }
-            return try? decoder.decode(MachineProfile.self, from: data)
+            if let profile = known.profiles[digest] ?? readArtifact(root: root, tenant: shopClient.tenant, digest: digest)
+                .flatMap({ try? decoder.decode(MachineProfile.self, from: $0) }) {
+                declarations.profiles[digest] = profile
+                return profile
+            }
+            return nil
         }.sorted { $0.name < $1.name }
-        let book = shopState?.priceBook
-            .flatMap { readArtifact(root: root, tenant: shopClient.tenant, digest: $0) }
-            .flatMap { try? decoder.decode(PriceBook.self, from: $0) }
+        let book = shopState?.priceBook.flatMap { digest -> PriceBook? in
+            guard let book = known.books[digest] ?? readArtifact(root: root, tenant: shopClient.tenant, digest: digest)
+                .flatMap({ try? decoder.decode(PriceBook.self, from: $0) }) else { return nil }
+            declarations.books[digest] = book
+            return book
+        }
         return Snapshot(state: state, shopState: shopState, events: events, profiles: profiles, priceBook: book,
-                        error: error, shopError: shopError)
+                        declarations: declarations, error: error, shopError: shopError)
     }
 
     // MARK: Stored files
