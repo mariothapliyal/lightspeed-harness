@@ -1196,29 +1196,46 @@ impl ProductState {
         ))
     }
 
-    /// Products in a class whose revisions use a revision of `part`, on a direct line.
-    fn classed_products_using(&self, part: &PartId, tenant: &TenantState) -> Vec<&ProductId> {
+    /// Products in a class, among those `wanted` keeps, with a revision
+    /// that has a direct line whose item `holds`; in product order.
+    fn classed_products_where(
+        &self,
+        wanted: impl Fn(&ProductId) -> bool,
+        holds: impl Fn(&Item) -> bool,
+    ) -> Vec<&ProductId> {
+        self.autonomy
+            .assignments
+            .keys()
+            .filter(|product| {
+                wanted(product)
+                    && self.products.get(*product).is_some_and(|record| {
+                        record.revisions.iter().any(|revision| {
+                            self.revisions.get(revision).is_some_and(|content| {
+                                content.lines.iter().any(|line| holds(&line.item))
+                            })
+                        })
+                    })
+            })
+            .collect()
+    }
+
+    /// Products in a class, among those `wanted` keeps, whose revisions use a
+    /// revision of `part`, on a direct line.
+    fn classed_products_using(
+        &self,
+        part: &PartId,
+        tenant: &TenantState,
+        wanted: impl Fn(&ProductId) -> bool,
+    ) -> Vec<&ProductId> {
         // The part's revisions, taken once rather than looked up per line.
         let Some(record) = tenant.parts.get(part) else {
             return Vec::new();
         };
         let revisions: BTreeSet<&Digest> = record.revisions.iter().collect();
-        self.autonomy
-            .assignments
-            .keys()
-            .filter(|product| {
-                self.products.get(*product).is_some_and(|record| {
-                    record.revisions.iter().any(|revision| {
-                        self.revisions.get(revision).is_some_and(|content| {
-                            content.lines.iter().any(|line| match &line.item {
-                                Item::PartRevision(digest) => revisions.contains(digest),
-                                _ => false,
-                            })
-                        })
-                    })
-                })
-            })
-            .collect()
+        self.classed_products_where(
+            wanted,
+            |item| matches!(item, Item::PartRevision(digest) if revisions.contains(digest)),
+        )
     }
 
     /// Products in a class whose revisions name `item` on a direct line; for
@@ -1226,23 +1243,11 @@ impl ProductState {
     fn classed_products_with(&self, item: &Item, tenant: &TenantState) -> Vec<&ProductId> {
         if let Item::PartRevision(revision) = item {
             return match tenant.revisions.get(revision) {
-                Some(found) => self.classed_products_using(&found.part, tenant),
+                Some(found) => self.classed_products_using(&found.part, tenant, |_| true),
                 None => Vec::new(),
             };
         }
-        self.autonomy
-            .assignments
-            .keys()
-            .filter(|product| {
-                self.products.get(*product).is_some_and(|record| {
-                    record.revisions.iter().any(|revision| {
-                        self.revisions.get(revision).is_some_and(|content| {
-                            content.lines.iter().any(|line| &line.item == item)
-                        })
-                    })
-                })
-            })
-            .collect()
+        self.classed_products_where(|_| true, |found| found == item)
     }
 
     /// Refuses a design submission by an agent when any part it makes is used
@@ -1256,8 +1261,14 @@ impl ProductState {
         if self.named(actor) {
             return Ok(());
         }
+        // Only a class below D1 refuses, so only such products' lines are read.
+        let below_d1 = |product: &ProductId| {
+            self.autonomy
+                .class_of(product)
+                .is_some_and(|(_, level)| level.effective < DesignLevel::D1)
+        };
         for part in parts {
-            for product in self.classed_products_using(part, tenant) {
+            for product in self.classed_products_using(part, tenant, below_d1) {
                 self.agent_needs(
                     actor,
                     product,
