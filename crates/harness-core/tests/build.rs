@@ -6,54 +6,19 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use std::collections::BTreeMap;
-use std::path::Path;
 
-use harness_core::build::{BuildCommand, LineRef, Source, Status};
-use harness_core::hub::Clock;
+use harness_core::build::{BuildCommand, Source, Status};
 use harness_core::ledger::{ProcedureContent, RunEnvironmentInput};
 use harness_core::product::{Item, ProductCommand};
 use harness_core::sourcing::SourcingCommand;
 use harness_core::{
-    ActorId, BuildId, CatalogueId, Command, Context, Digest, Hub, LedgerCommand, PartId, ProductId,
-    Role, RunId, RunLink, StepId, TenantId, ToolResult,
+    ActorId, CatalogueId, Command, Context, Digest, Hub, LedgerCommand, PartId, ProductId, RunId,
+    RunLink, StepId, TenantId, ToolResult,
 };
 use serde_json::{json, Value};
 
-struct FixedClock;
-
-impl Clock for FixedClock {
-    fn now_ms(&self) -> u64 {
-        1_796_000_000_000
-    }
-}
-
-fn hub(root: &Path) -> Hub {
-    Hub::with_clock(root, Box::new(FixedClock))
-}
-
-fn actor(name: &str) -> Context {
-    Context {
-        tenant: TenantId::parse("lightspeed").unwrap(),
-        actor: ActorId::parse(name).unwrap(),
-        role: Role::Staff,
-        run: None,
-    }
-}
-
-fn ok(result: ToolResult) -> ToolResult {
-    assert!(result.ok, "{result:#?}");
-    result
-}
-
-fn refused(result: &ToolResult, needle: &str) {
-    assert!(!result.ok, "accepted: {result:#?}");
-    assert!(
-        result.summary.contains(needle),
-        "{:?} does not mention {needle:?}",
-        result.summary
-    );
-    assert!(result.recovery_hint.is_some());
-}
+mod common;
+use common::*;
 
 fn product(hub: &Hub, ctx: &Context, command: ProductCommand) -> ToolResult {
     hub.execute(ctx, Command::Product(command))
@@ -67,20 +32,8 @@ fn sourcing(hub: &Hub, ctx: &Context, command: SourcingCommand) -> ToolResult {
     product(hub, ctx, ProductCommand::Sourcing(command))
 }
 
-fn id(text: &str) -> BuildId {
-    BuildId::parse(text).unwrap()
-}
-
 fn screw(id: &str) -> Item {
     Item::Catalogue(CatalogueId::parse(id).unwrap())
-}
-
-fn on(item: &Item) -> LineRef {
-    LineRef {
-        item: item.clone(),
-        unit: None,
-        route: None,
-    }
 }
 
 fn status(

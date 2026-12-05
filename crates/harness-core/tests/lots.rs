@@ -8,58 +8,18 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use std::collections::BTreeMap;
-use std::path::Path;
 
-use harness_core::build::{BuildCommand, LineRef, Source, Status};
-use harness_core::hub::Clock;
+use harness_core::build::{BuildCommand, Source, Status};
 use harness_core::lots::UnitCommand;
 use harness_core::product::{Decimal, Item, ProductCommand};
 use harness_core::sourcing::SourcingCommand;
 use harness_core::{
-    ActorId, BuildId, CatalogueId, Command, Context, Digest, Hub, LotId, PartId, ProductId, Role,
-    SerialId, TenantId, ToolResult,
+    ActorId, CatalogueId, Command, Digest, Hub, LotId, PartId, ProductId, SerialId, ToolResult,
 };
 use serde_json::{json, Value};
 
-struct FixedClock;
-
-impl Clock for FixedClock {
-    fn now_ms(&self) -> u64 {
-        1_796_000_000_000
-    }
-}
-
-fn hub(root: &Path) -> Hub {
-    Hub::with_clock(root, Box::new(FixedClock))
-}
-
-fn actor(name: &str) -> Context {
-    Context {
-        tenant: TenantId::parse("lightspeed").unwrap(),
-        actor: ActorId::parse(name).unwrap(),
-        role: Role::Staff,
-        run: None,
-    }
-}
-
-fn ok(result: ToolResult) -> ToolResult {
-    assert!(result.ok, "{result:#?}");
-    result
-}
-
-fn refused(result: &ToolResult, needle: &str) {
-    assert!(!result.ok, "accepted: {result:#?}");
-    assert!(
-        result.summary.contains(needle),
-        "{:?} does not mention {needle:?}",
-        result.summary
-    );
-    assert!(result.recovery_hint.is_some());
-}
-
-fn product(hub: &Hub, who: &str, command: ProductCommand) -> ToolResult {
-    hub.execute(&actor(who), Command::Product(command))
-}
+mod common;
+use common::*;
 
 fn build(hub: &Hub, who: &str, command: BuildCommand) -> ToolResult {
     product(hub, who, ProductCommand::Build(command))
@@ -67,10 +27,6 @@ fn build(hub: &Hub, who: &str, command: BuildCommand) -> ToolResult {
 
 fn units(hub: &Hub, who: &str, command: UnitCommand) -> ToolResult {
     build(hub, who, BuildCommand::Units(command))
-}
-
-fn id(text: &str) -> BuildId {
-    BuildId::parse(text).unwrap()
 }
 
 fn lot(text: &str) -> LotId {
@@ -81,20 +37,8 @@ fn serial(text: &str) -> SerialId {
     SerialId::parse(text).unwrap()
 }
 
-fn digest(result: &ToolResult, key: &str) -> Digest {
-    Digest::parse(result.metadata[key].as_str().unwrap()).unwrap()
-}
-
 fn amount(text: &str) -> Decimal {
     Decimal::parse(text).unwrap()
-}
-
-fn on(item: &Item) -> LineRef {
-    LineRef {
-        item: item.clone(),
-        unit: None,
-        route: None,
-    }
 }
 
 fn stock(note: &str) -> Source {

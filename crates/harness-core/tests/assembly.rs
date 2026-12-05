@@ -29,13 +29,8 @@ use harness_core::{
 };
 use serde_json::{json, Value};
 
-struct FixedClock;
-
-impl Clock for FixedClock {
-    fn now_ms(&self) -> u64 {
-        1_796_000_000_000
-    }
-}
+mod common;
+use common::*;
 
 /// A box centred on its own origin, with holes along Z given as
 /// [x, y, z of the lower end, diameter, length].
@@ -209,31 +204,12 @@ fn mario() -> Context {
     actor("lightspeed", "mario")
 }
 
-fn ok(result: ToolResult) -> ToolResult {
-    assert!(result.ok, "{result:#?}");
-    result
-}
-
-fn refused(result: &ToolResult, needle: &str) {
-    assert!(!result.ok, "accepted: {result:#?}");
-    assert!(
-        result.summary.contains(needle),
-        "{:?} does not mention {needle:?}",
-        result.summary
-    );
-    assert!(result.recovery_hint.is_some());
-}
-
 fn product(hub: &Hub, command: ProductCommand) -> ToolResult {
     hub.execute(&mario(), Command::Product(command))
 }
 
 fn assembly(hub: &Hub, command: AssemblyCommand) -> ToolResult {
     product(hub, ProductCommand::Assembly(command))
-}
-
-fn digest(result: &ToolResult, key: &str) -> Digest {
-    Digest::parse(result.metadata[key].as_str().unwrap()).unwrap()
 }
 
 /// Stores a shape as a part revision in 6061, and returns the revision.

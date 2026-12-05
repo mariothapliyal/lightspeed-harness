@@ -6,38 +6,23 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use harness_core::hub::Clock;
 use harness_core::product::{Item, Line, ProductCommand};
 use harness_core::sourcing::SourcingCommand;
 use harness_core::{
-    ActorId, CatalogueId, Command, Context, Digest, Hub, PartId, ProductId, Role, TenantId,
-    ToolResult,
+    ActorId, CatalogueId, Command, Context, Digest, Hub, PartId, ProductId, TenantId, ToolResult,
 };
 use serde_json::{json, Value};
 
-const START: u64 = 1_796_000_000_000;
-const DAY_MS: u64 = 86_400_000;
-
-struct ControlledClock(Arc<AtomicU64>);
-
-impl Clock for ControlledClock {
-    fn now_ms(&self) -> u64 {
-        self.0.load(Ordering::Relaxed)
-    }
-}
+mod common;
+use common::*;
 
 struct World {
     hub: Hub,
     clock: Arc<AtomicU64>,
     _dir: Option<tempfile::TempDir>,
-}
-
-fn open(root: &Path, clock: &Arc<AtomicU64>) -> Hub {
-    Hub::with_clock(root, Box::new(ControlledClock(Arc::clone(clock))))
 }
 
 fn world() -> World {
@@ -48,30 +33,6 @@ fn world() -> World {
         clock,
         _dir: Some(dir),
     }
-}
-
-fn actor(name: &str) -> Context {
-    Context {
-        tenant: TenantId::parse("lightspeed").unwrap(),
-        actor: ActorId::parse(name).unwrap(),
-        role: Role::Staff,
-        run: None,
-    }
-}
-
-fn ok(result: ToolResult) -> ToolResult {
-    assert!(result.ok, "{result:#?}");
-    result
-}
-
-fn refused(result: &ToolResult, needle: &str) {
-    assert!(!result.ok, "accepted: {result:#?}");
-    assert!(
-        result.summary.contains(needle),
-        "{:?} does not mention {needle:?}",
-        result.summary
-    );
-    assert!(result.recovery_hint.is_some());
 }
 
 fn sourcing(hub: &Hub, who: &str, command: Value) -> ToolResult {

@@ -6,10 +6,8 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use std::collections::BTreeMap;
-use std::path::Path;
 
 use harness_core::exchange::{parse, Format};
-use harness_core::hub::Clock;
 use harness_core::product::ProductCommand;
 use harness_core::sourcing::SourcingCommand;
 use harness_core::{
@@ -18,17 +16,8 @@ use harness_core::{
 };
 use serde_json::{json, Value};
 
-struct FixedClock;
-
-impl Clock for FixedClock {
-    fn now_ms(&self) -> u64 {
-        1_796_000_000_000
-    }
-}
-
-fn hub(root: &Path) -> Hub {
-    Hub::with_clock(root, Box::new(FixedClock))
-}
+mod common;
+use common::*;
 
 fn ctx(tenant: &str, actor: &str) -> Context {
     Context {
@@ -37,11 +26,6 @@ fn ctx(tenant: &str, actor: &str) -> Context {
         role: Role::Staff,
         run: None,
     }
-}
-
-fn ok(result: ToolResult) -> ToolResult {
-    assert!(result.ok, "{result:#?}");
-    result
 }
 
 fn product(hub: &Hub, ctx: &Context, command: ProductCommand) -> ToolResult {
