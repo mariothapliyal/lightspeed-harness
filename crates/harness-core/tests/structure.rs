@@ -801,3 +801,22 @@ fn impact_names_a_newer_structural_record_as_a_cause() {
         "{row:#}"
     );
 }
+
+#[test]
+fn a_structural_report_is_not_held_to_the_suite_report_size_limit() {
+    let root = tempfile::tempdir().unwrap();
+    let hub = open(root.path());
+    let fix = fixture(&hub);
+    // Over 1 MiB, as a report with many mesh steps can be.
+    let mut bytes = serde_json::to_vec(&report(&fix.bracket, -0.41, None)).unwrap();
+    bytes.extend(std::iter::repeat_n(b' ', 1_100_000));
+    let stored = store(&hub, bytes, "application/json");
+    ok(verify(
+        &hub,
+        "agent-1",
+        VerificationCommand::RecordStructural {
+            product_revision: fix.first.clone(),
+            report: stored,
+        },
+    ));
+}

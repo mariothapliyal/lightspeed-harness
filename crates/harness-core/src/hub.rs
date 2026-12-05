@@ -1098,18 +1098,6 @@ impl Hub {
                         report,
                     }) => {
                         // The hub reads the stored report itself; the caller states nothing.
-                        // Too large a report is refused before it is read.
-                        if state.artifacts.get(&report).is_some_and(|info| {
-                            info.size > crate::autonomy::MAX_REPORT_BYTES as u64
-                        }) {
-                            return Err(Error::invalid(
-                                "suite report",
-                                format!(
-                                    "it is larger than {} bytes",
-                                    crate::autonomy::MAX_REPORT_BYTES
-                                ),
-                            ));
-                        }
                         let bytes = self.stored_report(context, state, &report)?;
                         let (records, result) =
                             state
