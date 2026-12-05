@@ -657,24 +657,25 @@ impl StudyState {
                     )
                 })
         };
-        if let Some(limit) = budget.max_worker_seconds {
-            if used(|s| s.worker_seconds, "worker time")? > limit {
-                return Err(Error::invalid(
-                    "study budget",
-                    format!(
-                        "this candidate would take study {study} over its worker time; conclude it"
-                    ),
-                ));
-            }
-        }
-        if let Some(limit) = budget.max_model_cents {
-            if used(|s| s.model_cents, "model spend")? > limit {
-                return Err(Error::invalid(
-                    "study budget",
-                    format!(
-                        "this candidate would take study {study} over its model spend; conclude it"
-                    ),
-                ));
+        type Pick = fn(&Spend) -> u64;
+        let figures: [(Option<u64>, Pick, &str); 2] = [
+            (
+                budget.max_worker_seconds,
+                |s| s.worker_seconds,
+                "worker time",
+            ),
+            (budget.max_model_cents, |s| s.model_cents, "model spend"),
+        ];
+        for (limit, pick, what) in figures {
+            if let Some(limit) = limit {
+                if used(pick, what)? > limit {
+                    return Err(Error::invalid(
+                        "study budget",
+                        format!(
+                            "this candidate would take study {study} over its {what}; conclude it"
+                        ),
+                    ));
+                }
             }
         }
         Ok(())
