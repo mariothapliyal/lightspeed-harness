@@ -484,6 +484,11 @@ impl ProcessWorker {
             .to_str()
             .ok_or_else(|| self.bad("the work area path is not UTF-8"))?;
         let mut parts: Vec<String> = Vec::new();
+        // The worker's program starts only once `lsh` has told the sentinel
+        // its group (see `START`); until then a shell waits on a pipe.
+        if cfg!(unix) {
+            parts.extend(["/bin/sh", "-c", START, "lsh-worker-start"].map(str::to_owned));
+        }
         if self.sandbox == Sandbox::Macos {
             let profile = self.reads.profile(work, self.what)?;
             parts.extend(["/usr/bin/sandbox-exec".to_owned(), "-p".to_owned(), profile]);
@@ -511,7 +516,11 @@ impl ProcessWorker {
             .env("HOME", &scratch)
             .env("TMPDIR", &scratch)
             .env("PYTHONDONTWRITEBYTECODE", "1")
-            .stdin(Stdio::null())
+            .stdin(if cfg!(unix) {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::null())
             .stderr(stderr.try_clone()?);
         // The worker leads a process group of its own, so that it can be
@@ -582,6 +591,10 @@ impl ProcessWorker {
                 .spawn()
                 .map_err(|error| self.bad(format!("its command could not be started: {error}")))?;
             sentinel.watch(&child);
+            // The sentinel knows the group: the program may start.
+            if let Some(mut gate) = child.stdin.take() {
+                let _ = gate.write_all(b"go\n");
+            }
             let deadline = Instant::now() + self.timeout;
             let status = loop {
                 if let Some(status) = child.try_wait()? {
@@ -708,6 +721,11 @@ fn last_bytes(file: &mut fs::File, count: u64) -> Vec<u8> {
     }
     bytes
 }
+
+/// Starts the worker's program (its arguments) once `lsh` writes a line, with
+/// nothing on its standard input. If `lsh` ends first, the pipe closes and the
+/// program never starts: so no worker runs that the sentinel was not told of.
+const START: &str = "read -r go || exit 1; exec \"$@\" </dev/null";
 
 /// Cleans up after a worker if `lsh` stops while it runs. The worker leads a
 /// process group of its own, so a Ctrl-C or a TERM signal sent to `lsh` does
@@ -939,6 +957,30 @@ mod tests {
             .run("design source", |_| Ok(()), |_| Ok(()))
             .unwrap_err();
         assert!(refused.to_string().contains("changed"), "{refused}");
+    }
+
+    /// If `lsh` ends after starting the worker but before telling the
+    /// sentinel its group, the worker's program never runs.
+    #[test]
+    fn a_worker_whose_start_was_not_confirmed_never_runs_its_program() {
+        let folder = tempfile::tempdir().unwrap();
+        let marker = folder.path().join("ran.txt");
+        let script = folder.path().join("worker.sh");
+        fs::write(&script, format!("touch '{}'\n", marker.display())).unwrap();
+        let declaration = folder.path().join("worker.json");
+        let text = serde_json::json!({
+            "name": "w", "version": "1", "command": ["/bin/sh", script],
+            "sandbox": "none", "timeout_seconds": 5
+        });
+        fs::write(&declaration, text.to_string()).unwrap();
+        let worker = ProcessWorker::load("design worker", &declaration).unwrap();
+        let work = folder.path().join("work");
+        fs::create_dir_all(work.join("tmp")).unwrap();
+        let (mut command, _stderr) = worker.command_in(&work).unwrap();
+        let mut child = command.spawn().unwrap();
+        drop(child.stdin.take());
+        assert!(!child.wait().unwrap().success());
+        assert!(!marker.exists(), "the program ran without the go-ahead");
     }
 
     /// The program and every file the command names go into the version on
