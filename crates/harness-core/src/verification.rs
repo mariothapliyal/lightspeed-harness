@@ -1230,24 +1230,18 @@ impl ProductState {
     }
 
     /// Whether the assembly check a result read is the latest one of
-    /// `revision`. A result recorded before the whole check was bound names
-    /// only its facts.
+    /// `revision`. A result that read no check is current only while there is
+    /// none.
     pub(crate) fn read_latest_assembly_check(
         &self,
         revision: &Digest,
         bound: &Bound,
     ) -> Result<bool> {
         let latest = self.assembly.latest(revision);
-        Ok(match &bound.assembly_check {
-            Some(read) => {
-                latest
-                    .map(|record| canonical::digest(&record.content))
-                    .transpose()?
-                    .as_ref()
-                    == Some(read)
-            }
-            None => latest.map(|record| &record.content.facts) == bound.assembly_facts.as_ref(),
-        })
+        Ok(latest
+            .map(|record| canonical::digest(&record.content))
+            .transpose()?
+            == bound.assembly_check)
     }
 
     /// Why a requirement's latest result no longer counts, tested in this
