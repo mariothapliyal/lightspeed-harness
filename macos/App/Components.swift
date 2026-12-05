@@ -328,6 +328,32 @@ struct BusyLabel: View {
     }
 }
 
+/// A button for one hub command. The key names the command in `WorkspaceStore.perform`: while it runs the
+/// icon is a spinner and the button is off. `enabled` is the caller's own condition; each caller keeps its
+/// own `.buttonStyle` and `.help`.
+struct CommandButton: View {
+    @EnvironmentObject private var store: WorkspaceStore
+    let title: String
+    let systemImage: String
+    let key: String
+    var enabled = true
+    let action: () -> Void
+
+    init(_ title: String, systemImage: String, key: String, enabled: Bool = true, action: @escaping () -> Void) {
+        self.title = title
+        self.systemImage = systemImage
+        self.key = key
+        self.enabled = enabled
+        self.action = action
+    }
+
+    var body: some View {
+        let busy = store.isBusy(key)
+        Button(action: action) { BusyLabel(title: title, systemImage: systemImage, busy: busy) }
+            .disabled(!enabled || busy)
+    }
+}
+
 // MARK: - Segmented controls
 
 /// Pill-shaped segmented control. The selection slides between options.

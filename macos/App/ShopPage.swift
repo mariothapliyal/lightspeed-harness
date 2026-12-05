@@ -255,9 +255,8 @@ private struct ProfileEditor: View {
             DraftProblem(text: draft.problems.first)
             Spacer()
             Button("Cancel") { dismiss() }.buttonStyle(GhostButtonStyle()).keyboardShortcut(.cancelAction)
-            Button { confirming = true } label: { BusyLabel(title: "Declare…", systemImage: "checkmark", busy: store.isBusy("shop")) }
+            CommandButton("Declare…", systemImage: "checkmark", key: "shop", enabled: draft.profile != nil) { confirming = true }
                 .buttonStyle(AccentButtonStyle())
-                .disabled(draft.profile == nil || store.isBusy("shop"))
         }
         .confirmationDialog("Declare \(draft.profile?.name ?? "") to the shop?", isPresented: $confirming) {
             Button("Declare") {
@@ -351,9 +350,8 @@ private struct PriceBookEditor: View {
             DraftProblem(text: draft.problems.first)
             Spacer()
             Button("Cancel") { dismiss() }.buttonStyle(GhostButtonStyle()).keyboardShortcut(.cancelAction)
-            Button { confirming = true } label: { BusyLabel(title: "Declare…", systemImage: "checkmark", busy: store.isBusy("shop")) }
+            CommandButton("Declare…", systemImage: "checkmark", key: "shop", enabled: draft.book != nil) { confirming = true }
                 .buttonStyle(AccentButtonStyle())
-                .disabled(draft.book == nil || store.isBusy("shop"))
         }
         .confirmationDialog("Declare this price book?", isPresented: $confirming) {
             Button("Declare") {

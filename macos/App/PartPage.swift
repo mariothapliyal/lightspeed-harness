@@ -199,11 +199,8 @@ private struct PartHeader: View {
             }
             Spacer()
             revisionMenu
-            Button { Task { await store.inspect(revision.id) } } label: {
-                BusyLabel(title: "Re-inspect", systemImage: "viewfinder", busy: store.isBusy("inspect:\(revision.id)"))
-            }
-            .buttonStyle(GhostButtonStyle())
-            .disabled(store.isBusy("inspect:\(revision.id)"))
+            CommandButton("Re-inspect", systemImage: "viewfinder", key: "inspect:\(revision.id)") { Task { await store.inspect(revision.id) } }
+                .buttonStyle(GhostButtonStyle())
             Menu {
                 Button("Add a revision from a new file…") { store.importRequest = ImportRequest(existingPart: part.id) }
                 Button("Cross-check with an STL export…") { meshPrompt = true }

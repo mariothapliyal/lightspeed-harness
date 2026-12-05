@@ -26,9 +26,8 @@ struct InspectStep: View {
             Panel("Inspection") {
                 EmptyState(icon: "viewfinder", title: "Not inspected yet",
                            message: "Inspection checks the solid is closed, measures it exactly and finds holes and bosses.") {
-                    Button { Task { await store.inspect(revision.id) } } label: { BusyLabel(title: "Inspect now", systemImage: "viewfinder", busy: store.isBusy("inspect:\(revision.id)")) }
+                    CommandButton("Inspect now", systemImage: "viewfinder", key: "inspect:\(revision.id)") { Task { await store.inspect(revision.id) } }
                         .buttonStyle(AccentButtonStyle())
-                        .disabled(store.isBusy("inspect:\(revision.id)"))
                 }
             }
         }
@@ -140,11 +139,10 @@ struct RequirementsStep: View {
                         .buttonStyle(GhostButtonStyle())
                         .disabled(store.isBusy("requirements:\(part.id)"))
                         .help("Read a plain-text request into requirements and open questions")
-                    Button {
+                    CommandButton("Check requirements", systemImage: "checklist", key: "requirements-check:\(revision.id)") {
                         Task { await store.checkRequirements(revision.id) }
-                    } label: { BusyLabel(title: "Check requirements", systemImage: "checklist", busy: store.isBusy("requirements-check:\(revision.id)")) }
+                    }
                         .buttonStyle(AccentButtonStyle())
-                        .disabled(store.isBusy("requirements-check:\(revision.id)"))
                 }
             }) {
                 if requirements.isEmpty {
@@ -441,9 +439,9 @@ struct ManufactureStep: View {
         let evidence = store.state.latestEvidence("dfm.check", for: revision.id)
         VStack(alignment: .leading, spacing: Metric.gutter) {
             Panel("Manufacturability", subtitle: "Checks the part against the shop's declared machines: travel, material, and tool diameter and reach.", accessory: {
-                Button { Task { await store.checkDFM(revision.id) } } label: { BusyLabel(title: "Run check", systemImage: "gearshape.2", busy: store.isBusy("dfm:\(revision.id)")) }
+                CommandButton("Run check", systemImage: "gearshape.2", key: "dfm:\(revision.id)",
+                              enabled: !store.profiles.isEmpty && stepModel) { Task { await store.checkDFM(revision.id) } }
                     .buttonStyle(AccentButtonStyle())
-                    .disabled(store.profiles.isEmpty || !stepModel || store.isBusy("dfm:\(revision.id)"))
             }) {
                 if store.profiles.isEmpty {
                     EmptyState(icon: "gearshape.2", title: "No machines declared",
@@ -554,9 +552,8 @@ private struct OptionsPanel: View {
     var body: some View {
         let options = store.options[revision.id]
         Panel("Options", subtitle: "Estimated effects of changes. No CAD is edited and feasibility is not guaranteed.", accessory: {
-            Button { Task { await store.proposeOptions(revision.id) } } label: { BusyLabel(title: "Estimate options", systemImage: "wand.and.stars", busy: store.isBusy("options:\(revision.id)")) }
+            CommandButton("Estimate options", systemImage: "wand.and.stars", key: "options:\(revision.id)") { Task { await store.proposeOptions(revision.id) } }
                 .buttonStyle(GhostButtonStyle())
-                .disabled(store.isBusy("options:\(revision.id)"))
         }) {
             if let options {
                 if options.isEmpty {

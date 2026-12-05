@@ -277,12 +277,9 @@ struct ProductPage: View {
 
     /// Imports onto the latest revision; the label says so when an older one is on screen.
     private func importButton(_ product: ProductRecord, isLatest: Bool = true) -> some View {
-        Button { importList(product) } label: {
-            BusyLabel(title: isLatest ? "Import parts list…" : "Import onto rev \(product.revisions.count) (latest)…",
-                      systemImage: "square.and.arrow.down", busy: store.isBusy("product"))
-        }
+        CommandButton(isLatest ? "Import parts list…" : "Import onto rev \(product.revisions.count) (latest)…",
+                      systemImage: "square.and.arrow.down", key: "product") { importList(product) }
         .buttonStyle(GhostButtonStyle())
-        .disabled(store.isBusy("product"))
         .help(isLatest ? "Adds the rows to this revision as a new revision"
               : "An import always adds to the latest revision, rev \(product.revisions.count), not the older one shown")
     }
@@ -459,11 +456,8 @@ private struct BOMTab: View {
                         AlertRow(text: "Line\(outOfDate.count == 1 ? "" : "s") \(outOfDate.joined(separator: ", ")) name\(outOfDate.count == 1 ? "s" : "") a part revision that is not the latest.",
                                  tone: .warning, detail: "Nothing changes by itself")
                         if isLatest {
-                            Button(action: update) {
-                                BusyLabel(title: "Update to latest parts", systemImage: "arrow.triangle.2.circlepath", busy: store.isBusy("product"))
-                            }
-                            .buttonStyle(PrimaryButtonStyle())
-                            .disabled(store.isBusy("product"))
+                            CommandButton("Update to latest parts", systemImage: "arrow.triangle.2.circlepath", key: "product", action: update)
+                                .buttonStyle(PrimaryButtonStyle())
                         }
                     }
                     .card(padding: 12)

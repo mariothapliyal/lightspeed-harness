@@ -342,11 +342,8 @@ struct SourcingTab: View {
                 if offer["standing"]?.string == "alternate_needs_approval" {
                     Button("Reject…") { rejecting = id }.buttonStyle(GhostButtonStyle(compact: true))
                         .disabled(store.isBusy("sourcing"))
-                    Button { Task { await store.approveOffer(id) } } label: {
-                        BusyLabel(title: "Approve alternate", systemImage: "checkmark", busy: store.isBusy("sourcing"))
-                    }
+                    CommandButton("Approve alternate", systemImage: "checkmark", key: "sourcing") { Task { await store.approveOffer(id) } }
                     .buttonStyle(PrimaryButtonStyle())
-                    .disabled(store.isBusy("sourcing"))
                     .help("Only a person named in the sourcing policy, who did not record this offer")
                 }
             }
@@ -560,12 +557,11 @@ struct BuildTab: View {
                 Spacer()
                 MonoLabel("Units")
                 TextField("1", text: $quantity).textFieldStyle(.plain).fieldStyle().frame(width: 60)
-                Button {
+                CommandButton("Start a build", systemImage: "hammer", key: "build", enabled: (Int(quantity) ?? 0) >= 1) {
                     guard let count = Int(quantity), count > 0 else { return }
                     Task { selected = await store.startBuild(product: product, revision: revision.id, quantity: count) ?? selected }
-                } label: { BusyLabel(title: "Start a build", systemImage: "hammer", busy: store.isBusy("build")) }
+                }
                 .buttonStyle(builds.isEmpty ? AnyButtonStyle(AccentButtonStyle()) : AnyButtonStyle(GhostButtonStyle()))
-                .disabled((Int(quantity) ?? 0) < 1 || store.isBusy("build"))
                 .help("Starts a build of the revision shown above")
             }
             if let build {
@@ -624,11 +620,9 @@ struct BuildTab: View {
                     if build.finished {
                         StatusPill(text: "FINISHED", tone: .positive)
                     } else {
-                        Button { Task { await store.finishBuild(build.id) } } label: {
-                            BusyLabel(title: "Finish build", systemImage: "checkmark", busy: store.isBusy("build:\(build.id)"))
-                        }
-                        .buttonStyle(PrimaryButtonStyle())
-                        .disabled(build.inHand != build.lines.count || store.isBusy("build:\(build.id)"))
+                        CommandButton("Finish build", systemImage: "checkmark", key: "build:\(build.id)",
+                                      enabled: build.inHand == build.lines.count) { Task { await store.finishBuild(build.id) } }
+                            .buttonStyle(PrimaryButtonStyle())
                     }
                 }
             }
@@ -817,11 +811,9 @@ struct RequirementsTab: View {
                              : (rows.isEmpty ? "This product has no confirmed requirement, so nothing is verified." : "Not every requirement is verified for this exact revision."),
                              tone: matrix["all_verified"]?.bool == true ? .positive : .warning,
                              detail: "A result counts only for the revision it was recorded on")
-                    Button { Task { await store.runProductChecks(revision.id) } } label: {
-                        BusyLabel(title: "Run the hub's checks", systemImage: "play", busy: store.isBusy("checks:\(revision.id)"))
-                    }
-                    .buttonStyle(PrimaryButtonStyle())
-                    .disabled(rows.isEmpty || store.isBusy("checks:\(revision.id)"))
+                    CommandButton("Run the hub's checks", systemImage: "play", key: "checks:\(revision.id)",
+                                  enabled: !rows.isEmpty) { Task { await store.runProductChecks(revision.id) } }
+                        .buttonStyle(PrimaryButtonStyle())
                 }
                 .card(padding: 12)
                 if !rows.isEmpty { table(rows) }
