@@ -239,6 +239,15 @@ pub struct Bound {
     pub assembly_check: Option<Digest>,
 }
 
+/// Why a requirement's latest result no longer counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stale {
+    /// It rests on an assumption that was answered differently.
+    RestsOnRejected,
+    /// A hub result whose offers, quotes, policy or read record changed.
+    Superseded,
+}
+
 /// One result for one requirement on one exact product revision.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResultContent {
@@ -1241,6 +1250,37 @@ impl ProductState {
         })
     }
 
+    /// Why a requirement's latest result no longer counts, tested in this
+    /// order: it rests on an assumption answered differently, or it is a hub
+    /// result whose bound is not current. With no `env` (a gate acceptance on
+    /// replay) only the first is tested.
+    pub(crate) fn result_stale(
+        &self,
+        check: Option<&Check>,
+        revision: &Digest,
+        result: &ResultContent,
+        env: Option<&Env<'_>>,
+    ) -> Result<Option<Stale>> {
+        let rests_on_rejected = result.assumptions.iter().any(|assumption| {
+            self.verification
+                .assumptions
+                .get(assumption)
+                .is_some_and(AssumptionRecord::is_rejected)
+        });
+        if rests_on_rejected {
+            return Ok(Some(Stale::RestsOnRejected));
+        }
+        Ok(match env {
+            Some(env)
+                if result.by_hub
+                    && !self.bound_is_current(check, revision, &result.bound, env)? =>
+            {
+                Some(Stale::Superseded)
+            }
+            _ => None,
+        })
+    }
+
     /// Whether what a hub result was computed from is still current: nothing
     /// `read_changes` or `sourcing_changes` would list.
     pub(crate) fn bound_is_current(
@@ -1785,28 +1825,14 @@ impl ProductState {
                 )
             } else if let Some(result) = latest {
                 let result = &result.content;
-                let rests_on_rejected = result.assumptions.iter().any(|assumption| {
-                    state
-                        .assumptions
-                        .get(assumption)
-                        .is_some_and(AssumptionRecord::is_rejected)
-                });
-                if rests_on_rejected {
-                    (
+                match self.result_stale(record.content.check.as_ref(), revision, result, Some(env))? {
+                    Some(Stale::RestsOnRejected) => (
                         "stale",
                         "the result rests on an assumption that was answered differently"
                             .to_owned(),
-                    )
-                } else if result.by_hub
-                    && !self.bound_is_current(
-                        record.content.check.as_ref(),
-                        revision,
-                        &result.bound,
-                        env,
-                    )?
-                {
-                    ("stale", "the offers, quotes, sourcing policy, structural record or assembly check the check used have changed or expired; run verification.check again".to_owned())
-                } else {
+                    ),
+                    Some(Stale::Superseded) => ("stale", "the offers, quotes, sourcing policy, structural record or assembly check the check used have changed or expired; run verification.check again".to_owned()),
+                    None => {
                     let status = match (result.outcome, result.truth) {
                         (Outcome::Failed, _) => "failed",
                         (Outcome::Uncertain, _) => "uncertain",
@@ -1817,6 +1843,7 @@ impl ProductState {
                         }
                     };
                     (status, result.finding.clone())
+                }
                 }
             } else if let Some(other) = last.get(requirement) {
                 (

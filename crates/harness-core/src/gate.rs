@@ -26,7 +26,7 @@ use crate::shop::DFM_CHECK;
 use crate::sourcing::{dollars_text, Env};
 use crate::state::{TenantState, MAX_FIELD_LEN};
 use crate::verification::{
-    nonblank, AssumptionRecord, Check, Method, Outcome, RequirementRecord, Signed, Truth,
+    nonblank, AssumptionRecord, Check, Method, Outcome, RequirementRecord, Signed, Stale, Truth,
 };
 
 /// Most findings one change may name as closed.
@@ -447,47 +447,31 @@ impl ProductState {
         };
         let digest = canonical::digest(&result.content)?;
         let content = &result.content;
-        let rests_on_rejected = content.assumptions.iter().any(|assumption| {
-            self.verification
-                .assumptions
-                .get(assumption)
-                .is_some_and(AssumptionRecord::is_rejected)
-        });
+        let stale = self.result_stale(record.content.check.as_ref(), revision, content, env)?;
         let condition = |key: &str, text: String| Condition {
             key: format!("requirement:{requirement}:{key}"),
             text,
             acceptable: false,
-        };
-        let superseded = match env {
-            Some(env) if content.by_hub => !self.bound_is_current(
-                record.content.check.as_ref(),
-                revision,
-                &content.bound,
-                env,
-            )?,
-            _ => false,
         };
         let quotes = if content.by_hub {
             content.bound.quotes.clone()
         } else {
             Vec::new()
         };
-        Ok(if rests_on_rejected {
-            (
+        Ok(match stale {
+            Some(Stale::RestsOnRejected) => (
                 condition("stale", format!("Requirement \"{statement}\": its latest result rests on an assumption that was answered differently. Verify it again.")),
                 false,
                 Some(digest),
                 Vec::new(),
-            )
-        } else if superseded {
-            (
+            ),
+            Some(Stale::Superseded) => (
                 condition("stale", format!("Requirement \"{statement}\": the offers, quotes, sourcing policy, structural record or assembly check its latest result used have changed or expired. Run verification.check again.")),
                 false,
                 Some(digest),
                 Vec::new(),
-            )
-        } else {
-            match (content.outcome, content.truth) {
+            ),
+            None => match (content.outcome, content.truth) {
                 (Outcome::Failed, _) => (
                     condition("failed", format!("Requirement \"{statement}\" failed on this revision: {} Change the design and verify the new revision.", content.finding)),
                     false,
@@ -518,7 +502,7 @@ impl ProductState {
                     Some(digest),
                     quotes.clone(),
                 ),
-            }
+            },
         })
     }
 
