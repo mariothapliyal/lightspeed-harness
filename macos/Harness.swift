@@ -184,14 +184,15 @@ enum Lsh {
         let output = Pipe()
         let errorFile = FileManager.default.temporaryDirectory
             .appendingPathComponent("lsh-stderr-\(UUID().uuidString).txt")
-        guard FileManager.default.createFile(atPath: errorFile.path, contents: nil),
-              let errors = try? FileHandle(forWritingTo: errorFile) else {
+        guard FileManager.default.createFile(atPath: errorFile.path, contents: nil) else {
             throw HarnessError.message("Could not prepare a file for the harness's messages.")
         }
-        defer {
-            try? errors.close()
-            try? FileManager.default.removeItem(at: errorFile)
+        // Registered before the handle is opened, so the file goes even when opening it fails.
+        defer { try? FileManager.default.removeItem(at: errorFile) }
+        guard let errors = try? FileHandle(forWritingTo: errorFile) else {
+            throw HarnessError.message("Could not prepare a file for the harness's messages.")
         }
+        defer { try? errors.close() }
         process.executableURL = executable
         if let directory { process.currentDirectoryURL = directory }
         process.environment = [:]
