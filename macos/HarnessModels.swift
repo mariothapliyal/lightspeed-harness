@@ -200,8 +200,6 @@ struct EvidenceRecord: Identifiable, Sendable, Equatable {
     let passed: Bool
     let findings: [String]
     let report: String?
-    let inputs: [String]
-    let worker: String
     var features: [String] = []
 
     var checkTitle: String {
@@ -264,7 +262,6 @@ struct RequirementRecord: Identifiable, Sendable, Equatable {
     let kind: String
     let confirmedBy: String?
     let sourceText: String
-    let sourceBy: String?
     let detail: JSON
 
     init(id: String, json: JSON) {
@@ -277,7 +274,6 @@ struct RequirementRecord: Identifiable, Sendable, Equatable {
         kind = detail["kind"]?.string ?? "requirement"
         confirmedBy = json["confirmed_by"]?.string
         sourceText = content["source"]?["text"]?.string ?? ""
-        sourceBy = content["source"]?["by"]?.string
     }
 
     var isConfirmed: Bool { confirmedBy != nil }
@@ -328,7 +324,6 @@ struct QuoteRecord: Identifiable, Sendable, Equatable {
     let createdAt: Date?
     let expiresAt: Date?
     let assumptions: [String]
-    let openQuestions: [String]
     let price: PriceBreakdown?
 
     init(id: String, json: JSON) {
@@ -339,7 +334,6 @@ struct QuoteRecord: Identifiable, Sendable, Equatable {
         createdAt = json["created_at_ms"]?.double.map { Date(timeIntervalSince1970: $0 / 1000) }
         expiresAt = json["expires_at_ms"]?.double.map { Date(timeIntervalSince1970: $0 / 1000) }
         assumptions = json["assumptions"]?.strings ?? []
-        openQuestions = json["open_questions"]?.strings ?? []
         price = PriceBreakdown(json["price"])
     }
 }
@@ -394,8 +388,7 @@ struct WorkspaceState: Sendable, Equatable {
             result[entry.key] = EvidenceRecord(
                 id: entry.key, revision: value["revision"]?.string ?? "", check: value["check"]?.string ?? "",
                 passed: value["passed"]?.bool ?? false, findings: value["findings"]?.strings ?? [],
-                report: value["report"]?.string, inputs: value["inputs"]?.strings ?? [],
-                worker: value["worker"]?.string ?? "", features: value["features"]?.strings ?? []
+                report: value["report"]?.string, features: value["features"]?.strings ?? []
             )
         }
         evidenceOrder = json["evidence_order"]?.strings ?? []
@@ -583,7 +576,6 @@ struct DesignOption: Identifiable, Sendable, Equatable {
     let after: PriceBreakdown?
     let afterProfile: String?
     let estimateLimits: [String]
-    let remainingFindings: Int
 
     init(index: Int, json: JSON) {
         id = "option-\(index)"
@@ -595,7 +587,6 @@ struct DesignOption: Identifiable, Sendable, Equatable {
         after = PriceBreakdown(json["after"])
         afterProfile = json["after_profile"]?.string
         estimateLimits = json["estimate_limits"]?.strings ?? []
-        remainingFindings = json["remaining_findings"]?.array?.count ?? 0
     }
 
     /// A material change can be applied as a new revision without editing CAD.
@@ -693,11 +684,6 @@ struct Characteristic: Identifiable, Sendable {
                 status: status(of: requirement, outcome: outcome)
             )
         }
-    }
-
-    /// The hub's verdict on a requirement, from the latest check.
-    static func status(of requirement: RequirementRecord, outcomes: [JSON]) -> Status {
-        status(of: requirement, outcome: outcomes.first(where: { $0["requirement"]?.string == requirement.id }))
     }
 
     /// The same rule for the one outcome the hub holds for this requirement, if any. The hub's own
@@ -1285,7 +1271,7 @@ struct LedgerEvent: Identifiable, Sendable, Equatable {
             let check = content["check"]?.string ?? "check"
             let passed = content["passed"]?.bool ?? false
             let name = EvidenceRecord(
-                id: "", revision: "", check: check, passed: passed, findings: [], report: nil, inputs: [], worker: ""
+                id: "", revision: "", check: check, passed: passed, findings: [], report: nil
             ).checkTitle
             return "\(name) \(passed ? "passed" : "did not pass")"
         case "requirement_added": return "Recorded a requirement on \(kind["content"]?["part"]?.string ?? "a part")"
@@ -1498,6 +1484,11 @@ enum Format {
         var typed = Substring(text.trimmingCharacters(in: .whitespaces))
         if typed.first == "$" { typed = typed.dropFirst() }
         guard typed.wholeMatch(of: /[0-9]{1,12}(\.[0-9]{1,2})?/) != nil else { return nil }
+        return hundredths(typed)
+    }
+
+    /// "whole.fraction" as hundredths, the fraction padded to two digits. The caller has checked the shape.
+    private static func hundredths(_ typed: Substring) -> Int? {
         let parts = typed.split(separator: ".", omittingEmptySubsequences: false)
         guard let whole = parts.first.flatMap({ Int($0) }) else { return nil }
         let fraction = parts.count > 1 ? Int(parts[1].padding(toLength: 2, withPad: "0", startingAt: 0)) ?? 0 : 0
@@ -1538,10 +1529,7 @@ enum Format {
     static func basisPoints(fromPercent text: String) -> Int? {
         let typed = text.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ",", with: ".")
         guard typed.wholeMatch(of: /[0-9]{1,3}(\.[0-9]{1,2})?/) != nil else { return nil }
-        let parts = typed.split(separator: ".", omittingEmptySubsequences: false)
-        guard let whole = parts.first.flatMap({ Int($0) }) else { return nil }
-        let fraction = parts.count > 1 ? Int(parts[1].padding(toLength: 2, withPad: "0", startingAt: 0)) ?? 0 : 0
-        let points = whole * 100 + fraction
+        guard let points = hundredths(Substring(typed)) else { return nil }
         return points <= 10_000 ? points : nil
     }
 

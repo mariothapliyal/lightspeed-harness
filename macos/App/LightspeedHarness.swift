@@ -53,7 +53,7 @@ struct HarnessCommands: Commands {
         CommandGroup(replacing: .newItem) {
             Button("Import Part…") { store.importRequest = ImportRequest() }
                 .keyboardShortcut("o")
-            Button("Import Sample Part") { importSample() }
+            Button("Import Sample Part") { store.importSample() }
                 .keyboardShortcut("o", modifiers: [.command, .shift])
         }
         CommandMenu("Workspace") {
@@ -84,8 +84,6 @@ struct HarnessCommands: Commands {
             Divider()
         }
     }
-
-    private func importSample() { store.importSample() }
 }
 
 // MARK: - Root layout

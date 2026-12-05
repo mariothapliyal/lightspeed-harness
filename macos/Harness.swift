@@ -222,6 +222,12 @@ struct HarnessClient: Sendable {
     let actor: String
     let shop: String?
 
+    /// Where the hub keeps a stored file: `<root>/<tenant>/artifacts/<first two characters>/<digest>`.
+    nonisolated static func artifactURL(root: URL, tenant: String, digest: String) -> URL {
+        root.appendingPathComponent(tenant).appendingPathComponent("artifacts")
+            .appendingPathComponent(String(digest.prefix(2))).appendingPathComponent(digest)
+    }
+
     func with(tenant: String, actor: String? = nil) -> HarnessClient {
         HarnessClient(executable: executable, root: root, tenant: tenant, actor: actor ?? self.actor, shop: shop)
     }

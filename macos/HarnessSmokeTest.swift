@@ -567,8 +567,7 @@ struct HarnessSmokeTest {
         let render = try workspace.render(revision)
         precondition(render.count == 64, "A render should be stored by digest")
         // The app's parser puts each of render.rs's four quadrants in its own view.
-        let svg = try Data(contentsOf: data.appendingPathComponent("workspace/artifacts")
-            .appendingPathComponent(String(render.prefix(2))).appendingPathComponent(render))
+        let svg = try Data(contentsOf: HarnessClient.artifactURL(root: data, tenant: "workspace", digest: render))
         let drawing = Drawing(svg: svg)
         precondition(Drawing.View.allCases.allSatisfy { !drawing.lines($0).polylines.isEmpty }, "Every view of the plate has lines")
         let top = drawing.lines(.top).bounds, front = drawing.lines(.front).bounds, side = drawing.lines(.right).bounds

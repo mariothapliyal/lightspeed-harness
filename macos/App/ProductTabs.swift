@@ -310,7 +310,7 @@ struct SourcingTab: View {
         let stated = price.map { !$0.isNull } ?? false
         let priceText = price?["minor_units"]?.int.map { "\(price?["currency"]?.string ?? "") \(Format.money(cents: $0)) \(price?["gst"]?.string == "included" ? "incl GST" : "ex GST")" }
             ?? (stated ? "—" : "Price not stated")
-        let pack = spec["pack"].flatMap { $0.isNull ? nil : "pack of \($0["value"]?.string ?? "") \($0["unit"]?.string ?? "")" } ?? "pack size not stated"
+        let pack = spec["pack"].flatMap { $0.isNull ? nil : "pack of \(quantityText($0))" } ?? "pack size not stated"
         let lead = spec["lead_time_days"]?.int.map { "\($0) days" } ?? "lead time not stated"
         let comparison = (offer["comparison"]?.object ?? [:]).sorted { $0.key < $1.key }
         return VStack(alignment: .leading, spacing: 8) {

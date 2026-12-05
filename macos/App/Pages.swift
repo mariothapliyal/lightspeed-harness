@@ -9,7 +9,7 @@ struct OverviewPage: View {
     var body: some View {
         PageScaffold(title: greeting, subtitle: subtitle) {
             HStack(spacing: 8) {
-                Button { importSample() } label: { Label("Try the sample", systemImage: "sparkles") }
+                Button { store.importSample() } label: { Label("Try the sample", systemImage: "sparkles") }
                     .buttonStyle(GhostButtonStyle())
                 Button { store.importRequest = ImportRequest() } label: { Label("Import part", systemImage: "plus") }
                     .buttonStyle(AccentButtonStyle())
@@ -66,8 +66,6 @@ struct OverviewPage: View {
                      icon: "link")
         }
     }
-
-    private func importSample() { store.importSample() }
 }
 
 private struct WelcomeHero: View {

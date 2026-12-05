@@ -38,7 +38,6 @@ enum SettingsKey {
     static let shop = "shopTenant"
     static let theme = "interfaceTheme"
     static let appearance = "appearance"
-    static let confirmDeclarations = "confirmDeclarations"
 }
 
 enum Defaults {
@@ -165,7 +164,7 @@ final class WorkspaceStore: ObservableObject {
 
     func start() async {
         harnessVersion = await Task.detached { [executable] in
-            Self.version(executable)
+            Lsh.version(executable)
         }.value
         watchForWake()
         await refresh()
@@ -302,27 +301,19 @@ final class WorkspaceStore: ObservableObject {
                         error: error, shopError: shopError)
     }
 
-    nonisolated private static func version(_ executable: URL?) -> String {
-        Lsh.version(executable)
-    }
-
     // MARK: Stored files
 
     /// Reads a stored file and checks that its bytes still hash to its name.
     nonisolated static func readArtifact(root: URL, tenant: String, digest: String) -> Data? {
         guard digest.count == 64 else { return nil }
-        let url = root.appendingPathComponent(tenant)
-            .appendingPathComponent("artifacts")
-            .appendingPathComponent(String(digest.prefix(2)))
-            .appendingPathComponent(digest)
+        let url = HarnessClient.artifactURL(root: root, tenant: tenant, digest: digest)
         guard let data = try? Data(contentsOf: url) else { return nil }
         let hash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
         return hash == digest ? data : nil
     }
 
     func artifactURL(_ digest: String) -> URL {
-        dataRoot.appendingPathComponent(tenant).appendingPathComponent("artifacts")
-            .appendingPathComponent(String(digest.prefix(2))).appendingPathComponent(digest)
+        HarnessClient.artifactURL(root: dataRoot, tenant: tenant, digest: digest)
     }
 
     func report(_ digest: String?) -> JSON? {
