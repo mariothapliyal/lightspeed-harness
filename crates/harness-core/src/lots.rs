@@ -23,9 +23,14 @@ use crate::result::ToolResult;
 use crate::sourcing::Env;
 use crate::state::{nonblank, TenantState};
 
-/// Maximum number of steps in an assembly plan: the drafted procedure adds a
-/// start and a finish step, and must fit what the run ledger accepts.
-pub const MAX_ASSEMBLY_STEPS: usize = crate::ledger::MAX_PROCEDURE_STEPS - 2;
+/// Maximum number of steps in an assembly plan. Stored plans are checked
+/// against it on replay, so it is its own number, not derived from the run
+/// ledger's tunable limit.
+pub const MAX_ASSEMBLY_STEPS: usize = 62;
+
+// The drafted procedure adds a start and a finish step, and must fit what the
+// run ledger accepts.
+const _: () = assert!(MAX_ASSEMBLY_STEPS + 2 <= crate::ledger::MAX_PROCEDURE_STEPS);
 
 /// One arrival of some of a line's items, from one lot.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
