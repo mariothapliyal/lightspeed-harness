@@ -464,8 +464,10 @@ class SuiteRunner:
         path.write_text(json.dumps({
             "name": name, "version": "1", "command": [sys.executable, str(WORKERS / script)],
             "pin": [str(WORKERS / script)],
-            # On macOS the stand-ins run in the hub's sandbox, reading only the fixtures they copy.
-            "read": [str(FIXTURES)], "sandbox": "macos" if sys.platform == "darwin" else "none",
+            # On macOS the stand-ins run in the hub's sandbox, reading only the fixtures they copy
+            # and the interpreter's install. The install is declared here because the hub will
+            # not open one that holds more (a framework Python holds an `etc` folder).
+            "read": [str(FIXTURES), sys.base_prefix], "sandbox": "macos" if sys.platform == "darwin" else "none",
             "timeout_seconds": 60,
         }), encoding="utf-8")
         return str(path)

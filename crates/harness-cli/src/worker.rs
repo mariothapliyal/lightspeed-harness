@@ -26,9 +26,10 @@ const MAX_REPORT_BYTES: u64 = 32 * 1024 * 1024;
 #[serde(rename_all = "snake_case")]
 enum Sandbox {
     /// macOS `sandbox-exec`: everything is denied except what the profile
-    /// below allows: no network, writes only inside the work area, and reads
+    /// below allows: no network, writes only inside the work area, reads
     /// only of the work area, the interpreter's own install, the files that
-    /// pin the worker, the folders it declares, and the system's libraries.
+    /// pin the worker, the folders it declares, and the system's libraries,
+    /// and only its own program and a few named system tools may run.
     Macos,
     /// No sandbox. Recorded on everything the worker produces.
     None,
@@ -109,25 +110,47 @@ fn pin_digest(pins: &[PathBuf], what: &'static str) -> Result<Digest, Error> {
     Ok(Digest::of(digests.as_bytes()))
 }
 
-/// The real paths (links resolved) the sandbox lets a worker read.
+/// The real paths (links resolved) the sandbox lets a worker read or run.
 #[derive(Default)]
 struct Reads {
-    /// Folders read with everything under them; programs in them may run.
+    /// The programs it may run, by literal path: its program as named and
+    /// resolved, and what that program starts in turn.
+    programs: Vec<PathBuf>,
+    /// The interpreter's install, read with everything under it.
     installs: Vec<PathBuf>,
-    /// Folders read with everything under them.
+    /// Folders the declaration lists under `read`, with everything under them.
     folders: Vec<PathBuf>,
     /// Single files or folder listings.
     files: Vec<PathBuf>,
 }
 
-/// System folders every sandboxed worker may read: libraries, the shell and
-/// its tools, locale data and fonts. Nothing here holds user data.
+/// System folders every sandboxed worker may read: the system's libraries
+/// and frameworks, its shared library cache, and the shell's tools. Nothing
+/// here holds user data.
 const SYSTEM_FOLDERS: [&str; 5] = [
-    "/System",
+    "/System/Library",
+    "/System/Cryptexes",
+    "/System/Volumes/Preboot/Cryptexes",
     "/usr/lib",
-    "/usr/share",
     "/bin",
-    "/Library/Fonts",
+];
+
+/// The system programs a sandboxed worker may run, beyond its own program.
+/// Only these: the rest of `/bin` (`launchctl` among them) stays shut.
+const SYSTEM_RUNNABLE: [&str; 7] = [
+    // The shell a script worker runs under.
+    "/bin/sh",
+    // The repo's test workers copy a fixture into `out`.
+    "/bin/cp",
+    // The read test tries to read the hub's log.
+    "/bin/cat",
+    // The read test tries to list the hub's folder.
+    "/bin/ls",
+    // The test of a process left running swaps an output for a link and back.
+    "/bin/rm",
+    "/bin/ln",
+    // The same test waits for that process to start.
+    "/bin/sleep",
 ];
 
 /// Single system paths a worker reads. The interpreter aborts at start-up
@@ -160,21 +183,35 @@ fn too_wide(path: &Path) -> bool {
         || above(Some(std::env::temp_dir()))
 }
 
-/// The install a program belongs to: the folder above its `bin` folder (a
-/// virtual environment or a Python install), or else its own folder. `None`
-/// when that is too wide, as for `/bin/sh`, which the system folders cover.
-fn install_of(program: &Path) -> Option<PathBuf> {
+/// Why opening all of an install would open more than the interpreter: it is
+/// a folder straight under the home folder (`~/.local`, `~/.cargo`), a shared
+/// tool prefix, or it holds settings or data (`etc`, `var`).
+fn install_holds_more(install: &Path) -> Option<String> {
+    let home = std::env::var_os("HOME").and_then(|home| fs::canonicalize(home).ok());
+    if home.is_some_and(|home| install.parent() == Some(home.as_path())) {
+        return Some("it is a folder straight under the home folder".to_owned());
+    }
+    if install == Path::new("/usr/local") || install == Path::new("/opt/homebrew") {
+        return Some("it is a shared tool folder".to_owned());
+    }
+    ["var", "etc"]
+        .iter()
+        .find(|name| install.join(name).is_dir())
+        .map(|name| format!("it holds a {name} folder"))
+}
+
+/// The folder above `bin`, if the program sits in a `bin` folder.
+fn above_bin(program: &Path) -> Option<&Path> {
     let folder = program.parent()?;
-    let install = if folder.file_name().is_some_and(|name| name == "bin") {
-        folder.parent()?
-    } else {
-        folder
-    };
-    (!too_wide(install)).then(|| install.to_path_buf())
+    folder
+        .file_name()
+        .is_some_and(|name| name == "bin")
+        .then(|| folder.parent())
+        .flatten()
 }
 
 impl Reads {
-    /// Works out what a sandboxed worker may read from its declaration.
+    /// Works out what a sandboxed worker may read and run from its declaration.
     fn of(config: &Config, base: &Path, what: &'static str) -> Result<Self, Error> {
         let bad = |reason: String| Error::invalid(what, reason);
         let real = |path: &Path| {
@@ -192,21 +229,71 @@ impl Reads {
                 "a sandboxed worker's program must be named by its full path".to_owned(),
             ));
         }
-        // The program as named (a virtual environment holds its settings and
-        // libraries) and the program it links to (the interpreter's own install).
+        for path in &config.read {
+            let path = real(&base.join(path))?;
+            if too_wide(&path) {
+                return Err(bad(format!(
+                    "it declares that it reads {}, which would open far more than its own files",
+                    path.display()
+                )));
+            }
+            reads.folders.push(path);
+        }
+        // The program as named (in a virtual environment, a link in its
+        // `bin`) and the program it resolves to: both may run.
+        let resolved = real(program)?;
         let named = program
             .parent()
             .map(real)
             .transpose()?
             .zip(program.file_name())
-            .map(|(folder, name)| folder.join(name));
-        for path in named.into_iter().chain([real(program)?]) {
-            if let Some(install) = install_of(&path) {
-                if !reads.installs.contains(&install) {
-                    reads.installs.push(install);
-                }
+            .map(|(folder, name)| folder.join(name))
+            .unwrap_or_else(|| resolved.clone());
+        // Its install: the folder above the resolved program's `bin` (an
+        // interpreter's own install), and the folder above the named
+        // program's `bin` only when it is a virtual environment. A program
+        // outside a `bin` folder, or a system program, gets no install: the
+        // program file alone is readable.
+        let mut installs: Vec<PathBuf> = above_bin(&resolved)
+            .map(Path::to_path_buf)
+            .into_iter()
+            .collect();
+        if let Some(venv) = above_bin(&named).filter(|venv| venv.join("pyvenv.cfg").is_file()) {
+            installs.push(venv.to_path_buf());
+        }
+        for install in installs {
+            let covered = reads
+                .folders
+                .iter()
+                .any(|folder| install.starts_with(folder));
+            if too_wide(&install) || covered || reads.installs.contains(&install) {
+                continue;
+            }
+            if let Some(why) = install_holds_more(&install) {
+                return Err(bad(format!(
+                    "its program's install {} would open more than the interpreter ({why}); list the folders it needs under \"read\"",
+                    install.display()
+                )));
+            }
+            reads.installs.push(install);
+        }
+        reads.programs.extend([named, resolved.clone()]);
+        // A macOS framework Python starts its app bundle's copy of itself.
+        if let Some(install) = above_bin(&resolved) {
+            let app = install.join("Resources/Python.app/Contents/MacOS/Python");
+            if app.is_file() {
+                reads.programs.push(app);
             }
         }
+        // `/bin/sh` starts the shell `/private/var/select/sh` names.
+        if let Ok(shell) = fs::canonicalize("/private/var/select/sh") {
+            reads.programs.push(shell);
+        }
+        reads
+            .programs
+            .extend(SYSTEM_RUNNABLE.iter().map(PathBuf::from));
+        reads.programs.sort();
+        reads.programs.dedup();
         // Files the command names (its script) and the files that pin the
         // worker, with a listing of their folders so imports can be found.
         let named_files = arguments
@@ -220,16 +307,6 @@ impl Reads {
                 reads.files.push(folder.to_path_buf());
             }
             reads.files.push(file);
-        }
-        for path in &config.read {
-            let path = real(&base.join(path))?;
-            if too_wide(&path) {
-                return Err(bad(format!(
-                    "it declares that it reads {}, which would open far more than its own files",
-                    path.display()
-                )));
-            }
-            reads.folders.push(path);
         }
         reads.files.sort();
         reads.files.dedup();
@@ -260,13 +337,13 @@ impl Reads {
         let system: Vec<&Path> = SYSTEM_FOLDERS.iter().map(Path::new).collect();
         let installs: Vec<&Path> = self.installs.iter().map(PathBuf::as_path).collect();
         let folders: Vec<&Path> = self.folders.iter().map(PathBuf::as_path).collect();
+        let runnable: Vec<&Path> = self.programs.iter().map(PathBuf::as_path).collect();
         let mut files: Vec<&Path> = SYSTEM_FILES.iter().map(Path::new).collect();
         files.extend(self.files.iter().map(PathBuf::as_path));
+        files.extend(&runnable);
         let mut readable: Vec<&Path> = system.clone();
         readable.extend(&installs);
         readable.extend(&folders);
-        let mut runnable: Vec<&Path> = vec![Path::new("/bin")];
-        runnable.extend(&installs);
         // Every folder above a readable path may be looked at (not listed),
         // because the interpreter checks each step of a path it opens.
         let mut above: Vec<&Path> = SYSTEM_LINKS.iter().map(Path::new).collect();
@@ -280,12 +357,13 @@ impl Reads {
              (allow process-fork)\
              (allow process-exec{exec})\
              (allow file-read*{read}{work_rule}{files})\
-             (allow file-map-executable{read})\
+             (allow file-map-executable{read}{programs})\
              (allow file-read-metadata{above})\
              (allow file-write*{work_rule})\
              (allow file-write-data (literal \"/dev/null\"))\
              (allow sysctl-read)",
-            exec = rule("subpath", &runnable)?,
+            exec = rule("literal", &runnable)?,
+            programs = rule("literal", &runnable)?,
             read = rule("subpath", &readable)?,
             work_rule = rule("subpath", &[work])?,
             files = rule("literal", &files)?,

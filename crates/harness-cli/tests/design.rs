@@ -776,6 +776,8 @@ fn the_macos_sandbox_keeps_a_worker_from_reading_outside_its_work_area() {
          ls '{}' >/dev/null 2>&1 && {{ echo 'LISTED THE HUB ROOT' >&2; exit 9; }}\n\
          cat '/System/Volumes/Data{}' >/dev/null 2>&1 && {{ echo 'READ THROUGH THE DATA VOLUME' >&2; exit 10; }}\n\
          ls /System/Volumes/Data/Users >/dev/null 2>&1 && {{ echo 'LISTED THE USERS' >&2; exit 11; }}\n\
+         /bin/launchctl print user/$UID >/dev/null 2>&1 && {{ echo 'RAN LAUNCHCTL' >&2; exit 12; }}\n\
+         ls /System/Volumes >/dev/null 2>&1 && {{ echo 'LISTED THE SYSTEM VOLUMES' >&2; exit 13; }}\n\
          cp \"$1/source/plate.step\" \"$1/out/plate.step\"\n",
         secret.display(),
         lsh.path("data"),
@@ -793,14 +795,43 @@ fn the_macos_sandbox_keeps_a_worker_from_reading_outside_its_work_area() {
     // home folder to its worker, nor leave its program to be found on a path.
     let script = lsh.path("worker.sh");
     let home = std::env::var("HOME").unwrap();
-    for bad in [
-        json!({ "command": ["/bin/sh", script], "read": ["/"] }),
-        json!({ "command": ["/bin/sh", script], "read": [std::env::temp_dir()] }),
-        json!({ "command": ["/bin/sh", script], "read": [home] }),
-        json!({ "command": ["sh", script] }),
-    ] {
-        let mut declaration =
-            json!({ "name": "x", "version": "1", "sandbox": "macos", "timeout_seconds": 5 });
+    let wide = "which would open far more than its own files";
+    // A program in a folder that also holds settings or data (`etc`, `var`):
+    // the folder is not opened to it unless the declaration says so.
+    let tool = lsh.write(
+        "tool/bin/worker",
+        "#!/bin/sh\ncp \"$1/source/plate.step\" \"$1/out/plate.step\"\n",
+    );
+    std::fs::set_permissions(&tool, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    std::fs::create_dir_all(lsh.path("tool/etc")).unwrap();
+    let mut cases = vec![
+        (
+            json!({ "command": ["/bin/sh", script], "read": ["/"] }),
+            wide,
+        ),
+        (
+            json!({ "command": ["/bin/sh", script], "read": [std::env::temp_dir()] }),
+            wide,
+        ),
+        (
+            json!({ "command": ["/bin/sh", script], "read": [home] }),
+            wide,
+        ),
+        (
+            json!({ "command": ["sh", script] }),
+            "must be named by its full path",
+        ),
+        (json!({ "command": [tool] }), "under \"read\""),
+    ];
+    // A program whose install is a folder straight under the home folder.
+    let cargo = Path::new(&home).join(".cargo/bin/cargo");
+    if cargo.exists() {
+        cases.push((json!({ "command": [cargo] }), "under \"read\""));
+    }
+    for (bad, said) in cases {
+        let mut declaration = json!({
+            "name": "x", "version": "1", "pin": ["worker.sh"], "sandbox": "macos", "timeout_seconds": 5
+        });
         for (key, value) in bad.as_object().unwrap() {
             declaration[key] = value.clone();
         }
@@ -810,7 +841,26 @@ fn the_macos_sandbox_keeps_a_worker_from_reading_outside_its_work_area() {
             &["design", "submit", &spec, "--source", &lsh.path("src")],
         );
         assert_eq!(code, 1, "{bad}: {refused:#}");
+        assert!(
+            refused["summary"].as_str().unwrap().contains(said),
+            "{bad}: {refused:#}"
+        );
     }
+    // Declared under `read`, that folder is opened, and the program runs.
+    let declaration = lsh.write(
+        "tool.json",
+        &json!({
+            "name": "x", "version": "1", "command": [tool], "read": [lsh.path("tool")],
+            "sandbox": "macos", "timeout_seconds": 20
+        })
+        .to_string(),
+    );
+    lsh.write("src/main.py", "y\n");
+    let (code, taken) = lsh.run(
+        Some(&declaration),
+        &["design", "submit", &spec, "--source", &lsh.path("src")],
+    );
+    assert_eq!(code, 0, "{taken:#}");
 }
 
 /// The worker has no network, not even to this machine.
