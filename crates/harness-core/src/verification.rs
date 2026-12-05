@@ -229,9 +229,14 @@ pub struct Bound {
     /// The stored report of the structural record a structural check read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub structural_report: Option<Digest>,
-    /// The stored facts of the assembly check an assembly check read.
+    /// The stored facts of the assembly check an assembly check read. Results
+    /// recorded before `assembly_check` was kept name only this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assembly_facts: Option<Digest>,
+    /// The digest of the whole content of the assembly check an assembly
+    /// check read: facts, price book, outcomes, mass and interfaces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assembly_check: Option<Digest>,
 }
 
 /// One result for one requirement on one exact product revision.
@@ -1071,7 +1076,7 @@ impl ProductState {
                     .map_or((Outcome::Uncertain, "The assembly check did not report on interference.".to_owned()), |result| {
                         (result.outcome, result.finding.clone())
                     })
-            }),
+            })?,
             Check::InterfacesMatch => self.decide_from_assembly(revision, |record| {
                 let joints: Vec<_> = record
                     .content
@@ -1087,7 +1092,7 @@ impl ProductState {
                     ),
                     None => (Outcome::Passed, format!("All {} interface and joint check(s) passed.", joints.len())),
                 }
-            }),
+            })?,
             Check::MassAtMost { grams } => self.decide_from_assembly(revision, |record| match record.content.mass_mg {
                 Some(mg) => (
                     decide(u128::from(mg) * 1000 <= u128::from(grams.micro())),
@@ -1097,7 +1102,7 @@ impl ProductState {
                     Outcome::Uncertain,
                     "The assembly's mass is not known for every line, so it cannot be compared with the limit.".to_owned(),
                 ),
-            }),
+            })?,
             Check::DeflectionAtMost { feature, mm } => self.decide_from_structural(revision, feature, |measured, label| (
                 decide(measured.deflection_mm.unsigned_abs_micro() <= mm.micro()),
                 format!(
@@ -1138,17 +1143,18 @@ impl ProductState {
         &self,
         revision: &Digest,
         decide: impl FnOnce(&crate::assembly::AssemblyCheckRecord) -> (Outcome, String),
-    ) -> (Outcome, String, Bound) {
+    ) -> Result<(Outcome, String, Bound)> {
         let Some(record) = self.assembly.latest(revision) else {
-            return (
+            return Ok((
                 Outcome::Uncertain,
                 "No assembly check is recorded for this product revision; run assembly.check first.".to_owned(),
                 Bound::default(),
-            );
+            ));
         };
+        let check = canonical::digest(&record.content)?;
         let (outcome, finding) = decide(record);
         let suffix = format!(" (assembly facts {})", record.content.facts);
-        (
+        Ok((
             outcome,
             format!(
                 "{}{suffix}",
@@ -1156,9 +1162,10 @@ impl ProductState {
             ),
             Bound {
                 assembly_facts: Some(record.content.facts.clone()),
+                assembly_check: Some(check),
                 ..Bound::default()
             },
-        )
+        ))
     }
 
     /// A structural-family check, decided from the latest converged structural
@@ -1236,11 +1243,26 @@ impl ProductState {
                 }
             }
             Some(Check::NoInterference | Check::InterfacesMatch | Check::MassAtMost { .. }) => {
-                let latest = self
-                    .assembly
-                    .latest(revision)
-                    .map(|record| &record.content.facts);
-                if latest != bound.assembly_facts.as_ref() {
+                let latest = self.assembly.latest(revision);
+                // A result recorded before the whole check was bound names only its facts.
+                let same = match &bound.assembly_check {
+                    Some(bound) => {
+                        latest
+                            .map(|record| canonical::digest(&record.content))
+                            .transpose()?
+                            .as_ref()
+                            == Some(bound)
+                    }
+                    None => {
+                        latest.map(|record| &record.content.facts) == bound.assembly_facts.as_ref()
+                    }
+                };
+                // A check judged against interfaces that have changed since is not current.
+                let current = latest.is_none()
+                    || self.revisions.get(revision).is_some_and(|content| {
+                        self.assembly.is_current(revision, &content.product)
+                    });
+                if !same || !current {
                     return Ok(false);
                 }
             }

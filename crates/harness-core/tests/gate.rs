@@ -1654,3 +1654,129 @@ fn an_acceptance_counts_only_for_its_exact_revision() {
     assert!(keys(&check(hub, &second, Level::Pilot), "missing").contains(&not_measured));
     assert!(keys(&check(hub, &first, Level::Pilot), "met").contains(&not_measured));
 }
+
+/// The matrix state of one requirement on one revision.
+fn matrix_state(hub: &Hub, revision: &Digest, requirement: &Digest) -> String {
+    let matrix = ok(product(
+        hub,
+        "agent-1",
+        ProductCommand::Verify(VerificationCommand::Matrix {
+            revision: revision.clone(),
+        }),
+    ));
+    matrix.metadata["requirements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["requirement"] == json!(requirement))
+        .unwrap()["state"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// `ready_for_pilot` plus a mass requirement the hub checks from the
+/// assembly check, accepted at pilot. Returns the revision and the mass
+/// requirement.
+fn ready_for_pilot_with_mass(hub: &Hub, f: &Fixture) -> (Digest, Digest) {
+    let (first, _) = ready_for_pilot(hub, f);
+    let mass = require(
+        hub,
+        json!({ "product": "box", "statement": "Weighs at most 200 g.", "source": "Brief",
+                "method": "analysis", "check": { "check": "mass_at_most", "grams": 200 } }),
+    );
+    ok(product(
+        hub,
+        "agent-1",
+        ProductCommand::Verify(VerificationCommand::RunChecks {
+            revision: first.clone(),
+        }),
+    ));
+    assert_eq!(matrix_state(hub, &first, &mass), "verified_by_analysis");
+    ok(accept(
+        hub,
+        "mario",
+        &first,
+        Level::Pilot,
+        &format!("requirement:{mass}:not_measured"),
+    ));
+    assert_eq!(check(hub, &first, Level::Pilot).metadata["passed"], true);
+    (first, mass)
+}
+
+fn define_joint(hub: &Hub, holes: u32) {
+    ok(product(
+        hub,
+        "mario",
+        ProductCommand::Assembly(AssemblyCommand::DefineInterface {
+            content: serde_json::from_value(
+                json!({ "product": "box", "name": "joint", "a": "P1", "b": "F1", "holes": holes }),
+            )
+            .unwrap(),
+        }),
+    ));
+}
+
+/// The matrix calls the mass result stale and pilot reports it stale, not
+/// acceptable; the log replays.
+fn assert_mass_stale(w: &World, first: &Digest, mass: &Digest) {
+    let hub = &w.hub;
+    assert_eq!(matrix_state(hub, first, mass), "stale");
+    let stale = format!("requirement:{mass}:stale");
+    let pilot = check(hub, first, Level::Pilot);
+    let found = pilot.metadata["missing"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|condition| condition["key"] == json!(stale))
+        .unwrap_or_else(|| panic!("no {stale} in {pilot:#?}"))
+        .clone();
+    assert_eq!(found["acceptable"], false);
+    let live = hub.state(&actor("mario").tenant).unwrap();
+    let reopened = open(w.root.path(), &w.clock, &w.drift);
+    assert_eq!(reopened.verify(&actor("mario").tenant).unwrap(), live);
+}
+
+#[test]
+fn an_assembly_result_is_stale_after_a_re_check_that_follows_an_interface_change() {
+    let w = world();
+    let f = fixture(&w.hub);
+    let (first, mass) = ready_for_pilot_with_mass(&w.hub, &f);
+    define_joint(&w.hub, 4);
+    ok(assembly_check(&w.hub, &first));
+    assert_mass_stale(&w, &first, &mass);
+}
+
+#[test]
+fn an_assembly_result_is_stale_after_a_re_check_that_gives_another_mass() {
+    let w = world();
+    let f = fixture(&w.hub);
+    let (first, mass) = ready_for_pilot_with_mass(&w.hub, &f);
+    // The shop corrects the density: the same facts give another mass.
+    ok(w.hub.execute(
+        &Context {
+            tenant: TenantId::parse("shop").unwrap(),
+            ..actor("mario")
+        },
+        Command::DeclarePriceBook {
+            content: serde_json::from_value(json!({
+                "materials": { "6061-T6": { "density_kg_m3": 2800.0, "price_per_kg_cents": 1000, "removal_rate_mm3_min": 5000.0 } },
+                "machine_rate_cents_per_hour": { "mill": 6000 }, "setup_cents": 250, "per_hole_minutes": 0.25,
+                "stock_allowance_mm_per_side": 1.0, "gst_basis_points": 1500, "validity_days": 2
+            }))
+            .unwrap(),
+        },
+    ));
+    let rechecked = ok(assembly_check(&w.hub, &first));
+    assert_eq!(rechecked.metadata["mass_g"], json!(178.0));
+    assert_mass_stale(&w, &first, &mass);
+}
+
+#[test]
+fn an_assembly_result_is_stale_once_an_interface_is_defined_with_no_re_check() {
+    let w = world();
+    let f = fixture(&w.hub);
+    let (first, mass) = ready_for_pilot_with_mass(&w.hub, &f);
+    define_joint(&w.hub, 4);
+    assert_mass_stale(&w, &first, &mass);
+}
