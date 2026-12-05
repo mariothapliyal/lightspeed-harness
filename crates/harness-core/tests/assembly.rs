@@ -944,7 +944,8 @@ fn a_check_is_out_of_date_once_the_interfaces_change() {
         .assembly
         .is_current(&Digest::of(b"never"), &product));
 
-    // A record that names other interfaces, or no checks, fails replay.
+    // A record with no interface digest, as builds before it was kept wrote
+    // it, replays, and is out of date while the product has interfaces.
     let state = hub.state(&mario().tenant).unwrap();
     let mut content = state
         .products
@@ -954,14 +955,19 @@ fn a_check_is_out_of_date_once_the_interfaces_change() {
         .content
         .clone();
     content.interfaces = None;
-    let error = forge(
+    let replayed = forge(
         dir.path(),
         "mario",
         AssemblyEvent::Checked {
             content: content.clone(),
         },
     )
-    .unwrap_err();
+    .unwrap();
+    assert!(!replayed.products.assembly.is_current(&sound, &product));
+
+    // A record that names other interfaces fails replay.
+    content.interfaces = Some(Digest::of(b"other interfaces"));
+    let error = forge(dir.path(), "mario", AssemblyEvent::Checked { content }).unwrap_err();
     assert!(
         error
             .to_string()

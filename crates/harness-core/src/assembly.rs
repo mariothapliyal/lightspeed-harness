@@ -514,7 +514,11 @@ impl AssemblyState {
                         "it records no checks; run assembly.check",
                     ));
                 }
-                if content.interfaces != self.interface_digest(&revision.product)? {
+                // A record with no digest was written before it was kept;
+                // `is_current` treats it as out of date once interfaces exist.
+                if content.interfaces.is_some()
+                    && content.interfaces != self.interface_digest(&revision.product)?
+                {
                     return Err(Error::invalid(
                         "assembly check",
                         "it names interfaces other than the product's interfaces when it was recorded",
