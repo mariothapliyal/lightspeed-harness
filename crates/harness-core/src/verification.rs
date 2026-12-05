@@ -263,7 +263,8 @@ pub struct Bound {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub structural_report: Option<Digest>,
     /// The stored facts of the assembly check an assembly check read. Results
-    /// recorded before `assembly_check` was kept name only this.
+    /// recorded before `assembly_check` was kept name only this; such a
+    /// result is no longer current once an assembly check exists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assembly_facts: Option<Digest>,
     /// The digest of the whole content of the assembly check an assembly
