@@ -120,10 +120,7 @@ struct RibbonBar: View {
     }
 
     /// Manufacturability needs a feature-bearing STEP model, as on the step page.
-    private var hasStepModel: Bool {
-        guard let geometry = revision?.artifacts["geometry"] else { return false }
-        return store.state.artifacts[geometry]?.mediaType == "model/step"
-    }
+    private var hasStepModel: Bool { revision.map(store.state.hasStepModel) ?? false }
 
     /// Whether a tool can run now: a revision is open and the same command is not already running.
     private func ready(_ key: (RevisionRecord) -> String) -> Bool {

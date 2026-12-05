@@ -423,6 +423,12 @@ struct WorkspaceState: Sendable, Equatable {
         latestByCheck["\(revision)\n\(check)"].flatMap { evidence[$0] }
     }
 
+    /// Manufacturability needs a revision whose geometry is a STEP model.
+    func hasStepModel(_ revision: RevisionRecord) -> Bool {
+        guard let geometry = revision.artifacts["geometry"] else { return false }
+        return artifacts[geometry]?.mediaType == "model/step"
+    }
+
     func evidence(for revision: String) -> [EvidenceRecord] {
         evidenceOrder.reversed().compactMap { evidence[$0] }.filter { $0.revision == revision }
     }

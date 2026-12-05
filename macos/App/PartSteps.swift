@@ -429,10 +429,7 @@ struct ManufactureStep: View {
     let next: () -> Void
     @EnvironmentObject private var store: WorkspaceStore
 
-    private var stepModel: Bool {
-        guard let geometry = revision.artifacts["geometry"] else { return false }
-        return store.state.artifacts[geometry]?.mediaType == "model/step"
-    }
+    private var stepModel: Bool { store.state.hasStepModel(revision) }
 
     var body: some View {
         let report = store.dfm(for: revision.id)
