@@ -607,8 +607,8 @@ fn a_substitution_is_refused_once_items_arrived_and_a_mistaken_one_is_withdrawn(
         order_reference: None,
     };
     ok(set(Status::Ordered, Some(offer.clone())));
-    refused(&set(Status::ToGet, Some(offer)), "names no source");
-    ok(set(Status::ToGet, None));
+    // Moving back clears the source, even one named with the move.
+    ok(set(Status::ToGet, Some(offer)));
     let b2 = ok(build(
         &hub,
         "agent-1",

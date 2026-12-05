@@ -397,16 +397,6 @@ impl BuildState {
                         ),
                     ));
                 }
-                let backward = matches!(status, Status::ToGet | Status::ToMake);
-                if backward && source.is_some() {
-                    return Err(Error::invalid(
-                        "source",
-                        format!(
-                            "a line moved back to {} names no source: its order or job was cancelled",
-                            status.as_str()
-                        ),
-                    ));
-                }
                 if status.is_done() && !found.deliveries.is_empty() {
                     let need = u128::from(found.planned.need.micro());
                     if found.received_micro() < need {
