@@ -17,8 +17,6 @@ use harness_core::assembly::{
     PartFacts, PlacedPart, TreePart,
 };
 use harness_core::design::{FileBytes, WorkerId};
-use harness_core::event::{EventKind, FsEventLog};
-use harness_core::hub::Clock;
 use harness_core::product::{ProductCommand, ProductEvent};
 use harness_core::sourcing::SourcingCommand;
 use harness_core::state::TenantState;
@@ -864,22 +862,7 @@ fn bad_interfaces_placements_and_worker_facts_are_refused_and_write_nothing() {
 
 /// Appends `record`, signed by `who`, straight to the log and replays it.
 fn forge(root: &Path, who: &str, record: AssemblyEvent) -> Result<TenantState, Error> {
-    let tenant = mario().tenant;
-    let log = FsEventLog::new(root);
-    let mut events = log.read(&tenant).unwrap();
-    let mut forged = log
-        .append_all(
-            &tenant,
-            &ActorId::parse(who).unwrap(),
-            FixedClock.now_ms(),
-            None,
-            vec![EventKind::Product {
-                record: ProductEvent::Assembly { record },
-            }],
-        )
-        .unwrap();
-    events.append(&mut forged);
-    TenantState::replay(&events)
+    common::forge(root, who, ProductEvent::Assembly { record })
 }
 
 #[test]

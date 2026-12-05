@@ -13,7 +13,7 @@ use harness_core::product::ProductCommand;
 use harness_core::sourcing::SourcingCommand;
 use harness_core::verification::VerificationCommand;
 use harness_core::{
-    ActorId, BuildId, CatalogueId, Command, Context, Digest, Hub, ProductId, TenantId, ToolResult,
+    BuildId, CatalogueId, Command, Context, Digest, Hub, ProductId, TenantId, ToolResult,
 };
 use serde_json::{json, Value};
 
@@ -720,7 +720,6 @@ fn a_rejected_assumption_stops_at_the_first_revision_recorded_after_the_answer()
 
 #[test]
 fn a_forged_result_whose_kind_of_truth_does_not_fit_its_method_fails_replay() {
-    use harness_core::event::{EventKind, FsEventLog};
     use harness_core::product::ProductEvent;
     use harness_core::state::TenantState;
     use harness_core::verification::{
@@ -736,27 +735,20 @@ fn a_forged_result_whose_kind_of_truth_does_not_fit_its_method_fails_replay() {
         &hub,
         json!({ "product": "stand", "statement": "Fits the bench.", "source": "Mario", "method": "demonstration" }),
     );
-    let tenant = actor("mario").tenant;
-    let log = FsEventLog::new(dir.path());
-    let honest = log.read(&tenant).unwrap();
+    let honest = honest(dir.path());
     // Each forged entry is replayed on its own after the honest log.
     let forge = |content: ResultContent| {
-        let mut events = honest.clone();
-        let mut forged = log
-            .append_all(
-                &tenant,
-                &ActorId::parse("priya").unwrap(),
-                START,
-                None,
-                vec![EventKind::Product {
-                    record: ProductEvent::Verification {
-                        record: VerificationEvent::ResultRecorded { content },
-                    },
-                }],
-            )
-            .unwrap();
-        events.append(&mut forged);
-        TenantState::replay(&events).unwrap_err().to_string()
+        TenantState::replay(&forged(
+            dir.path(),
+            &honest,
+            "priya",
+            START,
+            vec![ProductEvent::Verification {
+                record: VerificationEvent::ResultRecorded { content },
+            }],
+        ))
+        .unwrap_err()
+        .to_string()
     };
     let result = |requirement: &Digest, method, outcome, truth, by_hub| ResultContent {
         requirement: requirement.clone(),

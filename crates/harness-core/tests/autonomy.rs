@@ -22,11 +22,9 @@ use harness_core::build::{BuildCommand, LineRef, Source, Status};
 use harness_core::design::{
     DesignCommand, DesignWorker, FileBytes, RebuildInput, SourceInput, SubmitInput, WorkerId,
 };
-use harness_core::event::{EventKind, FsEventLog};
 use harness_core::gate::{Basis, GateCommand, GateEvent, Level};
 use harness_core::product::{ProductCommand, ProductEvent};
 use harness_core::sourcing::SourcingCommand;
-use harness_core::state::TenantState;
 use harness_core::study::{Reported, StudyCommand};
 use harness_core::verification::VerificationCommand;
 use harness_core::{
@@ -1355,24 +1353,6 @@ fn at_d4_an_agent_still_cannot_do_what_needs_a_person() {
     hub.verify(&actor("mario").tenant).unwrap();
 }
 
-/// Appends `record`, signed by `who`, after the honest log and replays it.
-fn forge(w: &World, who: &str, record: ProductEvent) -> Result<TenantState, Error> {
-    let tenant = actor("mario").tenant;
-    let log = FsEventLog::new(w.root.path());
-    let mut events = log.read(&tenant).unwrap();
-    let mut forged = log
-        .append_all(
-            &tenant,
-            &ActorId::parse(who).unwrap(),
-            START,
-            None,
-            vec![EventKind::Product { record }],
-        )
-        .unwrap();
-    events.append(&mut forged);
-    TenantState::replay(&events)
-}
-
 fn forged_pass(revision: &Digest, level: Level, approver: &str, basis: Basis) -> ProductEvent {
     ProductEvent::Gate {
         record: GateEvent::Passed {
@@ -1394,7 +1374,7 @@ fn a_forged_agent_pass_fails_replay() {
         require_cost(hub);
         class_at(hub, DesignLevel::D4);
         let error = forge(
-            &w,
+            w.root.path(),
             "agent-1",
             forged_pass(&f.first, Level::Pilot, "agent-1", Basis::default()),
         )
@@ -1425,7 +1405,7 @@ fn a_forged_agent_pass_fails_replay() {
     };
     let (w, first, basis) = at_d2();
     let error = forge(
-        &w,
+        w.root.path(),
         "agent-1",
         forged_pass(&first, Level::Concept, "agent-1", basis),
     )
@@ -1434,7 +1414,7 @@ fn a_forged_agent_pass_fails_replay() {
     // The same pass in a person's name is refused when an agent signed it.
     let (w, first, basis) = at_d2();
     let error = forge(
-        &w,
+        w.root.path(),
         "agent-1",
         forged_pass(&first, Level::Concept, "mario", basis),
     )
@@ -1443,7 +1423,7 @@ fn a_forged_agent_pass_fails_replay() {
     // Signed by the person it names, it replays.
     let (w, first, basis) = at_d2();
     forge(
-        &w,
+        w.root.path(),
         "mario",
         forged_pass(&first, Level::Concept, "mario", basis),
     )
@@ -1457,7 +1437,7 @@ fn a_forged_autonomy_decision_by_an_agent_fails_replay() {
     fixture(hub);
     ok(declare(hub, "bolted", "D1"));
     let error = forge(
-        &w,
+        w.root.path(),
         "agent-1",
         ProductEvent::Autonomy {
             record: serde_json::from_value(json!({
@@ -1610,7 +1590,7 @@ fn a_forged_level_above_the_ceiling_fails_replay() {
     fixture(hub);
     let run = class_at(hub, DesignLevel::D2);
     let error = forge(
-        &w,
+        w.root.path(),
         "mario",
         ProductEvent::Autonomy {
             record: serde_json::from_value(json!({
@@ -1663,7 +1643,7 @@ fn only_a_current_approver_changes_the_sourcing_policy() {
 
     // A forged redeclaration by a non-approver fails replay.
     let error = forge(
-        &w,
+        w.root.path(),
         "agent-1",
         ProductEvent::Sourcing {
             record: serde_json::from_value(json!({
@@ -1725,12 +1705,12 @@ fn a_forged_approval_by_the_offers_recorder_fails_replay() {
     let w = world();
     let offer = alternate_waiting(&w.hub);
     let approval = json!({ "sourcing": "alternate_approved", "offer": offer });
-    let error = forge(&w, "mario", forged_sourcing(approval.clone())).unwrap_err();
+    let error = forge(w.root.path(), "mario", forged_sourcing(approval.clone())).unwrap_err();
     assert!(error.to_string().contains("recorded this offer"), "{error}");
     // Signed by an agent, it is refused as not a named person.
     let w = world();
     alternate_waiting(&w.hub);
-    let error = forge(&w, "agent-1", forged_sourcing(approval.clone())).unwrap_err();
+    let error = forge(w.root.path(), "agent-1", forged_sourcing(approval.clone())).unwrap_err();
     assert!(
         error.to_string().contains("not a declared approver"),
         "{error}"
@@ -1738,7 +1718,7 @@ fn a_forged_approval_by_the_offers_recorder_fails_replay() {
     // Signed by another approver, it replays.
     let w = world();
     alternate_waiting(&w.hub);
-    let state = forge(&w, "priya", forged_sourcing(approval)).unwrap();
+    let state = forge(w.root.path(), "priya", forged_sourcing(approval)).unwrap();
     assert_eq!(
         state.products.sourcing.offers[&offer]
             .approved_by
@@ -1754,7 +1734,12 @@ fn a_forged_preference_set_by_a_non_approver_fails_replay() {
         json!({ "sourcing": "catalogue_preference_set", "item": "m5-screw", "preferred": true });
     let w = world();
     alternate_waiting(&w.hub);
-    let error = forge(&w, "agent-1", forged_sourcing(preference.clone())).unwrap_err();
+    let error = forge(
+        w.root.path(),
+        "agent-1",
+        forged_sourcing(preference.clone()),
+    )
+    .unwrap_err();
     assert!(
         error.to_string().contains("set a preferred item"),
         "{error}"
@@ -1762,7 +1747,7 @@ fn a_forged_preference_set_by_a_non_approver_fails_replay() {
     // Signed by an approver, it replays.
     let w = world();
     alternate_waiting(&w.hub);
-    let state = forge(&w, "mario", forged_sourcing(preference)).unwrap();
+    let state = forge(w.root.path(), "mario", forged_sourcing(preference)).unwrap();
     assert!(state.products.sourcing.catalogue[&CatalogueId::parse("m5-screw").unwrap()].preferred);
 }
 
@@ -1774,7 +1759,9 @@ fn person_only(setup: impl Fn(&Hub, &Fixture) -> ProductEvent, action: &str) {
     let w = world();
     let f = fixture(&w.hub);
     let record = setup(&w.hub, &f);
-    let error = forge(&w, "agent-1", record).unwrap_err().to_string();
+    let error = forge(w.root.path(), "agent-1", record)
+        .unwrap_err()
+        .to_string();
     assert!(
         error.contains("not a declared approver") && error.contains(action),
         "{error}"
@@ -1782,7 +1769,7 @@ fn person_only(setup: impl Fn(&Hub, &Fixture) -> ProductEvent, action: &str) {
     let w = world();
     let f = fixture(&w.hub);
     let record = setup(&w.hub, &f);
-    forge(&w, "mario", record).unwrap();
+    forge(w.root.path(), "mario", record).unwrap();
 }
 
 /// Starts build `b1` of the fixture's first revision, as a named person.
@@ -1870,7 +1857,7 @@ fn a_forged_line_in_hand_by_an_agent_fails_replay() {
     let w = world();
     let f = fixture(&w.hub);
     let record = set("ordered")(&w.hub, &f);
-    forge(&w, "agent-1", record).unwrap();
+    forge(w.root.path(), "agent-1", record).unwrap();
 }
 
 #[test]
@@ -2209,7 +2196,7 @@ fn a_forged_suite_run_or_ceiling_that_breaks_its_rule_fails_replay() {
     ok(declare(&w.hub, "bolted", "D1"));
     let content = report("bolted", "strong", "model-a", STRONG);
     let error = forge(
-        &w,
+        w.root.path(),
         "mario",
         ProductEvent::Autonomy {
             record: serde_json::from_value(json!({
@@ -2226,7 +2213,7 @@ fn a_forged_suite_run_or_ceiling_that_breaks_its_rule_fails_replay() {
     let w = world();
     fixture(&w.hub);
     let error = forge(
-        &w,
+        w.root.path(),
         "mario",
         ProductEvent::Autonomy {
             record: serde_json::from_value(json!({

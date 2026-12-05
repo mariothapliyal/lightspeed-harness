@@ -10,15 +10,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use harness_core::build::BuildCommand;
-use harness_core::event::{EventKind, FsEventLog};
 use harness_core::product::{ProductCommand, ProductEvent};
 use harness_core::sourcing::SourcingCommand;
 use harness_core::state::TenantState;
 use harness_core::study::{Evaluation, Reported, Spend, StudyCommand, StudyContent, StudyEvent};
 use harness_core::verification::{Outcome, VerificationCommand, VerificationEvent};
-use harness_core::{
-    ActorId, BuildId, CatalogueId, Command, Digest, Hub, ProductId, StudyId, ToolResult,
-};
+use harness_core::{BuildId, CatalogueId, Command, Digest, Hub, ProductId, StudyId, ToolResult};
 use serde_json::{json, Value};
 
 mod common;
@@ -853,44 +850,26 @@ fn a_forged_candidate_is_refused_on_replay() {
         .clone();
     honest_result.product_revision = second.clone();
 
-    let tenant = actor("mario").tenant;
-    let log = FsEventLog::new(dir.path());
-    let honest = log.read(&tenant).unwrap();
+    let honest = honest(dir.path());
     let replay = |at_ms: u64, with_result: bool, evaluation: Evaluation| {
-        let mut events = honest.clone();
-        let mut kinds = Vec::new();
+        let mut records = Vec::new();
         if with_result {
-            kinds.push(EventKind::Product {
-                record: ProductEvent::Verification {
-                    record: VerificationEvent::ResultRecorded {
-                        content: honest_result.clone(),
-                    },
+            records.push(ProductEvent::Verification {
+                record: VerificationEvent::ResultRecorded {
+                    content: honest_result.clone(),
                 },
             });
         }
-        kinds.push(EventKind::Product {
-            record: ProductEvent::Study {
-                record: StudyEvent::CandidateAdded {
-                    study: id("forged"),
-                    revision: second.clone(),
-                    evaluation,
-                    spend: Spend::default(),
-                    note: None,
-                },
+        records.push(ProductEvent::Study {
+            record: StudyEvent::CandidateAdded {
+                study: id("forged"),
+                revision: second.clone(),
+                evaluation,
+                spend: Spend::default(),
+                note: None,
             },
         });
-        events.append(
-            &mut log
-                .append_all(
-                    &tenant,
-                    &ActorId::parse("agent-1").unwrap(),
-                    at_ms,
-                    None,
-                    kinds,
-                )
-                .unwrap(),
-        );
-        TenantState::replay(&events).map(|_| ())
+        TenantState::replay(&forged(dir.path(), &honest, "agent-1", at_ms, records)).map(|_| ())
     };
     let refused_with = |result: Result<(), harness_core::Error>, needle: &str| {
         let error = result.unwrap_err().to_string();
@@ -1043,32 +1022,22 @@ fn a_forged_conclusion_is_refused_on_replay() {
     ))
     .artifacts[0]
         .clone();
-    let tenant = actor("mario").tenant;
-    let log = FsEventLog::new(dir.path());
-    let mut events = log.read(&tenant).unwrap();
     // The second candidate is ranked first, which its recorded figures do not give.
-    events.append(
-        &mut log
-            .append_all(
-                &tenant,
-                &ActorId::parse("agent-1").unwrap(),
-                START,
-                None,
-                vec![EventKind::Product {
-                    record: ProductEvent::Study {
-                        record: StudyEvent::Concluded {
-                            study: id("honest"),
-                            ranking: vec![second.clone(), first.clone()],
-                            finalists: vec![second],
-                            unranked: Vec::new(),
-                            packet,
-                        },
-                    },
-                }],
-            )
-            .unwrap(),
-    );
-    let error = TenantState::replay(&events).unwrap_err().to_string();
+    let error = forge(
+        dir.path(),
+        "agent-1",
+        ProductEvent::Study {
+            record: StudyEvent::Concluded {
+                study: id("honest"),
+                ranking: vec![second.clone(), first.clone()],
+                finalists: vec![second],
+                unranked: Vec::new(),
+                packet,
+            },
+        },
+    )
+    .unwrap_err()
+    .to_string();
     assert!(
         error.contains("not what the recorded evaluations give"),
         "{error}"

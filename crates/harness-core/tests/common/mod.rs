@@ -13,9 +13,11 @@ use harness_core::assembly::{
 };
 use harness_core::build::LineRef;
 use harness_core::design::WorkerId;
+use harness_core::event::{Event, EventKind, FsEventLog};
 use harness_core::hub::Clock;
-use harness_core::product::{Item, ProductCommand};
+use harness_core::product::{Item, ProductCommand, ProductEvent};
 use harness_core::sourcing::SourcingCommand;
+use harness_core::state::TenantState;
 use harness_core::verification::VerificationCommand;
 use harness_core::{
     ActorId, BuildId, Command, Context, Digest, Error, Hub, ProductId, Role, TenantId, ToolResult,
@@ -213,4 +215,45 @@ pub fn stand() -> ProductId {
 
 pub fn open(root: &Path, clock: &Arc<AtomicU64>) -> Hub {
     Hub::with_clock(root, Box::new(ControlledClock(Arc::clone(clock))))
+}
+
+/// Appends `records`, signed by `who` at `at_ms`, straight to the log of
+/// tenant "lightspeed", as a forged or hand-written log would hold them.
+pub fn append_forged(root: &Path, who: &str, at_ms: u64, records: Vec<ProductEvent>) -> Vec<Event> {
+    FsEventLog::new(root)
+        .append_all(
+            &actor("mario").tenant,
+            &ActorId::parse(who).unwrap(),
+            at_ms,
+            None,
+            records
+                .into_iter()
+                .map(|record| EventKind::Product { record })
+                .collect(),
+        )
+        .unwrap()
+}
+
+/// The log of tenant "lightspeed" as it stands.
+pub fn honest(root: &Path) -> Vec<Event> {
+    FsEventLog::new(root).read(&actor("mario").tenant).unwrap()
+}
+
+/// `honest` followed by `records`, which are appended to the log first.
+pub fn forged(
+    root: &Path,
+    honest: &[Event],
+    who: &str,
+    at_ms: u64,
+    records: Vec<ProductEvent>,
+) -> Vec<Event> {
+    let mut events = honest.to_vec();
+    events.append(&mut append_forged(root, who, at_ms, records));
+    events
+}
+
+/// Appends `record`, signed by `who`, after the log as it stands and replays
+/// the whole.
+pub fn forge(root: &Path, who: &str, record: ProductEvent) -> Result<TenantState, Error> {
+    TenantState::replay(&forged(root, &honest(root), who, START, vec![record]))
 }

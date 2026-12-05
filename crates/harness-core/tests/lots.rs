@@ -14,7 +14,7 @@ use harness_core::lots::UnitCommand;
 use harness_core::product::{Decimal, Item, ProductCommand};
 use harness_core::sourcing::SourcingCommand;
 use harness_core::{
-    ActorId, CatalogueId, Command, Digest, Hub, LotId, PartId, ProductId, SerialId, ToolResult,
+    CatalogueId, Command, Digest, Hub, LotId, PartId, ProductId, SerialId, ToolResult,
 };
 use serde_json::{json, Value};
 
@@ -796,10 +796,9 @@ fn a_drafted_procedure_never_has_more_steps_than_the_run_ledger_takes() {
 #[test]
 fn a_forged_assembly_confirmation_that_names_no_plan_fails_replay() {
     use harness_core::build::BuildEvent;
-    use harness_core::event::{EventKind, FsEventLog};
+
     use harness_core::lots::UnitEvent;
     use harness_core::product::ProductEvent;
-    use harness_core::state::TenantState;
 
     let dir = tempfile::tempdir().unwrap();
     let hub = hub(dir.path());
@@ -815,29 +814,20 @@ fn a_forged_assembly_confirmation_that_names_no_plan_fails_replay() {
                 .unwrap(),
         },
     ));
-    let tenant = actor("mario").tenant;
-    let log = FsEventLog::new(dir.path());
-    let mut events = log.read(&tenant).unwrap();
-    let mut forged = log
-        .append_all(
-            &tenant,
-            &ActorId::parse("mario").unwrap(),
-            1_796_000_000_000,
-            None,
-            vec![EventKind::Product {
-                record: ProductEvent::Build {
-                    record: BuildEvent::Units {
-                        record: UnitEvent::AssemblyConfirmed {
-                            revision: f.stand.clone(),
-                            plan: None,
-                        },
-                    },
+    let error = forge(
+        dir.path(),
+        "mario",
+        ProductEvent::Build {
+            record: BuildEvent::Units {
+                record: UnitEvent::AssemblyConfirmed {
+                    revision: f.stand.clone(),
+                    plan: None,
                 },
-            }],
-        )
-        .unwrap();
-    events.append(&mut forged);
-    let error = TenantState::replay(&events).unwrap_err().to_string();
+            },
+        },
+    )
+    .unwrap_err()
+    .to_string();
     assert!(error.contains("names no plan"), "{error}");
 }
 

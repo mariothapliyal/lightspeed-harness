@@ -990,36 +990,25 @@ fn a_forged_pass_whose_gate_was_not_met_fails_replay() {
         "product_revision",
     );
     let tenant = actor("mario").tenant;
-    let log = FsEventLog::new(w.root.path());
     let mario = ActorId::parse("mario").unwrap();
-    let forge = |record: GateEvent| {
-        let mut events = log.read(&tenant).unwrap();
-        let mut forged = log
-            .append_all(
-                &tenant,
-                &mario,
-                START,
-                None,
-                vec![EventKind::Product {
-                    record: ProductEvent::Gate { record },
-                }],
-            )
-            .unwrap();
-        events.append(&mut forged);
-        events
-    };
 
     // A concept pass with no confirmed requirement was never allowed.
-    let events = forge(GateEvent::Passed {
-        product_revision: first.clone(),
-        level: Level::Concept,
-        approver: mario.clone(),
-        basis: Box::new(Basis {
-            as_of_ms: START,
-            ..Basis::default()
-        }),
-    });
-    let error = TenantState::replay(&events).unwrap_err();
+    let error = forge(
+        w.root.path(),
+        "mario",
+        ProductEvent::Gate {
+            record: GateEvent::Passed {
+                product_revision: first.clone(),
+                level: Level::Concept,
+                approver: mario.clone(),
+                basis: Box::new(Basis {
+                    as_of_ms: START,
+                    ..Basis::default()
+                }),
+            },
+        },
+    )
+    .unwrap_err();
     assert!(
         error.to_string().contains("requirements:none_confirmed"),
         "{error}"
@@ -1037,27 +1026,18 @@ fn a_tampered_basis_or_acceptance_fails_replay() {
         "product_revision",
     );
     require(hub, cost_requirement());
-    let tenant = actor("mario").tenant;
     let mario = ActorId::parse("mario").unwrap();
-    let log = FsEventLog::new(w.root.path());
-    let honest = log.read(&tenant).unwrap();
+    let honest = honest(w.root.path());
     // Each forged entry is written to the log after the honest ones and
     // replayed on its own after them.
     let with = |record: GateEvent| {
-        let mut events = honest.clone();
-        let mut forged = log
-            .append_all(
-                &tenant,
-                &mario,
-                START,
-                None,
-                vec![EventKind::Product {
-                    record: ProductEvent::Gate { record },
-                }],
-            )
-            .unwrap();
-        events.append(&mut forged);
-        events
+        forged(
+            w.root.path(),
+            &honest,
+            "mario",
+            START,
+            vec![ProductEvent::Gate { record }],
+        )
     };
 
     // The conditions hold and the basis is the honest one, except that it
@@ -1394,34 +1374,23 @@ fn prototype_does_not_let_a_person_accept_an_interface_the_hub_could_not_judge()
     );
 
     // A forged acceptance of it fails replay.
-    let tenant = actor("mario").tenant;
-    let log = FsEventLog::new(w.root.path());
-    let mut events = log.read(&tenant).unwrap();
     let content = AcceptanceContent {
         product_revision: first,
         level: Level::Prototype,
         key: key.into(),
         reason: "Looks fine.".into(),
     };
-    events.append(
-        &mut log
-            .append_all(
-                &tenant,
-                &ActorId::parse("mario").unwrap(),
-                START,
-                None,
-                vec![EventKind::Product {
-                    record: ProductEvent::Gate {
-                        record: GateEvent::Accepted {
-                            acceptance: content.id().unwrap(),
-                            content,
-                        },
-                    },
-                }],
-            )
-            .unwrap(),
-    );
-    let error = TenantState::replay(&events).unwrap_err();
+    let error = forge(
+        w.root.path(),
+        "mario",
+        ProductEvent::Gate {
+            record: GateEvent::Accepted {
+                acceptance: content.id().unwrap(),
+                content,
+            },
+        },
+    )
+    .unwrap_err();
     assert!(
         error
             .to_string()
@@ -1443,33 +1412,24 @@ fn a_forged_pass_decided_at_another_time_fails_replay() {
     let decided = check(hub, &first, Level::Concept);
     assert_eq!(decided.metadata["passed"], true);
     let basis: Basis = serde_json::from_value(decided.metadata["basis"].clone()).unwrap();
-    let tenant = actor("mario").tenant;
     let mario = ActorId::parse("mario").unwrap();
-    let log = FsEventLog::new(w.root.path());
-    let honest = log.read(&tenant).unwrap();
+    let honest = honest(w.root.path());
     let replay = |at_ms: u64, basis: Basis| {
-        let mut events = honest.clone();
-        events.append(
-            &mut log
-                .append_all(
-                    &tenant,
-                    &mario,
-                    at_ms,
-                    None,
-                    vec![EventKind::Product {
-                        record: ProductEvent::Gate {
-                            record: GateEvent::Passed {
-                                product_revision: first.clone(),
-                                level: Level::Concept,
-                                approver: mario.clone(),
-                                basis: Box::new(basis),
-                            },
-                        },
-                    }],
-                )
-                .unwrap(),
-        );
-        TenantState::replay(&events).map(|_| ())
+        TenantState::replay(&forged(
+            w.root.path(),
+            &honest,
+            "mario",
+            at_ms,
+            vec![ProductEvent::Gate {
+                record: GateEvent::Passed {
+                    product_revision: first.clone(),
+                    level: Level::Concept,
+                    approver: mario.clone(),
+                    basis: Box::new(basis),
+                },
+            }],
+        ))
+        .map(|_| ())
     };
     replay(START, basis.clone()).unwrap();
     for (at_ms, as_of_ms) in [(START + DAY, START), (START, START + 1)] {
