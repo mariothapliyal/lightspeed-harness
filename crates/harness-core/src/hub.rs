@@ -33,7 +33,7 @@ use crate::result::ToolResult;
 use crate::revision::RevisionContent;
 use crate::shop::{MachineProfile, PriceBook};
 use crate::sourcing::{Env, SourcingCommand};
-use crate::state::TenantState;
+use crate::state::{TenantState, MAX_STATEMENT_LEN};
 use crate::study::StudyCommand;
 use crate::units::LengthUnit;
 use crate::verification::VerificationCommand;
@@ -46,7 +46,7 @@ mod shop_commands;
 const STEP_MEDIA_TYPE: &str = "model/step";
 
 /// The most bytes of listed items one hub-written finding holds.
-const MAX_FINDING_BYTES: usize = 1024;
+const MAX_FINDING_BYTES: usize = MAX_STATEMENT_LEN;
 
 /// Joins `items` with `separator`, keeping the text within
 /// `MAX_FINDING_BYTES`. When items are left out it is cut on a character

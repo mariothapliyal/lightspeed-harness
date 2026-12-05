@@ -20,7 +20,7 @@ use crate::ids::{ActorId, BuildId, Digest, ProductId};
 use crate::product::{Decimal, Item, ProductEvent, ProductState};
 use crate::result::ToolResult;
 use crate::sourcing::{dollars_text, BuildCost, Env};
-use crate::state::{TenantState, MAX_FIELD_LEN};
+use crate::state::{statement, TenantState, MAX_STATEMENT_LEN};
 
 /// How a requirement is verified.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -451,7 +451,7 @@ pub struct VerificationState {
 }
 
 /// The longest text field of a verification record, in bytes.
-const MAX_FINDING_LEN: usize = MAX_FIELD_LEN * 4;
+const MAX_FINDING_LEN: usize = MAX_STATEMENT_LEN;
 
 /// Cuts a finding the hub wrote to at most `max` bytes, on a character
 /// boundary, ending with how many bytes were left out.
@@ -471,10 +471,6 @@ fn cut_finding(text: String, max: usize) -> String {
         text.get(..cut).unwrap_or_default(),
         text.len().saturating_sub(cut)
     )
-}
-
-pub(crate) fn nonblank(what: &'static str, value: &str) -> Result<()> {
-    crate::state::check_text(what, value, MAX_FINDING_LEN)
 }
 
 impl VerificationState {
@@ -581,8 +577,8 @@ impl VerificationState {
                     ));
                 }
                 products.product(&content.product)?;
-                nonblank("requirement statement", &content.statement)?;
-                nonblank("requirement source", &content.source)?;
+                statement("requirement statement", &content.statement)?;
+                statement("requirement source", &content.source)?;
                 match (&content.check, content.method) {
                     (Some(_), Some(Method::Analysis)) | (None, _) => {}
                     (Some(_), _) => {
@@ -602,7 +598,7 @@ impl VerificationState {
                     Some(
                         Check::DeflectionAtMost { feature, .. }
                         | Check::FirstFrequencyAtLeast { feature, .. },
-                    ) => nonblank("check feature", feature),
+                    ) => statement("check feature", feature),
                     _ => Ok(()),
                 }
             }
@@ -625,10 +621,10 @@ impl VerificationState {
                 if !tenant.artifacts.contains_key(&content.report) {
                     return Err(Error::not_found("artifact", &content.report));
                 }
-                nonblank("feature", &content.feature)?;
-                nonblank("engine name", &content.engine.name)?;
-                nonblank("engine version", &content.engine.version)?;
-                nonblank("engine sha256", &content.engine.sha256)?;
+                statement("feature", &content.feature)?;
+                statement("engine name", &content.engine.name)?;
+                statement("engine version", &content.engine.version)?;
+                statement("engine sha256", &content.engine.sha256)?;
                 if content.converged != content.failure.is_none() {
                     return Err(Error::invalid(
                         "structural report",
@@ -636,7 +632,7 @@ impl VerificationState {
                     ));
                 }
                 if let Some(failure) = &content.failure {
-                    nonblank("failure", failure)?;
+                    statement("failure", failure)?;
                 }
                 Ok(())
             }
@@ -660,12 +656,12 @@ impl VerificationState {
                         format!("{requirement} is already withdrawn"),
                     ));
                 }
-                nonblank("reason", reason)
+                statement("reason", reason)
             }
             VerificationEvent::ResultRecorded { content } => {
                 let requirement = self.in_force(&content.requirement)?;
                 revision_of(&content.product_revision, &requirement.content.product)?;
-                nonblank("finding", &content.finding)?;
+                statement("finding", &content.finding)?;
                 match requirement.content.method {
                     Some(method) if method == content.method => {}
                     Some(method) => {
@@ -768,8 +764,8 @@ impl VerificationState {
                     ));
                 }
                 products.product(&content.product)?;
-                nonblank("question", &content.question)?;
-                nonblank("assumed answer", &content.assumed)
+                statement("question", &content.question)?;
+                statement("assumed answer", &content.assumed)
             }
             VerificationEvent::AssumptionRestedOn {
                 assumption,
@@ -804,7 +800,7 @@ impl VerificationState {
                 }
                 match (confirmed, answer) {
                     (true, None) => Ok(()),
-                    (false, Some(answer)) => nonblank("answer", answer),
+                    (false, Some(answer)) => statement("answer", answer),
                     _ => Err(Error::invalid(
                         "answer",
                         "confirm the assumption, or give the different answer",

@@ -21,7 +21,7 @@ use crate::error::{Error, Result};
 use crate::ids::{ActorId, DesignClassId, Digest, PartId, ProductId};
 use crate::product::{Decimal, Item, ProductEvent, ProductState};
 use crate::result::ToolResult;
-use crate::state::{check_text, TenantState, MAX_FIELD_LEN};
+use crate::state::{check_text, statement, TenantState, MAX_FIELD_LEN};
 use crate::verification::Signed;
 
 /// The schema name a suite report must carry.
@@ -297,10 +297,6 @@ impl SuiteReport {
     fn passed_count(&self) -> usize {
         self.tasks.iter().filter(|task| task.passed).count()
     }
-}
-
-fn statement(what: &'static str, value: &str) -> Result<()> {
-    check_text(what, value, MAX_FIELD_LEN * 4)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

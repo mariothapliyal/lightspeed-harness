@@ -24,9 +24,9 @@ use crate::product::{Item, Line, ProductEvent, ProductRevisionContent, ProductSt
 use crate::result::ToolResult;
 use crate::shop::DFM_CHECK;
 use crate::sourcing::{dollars_text, Env};
-use crate::state::{TenantState, MAX_FIELD_LEN};
+use crate::state::{statement, TenantState, MAX_FIELD_LEN};
 use crate::verification::{
-    nonblank, AssumptionRecord, Check, Method, Outcome, RequirementRecord, Signed, Stale, Truth,
+    AssumptionRecord, Check, Method, Outcome, RequirementRecord, Signed, Stale, Truth,
 };
 
 /// Most findings one change may name as closed.
@@ -1131,7 +1131,7 @@ impl ProductState {
                 "a product's first revision has no parent, so it is not a change",
             )
         })?;
-        nonblank("change reason", &change.reason)?;
+        statement("change reason", &change.reason)?;
         if change.closes.len() > MAX_CLOSES {
             return Err(Error::invalid(
                 "change",
@@ -1224,7 +1224,7 @@ impl ProductState {
                         ),
                     ));
                 }
-                nonblank("change reason", &content.reason)?;
+                statement("change reason", &content.reason)?;
                 if content.closes.len() > MAX_CLOSES {
                     return Err(Error::invalid(
                         "change",
@@ -1270,7 +1270,7 @@ impl ProductState {
                         ),
                     ));
                 }
-                nonblank("reason", &content.reason)?;
+                statement("reason", &content.reason)?;
                 let revision = self.revision(&content.product_revision)?;
                 if self.gates.holds(&content.product_revision, content.level) {
                     return Err(Error::invalid(

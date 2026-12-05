@@ -18,7 +18,7 @@ use crate::ids::{ActorId, Digest, ProductId, StudyId};
 use crate::product::{ProductEvent, ProductState};
 use crate::result::ToolResult;
 use crate::sourcing::{BuildCost, Env};
-use crate::state::{TenantState, MAX_FIELD_LEN};
+use crate::state::{TenantState, MAX_STATEMENT_LEN};
 use crate::verification::{Method, Outcome, ResultContent, Signed, VerificationEvent};
 
 /// Maximum number of measures a study ranks by.
@@ -416,7 +416,7 @@ impl StudyState {
                     ));
                 }
                 products.product(&content.product)?;
-                if content.question.trim().is_empty() || content.question.len() > MAX_FIELD_LEN * 4
+                if content.question.trim().is_empty() || content.question.len() > MAX_STATEMENT_LEN
                 {
                     return Err(Error::invalid("study question", "it is empty or too long"));
                 }
