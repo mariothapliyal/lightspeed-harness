@@ -183,6 +183,10 @@ def read(work, request):
     scratch = work / "tmp"
     scratch.mkdir(exist_ok=True)
     groups, order = {}, []
+    # Solids already exported, with their key: a copy that shares one of
+    # these shapes (same shape and orientation, at the origin) exports to the
+    # same bytes, so it is not exported again.
+    exported = []
 
     def walk(node, name):
         children = list(getattr(node, "children", ()) or ())
@@ -193,10 +197,13 @@ def read(work, request):
             return
         for solid in node.solids():
             local = Solid(solid.wrapped.Located(TopLoc_Location()))
-            path = scratch / "candidate.step"
-            export_step(local, str(path))
-            text = _normalise(path.read_text(encoding="utf-8"))
-            key = hashlib.sha256(text.encode("utf-8")).hexdigest()
+            key = next((known for shape, known in exported if shape.IsEqual(local.wrapped)), None)
+            if key is None:
+                path = scratch / "candidate.step"
+                export_step(local, str(path))
+                text = _normalise(path.read_text(encoding="utf-8"))
+                key = hashlib.sha256(text.encode("utf-8")).hexdigest()
+                exported.append((local.wrapped, key))
             if key not in groups:
                 groups[key] = {"name": label or f"part-{len(order) + 1}", "text": text, "placements": []}
                 order.append(key)
