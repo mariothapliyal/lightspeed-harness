@@ -17,6 +17,8 @@ struct HarnessSmokeTest {
         precondition(JSON.number(42).int == 42 && JSON.number(-7).int == -7, "Whole numbers read as they are")
         precondition(Format.whole(1e300) == nil && Format.whole(.infinity) == nil && Format.whole(12.9) == 12,
                      "A computed figure out of range is not known")
+        precondition(Format.cents(fromMoneyText: "1e300") == nil && Format.cents(fromMoneyText: "12.5") == 1250,
+                     "A typed amount that cannot be held is refused")
 
         // A read is applied only when it is the newest one and for the workspace now shown.
         var order = ReadOrder()
