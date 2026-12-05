@@ -1143,11 +1143,12 @@ impl ProductState {
             reason: change.reason,
             closes: change.closes,
         };
-        *result = std::mem::replace(result, ToolResult::success(""))
-            .meta("change", serde_json::to_value(&record)?)
-            .next(format!(
-                "Read what the change makes stale with product.impact {from} {revision}."
-            ));
+        result
+            .metadata
+            .insert("change".to_owned(), serde_json::to_value(&record)?);
+        result.next_actions.push(format!(
+            "Read what the change makes stale with product.impact {from} {revision}."
+        ));
         if let Some((held, level)) = baseline {
             result.findings.push(format!(
                 "This is a change from a baseline: revision {} holds {}. No level carries to the new revision.",
