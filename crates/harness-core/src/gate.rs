@@ -1070,13 +1070,21 @@ impl ProductState {
                 keys.insert(condition.key);
             }
         }
-        for requirement in self.verification.requirements.keys() {
-            let failed = self
-                .verification
-                .latest_result(requirement, revision)
-                .is_some_and(|result| result.content.outcome == Outcome::Failed);
-            if failed {
-                keys.insert(requirement.to_string());
+        // Each requirement's latest result for this revision, in one
+        // backward pass: a requirement whose latest result failed.
+        let mut seen = BTreeSet::new();
+        for result in self.verification.results.iter().rev() {
+            let content = &result.content;
+            if &content.product_revision != revision || !seen.insert(&content.requirement) {
+                continue;
+            }
+            if content.outcome == Outcome::Failed
+                && self
+                    .verification
+                    .requirements
+                    .contains_key(&content.requirement)
+            {
+                keys.insert(content.requirement.to_string());
             }
         }
         Ok(keys)
