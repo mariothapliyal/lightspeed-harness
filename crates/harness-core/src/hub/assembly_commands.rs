@@ -695,25 +695,27 @@ impl Hub {
         let source = plan.add_artifact(state, step, STEP_MEDIA_TYPE, "assembly.step");
         let mut taken: BTreeSet<PartId> = state.parts.keys().cloned().collect();
         // Interfaces name lines by designator, so a part the parent revision
-        // already holds keeps its designator; new parts take numbers no line
-        // of the parent uses.
+        // already holds keeps its designator, matched on the exact part
+        // revision first, then on the part; new parts take numbers that no
+        // revision of the product used and no interface of it names.
         let parent_lines: &[Line] = record
             .revisions
             .last()
             .and_then(|parent| state.products.revisions.get(parent))
             .map_or(&[], |content| content.lines.as_slice());
-        let mut held: BTreeMap<PartId, Designator> = BTreeMap::new();
-        for line in parent_lines.iter().rev() {
-            if let Item::PartRevision(revision) = &line.item {
-                if let Some(content) = state.revisions.get(revision) {
-                    held.insert(content.part.clone(), line.designator.clone());
-                }
+        let mut used: BTreeSet<Designator> = record
+            .revisions
+            .iter()
+            .filter_map(|revision| state.products.revisions.get(revision))
+            .flat_map(|content| content.lines.iter().map(|line| line.designator.clone()))
+            .collect();
+        for interface in state.products.assembly.interfaces_of(&product) {
+            used.insert(interface.a.clone());
+            used.insert(interface.b.clone());
+            if let Some(fastener) = &interface.fastener {
+                used.insert(fastener.screw.clone());
             }
         }
-        let mut used: BTreeSet<Designator> = parent_lines
-            .iter()
-            .map(|line| line.designator.clone())
-            .collect();
         let mut kept: BTreeSet<Designator> = BTreeSet::new();
         let mut next_number = 0_usize;
         // The first recorded revision of each geometry, as a scan in digest order would find it.
@@ -723,8 +725,8 @@ impl Hub {
                 by_geometry.entry(geometry).or_insert((revision, content));
             }
         }
-        let mut lines = Vec::new();
-        let mut summary = Vec::new();
+        // Each part's line without its designator, given after every part is known.
+        let mut pending = Vec::new();
         for part in tree {
             if part.placements.is_empty() {
                 return Err(Error::invalid(
@@ -782,11 +784,46 @@ impl Hub {
                 .collect::<Result<Vec<_>>>()?;
             let count = Decimal::from_whole(placements.len() as u64)
                 .ok_or_else(|| Error::invalid("STEP assembly", "a part has too many instances"))?;
-            let designator = match held.remove(&part_id) {
-                Some(designator) => {
-                    kept.insert(designator.clone());
-                    designator
+            pending.push((part.name, part_id, revision, reused, count, placements));
+        }
+        // A parent line not yet kept that holds `wanted`.
+        let held = |kept: &BTreeSet<Designator>, wanted: &dyn Fn(&Digest) -> bool| {
+            parent_lines
+                .iter()
+                .filter(|line| !kept.contains(&line.designator))
+                .find(|line| matches!(&line.item, Item::PartRevision(held) if wanted(held)))
+                .map(|line| line.designator.clone())
+        };
+        let mut designators: Vec<Option<Designator>> = vec![None; pending.len()];
+        // The exact part revision first, then any revision of the part.
+        for exact in [true, false] {
+            for (slot, (_, part_id, revision, ..)) in designators.iter_mut().zip(&pending) {
+                if slot.is_some() {
+                    continue;
                 }
+                let found = held(&kept, &|held: &Digest| {
+                    if exact {
+                        held == revision
+                    } else {
+                        state
+                            .revisions
+                            .get(held)
+                            .is_some_and(|content| &content.part == part_id)
+                    }
+                });
+                if let Some(designator) = found {
+                    kept.insert(designator.clone());
+                    *slot = Some(designator);
+                }
+            }
+        }
+        let mut lines = Vec::new();
+        let mut summary = Vec::new();
+        for (slot, (name, part_id, revision, reused, count, placements)) in
+            designators.into_iter().zip(pending)
+        {
+            let designator = match slot {
+                Some(designator) => designator,
                 None => loop {
                     next_number += 1;
                     let candidate = Designator::parse(&format!("A{next_number:03}"))?;
@@ -795,7 +832,7 @@ impl Hub {
                     }
                 },
             };
-            summary.push(json!({ "designator": designator, "part": part_id, "name": part.name, "quantity": placements.len(), "part_revision": revision, "reused": reused }));
+            summary.push(json!({ "designator": designator, "part": part_id, "name": name, "quantity": placements.len(), "part_revision": revision, "reused": reused }));
             lines.push(Line {
                 designator,
                 item: Item::PartRevision(revision),

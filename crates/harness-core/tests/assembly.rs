@@ -1207,6 +1207,84 @@ fn a_re_import_keeps_designators_and_names_the_lines_it_did_not_carry_over() {
     );
 }
 
+/// The designator each named part of an import was given.
+fn designators(imported: &ToolResult) -> BTreeMap<String, String> {
+    imported.metadata["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|line| {
+            (
+                line["name"].as_str().unwrap().to_owned(),
+                line["designator"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_new_part_never_takes_a_designator_an_interface_names_or_an_earlier_revision_used() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path(), Some(StandIn { broken: false }));
+    create_stack(&hub);
+    let boxed = |name: &str, size: f64, z: f64| json!({ "name": name, "shape": { "size": [size, 10.0, 1.0], "holes": [] }, "at": [[0, 0, z]] });
+    let (p, q, r, s) = (
+        boxed("P", 10.0, 0.0),
+        boxed("Q", 11.0, 2.0),
+        boxed("R", 12.0, 4.0),
+        boxed("S", 13.0, 6.0),
+    );
+    let first = designators(&ok(import_stack(&hub, json!([p, q, r]))));
+    assert_eq!(first["Q"], "A002");
+    ok(assembly(
+        &hub,
+        AssemblyCommand::DefineInterface {
+            content: serde_json::from_value(
+                json!({ "product": "stack", "name": "p-to-q", "a": "A001", "b": "A002", "holes": 1 }),
+            )
+            .unwrap(),
+        },
+    ));
+    // Q leaves the file, then a new part S is listed before Q returns.
+    let second = ok(import_stack(&hub, json!([p, r])));
+    assert_eq!(second.metadata["not_carried_over"], json!(["A002"]));
+    let third = designators(&ok(import_stack(&hub, json!([s, p, r, q]))));
+    assert_eq!(third["P"], "A001");
+    assert_eq!(third["R"], "A003");
+    assert_ne!(third["S"], "A002", "{third:?}");
+    assert_ne!(third["Q"], "A002", "{third:?}");
+}
+
+#[test]
+fn a_kept_designator_is_matched_on_the_exact_part_revision_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path(), Some(StandIn { broken: false }));
+    let f = fixture(&hub);
+    create_stack(&hub);
+    // Two lines hold two revisions of one part; the file holds only the second.
+    let shifted = part(&hub, "base", base(2.0), Some(f.base.clone()));
+    ok(product(
+        &hub,
+        ProductCommand::Revise {
+            change: None,
+            product: ProductId::parse("stack").unwrap(),
+            parent: None,
+            lines: serde_json::from_value(json!([
+                { "designator": "A1", "item": { "part_revision": f.base }, "quantity": { "value": 1, "unit": "each" }, "route": "make", "placements": [{ "at": [0, 0, 0] }] },
+                { "designator": "A5", "item": { "part_revision": shifted }, "quantity": { "value": 1, "unit": "each" }, "route": "make", "placements": [{ "at": [0, 0, 20] }] }
+            ]))
+            .unwrap(),
+        },
+    ));
+    let shape: Value = serde_json::from_slice(&base(2.0)).unwrap();
+    let imported = ok(import_stack(
+        &hub,
+        json!([{ "name": "Base", "shape": shape, "at": [[0, 0, 20]] }]),
+    ));
+    assert_eq!(designators(&imported)["Base"], "A5", "{imported:#?}");
+    assert_eq!(imported.metadata["not_carried_over"], json!(["A1"]));
+}
+
 #[test]
 fn two_interfaces_on_one_screw_line_need_screws_for_both() {
     let dir = tempfile::tempdir().unwrap();
