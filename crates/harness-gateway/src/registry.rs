@@ -94,16 +94,15 @@ pub fn call(
         .ok_or(CallError::UnknownTool)?;
     if identity.role == Role::Staff {
         // A named person decides through `lsh` on the hub, never through
-        // the gateway. Checked on every call: the policy can change.
+        // the gateway. Checked here before the arguments are read, and again
+        // by the hub under the tenant lock, so a policy declared between the
+        // two cannot let one call through.
         match hub.is_approver(&identity.tenant, &identity.actor) {
             Ok(false) => {}
             Ok(true) => {
-                return Ok(ToolResult::refusal(
-                    format!(
-                        "Refused: {} is a declared approver of tenant {}, and named-person identities do not act through the gateway.",
-                        identity.actor, identity.tenant
-                    ),
-                    "Use a staff identity that is not named in the sourcing policy, or run the command with lsh on the hub as the named person.",
+                return Ok(Hub::gateway_approver_refusal(
+                    &identity.tenant,
+                    &identity.actor,
                 ))
             }
             Err(error) => {
@@ -117,7 +116,7 @@ pub fn call(
     let args = Args::new(arguments, &tool.schema)?;
     let command = (tool.command)(&args, &identity.actor)?;
     runs_its_command(tool, &command)?;
-    let mut result = hub.execute(
+    let mut result = hub.execute_via_gateway(
         &Context {
             tenant: identity.tenant.clone(),
             actor: identity.actor.clone(),
