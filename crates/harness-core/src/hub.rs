@@ -563,9 +563,7 @@ impl Hub {
             .loaded(&mut cached, tenant)?
             .products
             .sourcing
-            .policy
-            .as_ref()
-            .is_some_and(|policy| policy.approvers.contains(actor)))
+            .is_approver(actor))
     }
 
     /// Reads run starts, outcomes and approval timestamps from one committed tenant log.
@@ -858,12 +856,7 @@ impl Hub {
         // Judged on the state planned on: the commit refuses if it changed.
         if via_gateway
             && context.role == Role::Staff
-            && state
-                .products
-                .sourcing
-                .policy
-                .as_ref()
-                .is_some_and(|policy| policy.approvers.contains(&context.actor))
+            && state.products.sourcing.is_approver(&context.actor)
         {
             return Ok(Plan::new(Self::gateway_approver_refusal(
                 &context.tenant,

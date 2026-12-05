@@ -811,6 +811,14 @@ impl SourcingState {
         })
     }
 
+    /// Whether `actor` is a named person in the sourcing policy; false when
+    /// no policy is declared.
+    pub(crate) fn is_approver(&self, actor: &ActorId) -> bool {
+        self.policy
+            .as_ref()
+            .is_some_and(|policy| policy.approvers.contains(actor))
+    }
+
     pub(crate) fn require_approver(&self, actor: &ActorId, action: &str) -> Result<()> {
         if self.policy()?.approvers.contains(actor) {
             Ok(())

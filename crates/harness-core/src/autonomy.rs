@@ -1168,10 +1168,7 @@ impl AutonomyState {
 impl ProductState {
     /// Whether `actor` is a named person in the sourcing policy.
     fn named(&self, actor: &ActorId) -> bool {
-        self.sourcing
-            .policy
-            .as_ref()
-            .is_some_and(|policy| policy.approvers.contains(actor))
+        self.sourcing.is_approver(actor)
     }
 
     /// Refuses an agent when the product's class is below `needed`.
