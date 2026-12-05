@@ -510,6 +510,16 @@ pub struct SuiteRunRecord {
     pub recorded: Signed,
 }
 
+/// Why a suite run no longer stands for a class at a level.
+enum Lapse<'a> {
+    NoVersions,
+    /// The versions in force, which differ from the run's.
+    VersionsDiffer(&'a Versions),
+    LaterFinding(&'a FindingRecord),
+    /// A later run, its record and why it does not qualify the class.
+    LaterRun(&'a Digest, &'a SuiteRunRecord, String),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FindingRecord {
     pub class: DesignClassId,
@@ -657,24 +667,58 @@ impl AutonomyState {
                 "the level rests on no recorded suite run".to_owned(),
             ));
         };
-        match &self.versions {
+        let reason = match self.lapse(class, run, set) {
             None => {
-                return Some(capped(format!(
-                    "no versions are declared in force, so suite run {} cannot be matched to them",
-                    digest.short()
-                )))
+                return Some(Effective {
+                    set,
+                    effective: set,
+                    reason: None,
+                })
             }
+            Some(Lapse::NoVersions) => format!(
+                "no versions are declared in force, so suite run {} cannot be matched to them",
+                digest.short()
+            ),
+            Some(Lapse::VersionsDiffer(current)) => format!(
+                "the versions in force (model {}, harness {}, skills {}) differ from those of suite run {} (model {}, harness {}, skills {}); run the suite again with the versions in force",
+                current.model,
+                current.harness,
+                current.skills,
+                digest.short(),
+                run.content.versions.model,
+                run.content.versions.harness,
+                run.content.versions.skills
+            ),
+            Some(Lapse::LaterFinding(finding)) => format!(
+                "a serious finding was recorded after suite run {}: {}",
+                digest.short(),
+                finding.statement
+            ),
+            Some(Lapse::LaterRun(later, found, why)) => format!(
+                "suite run {}, recorded by {} after suite run {} with the versions in force, does not qualify the class for {}: {why}; a named person names a qualifying run with autonomy.set_level",
+                later.short(),
+                found.recorded.by,
+                digest.short(),
+                set.as_str()
+            ),
+        };
+        Some(capped(reason))
+    }
+
+    /// Why suite run `run` no longer stands for `class` at `level`, tested in
+    /// this order: no versions are declared in force, the versions in force
+    /// differ from the run's, a serious finding was recorded after it, or a
+    /// later run with the same versions does not qualify the class.
+    fn lapse(
+        &self,
+        class: &DesignClassId,
+        run: &SuiteRunRecord,
+        level: DesignLevel,
+    ) -> Option<Lapse<'_>> {
+        match &self.versions {
+            None => return Some(Lapse::NoVersions),
             Some(current) if current.versions != run.content.versions => {
-                return Some(capped(format!(
-                    "the versions in force (model {}, harness {}, skills {}) differ from those of suite run {} (model {}, harness {}, skills {}); run the suite again with the versions in force",
-                    current.versions.model,
-                    current.versions.harness,
-                    current.versions.skills,
-                    digest.short(),
-                    run.content.versions.model,
-                    run.content.versions.harness,
-                    run.content.versions.skills
-                )))
+                return Some(Lapse::VersionsDiffer(&current.versions))
             }
             Some(_) => {}
         }
@@ -682,28 +726,10 @@ impl AutonomyState {
             .latest_finding(class)
             .filter(|finding| finding.order > run.order)
         {
-            return Some(capped(format!(
-                "a serious finding was recorded after suite run {}: {}",
-                digest.short(),
-                finding.statement
-            )));
+            return Some(Lapse::LaterFinding(finding));
         }
-        if let Some((later, found, why)) =
-            self.later_unqualified(class, run.order, &run.content.versions, set)
-        {
-            return Some(capped(format!(
-                "suite run {}, recorded by {} after suite run {} with the versions in force, does not qualify the class for {}: {why}; a named person names a qualifying run with autonomy.set_level",
-                later.short(),
-                found.recorded.by,
-                digest.short(),
-                set.as_str()
-            )));
-        }
-        Some(Effective {
-            set,
-            effective: set,
-            reason: None,
-        })
+        self.later_unqualified(class, run.order, &run.content.versions, level)
+            .map(|(later, found, why)| Lapse::LaterRun(later, found, why))
     }
 
     /// The latest suite run for `class` recorded after `order` with
@@ -949,42 +975,37 @@ impl AutonomyState {
         if &found.content.class != class {
             return Err(refuse(format!("it is for class {}", found.content.class)));
         }
-        match &self.versions {
-            None => {
+        match self.lapse(class, found, level) {
+            None => {}
+            Some(Lapse::NoVersions) => {
                 return Err(refuse(
                     "no versions are declared in force; declare them first".to_owned(),
                 ))
             }
-            Some(current) if current.versions != found.content.versions => {
+            Some(Lapse::VersionsDiffer(current)) => {
                 return Err(refuse(format!(
                     "it was run with model {}, harness {}, skills {}, not the versions in force (model {}, harness {}, skills {})",
                     found.content.versions.model,
                     found.content.versions.harness,
                     found.content.versions.skills,
-                    current.versions.model,
-                    current.versions.harness,
-                    current.versions.skills
+                    current.model,
+                    current.harness,
+                    current.skills
                 )))
             }
-            Some(_) => {}
-        }
-        if let Some(finding) = self
-            .latest_finding(class)
-            .filter(|finding| finding.order > found.order)
-        {
-            return Err(refuse(format!(
-                "it was recorded before the latest serious finding against the class ({})",
-                finding.statement
-            )));
-        }
-        if let Some((later, run, why)) =
-            self.later_unqualified(class, found.order, &found.content.versions, level)
-        {
-            return Err(refuse(format!(
-                "suite run {later}, recorded by {} after it with the versions in force, does not qualify the class for {}: {why}",
-                run.recorded.by,
-                level.as_str()
-            )));
+            Some(Lapse::LaterFinding(finding)) => {
+                return Err(refuse(format!(
+                    "it was recorded before the latest serious finding against the class ({})",
+                    finding.statement
+                )))
+            }
+            Some(Lapse::LaterRun(later, run, why)) => {
+                return Err(refuse(format!(
+                    "suite run {later}, recorded by {} after it with the versions in force, does not qualify the class for {}: {why}",
+                    run.recorded.by,
+                    level.as_str()
+                )))
+            }
         }
         found.content.qualifies(level).map_err(refuse)
     }
