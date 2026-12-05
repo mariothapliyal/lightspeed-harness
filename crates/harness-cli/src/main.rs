@@ -1858,14 +1858,23 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
         Some(shop) => hub.with_shop(TenantId::parse(&shop)?),
         None => hub,
     };
-    let hub = match &cli.design_worker {
+    // A worker is loaded only for a command that may run one, so a bad
+    // declaration does not stop `state`, `verify` or any other command.
+    let uses_workers = matches!(
+        cli.action,
+        Action::Design(_)
+            | Action::Assembly(_)
+            | Action::ServeMcp { .. }
+            | Action::ServeHttp { .. }
+    );
+    let hub = match cli.design_worker.as_ref().filter(|_| uses_workers) {
         Some(declaration) => hub.with_design_worker(Box::new(worker::ProcessWorker::load(
             "design worker",
             declaration,
         )?)),
         None => hub,
     };
-    let hub = match &cli.assembly_worker {
+    let hub = match cli.assembly_worker.as_ref().filter(|_| uses_workers) {
         Some(declaration) => hub.with_assembly_worker(Box::new(worker::ProcessWorker::load(
             "assembly worker",
             declaration,

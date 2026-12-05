@@ -324,6 +324,45 @@ fn a_failing_slow_or_misdeclared_worker_is_refused_with_its_reason() {
     );
 }
 
+/// A worker is loaded only for a command that may run one, so a bad
+/// declaration in the environment does not stop the rest of `lsh`.
+#[test]
+fn a_bad_worker_declaration_blocks_only_the_commands_that_use_a_worker() {
+    let lsh = Lsh::new();
+    let missing = lsh.path("no-such-worker.json");
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_lsh"))
+            .args(["--root", &lsh.path("data")])
+            .args(["--tenant", "lightspeed", "--actor", "mario"])
+            .env("LSH_DESIGN_WORKER", &missing)
+            .env("LSH_ASSEMBLY_WORKER", &missing)
+            .args(args)
+            .output()
+            .unwrap();
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
+        (output.status.code().unwrap(), value)
+    };
+    for args in [
+        &["product", "create", "p", "P"][..],
+        &["state"][..],
+        &["verify"][..],
+    ] {
+        let (code, value) = run(args);
+        assert_eq!(code, 0, "{args:?}: {value:#}");
+    }
+    for args in [&["design", "show", "0"][..], &["assembly", "show", "0"][..]] {
+        let (code, value) = run(args);
+        assert_eq!(code, 1, "{args:?}: {value:#}");
+        assert!(
+            value["summary"]
+                .as_str()
+                .unwrap()
+                .contains("cannot be read"),
+            "{args:?}: {value:#}"
+        );
+    }
+}
+
 /// A source folder is read without following links, and no further than the
 /// hub's limit on the number of files.
 #[test]
