@@ -463,11 +463,8 @@ fn a_prediction_that_misses_is_a_finding_and_a_worker_that_drifts_is_caught() {
     );
 }
 
-/// A geometry worker that reads every file as a valid solid it cannot
-/// measure, or that cannot read any file at all.
-struct Unmeasured {
-    unreadable: bool,
-}
+/// A geometry worker that reads every file as a valid solid it cannot measure.
+struct Unmeasured;
 
 impl GeometryWorker for Unmeasured {
     fn name(&self) -> &str {
@@ -479,9 +476,6 @@ impl GeometryWorker for Unmeasured {
     }
 
     fn inspect(&self, _input: &GeometryInput<'_>) -> Result<GeometryReport, Error> {
-        if self.unreadable {
-            return Err(Error::invalid("STEP file", "it is not a STEP file"));
-        }
         Ok(GeometryReport {
             method: "stand-in".into(),
             source_unit: LengthUnit::Millimetre,
@@ -502,7 +496,7 @@ impl GeometryWorker for Unmeasured {
 fn a_prediction_that_could_not_be_compared_is_a_finding() {
     let dir = tempfile::tempdir().unwrap();
     let hub = Hub::with_clock(dir.path(), Box::new(FixedClock))
-        .with_geometry(Box::new(Unmeasured { unreadable: false }))
+        .with_geometry(Box::new(Unmeasured))
         .with_design_worker(Box::new(StandIn::new(false)));
     let mut input = script("plate\n", &[("plate", "plate")]);
     input.predictions.insert(
@@ -530,18 +524,79 @@ fn a_prediction_that_could_not_be_compared_is_a_finding() {
     assert_eq!(record.content.findings.len(), 1);
 }
 
+/// A design worker whose every output is the same bytes.
+struct Emits(Vec<u8>);
+
+impl DesignWorker for Emits {
+    fn id(&self) -> WorkerId {
+        WorkerId {
+            name: "emits".into(),
+            version: "1".into(),
+            sandboxed: true,
+        }
+    }
+
+    fn rebuild(&self, _input: &RebuildInput<'_>) -> Result<BTreeMap<String, Vec<u8>>, Error> {
+        Ok(BTreeMap::from([("plate".to_owned(), self.0.clone())]))
+    }
+}
+
+fn emitting(root: &Path, bytes: Vec<u8>) -> Hub {
+    Hub::with_clock(root, Box::new(FixedClock))
+        .with_geometry(Box::new(LocalGeometryWorker))
+        .with_design_worker(Box::new(Emits(bytes)))
+}
+
 #[test]
-fn an_output_the_geometry_worker_cannot_read_is_refused_and_not_stored() {
+fn an_output_that_is_not_step_at_all_is_refused_and_not_stored() {
+    for bytes in [
+        b"plate = box(10, 10, 10)\n".to_vec(),
+        // A header, but no STEP text after it.
+        b"ISO-10303-21;\nnot a data section".to_vec(),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = emitting(dir.path(), bytes);
+        let before = hub.state(&actor("mario").tenant).unwrap();
+        refused(
+            &submit(&hub, script("plate\n", &[("plate", "plate")])),
+            "is not STEP",
+        );
+        assert_eq!(hub.state(&actor("mario").tenant).unwrap(), before);
+    }
+}
+
+#[test]
+fn step_the_geometry_worker_does_not_support_is_stored_with_a_finding() {
     let dir = tempfile::tempdir().unwrap();
-    let hub = Hub::with_clock(dir.path(), Box::new(FixedClock))
-        .with_geometry(Box::new(Unmeasured { unreadable: true }))
-        .with_design_worker(Box::new(StandIn::new(false)));
-    let before = hub.state(&actor("mario").tenant).unwrap();
-    refused(
-        &submit(&hub, script("plate\n", &[("plate", "plate")])),
-        "cannot be read as STEP",
+    // Valid STEP in a length unit the worker does not read.
+    let text = String::from_utf8(PLATE.to_vec()).unwrap();
+    assert!(text.contains("SI_UNIT(.MILLI.,.METRE.)"));
+    let unsupported = text.replace("SI_UNIT(.MILLI.,.METRE.)", "SI_UNIT(.NANO.,.METRE.)");
+    let hub = emitting(dir.path(), unsupported.into_bytes());
+    let mut input = script("plate\n", &[("plate", "plate")]);
+    input.predictions.insert(
+        "plate".to_owned(),
+        Prediction {
+            volume_mm3: Some(Decimal::parse("1").unwrap()),
+            bbox_mm: None,
+        },
     );
-    assert_eq!(hub.state(&actor("mario").tenant).unwrap(), before);
+    let submitted = ok(submit(&hub, input));
+    assert_eq!(
+        submitted.metadata["predictions_hold"], false,
+        "{submitted:#?}"
+    );
+    assert!(
+        submitted
+            .findings
+            .iter()
+            .any(|finding| finding.contains("Output plate: not measured")
+                && finding.contains("length unit")),
+        "{submitted:#?}"
+    );
+    let state = hub.state(&actor("mario").tenant).unwrap();
+    let record = &state.products.designs.submissions[&digest(&submitted, "submission")];
+    assert_eq!(record.content.findings.len(), 1);
 }
 
 #[test]
