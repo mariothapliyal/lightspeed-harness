@@ -469,9 +469,7 @@ impl AssemblyState {
     ) -> Result<()> {
         match record {
             AssemblyEvent::InterfaceDefined { content } => {
-                if !products.products.contains_key(&content.product) {
-                    return Err(Error::not_found("product", &content.product));
-                }
+                products.product(&content.product)?;
                 crate::design::check_output_name(&content.name).map_err(|_| {
                     Error::invalid("interface name", "use 1 to 64 letters, digits, '_' and '-'")
                 })?;

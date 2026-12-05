@@ -1547,14 +1547,9 @@ impl ProductState {
 
     fn show_gates(&self, target: &GateTarget) -> Result<ToolResult> {
         let (product, revisions): (ProductId, Vec<Digest>) = match target {
-            GateTarget::Product(product) => (
-                product.clone(),
-                self.products
-                    .get(product)
-                    .ok_or_else(|| Error::not_found("product", product))?
-                    .revisions
-                    .clone(),
-            ),
+            GateTarget::Product(product) => {
+                (product.clone(), self.product(product)?.revisions.clone())
+            }
             GateTarget::Revision(revision) => (
                 self.revision(revision)?.product.clone(),
                 vec![revision.clone()],

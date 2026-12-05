@@ -415,9 +415,7 @@ impl StudyState {
                         format!("study {study} already exists"),
                     ));
                 }
-                if !products.products.contains_key(&content.product) {
-                    return Err(Error::not_found("product", &content.product));
-                }
+                products.product(&content.product)?;
                 if content.question.trim().is_empty() || content.question.len() > MAX_FIELD_LEN * 4
                 {
                     return Err(Error::invalid("study question", "it is empty or too long"));

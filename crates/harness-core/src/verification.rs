@@ -580,9 +580,7 @@ impl VerificationState {
                         format!("an identical requirement {requirement} already exists"),
                     ));
                 }
-                if !products.products.contains_key(&content.product) {
-                    return Err(Error::not_found("product", &content.product));
-                }
+                products.product(&content.product)?;
                 nonblank("requirement statement", &content.statement)?;
                 nonblank("requirement source", &content.source)?;
                 match (&content.check, content.method) {
@@ -769,9 +767,7 @@ impl VerificationState {
                         format!("an identical assumption {assumption} already exists"),
                     ));
                 }
-                if !products.products.contains_key(&content.product) {
-                    return Err(Error::not_found("product", &content.product));
-                }
+                products.product(&content.product)?;
                 nonblank("question", &content.question)?;
                 nonblank("assumed answer", &content.assumed)
             }
@@ -1631,9 +1627,7 @@ impl ProductState {
                 ))
             }
             VerificationCommand::ListAssumptions { product, open_only } => {
-                if !self.products.contains_key(&product) {
-                    return Err(Error::not_found("product", &product));
-                }
+                self.product(&product)?;
                 let listed: Vec<Value> = state
                     .assumptions
                     .iter()
@@ -1664,9 +1658,7 @@ impl ProductState {
         report: Digest,
         bytes: &[u8],
     ) -> Result<(Vec<ProductEvent>, ToolResult)> {
-        if !self.revisions.contains_key(&product_revision) {
-            return Err(Error::not_found("product revision", &product_revision));
-        }
+        self.revision(&product_revision)?;
         let parsed: Report = serde_json::from_slice(bytes).map_err(|error| {
             Error::invalid(
                 "structural report",

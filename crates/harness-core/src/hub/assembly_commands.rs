@@ -89,9 +89,7 @@ impl Hub {
                 Ok(Plan::new(result).event(event(AssemblyEvent::InterfaceDefined { content })))
             }
             AssemblyCommand::Show { revision } => {
-                if !state.products.revisions.contains_key(&revision) {
-                    return Err(Error::not_found("product revision", &revision));
-                }
+                state.products.revision(&revision)?;
                 let record = state.products.assembly.latest(&revision).ok_or_else(|| {
                     Error::invalid(
                         "assembly check",
@@ -696,11 +694,7 @@ impl Hub {
         step: Vec<u8>,
         change: Option<ChangeRequest>,
     ) -> Result<Plan> {
-        let record = state
-            .products
-            .products
-            .get(&product)
-            .ok_or_else(|| Error::not_found("product", &product))?;
+        let record = state.products.product(&product)?;
         let tree = self.assembly_worker()?.read_assembly(&step)?;
         if tree.is_empty() || tree.len() > MAX_LINES {
             return Err(Error::invalid(

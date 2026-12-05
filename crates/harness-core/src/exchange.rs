@@ -513,10 +513,7 @@ impl ProductState {
         doc: ImportDoc,
         tenant: &TenantState,
     ) -> Result<(Vec<ProductEvent>, ToolResult)> {
-        let record = self
-            .products
-            .get(&product)
-            .ok_or_else(|| Error::not_found("product", &product))?;
+        let record = self.product(&product)?;
         if doc.rows.len() > MAX_LINES {
             return Err(Error::invalid(
                 "import file",

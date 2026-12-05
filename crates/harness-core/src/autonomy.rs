@@ -789,9 +789,7 @@ impl AutonomyState {
                 Ok(())
             }
             AutonomyEvent::Assigned { product, class } => {
-                if !products.products.contains_key(product) {
-                    return Err(Error::not_found("product", product));
-                }
+                products.product(product)?;
                 self.class(class)?;
                 if self.assignments.get(product) == Some(class) {
                     return Err(Error::invalid(
