@@ -1184,6 +1184,24 @@ impl SourcingState {
         }
     }
 
+    /// The roll-up at one build quantity: that build and what it read.
+    pub(crate) fn cost_at(
+        &self,
+        revision: &Digest,
+        quantity: u32,
+        products: &ProductState,
+        tenant: &TenantState,
+        env: &Env<'_>,
+    ) -> Result<(BuildCost, RollUpBound)> {
+        let rolled = self.roll_up(revision, &[quantity], products, tenant, env)?;
+        let build = rolled
+            .builds
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::invalid("cost", "the roll-up returned no build"))?;
+        Ok((build, rolled.bound))
+    }
+
     pub(crate) fn roll_up(
         &self,
         revision: &Digest,

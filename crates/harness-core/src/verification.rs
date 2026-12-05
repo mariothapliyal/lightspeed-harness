@@ -986,21 +986,16 @@ impl ProductState {
         env: &Env<'_>,
     ) -> Result<(Outcome, String, Bound)> {
         let costed = |build: u32| -> std::result::Result<(BuildCost, Bound), String> {
-            let rolled = self
+            let (build, read) = self
                 .sourcing
-                .roll_up(revision, &[build], self, tenant, env)
+                .cost_at(revision, build, self, tenant, env)
                 .map_err(|error| error.to_string())?;
             let bound = Bound {
-                sourcing_policy: Some(rolled.bound.sourcing_policy),
-                offers: rolled.bound.offers.into_iter().collect(),
-                quotes: rolled.bound.quotes.into_iter().collect(),
+                sourcing_policy: Some(read.sourcing_policy),
+                offers: read.offers.into_iter().collect(),
+                quotes: read.quotes.into_iter().collect(),
                 ..Bound::default()
             };
-            let build = rolled
-                .builds
-                .into_iter()
-                .next()
-                .ok_or_else(|| "the roll-up returned no build".to_owned())?;
             Ok((build, bound))
         };
         let decide = |passed: bool| {

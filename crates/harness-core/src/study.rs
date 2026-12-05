@@ -752,12 +752,9 @@ impl ProductState {
     ) -> Result<std::result::Result<u64, String>> {
         let costed = |build: u32| -> std::result::Result<BuildCost, String> {
             self.sourcing
-                .roll_up(revision, &[build], self, tenant, env)
-                .map_err(|error| error.to_string())?
-                .builds
-                .into_iter()
-                .next()
-                .ok_or_else(|| "the roll-up returned no build".to_owned())
+                .cost_at(revision, build, self, tenant, env)
+                .map(|(build, _)| build)
+                .map_err(|error| error.to_string())
         };
         Ok(match kind {
             MeasureKind::CostAt { build_quantity } => costed(*build_quantity).and_then(|build| {

@@ -538,8 +538,8 @@ impl ProductState {
         env: &Env<'_>,
         out: &mut Collect,
     ) {
-        let rolled = match self.sourcing.roll_up(revision, &[1], self, tenant, env) {
-            Ok(rolled) => rolled,
+        let (build, bound) = match self.sourcing.cost_at(revision, 1, self, tenant, env) {
+            Ok(costed) => costed,
             Err(error) => {
                 out.missing(
                     "cost:not_computed",
@@ -548,16 +548,9 @@ impl ProductState {
                 return;
             }
         };
-        out.sourcing_policy = Some(rolled.bound.sourcing_policy);
-        out.offers.extend(rolled.bound.offers);
-        out.quotes.extend(rolled.bound.quotes);
-        let Some(build) = rolled.builds.into_iter().next() else {
-            out.missing(
-                "cost:not_computed",
-                "The cost at a build quantity of 1 could not be computed: the roll-up returned no build.",
-            );
-            return;
-        };
+        out.sourcing_policy = Some(bound.sourcing_policy);
+        out.offers.extend(bound.offers);
+        out.quotes.extend(bound.quotes);
         let missing_list = build.missing.join("; ");
         let (unpriced, estimated, stale) = (
             build.unpriced_lines,

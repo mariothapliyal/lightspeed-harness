@@ -906,13 +906,7 @@ impl ProductState {
         tenant: &TenantState,
         env: &Env<'_>,
     ) -> Result<String> {
-        let build = self
-            .sourcing
-            .roll_up(revision, &[build], self, tenant, env)?
-            .builds
-            .into_iter()
-            .next()
-            .ok_or_else(|| Error::invalid("cost", "the roll-up returned no build to export"))?;
+        let (build, _) = self.sourcing.cost_at(revision, build, self, tenant, env)?;
         let amounts = |amount: Option<Amount>| match amount {
             Some(amount) => {
                 [amount.ex_gst_cents, amount.gst_cents, amount.incl_gst_cents].map(dollars)
