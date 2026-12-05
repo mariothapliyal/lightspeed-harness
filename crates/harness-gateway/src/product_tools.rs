@@ -17,11 +17,10 @@ use harness_core::gate::{ChangeRequest, GateCommand, GateTarget, Level};
 use harness_core::lots::UnitCommand;
 use harness_core::product::{Item, ProductCommand, Target};
 use harness_core::sourcing::SourcingCommand;
-use harness_core::study::{Spend, StudyCommand};
+use harness_core::study::{Reported, StudyCommand};
 use harness_core::verification::VerificationCommand;
 use harness_core::{
-    BuildId, CatalogueId, Command, Digest, Hub, LotId, PartId, ProductId, SerialId, StudyId,
-    TenantId,
+    BuildId, CatalogueId, Command, Digest, LotId, PartId, ProductId, SerialId, StudyId,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
@@ -34,40 +33,6 @@ pub(crate) const GATEWAY_LEVELS: [&str; 2] = ["concept", "prototype"];
 /// Line statuses a gateway caller may set. `received` and `made` say that items
 /// are in hand, which only a named person may say.
 const GATEWAY_STATUSES: [&str; 4] = ["to_get", "ordered", "to_make", "in_work"];
-
-/// A candidate for a study that states a worker-time or model-spend budget
-/// must report what it used: a left-out figure would count as zero and the
-/// budget would never be reached.
-pub(crate) fn reported_spend(
-    hub: &Hub,
-    tenant: &TenantId,
-    command: &Command,
-    a: &Args<'_>,
-) -> ArgsResult<()> {
-    let Command::Product(ProductCommand::Study(StudyCommand::AddCandidate { study, .. })) = command
-    else {
-        return Ok(());
-    };
-    // A study the hub cannot find is refused by the hub, with its reason.
-    let Ok(state) = hub.state(tenant) else {
-        return Ok(());
-    };
-    let Some(record) = state.products.studies.studies.get(study) else {
-        return Ok(());
-    };
-    let budget = &record.content.budget;
-    for (key, limit, what) in [
-        ("worker_seconds", budget.max_worker_seconds, "worker time"),
-        ("model_cents", budget.max_model_cents, "model spend"),
-    ] {
-        if limit.is_some() && !a.0.contains_key(key) {
-            return Err(invalid(format!(
-                "Missing argument {key:?}: study {study} has a {what} budget, so report the {what} this candidate used"
-            )));
-        }
-    }
-    Ok(())
-}
 
 fn parse<T: DeserializeOwned>(a: &Args<'_>, key: &str) -> ArgsResult<T> {
     serde_json::from_value(a.value(key)?.clone())
@@ -310,10 +275,7 @@ pub(crate) fn tools() -> Vec<Tool> {
         schema: schema(fields),
         command,
     };
-    let text = || json!({"type": "string"});
-    let name = || json!({"type": "string", "pattern": "^[a-z0-9_-]{1,64}$"});
-    let digest = || json!({"type": "string", "pattern": "^[0-9a-f]{64}$"});
-    let count = || json!({"type": "integer", "minimum": 1, "maximum": u32::MAX});
+    use crate::registry::field::{count, digest, name, rev, text};
     let base64 = || json!({"type": "string", "contentEncoding": "base64"});
     let files_schema = || json!({"type": "object", "additionalProperties": base64()});
     let object = |description: &str| json!({"type": "object", "description": description});
@@ -354,7 +316,6 @@ pub(crate) fn tools() -> Vec<Tool> {
     };
     let all_levels = || json!({"enum": ["concept", "prototype", "pilot", "production"]});
     let format = || json!({"enum": ["csv", "markdown", "bom_toml"]});
-    let rev = || [("revision", digest(), true)];
     vec![
         // Products
         staff(
@@ -878,9 +839,9 @@ pub(crate) fn tools() -> Vec<Tool> {
                 study(StudyCommand::AddCandidate {
                     study: id(a, "study", StudyId::parse)?,
                     revision: a.digest("revision")?,
-                    spend: Spend {
-                        worker_seconds: maybe(a, "worker_seconds")?.unwrap_or(0),
-                        model_cents: maybe(a, "model_cents")?.unwrap_or(0),
+                    spend: Reported {
+                        worker_seconds: maybe(a, "worker_seconds")?,
+                        model_cents: maybe(a, "model_cents")?,
                     },
                     note: a.maybe_text("note")?.map(str::to_owned),
                 })

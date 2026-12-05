@@ -563,32 +563,21 @@ impl ProductState {
                 return;
             }
         };
-        let bound = &rolled.metadata["bound_to"];
-        out.sourcing_policy = bound["sourcing_policy"]
-            .as_str()
-            .and_then(|text| Digest::parse(text).ok());
-        for (key, into) in [("offers", &mut out.offers), ("quotes", &mut out.quotes)] {
-            into.extend(
-                bound[key]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|value| Digest::parse(value.as_str()?).ok()),
+        out.sourcing_policy = Some(rolled.bound.sourcing_policy);
+        out.offers.extend(rolled.bound.offers);
+        out.quotes.extend(rolled.bound.quotes);
+        let Some(build) = rolled.builds.into_iter().next() else {
+            out.missing(
+                "cost:not_computed",
+                "The cost at a build quantity of 1 could not be computed: the roll-up returned no build.",
             );
-        }
-        let build = &rolled.metadata["builds"][0];
-        let count = |key: &str| build[key].as_u64().unwrap_or(0);
-        let missing_list = build["missing"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .collect::<Vec<_>>()
-            .join("; ");
+            return;
+        };
+        let missing_list = build.missing.join("; ");
         let (unpriced, estimated, stale) = (
-            count("unpriced_lines"),
-            count("estimated_lines"),
-            count("stale_lines"),
+            build.unpriced_lines,
+            build.estimated_lines,
+            build.stale_lines,
         );
         if unpriced > 0 {
             out.missing("cost:unpriced", format!("{unpriced} line(s) have no price at a build quantity of 1 ({missing_list}). Record an offer, request a quote or record an estimate."));
@@ -607,13 +596,12 @@ impl ProductState {
             }
         }
         if unpriced == 0 && stale == 0 {
-            let total = |key: &str| build["priced_to_buy"][key].as_u64().unwrap_or(0);
             out.met(
                 "cost:known",
                 format!(
                     "The cost to buy one is {} ex GST, {} incl GST{}.",
-                    dollars_text(total("ex_gst_cents")),
-                    dollars_text(total("incl_gst_cents")),
+                    dollars_text(build.priced_to_buy.ex_gst_cents),
+                    dollars_text(build.priced_to_buy.incl_gst_cents),
                     if estimated > 0 {
                         ", partly estimated"
                     } else {
@@ -998,10 +986,7 @@ impl ProductState {
         tenant: &TenantState,
         env: &Env<'_>,
     ) -> Result<GateEvaluation> {
-        let content = self
-            .revisions
-            .get(revision)
-            .ok_or_else(|| Error::not_found("product revision", revision))?;
+        let content = self.revision(revision)?;
         let mut out = Collect::default();
         if let Some(previous) = level.previous() {
             if self.gates.holds(revision, previous) {
@@ -1253,19 +1238,7 @@ impl ProductState {
     pub(crate) fn check_gate(&self, record: &GateEvent, tenant: &TenantState) -> Result<()> {
         match record {
             GateEvent::ChangeRecorded { content } => {
-                let from = self
-                    .revisions
-                    .get(&content.from)
-                    .ok_or_else(|| Error::not_found("product revision", &content.from))?;
-                if from.product != content.product {
-                    return Err(Error::invalid(
-                        "change",
-                        format!(
-                            "{} is not a revision of product {}",
-                            content.from, content.product
-                        ),
-                    ));
-                }
+                self.revision_of(&content.from, &content.product, "change")?;
                 if self.revisions.contains_key(&content.to)
                     || self.gates.changes.contains_key(&content.to)
                 {
@@ -1325,12 +1298,7 @@ impl ProductState {
                     ));
                 }
                 nonblank("reason", &content.reason)?;
-                let revision = self
-                    .revisions
-                    .get(&content.product_revision)
-                    .ok_or_else(|| {
-                        Error::not_found("product revision", &content.product_revision)
-                    })?;
+                let revision = self.revision(&content.product_revision)?;
                 if self.gates.holds(&content.product_revision, content.level) {
                     return Err(Error::invalid(
                         "acceptance",
@@ -1608,11 +1576,7 @@ impl ProductState {
                     .clone(),
             ),
             GateTarget::Revision(revision) => (
-                self.revisions
-                    .get(revision)
-                    .ok_or_else(|| Error::not_found("product revision", revision))?
-                    .product
-                    .clone(),
+                self.revision(revision)?.product.clone(),
                 vec![revision.clone()],
             ),
         };
@@ -1657,14 +1621,8 @@ impl ProductState {
     /// What a change from one revision to another makes stale. Computed from
     /// hashes; the caller states nothing.
     pub(crate) fn impact(&self, from: &Digest, to: &Digest, env: &Env<'_>) -> Result<ToolResult> {
-        let old = self
-            .revisions
-            .get(from)
-            .ok_or_else(|| Error::not_found("product revision", from))?;
-        let new = self
-            .revisions
-            .get(to)
-            .ok_or_else(|| Error::not_found("product revision", to))?;
+        let old = self.revision(from)?;
+        let new = self.revision(to)?;
         if old.product != new.product || from == to {
             return Err(Error::invalid(
                 "impact",

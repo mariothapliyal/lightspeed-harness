@@ -6,10 +6,8 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use std::collections::BTreeMap;
-use std::path::Path;
 
 use harness_core::exchange::{parse, Format};
-use harness_core::hub::Clock;
 use harness_core::product::ProductCommand;
 use harness_core::sourcing::SourcingCommand;
 use harness_core::{
@@ -18,17 +16,8 @@ use harness_core::{
 };
 use serde_json::{json, Value};
 
-struct FixedClock;
-
-impl Clock for FixedClock {
-    fn now_ms(&self) -> u64 {
-        1_796_000_000_000
-    }
-}
-
-fn hub(root: &Path) -> Hub {
-    Hub::with_clock(root, Box::new(FixedClock))
-}
+mod common;
+use common::*;
 
 fn ctx(tenant: &str, actor: &str) -> Context {
     Context {
@@ -37,11 +26,6 @@ fn ctx(tenant: &str, actor: &str) -> Context {
         role: Role::Staff,
         run: None,
     }
-}
-
-fn ok(result: ToolResult) -> ToolResult {
-    assert!(result.ok, "{result:#?}");
-    result
 }
 
 fn product(hub: &Hub, ctx: &Context, command: ProductCommand) -> ToolResult {
@@ -548,6 +532,56 @@ fn an_export_keeps_a_catalogue_id_as_written() {
         copied.metadata["catalogue_items_added"],
         json!(["m3_screw"])
     );
+    assert_eq!(copied.metadata["not_imported"], json!([]), "{toml}");
+    let ours = hub.state(&me.tenant).unwrap().products.sourcing.catalogue;
+    let theirs = hub.state(&them.tenant).unwrap().products.sourcing.catalogue;
+    assert_eq!(theirs, ours, "{toml}");
+}
+
+/// A measure `bore` in mm would be written `bore_mm`, the key of a separate
+/// text attribute: the export writes the measure in its long form instead, and
+/// another tenant reads back the same two attributes.
+#[test]
+fn a_bom_toml_export_never_writes_one_spec_key_twice() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let me = ctx("lightspeed", "mario");
+    ok(product(
+        &hub,
+        &me,
+        ProductCommand::Sourcing(SourcingCommand::AddCatalogueItem {
+            item: CatalogueId::parse("bearing").unwrap(),
+            content: serde_json::from_value(json!({
+                "name": "Bearing", "class": "bearing",
+                "attributes": {
+                    "bore": { "value": 8, "unit": "mm" },
+                    "bore_mm": { "text": "H7 fit" },
+                    "od": { "value": 22, "unit": "mm" }
+                }
+            }))
+            .unwrap(),
+        }),
+    ));
+    create(&hub, &me, "held");
+    let revision = revision_of(&ok(product(
+        &hub,
+        &me,
+        ProductCommand::Revise {
+            product: ProductId::parse("held").unwrap(),
+            parent: None,
+            lines: vec![serde_json::from_value(json!({
+                "designator": "A1", "item": { "catalogue": "bearing" },
+                "quantity": { "value": "1", "unit": "each" }, "route": "buy"
+            }))
+            .unwrap()],
+            change: None,
+        },
+    )));
+    let toml = text_of(export(&hub, &me, &revision, Format::BomToml, None));
+    assert!(toml.parse::<toml::Table>().is_ok(), "{toml}");
+    let them = ctx("other", "sam");
+    create(&hub, &them, "copy");
+    let copied = ok(import(&hub, &them, "copy", Format::BomToml, &toml));
     assert_eq!(copied.metadata["not_imported"], json!([]), "{toml}");
     let ours = hub.state(&me.tenant).unwrap().products.sourcing.catalogue;
     let theirs = hub.state(&them.tenant).unwrap().products.sourcing.catalogue;

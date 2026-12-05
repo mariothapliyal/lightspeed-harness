@@ -117,7 +117,6 @@ pub fn call(
     let args = Args::new(arguments, &tool.schema)?;
     let command = (tool.command)(&args, &identity.actor)?;
     runs_its_command(tool, &command)?;
-    crate::product_tools::reported_spend(hub, &identity.tenant, &command, &args)?;
     let mut result = hub.execute(
         &Context {
             tenant: identity.tenant.clone(),
@@ -393,11 +392,7 @@ fn registry() -> &'static [Tool] {
             schema: schema(fields),
             command,
         };
-        let text = || json!({"type": "string"});
-        let name = || json!({"type": "string", "pattern": "^[a-z0-9_-]{1,64}$"});
-        let digest = || json!({"type": "string", "pattern": "^[0-9a-f]{64}$"});
-        let count = || json!({"type": "integer", "minimum": 1, "maximum": u32::MAX});
-        let rev = || [("revision", digest(), true)];
+        use field::{count, digest, name, rev, text};
         let mut tools = vec![
             tool(
                 "capabilities.get",
@@ -605,6 +600,32 @@ fn registry() -> &'static [Tool] {
         tools.extend(crate::product_tools::tools());
         tools
     })
+}
+
+/// Argument schemas shared by every tool list.
+pub(crate) mod field {
+    use serde_json::{json, Value};
+
+    pub(crate) fn text() -> Value {
+        json!({"type": "string"})
+    }
+
+    pub(crate) fn name() -> Value {
+        json!({"type": "string", "pattern": "^[a-z0-9_-]{1,64}$"})
+    }
+
+    pub(crate) fn digest() -> Value {
+        json!({"type": "string", "pattern": "^[0-9a-f]{64}$"})
+    }
+
+    pub(crate) fn count() -> Value {
+        json!({"type": "integer", "minimum": 1, "maximum": u32::MAX})
+    }
+
+    /// The one `revision` argument most tools take.
+    pub(crate) fn rev() -> [(&'static str, Value, bool); 1] {
+        [("revision", digest(), true)]
+    }
 }
 
 #[cfg(test)]

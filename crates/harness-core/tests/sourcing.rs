@@ -6,38 +6,23 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use harness_core::hub::Clock;
 use harness_core::product::{Item, Line, ProductCommand};
 use harness_core::sourcing::SourcingCommand;
 use harness_core::{
-    ActorId, CatalogueId, Command, Context, Digest, Hub, PartId, ProductId, Role, TenantId,
-    ToolResult,
+    ActorId, CatalogueId, Command, Context, Digest, Hub, PartId, ProductId, TenantId, ToolResult,
 };
 use serde_json::{json, Value};
 
-const START: u64 = 1_796_000_000_000;
-const DAY_MS: u64 = 86_400_000;
-
-struct ControlledClock(Arc<AtomicU64>);
-
-impl Clock for ControlledClock {
-    fn now_ms(&self) -> u64 {
-        self.0.load(Ordering::Relaxed)
-    }
-}
+mod common;
+use common::*;
 
 struct World {
     hub: Hub,
     clock: Arc<AtomicU64>,
     _dir: Option<tempfile::TempDir>,
-}
-
-fn open(root: &Path, clock: &Arc<AtomicU64>) -> Hub {
-    Hub::with_clock(root, Box::new(ControlledClock(Arc::clone(clock))))
 }
 
 fn world() -> World {
@@ -48,30 +33,6 @@ fn world() -> World {
         clock,
         _dir: Some(dir),
     }
-}
-
-fn actor(name: &str) -> Context {
-    Context {
-        tenant: TenantId::parse("lightspeed").unwrap(),
-        actor: ActorId::parse(name).unwrap(),
-        role: Role::Staff,
-        run: None,
-    }
-}
-
-fn ok(result: ToolResult) -> ToolResult {
-    assert!(result.ok, "{result:#?}");
-    result
-}
-
-fn refused(result: &ToolResult, needle: &str) {
-    assert!(!result.ok, "accepted: {result:#?}");
-    assert!(
-        result.summary.contains(needle),
-        "{:?} does not mention {needle:?}",
-        result.summary
-    );
-    assert!(result.recovery_hint.is_some());
 }
 
 fn sourcing(hub: &Hub, who: &str, command: Value) -> ToolResult {
@@ -836,6 +797,24 @@ fn an_offer_with_no_rate_or_a_pack_in_another_unit_is_left_out_with_its_reason()
 }
 
 #[test]
+fn an_offer_in_a_currency_that_cannot_have_a_rate_yet_says_so() {
+    let w = world();
+    let (_, revision) = stand(&w.hub);
+    let mut yen = screw_offer("yen-co", 900, 16, "<html>JPY</html>");
+    yen["spec"]["price"]["currency"] = json!("JPY");
+    offer_id(sourcing(&w.hub, "agent-1", yen));
+    let result = cost(&w.hub, &revision, &[1]);
+    let screws = line(&result.metadata["builds"][0], SCREW);
+    assert_eq!(screws["basis"], "none");
+    let missing = screws["missing"].as_str().unwrap();
+    assert!(
+        missing.contains("no exchange rate can be declared for JPY yet")
+            && missing.contains("100 minor units"),
+        "{missing}"
+    );
+}
+
+#[test]
 fn a_current_offer_beats_a_cheaper_stale_one() {
     let w = world();
     let (_, revision) = stand(&w.hub);
@@ -887,4 +866,61 @@ fn a_cost_too_large_to_hold_is_refused_not_wrapped() {
         ),
         "too large to hold",
     );
+}
+
+/// A policy names at most `MAX_APPROVERS` approvers and `MAX_EXCHANGE_RATES`
+/// rates, when it is declared and when its log entry is read back.
+#[test]
+fn a_policy_with_too_many_approvers_or_rates_is_refused_when_planned_and_on_replay() {
+    use harness_core::event::{EventKind, FsEventLog};
+    use harness_core::product::ProductEvent;
+    use harness_core::sourcing::{SourcingEvent, MAX_APPROVERS, MAX_EXCHANGE_RATES};
+    use harness_core::state::TenantState;
+
+    let code = |n: usize| -> String {
+        let letter = |k: usize| char::from(b'A' + u8::try_from(k % 26).unwrap());
+        [letter(n / 676), letter(n / 26), letter(n)]
+            .iter()
+            .collect()
+    };
+    let approvers: Vec<String> = (0..=MAX_APPROVERS).map(|n| format!("person-{n}")).collect();
+    let rates: serde_json::Map<String, Value> = (0..=MAX_EXCHANGE_RATES)
+        .map(|n| {
+            (
+                code(n),
+                json!({ "nzd_per_unit": "1", "source": "sheet", "as_of": "2026-12-02" }),
+            )
+        })
+        .collect();
+    let mut many_approvers = policy();
+    many_approvers["content"]["approvers"] = json!(approvers);
+    let mut many_rates = policy();
+    many_rates["content"]["fx"] = Value::Object(rates);
+    for (content, needle) in [
+        (many_approvers, "approvers"),
+        (many_rates, "exchange rates"),
+    ] {
+        let w = world();
+        refused(&sourcing(&w.hub, "mario", content.clone()), needle);
+        let dir = tempfile::tempdir().unwrap();
+        let tenant = actor("mario").tenant;
+        let log = FsEventLog::new(dir.path());
+        let events = log
+            .append_all(
+                &tenant,
+                &ActorId::parse("mario").unwrap(),
+                START,
+                None,
+                vec![EventKind::Product {
+                    record: ProductEvent::Sourcing {
+                        record: SourcingEvent::PolicyDeclared {
+                            content: serde_json::from_value(content["content"].clone()).unwrap(),
+                        },
+                    },
+                }],
+            )
+            .unwrap();
+        let error = TenantState::replay(&events).unwrap_err();
+        assert!(error.to_string().contains(needle), "{error}");
+    }
 }

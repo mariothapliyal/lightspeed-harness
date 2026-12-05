@@ -16,11 +16,11 @@ use harness_core::research::{
 use harness_core::sourcing::SourcingCommand;
 use harness_core::study::{Spend, StudyCommand};
 use harness_core::verification::{Truth, VerificationCommand};
-use harness_core::{
-    ActorId, Command, Context, Digest, ExperimentId, Hub, PartId, PracticeId, ProductId, Role,
-    StudyId, TenantId, ToolResult,
-};
+use harness_core::{Command, Digest, ExperimentId, Hub, PartId, PracticeId, StudyId, ToolResult};
 use serde_json::{json, Value};
+
+mod common;
+use common::*;
 
 struct FixedClock;
 
@@ -32,46 +32,6 @@ impl Clock for FixedClock {
 
 fn open(root: &Path) -> Hub {
     Hub::with_clock(root, Box::new(FixedClock))
-}
-
-fn actor(name: &str) -> Context {
-    Context {
-        tenant: TenantId::parse("lightspeed").unwrap(),
-        actor: ActorId::parse(name).unwrap(),
-        role: Role::Staff,
-        run: None,
-    }
-}
-
-fn ok(result: ToolResult) -> ToolResult {
-    assert!(result.ok, "{result:#?}");
-    result
-}
-
-fn refused(result: &ToolResult, needle: &str) {
-    assert!(!result.ok, "accepted: {result:#?}");
-    assert!(
-        result.summary.contains(needle),
-        "{:?} does not mention {needle:?}",
-        result.summary
-    );
-    assert!(result.recovery_hint.is_some());
-}
-
-fn seq(hub: &Hub) -> u64 {
-    hub.state(&actor("mario").tenant).unwrap().seq
-}
-
-fn product(hub: &Hub, who: &str, command: ProductCommand) -> ToolResult {
-    hub.execute(&actor(who), Command::Product(command))
-}
-
-fn verify(hub: &Hub, who: &str, command: VerificationCommand) -> ToolResult {
-    product(hub, who, ProductCommand::Verify(command))
-}
-
-fn digest(result: &ToolResult, key: &str) -> Digest {
-    Digest::parse(result.metadata[key].as_str().unwrap()).unwrap()
 }
 
 fn store(hub: &Hub, bytes: Vec<u8>, media_type: &str) -> Digest {
@@ -113,28 +73,8 @@ fn part_revision(hub: &Hub, part: &str, model: &str) -> Digest {
     )
 }
 
-fn stand() -> ProductId {
-    ProductId::parse("stand").unwrap()
-}
-
 fn line(part: &Digest, count: u32) -> Value {
     json!({ "designator": "A1", "item": { "part_revision": part }, "quantity": { "value": count, "unit": "each" }, "route": "make" })
-}
-
-fn revise(hub: &Hub, parent: Option<Digest>, lines: Value) -> Digest {
-    digest(
-        &ok(product(
-            hub,
-            "mario",
-            ProductCommand::Revise {
-                change: None,
-                product: stand(),
-                parent,
-                lines: serde_json::from_value(lines).unwrap(),
-            },
-        )),
-        "product_revision",
-    )
 }
 
 struct Fixture {
@@ -612,7 +552,7 @@ fn a_study_gate_on_a_structural_check_records_a_simulated_result() {
         ProductCommand::Study(StudyCommand::AddCandidate {
             study,
             revision: fix.first.clone(),
-            spend: Spend::default(),
+            spend: Spend::default().into(),
             note: None,
         }),
     ));

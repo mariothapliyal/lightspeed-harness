@@ -35,19 +35,10 @@ fn result(check: impl Into<String>, outcome: Outcome, finding: impl Into<String>
 
 /// A part id made from any name: lowercase letters, digits and dashes.
 fn part_id(name: &str, taken: &BTreeSet<PartId>) -> Result<PartId> {
-    let mut slug = String::new();
-    for c in name.chars() {
-        if c.is_ascii_alphanumeric() {
-            slug.push(c.to_ascii_lowercase());
-        } else if !slug.is_empty() && !slug.ends_with('-') {
-            slug.push('-');
-        }
+    let mut base = crate::ids::slug(name, 56);
+    if base.is_empty() {
+        base = "part".to_owned();
     }
-    let slug = slug.trim_end_matches('-');
-    let base = match slug.get(..slug.len().min(56)) {
-        Some(base) if !base.is_empty() => base.trim_end_matches('-').to_owned(),
-        _ => "part".to_owned(),
-    };
     let mut candidate = PartId::parse(&base)?;
     let mut number = 2;
     while taken.contains(&candidate) {
@@ -163,11 +154,7 @@ impl Hub {
         shop: Option<(&TenantId, &TenantState)>,
         revision: &Digest,
     ) -> Result<(AssemblyCheckContent, Vec<u8>)> {
-        let content = state
-            .products
-            .revisions
-            .get(revision)
-            .ok_or_else(|| Error::not_found("product revision", revision))?;
+        let content = state.products.revision(revision)?;
         let worker = self.assembly_worker()?;
         let lines = &content.lines;
 

@@ -1033,3 +1033,74 @@ fn a_product_requirement_that_fails_its_check_exits_3() {
     assert_eq!(checked["ok"], true);
     assert_eq!(checked["metadata"]["passed"], false);
 }
+
+#[test]
+fn a_study_with_a_spend_budget_refuses_a_candidate_whose_spend_is_left_out_from_the_command_line() {
+    let lsh = Lsh::new();
+    let write = |name: &str, value: Value| {
+        let path = lsh.root.path().join(name);
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        path.to_str().unwrap().to_owned()
+    };
+    lsh.ok(&["product", "create", "stand", "Stand"]);
+    let list = lsh.root.path().join("a.csv");
+    std::fs::write(&list, "Name,Qty\nM5 screw,4\n").unwrap();
+    let revision = lsh.ok(&["product", "import", "stand", list.to_str().unwrap()])["metadata"]
+        ["product_revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let study = write(
+        "study.json",
+        serde_json::json!({
+            "product": "stand", "question": "How few items will do?", "fixed": [],
+            "measures": [{ "measure": "distinct_items", "better": "lower" }],
+            "budget": { "max_candidates": 3, "wall_minutes": 30,
+                        "max_worker_seconds": 60, "max_model_cents": 100 }
+        }),
+    );
+    lsh.ok(&["study", "open", "items", &study]);
+    for (args, what) in [
+        (vec!["--model-cents", "1"], "worker time"),
+        (vec!["--worker-seconds", "1"], "model spend"),
+    ] {
+        let mut command = vec!["study", "add", "items", &revision];
+        command.extend(args);
+        let (code, refused) = lsh.run(&command);
+        assert_eq!(code, 1, "{refused:#}");
+        let summary = refused["summary"].as_str().unwrap();
+        assert!(
+            summary.contains(what) && summary.contains("budget"),
+            "{refused:#}"
+        );
+    }
+    // Both stated, even as zero: the candidate is taken.
+    lsh.ok(&[
+        "study",
+        "add",
+        "items",
+        &revision,
+        "--worker-seconds",
+        "0",
+        "--model-cents",
+        "0",
+    ]);
+}
+
+/// `--confirm` and `--answer` are one choice: given together they are refused
+/// before anything reaches the hub, never read as the answer alone.
+#[test]
+fn an_assumption_is_not_both_confirmed_and_answered_differently() {
+    let lsh = Lsh::new();
+    let assumption = "a".repeat(64);
+    for args in [
+        ["--confirm", "--answer", "no"],
+        ["--answer", "no", "--confirm"],
+    ] {
+        let mut command = vec!["assume", "answer", assumption.as_str()];
+        command.extend(args);
+        let (code, value) = lsh.run(&command);
+        assert_eq!(code, 2, "{args:?}: {value:#}");
+        assert_eq!(value, Value::Null, "{args:?}");
+    }
+}

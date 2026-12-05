@@ -19,7 +19,7 @@ use crate::error::{Error, Result};
 use crate::ids::{ActorId, BuildId, Digest, ProductId};
 use crate::product::{Decimal, Item, ProductEvent, ProductState};
 use crate::result::ToolResult;
-use crate::sourcing::{dollars_text, Env};
+use crate::sourcing::{dollars_text, BuildCost, Env};
 use crate::state::{TenantState, MAX_FIELD_LEN};
 
 /// How a requirement is verified.
@@ -545,18 +545,9 @@ impl VerificationState {
         tenant: &TenantState,
     ) -> Result<()> {
         let revision_of = |revision: &Digest, product: &ProductId| {
-            let content = products
-                .revisions
-                .get(revision)
-                .ok_or_else(|| Error::not_found("product revision", revision))?;
-            if &content.product == product {
-                Ok(())
-            } else {
-                Err(Error::invalid(
-                    "product revision",
-                    format!("{revision} is not a revision of product {product}"),
-                ))
-            }
+            products
+                .revision_of(revision, product, "product revision")
+                .map(|_| ())
         };
         match record {
             VerificationEvent::RequirementAdded {
@@ -988,28 +979,23 @@ impl ProductState {
         tenant: &TenantState,
         env: &Env<'_>,
     ) -> Result<(Outcome, String, Bound)> {
-        let costed = |build: u32| -> std::result::Result<(Value, Bound), String> {
-            let result = self
+        let costed = |build: u32| -> std::result::Result<(BuildCost, Bound), String> {
+            let rolled = self
                 .sourcing
                 .roll_up(revision, &[build], self, tenant, env)
                 .map_err(|error| error.to_string())?;
-            let digests = |key: &str| -> Vec<Digest> {
-                result.metadata["bound_to"][key]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|value| Digest::parse(value.as_str()?).ok())
-                    .collect()
-            };
             let bound = Bound {
-                sourcing_policy: result.metadata["bound_to"]["sourcing_policy"]
-                    .as_str()
-                    .and_then(|text| Digest::parse(text).ok()),
-                offers: digests("offers"),
-                quotes: digests("quotes"),
+                sourcing_policy: Some(rolled.bound.sourcing_policy),
+                offers: rolled.bound.offers.into_iter().collect(),
+                quotes: rolled.bound.quotes.into_iter().collect(),
                 ..Bound::default()
             };
-            Ok((result.metadata["builds"][0].clone(), bound))
+            let build = rolled
+                .builds
+                .into_iter()
+                .next()
+                .ok_or_else(|| "the roll-up returned no build".to_owned())?;
+            Ok((build, bound))
         };
         let decide = |passed: bool| {
             if passed {
@@ -1029,8 +1015,8 @@ impl ProductState {
                     Bound::default(),
                 ),
                 Ok((build, bound)) => {
-                    let total = build["priced_to_buy"]["ex_gst_cents"].as_u64().unwrap_or(0);
-                    if build["complete"] == true {
+                    let total = build.priced_to_buy.ex_gst_cents;
+                    if build.complete {
                         (
                             decide(total <= *cents_ex_gst),
                             format!("Cost to buy {build_quantity} is {} ex GST; the limit is {} ex GST.", dollars_text(total), dollars_text(*cents_ex_gst)),
@@ -1055,11 +1041,9 @@ impl ProductState {
                     Bound::default(),
                 ),
                 Ok((build, bound)) => {
-                    let not_stated = build["lead_time"]["not_stated"]
-                        .as_array()
-                        .map_or(0, Vec::len);
-                    let stale = build["stale_lines"].as_u64().unwrap_or(0);
-                    match build["lead_time"]["longest_stated_days"].as_u64() {
+                    let not_stated = build.lead_not_stated.len();
+                    let stale = build.stale_lines;
+                    match build.longest_stated_days.map(u64::from) {
                         _ if stale > 0 => (
                             Outcome::Uncertain,
                             format!("{stale} line(s) use a stale offer, so the lead time cannot be compared with {days} day(s); record current offers."),
@@ -1349,10 +1333,7 @@ impl ProductState {
                 ))
             }
             VerificationCommand::RunChecks { revision } => {
-                let content = self
-                    .revisions
-                    .get(&revision)
-                    .ok_or_else(|| Error::not_found("product revision", &revision))?;
+                let content = self.revision(&revision)?;
                 let assumptions: Vec<Digest> = self
                     .assumptions_under(&revision)
                     .into_iter()
@@ -1681,10 +1662,7 @@ impl ProductState {
 
     /// Each confirmed requirement's state for one exact product revision.
     pub(crate) fn matrix(&self, revision: &Digest, env: &Env<'_>) -> Result<ToolResult> {
-        let content = self
-            .revisions
-            .get(revision)
-            .ok_or_else(|| Error::not_found("product revision", revision))?;
+        let content = self.revision(revision)?;
         let state = &self.verification;
         let under = self.assumptions_under(revision);
         let rejected: Vec<&Digest> = under

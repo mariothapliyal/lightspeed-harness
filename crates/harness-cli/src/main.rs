@@ -25,7 +25,7 @@ use harness_core::requirement::{Measure, RequirementContent, RequirementKind, So
 use harness_core::research::stock_model::{record_stock_trial, StockTrialSpec};
 use harness_core::research::{Number, Outcome, ResearchCommand, Subject, TruthKind};
 use harness_core::sourcing::SourcingCommand;
-use harness_core::study::{Spend, StudyCommand};
+use harness_core::study::{Reported, StudyCommand};
 use harness_core::verification::VerificationCommand;
 use harness_core::{
     ActorId, BuildId, CatalogueId, Command, Context, DesignClassId, Digest, Error, ExperimentId,
@@ -587,9 +587,7 @@ fn assembly(action: Assembly) -> Result<Request, Error> {
             change: change.request(),
         },
     };
-    Ok(Request::Command(Box::new(Command::Product(
-        ProductCommand::Assembly(command),
-    ))))
+    product_request(ProductCommand::Assembly(command))
 }
 
 #[derive(Subcommand)]
@@ -602,12 +600,14 @@ enum Study {
         revision: String,
         #[arg(long)]
         note: Option<String>,
-        /// Worker time this candidate took, as you report it.
-        #[arg(long, default_value_t = 0)]
-        worker_seconds: u64,
-        /// Model spend this candidate took, in cents, as you report it.
-        #[arg(long, default_value_t = 0)]
-        model_cents: u64,
+        /// Worker time this candidate took, as you report it. Required when the
+        /// study has a worker-time budget.
+        #[arg(long)]
+        worker_seconds: Option<u64>,
+        /// Model spend this candidate took, in cents, as you report it. Required
+        /// when the study has a model-spend budget.
+        #[arg(long)]
+        model_cents: Option<u64>,
     },
     /// Close the study: the hub ranks the candidates and writes the review packet.
     Conclude {
@@ -639,7 +639,7 @@ fn study(action: Study) -> Result<Request, Error> {
         } => StudyCommand::AddCandidate {
             study: id(&study)?,
             revision: Digest::parse(&revision)?,
-            spend: Spend {
+            spend: Reported {
                 worker_seconds,
                 model_cents,
             },
@@ -716,9 +716,7 @@ fn gate(action: Gate) -> Result<Request, Error> {
             },
         },
     };
-    Ok(Request::Command(Box::new(Command::Product(
-        ProductCommand::Gate(command),
-    ))))
+    product_request(ProductCommand::Gate(command))
 }
 
 #[derive(Subcommand)]
@@ -835,9 +833,7 @@ fn autonomy(action: Autonomy) -> Result<Request, Error> {
         },
         Autonomy::Show => AutonomyCommand::Show,
     };
-    Ok(Request::Command(Box::new(Command::Product(
-        ProductCommand::Autonomy(command),
-    ))))
+    product_request(ProductCommand::Autonomy(command))
 }
 
 #[derive(Subcommand)]
@@ -1017,9 +1013,7 @@ fn design(action: Design) -> Result<Request, Error> {
             submission: Digest::parse(&submission)?,
         },
     };
-    Ok(Request::Command(Box::new(Command::Product(
-        ProductCommand::Design(command),
-    ))))
+    product_request(ProductCommand::Design(command))
 }
 
 #[derive(Subcommand)]
@@ -1204,10 +1198,12 @@ fn research(action: Research) -> Result<Request, Error> {
     Ok(Request::Command(Box::new(Command::Research(command))))
 }
 
+fn product_request(command: ProductCommand) -> Result<Request, Error> {
+    Ok(Request::Command(Box::new(Command::Product(command))))
+}
+
 fn sourcing(command: SourcingCommand) -> Result<Request, Error> {
-    Ok(Request::Command(Box::new(Command::Product(
-        ProductCommand::Sourcing(command),
-    ))))
+    product_request(ProductCommand::Sourcing(command))
 }
 
 fn spec_file<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, Error> {
@@ -1378,15 +1374,11 @@ fn build(action: Build) -> Result<Request, Error> {
             revision: Digest::parse(&revision)?,
         },
     };
-    Ok(Request::Command(Box::new(Command::Product(
-        ProductCommand::Build(command),
-    ))))
+    product_request(ProductCommand::Build(command))
 }
 
 fn verification(command: VerificationCommand) -> Result<Request, Error> {
-    Ok(Request::Command(Box::new(Command::Product(
-        ProductCommand::Verify(command),
-    ))))
+    product_request(ProductCommand::Verify(command))
 }
 
 fn requirement(action: Requirement) -> Result<Request, Error> {
@@ -1664,7 +1656,7 @@ fn product(action: Product) -> Result<Request, Error> {
             ProductCommand::WhereUsed { target }
         }
     };
-    Ok(Request::Command(Box::new(Command::Product(command))))
+    product_request(command)
 }
 
 /// Largest JSON specification file accepted.

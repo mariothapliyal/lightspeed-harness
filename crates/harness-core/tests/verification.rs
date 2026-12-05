@@ -5,75 +5,20 @@
 
 #![allow(clippy::unwrap_used, clippy::panic)]
 
-use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use harness_core::build::BuildCommand;
-use harness_core::hub::Clock;
 use harness_core::product::ProductCommand;
 use harness_core::sourcing::SourcingCommand;
 use harness_core::verification::VerificationCommand;
 use harness_core::{
-    ActorId, BuildId, CatalogueId, Command, Context, Digest, Hub, ProductId, Role, TenantId,
-    ToolResult,
+    ActorId, BuildId, CatalogueId, Command, Context, Digest, Hub, ProductId, TenantId, ToolResult,
 };
 use serde_json::{json, Value};
 
-const START: u64 = 1_796_000_000_000;
-const DAY_MS: u64 = 86_400_000;
-
-struct ControlledClock(Arc<AtomicU64>);
-
-impl Clock for ControlledClock {
-    fn now_ms(&self) -> u64 {
-        self.0.load(Ordering::Relaxed)
-    }
-}
-
-fn open(root: &Path, clock: &Arc<AtomicU64>) -> Hub {
-    Hub::with_clock(root, Box::new(ControlledClock(Arc::clone(clock))))
-}
-
-fn actor(name: &str) -> Context {
-    Context {
-        tenant: TenantId::parse("lightspeed").unwrap(),
-        actor: ActorId::parse(name).unwrap(),
-        role: Role::Staff,
-        run: None,
-    }
-}
-
-fn ok(result: ToolResult) -> ToolResult {
-    assert!(result.ok, "{result:#?}");
-    result
-}
-
-fn refused(result: &ToolResult, needle: &str) {
-    assert!(!result.ok, "accepted: {result:#?}");
-    assert!(
-        result.summary.contains(needle),
-        "{:?} does not mention {needle:?}",
-        result.summary
-    );
-    assert!(result.recovery_hint.is_some());
-}
-
-fn product(hub: &Hub, who: &str, command: ProductCommand) -> ToolResult {
-    hub.execute(&actor(who), Command::Product(command))
-}
-
-fn verify(hub: &Hub, who: &str, command: VerificationCommand) -> ToolResult {
-    product(hub, who, ProductCommand::Verify(command))
-}
-
-fn digest(result: &ToolResult, key: &str) -> Digest {
-    Digest::parse(result.metadata[key].as_str().unwrap()).unwrap()
-}
-
-fn stand() -> ProductId {
-    ProductId::parse("stand").unwrap()
-}
+mod common;
+use common::*;
 
 fn catalogue(hub: &Hub, id: &str, name: &str) {
     ok(product(
@@ -84,22 +29,6 @@ fn catalogue(hub: &Hub, id: &str, name: &str) {
             content: serde_json::from_value(json!({ "name": name, "class": "hardware", "attributes": { "size": { "text": "M5" } } })).unwrap(),
         }),
     ));
-}
-
-fn revise(hub: &Hub, parent: Option<Digest>, lines: Value) -> Digest {
-    digest(
-        &ok(product(
-            hub,
-            "mario",
-            ProductCommand::Revise {
-                change: None,
-                product: stand(),
-                parent,
-                lines: serde_json::from_value(lines).unwrap(),
-            },
-        )),
-        "product_revision",
-    )
 }
 
 fn screw_line() -> Value {

@@ -19,7 +19,7 @@ use crate::product::{
 };
 use crate::result::ToolResult;
 use crate::sourcing::{
-    dollars, two_decimal, AttrValue, CatalogueItem, Env, Gst, SourcingEvent, BASE_CURRENCY,
+    dollars, two_decimal, Amount, AttrValue, CatalogueItem, Env, Gst, SourcingEvent, BASE_CURRENCY,
 };
 use crate::state::{TenantState, MAX_FIELD_LEN};
 
@@ -31,7 +31,8 @@ const SPEC_UNITS: [&str; 16] = [
 /// One row of an imported parts list, as the file states it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportRow {
-    /// Where the row came from, for reports: `parts[3]` or `row 5`.
+    /// Where the row came from, for reports: `parts[3]`, `row 5` (CSV) or
+    /// `line 12` (Markdown, the line of the file).
     pub at: String,
     pub id: Option<String>,
     pub name: String,
@@ -111,17 +112,9 @@ pub fn parse_quantity(text: &str, unit: Option<&str>) -> std::result::Result<Qua
 }
 
 /// Lowercase letters, digits and dashes from any text, for an identifier.
+/// `None` when the text holds no letter or digit.
 pub fn slug(text: &str) -> Option<CatalogueId> {
-    let mut out = String::new();
-    for c in text.chars() {
-        if c.is_ascii_alphanumeric() {
-            out.push(c.to_ascii_lowercase());
-        } else if !out.ends_with('-') && !out.is_empty() {
-            out.push('-');
-        }
-    }
-    let out = out.trim_end_matches('-');
-    CatalogueId::parse(out.get(..out.len().min(64))?.trim_end_matches('-')).ok()
+    CatalogueId::parse(&crate::ids::slug(text, 64)).ok()
 }
 
 fn toml_text(value: &toml::Value) -> Option<String> {
@@ -302,12 +295,12 @@ fn markdown_cells(line: &str) -> Vec<String> {
 }
 
 /// The first Markdown table's header and rows, then the rows of every later
-/// table with the same columns, without their rule lines. A later table
-/// with other columns is reported as not imported.
-fn markdown_rows(text: &str) -> (Vec<Vec<String>>, Vec<String>) {
-    let mut tables: Vec<Vec<Vec<String>>> = Vec::new();
+/// table with the same columns, without their rule lines, each with where it
+/// is in the file. A later table with other columns is reported as not imported.
+fn markdown_rows(text: &str) -> (Vec<(String, Vec<String>)>, Vec<String>) {
+    let mut tables: Vec<Vec<(String, Vec<String>)>> = Vec::new();
     let mut in_table = false;
-    for line in text.lines().map(str::trim) {
+    for (number, line) in text.lines().map(str::trim).enumerate() {
         if !line.starts_with('|') {
             in_table = false;
             continue;
@@ -323,13 +316,13 @@ fn markdown_rows(text: &str) -> (Vec<Vec<String>>, Vec<String>) {
                     .iter()
                     .all(|cell| !cell.is_empty() && cell.chars().all(|c| c == '-' || c == ':'));
             if !rule {
-                table.push(cells);
+                table.push((format!("line {}", number + 1), cells));
             }
         }
     }
-    let columns = |row: Option<&Vec<String>>| -> Vec<String> {
+    let columns = |row: Option<&(String, Vec<String>)>| -> Vec<String> {
         row.into_iter()
-            .flatten()
+            .flat_map(|(_, cells)| cells)
             .map(|cell| cell.to_lowercase())
             .collect()
     };
@@ -350,12 +343,14 @@ fn markdown_rows(text: &str) -> (Vec<Vec<String>>, Vec<String>) {
     (rows, not_imported)
 }
 
-/// Turns a header row and its data rows into import rows, by column name.
-fn table_rows(rows: Vec<Vec<String>>) -> Result<ImportDoc> {
+/// Turns a header row and its data rows, each with where it is in the file,
+/// into import rows, by column name.
+fn table_rows(rows: Vec<(String, Vec<String>)>) -> Result<ImportDoc> {
     let mut rows = rows.into_iter();
     let header: Vec<String> = rows
         .next()
         .ok_or_else(|| bad("holds no table"))?
+        .1
         .iter()
         .map(|cell| cell.trim().to_lowercase())
         .collect();
@@ -380,14 +375,14 @@ fn table_rows(rows: Vec<Vec<String>>) -> Result<ImportDoc> {
         column(&["class", "section"]),
     );
     let mut doc = ImportDoc::default();
-    for (index, cells) in rows.enumerate() {
+    for (at, cells) in rows {
         let cell = |at: Option<usize>| {
             at.and_then(|at| cells.get(at))
                 .map(|cell| cell.trim().to_owned())
                 .filter(|cell| !cell.is_empty())
         };
         doc.rows.push(ImportRow {
-            at: format!("row {}", index + 2),
+            at,
             id: cell(id),
             name: cell(Some(name)).unwrap_or_default(),
             class: cell(class),
@@ -405,7 +400,12 @@ fn table_rows(rows: Vec<Vec<String>>) -> Result<ImportDoc> {
 }
 
 pub fn parse_csv(text: &str) -> Result<ImportDoc> {
-    table_rows(csv_rows(text)?)
+    let rows = csv_rows(text)?
+        .into_iter()
+        .enumerate()
+        .map(|(index, cells)| (format!("row {}", index + 1), cells))
+        .collect();
+    table_rows(rows)
 }
 
 pub fn parse_markdown(text: &str) -> Result<ImportDoc> {
@@ -843,10 +843,7 @@ impl ProductState {
         tenant: &TenantState,
         env: &Env<'_>,
     ) -> Result<ToolResult> {
-        let content = self
-            .revisions
-            .get(revision)
-            .ok_or_else(|| Error::not_found("product revision", revision))?;
+        let content = self.revision(revision)?;
         let body =
             match (cost_at, format) {
                 (Some(_), Format::BomToml) => return Err(Error::invalid(
@@ -907,44 +904,39 @@ impl ProductState {
         tenant: &TenantState,
         env: &Env<'_>,
     ) -> Result<String> {
-        let costed = self
+        let build = self
             .sourcing
-            .roll_up(revision, &[build], self, tenant, env)?;
-        let build = costed
-            .metadata
-            .get("builds")
-            .and_then(|builds| builds.get(0))
+            .roll_up(revision, &[build], self, tenant, env)?
+            .builds
+            .into_iter()
+            .next()
             .ok_or_else(|| Error::invalid("cost", "the roll-up returned no build to export"))?;
-        let money =
-            |amount: &Value, field: &str| amount[field].as_u64().map(dollars).unwrap_or_default();
-        let amounts = |amount: &Value| {
-            ["ex_gst_cents", "gst_cents", "incl_gst_cents"].map(|field| money(amount, field))
+        let amounts = |amount: Option<Amount>| match amount {
+            Some(amount) => {
+                [amount.ex_gst_cents, amount.gst_cents, amount.incl_gst_cents].map(dollars)
+            }
+            None => [String::new(), String::new(), String::new()],
         };
         let mut rows = Vec::new();
-        for line in build["lines"].as_array().into_iter().flatten() {
-            let (kind, reference) = serde_json::from_value::<Item>(line["item"].clone())
-                .map(|item| kind_and_reference(&item))
-                .map_or_else(
-                    |_| (String::new(), String::new()),
-                    |(kind, reference)| (kind.to_owned(), reference),
-                );
+        for line in &build.lines {
+            let (kind, reference) = kind_and_reference(&line.item);
             let mut row = vec![
-                text(&line["name"]),
-                kind,
+                text(&line.described["name"]),
+                kind.to_owned(),
                 reference,
-                text(&line["route"]),
-                text(&line["need"]["value"]),
-                text(&line["need"]["unit"]),
-                text(&line["basis"]),
+                text(&json!(line.route)),
+                crate::product::micro_text(line.need),
+                line.unit.as_str().to_owned(),
+                line.cost.basis.to_owned(),
             ];
-            row.extend(amounts(&line["to_buy"]));
-            row.extend(amounts(&line["consumed"]));
-            row.push(text(&line["source"]["supplier"]));
-            row.push(if line["stale"] == true { "yes" } else { "no" }.to_owned());
-            row.push(text(&line["missing"]));
+            row.extend(amounts(line.cost.to_buy));
+            row.extend(amounts(line.cost.consumed));
+            row.push(text(&line.cost.detail["supplier"]));
+            row.push(if line.cost.stale { "yes" } else { "no" }.to_owned());
+            row.push(line.cost.missing.clone().unwrap_or_default());
             rows.push(row);
         }
-        let complete = build["complete"] == true;
+        let complete = build.complete;
         let mut total = vec![
             format!(
                 "Priced total ({})",
@@ -953,20 +945,18 @@ impl ProductState {
             String::new(),
             String::new(),
             String::new(),
-            text(&build["build_quantity"]),
+            build.build_quantity.to_string(),
             "builds".to_owned(),
             String::new(),
         ];
-        total.extend(amounts(&build["priced_to_buy"]));
-        total.extend(amounts(&build["priced_consumed"]));
+        total.extend(amounts(Some(build.priced_to_buy)));
+        total.extend(amounts(Some(build.priced_consumed)));
         total.extend([String::new(), String::new(), String::new()]);
         if !complete {
             if let Some(last) = total.last_mut() {
                 *last = format!(
                     "{} unpriced, {} estimated, {} stale",
-                    text(&build["unpriced_lines"]),
-                    text(&build["estimated_lines"]),
-                    text(&build["stale_lines"])
+                    build.unpriced_lines, build.estimated_lines, build.stale_lines
                 );
             }
         }
@@ -1058,8 +1048,14 @@ impl ProductState {
                     .map(|(key, value)| match value {
                         // A unit the suffixes cover is written as cad-to-bom
                         // writes it; any other is kept exactly as recorded.
+                        // So is one whose suffixed key is the name of another
+                        // attribute, or the key would be written twice.
                         AttrValue::Measure { value, unit }
-                            if SPEC_UNITS.contains(&unit.as_str()) =>
+                            if SPEC_UNITS.contains(&unit.as_str())
+                                && !record
+                                    .content
+                                    .attributes
+                                    .contains_key(&format!("{key}_{unit}")) =>
                         {
                             format!("{} = {value}", toml_string(&format!("{key}_{unit}")))
                         }
@@ -1255,6 +1251,16 @@ paths = ["STL/*.stl"]
         assert_eq!(doc.not_imported.len(), 1);
         assert!(parse_markdown("no table here").is_err());
         assert!(parse_markdown("| Part |\n|---|\n| x |\n").is_err());
+    }
+
+    #[test]
+    fn a_markdown_row_is_reported_at_its_line_in_the_file() {
+        let doc = parse_markdown(
+            "# Parts\n\n| Qty | Part |\n|---|---|\n| 4 | Screw |\n\n## More\n\n| qty | part |\n|---|---|\n| 1 | Motor |\n",
+        )
+        .unwrap();
+        let at: Vec<&str> = doc.rows.iter().map(|row| row.at.as_str()).collect();
+        assert_eq!(at, ["line 5", "line 11"]);
     }
 
     #[test]

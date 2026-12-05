@@ -462,18 +462,13 @@ impl BuildState {
                     // Naming the designed item again withdraws the substitution.
                     return nonblank("reason", reason);
                 }
-                let known = match item {
-                    Item::PartRevision(revision) => tenant.revisions.contains_key(revision),
-                    Item::External(artifact) => tenant.artifacts.contains_key(artifact),
-                    Item::Catalogue(id) => products.sourcing.catalogue.contains_key(id),
-                    Item::ProductRevision(_) => {
-                        return Err(Error::invalid(
-                            "substitution",
-                            "a sub-assembly is built from its own lines; substitute those",
-                        ))
-                    }
-                };
-                if !known {
+                if let Item::ProductRevision(_) = item {
+                    return Err(Error::invalid(
+                        "substitution",
+                        "a sub-assembly is built from its own lines; substitute those",
+                    ));
+                }
+                if products.require_item(item, tenant).is_err() {
                     return Err(Error::not_found("item", item.reference()));
                 }
                 nonblank("reason", reason)
@@ -811,9 +806,7 @@ impl ProductState {
         let mut open = Vec::new();
         for (index, line) in record.lines.iter().enumerate() {
             let mut entry = self.describe(&line.planned.item, tenant);
-            let name = entry["name"]
-                .as_str()
-                .map_or_else(|| line.planned.item.reference(), str::to_owned);
+            let name = ProductState::label(&entry, &line.planned.item);
             entry["line"] = json!(index);
             entry["route"] = json!(line.planned.route);
             entry["need"] = json!({ "value": line.planned.need, "unit": line.planned.unit });
@@ -889,10 +882,7 @@ impl ProductState {
         {
             return self.draft_from_plan(revision, plan);
         }
-        let content = self
-            .revisions
-            .get(revision)
-            .ok_or_else(|| Error::not_found("product revision", revision))?;
+        let content = self.revision(revision)?;
         let lines = planned_lines(self, revision, 1)?;
         if lines.len() > crate::lots::MAX_ASSEMBLY_STEPS {
             return Err(Error::invalid(
@@ -907,9 +897,7 @@ impl ProductState {
         let mut steps = Vec::new();
         for (index, line) in lines.iter().enumerate() {
             let described: Value = self.describe(&line.item, tenant);
-            let name = described["name"]
-                .as_str()
-                .map_or_else(|| line.item.reference(), str::to_owned);
+            let name = ProductState::label(&described, &line.item);
             let verb = if line.route == Route::Make {
                 "Make"
             } else {

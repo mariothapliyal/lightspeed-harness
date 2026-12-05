@@ -714,26 +714,10 @@ impl ProductState {
                 placement.validate()?;
             }
         }
+        self.require_item(&line.item, tenant)?;
         match &line.item {
-            Item::PartRevision(revision) => {
-                if !tenant.revisions.contains_key(revision) {
-                    return Err(Error::not_found("part revision", revision));
-                }
-            }
-            Item::External(artifact) => {
-                if !tenant.artifacts.contains_key(artifact) {
-                    return Err(Error::not_found("artifact", artifact));
-                }
-            }
-            Item::Catalogue(id) => {
-                if !self.sourcing.catalogue.contains_key(id) {
-                    return Err(Error::not_found("catalogue item", id));
-                }
-            }
+            Item::PartRevision(_) | Item::External(_) | Item::Catalogue(_) => {}
             Item::ProductRevision(child) => {
-                if !self.revisions.contains_key(child) {
-                    return Err(Error::not_found("product revision", child));
-                }
                 if line.quantity.unit != Unit::Each {
                     return Err(Error::invalid(
                         "quantity",
@@ -749,6 +733,25 @@ impl ProductState {
             }
         }
         Ok(())
+    }
+
+    /// Refuses an item that is not recorded in the tenant, naming its kind.
+    pub(crate) fn require_item(&self, item: &Item, tenant: &TenantState) -> Result<()> {
+        let known = match item {
+            Item::PartRevision(revision) => tenant.revisions.contains_key(revision),
+            Item::ProductRevision(revision) => self.revisions.contains_key(revision),
+            Item::External(artifact) => tenant.artifacts.contains_key(artifact),
+            Item::Catalogue(id) => self.sourcing.catalogue.contains_key(id),
+        };
+        if known {
+            return Ok(());
+        }
+        Err(match item {
+            Item::PartRevision(revision) => Error::not_found("part revision", revision),
+            Item::ProductRevision(revision) => Error::not_found("product revision", revision),
+            Item::External(artifact) => Error::not_found("artifact", artifact),
+            Item::Catalogue(id) => Error::not_found("catalogue item", id),
+        })
     }
 
     /// Whether `revision`, or anything nested inside it, is a revision of `product`.
@@ -804,10 +807,29 @@ impl ProductState {
         }
     }
 
-    fn revision(&self, revision: &Digest) -> Result<&ProductRevisionContent> {
+    pub(crate) fn revision(&self, revision: &Digest) -> Result<&ProductRevisionContent> {
         self.revisions
             .get(revision)
             .ok_or_else(|| Error::not_found("product revision", revision))
+    }
+
+    /// The revision, when it is a revision of `product`; refused as `what`
+    /// when it is of another product.
+    pub(crate) fn revision_of(
+        &self,
+        revision: &Digest,
+        product: &ProductId,
+        what: &'static str,
+    ) -> Result<&ProductRevisionContent> {
+        let content = self.revision(revision)?;
+        if &content.product == product {
+            Ok(content)
+        } else {
+            Err(Error::invalid(
+                what,
+                format!("{revision} is not a revision of product {product}"),
+            ))
+        }
     }
 
     fn latest(&self, product: &ProductId) -> Option<&Digest> {
@@ -947,6 +969,13 @@ impl ProductState {
         found
     }
 
+    /// The name in an item's description, or else its reference.
+    pub(crate) fn label(described: &Value, item: &Item) -> String {
+        described["name"]
+            .as_str()
+            .map_or_else(|| item.reference(), str::to_owned)
+    }
+
     pub(crate) fn describe(&self, item: &Item, tenant: &TenantState) -> Value {
         let mut value = json!({ "item": item });
         match item {
@@ -1011,111 +1040,95 @@ impl ProductState {
                 Vec::new(),
                 self.plan_export(&revision, format, cost_at, tenant, env)?,
             )),
-            other => {
-                let change = match &other {
-                    ProductCommand::Revise { change, .. }
-                    | ProductCommand::Update { change, .. } => Some(change.clone()),
-                    _ => None,
-                };
-                let (record, mut result) = self.plan_one(other, tenant, env)?;
-                let events: Vec<ProductEvent> = record.into_iter().collect();
-                match change {
-                    Some(change) => {
-                        let events = self.with_change(events, change, &mut result, tenant, env)?;
-                        Ok((events, result))
-                    }
-                    None => Ok((events, result)),
-                }
+            // Planned by the hub, which runs the worker or writes the packet.
+            ProductCommand::Design(_) | ProductCommand::Assembly(_) | ProductCommand::Study(_) => {
+                Err(Error::invalid(
+                    "product command",
+                    "design, assembly and study commands are planned by the hub",
+                ))
             }
-        }
-    }
-
-    fn plan_one(
-        &self,
-        command: ProductCommand,
-        tenant: &TenantState,
-        env: &Env<'_>,
-    ) -> Result<(Option<ProductEvent>, ToolResult)> {
-        let separately = |kind: &str| {
-            Err(Error::invalid(
-                "product command",
-                format!("{kind} commands are planned separately"),
-            ))
-        };
-        match command {
-            ProductCommand::Import { .. } => separately("import"),
-            ProductCommand::Export { .. } => separately("export"),
-            ProductCommand::Design(_) => separately("design"),
-            ProductCommand::Assembly(_) => separately("assembly"),
-            ProductCommand::Study(_) => separately("study"),
-            ProductCommand::Gate(_) => separately("gate"),
-            ProductCommand::Autonomy(_) => separately("autonomy"),
-            ProductCommand::Impact { .. } => separately("impact"),
-            ProductCommand::Verify(_) => separately("verification"),
-            ProductCommand::Build(command) => self.plan_build(command, tenant, env),
+            ProductCommand::Build(command) => {
+                let (record, result) = self.plan_build(command, tenant, env)?;
+                Ok((record.into_iter().collect(), result))
+            }
             ProductCommand::Sourcing(command) => {
                 let (record, result) = self.sourcing.plan(command, self, tenant, env)?;
-                Ok((
-                    record.map(|record| ProductEvent::Sourcing { record }),
-                    result,
-                ))
+                let events = record
+                    .map(|record| ProductEvent::Sourcing { record })
+                    .into_iter()
+                    .collect();
+                Ok((events, result))
             }
             ProductCommand::Create { product, name } => {
                 let result = ToolResult::success(format!("Created product {product}."))
                     .meta("product", product.as_str())
                     .next("Record its lines with product.revise.");
-                Ok((Some(ProductEvent::Created { product, name }), result))
+                Ok((vec![ProductEvent::Created { product, name }], result))
             }
             ProductCommand::Revise {
                 product,
                 parent,
                 mut lines,
-                ..
+                change,
             } => {
                 lines.sort_by(|a, b| a.designator.cmp(&b.designator));
-                self.plan_revision(ProductRevisionContent {
+                let (record, mut result) = self.plan_revision(ProductRevisionContent {
                     product,
                     parent,
                     lines,
-                })
+                })?;
+                let events = record.into_iter().collect();
+                let events = self.with_change(events, change, &mut result, tenant, env)?;
+                Ok((events, result))
             }
-            ProductCommand::Update { product, .. } => {
-                let latest = self.latest(&product).ok_or_else(|| {
-                    Error::invalid(
-                        "product",
-                        format!(
-                            "{product} has no revision to update; record one with product.revise"
-                        ),
-                    )
-                })?;
-                let mut lines = self.revision(latest)?.lines.clone();
-                let mut moved = Vec::new();
-                for line in &mut lines {
-                    if let Some(newer) = self.newer(&line.item, tenant) {
-                        line.item = newer;
-                        moved.push(line.designator.to_string());
-                    }
-                }
-                if moved.is_empty() {
-                    return Err(Error::invalid(
-                        "product",
-                        format!(
-                            "every line of {product} already names the latest revision of its item"
-                        ),
-                    ));
-                }
-                let (record, result) = self.plan_revision(ProductRevisionContent {
-                    product,
-                    parent: Some(latest.clone()),
-                    lines,
-                })?;
-                Ok((record, result.meta("updated_lines", json!(moved))))
+            ProductCommand::Update { product, change } => {
+                let (record, mut result) = self.plan_update(product, tenant)?;
+                let events = record.into_iter().collect();
+                let events = self.with_change(events, change, &mut result, tenant, env)?;
+                Ok((events, result))
             }
             ProductCommand::Bom { revision, flatten } => {
-                Ok((None, self.bom(&revision, flatten, tenant)?))
+                Ok((Vec::new(), self.bom(&revision, flatten, tenant)?))
             }
-            ProductCommand::WhereUsed { target } => Ok((None, self.where_used(&target, tenant)?)),
+            ProductCommand::WhereUsed { target } => {
+                Ok((Vec::new(), self.where_used(&target, tenant)?))
+            }
         }
+    }
+
+    /// A new revision of `product` whose part and sub-assembly lines name the
+    /// latest revision of their item.
+    fn plan_update(
+        &self,
+        product: ProductId,
+        tenant: &TenantState,
+    ) -> Result<(Option<ProductEvent>, ToolResult)> {
+        let latest = self.latest(&product).ok_or_else(|| {
+            Error::invalid(
+                "product",
+                format!("{product} has no revision to update; record one with product.revise"),
+            )
+        })?;
+        let mut lines = self.revision(latest)?.lines.clone();
+        let mut moved = Vec::new();
+        for line in &mut lines {
+            if let Some(newer) = self.newer(&line.item, tenant) {
+                line.item = newer;
+                moved.push(line.designator.to_string());
+            }
+        }
+        if moved.is_empty() {
+            return Err(Error::invalid(
+                "product",
+                format!("every line of {product} already names the latest revision of its item"),
+            ));
+        }
+        let (record, result) = self.plan_revision(ProductRevisionContent {
+            product,
+            parent: Some(latest.clone()),
+            lines,
+        })?;
+        Ok((record, result.meta("updated_lines", json!(moved))))
     }
 
     fn plan_revision(
@@ -1214,13 +1227,7 @@ impl ProductState {
     fn where_used(&self, target: &Target, tenant: &TenantState) -> Result<ToolResult> {
         let items: Vec<Item> = match target {
             Target::Item(item) => {
-                let known = match item {
-                    Item::PartRevision(revision) => tenant.revisions.contains_key(revision),
-                    Item::ProductRevision(revision) => self.revisions.contains_key(revision),
-                    Item::External(artifact) => tenant.artifacts.contains_key(artifact),
-                    Item::Catalogue(id) => self.sourcing.catalogue.contains_key(id),
-                };
-                if !known {
+                if self.require_item(item, tenant).is_err() {
                     return Err(Error::not_found("item", item.reference()));
                 }
                 vec![item.clone()]

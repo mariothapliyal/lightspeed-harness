@@ -5,9 +5,7 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use std::collections::BTreeMap;
-use std::path::Path;
 
-use harness_core::hub::Clock;
 use harness_core::product::{
     Decimal, Designator, Item, Line, ProductCommand, Quantity, Route, Target, Unit,
 };
@@ -16,17 +14,8 @@ use harness_core::{
 };
 use serde_json::{json, Value};
 
-struct FixedClock;
-
-impl Clock for FixedClock {
-    fn now_ms(&self) -> u64 {
-        1_796_000_000_000
-    }
-}
-
-fn hub(root: &Path) -> Hub {
-    Hub::with_clock(root, Box::new(FixedClock))
-}
+mod common;
+use common::*;
 
 fn context(tenant: &str) -> Context {
     Context {

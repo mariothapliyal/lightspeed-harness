@@ -11,13 +11,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::json;
 
 use crate::error::{Error, Result};
 use crate::ids::{ActorId, Digest, ProductId, StudyId};
 use crate::product::{ProductEvent, ProductState};
 use crate::result::ToolResult;
-use crate::sourcing::Env;
+use crate::sourcing::{BuildCost, Env};
 use crate::state::{TenantState, MAX_FIELD_LEN};
 use crate::verification::{Method, Outcome, ResultContent, Signed, VerificationEvent};
 
@@ -89,6 +89,55 @@ pub struct Spend {
     pub worker_seconds: u64,
     #[serde(default)]
     pub model_cents: u64,
+}
+
+/// What a caller reports a candidate cost, as a command carries it: `None` is
+/// a figure the caller left out. The hub turns it into the stored [`Spend`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Reported {
+    pub worker_seconds: Option<u64>,
+    pub model_cents: Option<u64>,
+}
+
+impl From<Spend> for Reported {
+    fn from(spend: Spend) -> Self {
+        Self {
+            worker_seconds: Some(spend.worker_seconds),
+            model_cents: Some(spend.model_cents),
+        }
+    }
+}
+
+impl Reported {
+    /// A study that states a worker-time or model-spend budget needs that
+    /// figure: a left-out figure would count as zero and the budget would never
+    /// be reached. A figure the study has no budget for may be left out (zero).
+    fn spend(self, study: &StudyId, budget: &Budget) -> Result<Spend> {
+        let figure = |given: Option<u64>, limit: Option<u64>, what: &str, flag: &str| {
+            match (given, limit) {
+                (Some(value), _) => Ok(value),
+                (None, None) => Ok(0),
+                (None, Some(_)) => Err(Error::invalid(
+                    "study budget",
+                    format!("study {study} has a {what} budget, so report the {what} this candidate used (--{}, or {flag} through the gateway)", flag.replace('_', "-")),
+                )),
+            }
+        };
+        Ok(Spend {
+            worker_seconds: figure(
+                self.worker_seconds,
+                budget.max_worker_seconds,
+                "worker time",
+                "worker_seconds",
+            )?,
+            model_cents: figure(
+                self.model_cents,
+                budget.max_model_cents,
+                "model spend",
+                "model_cents",
+            )?,
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -209,7 +258,7 @@ pub enum StudyCommand {
     AddCandidate {
         study: StudyId,
         revision: Digest,
-        spend: Spend,
+        spend: Reported,
         note: Option<String>,
     },
     /// Closes the study: the hub ranks the candidates and writes the review packet.
@@ -418,19 +467,7 @@ impl StudyState {
                 ..
             } => {
                 let found = self.open(study)?;
-                let content = products
-                    .revisions
-                    .get(revision)
-                    .ok_or_else(|| Error::not_found("product revision", revision))?;
-                if content.product != found.content.product {
-                    return Err(Error::invalid(
-                        "candidate",
-                        format!(
-                            "{revision} is not a revision of product {}",
-                            found.content.product
-                        ),
-                    ));
-                }
+                products.revision_of(revision, &found.content.product, "candidate")?;
                 if found
                     .candidates
                     .iter()
@@ -695,32 +732,31 @@ impl ProductState {
         tenant: &TenantState,
         env: &Env<'_>,
     ) -> Result<std::result::Result<u64, String>> {
-        let costed = |build: u32| -> std::result::Result<Value, String> {
+        let costed = |build: u32| -> std::result::Result<BuildCost, String> {
             self.sourcing
                 .roll_up(revision, &[build], self, tenant, env)
-                .map(|result| result.metadata["builds"][0].clone())
-                .map_err(|error| error.to_string())
+                .map_err(|error| error.to_string())?
+                .builds
+                .into_iter()
+                .next()
+                .ok_or_else(|| "the roll-up returned no build".to_owned())
         };
         Ok(match kind {
             MeasureKind::CostAt { build_quantity } => costed(*build_quantity).and_then(|build| {
-                match (
-                    build["complete"] == true,
-                    build["priced_to_buy"]["ex_gst_cents"].as_u64(),
-                ) {
-                    (true, Some(cents)) => Ok(cents),
-                    _ => Err(
+                if build.complete {
+                    Ok(build.priced_to_buy.ex_gst_cents)
+                } else {
+                    Err(
                         "the cost is incomplete: a line has no price, an estimate or a stale offer"
                             .to_owned(),
-                    ),
+                    )
                 }
             }),
             MeasureKind::LeadTimeAt { build_quantity } => {
                 costed(*build_quantity).and_then(|build| {
-                    let unstated = build["lead_time"]["not_stated"]
-                        .as_array()
-                        .map_or(0, Vec::len);
-                    match build["lead_time"]["longest_stated_days"].as_u64() {
-                        Some(days) if unstated == 0 => Ok(days),
+                    let unstated = build.lead_not_stated.len();
+                    match build.longest_stated_days {
+                        Some(days) if unstated == 0 => Ok(u64::from(days)),
                         _ => Err(format!("{unstated} line(s) state no lead time")),
                     }
                 })
@@ -865,6 +901,7 @@ impl ProductState {
                 note,
             } => {
                 let found = self.studies.open(&study)?;
+                let spend = spend.spend(&study, &found.content.budget)?;
                 StudyState::within_budget(&study, found, &spend)?;
                 StudyState::within_time(&study, found, env.now_ms)?;
                 if let Some(withdrawn) = found.content.fixed.iter().find(|requirement| {

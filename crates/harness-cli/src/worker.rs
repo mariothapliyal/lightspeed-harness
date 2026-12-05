@@ -7,9 +7,9 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use harness_core::artifact::MAX_ARTIFACT_BYTES;
@@ -329,11 +329,7 @@ impl ProcessWorker {
         let version = if config.pin.is_empty() {
             config.version
         } else {
-            format!(
-                "{}+{}",
-                config.version,
-                pinned.as_str().get(..12).unwrap_or_default()
-            )
+            format!("{}+{}", config.version, pinned.short())
         };
         Ok(Self {
             what,
@@ -411,6 +407,15 @@ impl ProcessWorker {
         builder.create(&area)?;
         // The sandbox profile names the real path, not a link to it.
         let work = fs::canonicalize(&area)?;
+        let mut sentinel = match Sentinel::start(&work) {
+            Ok(sentinel) => sentinel,
+            Err(error) => {
+                let _ = fs::remove_dir_all(&work);
+                return Err(self.bad(format!(
+                    "the process that cleans up after it could not be started: {error}"
+                )));
+            }
+        };
         let result = (|| {
             for folder in ["out", "tmp"] {
                 fs::create_dir_all(work.join(folder))?;
@@ -420,6 +425,7 @@ impl ProcessWorker {
                 .command_in(&work)?
                 .spawn()
                 .map_err(|error| self.bad(format!("its command could not be started: {error}")))?;
+            sentinel.watch(&child);
             let deadline = Instant::now() + self.timeout;
             let status = loop {
                 if let Some(status) = child.try_wait()? {
@@ -454,6 +460,7 @@ impl ProcessWorker {
             collect(&work)
         })();
         let _ = fs::remove_dir_all(&work);
+        sentinel.finish();
         result
     }
 
@@ -515,6 +522,87 @@ fn last_bytes(path: &Path, count: u64) -> Vec<u8> {
         }
     }
     bytes
+}
+
+/// Cleans up after a worker if `lsh` stops while it runs. The worker leads a
+/// process group of its own, so a Ctrl-C or a TERM signal sent to `lsh` does
+/// not reach it. The sentinel is a small shell in a group of its own, also out
+/// of reach of Ctrl-C, that reads from a pipe `lsh` holds. When `lsh` ends for
+/// any reason (a signal, even KILL, or a crash), the pipe closes; unless `lsh`
+/// first said the run is done, the sentinel kills the worker's group and
+/// removes the work area. No signal handler is installed.
+struct Sentinel {
+    child: Option<Child>,
+    pipe: Option<ChildStdin>,
+    watching: bool,
+}
+
+/// `$1` is the work area. The first line read is the worker's process group
+/// (empty when no worker was started), the second is `done` after a normal end.
+const SENTINEL: &str = "trap '' INT HUP TERM
+group=''; done=''
+read -r group
+read -r done
+if [ \"$done\" != done ]; then
+  case \"$group\" in
+    ''|*[!0-9]*) ;;
+    *) /bin/kill -KILL -- \"-$group\" 2>/dev/null ;;
+  esac
+  rm -rf -- \"$1\"
+fi
+";
+
+impl Sentinel {
+    #[cfg(unix)]
+    fn start(work: &Path) -> std::io::Result<Self> {
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", SENTINEL, "lsh-worker-sentinel"])
+            .arg(work)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        let mut child = command.spawn()?;
+        let pipe = child.stdin.take();
+        Ok(Self {
+            child: Some(child),
+            pipe,
+            watching: false,
+        })
+    }
+
+    #[cfg(not(unix))]
+    fn start(_work: &Path) -> std::io::Result<Self> {
+        Ok(Self {
+            child: None,
+            pipe: None,
+            watching: false,
+        })
+    }
+
+    /// Names the worker's process group (its leader's id).
+    fn watch(&mut self, worker: &Child) {
+        if let Some(pipe) = self.pipe.as_mut() {
+            let _ = writeln!(pipe, "{}", worker.id());
+            let _ = pipe.flush();
+        }
+        self.watching = true;
+    }
+
+    /// The run ended normally: the worker's group is stopped and the work area
+    /// removed already, so the sentinel leaves without doing anything.
+    fn finish(&mut self) {
+        if let Some(mut pipe) = self.pipe.take() {
+            let said = if self.watching { "done\n" } else { "\ndone\n" };
+            let _ = pipe.write_all(said.as_bytes());
+        }
+        if let Some(mut child) = self.child.take() {
+            let _ = child.wait();
+        }
+    }
 }
 
 /// Stops the worker and every process it started: the worker leads its own
