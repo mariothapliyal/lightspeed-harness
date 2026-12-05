@@ -450,9 +450,9 @@ extension HarnessClient {
         return try command(["offer", "list"], options)
     }
 
-    /// Records an offer. The hub tells the capture's media type from its file name.
-    func recordOffer(spec: URL, capture: URL) throws -> Reply {
-        try command(["offer", "record"], [.value("capture", capture.path)], positionals: [spec.path])
+    /// Records an offer, with the capture's media type as the app worked it out.
+    func recordOffer(spec: URL, capture: URL, mediaType: String) throws -> Reply {
+        try command(["offer", "record"], [.value("capture", capture.path), .value("media-type", mediaType)], positionals: [spec.path])
     }
 
     func approveOffer(_ offer: String) throws -> Reply {

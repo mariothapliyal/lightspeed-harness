@@ -133,8 +133,14 @@ struct HarnessSmokeTest {
                      "A lead time is a whole number of days the hub can hold")
         var draft = OfferDraft(item: ItemRef(kind: "catalogue", reference: "m5"), supplier: "fastener-co",
                                url: "HTTPS://example.com", price: "11.50", currency: "nzd ", packSize: "50",
-                               leadDays: "2 weeks", capture: URL(fileURLWithPath: "/tmp/listing.webarchive"))
-        precondition(draft.problems.count == 3 && !draft.isReady, "Link, lead time and capture type are refused before sending")
+                               leadDays: "2 weeks", capture: URL(fileURLWithPath: "/tmp/listing.zzqx9"))
+        precondition(draft.problems.count == 3 && !draft.isReady, "Link, lead time and a capture with no usable type are refused before sending")
+        for (name, type) in [("a.HTML", "text/html"), ("a.jpeg", "image/jpeg"), ("a.pdf", "application/pdf"),
+                             ("a.webarchive", "application/x-webarchive"), ("a.webp", "image/webp"), ("a.gif", "image/gif")] {
+            precondition(OfferDraft.mediaType(for: URL(fileURLWithPath: "/tmp/\(name)")) == type,
+                         "\(name) is recorded as \(type): \(String(describing: OfferDraft.mediaType(for: URL(fileURLWithPath: "/tmp/\(name)"))))")
+        }
+        precondition(OfferDraft.mediaType(for: URL(fileURLWithPath: "/tmp/listing")) == nil, "A file with no extension has no usable type")
         draft.url = " https://example.com/m5 "
         draft.leadDays = "3"
         draft.capture = URL(fileURLWithPath: "/tmp/listing.HTML")
@@ -647,7 +653,7 @@ struct HarnessSmokeTest {
             precondition(draft.isReady, "The draft should be ready: \(draft.problems)")
             let specFile = root.appendingPathComponent("offer-\(UUID().uuidString).json")
             try JSONEncoder().encode(draft.spec).write(to: specFile)
-            guard let id = try client.recordOffer(spec: specFile, capture: capture).metadata["offer"]?.string else {
+            guard let id = try client.recordOffer(spec: specFile, capture: capture, mediaType: OfferDraft.mediaType(for: capture) ?? "").metadata["offer"]?.string else {
                 preconditionFailure("An offer should be recorded with its identifier")
             }
             return id
@@ -655,6 +661,15 @@ struct HarnessSmokeTest {
         let screw = ItemRef(kind: "catalogue", reference: "m5-screw")
         let first = try record(OfferDraft(item: screw, supplier: "fastener-co", url: "https://example.com/m5", price: "11.50",
                                           packSize: "50", leadDays: "3", capture: capture), as: workspace)
+        // A Safari page save is recorded under the system's type for it, which the CLI cannot tell from the name.
+        let archive = root.appendingPathComponent("listing.webarchive")
+        try Data("<html>M5 screw, pack of 50, $11.50</html>".utf8).write(to: archive)
+        let archiveSpec = root.appendingPathComponent("offer-archive.json")
+        try JSONEncoder().encode(OfferDraft(item: screw, supplier: "page-co", url: "https://example.com/p", price: "12.00",
+                                            packSize: "50", capture: archive).spec).write(to: archiveSpec)
+        let archived = try workspace.recordOffer(spec: archiveSpec, capture: archive,
+                                                 mediaType: OfferDraft.mediaType(for: archive) ?? "")
+        precondition(archived.metadata["offer"]?.string != nil, "An offer with a .webarchive capture is recorded")
         _ = try workspace.rejectOffer(first, reason: "- wrong pitch")
         let agent = workspace.with(tenant: workspace.tenant, actor: "agent-1")
         let second = try record(OfferDraft(item: screw, supplier: "bolt-co", url: "https://example.com/b", price: "0.40",

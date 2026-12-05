@@ -4,7 +4,7 @@ import UniformTypeIdentifiers
 
 extension WorkspaceStore {
     /// The failure the last command showed, for a sheet that stays open after it.
-    var failureBanner: Banner? { banner?.kind == .failure ? banner : nil }
+    var failureBanner: Banner? { banner?.kind == .failure || banner?.isBusyNotice == true ? banner : nil }
 }
 
 /// The refusal that kept a sheet open, shown inside the sheet.
@@ -532,8 +532,7 @@ private struct OfferSheet: View {
 
     private func choose() {
         let panel = NSOpenPanel()
-        panel.message = "Choose the saved copy of the listing: a page saved as HTML or PDF, a text file or a screenshot."
-        panel.allowedContentTypes = OfferDraft.captureExtensions.compactMap { UTType(filenameExtension: $0) }
+        panel.message = "Choose the saved copy of the listing: a page saved from the browser, a PDF, a text file or a screenshot."
         if panel.runModal() == .OK { draft.capture = panel.url }
     }
 }

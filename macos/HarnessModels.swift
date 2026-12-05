@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import UniformTypeIdentifiers
 
 // MARK: - JSON
 
@@ -1752,8 +1753,23 @@ struct OfferDraft: Sendable {
     var leadDays = ""
     var capture: URL?
 
-    /// The capture types the hub tells from a file name.
-    static let captureExtensions = ["html", "htm", "pdf", "txt", "png", "jpg", "jpeg"]
+    /// The types the CLI tells from a file name. Any other file is sent with the type the system gives it.
+    private static let knownCaptureTypes = [
+        "html": "text/html", "htm": "text/html", "pdf": "application/pdf", "txt": "text/plain",
+        "png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg"
+    ]
+
+    /// The media type to record a saved copy under: the CLI's own for its seven extensions, else the
+    /// system's MIME type for the file's extension. Nil when there is no usable type.
+    static func mediaType(for capture: URL) -> String? {
+        let ending = capture.pathExtension.lowercased()
+        if let known = knownCaptureTypes[ending] { return known }
+        guard !ending.isEmpty, let mime = UTType(filenameExtension: ending)?.preferredMIMEType, !mime.isEmpty else { return nil }
+        return mime
+    }
+
+    /// The media type of the chosen file, if it has a usable one.
+    var captureMediaType: String? { capture.flatMap(Self.mediaType(for:)) }
 
     /// A price of one pack as whole cents: up to 12 digits and 2 decimals, above zero.
     static func minorUnits(_ text: String) -> Int? {
@@ -1794,13 +1810,13 @@ struct OfferDraft: Sendable {
         }
         if filled(price) && currencyCode == nil { found.append("The currency must be a three-letter code, such as NZD.") }
         if filled(leadDays) && Self.leadDays(leadDays) == nil { found.append("The lead time must be a whole number of days, such as 14.") }
-        if let capture, !Self.captureExtensions.contains(capture.pathExtension.lowercased()) {
-            found.append("The saved copy must be a .html, .htm, .pdf, .txt, .png, .jpg or .jpeg file.")
+        if let capture, captureMediaType == nil {
+            found.append("The system does not know the type of \(capture.lastPathComponent). Save the listing as a page (.html, .webarchive), .pdf, .txt or an image, or give the file an extension that says what it is.")
         }
         return found
     }
 
-    var isReady: Bool { problems.isEmpty && filled(supplier) && link != nil && capture != nil }
+    var isReady: Bool { problems.isEmpty && filled(supplier) && link != nil && captureMediaType != nil }
 
     /// The offer file the hub reads.
     var spec: JSON {

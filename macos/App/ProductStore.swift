@@ -128,9 +128,10 @@ extension WorkspaceStore {
     }
 
     func recordOffer(_ draft: OfferDraft) async -> Bool {
-        guard draft.isReady, let capture = draft.capture, let file = writeDeclaration(draft.spec, name: "offer") else { return false }
+        guard draft.isReady, let capture = draft.capture, let mediaType = draft.captureMediaType,
+              let file = writeDeclaration(draft.spec, name: "offer") else { return false }
         let reply: Reply? = await perform("sourcing", "Recording the offer…") { client in
-            try client.recordOffer(spec: file, capture: capture)
+            try client.recordOffer(spec: file, capture: capture, mediaType: mediaType)
         }
         try? FileManager.default.removeItem(at: file)
         if let reply { banner = Banner(kind: .success, title: reply.summary) }
