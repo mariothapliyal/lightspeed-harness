@@ -250,7 +250,8 @@ struct RequirementRecord: Identifiable, Sendable, Equatable {
         self.id = id
         let content = json["content"] ?? .null
         part = content["part"]?.string ?? ""
-        feature = content["feature"]?.string
+        // A feature named at confirmation is kept on the record itself; the one stated with it is in the content.
+        feature = json["feature"]?.string ?? content["feature"]?.string
         detail = content["requirement"] ?? .null
         kind = detail["kind"]?.string ?? "requirement"
         confirmedBy = json["confirmed_by"]?.string
@@ -584,7 +585,7 @@ struct DesignOption: Identifiable, Sendable, Equatable {
 
 /// One measured characteristic, numbered to match the balloons on the drawing.
 struct Characteristic: Identifiable, Sendable {
-    /// `notChecked`: confirmed, but the latest requirements check gave no verdict on it as confirmed.
+    /// `notChecked`: confirmed, but the latest requirements check gave no verdict on it.
     enum Status: Sendable { case met, notMet, notChecked, unconfirmed, reference }
 
     let id: String
@@ -655,7 +656,11 @@ struct Characteristic: Identifiable, Sendable {
                                    featureID: feature.id, stated: nil, measured: measured, status: .reference)]
         }
         return requirements.map { requirement in
-            let detail = "“\(requirement.sourceText)” · \(requirement.isConfirmed ? "confirmed by \(requirement.confirmedBy ?? "")" : "not confirmed")"
+            let outcome = outcomes.first(where: { $0["requirement"]?.string == requirement.id })
+            var detail = "“\(requirement.sourceText)” · \(requirement.isConfirmed ? "confirmed by \(requirement.confirmedBy ?? "")" : "not confirmed")"
+            if requirement.isConfirmed, outcome?["status"]?.string != nil, outcome?["confirmed"]?.bool == false {
+                detail += " · \(checkedEarlier)"
+            }
             var stated: (Tolerance, Tolerance, Tolerance)?
             if let nominal = Tolerance(requirement.detail["nominal"]), let upper = Tolerance(requirement.detail["upper"]),
                let lower = Tolerance(requirement.detail["lower"]) {
@@ -664,26 +669,37 @@ struct Characteristic: Identifiable, Sendable {
             return Characteristic(
                 id: "\(feature.id)\(suffix)-\(requirement.id)", balloon: balloon, title: title, detail: detail,
                 featureID: feature.id, stated: stated, measured: measured,
-                status: status(of: requirement, outcomes: outcomes)
+                status: status(of: requirement, outcome: outcome)
             )
         }
     }
 
-    /// The hub's verdict on a requirement, from the latest check. An outcome recorded while
-    /// the requirement was still unconfirmed says nothing about it as confirmed.
+    /// The hub's verdict on a requirement, from the latest check.
     static func status(of requirement: RequirementRecord, outcomes: [JSON]) -> Status {
         status(of: requirement, outcome: outcomes.first(where: { $0["requirement"]?.string == requirement.id }))
     }
 
-    /// The same rule for the one outcome the hub holds for this requirement, if any.
+    /// The same rule for the one outcome the hub holds for this requirement, if any. The hub's own
+    /// status decides: met and not_met are shown as they are, whether the check ran before or after
+    /// the requirement was confirmed. Without a verdict ("unchecked", or no outcome) a confirmed
+    /// requirement is not checked and an unconfirmed one is unconfirmed.
     static func status(of requirement: RequirementRecord, outcome: JSON?) -> Status {
-        guard requirement.isConfirmed else { return .unconfirmed }
-        guard let outcome, outcome["confirmed"]?.bool == true else { return .notChecked }
-        switch outcome["status"]?.string {
+        switch outcome?["status"]?.string {
         case "met": return .met
         case "not_met": return .notMet
-        default: return .notChecked
+        default: return requirement.isConfirmed ? .notChecked : .unconfirmed
         }
+    }
+
+    /// Words for the outcome the hub holds for a confirmed requirement that was checked before it was confirmed.
+    static let checkedEarlier = "checked before it was confirmed"
+
+    /// The hub's detail line for the outcome, with a note when the check ran before the confirmation.
+    static func verdictDetail(of requirement: RequirementRecord, outcome: JSON?) -> String? {
+        guard let outcome else { return nil }
+        let detail = outcome["detail"]?.string.flatMap { $0.isEmpty ? nil : $0 }
+        guard requirement.isConfirmed, outcome["confirmed"]?.bool == false else { return detail }
+        return [detail, checkedEarlier].compactMap { $0 }.joined(separator: " · ")
     }
 }
 

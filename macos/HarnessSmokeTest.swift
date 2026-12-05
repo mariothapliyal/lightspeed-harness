@@ -210,8 +210,9 @@ struct HarnessSmokeTest {
         precondition(abs(position - (20.0 - 19.99996) / 0.02032) < 1e-6, "The band is computed in mm")
         precondition(inch.status == .met && inch.nominalText == "0.7874 in" && inch.toleranceText == "+0.0008 / −0 in",
                      "The stated figures are shown as stated, with their unit: \(inch.nominalText) \(inch.toleranceText)")
-        precondition(micron.status == .notChecked,
-                     "An outcome recorded before the requirement was confirmed is not a verdict on it")
+        precondition(micron.status == .met && micron.detail?.hasSuffix("checked before it was confirmed") == true
+                     && inch.detail?.contains("checked before") == false,
+                     "A verdict recorded before the confirmation is shown as it is, with a note: \(String(describing: micron.detail))")
         precondition(micron.bandPosition.map { abs($0) < 1e-9 } == true, "A 20 mm bore sits at the bottom of 20 mm +21/-0 µm")
         precondition(fresh.status == .unconfirmed, "An unconfirmed requirement reads as unconfirmed")
         let unchecked = Characteristic.rows(inspection: inspection, requirements: [inches], outcomes: [
@@ -221,11 +222,33 @@ struct HarnessSmokeTest {
         let none = Characteristic.rows(inspection: inspection, requirements: [inches], outcomes: [])
         precondition(none.first?.status == .notChecked, "A confirmed requirement with no check yet is not checked")
         // The Requirements step row asks with the one outcome it holds: the same rule as the table.
-        precondition(Characteristic.status(of: microns, outcome: outcomes[1]) == .notChecked,
-                     "A row never shows a verdict recorded before its requirement was confirmed")
+        precondition(Characteristic.status(of: microns, outcome: outcomes[1]) == .met,
+                     "A row shows the hub's status whether the check ran before or after the confirmation")
+        // The hub's not_met is never hidden, confirmed or not, and its detail line is kept.
+        let notMet: JSON = .object(["requirement": .string("a-inch"), "confirmed": .bool(false), "status": .string("not_met"),
+                                    "detail": .string("feature is 19.5 mm, outside 20 to 20.021 mm")])
+        precondition(Characteristic.status(of: inches, outcome: notMet) == .notMet
+                     && Characteristic.status(of: unconfirmed, outcome: notMet) == .notMet
+                     && Characteristic.rows(inspection: inspection, requirements: [inches], outcomes: [notMet]).first?.status == .notMet,
+                     "A not_met outcome reads NOT MET in the row and in the table")
+        precondition(Characteristic.verdictDetail(of: inches, outcome: notMet)
+                     == "feature is 19.5 mm, outside 20 to 20.021 mm · checked before it was confirmed"
+                     && Characteristic.verdictDetail(of: inches, outcome: outcomes[0]) == nil
+                     && Characteristic.verdictDetail(of: unconfirmed, outcome: notMet) == "feature is 19.5 mm, outside 20 to 20.021 mm",
+                     "The outcome's detail is kept; the note is added only for a confirmed requirement checked earlier")
+        // A feature named when the requirement was confirmed is kept on the record, and gets its row.
+        let named = RequirementRecord(id: "e-named", json: .object([
+            "content": .object(["part": .string("plate"), "source": .object(["text": .string("Bore"), "by": .string("customer")]),
+                                "requirement": .object(["kind": .string("dimension"), "measure": .string("diameter"),
+                                                        "nominal": length(20, "mm"), "upper": length(0.1, "mm"), "lower": length(-0.1, "mm")])]),
+            "confirmed_by": .string("mario"), "feature": .string("f1")
+        ]))
+        precondition(named.feature == "f1"
+                     && Characteristic.rows(inspection: inspection, requirements: [named], outcomes: []).contains { $0.id.hasSuffix("e-named") },
+                     "A requirement whose feature was named at confirmation gets its Inspect row")
         precondition(Characteristic.status(of: inches, outcome: outcomes[0]) == .met
                      && Characteristic.status(of: inches, outcome: nil) == .notChecked
-                     && Characteristic.status(of: unconfirmed, outcome: outcomes[0]) == .unconfirmed,
+                     && Characteristic.status(of: unconfirmed, outcome: nil) == .unconfirmed,
                      "The row rule gives met, not checked and unconfirmed as the table does")
         let odd = requirement("d-odd", nominal: length(20, "furlong"), upper: length(1, "furlong"), lower: length(0, "furlong"),
                               confirmedBy: "mario")

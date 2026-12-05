@@ -211,7 +211,7 @@ private struct RequirementRow: View {
                     }
                     if let feature = requirement.feature { MonoLabel(feature) }
                 }
-                if verdictApplies, let detail = outcome?["detail"]?.string {
+                if let detail = Characteristic.verdictDetail(of: requirement, outcome: outcome) {
                     Text(detail).font(Typeface.mono(10.5)).foregroundStyle(Palette.tertiary).lineLimit(1)
                 }
             }
@@ -248,9 +248,6 @@ private struct RequirementRow: View {
         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Palette.hairline))
         .onAppear { feature = requirement.feature ?? "" }
     }
-
-    /// An outcome recorded before the requirement was confirmed says nothing about it (same rule as the Inspect table).
-    private var verdictApplies: Bool { requirement.isConfirmed && outcome?["confirmed"]?.bool == true }
 
     private var needsFeature: Bool { requirement.kind == "dimension" && requirement.feature == nil }
 
