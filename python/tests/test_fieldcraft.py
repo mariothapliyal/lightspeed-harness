@@ -46,12 +46,12 @@ FIN = {"id": "wall-30ddd28c", "kind": "wall", "thickness_mm": 2.0, "span_mm": [4
        "span_directions": [[0.0, 0.0, 1.0], [0.0, 1.0, 0.0]], "attached": [[True, False], [False, False]]}
 
 # A stand-in MCP server. Every number it returns is reference × (1 − k / n^p) for the mesh's
-# smallest division count n.
+# smallest division count n, or the inverse of its finest element size.
 FAKE = textwrap.dedent('''\
     import json, sys, time
     MODE, COMMANDS, REFERENCE, K, P, BODY = {mode!r}, {commands!r}, {reference!r}, {k!r}, {p!r}, {body!r}
     LOG = {log!r}
-    n = 1
+    n, sized = 1, False
     def reply(ident, text, error=False):
         result = {{"content": [{{"type": "text", "text": json.dumps(text)}}], "isError": error}}
         print(json.dumps({{"jsonrpc": "2.0", "id": ident, "result": result}}), flush=True)
@@ -85,7 +85,9 @@ FAKE = textwrap.dedent('''\
         else:
             if arguments["command"] == "mesh.block":
                 n = min(arguments["params"]["divisions"])
-            if arguments["command"] == "mesh.tet.generate":
+            if arguments["command"] == "mesh.size.set":
+                n, sized = 1 / arguments["params"]["size"], True
+            if arguments["command"] == "mesh.tet.generate" and not sized:
                 n = 1 / arguments["params"]["size"]
             if arguments["command"] == "geometry.bodies":
                 reply(message["id"], [json.loads(BODY)])
@@ -133,7 +135,7 @@ class Contract(unittest.TestCase):
     def test_a_hung_engine_is_killed_at_the_timeout(self):
         fake = Fake(self.folder, mode="hang")
         worker = Worker(fake.path, self.folder, sha256=fake.sha256, timeout_s=0.5)
-        with self.assertRaisesRegex(FieldCraftError, "did not answer"):
+        with self.assertRaisesRegex(FieldCraftError, "did not finish solve.static"):
             worker.execute("solve.static", {"step": "Load"})
         self.assertIsNotNone(worker._process.poll())
 
@@ -478,11 +480,18 @@ class DfmCheck(unittest.TestCase):
         report = self.run_check(k=0.5, p=1)
         self.assertEqual([finding["converged"] for finding in report["findings"]], [False])
 
-    def test_a_solve_that_times_out_stops_the_check_instead_of_reusing_the_dead_engine(self):
+    def test_a_solve_that_times_out_skips_that_section_and_the_check_still_reports(self):
         engine = Fake(self.folder, mode="hang_solve", commands=DFM_COMMANDS)
-        with self.assertRaisesRegex(FieldCraftError, "did not answer"):
-            dfm(engine.path, self.step, {"thin_sections": L_SECTIONS}, ALUMINIUM, 100.0, sha256=engine.sha256,
-                timeout_s=0.5, known_answers=lambda: PASSED)
+        sections = L_SECTIONS + [{**L_SECTIONS[1], "id": "wall-a"}]
+        report = dfm(engine.path, self.step, {"thin_sections": sections}, ALUMINIUM, 100.0, sha256=engine.sha256,
+                     timeout_s=0.5, known_answers=lambda: PASSED)
+        self.assertEqual(report["findings"], [])
+        reasons = {entry["section"]: entry["reason"] for entry in report["skipped"]}
+        self.assertIn("did not finish solve.static within 0.5 s", reasons["wall-9033f76a"])
+        self.assertIn("did not finish solve.static within 0.5 s", reasons["wall-a"])
+        # A fresh engine for each try: the coarser meshes were tried, and the next section still ran.
+        solves = [line for line in engine.log.read_text().splitlines() if '"solve.static"' in line]
+        self.assertEqual(len(solves), 2 * len(DFM_CELLS))
 
     def test_a_section_with_no_flat_face_on_either_side_is_skipped(self):
         floating = {**L_SECTIONS[1], "id": "wall-x", "centre_mm": [30.0, 12.5, 29.0]}
@@ -559,6 +568,31 @@ class RealEngineTrial(HubCase):
         # lower (7.3 mm at 37 mm), and the base gives a little under it.
         self.assertGreater(fin["deflection_mm"], 6.5)
         self.assertLess(fin["deflection_mm"], 9.3)
+
+    def test_a_1_mm_wall_is_solved_on_meshes_sized_by_its_span(self):
+        wall = {"id": "wall-1mm", "kind": "wall", "thickness_mm": 1.0, "centre_mm": [0.0, 0.0, 20.0],
+                "middle_mm": [0.0, 0.0, 20.0], "normal": [1.0, 0.0, 0.0], "span_mm": [20.0, 20.0],
+                "span_directions": [[0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], "attached": [[False, False], [True, False]]}
+        report = dfm(Path(ENGINE), STEP_FIXTURES / "thin_wall.step", {"thin_sections": [wall]}, ALUMINIUM, 100.0,
+                     known_answers=lambda: PASSED)
+        found = report["findings"][0]
+        self.assertTrue(found["converged"], found)
+        # F a^3 / 3 E I is 1.42 mm for 100 N at the patch's middle, 17 mm up a 1 x 20 mm cantilever.
+        self.assertGreater(found["deflection_mm"], 1.3)
+        self.assertLess(found["deflection_mm"], 1.7)
+
+    def test_a_1_mm_pocket_floor_is_solved_on_meshes_sized_by_its_span(self):
+        floor = {"id": "floor-1mm", "kind": "floor", "thickness_mm": 1.0, "centre_mm": [0.0, 0.0, 10.5],
+                 "normal": [0.0, 0.0, 1.0], "span_mm": [30.0, 30.0],
+                 "span_directions": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], "attached": [[True, True], [True, True]]}
+        report = dfm(Path(ENGINE), STEP_FIXTURES / "thin_floor.step", {"thin_sections": [floor]}, ALUMINIUM, 100.0,
+                     known_answers=lambda: PASSED)
+        found = report["findings"][0]
+        self.assertTrue(found["converged"], found)
+        # 0.0056 P a^2 / D is 0.078 mm for 100 N at a point in the middle of a clamped 30 mm square, 1 mm thick;
+        # spread over the 6 mm patch it is a little less.
+        self.assertGreater(abs(found["deflection_mm"]), 0.06)
+        self.assertLess(abs(found["deflection_mm"]), 0.078)
 
     def test_a_plate_held_on_its_underside_is_not_solved(self):
         plate = {"id": "floor-plate", "kind": "floor", "thickness_mm": 10.0, "centre_mm": [-35.0, 0.0, 0.0],

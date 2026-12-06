@@ -44,6 +44,10 @@ class FieldCraftError(Exception):
     """FieldCraft refused, failed or could not be trusted; no result is recorded."""
 
 
+class TimedOut(FieldCraftError):
+    """FieldCraft did not answer within the timeout, and was stopped."""
+
+
 def file_digest(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as file:
@@ -125,7 +129,7 @@ class Worker:
                 line = self._lines.get(timeout=self.timeout_s)
             except queue.Empty:
                 self.close()
-                raise FieldCraftError(f"FieldCraft did not answer {method} within {self.timeout_s:g} s") from None
+                raise TimedOut(f"FieldCraft did not answer {method} within {self.timeout_s:g} s") from None
             if not line or len(line) > MAX_REPLY_BYTES or not line.endswith(b"\n"):
                 self.close()
                 raise FieldCraftError("FieldCraft stopped or sent an oversized reply")
@@ -169,7 +173,10 @@ class Worker:
         return self._process.poll() is None
 
     def execute(self, command: str, params: dict):
-        return self.tool("execute", {"command": command, "params": params})
+        try:
+            return self.tool("execute", {"command": command, "params": params})
+        except TimedOut:
+            raise TimedOut(f"FieldCraft did not finish {command} within {self.timeout_s:g} s") from None
 
 
 # Known-answer cases. Units: mm, N, MPa, tonne/mm³ (so frequencies come out in Hz).
@@ -679,7 +686,8 @@ def record_simulation(hub: Hub, binary: Path, experiment: str, arm: str, spec: B
 
 # Advisory DFM: the whole uploaded part under the cut, at each thin section the STEP reader found.
 # tet10 edges across each section, coarse then fine; a part too big for the solver steps down.
-DFM_CELLS = ((6, 9), (4, 6), (3, 4), (2, 3))
+DFM_CELLS = (12, 9, 6, 4, 3, 2)
+COARSE_CELLS = 6
 CONTACT_MM = 6.0
 MAX_SECTIONS = 8
 MAX_REPORT_BYTES = 4 * 1024 * 1024
@@ -695,7 +703,6 @@ DFM_ASSUMPTIONS = (
 )
 NOT_CHECKED = (
     "drafted, inclined and cylindrical walls",
-    "fins and bars on angled or round bases",
     "anything else the STEP reader does not report as a thin section",
 )
 
@@ -858,6 +865,13 @@ class TooBig(FieldCraftError):
     """FieldCraft could not solve this mesh within its limits; a coarser one may fit."""
 
 
+def section_size(section: dict, cells: int) -> float:
+    """Element size on a section's faces: `cells` across its thickness, or across a quarter of its
+    narrower span when that is wider, since a thin plate's bending is carried by its span, not
+    resolved through its thickness, and quadratic tets bend well a whole element thick."""
+    return max(section["thickness_mm"], min(section.get("span_mm", [0.0])) / 4) / cells
+
+
 def dfm_session(binary: Path, step: Path, section: dict, material: Material, force_n: float, cells: int,
                 contact_mm: float, *, sha256: str, timeout_s: float, scratch: str | None) -> dict:
     """One section on one mesh: the part held on its base, a patch of the section's face pushed."""
@@ -899,10 +913,11 @@ def dfm_session(binary: Path, step: Path, section: dict, material: Material, for
                 continue
             patch = f"split:patch{index}:b"
         on = [patch] + ([back[0]["face"]] if back is not None else [])
-        worker.execute("mesh.size.set", {"name": "section", "size": section["thickness_mm"] / cells,
+        worker.execute("mesh.size.set", {"name": "section", "size": section_size(section, cells),
                                          "faces": [{"body": name, "face": f} for f in on]})
-        # Away from the section the part only carries the load to the base, so it is meshed coarser.
-        coarsest = max(math.dist(low, high) / (5 * cells), section["thickness_mm"] / cells)
+        # Away from the section the part only carries the load to the base, so it is meshed coarser,
+        # and no finer than on the 6-division mesh: refining there costs the solver more than it changes.
+        coarsest = max(math.dist(low, high) / (5 * min(cells, COARSE_CELLS)), section_size(section, cells))
         mesh = worker.execute("mesh.tet.generate", {"order": "quadratic", "size": coarsest})
         nodes = sum(number(b.get("nodes", 0)) for b in mesh.get("bodies", [])) if isinstance(mesh, dict) else 0
         if 3 * nodes > MAX_DOFS:
@@ -931,19 +946,25 @@ def dfm_session(binary: Path, step: Path, section: dict, material: Material, for
 
 def dfm_section(binary: Path, step: Path, section: dict, material: Material, force_n: float, contact_mm: float,
                 **engine: Any) -> dict:
-    """A section solved on the finest pair of meshes the solver takes."""
-    reason = ""
-    for coarse_cells, fine_cells in DFM_CELLS:
+    """A section solved on the two finest meshes the solver takes, finest first."""
+    reason, solved = "", []
+    for cells in DFM_CELLS:
         try:
-            fine = dfm_session(binary, step, section, material, force_n, fine_cells, contact_mm, **engine)
-            if "skipped" in fine:
-                return fine
-            coarse = dfm_session(binary, step, section, material, force_n, coarse_cells, contact_mm, **engine)
-        except TooBig as error:
+            result = dfm_session(binary, step, section, material, force_n, cells, contact_mm, **engine)
+        except (TooBig, TimedOut) as error:
+            # Each session runs in its own engine, so one stopped at the timeout leaves the next to start afresh.
             reason = str(error)
             continue
-        change = relative_change(coarse["deflection_mm"], fine["deflection_mm"])
-        return {**fine, "cells": [coarse_cells, fine_cells], "mesh_change": change}
+        if "skipped" in result:
+            return result
+        solved.append((cells, result))
+        if len(solved) == 2:
+            (fine_cells, fine), (coarse_cells, coarse) = solved
+            change = relative_change(coarse["deflection_mm"], fine["deflection_mm"])
+            return {**fine, "cells": [coarse_cells, fine_cells], "mesh_change": change}
+    if solved:
+        reason = f"FieldCraft solved it only on its coarsest mesh, so its convergence is unknown: {reason}"
+        return {"skipped": reason}
     return {"skipped": f"FieldCraft did not solve it on any mesh: {reason}"}
 
 
@@ -952,9 +973,9 @@ def dfm(binary: Path, step: Path, report: Any, material: Material, force_n: floa
         scratch: str | None = None, known_answers: Callable[[], dict] | None = None) -> dict:
     """Advisory: how far each thin section moves under the tool's peak force, solved on the whole part.
 
-    Runs the known-answer checks first, then solves each section on two mesh sizes, stepping down to
-    coarser pairs when the solver's limits are reached; a section whose deflection changes by more
-    than 1% between them is reported as not converged. Simulated evidence: it never blocks or
+    Runs the known-answer checks first, then solves each section on the two finest mesh sizes the
+    solver takes within its limits and the timeout, each in a fresh engine; a section whose
+    deflection changes by more than 1% between them is reported as not converged. Simulated evidence: it never blocks or
     releases a program.
     """
     sections = thin_sections(report)
