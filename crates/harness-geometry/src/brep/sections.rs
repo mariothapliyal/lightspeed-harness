@@ -520,13 +520,13 @@ impl Piece<'_> {
 /// Whether a flat face of another direction carries the edge at `point`: one
 /// facing back across it, on the edge's plane, just past the section's faces,
 /// so a narrow shoulder still holds it.
-fn held_across(class: &Class, point: Vec3, outward: Vec3, thickness: f64) -> bool {
+fn held_across(class: &Class, point: Vec3, outward: Vec3, beside: [f64; 2]) -> bool {
     let reach = 1e3 * class.tol;
     class.planes.iter().any(|plane| {
         dot(plane.outward, outward) < -1.0 + 1e-6
             && (dot(point, plane.outward) - plane.offset).abs() <= reach
-            && [1.0, -1.0].into_iter().any(|side| {
-                let probe = add(point, scale(class.direction, side * 0.6 * thickness));
+            && beside.into_iter().any(|offset| {
+                let probe = add(point, scale(class.direction, offset));
                 contains(
                     &plane.loops,
                     plane.u,
@@ -709,7 +709,12 @@ fn rectangle_section(
     let (v_first, v_last) = piece.run_v(im, j0);
     let (v_first, v_last) = (v_first, piece.run_v(im, j1).1.max(v_last));
     let at = |x: f64, y: f64| add(scale(direction, mid), add(scale(u, x), scale(v, y)));
-    let across = |point: Vec3, outward: Vec3| held_across(class, point, outward, thickness);
+    // Just past the section's outermost faces, which a thicker foot puts further out than the web.
+    let beside = [
+        highest - mid + 0.1 * thickness,
+        lowest - mid - 0.1 * thickness,
+    ];
+    let across = |point: Vec3, outward: Vec3| held_across(class, point, outward, beside);
     // An edge is held where other material carries on past it, in this direction
     // or across it, or a larger rectangle of the same piece does.
     let attached = [

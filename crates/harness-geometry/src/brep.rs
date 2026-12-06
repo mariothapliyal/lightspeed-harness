@@ -1203,6 +1203,29 @@ mod tests {
     }
 
     #[test]
+    fn a_grooved_fin_is_held_by_a_shoulder_on_its_thick_side() {
+        // A 2.8 mm fin with a 0.8 mm deep groove across it, on a round base that leaves
+        // a 1 mm shoulder only on the grooved side.
+        let side = |x: f64, z: (f64, f64), n: f64| {
+            flat(
+                &[[x, 0.0, z.0], [x, 30.0, z.0], [x, 30.0, z.1], [x, 0.0, z.1]],
+                [n, 0.0, 0.0],
+            )
+        };
+        let faces = vec![
+            side(0.0, (0.0, 40.0), -1.0),
+            side(2.8, (0.0, 20.0), 1.0),
+            side(2.0, (20.0, 21.0), 1.0),
+            side(2.8, (21.0, 40.0), 1.0),
+            rect(2.8, 3.8, 0.0, 30.0, 0.0, true),
+        ];
+        let found = sections(faces);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!((found[0].thickness_mm - 2.0).abs() < 1e-12, "{found:?}");
+        assert!(found[0].attached.iter().flatten().any(|&a| a), "{found:?}");
+    }
+
+    #[test]
     fn a_triangular_plate_is_sampled_inside_its_slanted_edge() {
         let tri = |z: f64, up: bool| {
             let mut corners = vec![[0.0, 0.0, z], [10.0, 0.0, z], [0.0, 10.0, z]];
