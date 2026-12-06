@@ -44,6 +44,57 @@ PARTS = {
     .workplane()
     .rect(2, 5)
     .extrude(40),
+    # The same base with a 1 mm thick wall, 20 mm wide, standing 20 mm on it.
+    "thin_wall": cq.Workplane("XY")
+    .box(30, 20, 10, centered=(True, True, False))
+    .faces(">Z")
+    .workplane()
+    .rect(1, 20)
+    .extrude(20),
+    # 40 x 40 x 11 mm block with a 30 x 30 mm pocket 10 deep from below: a 1 mm floor on top.
+    "thin_floor": cq.Workplane("XY")
+    .box(40, 40, 11, centered=(True, True, False))
+    .faces("<Z")
+    .workplane()
+    .rect(30, 30)
+    .cutBlind(-10),
+    # 60 x 30 x 8 mm base, a 60 x 8 x 50 mm upright at one end and a 2 mm triangular
+    # gusset with 40 mm legs between them.
+    "gusset": cq.Workplane("XY")
+    .box(60, 30, 8, centered=(False, True, False))
+    .union(cq.Workplane("XY").box(8, 30, 50, centered=(False, True, False)))
+    .union(
+        cq.Workplane("XZ")
+        .polyline([(8, 8), (48, 8), (8, 48)])
+        .close()
+        .extrude(1, both=True)
+    ),
+    # 40 x 40 x 10 mm plate with four 8 mm holes, 8 mm deep: 2 mm floors under them.
+    "blind_hole_floors": cq.Workplane("XY")
+    .box(40, 40, 10, centered=(True, True, False))
+    .faces(">Z")
+    .workplane()
+    .rarray(20, 20, 2, 2)
+    .hole(8, 8),
+    # A 2 x 5 mm fin, 40 mm tall, turned 30 degrees on a 30 mm round base 10 mm thick.
+    "round_fin": cq.Workplane("XY")
+    .circle(15)
+    .extrude(10)
+    .union(
+        cq.Workplane("XY", origin=(0, 0, 10))
+        .transformed(rotate=(0, 0, 30))
+        .rect(2, 5)
+        .extrude(40)
+    ),
+    # 90 x 90 x 12 mm block with an 80 x 80 pocket 10 deep, leaving a 2 mm floor
+    # with a 1 mm wide groove 0.8 mm deep across it.
+    "grooved_floor": cq.Workplane("XY")
+    .box(90, 90, 12, centered=(True, True, False))
+    .faces(">Z")
+    .workplane()
+    .rect(80, 80)
+    .cutBlind(-10)
+    .cut(cq.Workplane("XY").box(1, 80, 0.8, centered=(True, True, False)).translate((0, 0, 1.2))),
 }
 
 

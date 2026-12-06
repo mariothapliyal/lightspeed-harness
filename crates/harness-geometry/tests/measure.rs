@@ -443,3 +443,97 @@ fn reports_stored_before_thin_sections_read_back_with_none() {
     let report: GeometryReport = serde_json::from_value(stored).unwrap();
     assert!(report.thin_sections.is_empty());
 }
+
+#[test]
+fn round_floors_slanted_gussets_and_grooved_floors_reach_their_full_width() {
+    // 2 mm floors under 8 mm blind holes: 4:1, so each is reported, across its diameter.
+    let holes = inspect("blind_hole_floors.step", "model/step", None);
+    let floors: Vec<_> = holes
+        .thin_sections
+        .iter()
+        .filter(|s| s.thickness_mm == 2.0)
+        .collect();
+    assert_eq!(floors.len(), 4, "{:?}", holes.thin_sections);
+    for floor in &floors {
+        assert!(floor.span_mm[1] > 7.9, "{floor:?}");
+        assert!(floor.attached.iter().flatten().all(|&a| a), "{floor:?}");
+    }
+    // The gusset's largest piece reaches out to its slanted edge, held by the base and
+    // the upright only.
+    let gusset = inspect("gusset.step", "model/step", None);
+    let largest = gusset
+        .thin_sections
+        .iter()
+        .max_by(|a, b| a.span_mm[1].total_cmp(&b.span_mm[1]));
+    let Some(largest) = largest else {
+        panic!("no gusset");
+    };
+    assert_eq!(largest.thickness_mm, 2.0);
+    assert!(largest.span_mm[1] > 30.0, "{largest:?}");
+    assert_eq!(
+        largest.attached.iter().flatten().filter(|&&a| a).count(),
+        2,
+        "{largest:?}"
+    );
+    // A 0.8 mm groove in a 2 mm floor: one piece, at the 1.2 mm web under the groove.
+    let grooved = inspect("grooved_floor.step", "model/step", None);
+    assert_eq!(
+        grooved.thin_sections.len(),
+        1,
+        "{:?}",
+        grooved.thin_sections
+    );
+    assert!((grooved.thin_sections[0].thickness_mm - 1.2).abs() < 1e-9);
+    assert_eq!(grooved.thin_sections[0].span_mm, [80.0, 80.0]);
+}
+
+#[test]
+fn a_fin_turned_on_a_round_base_is_held_at_its_foot() {
+    let fin = inspect("round_fin.step", "model/step", None);
+    let walls: Vec<_> = fin
+        .thin_sections
+        .iter()
+        .filter(|s| s.kind == SectionKind::Wall)
+        .map(|s| {
+            (
+                (s.thickness_mm * 1e6).round() / 1e6,
+                s.span_mm[0],
+                s.attached,
+            )
+        })
+        .collect();
+    let held_at_foot = [[true, false], [false, false]];
+    assert_eq!(
+        walls,
+        [(5.0, 40.0, held_at_foot), (2.0, 40.0, held_at_foot)],
+        "{:?}",
+        fin.thin_sections
+    );
+}
+
+#[test]
+fn one_mm_walls_and_floors_are_found() {
+    let wall = inspect("thin_wall.step", "model/step", None);
+    let found: Vec<_> = wall
+        .thin_sections
+        .iter()
+        .map(|s| (s.kind, s.thickness_mm, s.span_mm, s.attached))
+        .collect();
+    assert_eq!(
+        found,
+        [(
+            SectionKind::Wall,
+            1.0,
+            [20.0, 20.0],
+            [[false, false], [true, false]]
+        )]
+    );
+    let floor = inspect("thin_floor.step", "model/step", None);
+    let found: Vec<_> = floor
+        .thin_sections
+        .iter()
+        .map(|s| (s.kind, s.thickness_mm, s.span_mm, s.attached))
+        .collect();
+    let all_round = [[true, true], [true, true]];
+    assert_eq!(found, [(SectionKind::Floor, 1.0, [30.0, 30.0], all_round)]);
+}
