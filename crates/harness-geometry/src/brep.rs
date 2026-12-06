@@ -1040,9 +1040,11 @@ mod tests {
             }
             flat(&corners, [0.0, 0.0, if up { 1.0 } else { -1.0 }])
         };
-        // Mostly slot: the 5 mm arms are strips held at one end, measured along their length.
-        let arms = sections(vec![slot(2.0, true), slot(0.0, false)]);
-        assert_eq!(arms.len(), 2, "{arms:?}");
+        // Mostly slot: the 5 mm arms are strips held at one end, measured along their length,
+        // and the bar joining them, held by nothing else, is a loose bar along its length.
+        let found = sections(vec![slot(2.0, true), slot(0.0, false)]);
+        let (arms, bars): (Vec<_>, Vec<_>) = found.iter().partition(|s| s.span_mm[0] == 55.0);
+        assert_eq!((arms.len(), bars.len()), (2, 1), "{found:?}");
         for arm in &arms {
             assert_eq!(arm.span_mm, [55.0, 5.0], "{arms:?}");
             assert_eq!(
@@ -1051,6 +1053,8 @@ mod tests {
                 "{arms:?}"
             );
         }
+        assert_eq!(bars[0].span_mm, [60.0, 5.0]);
+        assert!(!bars[0].attached.iter().flatten().any(|&a| a), "{bars:?}");
     }
 
     #[test]
@@ -1201,8 +1205,10 @@ mod tests {
             found[0].attached.iter().flatten().filter(|&&a| a).count(),
             1
         );
-        // Held nowhere, the smaller extent governs: 5 mm is under three thicknesses.
-        assert!(sections(fin).is_empty());
+        // Held nowhere, it is a loose bar, measured along its length.
+        let loose = sections(fin);
+        assert_eq!(loose.len(), 1, "{loose:?}");
+        assert!(!loose[0].attached.iter().flatten().any(|&a| a), "{loose:?}");
         // At most 1 mm thick, it is reported whatever its size.
         assert_eq!(sections(slab_x(0.0, 0.3, (0.0, 20.0), (0.0, 0.8))).len(), 1);
     }
