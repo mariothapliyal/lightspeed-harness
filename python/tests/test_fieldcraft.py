@@ -14,7 +14,8 @@ from pathlib import Path
 from lightspeed_agent.fieldcraft import (
     ANALYSIS_COMMANDS, ALUMINIUM, DFM_CELLS, DFM_COMMANDS, BlockSpec, FieldCraftError, Worker, bar_peak_stress,
     cantilever_frequency, clamped_floor, cantilever_stress, cantilever_tip, check, dfm, file_digest, flat_faces,
-    held_faces, loaded_face, main, material_from, patch_planes, record_simulation, thin_sections, wall_top,
+    held_faces, loaded_face, main, material_from, patch_planes, record_simulation, round_held_faces, thin_sections,
+    wall_top,
 )
 from lightspeed_agent.hub import HubError
 from lightspeed_agent.research import RunnerError
@@ -532,6 +533,27 @@ class DfmCheck(unittest.TestCase):
         self.assertEqual((code, json.loads(printed.getvalue())["status"]), (1, "refused"))
 
 
+class RoundBase(unittest.TestCase):
+    # The round fin fixture as FieldCraft 0.9.0 reads it: a disc base (face 1) bounded by one circle, whose
+    # only corner is the seam vertex it shares with the side (face 0), and a fin standing on its top.
+    BODY = {"vertices": [
+        {"name": "F1:face:0|F1:face:1", "point": [15.0, 0.0, 0.0]},
+        {"name": "F1:face:0|F1:face:2", "point": [15.0, 0.0, 10.0]},
+        {"name": "F1:face:2|F1:face:3|F1:face:6", "point": [0.38, -2.67, 10.0]}]}
+
+    def test_a_disc_at_the_lowest_z_is_held(self):
+        centres = {"F1:face:1": [0.0, 0.0, 0.0], "F1:face:0": [0.0, 0.0, 5.0]}
+        asked = []
+        held = round_held_faces(self.BODY, [], 0.0, 50.0, lambda face: asked.append(face) or centres[face])
+        self.assertEqual(held, ["F1:face:1"])
+        # The side reaches the base only at the seam, so its centroid is never asked for.
+        self.assertEqual(asked, ["F1:face:1"])
+
+    def test_a_dome_touching_the_lowest_z_on_its_rim_is_not_held(self):
+        held = round_held_faces(self.BODY, [], 0.0, 50.0, lambda face: [0.0, 0.0, 3.0])
+        self.assertEqual(held, [])
+
+
 @unittest.skipUnless(ENGINE, "set LSH_FIELDCRAFT_TEST_BIN to the pinned release executable")
 class RealEngine(unittest.TestCase):
     def test_known_answer_cases_pass_and_converge(self):
@@ -568,6 +590,19 @@ class RealEngineTrial(HubCase):
         # lower (7.3 mm at 37 mm), and the base gives a little under it.
         self.assertGreater(fin["deflection_mm"], 6.5)
         self.assertLess(fin["deflection_mm"], 9.3)
+
+    def test_a_fin_on_a_round_base_is_held_by_the_base(self):
+        fin = {"id": "wall-b89abf3a", "kind": "wall", "thickness_mm": 2.0, "span_mm": [40.0, 5.0],
+               "centre_mm": [0.0, 0.0, 30.0], "middle_mm": [0.0, 0.0, 30.0], "normal": [0.866025403784329, 0.5, 0.0],
+               "span_directions": [[0.0, 0.0, 1.0], [-0.5, 0.866025403784329, 0.0]],
+               "attached": [[True, False], [False, False]]}
+        report = dfm(Path(ENGINE), STEP_FIXTURES / "round_fin.step", {"thin_sections": [fin]}, ALUMINIUM, 100.0,
+                     known_answers=lambda: PASSED)
+        self.assertEqual(report["skipped"], [])
+        found = report["findings"][0]
+        # As the straight fin: 7.3 mm at the patch's middle by F a^3 / 3 E I, and the base gives a little.
+        self.assertGreater(found["deflection_mm"], 6.5)
+        self.assertLess(found["deflection_mm"], 9.3)
 
     def test_a_1_mm_wall_is_solved_on_meshes_sized_by_its_span(self):
         wall = {"id": "wall-1mm", "kind": "wall", "thickness_mm": 1.0, "centre_mm": [0.0, 0.0, 20.0],

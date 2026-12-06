@@ -691,7 +691,7 @@ COARSE_CELLS = 6
 CONTACT_MM = 6.0
 MAX_SECTIONS = 8
 MAX_REPORT_BYTES = 4 * 1024 * 1024
-DFM_COMMANDS = ("geometry.open", "geometry.bodies", "geometry.datum", "geometry.face.split", "mesh.size.set", "mesh.tet.generate", "model.set.create",
+DFM_COMMANDS = ("geometry.open", "geometry.bodies", "geometry.centre", "geometry.datum", "geometry.face.split", "mesh.size.set", "mesh.tet.generate", "model.set.create",
                 "model.material.create", "model.section.create", "model.boundary_condition.create",
                 "model.load.create", "model.step.create", "solve.static", "solve.probe")
 DFM_ASSUMPTIONS = (
@@ -861,6 +861,21 @@ def held_faces(faces: list[dict], base: float, size: float) -> list[str]:
             if abs(face["normal"][2]) >= 1 - 1e-6 and face["high"][2] - base <= 1e-6 * size]
 
 
+def round_held_faces(body: Any, faces: list[dict], base: float, size: float, centre: Any) -> list[str]:
+    """Faces with too few corners to place, such as a disc bounded by one circle, that lie wholly at the
+    part's lowest Z: every corner there, and the face's area centroid there too. No part of the body is below
+    its lowest Z, so a face whose centroid is on that plane lies flat in it. `centre(face)` is the centroid."""
+    placed = {face["face"] for face in faces}
+    corners: dict[str, list[list[float]]] = {}
+    for vertex in body.get("vertices", []):
+        for face in vertex["name"].split("~")[0].split("|"):
+            corners.setdefault(face, []).append([number(c) for c in vertex["point"]])
+    tol = 1e-6 * size
+    return [face for face, points in sorted(corners.items())
+            if face not in placed and all(abs(p[2] - base) <= tol for p in points)
+            and abs(number(centre(face)[2]) - base) <= tol]
+
+
 class TooBig(FieldCraftError):
     """FieldCraft could not solve this mesh within its limits; a coarser one may fit."""
 
@@ -888,7 +903,9 @@ def dfm_session(binary: Path, step: Path, section: dict, material: Material, for
         name = _text("body name", body.get("name"))
         faces, size = flat_faces(body)
         low, high = ([number(c) for c in corner] for corner in body["bbox"])
-        held = held_faces(faces, low[2], size)
+        held = held_faces(faces, low[2], size) + round_held_faces(
+            body, faces, low[2], size,
+            lambda face: worker.execute("geometry.centre", {"geometry": [{"body": name, "face": face}]})["point"])
         if not held:
             raise FieldCraftError("the part has no flat face at its lowest Z to hold it by")
         found = loaded_face(faces, section, size)
