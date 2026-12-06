@@ -876,6 +876,16 @@ def round_held_faces(body: Any, faces: list[dict], base: float, size: float, cen
             and abs(number(centre(face)[2]) - base) <= tol]
 
 
+def on_base(section: dict, side: int, base: float, size: float) -> bool:
+    """Whether a floor's face on `side` lies in the plane of the part's lowest Z, where it is held.
+
+    A round base has no corners to place it by, so a floor resting on one is found by its height."""
+    length = math.hypot(*section["normal"])
+    normal = [c / length for c in section["normal"]]
+    point = [c + side * section["thickness_mm"] / 2 * n for c, n in zip(section["centre_mm"], normal)]
+    return abs(normal[2]) >= 1 - 1e-6 and abs(point[2] - base) <= 1e-6 * size
+
+
 class TooBig(FieldCraftError):
     """FieldCraft could not solve this mesh within its limits; a coarser one may fit."""
 
@@ -903,9 +913,10 @@ def dfm_session(binary: Path, step: Path, section: dict, material: Material, for
         name = _text("body name", body.get("name"))
         faces, size = flat_faces(body)
         low, high = ([number(c) for c in corner] for corner in body["bbox"])
-        held = held_faces(faces, low[2], size) + round_held_faces(
+        round_held = round_held_faces(
             body, faces, low[2], size,
             lambda face: worker.execute("geometry.centre", {"geometry": [{"body": name, "face": face}]})["point"])
+        held = held_faces(faces, low[2], size) + round_held
         if not held:
             raise FieldCraftError("the part has no flat face at its lowest Z to hold it by")
         found = loaded_face(faces, section, size)
@@ -915,7 +926,7 @@ def dfm_session(binary: Path, step: Path, section: dict, material: Material, for
         if face["face"] in held:
             return {"held": held, "skipped": "the only flat face beside it is the held base"}
         back = loaded_face(faces, section, size, sides=(-side,))
-        if back is not None and back[0]["face"] in held:
+        if (back is not None and back[0]["face"] in held) or (back is None and round_held and on_base(section, -side, low[2], size)):
             return {"held": held, "skipped": "it rests on the held base, so the cut presses it into the support"}
         patch = face["face"]
         for index, (point, normal) in enumerate(patch_planes(section, contact_mm)):

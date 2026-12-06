@@ -14,7 +14,7 @@ from pathlib import Path
 from lightspeed_agent.fieldcraft import (
     ANALYSIS_COMMANDS, ALUMINIUM, DFM_CELLS, DFM_COMMANDS, BlockSpec, FieldCraftError, Worker, bar_peak_stress,
     cantilever_frequency, clamped_floor, cantilever_stress, cantilever_tip, check, dfm, file_digest, flat_faces,
-    held_faces, loaded_face, main, material_from, patch_planes, record_simulation, round_held_faces, thin_sections,
+    held_faces, loaded_face, main, material_from, patch_planes, on_base, record_simulation, round_held_faces, thin_sections,
     wall_top,
 )
 from lightspeed_agent.hub import HubError
@@ -548,6 +548,15 @@ class RoundBase(unittest.TestCase):
         self.assertEqual(held, ["F1:face:1"])
         # The side reaches the base only at the seam, so its centroid is never asked for.
         self.assertEqual(asked, ["F1:face:1"])
+
+    def test_a_floor_on_a_round_base_rests_on_it(self):
+        floor = {"thickness_mm": 2.0, "centre_mm": [0.0, 0.0, 1.0], "normal": [0.0, 0.0, 1.0]}
+        self.assertTrue(on_base(floor, -1, 0.0, 50.0))
+        self.assertFalse(on_base(floor, 1, 0.0, 50.0))
+        raised = {**floor, "centre_mm": [0.0, 0.0, 6.0]}
+        self.assertFalse(on_base(raised, -1, 0.0, 50.0))
+        wall = {"thickness_mm": 2.0, "centre_mm": [1.0, 0.0, 20.0], "normal": [1.0, 0.0, 0.0]}
+        self.assertFalse(on_base(wall, -1, 0.0, 50.0))
 
     def test_a_dome_touching_the_lowest_z_on_its_rim_is_not_held(self):
         held = round_held_faces(self.BODY, [], 0.0, 50.0, lambda face: [0.0, 0.0, 3.0])
