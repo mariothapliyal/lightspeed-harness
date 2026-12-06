@@ -1075,6 +1075,8 @@ mod tests {
         let [x, y, _] = found[0].centre_mm;
         let in_hole = |c: f64| ((c - 5.0).rem_euclid(10.0) - 5.0).abs() > 2.0;
         assert!(!(in_hole(x) && in_hole(y)), "{found:?}");
+        // The middle itself sits in the centre hole; patches are placed from it.
+        assert_eq!(found[0].middle_mm, Some([45.0, 45.0, 1.0]));
     }
 
     /// Two opposed faces at x = x0 (outward -x) and x = x1 (outward +x) over y and z ranges.

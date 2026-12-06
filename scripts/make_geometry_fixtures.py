@@ -37,6 +37,13 @@ PARTS = {
     .faces("<Z")
     .workplane()
     .hole(10, 10),
+    # 30 x 20 x 10 mm base with a 2 mm thick, 5 mm wide fin standing 40 mm on it.
+    "fin": cq.Workplane("XY")
+    .box(30, 20, 10, centered=(True, True, False))
+    .faces(">Z")
+    .workplane()
+    .rect(2, 5)
+    .extrude(40),
 }
 
 

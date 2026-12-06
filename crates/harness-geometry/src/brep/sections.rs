@@ -530,6 +530,10 @@ fn rectangle_section(
         scale(direction, mid),
         add(scale(u, site[0]), scale(v, site[1])),
     );
+    let rectangle_middle = add(
+        scale(direction, mid),
+        add(scale(u, middle[0]), scale(v, middle[1])),
+    );
     let order = if spans[0] >= spans[1] { [0, 1] } else { [1, 0] };
     let axes = [u, v];
     let kind = if direction[2].abs() > 0.5 {
@@ -566,5 +570,6 @@ fn rectangle_section(
             axes[order[1]].map(|c| c + 0.0),
         ],
         attached: [attached[order[0]], attached[order[1]]],
+        middle_mm: Some(rectangle_middle.map(|c| c + 0.0)),
     })
 }

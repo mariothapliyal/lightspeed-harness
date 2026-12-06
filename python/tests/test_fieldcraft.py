@@ -12,9 +12,9 @@ import unittest
 from pathlib import Path
 
 from lightspeed_agent.fieldcraft import (
-    ANALYSIS_COMMANDS, ALUMINIUM, DFM_COMMANDS, BlockSpec, FieldCraftError, Worker, bar_peak_stress,
+    ANALYSIS_COMMANDS, ALUMINIUM, DFM_CELLS, DFM_COMMANDS, BlockSpec, FieldCraftError, Worker, bar_peak_stress,
     cantilever_frequency, clamped_floor, cantilever_stress, cantilever_tip, check, dfm, file_digest, flat_faces,
-    held_faces, loaded_face, main, material_from, record_simulation, thin_sections, wall_top,
+    held_faces, loaded_face, main, material_from, patch_planes, record_simulation, thin_sections, wall_top,
 )
 from lightspeed_agent.hub import HubError
 from lightspeed_agent.research import RunnerError
@@ -31,19 +31,26 @@ L_BRACKET = {"name": "Part-1", "bbox": [[0.0, 0.0, 0.0], [60.0, 25.0, 50.0]], "v
         ("0|5|6", [0, 0, 0]), ("0|5|7", [0, 25, 0]), ("0|1|7", [60, 25, 0]), ("0|1|6", [60, 0, 0]),
         ("1|2|7", [60, 25, 8]), ("1|2|6", [60, 0, 8]), ("2|3|7", [8, 25, 8]), ("2|3|6", [8, 0, 8]),
         ("3|4|7", [8, 25, 50]), ("3|4|6", [8, 0, 50]), ("4|5|7", [0, 25, 50]), ("4|5|6", [0, 0, 50]))]}
-# Its thin sections as inspect_geometry reports them.
+# Its thin sections as inspect_geometry reports them: each held only where it meets the other.
 L_SECTIONS = [
     {"id": "floor-ea651ad6", "kind": "floor", "thickness_mm": 8.0, "span_mm": [52.0, 25.0],
-     "centre_mm": [34.0, 12.5, 4.0], "normal": [0.0, 0.0, 1.0]},
+     "centre_mm": [34.0, 12.5, 4.0], "normal": [0.0, 0.0, 1.0],
+     "span_directions": [[1.0, 0.0, 0.0], [0.0, -1.0, 0.0]], "attached": [[True, False], [False, False]]},
     {"id": "wall-9033f76a", "kind": "wall", "thickness_mm": 8.0, "span_mm": [42.0, 25.0],
-     "centre_mm": [4.0, 12.5, 29.0], "normal": [1.0, 0.0, 0.0]},
+     "centre_mm": [4.0, 12.5, 29.0], "normal": [1.0, 0.0, 0.0],
+     "span_directions": [[0.0, 0.0, 1.0], [0.0, 1.0, 0.0]], "attached": [[True, False], [False, False]]},
 ]
+# The fin fixture's 2 mm way, as inspect_geometry reports it: standing 40 mm on its base.
+FIN = {"id": "wall-30ddd28c", "kind": "wall", "thickness_mm": 2.0, "span_mm": [40.0, 5.0],
+       "centre_mm": [0.0, 0.0, 30.0], "normal": [1.0, 0.0, 0.0],
+       "span_directions": [[0.0, 0.0, 1.0], [0.0, 1.0, 0.0]], "attached": [[True, False], [False, False]]}
 
 # A stand-in MCP server. Every number it returns is reference × (1 − k / n^p) for the mesh's
 # smallest division count n.
 FAKE = textwrap.dedent('''\
     import json, sys, time
     MODE, COMMANDS, REFERENCE, K, P, BODY = {mode!r}, {commands!r}, {reference!r}, {k!r}, {p!r}, {body!r}
+    LOG = {log!r}
     n = 1
     def reply(ident, text, error=False):
         result = {{"content": [{{"type": "text", "text": json.dumps(text)}}], "isError": error}}
@@ -56,6 +63,9 @@ FAKE = textwrap.dedent('''\
             print(json.dumps({{"jsonrpc": "2.0", "id": message["id"], "result": {{}}}}), flush=True)
             continue
         name, arguments = message["params"]["name"], message["params"]["arguments"]
+        if name == "execute":
+            with open(LOG, "a") as log:
+                log.write(json.dumps(arguments) + "\\n")
         if name == "list_commands":
             reply(message["id"], [{{"id": command}} for command in COMMANDS])
         elif MODE == "hang":
@@ -66,6 +76,12 @@ FAKE = textwrap.dedent('''\
             time.sleep(60)
         elif MODE == "too_big" and arguments["command"] == "solve.static":
             reply(message["id"], "the factorization needs more than max_factor_entries", error=True)
+        elif MODE == "probe_fails" and arguments["command"] == "solve.probe":
+            reply(message["id"], "a probe takes at most 10000 nodes", error=True)
+        elif MODE == "no_split" and arguments["command"] == "geometry.face.split":
+            reply(message["id"], "the datum plane does not cross the face", error=True)
+        elif MODE == "huge_mesh" and arguments["command"] == "mesh.tet.generate":
+            reply(message["id"], {{"bodies": [{{"nodes": 1000000}}]}})
         else:
             if arguments["command"] == "mesh.block":
                 n = min(arguments["params"]["divisions"])
@@ -84,8 +100,10 @@ FAKE = textwrap.dedent('''\
 class Fake:
     def __init__(self, folder: Path, mode="solve", commands=ANALYSIS_COMMANDS, reference=1.0, k=0.0, p=2):
         self.path = folder / "fieldcraft-cli"
+        self.log = folder / "commands.jsonl"
         self.path.write_text(f"#!{sys.executable}\n" + FAKE.format(
-            mode=mode, commands=list(commands), reference=reference, k=k, p=p, body=json.dumps(L_BRACKET)))
+            mode=mode, commands=list(commands), reference=reference, k=k, p=p, body=json.dumps(L_BRACKET),
+            log=str(self.log)))
         self.path.chmod(0o700)
         self.sha256 = file_digest(self.path)
 
@@ -331,7 +349,7 @@ class DfmCheck(unittest.TestCase):
         self.step.write_bytes(b"ISO-10303-21;")
 
     def run_check(self, sections=L_SECTIONS, tolerance=None, **fake):
-        engine = Fake(self.folder, commands=DFM_COMMANDS, **fake)
+        engine = self.engine = Fake(self.folder, commands=DFM_COMMANDS, **fake)
         return dfm(engine.path, self.step, {"metadata": {"thin_sections": sections}}, ALUMINIUM, 100.0, tolerance,
                    sha256=engine.sha256, known_answers=lambda: PASSED)
 
@@ -351,11 +369,81 @@ class DfmCheck(unittest.TestCase):
         self.assertEqual(report["skipped"], [{"section": "floor-ea651ad6", "reason":
                                               "it rests on the held base, so the cut presses it into the support"}])
 
+    def commands(self, command: str) -> list[dict]:
+        lines = self.engine.log.read_text().splitlines()
+        return [call["params"] for call in map(json.loads, lines) if call["command"] == command]
+
+    def test_the_force_acts_on_a_patch_at_the_free_edge_not_the_whole_face(self):
+        report = self.run_check()
+        self.assertTrue(report["findings"][0]["contact_patch"])
+        # The wall is held at its foot (z 8), so the patch is the top 6 mm, 6 mm wide about its middle.
+        planes = [(d["by"]["point"], d["by"]["normal"]) for d in self.commands("geometry.datum")][:3]
+        self.assertEqual(planes, [([4.0, 12.5, 44.0], [0.0, 0.0, 1.0]), ([4.0, 9.5, 29.0], [0.0, 1.0, 0.0]),
+                                  ([4.0, 15.5, 29.0], [-0.0, -1.0, -0.0])])
+        cut = [s for s in self.commands("model.set.create") if s["name"] == "cut"]
+        self.assertEqual(cut[0]["geometry"], [{"body": "Part-1", "face": "split:patch2:b"}])
+
+    def test_a_face_the_patch_cannot_be_cut_from_is_pushed_whole(self):
+        report = self.run_check(mode="no_split")
+        self.assertFalse(report["findings"][0]["contact_patch"])
+        cut = [s for s in self.commands("model.set.create") if s["name"] == "cut"]
+        self.assertEqual(cut[0]["geometry"][0]["face"], "F1:face:3")
+
+    def test_only_a_second_whole_face_push_on_one_face_is_dropped(self):
+        whole = {key: value for key, value in L_SECTIONS[1].items() if key not in ("span_directions", "attached")}
+        report = self.run_check(sections=[L_SECTIONS[1], {**whole, "id": "wall-a"}])
+        self.assertEqual([(f["id"], f["contact_patch"]) for f in report["findings"]],
+                         [("wall-9033f76a", True), ("wall-a", False)])
+        report = self.run_check(sections=[L_SECTIONS[1], {**L_SECTIONS[1], "id": "wall-a"}], mode="no_split")
+        self.assertEqual([f["id"] for f in report["findings"]], ["wall-9033f76a"])
+        self.assertIn("same whole face", report["skipped"][-1]["reason"])
+
+    def test_the_patch_sits_at_the_free_edge_away_from_the_held_one(self):
+        # The fin is narrower than the patch, so it is cut at its own sides.
+        sides = [([0.0, -2.5, 30.0], [0.0, 1.0, 0.0]), ([0.0, 2.5, 30.0], [0.0, -1.0, 0.0])]
+        self.assertEqual(patch_planes(FIN, 6.0), [([0.0, 0.0, 44.0], [0.0, 0.0, 1.0])] + sides)
+        flipped = {**FIN, "attached": [[False, True], [False, False]]}
+        self.assertEqual(patch_planes(flipped, 6.0), [([0.0, 0.0, 16.0], [0.0, 0.0, -1.0])] + sides)
+        held_round = {**L_SECTIONS[1], "attached": [[True, True], [True, True]]}
+        self.assertEqual(len(patch_planes(held_round, 6.0)), 4)
+        # Held nowhere on its edges (on a pedestal underneath, say): still pushed at an edge, the longest way.
+        loose = {**L_SECTIONS[1], "attached": [[False, False], [False, False]]}
+        self.assertEqual(patch_planes(loose, 6.0)[0], ([4.0, 12.5, 14.0], [0.0, 0.0, -1.0]))
+        # A wall shorter than the patch is cut at its foot, so the force stays off the base its face runs into.
+        stub = {**FIN, "span_mm": [4.0, 5.0], "centre_mm": [0.0, 0.0, 12.0]}
+        self.assertEqual(patch_planes(stub, 6.0)[0], ([0.0, 0.0, 10.0], [0.0, 0.0, 1.0]))
+        # A hole at the middle moves the centre onto material, but the patch is placed from the rectangle.
+        holed = {**L_SECTIONS[1], "centre_mm": [4.0, 12.5, 40.0], "middle_mm": [4.0, 12.5, 29.0]}
+        self.assertEqual(patch_planes(holed, 6.0), patch_planes(L_SECTIONS[1], 6.0))
+        parsed = thin_sections({"thin_sections": [holed]})[0]
+        self.assertEqual((parsed["centre_mm"], parsed["middle_mm"]), ([4.0, 12.5, 40.0], [4.0, 12.5, 29.0]))
+        older = {key: value for key, value in L_SECTIONS[1].items() if key not in ("span_directions", "attached")}
+        self.assertEqual(patch_planes(thin_sections({"thin_sections": [older]})[0], 6.0), [])
+
     def test_a_section_the_engine_cannot_solve_is_reported_not_checked(self):
         report = self.run_check(mode="too_big")
         self.assertEqual(report["findings"], [])
         reasons = {entry["section"]: entry["reason"] for entry in report["skipped"]}
         self.assertIn("max_factor_entries", reasons["wall-9033f76a"])
+        # Every coarser mesh was tried before giving up.
+        self.assertEqual(len(self.commands("solve.static")), len(DFM_CELLS))
+
+    def test_a_mesh_too_big_for_the_solver_is_not_solved(self):
+        report = self.run_check(mode="huge_mesh")
+        self.assertEqual(self.commands("solve.static"), [])
+        self.assertIn("degrees of freedom", report["skipped"][-1]["reason"])
+
+    def test_a_failed_probe_skips_that_section_and_the_check_still_reports(self):
+        report = self.run_check(sections=[L_SECTIONS[1], {**L_SECTIONS[1], "id": "wall-a"}], mode="probe_fails")
+        self.assertEqual(report["findings"], [])
+        self.assertEqual([entry["section"] for entry in report["skipped"]], ["wall-9033f76a", "wall-a"])
+        self.assertIn("10000 nodes", report["skipped"][0]["reason"])
+
+    def test_a_floor_whose_only_flat_face_is_the_held_base_is_not_pushed(self):
+        under_wall = {**L_SECTIONS[0], "id": "floor-x", "centre_mm": [4.0, 12.5, 4.0]}
+        report = self.run_check(sections=[under_wall])
+        self.assertEqual(report["skipped"], [{"section": "floor-x", "reason": "the only flat face beside it is the held base"}])
+        self.assertEqual(self.commands("solve.static"), [])
 
     def test_a_wall_turned_about_z_is_still_found_and_pushed_across(self):
         turn = math.radians(30)
@@ -455,11 +543,22 @@ class RealEngineTrial(HubCase):
         found = {finding["id"]: finding for finding in report["findings"]}
         self.assertTrue(report["known_answers"]["passed"])
         self.assertTrue(all(finding["converged"] for finding in report["findings"]), report["findings"])
-        # 100 N spread over the 8 x 42 x 25 mm wall's face: about a quarter of the 0.034 mm tip deflection under
-        # a 100 N end load (F L^3 / 3 E I); the floor rests on the held base.
-        self.assertGreater(found["wall-9033f76a"]["deflection_mm"], 0.005)
-        self.assertLess(found["wall-9033f76a"]["deflection_mm"], 0.012)
+        # 100 N at the top of the 8 x 42 x 25 mm wall: near the 0.034 mm of F L^3 / 3 E I for an end load,
+        # plus the give of the base under it. The floor rests on the held base.
+        self.assertTrue(found["wall-9033f76a"]["contact_patch"])
+        self.assertGreater(found["wall-9033f76a"]["deflection_mm"], 0.03)
+        self.assertLess(found["wall-9033f76a"]["deflection_mm"], 0.042)
         self.assertEqual([entry["section"] for entry in report["skipped"]], ["floor-ea651ad6"])
+
+    def test_a_fin_pushed_at_its_tip_bends_like_a_cantilever(self):
+        report = dfm(Path(ENGINE), STEP_FIXTURES / "fin.step", {"thin_sections": [FIN]}, ALUMINIUM, 100.0,
+                     known_answers=lambda: PASSED)
+        fin = report["findings"][0]
+        self.assertTrue(fin["converged"], fin)
+        # F L^3 / 3 E I is 9.3 mm for 100 N at the very tip of a 2 x 5 x 40 mm fin; the patch's middle is 3 mm
+        # lower (7.3 mm at 37 mm), and the base gives a little under it.
+        self.assertGreater(fin["deflection_mm"], 6.5)
+        self.assertLess(fin["deflection_mm"], 9.3)
 
     def test_a_plate_held_on_its_underside_is_not_solved(self):
         plate = {"id": "floor-plate", "kind": "floor", "thickness_mm": 10.0, "centre_mm": [-35.0, 0.0, 0.0],
