@@ -842,7 +842,7 @@ def loaded_face(faces: list[dict], section: dict, size: float, sides: tuple[int,
     """The flat face on either side of a section that covers its centre, and which side it is on.
 
     Of coplanar faces whose corners surround the centre, the smallest is taken: a face standing in another's
-    cutout lies inside the other's box.
+    cutout lies inside the other's box. A round face covers only its disc, not the corners of its box.
     """
     length = math.hypot(*section["normal"])
     normal = [c / length for c in section["normal"]]
@@ -852,7 +852,8 @@ def loaded_face(faces: list[dict], section: dict, size: float, sides: tuple[int,
         covering = [face for face in faces
                     if abs(sum(a * b for a, b in zip(face["normal"], normal))) >= 1 - 1e-6
                     and abs(sum(n * c for n, c in zip(face["normal"], point)) - face["offset"]) <= tol
-                    and all(face["low"][a] - tol <= point[a] <= face["high"][a] + tol for a in range(3))]
+                    and all(face["low"][a] - tol <= point[a] <= face["high"][a] + tol for a in range(3))
+                    and ("radius" not in face or math.dist(point, face["centre"]) <= face["radius"] + tol)]
         if covering:
             return min(covering, key=lambda face: sum(h - l for h, l in zip(face["high"], face["low"]))), side
     return None
@@ -898,7 +899,7 @@ def round_faces(unplaced: dict[str, tuple[list[list[float]], list[float]]], norm
         if all(abs(sum(n * c for n, c in zip(normal, p)) - offset) <= tol for p in points):
             radius = max(math.dist(p, centroid) for p in points)
             reach = [radius * math.sqrt(max(0.0, 1 - n * n)) for n in normal]
-            found.append({"face": face, "normal": normal, "offset": offset,
+            found.append({"face": face, "normal": normal, "offset": offset, "centre": centroid, "radius": radius,
                           "low": [c - r for c, r in zip(centroid, reach)],
                           "high": [c + r for c, r in zip(centroid, reach)]})
     return found
@@ -927,8 +928,19 @@ def plate_spans(sections: list[dict]) -> dict[str, float]:
             name = group[name]
         return name
 
-    def reach(s: dict) -> float:
-        return math.hypot(*s["span_mm"]) / 2
+    def corners(s: dict) -> list[list[float]]:
+        (u, v), (a, b) = s["span_directions"], s["span_mm"]
+        return [[c + i * a / 2 * x + j * b / 2 * y for c, x, y in zip(s["centre_mm"], u, v)]
+                for i in (-1, 1) for j in (-1, 1)]
+
+    def touching(a: dict, b: dict, tol: float) -> bool:
+        # Two rectangles in one plane touch unless one of their sides' directions separates them.
+        ca, cb = corners(a), corners(b)
+        for axis in a["span_directions"] + b["span_directions"]:
+            pa, pb = ([sum(x * y for x, y in zip(axis, p)) for p in c] for c in (ca, cb))
+            if min(pa) > max(pb) + tol or min(pb) > max(pa) + tol:
+                return False
+        return True
 
     pieces = [s for s in sections if "span_mm" in s]
     for i, a in enumerate(pieces):
@@ -938,8 +950,8 @@ def plate_spans(sections: list[dict]) -> dict[str, float]:
                            - math.hypot(*a["normal"]) * math.hypot(*b["normal"])) <= 1e-9
             apart = [x - y for x, y in zip(a["centre_mm"], b["centre_mm"])]
             coplanar = parallel and abs(sum(n * d for n, d in zip(a["normal"], apart))) / math.hypot(*a["normal"]) <= tol
-            if (coplanar and abs(a["thickness_mm"] - b["thickness_mm"]) <= tol
-                    and math.hypot(*apart) <= reach(a) + reach(b) + a["thickness_mm"]):
+            if coplanar and abs(a["thickness_mm"] - b["thickness_mm"]) <= tol and touching(a, b, 1e-6 * max(
+                    a["span_mm"] + b["span_mm"])):
                 group[root(a["id"])] = root(b["id"])
     widest: dict[str, float] = {}
     for s in pieces:
@@ -1049,6 +1061,7 @@ def dfm_section(binary: Path, step: Path, section: dict, material: Material, for
             change = relative_change(coarse["deflection_mm"], fine["deflection_mm"])
             return {**fine, "cells": [coarse_cells, fine_cells], "mesh_change": change,
                     "mesh_change_mm": abs(fine["deflection_mm"] - coarse["deflection_mm"]),
+                    "coarse_deflection_mm": coarse["deflection_mm"],
                     "finer_unsolved": finer_unsolved, "finer_timed_out": finer_timed_out}
     if solved:
         reason = f"FieldCraft solved it only on its coarsest mesh, so its convergence is unknown: {reason}"
@@ -1063,8 +1076,8 @@ def dfm(binary: Path, step: Path, report: Any, material: Material, force_n: floa
 
     Runs the known-answer checks first, then solves each section on the two finest mesh sizes the
     solver takes within its limits and the timeout, each in a fresh engine; a section whose
-    deflection changes by more than 1% and more than a micrometre between them, or that was solved only after a
-    finer mesh ran out of time, is reported as not converged. Simulated evidence: it never blocks or
+    deflection changes by more than 1% and more than a micrometre between them, whose meshes fall on either side of
+    the tolerance, or that was solved only after a finer mesh ran out of time, is reported as not converged. Simulated evidence: it never blocks or
     releases a program.
     """
     sections = thin_sections(report)
@@ -1096,7 +1109,9 @@ def dfm(binary: Path, step: Path, report: Any, material: Material, force_n: floa
                          "mesh_change_mm": result["mesh_change_mm"], "finer_unsolved": result["finer_unsolved"],
                          "converged": (change is not None and change <= MAX_CONVERGENCE_CHANGE
                                        or result["mesh_change_mm"] <= MAX_CONVERGENCE_CHANGE_MM)
-                         and not result["finer_timed_out"],
+                         and not result["finer_timed_out"]
+                         and (tolerance_mm is None or (abs(result["deflection_mm"]) > tolerance_mm)
+                              == (abs(result["coarse_deflection_mm"]) > tolerance_mm)),
                          "exceeds_tolerance": None if tolerance_mm is None
                          else abs(result["deflection_mm"]) > tolerance_mm})
     return {"evidence": "simulated", "advisory": True, "engine": engine(sha256), "step_sha256": file_digest(step),

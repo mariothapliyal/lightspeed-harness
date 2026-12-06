@@ -451,9 +451,10 @@ class DfmCheck(unittest.TestCase):
         main = {"id": "wall-main", "kind": "wall", "thickness_mm": 2.0, "span_mm": [30.9, 30.8],
                 "centre_mm": [18.0, 0.0, 18.8], "normal": [0.0, 1.0, 0.0],
                 "span_directions": [[0.0, 0.0, 1.0], [1.0, 0.0, 0.0]], "attached": [[False, True], [True, False]]}
-        leftover = {**main, "id": "wall-left", "span_mm": [7.3, 6.2], "centre_mm": [41.6, 0.0, 10.3]}
-        apart = {**leftover, "id": "wall-apart", "centre_mm": [141.6, 0.0, 10.3]}
-        behind = {**leftover, "id": "wall-behind", "centre_mm": [41.6, 5.0, 10.3]}
+        leftover = {**main, "id": "wall-left", "span_mm": [7.3, 6.2], "centre_mm": [36.5, 0.0, 10.3]}
+        # A separate pocket floor 1 mm past the leftover, across a wall: their enclosing circles overlap.
+        apart = {**leftover, "id": "wall-apart", "centre_mm": [43.7, 0.0, 10.3]}
+        behind = {**leftover, "id": "wall-behind", "centre_mm": [36.5, 5.0, 10.3]}
         self.assertEqual(plate_spans(thin_sections({"thin_sections": [main, leftover, apart, behind]})),
                          {"wall-main": 30.8, "wall-left": 30.8, "wall-apart": 6.2, "wall-behind": 6.2})
         wall = {**L_SECTIONS[1], "span_mm": [42.0, 60.0]}
@@ -531,6 +532,11 @@ class DfmCheck(unittest.TestCase):
         self.assertGreater(stiff["mesh_change"], MAX_CONVERGENCE_CHANGE)
         self.assertLess(stiff["mesh_change_mm"], 0.001)
         self.assertTrue(stiff["converged"])
+        # Unless the declared tolerance falls between them: then the difference decides the verdict.
+        split = self.run_check(sections=[L_SECTIONS[1]], tolerance=0.0005, reference=0.001, k=2.0)["findings"][0]
+        self.assertFalse(split["converged"])
+        self.assertTrue(self.run_check(sections=[L_SECTIONS[1]], tolerance=0.002, reference=0.001,
+                                       k=2.0)["findings"][0]["converged"])
         loose = self.run_check(sections=[L_SECTIONS[1]], reference=0.01, k=2.0)["findings"][0]
         self.assertGreater(loose["mesh_change_mm"], 0.001)
         self.assertFalse(loose["converged"])
@@ -611,6 +617,8 @@ class RoundBase(unittest.TestCase):
         self.assertEqual(loaded_face(faces, floor, 50.0, sides=(-1,))[0]["face"], "F1:face:1")
         self.assertIsNone(loaded_face(faces, {**floor, "centre_mm": [0.0, 0.0, 6.0]}, 50.0, sides=(-1,)))
         self.assertIsNone(loaded_face(faces, {**floor, "centre_mm": [20.0, 0.0, 1.0]}, 50.0, sides=(-1,)))
+        # Inside the disc's box but outside the disc: not on it.
+        self.assertIsNone(loaded_face(faces, {**floor, "centre_mm": [12.0, 12.0, 1.0]}, 50.0, sides=(-1,)))
 
 
 @unittest.skipUnless(ENGINE, "set LSH_FIELDCRAFT_TEST_BIN to the pinned release executable")
