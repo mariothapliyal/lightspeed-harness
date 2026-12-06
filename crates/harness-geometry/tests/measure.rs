@@ -419,6 +419,24 @@ fn thin_walls_and_floors_are_found_between_opposed_flat_faces() {
 }
 
 #[test]
+fn a_fin_is_held_only_at_its_foot() {
+    let fin = inspect("fin.step", "model/step", None);
+    let found: Vec<_> = fin
+        .thin_sections
+        .iter()
+        .map(|s| (s.thickness_mm, s.span_mm, s.span_directions[0], s.attached))
+        .collect();
+    let held_at_foot = [[true, false], [false, false]];
+    assert_eq!(
+        found,
+        [
+            (2.0, [40.0, 5.0], [0.0, 0.0, 1.0], held_at_foot),
+            (5.0, [40.0, 2.0], [0.0, 0.0, 1.0], held_at_foot),
+        ]
+    );
+}
+
+#[test]
 fn reports_stored_before_thin_sections_read_back_with_none() {
     let mut stored = serde_json::to_value(inspect("block.step", "model/step", None)).unwrap();
     stored.as_object_mut().unwrap().remove("thin_sections");

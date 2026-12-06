@@ -678,16 +678,19 @@ def record_simulation(hub: Hub, binary: Path, experiment: str, arm: str, spec: B
 
 
 # Advisory DFM: the whole uploaded part under the cut, at each thin section the STEP reader found.
-DFM_CELLS = (4, 6)  # tet10 edges across each section: coarse, then fine
+# tet10 edges across each section, coarse then fine; a part too big for the solver steps down.
+DFM_CELLS = ((6, 9), (4, 6), (3, 4), (2, 3))
+CONTACT_MM = 6.0
 MAX_SECTIONS = 8
 MAX_REPORT_BYTES = 4 * 1024 * 1024
-DFM_COMMANDS = ("geometry.open", "geometry.bodies", "mesh.size.set", "mesh.tet.generate", "model.set.create",
+DFM_COMMANDS = ("geometry.open", "geometry.bodies", "geometry.datum", "geometry.face.split", "mesh.size.set", "mesh.tet.generate", "model.set.create",
                 "model.material.create", "model.section.create", "model.boundary_condition.create",
                 "model.load.create", "model.step.create", "solve.static", "solve.probe")
 DFM_ASSUMPTIONS = (
     "simulated, not measured: advisory until checked against measured X1 cuts; it never blocks a program",
     "the part is held rigidly on its lowest flat faces in the file's Z, as a vise or fixture plate would",
-    "the tool's peak force acts across each section, spread over the face it cuts, one section at a time",
+    "the tool's peak force acts on a square patch of the face it cuts, at the section's free edge (its middle "
+    "when every edge is held), one section at a time; the patch's mean movement is reported",
     "linear elastic and small deflection; clamping force, contact and heat are not modelled",
 )
 NOT_CHECKED = (
@@ -724,8 +727,53 @@ def thin_sections(report: Any) -> list[dict]:
         parsed.append({"id": _text("section id", section.get("id")), "kind": _text("section kind", section.get("kind")),
                        "thickness_mm": _finite("thickness_mm", section.get("thickness_mm"), positive=True),
                        "centre_mm": [_finite("centre_mm", c) for c in centre],
-                       "normal": [_finite("normal", c) for c in normal]})
+                       "normal": [_finite("normal", c) for c in normal], **extent(section)})
     return sorted(parsed, key=lambda section: (section["thickness_mm"], section["id"]))
+
+
+def extent(section: dict) -> dict:
+    """The section's spans, their directions and held edges, when the report has them (older reports do not)."""
+    span, directions, attached = section.get("span_mm"), section.get("span_directions"), section.get("attached")
+    try:
+        span = [_finite("span_mm", c, positive=True) for c in span]
+        directions = [[_finite("span_directions", c) for c in d] for d in directions]
+        attached = [[bool(e) for e in a] for a in attached]
+    except (FieldCraftError, TypeError):
+        return {}
+    if not (len(span) == len(directions) == len(attached) == 2 and all(len(d) == 3 for d in directions)
+            and all(len(a) == 2 for a in attached) and all(abs(math.hypot(*d) - 1) < 1e-6 for d in directions)):
+        return {}
+    return {"span_mm": span, "span_directions": directions, "attached": attached}
+
+
+def patch_planes(section: dict, contact_mm: float) -> list[tuple[list[float], list[float]]]:
+    """Planes (point, normal toward the patch) that cut a contact_mm square out of the section's face.
+
+    The patch sits at a free edge, preferring one whose opposite edge is held, mid-way along it; when
+    every edge is held, or the report does not say, it sits in the middle.
+    """
+    if "span_mm" not in section:
+        return []
+    centre, planes = section["centre_mm"], []
+    free = [(i, end) for i in range(2) for end in range(2) if not section["attached"][i][end]]
+    free.sort(key=lambda edge: (not section["attached"][edge[0]][1 - edge[1]], -section["span_mm"][edge[0]]))
+    if free and len(free) < 4:
+        i, end = free[0]
+        sign = 1 if end else -1
+        d = section["span_directions"][i]
+        if section["span_mm"][i] > contact_mm:
+            at = sign * (section["span_mm"][i] / 2 - contact_mm)
+            planes.append(([c + at * x for c, x in zip(centre, d)], [sign * x for x in d]))
+        across = [1 - i]
+    else:
+        across = [0, 1]
+    for j in across:
+        d = section["span_directions"][j]
+        if section["span_mm"][j] > contact_mm:
+            for sign in (1, -1):
+                at = -sign * contact_mm / 2
+                planes.append(([c + at * x for c, x in zip(centre, d)], [sign * x for x in d]))
+    return planes
 
 
 def plane(points: list[list[float]], tol: float) -> tuple[list[float], float] | None:
@@ -799,9 +847,13 @@ def held_faces(faces: list[dict], base: float, size: float) -> list[str]:
             if abs(face["normal"][2]) >= 1 - 1e-6 and face["high"][2] - base <= 1e-6 * size]
 
 
-def dfm_session(binary: Path, step: Path, sections: list[dict], material: Material, force_n: float,
-                cells: int, *, sha256: str, timeout_s: float, scratch: str | None) -> dict:
-    """One mesh: the part held on its base, each section's faces refined and loaded in its own step."""
+class TooBig(FieldCraftError):
+    """FieldCraft could not solve this mesh within its limits; a coarser one may fit."""
+
+
+def dfm_session(binary: Path, step: Path, section: dict, material: Material, force_n: float, cells: int,
+                contact_mm: float, *, sha256: str, timeout_s: float, scratch: str | None) -> dict:
+    """One section on one mesh: the part held on its base, a patch of the section's face pushed."""
     with tempfile.TemporaryDirectory(prefix=".lsh-fea-", dir=scratch) as directory, \
             Worker(binary, Path(directory), sha256=sha256, timeout_s=timeout_s) as worker:
         worker.require(*DFM_COMMANDS)
@@ -818,59 +870,85 @@ def dfm_session(binary: Path, step: Path, sections: list[dict], material: Materi
         held = held_faces(faces, low[2], size)
         if not held:
             raise FieldCraftError("the part has no flat face at its lowest Z to hold it by")
-        results, skipped, loaded = {}, {}, []
-        for index, section in enumerate(sections):
-            found = loaded_face(faces, section, size)
-            if found is None:
-                skipped[section["id"]] = "no flat face of the design lies on either side of it"
+        found = loaded_face(faces, section, size)
+        if found is None:
+            return {"held": held, "skipped": "no flat face of the design lies on either side of it"}
+        face, side = found
+        if face["face"] in held:
+            return {"held": held, "skipped": "the only flat face beside it is the held base"}
+        back = loaded_face(faces, section, size, sides=(-side,))
+        if back is not None and back[0]["face"] in held:
+            return {"held": held, "skipped": "it rests on the held base, so the cut presses it into the support"}
+        patch = face["face"]
+        for index, (point, normal) in enumerate(patch_planes(section, contact_mm)):
+            worker.execute("geometry.datum", {"name": f"patch{index}",
+                                              "by": {"type": "point_normal", "point": point, "normal": normal}})
+            try:
+                worker.execute("geometry.face.split", {"name": f"patch{index}", "face": {"body": name, "face": patch},
+                                                       "datum": f"patch{index}"})
+            except FieldCraftError:
+                if not worker.alive():
+                    raise
                 continue
-            face, side = found
-            back = loaded_face(faces, section, size, sides=(-side,))
-            if back is not None and back[0]["face"] in held:
-                skipped[section["id"]] = "it rests on the held base, so the cut presses it into the support"
-                continue
-            on = [face["face"]] + ([back[0]["face"]] if back is not None else [])
-            worker.execute("mesh.size.set", {"name": f"section{index}", "size": section["thickness_mm"] / cells,
-                                             "faces": [{"body": name, "face": f} for f in on]})
-            loaded.append((index, section, face, side))
-        if not loaded:
-            return {"held": held, "results": results, "skipped": skipped}
-        # Away from the sections the part only carries the load to the base, so it is meshed coarser.
-        coarsest = max(math.dist(low, high) / (5 * cells), sections[0]["thickness_mm"] / cells)
-        worker.execute("mesh.tet.generate", {"order": "quadratic", "size": coarsest})
+            patch = f"split:patch{index}:b"
+        on = [patch] + ([back[0]["face"]] if back is not None else [])
+        worker.execute("mesh.size.set", {"name": "section", "size": section["thickness_mm"] / cells,
+                                         "faces": [{"body": name, "face": f} for f in on]})
+        # Away from the section the part only carries the load to the base, so it is meshed coarser.
+        coarsest = max(math.dist(low, high) / (5 * cells), section["thickness_mm"] / cells)
+        mesh = worker.execute("mesh.tet.generate", {"order": "quadratic", "size": coarsest})
+        nodes = sum(number(b.get("nodes", 0)) for b in mesh.get("bodies", [])) if isinstance(mesh, dict) else 0
+        if 3 * nodes > MAX_DOFS:
+            raise TooBig(f"{3 * nodes:.0f} degrees of freedom, more than {MAX_DOFS}")
         for command, params in model(name, material):
             worker.execute(command, params)
         worker.execute("model.set.create", {"name": "held", "geometry": [{"body": name, "face": f} for f in held]})
         worker.execute("model.boundary_condition.create", {"name": "held", "type": "fixed", "target": {"set": "held"}})
-        for index, section, face, side in loaded:
-            length = math.hypot(*section["normal"])
-            direction = [-side * c / length + 0.0 for c in section["normal"]]
-            worker.execute("model.set.create", {"name": f"cut{index}", "geometry": [{"body": name, "face": face["face"]}]})
-            worker.execute("model.load.create", {"name": f"cut{index}", "type": "force", "target": {"set": f"cut{index}"},
-                                                 "vector": [force_n * c for c in direction]})
-            worker.execute("model.step.create", {"name": f"Cut{index}", "procedure": {"type": "static"},
-                                                 "boundary_conditions": ["held"], "loads": [f"cut{index}"]})
-            try:
-                worker.execute("solve.static", {"step": f"Cut{index}", "max_dofs": MAX_DOFS})
-            except FieldCraftError as error:
-                if not worker.alive():
-                    raise
-                skipped[section["id"]] = f"FieldCraft did not solve it: {error}"
-                continue
-            probe = worker.execute("solve.probe", {"step": f"Cut{index}", "set": f"cut{index}"})
-            results[section["id"]] = {"face": face["face"], "direction": direction,
-                                      "deflection_mm": sum(mean(probe, "displacement", a) * direction[a] for a in range(3))}
-    return {"held": held, "results": results, "skipped": skipped}
+        length = math.hypot(*section["normal"])
+        direction = [-side * c / length + 0.0 for c in section["normal"]]
+        worker.execute("model.set.create", {"name": "cut", "geometry": [{"body": name, "face": patch}]})
+        worker.execute("model.load.create", {"name": "cut", "type": "force", "target": {"set": "cut"},
+                                             "vector": [force_n * c for c in direction]})
+        worker.execute("model.step.create", {"name": "Cut", "procedure": {"type": "static"},
+                                             "boundary_conditions": ["held"], "loads": ["cut"]})
+        try:
+            worker.execute("solve.static", {"step": "Cut", "max_dofs": MAX_DOFS})
+            probe = worker.execute("solve.probe", {"step": "Cut", "set": "cut"})
+        except FieldCraftError as error:
+            if not worker.alive():
+                raise
+            raise TooBig(str(error)) from error
+    return {"held": held, "face": face["face"], "patch": patch != face["face"], "direction": direction,
+            "deflection_mm": sum(mean(probe, "displacement", a) * direction[a] for a in range(3))}
+
+
+def dfm_section(binary: Path, step: Path, section: dict, material: Material, force_n: float, contact_mm: float,
+                **engine: Any) -> dict:
+    """A section solved on the finest pair of meshes the solver takes."""
+    reason = ""
+    for coarse_cells, fine_cells in DFM_CELLS:
+        try:
+            fine = dfm_session(binary, step, section, material, force_n, fine_cells, contact_mm, **engine)
+            if "skipped" in fine:
+                return fine
+            coarse = dfm_session(binary, step, section, material, force_n, coarse_cells, contact_mm, **engine)
+        except TooBig as error:
+            reason = str(error)
+            continue
+        change = relative_change(coarse["deflection_mm"], fine["deflection_mm"])
+        return {**fine, "cells": [coarse_cells, fine_cells], "mesh_change": change}
+    return {"skipped": f"FieldCraft did not solve it on any mesh: {reason}"}
 
 
 def dfm(binary: Path, step: Path, report: Any, material: Material, force_n: float, tolerance_mm: float | None = None,
-        *, sha256: str = FIELDCRAFT_SHA256, timeout_s: float = DEFAULT_TIMEOUT_S, scratch: str | None = None,
-        known_answers: Callable[[], dict] | None = None) -> dict:
+        *, contact_mm: float = CONTACT_MM, sha256: str = FIELDCRAFT_SHA256, timeout_s: float = DEFAULT_TIMEOUT_S,
+        scratch: str | None = None, known_answers: Callable[[], dict] | None = None) -> dict:
     """Advisory: how far each thin section moves under the tool's peak force, solved on the whole part.
 
-    Runs the known-answer checks first, then solves at two mesh sizes; a section whose deflection
-    changes by more than 1% between them is reported as not converged. Simulated evidence: it never
-    blocks or releases a program.
+    Runs the known-answer checks first, then solves each section on two mesh sizes, stepping down to
+    coarser pairs when the solver's limits are reached; a section whose deflection changes by more
+    than 1% between them is reported as not converged. Simulated evidence: it never blocks or
+    releases a program.
     """
     sections = thin_sections(report)
     passed = (known_answers or (lambda: oracle(binary, sha256=sha256, scratch=scratch)))()
@@ -879,32 +957,30 @@ def dfm(binary: Path, step: Path, report: Any, material: Material, force_n: floa
         raise FieldCraftError(f"the known-answer checks failed ({', '.join(failing)}); nothing was checked")
     checked, beyond = sections[:MAX_SECTIONS], sections[MAX_SECTIONS:]
     skipped = [{"section": s["id"], "reason": f"only the {MAX_SECTIONS} thinnest sections are solved"} for s in beyond]
-    findings, held = [], []
-    if checked:
-        coarse, fine = (dfm_session(binary, step, checked, material, force_n, cells, sha256=sha256,
-                                    timeout_s=timeout_s, scratch=scratch) for cells in DFM_CELLS)
-        held = fine["held"]
-        skipped += [{"section": key, "reason": reason} for key, reason in fine["skipped"].items()]
-        skipped += [{"section": key, "reason": f"coarse mesh: {reason}"} for key, reason in coarse["skipped"].items()
-                    if key not in fine["skipped"]]
-        for section in checked:
-            result = fine["results"].get(section["id"])
-            if result is None:
-                continue
-            if section["id"] not in coarse["results"]:
-                continue
-            change = relative_change(coarse["results"][section["id"]]["deflection_mm"], result["deflection_mm"])
-            converged = change is not None and change <= MAX_CONVERGENCE_CHANGE
-            findings.append({**section, "loaded_face": result["face"], "force_direction": result["direction"],
-                             "deflection_mm": result["deflection_mm"], "mesh_change": change, "converged": converged,
-                             "exceeds_tolerance": None if tolerance_mm is None
-                             else abs(result["deflection_mm"]) > tolerance_mm})
+    findings, held, faces = [], [], {}
+    for section in checked:
+        result = dfm_section(binary, step, section, material, force_n, contact_mm,
+                             sha256=sha256, timeout_s=timeout_s, scratch=scratch)
+        held = result.get("held", held)
+        if "skipped" in result:
+            skipped.append({"section": section["id"], "reason": result["skipped"]})
+            continue
+        if result["face"] in faces and not result["patch"]:
+            skipped.append({"section": section["id"], "reason": f"pushed on the same face as {faces[result['face']]}"})
+            continue
+        faces.setdefault(result["face"], section["id"])
+        change = result["mesh_change"]
+        findings.append({**section, "loaded_face": result["face"], "force_direction": result["direction"],
+                         "contact_patch": result["patch"], "deflection_mm": result["deflection_mm"],
+                         "mesh_cells": result["cells"], "mesh_change": change,
+                         "converged": change is not None and change <= MAX_CONVERGENCE_CHANGE,
+                         "exceeds_tolerance": None if tolerance_mm is None
+                         else abs(result["deflection_mm"]) > tolerance_mm})
     return {"evidence": "simulated", "advisory": True, "engine": engine(sha256), "step_sha256": file_digest(step),
-            "force_n": force_n, "tolerance_mm": tolerance_mm,
+            "force_n": force_n, "tolerance_mm": tolerance_mm, "contact_mm": contact_mm,
             "material": {"young_mpa": material.young_mpa, "poisson": material.poisson,
                          "density_t_per_mm3": material.density},
-            "mesh_cells_across_each_section": list(DFM_CELLS), "held_faces": held,
-            "assumptions": list(DFM_ASSUMPTIONS), "not_checked": list(NOT_CHECKED),
+            "held_faces": held, "assumptions": list(DFM_ASSUMPTIONS), "not_checked": list(NOT_CHECKED),
             "findings": findings, "skipped": skipped, "known_answers": passed}
 
 
@@ -951,6 +1027,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     check.add_argument("--material", required=True,
                        help='JSON: {"young_mpa": ..., "poisson": ..., "density_t_per_mm3": ...}')
     check.add_argument("--tolerance-mm", type=float, help="flag sections that move more than this")
+    check.add_argument("--contact-mm", type=float, default=CONTACT_MM,
+                       help="side of the square patch the force acts on, about the tool's diameter (mm)")
     args = parser.parse_args(argv)
     try:
         if args.action == "oracle":
@@ -962,7 +1040,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise FieldCraftError("--material is not JSON") from error
             force = _finite("--force-n", args.force_n, positive=True)
             tolerance = None if args.tolerance_mm is None else _finite("--tolerance-mm", args.tolerance_mm, positive=True)
-            report = dfm(args.fieldcraft, args.step, read_json(args.report, MAX_REPORT_BYTES), material, force, tolerance)
+            report = dfm(args.fieldcraft, args.step, read_json(args.report, MAX_REPORT_BYTES), material, force, tolerance,
+                         contact_mm=_finite("--contact-mm", args.contact_mm, positive=True))
         else:
             spec = read_spec(args.spec)
             hub = Hub(args.root, args.tenant, args.actor, lsh=args.lsh)
