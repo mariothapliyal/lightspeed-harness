@@ -389,12 +389,34 @@ class DfmCheck(unittest.TestCase):
         cut = [s for s in self.commands("model.set.create") if s["name"] == "cut"]
         self.assertEqual(cut[0]["geometry"][0]["face"], "F1:face:3")
 
+    def test_only_a_second_whole_face_push_on_one_face_is_dropped(self):
+        whole = {key: value for key, value in L_SECTIONS[1].items() if key not in ("span_directions", "attached")}
+        report = self.run_check(sections=[L_SECTIONS[1], {**whole, "id": "wall-a"}])
+        self.assertEqual([(f["id"], f["contact_patch"]) for f in report["findings"]],
+                         [("wall-9033f76a", True), ("wall-a", False)])
+        report = self.run_check(sections=[L_SECTIONS[1], {**L_SECTIONS[1], "id": "wall-a"}], mode="no_split")
+        self.assertEqual([f["id"] for f in report["findings"]], ["wall-9033f76a"])
+        self.assertIn("same whole face", report["skipped"][-1]["reason"])
+
     def test_the_patch_sits_at_the_free_edge_away_from_the_held_one(self):
-        self.assertEqual(patch_planes(FIN, 6.0), [([0.0, 0.0, 44.0], [0.0, 0.0, 1.0])])
+        # The fin is narrower than the patch, so it is cut at its own sides.
+        sides = [([0.0, -2.5, 30.0], [0.0, 1.0, 0.0]), ([0.0, 2.5, 30.0], [0.0, -1.0, 0.0])]
+        self.assertEqual(patch_planes(FIN, 6.0), [([0.0, 0.0, 44.0], [0.0, 0.0, 1.0])] + sides)
         flipped = {**FIN, "attached": [[False, True], [False, False]]}
-        self.assertEqual(patch_planes(flipped, 6.0), [([0.0, 0.0, 16.0], [-0.0, -0.0, -1.0])])
+        self.assertEqual(patch_planes(flipped, 6.0), [([0.0, 0.0, 16.0], [0.0, 0.0, -1.0])] + sides)
         held_round = {**L_SECTIONS[1], "attached": [[True, True], [True, True]]}
         self.assertEqual(len(patch_planes(held_round, 6.0)), 4)
+        # Held nowhere on its edges (on a pedestal underneath, say): still pushed at an edge, the longest way.
+        loose = {**L_SECTIONS[1], "attached": [[False, False], [False, False]]}
+        self.assertEqual(patch_planes(loose, 6.0)[0], ([4.0, 12.5, 14.0], [0.0, 0.0, -1.0]))
+        # A wall shorter than the patch is cut at its foot, so the force stays off the base its face runs into.
+        stub = {**FIN, "span_mm": [4.0, 5.0], "centre_mm": [0.0, 0.0, 12.0]}
+        self.assertEqual(patch_planes(stub, 6.0)[0], ([0.0, 0.0, 10.0], [0.0, 0.0, 1.0]))
+        # A hole at the middle moves the centre onto material, but the patch is placed from the rectangle.
+        holed = {**L_SECTIONS[1], "centre_mm": [4.0, 12.5, 40.0], "middle_mm": [4.0, 12.5, 29.0]}
+        self.assertEqual(patch_planes(holed, 6.0), patch_planes(L_SECTIONS[1], 6.0))
+        parsed = thin_sections({"thin_sections": [holed]})[0]
+        self.assertEqual((parsed["centre_mm"], parsed["middle_mm"]), ([4.0, 12.5, 40.0], [4.0, 12.5, 29.0]))
         older = {key: value for key, value in L_SECTIONS[1].items() if key not in ("span_directions", "attached")}
         self.assertEqual(patch_planes(thin_sections({"thin_sections": [older]})[0], 6.0), [])
 

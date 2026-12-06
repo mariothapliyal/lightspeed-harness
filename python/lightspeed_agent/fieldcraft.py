@@ -743,36 +743,43 @@ def extent(section: dict) -> dict:
     if not (len(span) == len(directions) == len(attached) == 2 and all(len(d) == 3 for d in directions)
             and all(len(a) == 2 for a in attached) and all(abs(math.hypot(*d) - 1) < 1e-6 for d in directions)):
         return {}
-    return {"span_mm": span, "span_directions": directions, "attached": attached}
+    middle = section.get("middle_mm", section.get("centre_mm"))
+    try:
+        middle = [_finite("middle_mm", c) for c in middle]
+    except (FieldCraftError, TypeError):
+        return {}
+    if len(middle) != 3:
+        return {}
+    return {"span_mm": span, "span_directions": directions, "attached": attached, "middle_mm": middle}
 
 
 def patch_planes(section: dict, contact_mm: float) -> list[tuple[list[float], list[float]]]:
     """Planes (point, normal toward the patch) that cut a contact_mm square out of the section's face.
 
     The patch sits at a free edge, preferring one whose opposite edge is held, mid-way along it; when
-    every edge is held, or the report does not say, it sits in the middle.
+    every edge is held it sits in the middle, and when the report does not say there is none. A
+    section narrower than the patch is cut at its own edges, so the force stays on the section
+    even where its face carries on into the rest of the part.
     """
     if "span_mm" not in section:
         return []
-    centre, planes = section["centre_mm"], []
+    middle, planes = section.get("middle_mm", section["centre_mm"]), []
     free = [(i, end) for i in range(2) for end in range(2) if not section["attached"][i][end]]
     free.sort(key=lambda edge: (not section["attached"][edge[0]][1 - edge[1]], -section["span_mm"][edge[0]]))
-    if free and len(free) < 4:
+    if free:
         i, end = free[0]
         sign = 1 if end else -1
         d = section["span_directions"][i]
-        if section["span_mm"][i] > contact_mm:
-            at = sign * (section["span_mm"][i] / 2 - contact_mm)
-            planes.append(([c + at * x for c, x in zip(centre, d)], [sign * x for x in d]))
+        at = sign * (section["span_mm"][i] / 2 - min(contact_mm, section["span_mm"][i]))
+        planes.append(([c + at * x for c, x in zip(middle, d)], [sign * x for x in d]))
         across = [1 - i]
     else:
         across = [0, 1]
     for j in across:
         d = section["span_directions"][j]
-        if section["span_mm"][j] > contact_mm:
-            for sign in (1, -1):
-                at = -sign * contact_mm / 2
-                planes.append(([c + at * x for c, x in zip(centre, d)], [sign * x for x in d]))
+        half = min(contact_mm, section["span_mm"][j]) / 2
+        for sign in (1, -1):
+            planes.append(([c - sign * half * x for c, x in zip(middle, d)], [sign * x for x in d]))
     return planes
 
 
@@ -965,10 +972,12 @@ def dfm(binary: Path, step: Path, report: Any, material: Material, force_n: floa
         if "skipped" in result:
             skipped.append({"section": section["id"], "reason": result["skipped"]})
             continue
-        if result["face"] in faces and not result["patch"]:
-            skipped.append({"section": section["id"], "reason": f"pushed on the same face as {faces[result['face']]}"})
-            continue
-        faces.setdefault(result["face"], section["id"])
+        if not result["patch"]:
+            if result["face"] in faces:
+                skipped.append({"section": section["id"],
+                                "reason": f"pushed on the same whole face as {faces[result['face']]}"})
+                continue
+            faces[result["face"]] = section["id"]
         change = result["mesh_change"]
         findings.append({**section, "loaded_face": result["face"], "force_direction": result["direction"],
                          "contact_patch": result["patch"], "deflection_mm": result["deflection_mm"],
