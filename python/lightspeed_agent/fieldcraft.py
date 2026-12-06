@@ -930,7 +930,7 @@ def plate_spans(sections: list[dict]) -> dict[str, float]:
 
     def corners(s: dict) -> list[list[float]]:
         (u, v), (a, b) = s["span_directions"], s["span_mm"]
-        return [[c + i * a / 2 * x + j * b / 2 * y for c, x, y in zip(s["centre_mm"], u, v)]
+        return [[c + i * a / 2 * x + j * b / 2 * y for c, x, y in zip(s.get("middle_mm") or s["centre_mm"], u, v)]
                 for i in (-1, 1) for j in (-1, 1)]
 
     def touching(a: dict, b: dict, tol: float) -> bool:

@@ -457,6 +457,10 @@ class DfmCheck(unittest.TestCase):
         behind = {**leftover, "id": "wall-behind", "centre_mm": [36.5, 5.0, 10.3]}
         self.assertEqual(plate_spans(thin_sections({"thin_sections": [main, leftover, apart, behind]})),
                          {"wall-main": 30.8, "wall-left": 30.8, "wall-apart": 6.2, "wall-behind": 6.2})
+        # The spans are centred on the middle of the piece, not on its probe point.
+        probed = {**leftover, "id": "wall-probed", "centre_mm": [40.0, 0.0, 10.3], "middle_mm": [36.5, 0.0, 10.3]}
+        self.assertEqual(plate_spans(thin_sections({"thin_sections": [main, probed]})),
+                         {"wall-main": 30.8, "wall-probed": 30.8})
         wall = {**L_SECTIONS[1], "span_mm": [42.0, 60.0]}
         report = self.run_check(sections=[wall, {**wall, "id": "wall-left", "span_mm": [6.0, 6.0],
                                                  "centre_mm": [4.0, 12.5, 45.0], "middle_mm": [4.0, 12.5, 45.0]}])
