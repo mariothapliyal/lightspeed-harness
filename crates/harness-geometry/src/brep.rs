@@ -1144,6 +1144,65 @@ mod tests {
     }
 
     #[test]
+    fn a_floor_with_an_off_centre_deep_groove_sits_on_the_face_it_shares() {
+        let mut faces = vec![rect(0.0, 80.0, 0.0, 80.0, 0.0, false)];
+        for (x0, x1) in [(0.0, 20.0), (21.0, 80.0)] {
+            faces.push(rect(x0, x1, 0.0, 80.0, 2.0, true));
+        }
+        faces.push(rect(20.0, 21.0, 0.0, 80.0, 0.8, true));
+        let found = sections(faces);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!((found[0].thickness_mm - 0.8).abs() < 1e-12, "{found:?}");
+        // Half the web's thickness above the shared bottom face, though the centre is on the full floor.
+        assert!((found[0].centre_mm[2] - 0.4).abs() < 1e-9, "{found:?}");
+        assert!(found[0].centre_mm[0] > 21.0, "{found:?}");
+    }
+
+    #[test]
+    fn a_slanted_plate_is_centred_on_its_reach() {
+        let tri = |z: f64, up: bool| {
+            let mut corners = vec![[0.0, 0.0, z], [40.0, 0.0, z], [0.0, 40.0, z]];
+            if !up {
+                corners.reverse();
+            }
+            flat(&corners, [0.0, 0.0, if up { 1.0 } else { -1.0 }])
+        };
+        let found = sections(vec![tri(2.0, true), tri(0.0, false)]);
+        let Some(largest) = found
+            .iter()
+            .max_by(|a, b| a.span_mm[1].total_cmp(&b.span_mm[1]))
+        else {
+            panic!("no section");
+        };
+        let Some(middle) = largest.middle_mm else {
+            panic!("no middle");
+        };
+        // Each span runs from the plate's square corner, centred on the middle.
+        for (span, direction) in largest.span_mm.iter().zip(largest.span_directions) {
+            let along: f64 = middle.iter().zip(direction).map(|(m, d)| m * d).sum();
+            assert!((along.abs() - span / 2.0).abs() < 1e-9, "{largest:?}");
+        }
+    }
+
+    #[test]
+    fn a_fin_on_a_narrow_shoulder_is_held_at_its_foot() {
+        // A 2 mm fin standing on the flat top of a round base, only 0.5 mm wider each side.
+        let mut faces = slab_x(0.0, 2.0, (0.0, 5.0), (0.0, 40.0));
+        faces.push(rect(-0.5, 2.5, 0.0, 5.0, 0.0, true));
+        let found = sections(faces);
+        let walls: Vec<_> = found
+            .iter()
+            .filter(|s| s.kind == SectionKind::Wall)
+            .collect();
+        assert_eq!(walls.len(), 1, "{found:?}");
+        assert_eq!(
+            walls[0].attached.iter().flatten().filter(|&&a| a).count(),
+            1,
+            "{walls:?}"
+        );
+    }
+
+    #[test]
     fn a_triangular_plate_is_sampled_inside_its_slanted_edge() {
         let tri = |z: f64, up: bool| {
             let mut corners = vec![[0.0, 0.0, z], [10.0, 0.0, z], [0.0, 10.0, z]];

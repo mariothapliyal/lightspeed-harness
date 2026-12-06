@@ -518,14 +518,15 @@ impl Piece<'_> {
 }
 
 /// Whether a flat face of another direction carries the edge at `point`: one
-/// facing back across it, on the edge's plane, beside the section's faces.
+/// facing back across it, on the edge's plane, just past the section's faces,
+/// so a narrow shoulder still holds it.
 fn held_across(class: &Class, point: Vec3, outward: Vec3, thickness: f64) -> bool {
     let reach = 1e3 * class.tol;
     class.planes.iter().any(|plane| {
         dot(plane.outward, outward) < -1.0 + 1e-6
             && (dot(point, plane.outward) - plane.offset).abs() <= reach
             && [1.0, -1.0].into_iter().any(|side| {
-                let probe = add(point, scale(class.direction, side * thickness));
+                let probe = add(point, scale(class.direction, side * 0.6 * thickness));
                 contains(
                     &plane.loops,
                     plane.u,
@@ -649,12 +650,16 @@ fn rectangle_section(
     let mut thickness = f64::INFINITY;
     let (mut lowest, mut highest) = (f64::INFINITY, f64::NEG_INFINITY);
     let mut nearest: Option<([f64; 2], Interval, f64)> = None;
+    let mut thinnest: Option<Interval> = None;
     for i in i0..=i1 {
         for j in j0..=j1 {
             let Some(&interval) = piece.material.get(&(i, j)) else {
                 continue;
             };
-            thickness = thickness.min(interval.thickness());
+            if interval.thickness() < thickness {
+                thickness = interval.thickness();
+                thinnest = Some(interval);
+            }
             lowest = lowest.min(interval.bottom);
             highest = highest.max(interval.top);
             let c = grid.centre(i, j);
@@ -671,7 +676,18 @@ fn rectangle_section(
         }
     }
     let (site, interval, _) = nearest?;
-    let mid = 0.5 * (interval.bottom + interval.top);
+    // Where the site is thicker than the web under a groove, the section sits on
+    // the face they share, so a face lies half its thickness either side of it.
+    let mid = match thinnest {
+        Some(web) if interval.thickness() > thickness + tol => {
+            if (web.bottom - interval.bottom).abs() <= tol {
+                interval.bottom + 0.5 * thickness
+            } else {
+                interval.top - 0.5 * thickness
+            }
+        }
+        _ => 0.5 * (interval.bottom + interval.top),
+    };
     let nv = grid.nv();
     let solid = |i: usize, j: usize| {
         piece.taken(i, j)
@@ -746,9 +762,13 @@ fn rectangle_section(
         scale(direction, mid),
         add(scale(u, site[0]), scale(v, site[1])),
     );
-    let rectangle_middle = add(
+    // The middle of the reach, which the spans are centred on.
+    let reach_middle = add(
         scale(direction, mid),
-        add(scale(u, middle[0]), scale(v, middle[1])),
+        add(
+            scale(u, 0.5 * (grid.us[u_first] + grid.us[u_last + 1])),
+            scale(v, 0.5 * (grid.vs[v_first] + grid.vs[v_last + 1])),
+        ),
     );
     let order = if spans[0] >= spans[1] { [0, 1] } else { [1, 0] };
     let axes = [u, v];
@@ -786,7 +806,7 @@ fn rectangle_section(
             axes[order[1]].map(|c| c + 0.0),
         ],
         attached: [attached[order[0]], attached[order[1]]],
-        middle_mm: Some(rectangle_middle.map(|c| c + 0.0)),
+        middle_mm: Some(reach_middle.map(|c| c + 0.0)),
     };
     Some((section, [u_first, u_last, v_first, v_last]))
 }
