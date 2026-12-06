@@ -32,6 +32,9 @@ MAX_REPLY_BYTES = 16 * 1024 * 1024
 MAX_DOFS = 500_000
 DEFAULT_TIMEOUT_S = 120.0
 MAX_CONVERGENCE_CHANGE = 0.01
+# A DFM deflection whose meshes differ by less than this has converged for any machining decision, however
+# small and so relatively noisy it is: a micrometre is below what a finishing pass holds.
+MAX_CONVERGENCE_CHANGE_MM = 0.001
 COARSE, FINE = 2, 4  # elements across the thinnest side
 ANALYSIS_COMMANDS = (
     "mesh.block", "model.set.create", "model.material.create", "model.section.create",
@@ -861,29 +864,44 @@ def held_faces(faces: list[dict], base: float, size: float) -> list[str]:
             if abs(face["normal"][2]) >= 1 - 1e-6 and face["high"][2] - base <= 1e-6 * size]
 
 
-def round_held_faces(body: Any, faces: list[dict], base: float, size: float, centre: Any) -> list[str]:
-    """Faces with too few corners to place, such as a disc bounded by one circle, that lie wholly at the
-    part's lowest Z: every corner there, and the face's area centroid there too. No part of the body is below
-    its lowest Z, so a face whose centroid is on that plane lies flat in it. `centre(face)` is the centroid."""
+def unplaced_faces(body: Any, faces: list[dict], centre: Any) -> dict[str, tuple[list[list[float]], list[float]]]:
+    """Faces with too few corners to place by them, such as a disc bounded by one circle: their corners and
+    area centroid. `centre(face)` is FieldCraft's `geometry.centre` reply; a hole's wall, whose centre is its
+    axis rather than a point on it, is left out."""
     placed = {face["face"] for face in faces}
     corners: dict[str, list[list[float]]] = {}
     for vertex in body.get("vertices", []):
         for face in vertex["name"].split("~")[0].split("|"):
             corners.setdefault(face, []).append([number(c) for c in vertex["point"]])
+    unplaced = {}
+    for face, points in sorted(corners.items()):
+        if face not in placed:
+            reply = centre(face)
+            if isinstance(reply, dict) and reply.get("from") == "centroid":
+                unplaced[face] = (points, [number(c) for c in reply.get("point", [])])
+    return unplaced
+
+
+def round_faces(unplaced: dict[str, tuple[list[list[float]], list[float]]], normal: list[float],
+                size: float) -> list[dict]:
+    """The unplaced faces lying flat across `normal`: every corner and the area centroid in one plane. A curved
+    face that meets the plane only at its rim has its centroid off it. The box is the circle round the centroid
+    through the farthest corner, which holds a disc."""
+    length = math.hypot(*normal)
+    normal = [c / length for c in normal]
     tol = 1e-6 * size
-    return [face for face, points in sorted(corners.items())
-            if face not in placed and all(abs(p[2] - base) <= tol for p in points)
-            and abs(number(centre(face)[2]) - base) <= tol]
-
-
-def on_base(section: dict, side: int, base: float, size: float) -> bool:
-    """Whether a floor's face on `side` lies in the plane of the part's lowest Z, where it is held.
-
-    A round base has no corners to place it by, so a floor resting on one is found by its height."""
-    length = math.hypot(*section["normal"])
-    normal = [c / length for c in section["normal"]]
-    point = [c + side * section["thickness_mm"] / 2 * n for c, n in zip(section["centre_mm"], normal)]
-    return abs(normal[2]) >= 1 - 1e-6 and abs(point[2] - base) <= 1e-6 * size
+    found = []
+    for face, (points, centroid) in unplaced.items():
+        if len(centroid) != 3:
+            continue
+        offset = sum(n * c for n, c in zip(normal, centroid))
+        if all(abs(sum(n * c for n, c in zip(normal, p)) - offset) <= tol for p in points):
+            radius = max(math.dist(p, centroid) for p in points)
+            reach = [radius * math.sqrt(max(0.0, 1 - n * n)) for n in normal]
+            found.append({"face": face, "normal": normal, "offset": offset,
+                          "low": [c - r for c, r in zip(centroid, reach)],
+                          "high": [c + r for c, r in zip(centroid, reach)]})
+    return found
 
 
 class TooBig(FieldCraftError):
@@ -894,7 +912,39 @@ def section_size(section: dict, cells: int) -> float:
     """Element size on a section's faces: `cells` across its thickness, or across a quarter of its
     narrower span when that is wider, since a thin plate's bending is carried by its span, not
     resolved through its thickness, and quadratic tets bend well a whole element thick."""
-    return max(section["thickness_mm"], min(section.get("span_mm", [0.0])) / 4) / cells
+    span = section.get("plate_span_mm", min(section.get("span_mm", [0.0])))
+    return max(section["thickness_mm"], span / 4) / cells
+
+
+def plate_spans(sections: list[dict]) -> dict[str, float]:
+    """The narrower span of the widest piece of the plate each section is part of. The reader splits a slanted or
+    L-shaped plate into touching pieces in one plane, which share its faces; the fine mesh covers those whole
+    faces, so it is sized by the plate, not by a small leftover piece."""
+    group = {s["id"]: s["id"] for s in sections}
+
+    def root(name: str) -> str:
+        while group[name] != name:
+            name = group[name]
+        return name
+
+    def reach(s: dict) -> float:
+        return math.hypot(*s["span_mm"]) / 2
+
+    pieces = [s for s in sections if "span_mm" in s]
+    for i, a in enumerate(pieces):
+        for b in pieces[i + 1:]:
+            tol = 1e-6 * max(1.0, *map(abs, a["centre_mm"]), *map(abs, b["centre_mm"]))
+            parallel = abs(abs(sum(x * y for x, y in zip(a["normal"], b["normal"])))
+                           - math.hypot(*a["normal"]) * math.hypot(*b["normal"])) <= 1e-9
+            apart = [x - y for x, y in zip(a["centre_mm"], b["centre_mm"])]
+            coplanar = parallel and abs(sum(n * d for n, d in zip(a["normal"], apart))) / math.hypot(*a["normal"]) <= tol
+            if (coplanar and abs(a["thickness_mm"] - b["thickness_mm"]) <= tol
+                    and math.hypot(*apart) <= reach(a) + reach(b) + a["thickness_mm"]):
+                group[root(a["id"])] = root(b["id"])
+    widest: dict[str, float] = {}
+    for s in pieces:
+        widest[root(s["id"])] = max(widest.get(root(s["id"]), 0.0), min(s["span_mm"]))
+    return {s["id"]: widest[root(s["id"])] for s in pieces}
 
 
 def dfm_session(binary: Path, step: Path, section: dict, material: Material, force_n: float, cells: int,
@@ -913,12 +963,12 @@ def dfm_session(binary: Path, step: Path, section: dict, material: Material, for
         name = _text("body name", body.get("name"))
         faces, size = flat_faces(body)
         low, high = ([number(c) for c in corner] for corner in body["bbox"])
-        round_held = round_held_faces(
-            body, faces, low[2], size,
-            lambda face: worker.execute("geometry.centre", {"geometry": [{"body": name, "face": face}]})["point"])
-        held = held_faces(faces, low[2], size) + round_held
+        unplaced = unplaced_faces(
+            body, faces, lambda face: worker.execute("geometry.centre", {"geometry": [{"body": name, "face": face}]}))
+        held = held_faces(faces + round_faces(unplaced, [0.0, 0.0, 1.0], size), low[2], size)
         if not held:
             raise FieldCraftError("the part has no flat face at its lowest Z to hold it by")
+        faces = faces + round_faces(unplaced, section["normal"], size)
         found = loaded_face(faces, section, size)
         if found is None:
             return {"held": held, "skipped": "no flat face of the design lies on either side of it"}
@@ -926,7 +976,7 @@ def dfm_session(binary: Path, step: Path, section: dict, material: Material, for
         if face["face"] in held:
             return {"held": held, "skipped": "the only flat face beside it is the held base"}
         back = loaded_face(faces, section, size, sides=(-side,))
-        if (back is not None and back[0]["face"] in held) or (back is None and round_held and on_base(section, -side, low[2], size)):
+        if back is not None and back[0]["face"] in held:
             return {"held": held, "skipped": "it rests on the held base, so the cut presses it into the support"}
         patch = face["face"]
         for index, (point, normal) in enumerate(patch_planes(section, contact_mm)):
@@ -974,14 +1024,22 @@ def dfm_session(binary: Path, step: Path, section: dict, material: Material, for
 
 def dfm_section(binary: Path, step: Path, section: dict, material: Material, force_n: float, contact_mm: float,
                 **engine: Any) -> dict:
-    """A section solved on the two finest meshes the solver takes, finest first."""
-    reason, solved = "", []
+    """A section solved on the two finest meshes the solver takes, finest first.
+
+    `finer_unsolved` says why the first finer mesh did not solve. Two coarse meshes can agree with each other and
+    both be wrong, so `finer_timed_out` marks a pair reached by stepping past a mesh that ran out of time: that mesh
+    fits the solver and would have shown whether they had converged. A mesh too big for the solver's limits cannot
+    be solved by it at all, so the pair after it is the finest it can check."""
+    reason, solved, finer_unsolved, finer_timed_out = "", [], None, False
     for cells in DFM_CELLS:
         try:
             result = dfm_session(binary, step, section, material, force_n, cells, contact_mm, **engine)
         except (TooBig, TimedOut) as error:
             # Each session runs in its own engine, so one stopped at the timeout leaves the next to start afresh.
             reason = str(error)
+            if not solved:
+                finer_unsolved = finer_unsolved or f"{cells} divisions: {reason}"
+                finer_timed_out = finer_timed_out or isinstance(error, TimedOut)
             continue
         if "skipped" in result:
             return result
@@ -989,7 +1047,9 @@ def dfm_section(binary: Path, step: Path, section: dict, material: Material, for
         if len(solved) == 2:
             (fine_cells, fine), (coarse_cells, coarse) = solved
             change = relative_change(coarse["deflection_mm"], fine["deflection_mm"])
-            return {**fine, "cells": [coarse_cells, fine_cells], "mesh_change": change}
+            return {**fine, "cells": [coarse_cells, fine_cells], "mesh_change": change,
+                    "mesh_change_mm": abs(fine["deflection_mm"] - coarse["deflection_mm"]),
+                    "finer_unsolved": finer_unsolved, "finer_timed_out": finer_timed_out}
     if solved:
         reason = f"FieldCraft solved it only on its coarsest mesh, so its convergence is unknown: {reason}"
         return {"skipped": reason}
@@ -1003,7 +1063,8 @@ def dfm(binary: Path, step: Path, report: Any, material: Material, force_n: floa
 
     Runs the known-answer checks first, then solves each section on the two finest mesh sizes the
     solver takes within its limits and the timeout, each in a fresh engine; a section whose
-    deflection changes by more than 1% between them is reported as not converged. Simulated evidence: it never blocks or
+    deflection changes by more than 1% and more than a micrometre between them, or that was solved only after a
+    finer mesh ran out of time, is reported as not converged. Simulated evidence: it never blocks or
     releases a program.
     """
     sections = thin_sections(report)
@@ -1013,9 +1074,10 @@ def dfm(binary: Path, step: Path, report: Any, material: Material, force_n: floa
         raise FieldCraftError(f"the known-answer checks failed ({', '.join(failing)}); nothing was checked")
     checked, beyond = sections[:MAX_SECTIONS], sections[MAX_SECTIONS:]
     skipped = [{"section": s["id"], "reason": f"only the {MAX_SECTIONS} thinnest sections are solved"} for s in beyond]
-    findings, held, faces = [], [], {}
+    findings, held, faces, spans = [], [], {}, plate_spans(sections)
     for section in checked:
-        result = dfm_section(binary, step, section, material, force_n, contact_mm,
+        sized = {**section, "plate_span_mm": spans[section["id"]]} if section["id"] in spans else section
+        result = dfm_section(binary, step, sized, material, force_n, contact_mm,
                              sha256=sha256, timeout_s=timeout_s, scratch=scratch)
         held = result.get("held", held)
         if "skipped" in result:
@@ -1031,7 +1093,10 @@ def dfm(binary: Path, step: Path, report: Any, material: Material, force_n: floa
         findings.append({**section, "loaded_face": result["face"], "force_direction": result["direction"],
                          "contact_patch": result["patch"], "deflection_mm": result["deflection_mm"],
                          "mesh_cells": result["cells"], "mesh_change": change,
-                         "converged": change is not None and change <= MAX_CONVERGENCE_CHANGE,
+                         "mesh_change_mm": result["mesh_change_mm"], "finer_unsolved": result["finer_unsolved"],
+                         "converged": (change is not None and change <= MAX_CONVERGENCE_CHANGE
+                                       or result["mesh_change_mm"] <= MAX_CONVERGENCE_CHANGE_MM)
+                         and not result["finer_timed_out"],
                          "exceeds_tolerance": None if tolerance_mm is None
                          else abs(result["deflection_mm"]) > tolerance_mm})
     return {"evidence": "simulated", "advisory": True, "engine": engine(sha256), "step_sha256": file_digest(step),

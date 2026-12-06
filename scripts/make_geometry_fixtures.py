@@ -95,6 +95,16 @@ PARTS = {
     .rect(80, 80)
     .cutBlind(-10)
     .cut(cq.Workplane("XY").box(1, 80, 0.8, centered=(True, True, False)).translate((0, 0, 1.2))),
+    # 50 x 50 x 20 mm block with 20 mm pockets 8 deep from the top and 10 deep from the
+    # bottom, leaving a round 2 mm web 10 mm above the base.
+    "round_web": cq.Workplane("XY")
+    .box(50, 50, 20, centered=(True, True, False))
+    .faces(">Z")
+    .workplane()
+    .hole(20, 8)
+    .faces("<Z")
+    .workplane()
+    .hole(20, 10),
 }
 
 
