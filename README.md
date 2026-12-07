@@ -50,6 +50,8 @@ To run it on your laptop, start with [Getting started](docs/getting-started.md).
 | Multi-axis machining engine | [docs/15-multi-axis-engine.md](docs/15-multi-axis-engine.md) |
 | R&D harness | [docs/16-rnd-harness.md](docs/16-rnd-harness.md) |
 | Run ledger (proposed) | [docs/17-run-ledger.md](docs/17-run-ledger.md) |
+| FieldCraft analysis | [docs/18-fieldcraft.md](docs/18-fieldcraft.md) |
+| Product development | [docs/19-product-development.md](docs/19-product-development.md) |
 
 ## Research
 
@@ -95,6 +97,8 @@ The design rests on a review of 18 public code bases read at pinned commits, the
 | Shop declarations and advice | Staff declare versioned machine profiles and a price book; customers can discover machine limits, run DFM and ask for estimated effects of changes |
 | Quotes | Price the latest checked revision from declared rates, store the quote against evidence and shop declarations, and report its status or compare it with another quote |
 | Customer gateway | One tool list over MCP stdio and bearer-authenticated HTTP: customer tools for everyone, plus product development tools for a staff credential |
+| Product development | Products and product revisions, a bill of materials with sourcing, offers and cost roll-up, builds and lots, product requirements and a verification matrix, design submissions rebuilt in a sandboxed worker, assembly checks and STEP assembly import, design studies with a review packet, maturity gates and change impact, and design autonomy levels with a task suite. See [docs/19](docs/19-product-development.md); its limits are listed there. No real model has been run |
+| Mac app | A macOS app over `lsh`: parts, quotes, the shop, activity and a Products section. Built and tested by `scripts/build_mac_app.sh` and `scripts/test_mac_app.sh` |
 | `lsh` | Command-line client for the hub, including `lsh research`, and launcher for both customer transports |
 
 The code is Rust, in `crates/harness-core`, `crates/harness-geometry`, `crates/harness-gateway`, `crates/harness-cli`, `crates/harness-kinematics`, [`crates/harness-measurements`](crates/harness-measurements/README.md) and `crates/harness-experiment-design`. The agent side is Python, in [`python/`](python/README.md).
@@ -132,7 +136,7 @@ python3 scripts/check_docs.py
 cargo build -p harness-cli && (cd python && python3 -m unittest discover -t . -s tests)
 ```
 
-All five run on each pull request. The docs check confirms that every document has frontmatter and that every relative link resolves.
+These run on each pull request, in four workflows: `rust` (`test` on Linux, and `cli-macos`, which runs the command-line tests on macOS for the worker sandbox), `python` (Python 3.10 and 3.12), `docs` and `Mac app` (`package`, which builds the app and runs its smoke test). The docs check confirms that every document has frontmatter and that every relative link resolves.
 
 ## Licence
 
