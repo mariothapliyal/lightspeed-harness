@@ -132,18 +132,9 @@ private struct OpenExperimentSheet: View {
                 .buttonStyle(GhostButtonStyle())
             }
             .card(padding: 12, fill: Palette.well)
-            HStack {
-                Spacer()
-                Button("Cancel") { dismiss() }.buttonStyle(GhostButtonStyle()).keyboardShortcut(.cancelAction)
-                Button("Open") {
-                    guard let spec else { return }
-                    let identifier = id
-                    dismiss()
-                    Task { await store.openExperiment(id: identifier, spec: spec) }
-                }
-                .buttonStyle(AccentButtonStyle())
-                .keyboardShortcut(.defaultAction)
-                .disabled(!Format.isIdentifier(id) || spec == nil)
+            SheetActions(title: "Open", systemImage: "play", enabled: Format.isIdentifier(id) && spec != nil) {
+                guard let spec else { return false }
+                return await store.openExperiment(id: id, spec: spec)
             }
         }
         .padding(24)

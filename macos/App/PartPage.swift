@@ -560,17 +560,9 @@ private struct CrossCheckSheet: View {
             LabeledField(label: "STL export unit · required") {
                 STLUnitPicker(selection: $unit)
             }
-            HStack {
-                Spacer()
-                Button("Cancel") { dismiss() }.buttonStyle(GhostButtonStyle()).keyboardShortcut(.cancelAction)
-                Button("Cross-check") {
-                    guard let file, let unit else { return }
-                    dismiss()
-                    Task { await store.crossCheck(revision, mesh: file, unit: unit) }
-                }
-                .buttonStyle(AccentButtonStyle())
-                .keyboardShortcut(.defaultAction)
-                .disabled(file == nil || unit == nil)
+            SheetActions(title: "Cross-check", systemImage: "arrow.triangle.2.circlepath", enabled: file != nil && unit != nil) {
+                guard let file, let unit else { return false }
+                return await store.crossCheck(revision, mesh: file, unit: unit)
             }
         }
         .padding(24)

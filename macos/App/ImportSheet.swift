@@ -196,26 +196,21 @@ struct ImportSheet: View {
     }
 
     private var footer: some View {
-        HStack(spacing: 10) {
-            if let dropNotice {
-                Image(systemName: "exclamationmark.triangle").font(.system(size: 11)).foregroundStyle(Palette.warning)
-                Text(dropNotice).font(Typeface.caption).foregroundStyle(Palette.warning).lineLimit(2)
-            } else if let problem {
-                Image(systemName: "info.circle").font(.system(size: 11)).foregroundStyle(Palette.tertiary)
-                Text(problem).font(Typeface.caption).foregroundStyle(Palette.secondary).lineLimit(2)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                if let dropNotice {
+                    Image(systemName: "exclamationmark.triangle").font(.system(size: 11)).foregroundStyle(Palette.warning)
+                    Text(dropNotice).font(Typeface.caption).foregroundStyle(Palette.warning).lineLimit(2)
+                } else if let problem {
+                    Image(systemName: "info.circle").font(.system(size: 11)).foregroundStyle(Palette.tertiary)
+                    Text(problem).font(Typeface.caption).foregroundStyle(Palette.secondary).lineLimit(2)
+                }
+                Spacer(minLength: 0)
             }
-            Spacer()
-            Button("Cancel") { dismiss() }
-                .buttonStyle(GhostButtonStyle())
-                .keyboardShortcut(.cancelAction)
-            Button {
-                submit()
-            } label: {
-                Label(existing == nil ? "Import and inspect" : "Add revision and inspect", systemImage: "arrow.right")
+            SheetActions(title: existing == nil ? "Import and inspect" : "Add revision and inspect", systemImage: "arrow.right",
+                         enabled: problem == nil && !store.isBusy("import")) {
+                await submit()
             }
-            .buttonStyle(AccentButtonStyle())
-            .keyboardShortcut(.defaultAction)
-            .disabled(problem != nil || store.isBusy("import"))
         }
         .padding(.horizontal, 22)
         .padding(.vertical, 14)
@@ -277,8 +272,8 @@ struct ImportSheet: View {
         return true
     }
 
-    private func submit() {
-        guard let file, problem == nil else { return }
+    private func submit() async -> Bool {
+        guard let file, problem == nil else { return false }
         let draft = ImportDraft(
             file: file,
             name: existing?.name ?? name.trimmingCharacters(in: .whitespaces),
@@ -288,8 +283,7 @@ struct ImportSheet: View {
             stlUnit: isSTL ? stlUnit : nil,
             existingPart: existing?.id
         )
-        dismiss()
-        Task { await store.importPart(draft) }
+        return await store.importPart(draft)
     }
 }
 

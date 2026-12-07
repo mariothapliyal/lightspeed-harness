@@ -490,7 +490,9 @@ final class WorkspaceStore: ObservableObject {
         importRequest = ImportRequest(file: sample)
     }
 
-    func importPart(_ request: ImportDraft) async {
+    /// True once the part is imported and inspected.
+    @discardableResult
+    func importPart(_ request: ImportDraft) async -> Bool {
         let file = request.file
         let existing = request.existingPart.flatMap { state.part($0) }
         let parent = existing.flatMap { state.latestRevision(of: $0) }
@@ -511,7 +513,7 @@ final class WorkspaceStore: ObservableObject {
             _ = try client.inspect(revision)
             return revision
         }
-        guard let revision else { return }
+        guard let revision else { return false }
         selectedRevision[partID] = revision
         route = .part(partID)
         let passed = state.latestEvidence("geometry.inspect", for: revision)?.passed ?? false
@@ -520,6 +522,7 @@ final class WorkspaceStore: ObservableObject {
             title: passed ? "Imported and inspected \(name)" : "Imported \(name); the inspection did not pass",
             detail: passed ? nil : "Open the Inspect step to see why."
         )
+        return true
     }
 
     func inspect(_ revision: String) async {
@@ -529,7 +532,9 @@ final class WorkspaceStore: ObservableObject {
     }
 
     /// Adds a mesh export to a new revision and measures the part by both methods.
-    func crossCheck(_ revision: RevisionRecord, mesh: URL, unit: STLUnit) async {
+    /// True once the revision is made and measured.
+    @discardableResult
+    func crossCheck(_ revision: RevisionRecord, mesh: URL, unit: STLUnit) async -> Bool {
         let existing = revision.artifacts
         var meshUnits = revision.units
         meshUnits["mesh"] = unit.rawValue
@@ -547,10 +552,10 @@ final class WorkspaceStore: ObservableObject {
             _ = try client.inspect(next, crossCheck: "mesh")
             return next
         }
-        if let created {
-            selectedRevision[part] = created
-            banner = Banner(kind: .success, title: "Created a revision with the mesh and cross-checked it")
-        }
+        guard let created else { return false }
+        selectedRevision[part] = created
+        banner = Banner(kind: .success, title: "Created a revision with the mesh and cross-checked it")
+        return true
     }
 
     /// Records a new revision with a different material, quantity or both, keeping the same files.
@@ -727,10 +732,11 @@ final class WorkspaceStore: ObservableObject {
 
     // MARK: Research and ledger
 
-    func openExperiment(id: String, spec: URL) async {
+    /// True once the experiment is open.
+    func openExperiment(id: String, spec: URL) async -> Bool {
         await perform("research", "Opening experiment \(id)…", success: "Opened experiment \(id)") { client in
             try client.openExperiment(id, spec: spec)
-        }
+        } != nil
     }
 
     func verify() async {
