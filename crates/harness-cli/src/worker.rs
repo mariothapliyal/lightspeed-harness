@@ -597,6 +597,11 @@ impl ProcessWorker {
             for folder in [&work, &held] {
                 builder.create(folder)?;
             }
+            // The work folder as made. Before `out` is taken, `work` must
+            // still be this folder, not a link or another folder put in its
+            // place: the move would follow a link and take a folder from
+            // elsewhere into the area, which is then removed.
+            let made = folder_identity(&work)?;
             for folder in ["out", "tmp"] {
                 fs::create_dir_all(work.join(folder))?;
             }
@@ -648,6 +653,11 @@ impl ProcessWorker {
             // A process the worker started in a group of its own survives the
             // kill. `out` is moved out of its reach, and must be a folder,
             // not a link to one, before anything in it is read.
+            if folder_identity(&work).ok() != Some(made) {
+                return Err(self.bad(
+                    "its work folder was replaced while it ran, so its outputs are not taken; a worker writes inside its work folder and never removes or replaces it",
+                ));
+            }
             let out = held.join("out");
             fs::rename(work.join("out"), &out).map_err(|error| {
                 self.bad(format!("its output folder out cannot be taken: {error}"))
@@ -721,6 +731,24 @@ fn write_request(work: &Path, request: &serde_json::Value) -> Result<(), Error> 
         work.join("request.json"),
         serde_json::to_vec(request)?,
     )?)
+}
+
+/// A folder's device and inode, looked at without following a link. A link,
+/// or anything that is not a folder, gives an error.
+fn folder_identity(path: &Path) -> std::io::Result<(u64, u64)> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.file_type().is_dir() {
+        return Err(std::io::Error::other("not a folder"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok((meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok((0, 0))
+    }
 }
 
 /// The file's name, for a refusal.
