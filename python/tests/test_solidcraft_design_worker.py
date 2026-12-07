@@ -85,24 +85,41 @@ class ContainedTest(unittest.TestCase):
                 run.assert_not_called()
 
     def test_a_command_outside_the_design_never_runs(self):
-        script = {"commands": [{"command": "plugin.install", "params": {"name": "x"}}]}
+        for step in ({"command": "plugin.install"}, {"command": " Plugin.Install "}, {"id": "STORAGE.get"},
+                     {"command": "solid.box", "id": "plugin.install"}):
+            script = {"commands": [{**step, "params": {"name": "x"}}]}
+            with tempfile.TemporaryDirectory() as folder:
+                work = work_area(folder, "part.json", {}, {"part.json": json.dumps(script).encode()})
+                with patch.object(worker, "pinned"), patch.object(worker.subprocess, "run") as run:
+                    with self.assertRaisesRegex(worker.Refused, "outside the design"):
+                        worker.rebuild(pathlib.Path("/engine"), work)
+                run.assert_not_called()
+
+    def test_each_run_is_in_a_fresh_copy_of_the_source_tree(self):
+        script = {"commands": [{"id": "solid.box", "params": {"length": 1, "width": 1, "height": 1}}]}
         with tempfile.TemporaryDirectory() as folder:
             work = work_area(folder, "part.json", {}, {"part.json": json.dumps(script).encode()})
-            with patch.object(worker, "pinned"), patch.object(worker.subprocess, "run") as run:
-                with self.assertRaisesRegex(worker.Refused, "outside the design"):
-                    worker.rebuild(pathlib.Path("/engine"), work)
-            run.assert_not_called()
+            folders = []
 
-    def test_solidcraft_runs_in_the_source_tree_so_relative_names_are_submitted_files(self):
-        with tempfile.TemporaryDirectory() as folder:
-            work = pathlib.Path(folder)
-            with patch.object(worker.subprocess, "run") as run:
-                run.return_value.returncode = 0
-                worker.engine(pathlib.Path("/engine"), work, "eval")
-            self.assertEqual(run.call_args.kwargs["cwd"], work / "source")
+            def run(command, cwd, **_):
+                folders.append(cwd)
+                (cwd / "part.json").write_text("changed")
+                if "--json-out" in command:
+                    pathlib.Path(command[command.index("--json-out") + 1]).write_text(
+                        json.dumps({"bodies": [{"name": "box", "closed": True}]}))
+                else:
+                    (work / "out" / "box.step").write_text("step")
+                return subprocess.CompletedProcess(command, 0, b"", b"")
+
+            with patch.object(worker, "pinned"), patch.object(worker.subprocess, "run", side_effect=run):
+                worker.rebuild(pathlib.Path("/engine"), work)
+            self.assertEqual([path.name for path in folders], ["eval", "run"])
+            self.assertEqual(json.loads((work / "source" / "part.json").read_text()), script)
 
     def test_a_relative_file_and_an_expression_pass(self):
-        worker.contained([{"command": "file.import", "params": {"path": "parts/bracket.step"}},
+        worker.contained([{"command": "parameters.add",
+                           "params": {"name": "wall", "expression": "10", "comment": "see https://example.com"}},
+                          {"command": "file.import", "params": {"path": "rev..2/bracket.step"}},{"command": "file.import", "params": {"path": "parts/bracket.step"}},
                           {"command": "solid.box", "params": {"length": "wall / 2", "width": 1, "height": 1}}])
 
 

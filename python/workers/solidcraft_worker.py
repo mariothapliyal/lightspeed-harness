@@ -24,6 +24,7 @@ import hashlib
 import json
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 
@@ -38,6 +39,10 @@ _NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _NUMBER = re.compile(r"-?[0-9]+(\.[0-9]+)?")
 # Commands that reach past the design: the app, its settings, plugins and stored blobs.
 _OUTSIDE = {"config", "diagnostics", "engine", "panel", "plugin", "settings", "storage", "tab", "ui", "window"}
+_COMMAND = re.compile(r"[a-z0-9_]+(\.[a-z0-9_]+)+")
+# Free text, never read as a file name.
+_TEXT = {"comment", "description", "label", "note", "title"}
+_PARENT = re.compile(r"(^|/)\.\.(/|$)")
 
 
 class Refused(Exception):
@@ -64,24 +69,32 @@ def parameters(given: dict) -> dict[str, str]:
 def contained(commands: list) -> None:
     """Refuses a command script that could reach a file outside the source tree. SolidCraft runs from the source
     tree, so a relative name such as "bracket.step" is a submitted file; an absolute name, a home folder, a parent
-    folder, a URL, a backslash and a command outside the design are refused."""
+    folder, a URL, a backslash and a command outside the design are refused. SolidCraft reads a step's command
+    from `command` or `id`, trimmed and in any case, so both are checked that way."""
     def strings(value):
         if isinstance(value, str):
             yield value
         elif isinstance(value, dict):
-            for item in value.values():
-                yield from strings(item)
+            for key, item in value.items():
+                if key not in _TEXT:
+                    yield from strings(item)
         elif isinstance(value, list):
             for item in value:
                 yield from strings(item)
 
     for index, step in enumerate(commands, 1):
-        if not isinstance(step, dict) or not isinstance(step.get("command"), str):
+        names = [step.get(key) for key in ("command", "id") if step.get(key) is not None] \
+            if isinstance(step, dict) else []
+        if not names or not all(isinstance(name, str) for name in names):
             raise Refused(f"step {index} is not a command")
-        if step["command"].split(".")[0] in _OUTSIDE:
-            raise Refused(f"step {index}: {step['command']} reaches outside the design")
-        for text in strings(step.get("params", {})):
-            if text.startswith(("/", "~")) or ".." in text or "\\" in text or "://" in text:
+        names = [name.strip().lower() for name in names]
+        if not all(_COMMAND.fullmatch(name) for name in names):
+            raise Refused(f"step {index} is not a command")
+        for name in names:
+            if name.split(".")[0] in _OUTSIDE:
+                raise Refused(f"step {index}: {name} reaches outside the design")
+        for text in strings({key: value for key, value in step.items() if key not in ("command", "id")}):
+            if text.startswith(("/", "~")) or _PARENT.search(text) or "\\" in text or "://" in text:
                 raise Refused(f"step {index}: {text!r} names a file outside the source tree")
 
 
@@ -97,12 +110,14 @@ def pinned(binary: pathlib.Path) -> None:
         raise Refused(f"{binary} is not the pinned standalone solidcraft-cli {SOLIDCRAFT_VERSION}")
 
 
-def engine(binary: pathlib.Path, work: pathlib.Path, *args: str) -> None:
+def engine(binary: pathlib.Path, work: pathlib.Path, folder: pathlib.Path, *args: str) -> None:
+    """Runs SolidCraft in `folder`, a fresh copy of the source tree, so a file one run writes or saves is never
+    read by the next."""
     try:
         result = subprocess.run(
             [str(binary), "--max-file-size", "64MiB", "--plugins-dir", str(work / "plugins"), *args,
              "--quiet", "--validation", "each_step"],
-            cwd=work / "source", stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            cwd=folder, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
             timeout=TIMEOUT_SECONDS, check=False,
         )
     except subprocess.TimeoutExpired as error:
@@ -132,8 +147,16 @@ def rebuild(binary: pathlib.Path, work: pathlib.Path) -> None:
     params = scratch / "parameters.json"
     params.write_text(json.dumps(parameters(request["parameters"])), encoding="utf-8")
     measured = scratch / "measured.json"
-    design = ["--in", str(entry)] if entry.suffix == ".sc" else [str(entry)]
-    engine(binary, work, "eval", *design, "--params-file", str(params), "--json-out", str(measured))
+    relative = entry.relative_to(source)
+
+    def staged(name: str) -> tuple[pathlib.Path, pathlib.Path]:
+        folder = scratch / name
+        shutil.copytree(source, folder)
+        return folder, folder / relative
+
+    folder, copy = staged("eval")
+    design = ["--in", str(copy)] if entry.suffix == ".sc" else [str(copy)]
+    engine(binary, work, folder, "eval", *design, "--params-file", str(params), "--json-out", str(measured))
     evaluated = json.loads(measured.read_text(encoding="utf-8"))
     declared = {p.get("name"): p.get("unit") for p in evaluated.get("params") or [] if isinstance(p, dict)}
     for name, value in request["parameters"].items():
@@ -155,15 +178,16 @@ def rebuild(binary: pathlib.Path, work: pathlib.Path) -> None:
     out.mkdir(exist_ok=True)
     exports = [{"command": "file.export", "params": {"path": str(out / f"{name}.step"), "bodies": [name]}}
                for name in sorted(names)]
+    folder, copy = staged("run")
     if entry.suffix == ".sc":
         script = scratch / "export.json"
         script.write_text(json.dumps({"commands": exports}), encoding="utf-8")
-        engine(binary, work, "run", str(script), "--in", str(entry), "--params-file", str(params),
+        engine(binary, work, folder, "run", str(script), "--in", str(copy), "--params-file", str(params),
                "--param-check", "strict")
     else:
         script = scratch / "script.json"
         script.write_text(json.dumps({"commands": [*steps["commands"], *exports]}), encoding="utf-8")
-        engine(binary, work, "run", str(script), "--params-file", str(params), "--param-check", "strict")
+        engine(binary, work, folder, "run", str(script), "--params-file", str(params), "--param-check", "strict")
     missing = [name for name in names if not (out / f"{name}.step").is_file()]
     if missing:
         raise Refused(f"SolidCraft wrote no STEP file for {', '.join(missing)}")
