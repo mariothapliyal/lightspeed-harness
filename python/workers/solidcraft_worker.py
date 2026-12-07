@@ -1,0 +1,151 @@
+"""Design worker: rebuilds a SolidCraft design into STEP files, one per body.
+
+Run by the hub's process runner as: solidcraft_worker.py <solidcraft-cli> <workdir>
+
+The work area holds:
+  source/        the submitted files
+  request.json   {"entry": "part.sc", "parameters": {"wall": {"value": "3", "unit": "mm"}}}
+  out/           this worker writes one <body>.step per body of the design here
+
+The entry is a native SolidCraft design (.sc) or a SolidCraft command script
+(.json, {"commands": [...]}). Each parameter must already be one of the
+design's own parameters; it is set as "<value> <unit>" for mm, cm, m, in and
+deg, and as a bare number for count and ratio. SolidCraft refuses a value of
+the wrong kind, such as an angle for a length. Any other unit is refused
+before SolidCraft runs. Every body must be closed, and its name is the
+output's name.
+
+The worker has no authority. It is expected to run with no network and with
+write access to the work area only; the runner applies that, not this file.
+It refuses any SolidCraft binary but the pinned release.
+"""
+
+import hashlib
+import json
+import pathlib
+import re
+import subprocess
+import sys
+
+SOLIDCRAFT_VERSION = "0.57.0"
+# The standalone Linux x86_64 solidcraft-cli of the release.
+SOLIDCRAFT_SHA256 = "d18c850d6e06f2190735f7f1794bb668ef92bad6757cc1481e376221bf9f5f52"
+TIMEOUT_SECONDS = 120
+
+_UNITS = {"mm", "cm", "m", "in", "deg"}
+_BARE = {"count", "ratio"}
+_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_NUMBER = re.compile(r"-?[0-9]+(\.[0-9]+)?")
+
+
+class Refused(Exception):
+    """The design cannot be rebuilt as asked. Nothing is written to out/."""
+
+
+def parameters(given: dict) -> dict[str, str]:
+    """Each parameter as a SolidCraft expression. Raises Refused for a unit it does not take."""
+    expressions = {}
+    for name, value in given.items():
+        unit, number = value["unit"], str(value["value"])
+        if not _NUMBER.fullmatch(number):
+            raise Refused(f"parameter {name!r} has value {number!r}, not a decimal number")
+        if unit in _UNITS:
+            expressions[name] = f"{number} {unit}"
+        elif unit in _BARE:
+            expressions[name] = number
+        else:
+            raise Refused(f"parameter {name!r} has unit {unit!r}; this worker takes "
+                          f"{', '.join(sorted(_UNITS | _BARE))}")
+    return expressions
+
+
+def pinned(binary: pathlib.Path) -> None:
+    digest = hashlib.sha256()
+    try:
+        with binary.open("rb") as handle:
+            for block in iter(lambda: handle.read(1 << 20), b""):
+                digest.update(block)
+    except OSError as error:
+        raise Refused(f"cannot read the SolidCraft binary {binary}: {error.strerror}") from error
+    if digest.hexdigest() != SOLIDCRAFT_SHA256:
+        raise Refused(f"{binary} is not the pinned standalone solidcraft-cli {SOLIDCRAFT_VERSION}")
+
+
+def engine(binary: pathlib.Path, work: pathlib.Path, *args: str) -> None:
+    try:
+        result = subprocess.run(
+            [str(binary), "--max-file-size", "64MiB", "--plugins-dir", str(work / "plugins"), *args,
+             "--quiet", "--validation", "each_step"],
+            cwd=work, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            timeout=TIMEOUT_SECONDS, check=False,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise Refused(f"SolidCraft did not finish in {TIMEOUT_SECONDS} s") from error
+    if result.returncode:
+        lines = [line for line in result.stderr.decode("utf-8", "replace").splitlines()
+                 if line.strip() and "XDG_RUNTIME_DIR" not in line]
+        raise Refused(f"SolidCraft: {lines[-1] if lines else f'exit {result.returncode}'}")
+
+
+def rebuild(binary: pathlib.Path, work: pathlib.Path) -> None:
+    pinned(binary)
+    request = json.loads((work / "request.json").read_text(encoding="utf-8"))
+    source = (work / "source").resolve()
+    entry = (source / request["entry"]).resolve()
+    if source not in entry.parents:
+        raise Refused("the entry file is outside the source tree")
+    if entry.suffix not in (".sc", ".json"):
+        raise Refused("the entry must be a SolidCraft design (.sc) or command script (.json)")
+    scratch = work / "solidcraft"
+    scratch.mkdir()
+    params = scratch / "parameters.json"
+    params.write_text(json.dumps(parameters(request["parameters"])), encoding="utf-8")
+    measured = scratch / "measured.json"
+    design = ["--in", str(entry)] if entry.suffix == ".sc" else [str(entry)]
+    engine(binary, work, "eval", *design, "--params-file", str(params), "--json-out", str(measured))
+    bodies = json.loads(measured.read_text(encoding="utf-8")).get("bodies") or []
+    if not bodies:
+        raise Refused("the design has no bodies")
+    names = [body.get("name") for body in bodies]
+    for body, name in zip(bodies, names):
+        if not isinstance(name, str) or not _NAME.fullmatch(name):
+            raise Refused(f"body name {name!r} is not letters, digits, '_' and '-'")
+        if body.get("closed") is not True:
+            raise Refused(f"body {name} is not a closed solid")
+    if len(set(names)) != len(names):
+        raise Refused("two bodies have the same name")
+    out = work / "out"
+    out.mkdir(exist_ok=True)
+    exports = [{"command": "file.export", "params": {"path": str(out / f"{name}.step"), "bodies": [name]}}
+               for name in sorted(names)]
+    if entry.suffix == ".sc":
+        script = scratch / "export.json"
+        script.write_text(json.dumps({"commands": exports}), encoding="utf-8")
+        engine(binary, work, "run", str(script), "--in", str(entry), "--params-file", str(params),
+               "--param-check", "strict")
+    else:
+        steps = json.loads(entry.read_text(encoding="utf-8"))
+        if not isinstance(steps, dict) or not isinstance(steps.get("commands"), list):
+            raise Refused('a command script is {"commands": [...]}')
+        script = scratch / "script.json"
+        script.write_text(json.dumps({"commands": [*steps["commands"], *exports]}), encoding="utf-8")
+        engine(binary, work, "run", str(script), "--params-file", str(params), "--param-check", "strict")
+    missing = [name for name in names if not (out / f"{name}.step").is_file()]
+    if missing:
+        raise Refused(f"SolidCraft wrote no STEP file for {', '.join(missing)}")
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) != 3:
+        print("usage: solidcraft_worker.py <solidcraft-cli> <workdir>", file=sys.stderr)
+        return 2
+    try:
+        rebuild(pathlib.Path(argv[1]), pathlib.Path(argv[2]).resolve())
+    except Refused as error:
+        print(error, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

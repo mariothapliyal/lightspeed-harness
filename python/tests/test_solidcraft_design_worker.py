@@ -1,0 +1,148 @@
+"""The SolidCraft design worker; set LSH_SOLIDCRAFT_TEST_BIN to also run the real engine (CI does)."""
+
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from .support import lsh_path
+from .worker_loader import load_worker
+
+worker = load_worker("solidcraft_worker")
+ENGINE = os.environ.get("LSH_SOLIDCRAFT_TEST_BIN")
+WORKER = pathlib.Path(__file__).resolve().parents[1] / "workers" / "solidcraft_worker.py"
+# A 100 x 60 plate and a 20 x 20 lid, both `wall` thick.
+SCRIPT = {"commands": [
+    {"command": "parameters.add", "params": {"name": "wall", "expression": "10", "unit": "mm"}},
+    {"command": "solid.box", "params": {"length": 100, "width": 60, "height": "wall", "body_name": "plate"}},
+    {"command": "solid.box", "params": {"length": 20, "width": 20, "height": "wall", "corner": [200, 0, 0],
+                                        "body_name": "lid"}},
+]}
+
+
+def work_area(folder, entry, parameters, files):
+    work = pathlib.Path(folder)
+    (work / "source").mkdir()
+    for name, data in files.items():
+        (work / "source" / name).write_bytes(data)
+    (work / "request.json").write_text(json.dumps({"entry": entry, "parameters": parameters}))
+    return work
+
+
+class ParameterTest(unittest.TestCase):
+    def test_lengths_and_angles_keep_their_unit_and_counts_are_bare(self):
+        self.assertEqual(
+            worker.parameters({"wall": {"value": "1", "unit": "in"}, "depth": {"value": "0.3", "unit": "cm"},
+                               "angle": {"value": "30", "unit": "deg"}, "teeth": {"value": "12", "unit": "count"},
+                               "scale": {"value": "0.5", "unit": "ratio"}}),
+            {"wall": "1 in", "depth": "0.3 cm", "angle": "30 deg", "teeth": "12", "scale": "0.5"},
+        )
+
+    def test_an_unknown_unit_or_a_value_that_is_not_a_number_is_refused(self):
+        with self.assertRaisesRegex(worker.Refused, "furlong"):
+            worker.parameters({"wall": {"value": "1", "unit": "furlong"}})
+        with self.assertRaisesRegex(worker.Refused, "not a decimal number"):
+            worker.parameters({"wall": {"value": "1 + other", "unit": "mm"}})
+
+
+class RefusalTest(unittest.TestCase):
+    def test_a_wrong_argument_count_is_a_usage_error(self):
+        self.assertEqual(worker.main(["solidcraft_worker.py", "/engine"]), 2)
+
+    def test_a_binary_that_is_not_the_pin_never_runs(self):
+        with tempfile.TemporaryDirectory() as folder:
+            work = work_area(folder, "part.sc", {}, {"part.sc": b"design"})
+            fake = work / "solidcraft-cli"
+            fake.write_bytes(b"not the release")
+            with patch.object(worker.subprocess, "run") as run:
+                self.assertEqual(worker.main(["solidcraft_worker.py", str(fake), str(work)]), 1)
+            run.assert_not_called()
+
+    def test_an_entry_outside_the_source_or_of_another_kind_is_refused_before_solidcraft_runs(self):
+        for entry, reason in (("../escape.sc", "outside"), ("main.py", "SolidCraft design")):
+            with tempfile.TemporaryDirectory() as folder:
+                work = work_area(folder, entry, {}, {"main.py": b"x"})
+                with patch.object(worker, "pinned"), patch.object(worker.subprocess, "run") as run:
+                    with self.assertRaisesRegex(worker.Refused, reason):
+                        worker.rebuild(pathlib.Path("/engine"), work)
+                run.assert_not_called()
+
+
+@unittest.skipUnless(ENGINE, "set LSH_SOLIDCRAFT_TEST_BIN to the pinned release executable")
+class RealEngine(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.folder = tempfile.TemporaryDirectory()
+        cls.design = pathlib.Path(cls.folder.name) / "plate.sc"
+        script = pathlib.Path(cls.folder.name) / "plate.json"
+        script.write_text(json.dumps(SCRIPT))
+        subprocess.run([ENGINE, "run", str(script), "--save", str(cls.design), "--quiet"],
+                       check=True, capture_output=True, timeout=120)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.folder.cleanup()
+
+    def rebuild(self, folder, entry, files, wall):
+        work = work_area(folder, entry, {"wall": wall}, files)
+        self.assertEqual(worker.main(["solidcraft_worker.py", ENGINE, str(work)]), 0)
+        return {path.name: path.read_bytes() for path in (work / "out").iterdir()}
+
+    def test_each_body_is_an_output_and_the_same_size_gives_the_same_bytes(self):
+        native = {"plate.sc": self.design.read_bytes()}
+        with tempfile.TemporaryDirectory() as first, tempfile.TemporaryDirectory() as second, \
+                tempfile.TemporaryDirectory() as third:
+            inch = self.rebuild(first, "plate.sc", native, {"value": "1", "unit": "in"})
+            self.assertEqual(sorted(inch), ["lid.step", "plate.step"])
+            self.assertEqual(inch, self.rebuild(second, "plate.sc", native, {"value": "25.4", "unit": "mm"}))
+            self.assertNotEqual(inch, self.rebuild(third, "plate.sc", native, {"value": "20", "unit": "mm"}))
+
+    def test_a_command_script_rebuilds_too(self):
+        with tempfile.TemporaryDirectory() as folder:
+            outputs = self.rebuild(folder, "plate.json", {"plate.json": json.dumps(SCRIPT).encode()},
+                                   {"value": "5", "unit": "mm"})
+        self.assertEqual(sorted(outputs), ["lid.step", "plate.step"])
+
+    def test_an_angle_for_a_length_is_refused_and_nothing_is_written(self):
+        with tempfile.TemporaryDirectory() as folder:
+            work = work_area(folder, "plate.sc", {"wall": {"value": "30", "unit": "deg"}},
+                             {"plate.sc": self.design.read_bytes()})
+            self.assertEqual(worker.main(["solidcraft_worker.py", ENGINE, str(work)]), 1)
+            self.assertFalse((work / "out").exists())
+
+    def test_the_hub_rebuilds_a_submission_and_its_reader_measures_each_body(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = pathlib.Path(folder)
+            (root / "src").mkdir()
+            (root / "src" / "plate.sc").write_bytes(self.design.read_bytes())
+            declaration = root / "solidcraft-worker.json"
+            declaration.write_text(json.dumps({
+                "name": "solidcraft", "version": worker.SOLIDCRAFT_VERSION,
+                "command": [sys.executable, str(WORKER), str(pathlib.Path(ENGINE).resolve())],
+                "pin": [str(WORKER)], "sandbox": "none", "timeout_seconds": 280}))
+            spec = root / "spec.json"
+            spec.write_text(json.dumps({
+                "entry": "plate.sc", "parameters": {"wall": {"value": "1", "unit": "in"}},
+                "outputs": {"plate": "plate", "lid": "lid"},
+                "predictions": {"plate": {"volume_mm3": "152400", "bbox_mm": ["100", "60", "25.4"]},
+                                "lid": {"volume_mm3": "10160", "bbox_mm": ["20", "20", "25.4"]}}}))
+            lsh = [lsh_path(), f"--root={root / 'data'}", "--tenant=acme", "--actor=agent-1"]
+            for part in ("plate", "lid"):
+                subprocess.run([*lsh, "create-part", part, part], check=True, capture_output=True)
+            done = subprocess.run([*lsh, f"--design-worker={declaration}", "design", "submit", str(spec),
+                                   "--source", str(root / "src")], capture_output=True, text=True, timeout=600)
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            submitted = json.loads(done.stdout)["metadata"]
+            self.assertEqual(submitted["worker"]["name"], "solidcraft")
+            self.assertTrue(submitted["predictions_hold"], submitted)
+            rebuilt = subprocess.run([*lsh, f"--design-worker={declaration}", "design", "rebuild",
+                                      submitted["submission"]], capture_output=True, text=True, timeout=600)
+            self.assertEqual(rebuilt.returncode, 0, rebuilt.stdout + rebuilt.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
