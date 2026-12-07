@@ -1184,5 +1184,37 @@ fn an_assembly_worker_run_as_a_process_reports_facts_the_hub_judges() {
         &json!({ "product": "stand", "name": "feet", "a": "A1", "b": "A2", "holes": 2 })
             .to_string(),
     );
+    // A new interface names lines the latest revision holds, and A2 is not
+    // in it yet.
+    let (code, refused) = run(None, &["assembly", "interface", &interface]);
+    assert_eq!(code, 1, "{refused:#}");
+    assert!(
+        refused["summary"]
+            .as_str()
+            .unwrap()
+            .contains("line A2 is not in the latest revision"),
+        "{refused:#}"
+    );
+    // Once a revision holds both lines, the same definition is taken.
+    let lines = lsh.write(
+        "lines-2.json",
+        &json!([
+            { "designator": "A1", "item": { "part_revision": revision }, "quantity": { "value": 1, "unit": "each" }, "route": "make", "placements": [{ "at": [0, 0, "-2.5"] }] },
+            { "designator": "A2", "item": { "part_revision": revision }, "quantity": { "value": 1, "unit": "each" }, "route": "make", "placements": [{ "at": [0, 0, "2.5"] }] }
+        ])
+        .to_string(),
+    );
+    let (code, revised) = run(
+        None,
+        &[
+            "product",
+            "revise",
+            "stand",
+            &lines,
+            "--parent",
+            &product_revision,
+        ],
+    );
+    assert_eq!(code, 0, "{revised:#}");
     assert_eq!(run(None, &["assembly", "interface", &interface]).0, 0);
 }
