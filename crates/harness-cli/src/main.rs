@@ -583,7 +583,7 @@ fn assembly(action: Assembly) -> Result<Request, Error> {
             change,
         } => AssemblyCommand::ImportStep {
             product: ProductId::parse(&product)?,
-            step: FileBytes(read_bounded(&step, MAX_ARTIFACT_BYTES)?),
+            step: FileBytes(read_bounded("STEP assembly", &step, MAX_ARTIFACT_BYTES)?),
             change: change.request(),
         },
     };
@@ -925,7 +925,7 @@ fn source_files(root: &Path) -> Result<BTreeMap<String, FileBytes>, Error> {
                     })?
                     .to_string_lossy()
                     .replace('\\', "/");
-                let bytes = read_bounded(&path, MAX_ARTIFACT_BYTES)?;
+                let bytes = read_bounded("design source", &path, MAX_ARTIFACT_BYTES)?;
                 total = total.saturating_add(bytes.len());
                 if total > MAX_SOURCE_BYTES {
                     return Err(Error::invalid(
@@ -956,7 +956,7 @@ fn design(action: Design) -> Result<Request, Error> {
                 let mut files = BTreeMap::new();
                 for entry in entries {
                     let (name, file) = key_value(what, entry)?;
-                    let bytes = read_bounded(Path::new(file), MAX_ARTIFACT_BYTES)?;
+                    let bytes = read_bounded(what, Path::new(file), MAX_ARTIFACT_BYTES)?;
                     if files.insert(name.to_owned(), bytes).is_some() {
                         return Err(Error::invalid(what, format!("{name} is given twice")));
                     }
@@ -1216,6 +1216,7 @@ fn sourcing(command: SourcingCommand) -> Result<Request, Error> {
 
 fn spec_file<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, Error> {
     Ok(serde_json::from_slice(&read_bounded(
+        "input file",
         path,
         MAX_SPEC_BYTES,
     )?)?)
@@ -1509,7 +1510,7 @@ fn offer(action: Offer) -> Result<Request, Error> {
                 Some(stated) => stated,
                 None => capture_media_type(&capture)?,
             },
-            capture: read_bounded(&capture, MAX_ARTIFACT_BYTES)?,
+            capture: read_bounded("capture", &capture, MAX_ARTIFACT_BYTES)?,
         },
         Offer::Approve { offer } => SourcingCommand::ApproveAlternate {
             offer: Digest::parse(&offer)?,
@@ -1571,7 +1572,7 @@ fn product(action: Product) -> Result<Request, Error> {
                         Error::invalid("format", "give --format; the file name has no extension")
                     })?,
             };
-            let bytes = read_bounded(&file, MAX_SPEC_BYTES)?;
+            let bytes = read_bounded("import file", &file, MAX_SPEC_BYTES)?;
             let text = String::from_utf8(bytes)
                 .map_err(|_| Error::invalid("import file", "it is not UTF-8 text"))?;
             ProductCommand::Import {
@@ -1667,15 +1668,19 @@ fn product(action: Product) -> Result<Request, Error> {
 /// Largest JSON specification file accepted.
 const MAX_SPEC_BYTES: u64 = 128 * 1024;
 
-fn read_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, Error> {
+/// Reads a file of at most `max_bytes`; a larger one is refused as `what`.
+fn read_bounded(what: &'static str, path: &Path, max_bytes: u64) -> Result<Vec<u8>, Error> {
     let file = std::fs::File::open(path)?;
     let mut bytes = Vec::new();
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > max_bytes {
         return Err(Error::invalid(
-            "artifact",
-            format!("file exceeds maximum size of {max_bytes} bytes"),
+            what,
+            format!(
+                "{} exceeds maximum size of {max_bytes} bytes",
+                path.display()
+            ),
         ));
     }
     Ok(bytes)
@@ -1688,7 +1693,7 @@ fn request(action: Action, actor: &ActorId) -> Result<Request, Error> {
             name,
         },
         Action::AddArtifact { file, media_type } => Command::AddArtifact {
-            bytes: read_bounded(&file, MAX_ARTIFACT_BYTES)?,
+            bytes: read_bounded("artifact", &file, MAX_ARTIFACT_BYTES)?,
             media_type,
             name: file
                 .file_name()
@@ -2073,8 +2078,25 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sample.bin");
         std::fs::write(&path, b"0123456789").unwrap();
-        assert_eq!(read_bounded(&path, 10).unwrap(), b"0123456789");
-        assert!(matches!(read_bounded(&path, 9), Err(Error::Invalid { .. })));
+        assert_eq!(read_bounded("artifact", &path, 10).unwrap(), b"0123456789");
+        assert!(matches!(
+            read_bounded("artifact", &path, 9),
+            Err(Error::Invalid { .. })
+        ));
+    }
+
+    /// An oversized spec is refused as what it is, naming the file.
+    #[test]
+    fn an_oversized_input_file_is_refused_as_what_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spec.json");
+        std::fs::write(&path, vec![b' '; (MAX_SPEC_BYTES + 1) as usize]).unwrap();
+        let refused = spec_file::<serde_json::Value>(&path)
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("input file"), "{refused}");
+        assert!(refused.contains("spec.json"), "{refused}");
+        assert!(!refused.contains("artifact"), "{refused}");
     }
 
     #[test]
