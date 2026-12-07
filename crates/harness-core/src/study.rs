@@ -1171,6 +1171,11 @@ impl ProductState {
             match self.assembly.latest(revision) {
                 None => not_proven.push(format!("Candidate {label}: no assembly check was run, so fit and clashes are not checked.")),
                 Some(record) => {
+                    // As the prototype gate reports it: out of date once the
+                    // product's interfaces changed after the check.
+                    if !self.assembly.is_current(revision, &content.product) {
+                        not_proven.push(format!("Candidate {label}: the assembly check was run before the product's interfaces last changed, so it is out of date; run assembly.check again."));
+                    }
                     for check in record.content.checks.iter().filter(|check| check.outcome != Outcome::Passed) {
                         not_proven.push(format!("Candidate {label}: assembly check {} is {:?}: {}", cell(&check.check), check.outcome, cell(&check.finding)));
                     }

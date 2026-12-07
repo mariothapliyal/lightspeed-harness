@@ -2079,3 +2079,52 @@ fn a_pass_uses_one_clock_read_for_its_basis_and_its_record() {
     require(&hub, cost_requirement());
     ok(pass(&hub, "mario", &first, Level::Concept));
 }
+
+/// Opens a study of the box with one candidate, then concludes it. Returns
+/// the packet's text.
+fn packet_of(hub: &Hub, name: &str, revision: &Digest) -> String {
+    let study = |command| product(hub, "agent-1", ProductCommand::Study(command));
+    ok(study(StudyCommand::Open {
+        study: StudyId::parse(name).unwrap(),
+        content: serde_json::from_value(json!({
+            "product": "box", "question": "How many screws?", "fixed": [],
+            "measures": [{ "measure": "distinct_items", "better": "lower" }],
+            "budget": { "max_candidates": 5, "wall_minutes": 60 }
+        }))
+        .unwrap(),
+    }));
+    ok(study(StudyCommand::AddCandidate {
+        study: StudyId::parse(name).unwrap(),
+        revision: revision.clone(),
+        spend: Reported {
+            worker_seconds: Some(0),
+            model_cents: Some(0),
+        },
+        note: None,
+    }));
+    ok(study(StudyCommand::Conclude {
+        study: StudyId::parse(name).unwrap(),
+    }))
+    .metadata["text"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn the_packet_says_when_a_finalists_assembly_check_predates_the_interfaces() {
+    let w = world();
+    let hub = &w.hub;
+    let f = box_fixture(hub);
+    let first = digest(
+        &ok(revise(hub, None, lines(&f.plate, 4), None)),
+        "product_revision",
+    );
+    ok(assembly_check(hub, &first));
+    define_joint(hub, 4);
+    let packet = packet_of(hub, "fit", &first);
+    assert!(
+        packet.contains("the assembly check was run before the product's interfaces last changed"),
+        "{packet}"
+    );
+}
