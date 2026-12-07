@@ -9,7 +9,9 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use harness_core::artifact::MAX_ARTIFACT_BYTES;
-use harness_core::requirement::{Measure, RequirementContent, RequirementKind, Source};
+use harness_core::requirement::{
+    Measure, QuestionContent, RequirementContent, RequirementKind, Source,
+};
 use harness_core::research::stock_model::{record_stock_trial, StockTrialSpec};
 use harness_core::research::{Number, Outcome, ResearchCommand, Subject, TruthKind};
 use harness_core::{
@@ -86,6 +88,31 @@ enum Action {
         #[arg(long)]
         feature: Option<String>,
         /// What you were told or read, in your words.
+        #[arg(long)]
+        said: String,
+    },
+    /// Record a requirement a recorded file states, quoting bytes START..END of it exactly.
+    /// REQUIREMENT is its JSON, e.g. {"kind":"material","spec":"Aluminium 6061-T6"}.
+    AddFileRequirement {
+        part: String,
+        artifact: String,
+        #[arg(long)]
+        start: u64,
+        #[arg(long)]
+        end: u64,
+        #[arg(long, allow_hyphen_values = true)]
+        excerpt: String,
+        #[arg(long)]
+        requirement: String,
+        /// The feature it applies to, as named by inspect-geometry.
+        #[arg(long)]
+        feature: Option<String>,
+    },
+    /// Raise an open question about a part.
+    RaiseQuestion {
+        part: String,
+        text: String,
+        /// Why it is asked, in your words.
         #[arg(long)]
         said: String,
     },
@@ -461,6 +488,39 @@ fn request(action: Action, actor: &ActorId) -> Result<Request, Error> {
         } => Command::ConfirmRequirement {
             requirement: Digest::parse(&requirement)?,
             feature,
+        },
+        Action::AddFileRequirement {
+            part,
+            artifact,
+            start,
+            end,
+            excerpt,
+            requirement,
+            feature,
+        } => Command::AddRequirement {
+            content: RequirementContent {
+                part: PartId::parse(&part)?,
+                feature,
+                requirement: serde_json::from_str(&requirement).map_err(|error| {
+                    Error::invalid("requirement", format!("it is not a requirement: {error}"))
+                })?,
+                source: Source::Artifact {
+                    artifact: Digest::parse(&artifact)?,
+                    start,
+                    end,
+                    excerpt,
+                },
+            },
+        },
+        Action::RaiseQuestion { part, text, said } => Command::RaiseQuestion {
+            content: QuestionContent {
+                part: PartId::parse(&part)?,
+                text,
+                source: Source::Stated {
+                    by: actor.clone(),
+                    text: said,
+                },
+            },
         },
         Action::AnswerQuestion { question, answer } => Command::AnswerQuestion {
             question: Digest::parse(&question)?,

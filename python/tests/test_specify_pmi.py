@@ -114,6 +114,32 @@ class Contract(unittest.TestCase):
             report(analysis("s", features=[feature]), "s")
 
 
+class Quote(unittest.TestCase):
+    STEP = (b"#1=DESCRIPTIVE_REPRESENTATION_ITEM('material','Aluminium 6061-T6');\n"
+            b"#2=DESCRIPTIVE_REPRESENTATION_ITEM('tolerance class','ISO 2768-m');\n"
+            b"#3=(LENGTH_MEASURE_WITH_UNIT()MEASURE_REPRESENTATION_ITEM()"
+            b"MEASURE_WITH_UNIT(LENGTH_MEASURE(1.6),#9)REPRESENTATION_ITEM('characteristic value'));\n")
+
+    def test_the_one_line_stating_a_value_is_quoted_exactly(self):
+        start, end, excerpt = specify_pmi.quote(self.STEP, "material", "Aluminium 6061-T6")
+        self.assertEqual(self.STEP[start:end].decode(), excerpt)
+        self.assertTrue(excerpt.startswith("#1="))
+
+    def test_a_roughness_is_found_by_its_number(self):
+        start, _, excerpt = specify_pmi.quote(self.STEP, "surface_finish", "Ra 1.6")
+        self.assertTrue(excerpt.startswith("#3="), excerpt)
+        self.assertIsNone(specify_pmi.quote(self.STEP, "surface_finish", "Ra 3.2"))
+
+    def test_a_value_on_no_line_or_two_lines_is_not_quoted(self):
+        self.assertIsNone(specify_pmi.quote(self.STEP, "material", "Steel"))
+        twice = self.STEP + b"#4=DESCRIPTIVE_REPRESENTATION_ITEM('x','ISO 2768-m');\n"
+        self.assertIsNone(specify_pmi.quote(twice, "general_tolerance", "ISO 2768-m"))
+
+    def test_a_roughness_goes_to_the_hub_as_a_length(self):
+        self.assertEqual(specify_pmi.hub_requirement({"kind": "surface_finish", "ra_max": "1.6 um"}),
+                         {"kind": "surface_finish", "ra_max": {"value": 1.6, "unit": "um"}})
+
+
 class CrossCheck(unittest.TestCase):
     def test_the_same_hole_seen_from_either_end_agrees(self):
         self.assertTrue(cross_check([pmi_hole()], [reader_hole()])["passed"])
@@ -203,6 +229,43 @@ class RealEngine(unittest.TestCase):
         self.assertIn({"kind": "material", "spec": "Aluminium 6061-T6"}, requirements)
         self.assertIn({"kind": "surface_finish", "ra_max": "1.6 um"}, requirements)
         self.assertNotIn("part.material", {q["id"] for q in result["questions"]})
+
+    def test_file_pmi_is_recorded_quoting_the_file_and_gaps_become_questions(self):
+        from lightspeed_agent.hub import Hub
+
+        with tempfile.TemporaryDirectory() as folder:
+            work = Path(folder)
+            answers = work / "answers.json"
+            answers.write_text(json.dumps({"part.material": "Aluminium 6061-T6", "part.surface_finish": "Ra 1.6"}))
+            written = work / "plate_pmi.step"
+            specify_pmi.run(specify_pmi.pinned(Path(ENGINE), specify_pmi.SPECIFY_PMI_SHA256),
+                            ["write", str(PLATE), str(answers), "--output", str(written)], work, 60)
+            hub = Hub(work / "data", "shop", "tester", lsh=lsh_path())
+            hub._command(["create-part", "--", "plate", "Plate"]).require()
+            [digest] = hub.add_artifact(written, "model/step").require().artifacts
+            revision = hub._command(["create-revision", f"--artifact=geometry={digest}", "--", "plate"]).require()
+            revision = revision.metadata["revision"]
+            with self.assertRaises(specify_pmi.SpecifyPmiError):
+                specify_pmi.record(hub, Path(ENGINE), revision, PLATE)
+            first = specify_pmi.record(hub, Path(ENGINE), revision, written)
+            again = specify_pmi.record(hub, Path(ENGINE), revision, written)
+            state = hub.state()
+        self.assertTrue(first["reader_check"]["passed"], first)
+        recorded = [state["requirements"][r] for r in first["requirements"]]
+        kinds = {r["content"]["requirement"]["kind"]: r for r in recorded}
+        self.assertEqual(kinds["material"]["content"]["requirement"]["spec"], "Aluminium 6061-T6")
+        self.assertEqual(kinds["surface_finish"]["content"]["requirement"]["ra_max"], {"value": 1.6, "unit": "um"})
+        for r in recorded:
+            self.assertIsNone(r["confirmed_by"])
+            self.assertEqual(r["content"]["source"]["artifact"], digest)
+        texts = {state["questions"][q]["content"]["text"]: state["questions"][q] for q in first["questions"]}
+        self.assertNotIn("The file does not state part.material.", texts)
+        tolerance = texts["The file does not state part.general_tolerance."]
+        self.assertIn("'ISO 2768-m', a tool suggestion and not a requirement", tolerance["content"]["source"]["text"])
+        self.assertIn("The file does not state hole.function:holes:6.", texts)
+        self.assertNotIn("note", kinds)
+        self.assertEqual((again["requirements"], again["questions"]), ([], []))
+        self.assertEqual(len(state["requirements"]), len(first["requirements"]))
 
 
 if __name__ == "__main__":

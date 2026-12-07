@@ -18,6 +18,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -149,7 +150,8 @@ def file_requirements(stated: dict) -> list[dict]:
         values = stated_value if isinstance(stated_value, list) else [stated_value]
         for value in values:
             if isinstance(value, str) and value.strip():
-                drafts.append({"requirement": file_requirement(key, value), "source": "file", "confirmed": False})
+                drafts.append({"requirement": file_requirement(key, value), "source": "file", "confirmed": False,
+                               "stated": {"key": key, "value": value}})
     return drafts
 
 
@@ -257,6 +259,96 @@ def reader_features(hub: Any, part: str, step: Path) -> list[dict]:
     return inspected.metadata.get("features") or []
 
 
+RAISED_QUESTIONS = ("part.", "hole.function:", "diameter.fit:")
+STATEMENT = re.compile(rb"#\d+\s*=[^;]*;")
+
+
+def step_text(value: str) -> bytes:
+    return value.replace("'", "''").encode("utf-8")
+
+
+def quote(data: bytes, key: str, value: str) -> tuple[int, int, str] | None:
+    """The one STEP statement that states `value` for `key`, as (start, end, excerpt), or None."""
+    if key == "surface_finish" and value.startswith("Ra "):
+        wanted = finite(float(value[3:]), "roughness")
+        pattern = re.compile(rb"LENGTH_MEASURE\(([-+0-9.Ee]+)\).*REPRESENTATION_ITEM\('characteristic value'\)", re.S)
+        hits = [m for m in STATEMENT.finditer(data)
+                if (found := pattern.search(m.group())) and float(found.group(1)) == wanted]
+    else:
+        pattern = re.compile(rb"DESCRIPTIVE_REPRESENTATION_ITEM\('(?:[^']|'')*','" + re.escape(step_text(value)) + rb"'\)")
+        hits = [m for m in STATEMENT.finditer(data) if pattern.search(m.group())]
+    if len(hits) != 1:
+        return None
+    try:
+        return hits[0].start(), hits[0].end(), hits[0].group().decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def hub_requirement(requirement: dict) -> dict:
+    if requirement["kind"] == "surface_finish":
+        value, unit_name = requirement["ra_max"].split()
+        return {"kind": "surface_finish", "ra_max": {"value": float(value), "unit": unit_name}}
+    return requirement
+
+
+def record(hub: Any, binary: Path, revision: str, step: Path, *, sha256: str = SPECIFY_PMI_SHA256,
+           timeout_s: float = DEFAULT_TIMEOUT_S) -> dict:
+    """Records the PMI the revision's STEP file states as unconfirmed requirements quoting it, and what it
+    leaves out, and any hole the reader disagrees on, as open questions. Running it again adds nothing."""
+    state = hub.state()
+    content = state.get("revisions", {}).get(revision)
+    if content is None:
+        raise SpecifyPmiError(f"revision {revision} is not in this tenant")
+    part, digest = content["part"], content.get("artifacts", {}).get("geometry")
+    data = read_bounded(step, MAX_STEP_BYTES, "the STEP file")
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise SpecifyPmiError(f"the given STEP file is not the geometry of revision {revision}")
+    result = analyse(binary, step, sha256=sha256, timeout_s=timeout_s)
+    check = cross_check(result["holes"], reader_features(hub, part, step))
+    known = [(r["content"]["part"], r["content"]["requirement"], r["content"]["source"])
+             for r in state.get("requirements", {}).values()]
+    asked = {(q["content"]["part"], q["content"]["text"]) for q in state.get("questions", {}).values()}
+    done: dict[str, list] = {"requirements": [], "questions": [], "already_recorded": []}
+
+    def ask(text: str, said: str) -> None:
+        if (part, text) in asked:
+            done["already_recorded"].append(text)
+            return
+        raised = hub._command(["raise-question", "--said", said, "--", part, text]).require()
+        asked.add((part, text))
+        done["questions"].append(raised.metadata["question"])
+
+    for draft in result["requirements"]:
+        key, value = draft["stated"]["key"], draft["stated"]["value"]
+        quoted = quote(data, key, value)
+        if quoted is None:
+            ask(f"The file states {key.replace('_', ' ')} {value!r}; confirm it.",
+                f"Specify PMI {SPECIFY_PMI_VERSION} read it, but no single line of the file states it to quote")
+            continue
+        start, end, excerpt = quoted
+        requirement = hub_requirement(draft["requirement"])
+        source = {"from": "artifact", "artifact": digest, "start": start, "end": end, "excerpt": excerpt}
+        if (part, requirement, source) in known:
+            done["already_recorded"].append(excerpt)
+            continue
+        added = hub._command(["add-file-requirement", f"--start={start}", f"--end={end}", f"--excerpt={excerpt}",
+                              f"--requirement={json.dumps(requirement)}", "--", part, digest]).require()
+        done["requirements"].append(added.metadata["requirement"])
+    for question in result["questions"]:
+        if not question["id"].startswith(RAISED_QUESTIONS):
+            continue
+        said = f"Specify PMI {SPECIFY_PMI_VERSION} found no answer to {question['id']} in the file"
+        if question["suggestion"]:
+            said += f"; it suggests {question['suggestion']!r}, a tool suggestion and not a requirement"
+        ask(f"The file does not state {question['id']}.", said)
+    for hole_id in check["only_specify_pmi"] + check["only_reader"]:
+        ask(f"Specify PMI and the hub's STEP reader disagree on hole {hole_id}.",
+            "the reader cross-check paired no hole with it")
+    return {"evidence": "advisory", "engine": result["engine"], "part": part, "revision": revision,
+            "reader_check": check, **done}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m lightspeed_agent.specify_pmi")
     sub = parser.add_subparsers(dest="action", required=True)
@@ -267,10 +359,26 @@ def main(argv: list[str] | None = None) -> int:
     read.add_argument("--tenant", default=os.environ.get("LSH_TENANT"))
     read.add_argument("--actor", default=os.environ.get("LSH_ACTOR"))
     read.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S)
+    keep = sub.add_parser("record", help="record a revision's file PMI as requirements and its gaps as questions")
+    keep.add_argument("revision")
+    keep.add_argument("step", type=Path)
+    keep.add_argument("--binary", type=Path, default=os.environ.get("LSH_SPECIFY_PMI"), required=False)
+    keep.add_argument("--root", type=Path, required=True)
+    keep.add_argument("--tenant", default=os.environ.get("LSH_TENANT"), required=False)
+    keep.add_argument("--actor", default=os.environ.get("LSH_ACTOR"), required=False)
+    keep.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S)
     args = parser.parse_args(argv)
     if args.binary is None:
         parser.error("set --binary or LSH_SPECIFY_PMI to the pinned specify-pmi")
     try:
+        if args.action == "record":
+            from .hub import Hub
+
+            if not args.tenant or not args.actor:
+                parser.error("record needs --tenant and --actor")
+            hub = Hub(args.root, args.tenant, args.actor)
+            print(json.dumps(record(hub, args.binary, args.revision, args.step, timeout_s=args.timeout), indent=2))
+            return 0
         result = analyse(args.binary, args.step, timeout_s=args.timeout)
         if args.root is not None:
             from .hub import Hub
