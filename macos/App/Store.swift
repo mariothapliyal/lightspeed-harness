@@ -133,6 +133,8 @@ final class WorkspaceStore: ObservableObject {
     private var rendering: Set<String> = []
     /// A render finished since the state was last read; the read waits until the batch of renders ends.
     private var renderFinished = false
+    /// The refusal of the command that returned last, nil when it worked; read by a sheet that stays open.
+    private(set) var commandFailure: Banner?
     /// Geometries whose render failed, with the log position; a redraw does not start them again.
     private var renderGate = RenderGate()
     private var declarations = Declarations()
@@ -436,12 +438,14 @@ final class WorkspaceStore: ObservableObject {
     ) async -> T? {
         guard let runner = identity ?? client else {
             banner = Banner(kind: .failure, title: "This copy of the app is missing its bundled harness.")
+            commandFailure = banner
             return nil
         }
         // A second click while the first is still running does nothing.
         if let running = busy[key] {
             banner = Banner(kind: .info, title: "Another command is still running",
                             detail: "\(running) Try again when it has finished.", isBusyNotice: true)
+            commandFailure = banner
             return nil
         }
         busy[key] = message
@@ -451,20 +455,27 @@ final class WorkspaceStore: ObservableObject {
         let outcome = await Task.detached { Result { try work(runner) } }.value
         // The banner is set before the state is read again, whether the command worked or not.
         let value: T?
+        let failure: Banner?
         switch outcome {
         case .success(let result):
             if let success { banner = Banner(kind: .success, title: success) }
             value = result
+            failure = nil
         case .failure(let error):
             let hint = (error as? HarnessError)?.recoveryHint
-            banner = Banner(kind: .failure, title: error.localizedDescription, detail: hint)
+            let shown = Banner(kind: .failure, title: error.localizedDescription, detail: hint)
+            banner = shown
             value = nil
+            failure = shown
         }
         await refresh()
         // Any change can void or replace a quote: the hub is asked again, after the command returns, so
         // the command's own wait does not include one status read per quote. A command can also fail after
         // part of it was recorded, such as an import whose inspection failed.
         if changesState, (state.seq, shopState.seq) != seen { Task { await self.refreshQuoteStatuses() } }
+        // Set in the step that returns, so a sheet reads this command's own refusal: the shared banner may
+        // meanwhile have been replaced by another command or cleared by its timer.
+        commandFailure = failure
         return value
     }
 

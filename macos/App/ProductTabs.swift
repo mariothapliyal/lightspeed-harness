@@ -3,8 +3,8 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 extension WorkspaceStore {
-    /// The failure the last command showed, for a sheet that stays open after it.
-    var failureBanner: Banner? { banner?.kind == .failure || banner?.isBusyNotice == true ? banner : nil }
+    /// The refusal of the command that just returned, for a sheet that stays open after it.
+    var failureBanner: Banner? { commandFailure }
 }
 
 /// The refusal that kept a sheet open, shown inside the sheet.
