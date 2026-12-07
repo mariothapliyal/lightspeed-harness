@@ -274,12 +274,36 @@ pub struct Bound {
 }
 
 /// Why a requirement's latest result no longer counts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Stale {
     /// It rests on an assumption that was answered differently.
     RestsOnRejected,
-    /// A hub result whose offers, quotes, policy or read record changed.
-    Superseded,
+    /// A hub result whose offers, quotes, policy or read record changed,
+    /// with each cause.
+    Superseded(Vec<String>),
+}
+
+impl Stale {
+    /// What a reader is told about a stale result: each cause, then the
+    /// result's own finding when it was not a pass, since that may name a
+    /// remedy that running the check again would not.
+    pub(crate) fn reason(&self, result: &ResultContent) -> String {
+        match self {
+            Stale::RestsOnRejected => {
+                "the result rests on an assumption that was answered differently".to_owned()
+            }
+            Stale::Superseded(causes) => {
+                let mut reason = format!(
+                    "what the check used has changed: {}; run verification.check again",
+                    causes.join("; ")
+                );
+                if result.outcome != Outcome::Passed {
+                    reason.push_str(&format!(". The stale result said: {}", result.finding));
+                }
+                reason
+            }
+        }
+    }
 }
 
 /// One result for one requirement on one exact product revision.
@@ -1302,27 +1326,26 @@ impl ProductState {
             return Ok(Some(Stale::RestsOnRejected));
         }
         Ok(match env {
-            Some(env)
-                if result.by_hub
-                    && !self.bound_is_current(check, revision, &result.bound, env)? =>
-            {
-                Some(Stale::Superseded)
+            Some(env) if result.by_hub => {
+                let causes = self.bound_changes(check, revision, &result.bound, env)?;
+                (!causes.is_empty()).then_some(Stale::Superseded(causes))
             }
             _ => None,
         })
     }
 
-    /// Whether what a hub result was computed from is still current: nothing
-    /// `read_changes` or `sourcing_changes` would list.
-    pub(crate) fn bound_is_current(
+    /// What a hub result was computed from that is no longer current:
+    /// everything `read_changes` and `sourcing_changes` list.
+    pub(crate) fn bound_changes(
         &self,
         check: Option<&Check>,
         revision: &Digest,
         bound: &Bound,
         env: &Env<'_>,
-    ) -> Result<bool> {
-        Ok(self.read_changes(check, revision, bound)?.is_empty()
-            && self.sourcing_changes(bound, env)?.is_empty())
+    ) -> Result<Vec<String>> {
+        let mut causes = self.read_changes(check, revision, bound)?;
+        causes.extend(self.sourcing_changes(bound, env)?);
+        Ok(causes)
     }
 
     /// Why the record a structural or assembly check result read no longer
@@ -1846,12 +1869,7 @@ impl ProductState {
             } else if let Some(result) = latest {
                 let result = &result.content;
                 match self.result_stale(record.content.check.as_ref(), revision, result, Some(env))? {
-                    Some(Stale::RestsOnRejected) => (
-                        "stale",
-                        "the result rests on an assumption that was answered differently"
-                            .to_owned(),
-                    ),
-                    Some(Stale::Superseded) => ("stale", "the offers, quotes, sourcing policy, structural record or assembly check the check used have changed or expired; run verification.check again".to_owned()),
+                    Some(stale) => ("stale", stale.reason(result)),
                     None => {
                     let status = match (result.outcome, result.truth) {
                         (Outcome::Failed, _) => "failed",

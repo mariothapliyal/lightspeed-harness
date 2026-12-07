@@ -454,13 +454,17 @@ impl ProductState {
             text,
             acceptable: false,
         };
-        let (condition, met) = match stale {
+        let (condition, met) = match &stale {
             Some(Stale::RestsOnRejected) => (
                 condition("stale", format!("Requirement \"{statement}\": its latest result rests on an assumption that was answered differently. Verify it again.")),
                 false,
             ),
-            Some(Stale::Superseded) => (
-                condition("stale", format!("Requirement \"{statement}\": the offers, quotes, sourcing policy, structural record or assembly check its latest result used have changed or expired. Run verification.check again.")),
+            Some(superseded @ Stale::Superseded(_)) => (
+                condition("stale", {
+                    let reason = superseded.reason(content);
+                    let stop = if reason.ends_with('.') { "" } else { "." };
+                    format!("Requirement \"{statement}\": {reason}{stop}")
+                }),
                 false,
             ),
             None => match (content.outcome, content.truth) {

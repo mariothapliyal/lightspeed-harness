@@ -720,7 +720,7 @@ Best first, by the measures in their declared order.
           "check": "cost_at_most"
         },
         "method": "analysis",
-        "reason": "the offers, quotes, sourcing policy, structural record or assembly check the check used have changed or expired; run verification.check again",
+        "reason": "what the check used has changed: offer 62601778402e it used is past its validity period; run verification.check again",
         "requirement": "6099ca1429f1bb8bed708539ba034308736524b6e21ba1f48957c7ea59da7a55",
         "result": {
           "content": {
@@ -813,7 +813,7 @@ Best first, by the measures in their declared order.
           "days": 5
         },
         "method": "analysis",
-        "reason": "the offers, quotes, sourcing policy, structural record or assembly check the check used have changed or expired; run verification.check again",
+        "reason": "what the check used has changed: offer 62601778402e it used is past its validity period; run verification.check again",
         "requirement": "e296c1f5b898d61acee991b41858b6295d34e37042bf9ba0c69b049ac68eba18",
         "result": {
           "content": {
@@ -901,7 +901,7 @@ Best first, by the measures in their declared order.
           "check": "cost_at_most"
         },
         "method": "analysis",
-        "reason": "the offers, quotes, sourcing policy, structural record or assembly check the check used have changed or expired; run verification.check again",
+        "reason": "what the check used has changed: offer 62601778402e it used is past its validity period; run verification.check again. The stale result said: The cost is incomplete ($10.00 ex GST priced so far), so it cannot be compared with the limit of $12.00 ex GST.",
         "requirement": "6099ca1429f1bb8bed708539ba034308736524b6e21ba1f48957c7ea59da7a55",
         "result": {
           "content": {
@@ -997,7 +997,7 @@ Best first, by the measures in their declared order.
           "days": 5
         },
         "method": "analysis",
-        "reason": "the offers, quotes, sourcing policy, structural record or assembly check the check used have changed or expired; run verification.check again",
+        "reason": "what the check used has changed: offer 62601778402e it used is past its validity period; run verification.check again. The stale result said: 1 line(s) state no lead time, so the longest cannot be compared with 5 day(s).",
         "requirement": "e296c1f5b898d61acee991b41858b6295d34e37042bf9ba0c69b049ac68eba18",
         "result": {
           "content": {
@@ -1084,7 +1084,7 @@ Best first, by the measures in their declared order.
           "check": "cost_at_most"
         },
         "method": "analysis",
-        "reason": "the offers, quotes, sourcing policy, structural record or assembly check the check used have changed or expired; run verification.check again",
+        "reason": "what the check used has changed: offer 62601778402e it used is past its validity period; run verification.check again. The stale result said: The cost is incomplete ($10.00 ex GST priced so far), so it cannot be compared with the limit of $12.00 ex GST.",
         "requirement": "6099ca1429f1bb8bed708539ba034308736524b6e21ba1f48957c7ea59da7a55",
         "result": {
           "content": {
@@ -1180,7 +1180,7 @@ Best first, by the measures in their declared order.
           "days": 5
         },
         "method": "analysis",
-        "reason": "the offers, quotes, sourcing policy, structural record or assembly check the check used have changed or expired; run verification.check again",
+        "reason": "what the check used has changed: offer 62601778402e it used is past its validity period; run verification.check again. The stale result said: 1 line(s) state no lead time, so the longest cannot be compared with 5 day(s).",
         "requirement": "e296c1f5b898d61acee991b41858b6295d34e37042bf9ba0c69b049ac68eba18",
         "result": {
           "content": {

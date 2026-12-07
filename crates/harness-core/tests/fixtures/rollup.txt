@@ -1557,8 +1557,8 @@ Priced total (complete),,,,10,builds,,25.98,3.90,29.88,20.78,3.12,23.90,,,
   "findings": [
     "This revision does not hold prototype. Pass prototype for this exact revision first; a level never carries over from another revision.",
     "No finished build of this exact revision exists. Start one with build.start and close it with build.finish.",
-    "Requirement \"A limit the roll-up decides.\": the offers, quotes, sourcing policy, structural record or assembly check its latest result used have changed or expired. Run verification.check again.",
-    "Requirement \"A limit the roll-up decides.\": the offers, quotes, sourcing policy, structural record or assembly check its latest result used have changed or expired. Run verification.check again.",
+    "Requirement \"A limit the roll-up decides.\": what the check used has changed: offer 56853f42aac3 it used is past its validity period; run verification.check again. The stale result said: 1 line(s) use a stale offer, so the lead time cannot be compared with 10 day(s); record current offers.",
+    "Requirement \"A limit the roll-up decides.\": what the check used has changed: offer 56853f42aac3 it used is past its validity period; run verification.check again. The stale result said: The cost is incomplete ($27.65 ex GST priced so far), so it cannot be compared with the limit of $50.00 ex GST.",
     "1 line(s) have no price at a build quantity of 1 (M5 bolt: no offer is recorded; M5 pin: its cost is an estimate, not a quote or an offer; M5 spacer: its offer is past the declared validity period). Record an offer, request a quote or record an estimate.",
     "1 line(s) are costed from an offer past its validity period. Record a current offer.",
     "1 line(s) are costed from an estimate, not a quote or an offer. Record an offer or request a quote."
@@ -1599,12 +1599,12 @@ Priced total (complete),,,,10,builds,,25.98,3.90,29.88,20.78,3.12,23.90,,,
       {
         "acceptable": false,
         "key": "requirement:0d5434dd8ef13dea465b1e14cc43b1690590e2e8fbac38e71b042ebd98691af0:stale",
-        "text": "Requirement \"A limit the roll-up decides.\": the offers, quotes, sourcing policy, structural record or assembly check its latest result used have changed or expired. Run verification.check again."
+        "text": "Requirement \"A limit the roll-up decides.\": what the check used has changed: offer 56853f42aac3 it used is past its validity period; run verification.check again. The stale result said: 1 line(s) use a stale offer, so the lead time cannot be compared with 10 day(s); record current offers."
       },
       {
         "acceptable": false,
         "key": "requirement:6a2da93c7255cb99453d6ad099979821c2e68f15ddf7d5320269bb620458f2e3:stale",
-        "text": "Requirement \"A limit the roll-up decides.\": the offers, quotes, sourcing policy, structural record or assembly check its latest result used have changed or expired. Run verification.check again."
+        "text": "Requirement \"A limit the roll-up decides.\": what the check used has changed: offer 56853f42aac3 it used is past its validity period; run verification.check again. The stale result said: The cost is incomplete ($27.65 ex GST priced so far), so it cannot be compared with the limit of $50.00 ex GST."
       },
       {
         "acceptable": false,
