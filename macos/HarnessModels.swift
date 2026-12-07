@@ -1254,7 +1254,7 @@ struct LedgerEvent: Identifiable, Sendable, Equatable {
         switch type {
         case "part_created", "revision_created", "artifact_added": .design
         case "evidence_recorded": .evidence
-        case "requirement_added", "requirement_confirmed", "question_answered", "question_added": .requirements
+        case "requirement_added", "requirement_confirmed", "question_answered", "question_raised": .requirements
         case "quote_recorded": .commercial
         case "product": .design
         default: type.contains("machine") || type.contains("price") ? .shop : .other

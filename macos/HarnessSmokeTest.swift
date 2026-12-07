@@ -41,6 +41,8 @@ struct HarnessSmokeTest {
         try hubCacheRules()
         let gateLine = Data(#"{"seq":1,"kind":{"type":"product","record":{"record":{"gate_event":"passed"}}}}"#.utf8)
         precondition(LedgerEvent(line: gateLine)?.title == "Product: passed", "A gate event reads as a sentence in Activity")
+        let raised = Data(#"{"seq":2,"kind":{"type":"question_raised"}}"#.utf8)
+        precondition(LedgerEvent(line: raised)?.category == .requirements, "A raised question files under Requirements with its answer")
         formRules()
         characteristicRules()
         dimensionRules()
