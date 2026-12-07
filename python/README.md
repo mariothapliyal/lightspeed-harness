@@ -99,7 +99,7 @@ The JSON also reports `tier` for the tenant's `ledger-value` experiment. A hub-s
 
 For trusted, self-contained native `.sc` files on a local workstation only. This is not a sandbox or a customer MCP tool. It enlarges one isolated Z-axis clearance hole through the full stock height or deepens one isolated, radiused rectangular pocket from the +Z face of a single simple solid. It does not edit imported STEP, preserve tolerances or PMI, or plan machining.
 
-Use the official Linux x86_64 `solidcraft-cli` from [SolidCraft v0.57.0](https://github.com/tangency-labs/solidcraft/releases/tag/v0.57.0); the worker checks the extracted executable's SHA-256 before running it. Use a separate Python environment for the independent checker:
+Use the standalone `solidcraft-cli` from the `solidcraft-cli-0.57.0-linux-x86_64.tar.gz` asset of [SolidCraft v0.57.0](https://github.com/tangency-labs/solidcraft/releases/tag/v0.57.0), not the launcher in the desktop bundle; the worker checks the extracted executable's SHA-256 before running it. Use a separate Python environment for the independent checker:
 
 ```sh
 python3.12 -m venv .cad-venv

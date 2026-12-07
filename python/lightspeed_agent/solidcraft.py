@@ -21,7 +21,7 @@ from typing import Sequence
 
 SOLIDCRAFT_VERSION = "0.57.0"
 # solidcraft-cli inside the official Linux x86_64 release tarball.
-SOLIDCRAFT_SHA256 = "95eee289e75a4d53fa53bed1ce765b993dd59f793e4e8e8317ff04e3bd5370cd"
+SOLIDCRAFT_SHA256 = "d18c850d6e06f2190735f7f1794bb668ef92bad6757cc1481e376221bf9f5f52"
 CHECKER = {"cadquery": "2.7.0", "cadquery-ocp": "7.8.1.1.post1"}
 MAX_FILE_BYTES = 4 * 1024 * 1024
 MAX_SIZE_MM = 1000
