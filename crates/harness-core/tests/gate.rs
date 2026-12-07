@@ -941,6 +941,7 @@ fn a_tampered_basis_or_acceptance_fails_replay() {
         level: Level::Prototype,
         key: "assembly:not_checked".into(),
         reason: "Looks fine.".into(),
+        about: None,
     };
     let error = TenantState::replay(&with(GateEvent::Accepted {
         acceptance: content.id().unwrap(),
@@ -1122,7 +1123,9 @@ fn pilot_does_not_count_a_hub_result_whose_offers_changed() {
         .clone();
     assert_eq!(row["state"], "stale");
 
-    // Running the checks again gives a current result, and pilot passes.
+    // Running the checks again gives a current result. It is a new result,
+    // so the acceptance of the old one no longer counts: a named person
+    // accepts the new one, and pilot passes.
     ok(product(
         hub,
         "agent-1",
@@ -1130,6 +1133,12 @@ fn pilot_does_not_count_a_hub_result_whose_offers_changed() {
             revision: first.clone(),
         }),
     ));
+    let not_measured = format!("requirement:{cost}:not_measured");
+    assert_eq!(
+        keys(&check(hub, &first, Level::Pilot), "missing"),
+        set(&[&not_measured])
+    );
+    ok(accept(hub, "mario", &first, Level::Pilot, &not_measured));
     ok(pass(hub, "mario", &first, Level::Pilot));
     let live = hub.state(&actor("mario").tenant).unwrap();
     let reopened = open(w.root.path(), &w.clock, &w.drift);
@@ -1247,6 +1256,7 @@ fn prototype_does_not_let_a_person_accept_an_interface_the_hub_could_not_judge()
         level: Level::Prototype,
         key: key.into(),
         reason: "Looks fine.".into(),
+        about: None,
     };
     let error = forge(
         w.root.path(),
@@ -1840,6 +1850,7 @@ fn a_forged_acceptance_replays_only_where_planning_would_accept_it() {
         level: Level::Prototype,
         key: "assembly:completeness:uncertain".into(),
         reason: "The bought box is fine.".into(),
+        about: Some(harness_core::canonical::digest(&content).unwrap()),
     };
     let error = TenantState::replay(&forged(
         w.root.path(),
@@ -2246,4 +2257,77 @@ fn pilot_reports_a_substituted_line_of_its_build_as_a_finding_a_person_may_accep
     ok(accept(hub, "mario", &first, Level::Pilot, &key));
     assert!(keys(&check(hub, &first, Level::Pilot), "met").contains(&key));
     hub.verify(&actor("mario").tenant).unwrap();
+}
+
+#[test]
+fn an_acceptance_counts_only_while_the_finding_is_about_what_it_accepted() {
+    let w = world();
+    let hub = &w.hub;
+    let f = box_fixture(hub);
+    let first = with_unweighed_label(hub, &f);
+    ok(assembly_check(hub, &first));
+    accept_unchecked_lines(hub, &first);
+    let mass = "assembly:mass:uncertain";
+    let accepted = ok(accept(hub, "mario", &first, Level::Prototype, mass));
+    assert!(keys(&check(hub, &first, Level::Prototype), "met").contains(mass));
+    let tenant = actor("mario").tenant;
+    let recorded = hub.state(&tenant).unwrap().products.gates.acceptances
+        [&Digest::parse(accepted.metadata["acceptance"].as_str().unwrap()).unwrap()]
+        .content
+        .clone();
+    assert!(recorded.about.is_some());
+
+    // A later check with the same key but another finding (here a forged
+    // record whose mass finding names another line): the acceptance no
+    // longer counts, and a new one may be recorded.
+    let mut content = hub
+        .state(&tenant)
+        .unwrap()
+        .products
+        .assembly
+        .latest(&first)
+        .unwrap()
+        .content
+        .clone();
+    for result in &mut content.checks {
+        if result.check == "mass" {
+            result.finding = format!("{} Another line too.", result.finding);
+        }
+    }
+    let log = FsEventLog::new(w.root.path());
+    log.append_all(
+        &tenant,
+        &ActorId::parse("agent-1").unwrap(),
+        START,
+        None,
+        vec![EventKind::Product {
+            record: ProductEvent::Assembly {
+                record: harness_core::assembly::AssemblyEvent::Checked { content },
+            },
+        }],
+    )
+    .unwrap();
+    let reopened = open(w.root.path(), &w.clock, &w.drift);
+    let prototype = check(&reopened, &first, Level::Prototype);
+    assert!(keys(&prototype, "missing").contains(mass), "{prototype:#?}");
+    ok(accept(&reopened, "mario", &first, Level::Prototype, mass));
+    assert!(keys(&check(&reopened, &first, Level::Prototype), "met").contains(mass));
+
+    // An acceptance recorded without what it accepted, as an earlier build
+    // wrote it, replays but counts for nothing.
+    let mut old = recorded;
+    old.about = None;
+    old.reason = "Recorded before acceptances named what they accept.".into();
+    let state = forge(
+        w.root.path(),
+        "mario",
+        ProductEvent::Gate {
+            record: GateEvent::Accepted {
+                acceptance: old.id().unwrap(),
+                content: old,
+            },
+        },
+    )
+    .unwrap();
+    assert_eq!(state.products.gates.acceptances.len(), 5);
 }

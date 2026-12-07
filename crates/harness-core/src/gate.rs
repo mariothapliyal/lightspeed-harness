@@ -105,6 +105,13 @@ pub struct Condition {
     pub text: String,
     /// Whether a named person may accept it when it is missing.
     pub acceptable: bool,
+    /// For an acceptable finding, the digest of what an acceptance of it
+    /// accepts: the assembly check content, the result (or, with no result,
+    /// the requirement), the requirements check evidence, or the
+    /// substitution. An acceptance counts only while this is unchanged.
+    /// Not part of the reply; the acceptance records it.
+    #[serde(skip)]
+    pub about: Option<Digest>,
 }
 
 /// What a gate decision rested on, by hash.
@@ -149,6 +156,11 @@ pub struct AcceptanceContent {
     pub level: Level,
     pub key: String,
     pub reason: String,
+    /// What was accepted: the `about` digest of the finding when it was
+    /// accepted. An acceptance counts only while the finding with its key is
+    /// about the same thing; one recorded without it does not count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<Digest>,
 }
 
 impl AcceptanceContent {
@@ -358,6 +370,7 @@ impl Collect {
             key: key.into(),
             text: text.into(),
             acceptable: false,
+            about: None,
         });
     }
 
@@ -366,6 +379,7 @@ impl Collect {
             key: key.into(),
             text: text.into(),
             acceptable: false,
+            about: None,
         });
     }
 }
@@ -373,15 +387,23 @@ impl Collect {
 /// A made part's latest requirements check that did not pass only because of
 /// what the hub can never check: a finding a named person may accept, listing
 /// what was not checked.
-fn part_unchecked(part: &Digest, label: &str, evidence: &EvidenceContent) -> Option<Condition> {
-    (!evidence.passed && !evidence.unchecked.is_empty()).then(|| Condition {
+fn part_unchecked(
+    part: &Digest,
+    label: &str,
+    evidence: &EvidenceContent,
+) -> Result<Option<Condition>> {
+    if evidence.passed || evidence.unchecked.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(Condition {
         key: format!("part:{part}:unchecked"),
         text: format!(
             "Made part {label}: the hub cannot check these, so the latest part requirements check did not pass: {}. A named person may accept them with gate.accept.",
             evidence.unchecked.join("; ")
         ),
         acceptable: true,
-    })
+        about: Some(evidence.id()?),
+    }))
 }
 
 fn outcome_word(outcome: Outcome) -> &'static str {
@@ -451,16 +473,17 @@ impl ProductState {
     ) -> Result<(Condition, bool, Option<Digest>, Vec<Digest>)> {
         let statement = &record.content.statement;
         let latest = self.verification.latest_result(requirement, revision);
-        let not_measured = |why: String| {
+        let not_measured = |why: String, about: &Digest| {
             Condition {
             key: not_measured_key(requirement),
             text: format!("Requirement \"{statement}\" {why}. Record an inspection or test of a built unit of this revision, or a named person accepts it with gate.accept."),
             acceptable: true,
+            about: Some(about.clone()),
         }
         };
         let Some(result) = latest else {
             return Ok((
-                not_measured("has no result for this revision".to_owned()),
+                not_measured("has no result for this revision".to_owned(), requirement),
                 false,
                 None,
                 Vec::new(),
@@ -473,6 +496,7 @@ impl ProductState {
             key: format!("requirement:{requirement}:{key}"),
             text,
             acceptable: false,
+            about: None,
         };
         let (condition, met) = match &stale {
             Some(Stale::RestsOnRejected) => (
@@ -507,7 +531,7 @@ impl ProductState {
                     true,
                 ),
                 (Outcome::Passed, truth) => (
-                    not_measured(format!("is verified by {} only, not by measurement", truth_word(truth))),
+                    not_measured(format!("is verified by {} only, not by measurement", truth_word(truth)), &digest),
                     false,
                 ),
             },
@@ -728,6 +752,7 @@ impl ProductState {
             }
             Some(record) => {
                 out.assembly_check = Some(record.content.facts.clone());
+                let check_digest = canonical::digest(&record.content).ok();
                 let mut all = true;
                 for check in &record.content.checks {
                     if check.outcome != Outcome::Passed {
@@ -755,6 +780,7 @@ impl ProductState {
                                 )
                             },
                             acceptable,
+                            about: if acceptable { check_digest.clone() } else { None },
                         });
                     }
                 }
@@ -886,6 +912,7 @@ impl ProductState {
                         substitution.reason
                     ),
                     acceptable: true,
+                    about: canonical::digest(substitution).ok(),
                 })
             })
             .collect()
@@ -956,7 +983,7 @@ impl ProductState {
                     ] {
                         match tenant.latest_check(part, check) {
                             Some(evidence) if check == REQUIREMENTS_CHECK => {
-                                if let Some(unchecked) = part_unchecked(part, &label, evidence) {
+                                if let Some(unchecked) = part_unchecked(part, &label, evidence)? {
                                     out.evidence.insert(evidence.id()?);
                                     out.missing.push(unchecked);
                                 } else if evidence.passed {
@@ -1048,19 +1075,28 @@ impl ProductState {
             Level::Pilot => self.gate_pilot(content, revision, tenant, env, &mut out)?,
             Level::Production => self.gate_production(revision, tenant, env, &mut out)?,
         }
-        let accepted: BTreeMap<&str, (&Digest, &AcceptanceRecord)> = self
+        // An acceptance counts only for a finding about what it accepted;
+        // one recorded without `about` counts for nothing.
+        let accepted: BTreeMap<(&str, &Digest), (&Digest, &AcceptanceRecord)> = self
             .gates
             .acceptances
             .iter()
             .filter(|(_, record)| {
                 &record.content.product_revision == revision && record.content.level == level
             })
-            .map(|(digest, record)| (record.content.key.as_str(), (digest, record)))
+            .filter_map(|(digest, record)| {
+                let about = record.content.about.as_ref()?;
+                Some(((record.content.key.as_str(), about), (digest, record)))
+            })
             .collect();
         let mut acceptances = BTreeSet::new();
         let mut missing = Vec::new();
         for condition in out.missing {
-            match accepted.get(condition.key.as_str()) {
+            let found = condition
+                .about
+                .as_ref()
+                .and_then(|about| accepted.get(&(condition.key.as_str(), about)));
+            match found {
                 Some((digest, record)) if condition.acceptable => {
                     acceptances.insert((*digest).clone());
                     out.met.push(Condition {
@@ -1332,10 +1368,13 @@ impl ProductState {
                         "its identifier is not the hash of its contents",
                     ));
                 }
+                // The same finding about the same thing is accepted once; a
+                // changed finding with the same key needs a new acceptance.
                 if self.gates.acceptances.values().any(|record| {
                     record.content.product_revision == content.product_revision
                         && record.content.level == content.level
                         && record.content.key == content.key
+                        && record.content.about == content.about
                 }) {
                     return Err(Error::invalid(
                         "acceptance",
@@ -1359,81 +1398,81 @@ impl ProductState {
                         format!("{} is not a finding a person may accept: only a requirement not verified by measurement or a substituted build line at pilot, an assembly check at prototype that is uncertain because the hub cannot check a line or knows no mass for it, or a made part's requirements the hub cannot check at production, can be accepted, and only while the hub reports it", content.key),
                     )
                 };
-                if content.level == Level::Prototype {
-                    // Only a finding the prototype gate reports as acceptable,
-                    // judged as planning judges it: the first condition with
-                    // the key.
-                    let mut out = Collect::default();
-                    self.gate_assembly(revision, &content.product_revision, &mut out);
-                    if !out
-                        .missing
-                        .iter()
-                        .find(|condition| condition.key == content.key)
-                        .is_some_and(|condition| condition.acceptable)
-                    {
-                        return Err(refuse());
+                // The acceptable finding the gate reports for this key now,
+                // judged as planning judges it: the first condition with the
+                // key.
+                let reported: Option<Condition> = match content.level {
+                    Level::Concept => None,
+                    Level::Prototype => {
+                        let mut out = Collect::default();
+                        self.gate_assembly(revision, &content.product_revision, &mut out);
+                        out.missing
+                            .into_iter()
+                            .find(|condition| condition.key == content.key)
                     }
-                    return Ok(());
-                }
-                if content.level == Level::Production {
-                    // Only a made part whose latest requirements check the
-                    // production gate reports as unchecked.
-                    let part = content
-                        .key
-                        .strip_prefix("part:")
-                        .and_then(|rest| rest.strip_suffix(":unchecked"))
-                        .and_then(|text| Digest::parse(text).ok())
-                        .ok_or_else(refuse)?;
-                    let made = self.flatten(&content.product_revision)?.into_iter().any(
-                        |(item, route, _)| {
-                            route == Route::Make && item == Item::PartRevision(part.clone())
-                        },
-                    );
-                    let reported = tenant
-                        .latest_check(&part, REQUIREMENTS_CHECK)
-                        .and_then(|evidence| part_unchecked(&part, "", evidence))
-                        .is_some_and(|condition| condition.key == content.key);
-                    if !made || !reported {
-                        return Err(refuse());
+                    Level::Production => {
+                        // A made part whose latest requirements check the
+                        // production gate reports as unchecked.
+                        let part = content
+                            .key
+                            .strip_prefix("part:")
+                            .and_then(|rest| rest.strip_suffix(":unchecked"))
+                            .and_then(|text| Digest::parse(text).ok())
+                            .ok_or_else(refuse)?;
+                        let made = self.flatten(&content.product_revision)?.into_iter().any(
+                            |(item, route, _)| {
+                                route == Route::Make && item == Item::PartRevision(part.clone())
+                            },
+                        );
+                        match tenant.latest_check(&part, REQUIREMENTS_CHECK) {
+                            Some(evidence) if made => part_unchecked(&part, "", evidence)?,
+                            _ => None,
+                        }
                     }
-                    return Ok(());
-                }
-                if content.level != Level::Pilot {
-                    return Err(refuse());
-                }
-                if content.key.starts_with("build:") {
-                    // Only a substitution in the build the pilot gate names.
-                    let reported =
+                    Level::Pilot if content.key.starts_with("build:") => {
+                        // A substitution in the build the pilot gate names.
                         self.pilot_build(&content.product_revision)
-                            .is_some_and(|(id, build)| {
+                            .and_then(|(id, build)| {
                                 self.substitutions_at_pilot(id, build, tenant)
-                                    .iter()
-                                    .any(|condition| condition.key == content.key)
-                            });
-                    return if reported { Ok(()) } else { Err(refuse()) };
+                                    .into_iter()
+                                    .find(|condition| condition.key == content.key)
+                            })
+                    }
+                    Level::Pilot => {
+                        let requirement = content
+                            .key
+                            .strip_prefix("requirement:")
+                            .and_then(|rest| rest.strip_suffix(":not_measured"))
+                            .and_then(|text| Digest::parse(text).ok())
+                            .ok_or_else(refuse)?;
+                        let record = self
+                            .confirmed_requirements(&revision.product)
+                            .into_iter()
+                            .find(|(digest, _)| **digest == requirement)
+                            .map(|(_, record)| record)
+                            .ok_or_else(refuse)?;
+                        let (condition, met, _, _) = self.requirement_at_pilot(
+                            &content.product_revision,
+                            &requirement,
+                            record,
+                            None,
+                        )?;
+                        (!met).then_some(condition)
+                    }
+                };
+                // An acceptance an earlier build recorded without `about`
+                // still replays where the finding was acceptable, but counts
+                // for nothing (see `evaluate_gate`).
+                match reported {
+                    Some(condition)
+                        if condition.acceptable
+                            && condition.key == content.key
+                            && (content.about.is_none() || condition.about == content.about) =>
+                    {
+                        Ok(())
+                    }
+                    _ => Err(refuse()),
                 }
-                let requirement = content
-                    .key
-                    .strip_prefix("requirement:")
-                    .and_then(|rest| rest.strip_suffix(":not_measured"))
-                    .and_then(|text| Digest::parse(text).ok())
-                    .ok_or_else(refuse)?;
-                let record = self
-                    .confirmed_requirements(&revision.product)
-                    .into_iter()
-                    .find(|(digest, _)| **digest == requirement)
-                    .map(|(_, record)| record)
-                    .ok_or_else(refuse)?;
-                let (condition, met, _, _) = self.requirement_at_pilot(
-                    &content.product_revision,
-                    &requirement,
-                    record,
-                    None,
-                )?;
-                if met || !condition.acceptable || condition.key != content.key {
-                    return Err(refuse());
-                }
-                Ok(())
             }
             GateEvent::Passed {
                 product_revision,
@@ -1588,6 +1627,7 @@ impl ProductState {
                     level,
                     key,
                     reason,
+                    about: reported.about.clone(),
                 };
                 let acceptance = content.id()?;
                 let result = ToolResult::success(format!(
