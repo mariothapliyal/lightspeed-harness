@@ -90,8 +90,16 @@ struct PartPage: View {
         .animation(.easeOut(duration: 0.16), value: step)
         // The step left last time on this revision comes back (after a theme change too); a
         // revision opened fresh starts at the first step that has not passed.
-        .onAppear { step = store.keptSteps[revision.id] ?? suggestedStep(part: part, revision: revision) }
+        .onAppear {
+            step = store.keptSteps[revision.id] ?? suggestedStep(part: part, revision: revision)
+            // Kept at once, not only after a change, so a theme change reopens on the step shown.
+            store.keptSteps[revision.id] = step
+        }
         .onChange(of: step) { store.keptSteps[revision.id] = $0 }
+        // Another revision shown from the menu keeps the step on screen.
+        .onChange(of: revision.id) { newID in
+            if store.keptSteps[newID] == nil { store.keptSteps[newID] = step }
+        }
     }
 
     @ViewBuilder
