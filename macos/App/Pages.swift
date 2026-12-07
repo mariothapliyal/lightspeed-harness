@@ -547,7 +547,8 @@ struct QuotesPage: View {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(name).font(Typeface.ui(12.5, .semibold)).foregroundStyle(Palette.text)
-                    MonoLabel("\(quote.profileName) · \(quote.createdAt?.formatted(date: .abbreviated, time: .shortened) ?? "")")
+                    MonoLabel("\(quote.profileName) · \(quote.createdAt?.formatted(date: .abbreviated, time: .shortened) ?? "")", lines: 2)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 Text(quote.price.map { "\($0.quantity)" } ?? "—").frame(width: 50, alignment: .trailing)

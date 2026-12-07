@@ -738,6 +738,7 @@ struct QuoteCard: View {
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
                             Text(Amount.dollars(total.exGST)).font(.system(size: 40, weight: .medium)).tracking(-1)
                                 .foregroundStyle(Palette.text).monospacedDigit()
+                                .lineLimit(1).minimumScaleFactor(0.5)
                             Text("ex GST").font(Typeface.ui(13, .medium)).foregroundStyle(Palette.secondary)
                         }
                         Text("\(Amount.dollars(total.inclGST)) incl GST  ·  GST \(Amount.dollars(total.gst))")
