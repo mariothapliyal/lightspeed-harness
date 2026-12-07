@@ -124,6 +124,10 @@ pub struct ThinSection {
     /// and its high edge. A piece held on one edge only is measured from it.
     #[serde(default)]
     pub attached: [[bool; 2]; 2],
+    /// Middle of the rectangle, halfway through, even where a hole leaves no
+    /// material there; reports stored before it was added have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub middle_mm: Option<[f64; 3]>,
 }
 
 impl Measurements {

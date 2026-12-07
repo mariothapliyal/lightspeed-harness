@@ -83,7 +83,7 @@ Every command goes through the hub and returns the standard result shape. A comm
 
 | Command | `lsh` form | Refused when |
 |---|---|---|
-| `open_experiment` | `lsh research open <id> <spec.json>` | No baseline, fewer than two arms, undeclared metric, fewer than 3 trials per arm, no conditions |
+| `open_experiment` | `lsh research open <id> <spec.json>` | No baseline, fewer than two arms, undeclared metric, fewer than 3 trials per arm, no conditions, a primary or limit metric that does not converge as a mesh is refined (`peak_von_mises_mpa`) |
 | `record_trial` | `lsh research trial <id> --arm <arm> --attempt <n> --truth measured\|simulated --measure <metric>=<value> --evidence <digest>` | Unknown arm or metric, missing required metric, no evidence, evidence not stored or damaged, attempt not the arm's next, experiment concluded |
 | Stock-model trial | `lsh research simulate-stock <id> --arm <arm> <stock.json>` | Unknown arm, incompatible metric or unit, invalid or incompatible stock input, same input already recorded on this arm, experiment concluded |
 | `conclude_experiment` | `lsh research conclude <id>` | Already concluded |
