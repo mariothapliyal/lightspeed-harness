@@ -204,13 +204,37 @@ class Recording(HubCase):
         self.assertEqual(set(child["artifacts"]), {"native", "geometry", "edit-check"})
         self.assertEqual(child["artifacts"]["edit-check"], file_digest(self.folder / "candidate" / "check.json"))
 
+    def test_a_part_named_like_an_option_is_recorded(self):
+        self.assertTrue(self.hub._command(["create-part", "--", "-plate", "Plate"]).ok)
+        native = self.hub.add_artifact(self.design, "application/octet-stream").require().artifacts[0]
+        geometry = self.hub.add_artifact(PLATE, "model/step").require().artifacts[0]
+        self.parent = self.hub._command(["create-revision", f"--artifact=native={native}",
+                                         f"--artifact=geometry={geometry}", "--", "-plate"]).require().metadata["revision"]
+        with self.stand_in():
+            code, report = self.run_edit()
+        self.assertEqual(code, 0, report)
+        self.assertEqual(self.hub.verify()["revisions"][report["revision"]]["part"], "-plate")
+
+    def test_the_worker_edits_the_copies_it_checked(self):
+        seen = []
+
+        def snapshot(binary, design, baseline, request, output, tenant, limits):
+            seen.append((design.read_bytes(), design != self.design))
+            raise EditRefused("stop after the snapshot")
+
+        with patch("lightspeed_agent.solidcraft.propose", side_effect=snapshot):
+            code, _ = self.run_edit()
+        self.assertEqual(code, 1)
+        self.assertEqual(seen, [(self.design.read_bytes(), True)])
+
     def test_a_candidate_the_reader_measures_differently_is_flagged(self):
         with self.stand_in(volume=PLATE_VOLUME_MM3 + 0.01):
             code, report = self.run_edit()
         self.assertEqual(code, 1, report)
         self.assertEqual(report["status"], "reader_disagrees")
-        self.assertIn("do not use it", report["reason"])
+        self.assertIn("nothing was recorded", report["reason"])
         self.assertFalse(report["reader"]["agrees_with_prediction"])
+        self.assertEqual(list(self.hub.verify()["revisions"]), [self.parent])
 
     def test_only_the_parent_revisions_own_files_are_edited(self):
         other = self.folder / "other.sc"
@@ -218,7 +242,7 @@ class Recording(HubCase):
         with self.stand_in() as propose:
             code, refused = self.run_edit(other)
             self.assertEqual(code, 1, refused)
-            self.assertIn("is not the native file of revision", refused["reason"])
+            self.assertIn("native file is not the one in revision", refused["reason"])
             code, refused = self.run_edit(root=False)
             self.assertEqual(code, 1, refused)
             self.assertIn("give --root and --actor", refused["reason"])

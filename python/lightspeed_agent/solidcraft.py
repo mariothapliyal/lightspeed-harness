@@ -391,25 +391,24 @@ def parent_revision(hub: Hub, parent: str, design: Path, baseline: Path) -> dict
     artifacts = revision.get("artifacts", {})
     for role, path in (("native", design), ("geometry", baseline)):
         if artifacts.get(role) != hashlib.sha256(read_input(path)).hexdigest():
-            raise EditRefused(f"{path.name} is not the {role} file of revision {parent}")
+            raise EditRefused(f"the given {role} file is not the one in revision {parent}")
     return revision
 
 
+def reader_measure(hub: Hub, part: str, step: Path) -> dict:
+    """The hub's STEP reader on `step`, in a throwaway data directory so the tenant's own state is untouched."""
+    with tempfile.TemporaryDirectory(prefix="lsh-cad-reader-", dir=hub.scratch()) as folder:
+        scratch = Hub(Path(folder) / "data", hub.tenant, hub.actor, lsh=hub.lsh)
+        scratch._command(["create-part", "--", part, part]).require()
+        [digest] = scratch.add_artifact(step, "model/step").require().artifacts
+        revision = scratch._command(["create-revision", f"--artifact=geometry={digest}", "--", part]).require()
+        measured = scratch._command(["inspect-geometry", revision.metadata["revision"]]).require()
+    return measured.metadata.get("measurements") or {}
+
+
 def record(hub: Hub, parent: str, revision: dict, output: Path, report: dict) -> dict:
-    """Stores the candidate as a child of `parent`, then has the hub's reader measure it."""
-    stored = {}
-    for role, name, media_type in (("native", "candidate.sc", "application/octet-stream"),
-                                   ("geometry", "candidate.step", "model/step"),
-                                   ("edit-check", "check.json", "application/json")):
-        [stored[role]] = hub.add_artifact(output / name, media_type).require().artifacts
-    args = ["create-revision", revision["part"], f"--parent={parent}",
-            *(f"--artifact={role}={digest}" for role, digest in stored.items())]
-    if revision.get("material") is not None:
-        args.append(f"--material={revision['material']}")
-    if revision.get("quantity") is not None:
-        args.append(f"--quantity={revision['quantity']}")
-    child = hub._command(args).require().metadata["revision"]
-    measured = hub._command(["inspect-geometry", child]).require().metadata.get("measurements") or {}
+    """Has the hub's reader measure the candidate, then stores it as a child of `parent` if it agrees."""
+    measured = reader_measure(hub, revision["part"], output / "candidate.step")
     check = report["check"]
     reader = {"volume_mm3": measured.get("volume_mm3"),
               "bounds_mm": [*measured.get("bbox_min_mm", ()), *measured.get("bbox_max_mm", ())]}
@@ -417,21 +416,38 @@ def record(hub: Hub, parent: str, revision: dict, output: Path, report: dict) ->
               and close(reader["volume_mm3"], check["expected_volume_mm3"], VOLUME_TOL_MM3)
               and len(reader["bounds_mm"]) == 6
               and all(close(a, b, LINEAR_TOL_MM) for a, b in zip(reader["bounds_mm"], check["expected_bounds_mm"])))
-    recorded = {"status": "recorded" if agrees else "reader_disagrees", "part": revision["part"],
-                "parent": parent, "revision": child, "artifacts": stored,
-                "reader": reader | {"agrees_with_prediction": agrees}, "candidate": report}
+    reader["agrees_with_prediction"] = agrees
     if not agrees:
-        recorded["reason"] = (f"the hub's STEP reader measured revision {child} differently from the "
-                              "CadQuery/OCCT prediction; do not use it")
-        raise ReaderDisagrees(recorded)
-    return recorded
+        raise ReaderDisagrees({"status": "reader_disagrees", "part": revision["part"], "parent": parent,
+                               "reader": reader, "candidate": report,
+                               "reason": "the hub's STEP reader measured the candidate differently from the "
+                                         "CadQuery/OCCT prediction; nothing was recorded in the hub"})
+    stored = {}
+    for role, name, media_type in (("native", "candidate.sc", "application/octet-stream"),
+                                   ("geometry", "candidate.step", "model/step"),
+                                   ("edit-check", "check.json", "application/json")):
+        [stored[role]] = hub.add_artifact(output / name, media_type).require().artifacts
+    args = ["create-revision", f"--parent={parent}",
+            *(f"--artifact={role}={digest}" for role, digest in stored.items())]
+    if revision.get("material") is not None:
+        args.append(f"--material={revision['material']}")
+    if revision.get("quantity") is not None:
+        args.append(f"--quantity={revision['quantity']}")
+    child = hub._command([*args, "--", revision["part"]]).require().metadata["revision"]
+    return {"status": "recorded", "part": revision["part"], "parent": parent, "revision": child,
+            "artifacts": stored, "reader": reader, "candidate": report}
 
 
 def edit(hub: Hub, binary: Path, design: Path, baseline: Path, request: Path, output: Path,
          limits: Path, parent: str) -> dict:
     """Proposes the edit on the parent revision's own files and records the checked candidate."""
-    revision = parent_revision(hub, parent, design, baseline)
-    report = propose(binary, design, baseline, request, output, hub.tenant, limits)
+    with tempfile.TemporaryDirectory(prefix="lsh-cad-inputs-", dir=hub.scratch()) as folder:
+        # The worker reads these copies, so the files it checks are the files it edits.
+        design_copy, baseline_copy = Path(folder) / "part.sc", Path(folder) / "baseline.step"
+        design_copy.write_bytes(read_input(design))
+        baseline_copy.write_bytes(read_input(baseline))
+        revision = parent_revision(hub, parent, design_copy, baseline_copy)
+        report = propose(binary, design_copy, baseline_copy, request, output, hub.tenant, limits)
     return record(hub, parent, revision, output, report)
 
 
