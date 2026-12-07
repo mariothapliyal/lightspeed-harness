@@ -240,6 +240,51 @@ fn a_drill_point_breaking_out_through_a_slope_leaves_the_hole_open() {
 }
 
 #[test]
+fn holes_that_cross_are_each_found_whole() {
+    // Each bore has a window where the other crosses it; its own circle still closes both ends.
+    let features = inspect("crossing_holes.step", "model/step", None).features;
+    let mut found: Vec<([f64; 3], f64, f64, Option<bool>)> = features
+        .iter()
+        .map(|f| (f.axis_direction, f.diameter_mm, f.length_mm, f.through))
+        .collect();
+    found.sort_by(|a, b| a.0[0].total_cmp(&b.0[0]));
+    assert_eq!(
+        found,
+        [
+            ([0.0, 1.0, 0.0], 10.0, 50.0, Some(true)),
+            ([1.0, 0.0, 0.0], 10.0, 50.0, Some(true)),
+        ],
+        "{features:?}"
+    );
+}
+
+#[test]
+fn holes_in_touching_solids_are_one_each() {
+    let features = inspect("stacked_plates.step", "model/step", None).features;
+    let mut found: Vec<(f64, f64, Option<bool>)> = features
+        .iter()
+        .map(|f| (f.axis_origin_mm[2], f.length_mm, f.through))
+        .collect();
+    found.sort_by(|a, b| a.0.total_cmp(&b.0));
+    assert_eq!(
+        found,
+        [(0.0, 10.0, Some(true)), (10.0, 10.0, Some(true))],
+        "{features:?}"
+    );
+}
+
+#[test]
+fn a_pin_in_another_solid_does_not_close_a_hole() {
+    let features = inspect("pinned_plates.step", "model/step", None).features;
+    let holes: Vec<Option<bool>> = features
+        .iter()
+        .filter(|f| f.kind == FeatureKind::Hole)
+        .map(|f| f.through)
+        .collect();
+    assert_eq!(holes, [Some(true), Some(true)], "{features:?}");
+}
+
+#[test]
 fn a_drill_point_breaking_out_into_a_relief_leaves_the_hole_open() {
     let features = inspect("drill_point_relief.step", "model/step", None).features;
     let [hole] = features.as_slice() else {
