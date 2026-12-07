@@ -285,6 +285,52 @@ def quote(data: bytes, key: str, value: str) -> tuple[int, int, str] | None:
         return None
 
 
+def step_string(text: str) -> bytes:
+    """`text` as a STEP string literal's contents: quotes doubled, anything past ASCII as \\X2\\ hex."""
+    out, wide = [], []
+    for char in text.replace("'", "''"):
+        if ord(char) < 128:
+            if wide:
+                out.append("\\X2\\" + "".join(f"{ord(c):04X}" for c in wide) + "\\X0\\")
+                wide = []
+            out.append(char)
+        else:
+            wide.append(char)
+    if wide:
+        out.append("\\X2\\" + "".join(f"{ord(c):04X}" for c in wide) + "\\X0\\")
+    return "".join(out).encode("ascii")
+
+
+def quote_callout(data: bytes, text: str) -> tuple[int, int, str] | None:
+    """The one DRAUGHTING_CALLOUT whose name is `text`, as (start, end, excerpt), or None."""
+    pattern = re.compile(rb"DRAUGHTING_CALLOUT\('" + re.escape(step_string(text)) + rb"'")
+    hits = [m for m in STATEMENT.finditer(data) if pattern.search(m.group())]
+    if len(hits) != 1:
+        return None
+    return hits[0].start(), hits[0].end(), hits[0].group().decode("ascii", "replace")
+
+
+def describe_pmi(entry: dict) -> str:
+    text = entry.get("text") or entry.get("type") or entry.get("kind") or "PMI"
+    faces = entry.get("faces")
+    return f"{text} on faces {faces}" if faces else str(text)
+
+
+def describe_hole(hole_: dict) -> str:
+    x, y, z = (round(v, 3) + 0.0 for v in hole_["axis_point_mm"])
+    depth = "through" if hole_["through"] else f"{hole_['depth_mm']:g} deep"
+    return f"the Ø{hole_['diameter_mm']:g} {depth} hole at ({x:g}, {y:g}, {z:g})"
+
+
+def slot(requirement: dict) -> str | None:
+    """What a part has one of: its material, its finish, its general tolerance."""
+    if requirement["kind"] in ("material", "surface_finish"):
+        return requirement["kind"]
+    if requirement["kind"] == "note" and requirement["text"].startswith("general tolerance:"):
+        return "general tolerance"
+    return None
+
+
 def hub_requirement(requirement: dict) -> dict:
     if requirement["kind"] == "surface_finish":
         value, unit_name = requirement["ra_max"].split()
@@ -308,6 +354,9 @@ def record(hub: Any, binary: Path, revision: str, step: Path, *, sha256: str = S
     check = cross_check(result["holes"], reader_features(hub, part, step))
     known = [(r["content"]["part"], r["content"]["requirement"], r["content"]["source"])
              for r in state.get("requirements", {}).values()]
+    held = {(slot(r["content"]["requirement"]), json.dumps(r["content"]["requirement"], sort_keys=True))
+            for r in state.get("requirements", {}).values()
+            if r["content"]["part"] == part and slot(r["content"]["requirement"])}
     asked = {(q["content"]["part"], q["content"]["text"]) for q in state.get("questions", {}).values()}
     done: dict[str, list] = {"requirements": [], "questions": [], "already_recorded": []}
 
@@ -319,29 +368,49 @@ def record(hub: Any, binary: Path, revision: str, step: Path, *, sha256: str = S
         asked.add((part, text))
         done["questions"].append(raised.metadata["question"])
 
-    for draft in result["requirements"]:
-        key, value = draft["stated"]["key"], draft["stated"]["value"]
-        quoted = quote(data, key, value)
-        if quoted is None:
-            ask(f"The file states {key.replace('_', ' ')} {value!r}; confirm it.",
-                f"Specify PMI {SPECIFY_PMI_VERSION} read it, but no single line of the file states it to quote")
-            continue
+    def keep(requirement: dict, quoted: tuple[int, int, str]) -> None:
         start, end, excerpt = quoted
-        requirement = hub_requirement(draft["requirement"])
         source = {"from": "artifact", "artifact": digest, "start": start, "end": end, "excerpt": excerpt}
         if (part, requirement, source) in known:
             done["already_recorded"].append(excerpt)
-            continue
+            return
         added = hub._command(["add-file-requirement", f"--start={start}", f"--end={end}", f"--excerpt={excerpt}",
                               f"--requirement={json.dumps(requirement)}", "--", part, digest]).require()
         done["requirements"].append(added.metadata["requirement"])
+
+    unquoted = f"Specify PMI {SPECIFY_PMI_VERSION} read it, but no single line of the file states it to quote"
+    for draft in result["requirements"]:
+        key, value = draft["stated"]["key"], draft["stated"]["value"]
+        requirement = hub_requirement(draft["requirement"])
+        kind = slot(requirement)
+        other = sorted(r for k, r in held if k == kind and r != json.dumps(requirement, sort_keys=True))
+        if other:
+            ask(f"Revision {revision}'s file states {key.replace('_', ' ')} {value!r}, but the part already "
+                f"requires {', '.join(other)}; which holds?",
+                "a part has one; the hub keeps both until a person settles it")
+            continue
+        quoted = quote(data, key, value)
+        if quoted is None:
+            ask(f"The file states {key.replace('_', ' ')} {value!r}; confirm it.", unquoted)
+            continue
+        keep(requirement, quoted)
+    for entry in result["existing_pmi"]:
+        described = describe_pmi(entry)
+        quoted = quote_callout(data, entry["text"]) if entry.get("text") and "value" in entry else None
+        if quoted is None:
+            ask(f"The file states {described}; confirm it.", unquoted)
+            continue
+        keep({"kind": "note", "text": described}, quoted)
+    holes = {h["id"]: h for h in result["holes"]}
     for question in result["questions"]:
         if not question["id"].startswith(RAISED_QUESTIONS):
             continue
         said = f"Specify PMI {SPECIFY_PMI_VERSION} found no answer to {question['id']} in the file"
         if question["suggestion"]:
             said += f"; it suggests {question['suggestion']!r}, a tool suggestion and not a requirement"
-        ask(f"The file does not state {question['id']}.", said)
+        hole_ = holes.get(question["id"].split(":", 1)[-1])
+        about = f" for {describe_hole(hole_)}" if hole_ else ""
+        ask(f"The file does not state {question['id']}{about}.", said)
     for hole_id in check["only_specify_pmi"] + check["only_reader"]:
         ask(f"Specify PMI and the hub's STEP reader disagree on hole {hole_id}.",
             "the reader cross-check paired no hole with it")

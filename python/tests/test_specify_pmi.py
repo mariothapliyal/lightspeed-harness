@@ -135,6 +135,12 @@ class Quote(unittest.TestCase):
         twice = self.STEP + b"#4=DESCRIPTIVE_REPRESENTATION_ITEM('x','ISO 2768-m');\n"
         self.assertIsNone(specify_pmi.quote(twice, "general_tolerance", "ISO 2768-m"))
 
+    def test_a_callout_is_quoted_by_its_name_as_step_writes_it(self):
+        data = b"#7=PLANE('a',#6);\n#8=DRAUGHTING_CALLOUT('\\X2\\2300\\X0\\20 H7',(#5));\n"
+        self.assertEqual(specify_pmi.quote_callout(data, "\u230020 H7"),
+                         (18, 66, "#8=DRAUGHTING_CALLOUT('\\X2\\2300\\X0\\20 H7',(#5));"))
+        self.assertIsNone(specify_pmi.quote_callout(data, "\u230020 H8"))
+
     def test_a_roughness_goes_to_the_hub_as_a_length(self):
         self.assertEqual(specify_pmi.hub_requirement({"kind": "surface_finish", "ra_max": "1.6 um"}),
                          {"kind": "surface_finish", "ra_max": {"value": 1.6, "unit": "um"}})
@@ -262,10 +268,60 @@ class RealEngine(unittest.TestCase):
         self.assertNotIn("The file does not state part.material.", texts)
         tolerance = texts["The file does not state part.general_tolerance."]
         self.assertIn("'ISO 2768-m', a tool suggestion and not a requirement", tolerance["content"]["source"]["text"])
-        self.assertIn("The file does not state hole.function:holes:6.", texts)
+        self.assertIn("The file does not state hole.function:holes:6 for the Ø20 through hole at (0, 0, 5).", texts)
         self.assertNotIn("note", kinds)
         self.assertEqual((again["requirements"], again["questions"]), ([], []))
         self.assertEqual(len(state["requirements"]), len(first["requirements"]))
+
+    def written_revision(self, hub, work: Path, step: Path, answers: dict, name: str,
+                         parent: str | None = None) -> tuple[str, Path]:
+        edits = work / f"{name}.json"
+        edits.write_text(json.dumps({"fill": answers}))
+        written = work / f"{name}.step"
+        specify_pmi.run(specify_pmi.pinned(Path(ENGINE), specify_pmi.SPECIFY_PMI_SHA256),
+                        ["write", str(step), str(edits), "--output", str(written)], work, 60)
+        [digest] = hub.add_artifact(written, "model/step").require().artifacts
+        child = [f"--parent={parent}"] if parent else []
+        revision = hub._command(["create-revision", f"--artifact=geometry={digest}", *child, "--", "plate"]).require()
+        return revision.metadata["revision"], written
+
+    def test_a_feature_tolerance_is_recorded_quoting_its_callout(self):
+        from lightspeed_agent.hub import Hub
+
+        with tempfile.TemporaryDirectory() as folder:
+            work = Path(folder)
+            hub = Hub(work / "data", "shop", "tester", lsh=lsh_path())
+            hub._command(["create-part", "--", "plate", "Plate"]).require()
+            revision, written = self.written_revision(hub, work, PLATE, {"hole.function:holes:6": "fit:H7"}, "h7")
+            first = specify_pmi.record(hub, Path(ENGINE), revision, written)
+            state = hub.state()
+        notes = [state["requirements"][r]["content"] for r in first["requirements"]]
+        [fit] = [n for n in notes if n["requirement"]["kind"] == "note"]
+        self.assertEqual(fit["requirement"]["text"], "\u230020 H7 on faces [6]")
+        self.assertIn("DRAUGHTING_CALLOUT('\\X2\\2300\\X0\\20 H7'", fit["source"]["excerpt"])
+        texts = [state["questions"][q]["content"]["text"] for q in first["questions"]]
+        self.assertFalse([t for t in texts if "H7" in t or "hole.function" in t], texts)
+
+    def test_a_later_revision_asks_again_about_a_changed_hole_and_a_changed_material(self):
+        from lightspeed_agent.hub import Hub
+
+        with tempfile.TemporaryDirectory() as folder:
+            work = Path(folder)
+            hub = Hub(work / "data", "shop", "tester", lsh=lsh_path())
+            hub._command(["create-part", "--", "plate", "Plate"]).require()
+            first, step = self.written_revision(hub, work, PLATE, {"part.material": "6082-T6"}, "first")
+            specify_pmi.record(hub, Path(ENGINE), first, step)
+            later, step = self.written_revision(hub, work, FIXTURES / "blind_hole.step",
+                                                {"part.material": "7075-T6"}, "later", first)
+            second = specify_pmi.record(hub, Path(ENGINE), later, step)
+            state = hub.state()
+        materials = [r["content"]["requirement"]["spec"] for r in state["requirements"].values()
+                     if r["content"]["requirement"]["kind"] == "material"]
+        self.assertEqual(materials, ["6082-T6"])
+        texts = [state["questions"][q]["content"]["text"] for q in second["questions"]]
+        self.assertTrue([t for t in texts if "7075-T6" in t and "6082-T6" in t and t.endswith("which holds?")], texts)
+        self.assertTrue([t for t in texts if t.startswith("The file does not state hole.function:")
+                         and "for the Ø10 15 deep hole" in t], texts)
 
 
 if __name__ == "__main__":
