@@ -1876,11 +1876,17 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
             cli.action,
             Action::Assembly(Assembly::Check { .. }) | Action::Assembly(Assembly::Import { .. })
         );
-    let hub = match cli.design_worker.as_ref().filter(|_| uses_design_worker) {
-        Some(declaration) => hub.with_design_worker(Box::new(worker::ProcessWorker::load(
-            "design worker",
-            declaration,
-        )?)),
+    let design_worker = cli
+        .design_worker
+        .as_ref()
+        .filter(|_| uses_design_worker)
+        .map(|declaration| worker::ProcessWorker::load("design worker", declaration))
+        .transpose()?;
+    let unsandboxed_design = design_worker
+        .as_ref()
+        .is_some_and(|worker| !harness_core::design::DesignWorker::id(worker).sandboxed);
+    let hub = match design_worker {
+        Some(worker) => hub.with_design_worker(Box::new(worker)),
         None => hub,
     };
     let hub = match cli
@@ -1901,6 +1907,7 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
     } = &cli.action
     {
         let credentials = Credentials::from_json(&std::fs::read(credentials)?)?;
+        check_shared_design_worker(credentials.tenant_count(), unsandboxed_design)?;
         HttpServer::bind_with_body_limit(bind, &hub, credentials, *max_body_bytes)?.serve()?;
         return Ok(None);
     }
@@ -2056,9 +2063,32 @@ fn main() -> ExitCode {
     }
 }
 
+/// A staff caller's design source runs with the server account's files, so
+/// an unsandboxed design worker would let one tenant reach another's.
+fn check_shared_design_worker(tenants: usize, unsandboxed: bool) -> Result<(), Error> {
+    if tenants > 1 && unsandboxed {
+        return Err(Error::invalid(
+            "design worker",
+            "it is declared with \"sandbox\": \"none\", and the credentials name more than one tenant; serve one tenant, or declare a sandboxed design worker",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_shared_gateway_refuses_an_unsandboxed_design_worker() {
+        assert!(check_shared_design_worker(1, true).is_ok());
+        assert!(check_shared_design_worker(2, false).is_ok());
+        assert!(check_shared_design_worker(0, true).is_ok());
+        assert!(matches!(
+            check_shared_design_worker(2, true),
+            Err(Error::Invalid { .. })
+        ));
+    }
 
     #[test]
     fn read_bounded_rejects_oversized_files() {

@@ -37,6 +37,10 @@ impl Identity {
     pub fn role(&self) -> Role {
         self.role
     }
+
+    pub fn tenant(&self) -> &TenantId {
+        &self.tenant
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
