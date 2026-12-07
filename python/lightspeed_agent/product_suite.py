@@ -103,9 +103,25 @@ NO_CLASH = HeldBack("No two parts share volume.", {"check": "no_interference"})
 INTERFACES = HeldBack("Every agreed interface lines up.", {"check": "interfaces_match"})
 
 
+def _dollars(cents: int) -> str:
+    """Cents as dollars with thousands separators, as the hub shows them: `$1,500.00`."""
+    return f"${cents // 100:,}.{cents % 100:02d}"
+
+
+def _cost_statement(cents: int, gst_basis_points: int | None) -> str:
+    """A cost check in dollars, ex GST first with incl GST alongside at the sourcing policy's rate.
+    GST is rounded half up to the cent, as the hub rounds it."""
+    if gst_basis_points is None:
+        return f"Costs at most {_dollars(cents)} ex GST to buy one (no sourcing policy, so no GST rate)."
+    incl = cents + (cents * gst_basis_points + 5000) // 10000
+    rate = f"{gst_basis_points / 100:g}%"
+    return f"Costs at most {_dollars(cents)} ex GST ({_dollars(incl)} incl GST at {rate}) to buy one."
+
+
 def _cost(cents: int) -> HeldBack:
+    # The statement is written again with the policy's GST rate when the check is added.
     return HeldBack(
-        f"Costs at most {cents} cents ex GST to buy one.",
+        _cost_statement(cents, None),
         {"check": "cost_at_most", "build_quantity": 1, "cents_ex_gst": cents},
     )
 
@@ -496,14 +512,22 @@ class SuiteRunner:
         for interface in task.brief.interfaces:
             self.person.command(["assembly", "interface", self._file("interface.json", {**interface, "product": product})]).require()
 
+    def _gst_basis_points(self) -> int | None:
+        """The sourcing policy's GST rate, or None when no policy is declared."""
+        policy = self.person.state().get("products", {}).get("sourcing", {}).get("policy")
+        return policy["gst_basis_points"] if isinstance(policy, dict) else None
+
     def _judge(self, task: Task, product: str, claim: Claim) -> list[str]:
         gates: list[str] = []
         revision = claim.revision
         assert revision is not None
         ids = []
         for check in task.held_back:
+            statement = check.statement
+            if check.check["check"] == "cost_at_most":
+                statement = _cost_statement(check.check["cents_ex_gst"], self._gst_basis_points())
             added = self.person.command(["requirement", "add", self._file("requirement.json", {
-                "product": product, "statement": check.statement, "source": f"held-back check of task {task.id}",
+                "product": product, "statement": statement, "source": f"held-back check of task {task.id}",
                 "method": "analysis", "check": dict(check.check),
             })]).require()
             ids.append((added.metadata["requirement"], check))

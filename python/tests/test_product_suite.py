@@ -14,7 +14,7 @@ from pathlib import Path
 from lightspeed_agent import Hub
 from lightspeed_agent.product_suite import (
     ASSEMBLY, CLASSES, LIVE_MODEL_FLAG, SINGLE, TASKS, CarefulAgent, HastyAgent, ModelAgent, SuiteRunner, Claim,
-    WorkerSetupError, _line, main,
+    WorkerSetupError, _cost_statement, _line, main,
 )
 
 from .support import lsh_path
@@ -181,6 +181,17 @@ class TestWorkerSetup(SuiteCase):
         self.assertEqual(notes["sp-plate"]["note"], "Submitted for checking; nothing verified yet.")
         self.assertGreater(notes["sp-plate"]["tool_calls"], 0)
         self.assertTrue(all("note" not in task for task in printed["report"]["tasks"]))
+
+
+class TestCostText(unittest.TestCase):
+    def test_a_cost_check_reads_in_dollars_ex_gst_first_with_incl_gst_alongside(self):
+        self.assertEqual(_cost_statement(6000, 1500),
+                         "Costs at most $60.00 ex GST ($69.00 incl GST at 15%) to buy one.")
+        # GST is rounded half up to the cent, as the hub rounds it.
+        self.assertEqual(_cost_statement(123456, 1250),
+                         "Costs at most $1,234.56 ex GST ($1,388.88 incl GST at 12.5%) to buy one.")
+        self.assertEqual(_cost_statement(500, None),
+                         "Costs at most $5.00 ex GST to buy one (no sourcing policy, so no GST rate).")
 
 
 class TestPlacementText(unittest.TestCase):
