@@ -2331,3 +2331,29 @@ fn an_acceptance_counts_only_while_the_finding_is_about_what_it_accepted() {
     .unwrap();
     assert_eq!(state.products.gates.acceptances.len(), 5);
 }
+
+#[test]
+fn a_step_import_into_a_baselined_product_with_no_reason_is_refused_before_the_worker_reads_it() {
+    let w = world();
+    let hub = &w.hub;
+    let f = box_fixture(hub);
+    let first = digest(
+        &ok(revise(hub, None, lines(&f.plate, 4), None)),
+        "product_revision",
+    );
+    require(hub, cost_requirement());
+    ok(pass(hub, "mario", &first, Level::Concept));
+    // The stand-in worker refuses every file, so a worker error would show.
+    refused(
+        &product(
+            hub,
+            "mario",
+            ProductCommand::Assembly(AssemblyCommand::ImportStep {
+                change: None,
+                product: box_id(),
+                step: harness_core::design::FileBytes(b"ISO-10303-21;".to_vec()),
+            }),
+        ),
+        "is baselined",
+    );
+}

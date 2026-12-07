@@ -694,6 +694,12 @@ impl Hub {
         change: Option<ChangeRequest>,
     ) -> Result<Plan> {
         let record = state.products.product(&product)?;
+        // Refused before the worker reads the caller's file: design autonomy
+        // below D1, or a baselined product with no change reason.
+        state.products.agent_may_revise(env.actor, &product)?;
+        state
+            .products
+            .require_reason_if_baselined(&product, change.as_ref())?;
         let tree = self.assembly_worker()?.read_assembly(&step)?;
         if tree.is_empty() || tree.len() > MAX_LINES {
             return Err(Error::invalid(

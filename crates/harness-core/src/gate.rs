@@ -1146,6 +1146,34 @@ impl ProductState {
             .find_map(|revision| Some((revision.clone(), self.gates.top(revision)?)))
     }
 
+    /// Refuses a new revision of `product` with no change reason when the
+    /// product is baselined, as `check_change` would, before the revision's
+    /// lines are known.
+    pub(crate) fn require_reason_if_baselined(
+        &self,
+        product: &ProductId,
+        change: Option<&ChangeRequest>,
+    ) -> Result<()> {
+        if change.is_some() {
+            return Ok(());
+        }
+        let stub = ProductRevisionContent {
+            product: product.clone(),
+            parent: self
+                .products
+                .get(product)
+                .and_then(|record| record.revisions.last().cloned()),
+            lines: Vec::new(),
+        };
+        match self.baseline_for(&stub) {
+            Some((held, level)) => Err(Error::invalid(
+                "change",
+                format!("product {product} is baselined: revision {held} holds {}, so a new revision is a change and needs a reason; give it with --reason, and name what it closes with --closes", level.as_str()),
+            )),
+            None => Ok(()),
+        }
+    }
+
     /// A new revision of a baselined product must come with its change record.
     pub(crate) fn check_change(
         &self,

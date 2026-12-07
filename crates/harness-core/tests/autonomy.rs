@@ -1005,6 +1005,22 @@ fn at_d0_an_agent_changes_no_design_but_still_reads_and_proposes() {
         "define an interface",
         before,
     );
+    // A STEP import is refused before the assembly worker reads the file
+    // (the stand-in worker here refuses every file it is given).
+    refused_writes_nothing(
+        hub,
+        &product(
+            hub,
+            "agent-1",
+            ProductCommand::Assembly(AssemblyCommand::ImportStep {
+                change: None,
+                product: box_id(),
+                step: FileBytes(b"ISO-10303-21;".to_vec()),
+            }),
+        ),
+        "record a product revision",
+        before,
+    );
     // Reading and proposing still work.
     ok(product(
         hub,

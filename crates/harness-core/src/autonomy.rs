@@ -1280,6 +1280,17 @@ impl ProductState {
         Ok(())
     }
 
+    /// Whether `actor` may record a new revision of `product`, as
+    /// `check_actor` rules for `RevisionCreated`. Called before a worker
+    /// reads the caller's file, so nothing reaches it for a command the
+    /// level refuses.
+    pub(crate) fn agent_may_revise(&self, actor: &ActorId, product: &ProductId) -> Result<()> {
+        if self.named(actor) {
+            return Ok(());
+        }
+        self.agent_needs(actor, product, DesignLevel::D1, "record a product revision")
+    }
+
     /// Whether `passer` may pass `level` of `revision`. A named person may
     /// pass any level when nothing is missing. An agent may pass `concept`
     /// and `prototype` only for a product whose class is at effective D3 or
