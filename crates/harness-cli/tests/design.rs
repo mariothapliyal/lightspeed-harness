@@ -397,8 +397,8 @@ fn a_bad_worker_declaration_blocks_only_the_commands_that_use_a_worker() {
     }
 }
 
-/// A source folder is read without following links, and no further than the
-/// hub's limit on the number of files.
+/// A source folder is read without following links or opening anything but
+/// regular files, and no further than the hub's limit on the number of files.
 #[test]
 fn a_source_folder_with_a_link_or_too_many_files_is_refused() {
     let lsh = Lsh::new();
@@ -412,6 +412,27 @@ fn a_source_folder_with_a_link_or_too_many_files_is_refused() {
     assert_eq!(code, 1, "{refused:#}");
     assert!(
         refused["summary"].as_str().unwrap().contains("is a link"),
+        "{refused:#}"
+    );
+
+    // A pipe would block the read for ever: anything that is not a regular
+    // file is refused.
+    lsh.write("pipe/main.py", "x\n");
+    let made = Command::new("mkfifo")
+        .arg(lsh.path("pipe/feed"))
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let (code, refused) = lsh.run(
+        None,
+        &["design", "submit", &spec, "--source", &lsh.path("pipe")],
+    );
+    assert_eq!(code, 1, "{refused:#}");
+    assert!(
+        refused["summary"]
+            .as_str()
+            .unwrap()
+            .contains("is not a regular file"),
         "{refused:#}"
     );
 

@@ -903,6 +903,14 @@ fn source_files(root: &Path) -> Result<BTreeMap<String, FileBytes>, Error> {
             }
             if kind.is_dir() {
                 folders.push(path);
+            } else if !kind.is_file() {
+                return Err(Error::invalid(
+                    "design source",
+                    format!(
+                        "{} is not a regular file (a pipe, a socket or a device); remove it from the folder",
+                        path.display()
+                    ),
+                ));
             } else {
                 if files.len() >= MAX_SOURCE_FILES {
                     return Err(Error::invalid(
