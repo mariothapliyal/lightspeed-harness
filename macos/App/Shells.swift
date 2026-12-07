@@ -128,6 +128,11 @@ struct RibbonBar: View {
         return !store.isBusy(key(revision))
     }
 
+    /// Why a tool that needs an open revision is off, for its help text.
+    private func why(_ key: (RevisionRecord) -> String) -> String {
+        revision == nil ? "Open a part first." : "This is already running."
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 2) {
@@ -153,25 +158,28 @@ struct RibbonBar: View {
             HStack(alignment: .top, spacing: 0) {
                 group("File") {
                     tool("Import", "square.and.arrow.down") { store.importRequest = ImportRequest() }
-                    tool("Revision", "doc.badge.plus", enabled: revision != nil) {
+                    tool("Revision", "doc.badge.plus", enabled: revision != nil, reason: "Open a part first.") {
                         if let revision { store.importRequest = ImportRequest(existingPart: revision.part) }
                     }
                 }
                 group("Measure") {
-                    tool("Inspect", "viewfinder", enabled: ready { "inspect:\($0.id)" }) {
+                    tool("Inspect", "viewfinder", enabled: ready { "inspect:\($0.id)" }, reason: why { "inspect:\($0.id)" }) {
                         if let revision { Task { await store.inspect(revision.id) } }
                     }
                 }
                 group("Make") {
-                    tool("Run DFM", "gearshape.2", enabled: ready { "dfm:\($0.id)" } && hasStepModel && !store.profiles.isEmpty) {
+                    tool("Run DFM", "gearshape.2", enabled: ready { "dfm:\($0.id)" } && hasStepModel && !store.profiles.isEmpty,
+                         reason: revision == nil ? "Open a part first."
+                             : (!hasStepModel ? "Needs a STEP model of this revision."
+                                : (store.profiles.isEmpty ? "Declare a machine in Shop first." : "This is already running."))) {
                         if let revision { Task { await store.checkDFM(revision.id) } }
                     }
-                    tool("Options", "list.bullet.indent", enabled: ready { "options:\($0.id)" }) {
+                    tool("Options", "list.bullet.indent", enabled: ready { "options:\($0.id)" }, reason: why { "options:\($0.id)" }) {
                         if let revision { Task { await store.proposeOptions(revision.id) } }
                     }
                 }
                 group("Commercial") {
-                    tool("Quote", "doc.text", enabled: ready { "quote:\($0.id)" }) {
+                    tool("Quote", "doc.text", enabled: ready { "quote:\($0.id)" }, reason: why { "quote:\($0.id)" }) {
                         if let revision {
                             let quantity = Format.quoteQuantity(typed: store.keptQuantities[revision.id], revision: revision.quantity)
                             Task { await store.requestQuote(revision.id, quantity: quantity) }
@@ -180,7 +188,7 @@ struct RibbonBar: View {
                     tool("Quotes", "tray.full") { store.route = .quotes }
                 }
                 group("Ledger", last: true) {
-                    tool("Verify", "checkmark.shield", enabled: !store.isBusy("verify")) { Task { await store.verify() } }
+                    tool("Verify", "checkmark.shield", enabled: !store.isBusy("verify"), reason: "This is already running.") { Task { await store.verify() } }
                     tool("Reveal", "folder") { store.revealDataFolder() }
                 }
                 Spacer()
@@ -200,7 +208,8 @@ struct RibbonBar: View {
         .overlay(alignment: .trailing) { if !last { Rectangle().fill(Palette.hairline).frame(width: 1) } }
     }
 
-    private func tool(_ title: String, _ icon: String, enabled: Bool = true, action: @escaping () -> Void) -> some View {
+    private func tool(_ title: String, _ icon: String, enabled: Bool = true, reason: String? = nil,
+                      action: @escaping () -> Void) -> some View {
         Button(action: action) {
             VStack(spacing: 4) {
                 Image(systemName: icon).font(.system(size: 17, weight: .light))
@@ -216,6 +225,7 @@ struct RibbonBar: View {
         .disabled(!enabled)
         .opacity(enabled ? 1 : 0.4)
         .accessibilityLabel(title)
+        .help(enabled ? "" : (reason ?? ""))
     }
 }
 

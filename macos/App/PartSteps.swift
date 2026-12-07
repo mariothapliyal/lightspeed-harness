@@ -305,7 +305,7 @@ private struct DimensionForm: View {
                             .onChange(of: draft.unit) { _ in prefill() }
                     }
                 }
-                LabeledField(label: "As stated") {
+                LabeledField(label: "As stated · required") {
                     TextField("e.g. Bore 20 H7, from the customer's drawing", text: $said).fieldStyle()
                 }
                 ForEach(draft.problems, id: \.self) { Text($0).font(Typeface.caption).foregroundStyle(Palette.warning) }
@@ -315,6 +315,7 @@ private struct DimensionForm: View {
                     Button("Record dimension") { submit() }
                         .buttonStyle(PrimaryButtonStyle())
                         .disabled(!valid || store.isBusy("requirements:\(part.id)"))
+                        .help(valid ? "" : "Give the nominal size, each deviation as a number, and the words the requirement was stated in.")
                 }
             }
         }
@@ -696,14 +697,18 @@ struct QuoteStep: View {
                     refusal = nil
                     Task {
                         let revisionID = revision.id
-                        let priced = await store.requestQuote(revisionID, quantity: Int(quantity))
+                        let priced = await store.requestQuote(revisionID, quantity: Format.wholeCount(quantity))
                         if !priced, revisionID == revision.id { refusal = store.failureBanner }
                     }
                 } label: {
                     BusyLabel(title: "Price this job", systemImage: "dollarsign.circle", busy: store.isBusy("quote:\(revision.id)")).frame(maxWidth: .infinity)
                 }
                 .buttonStyle(AccentButtonStyle())
-                .disabled((Int(quantity) ?? 0) <= 0 || store.isBusy("quote:\(revision.id)"))
+                .disabled((Format.wholeCount(quantity) ?? 0) <= 0 || store.isBusy("quote:\(revision.id)"))
+                if (Format.wholeCount(quantity) ?? 0) <= 0 {
+                    Text("The quantity must be a whole number above zero, in digits only, such as 10.")
+                        .font(Typeface.caption).foregroundStyle(Palette.warning).fixedSize(horizontal: false, vertical: true)
+                }
                 SheetFailure(banner: refusal)
                 Text("NZD, from the shop's declared rates. A quote is void once a newer revision exists.")
                     .font(Typeface.caption).foregroundStyle(Palette.tertiary).fixedSize(horizontal: false, vertical: true)
@@ -716,8 +721,9 @@ struct QuoteStep: View {
     }
 
     private func step(_ delta: Int) {
-        let (next, overflow) = (Int(quantity) ?? 0).addingReportingOverflow(delta)
-        quantity = String(overflow ? (Int(quantity) ?? 1) : max(1, next))
+        let current = Format.wholeCount(quantity) ?? 0
+        let (next, overflow) = current.addingReportingOverflow(delta)
+        quantity = String(overflow || next > Int(UInt32.max) ? max(1, current) : max(1, next))
     }
 }
 

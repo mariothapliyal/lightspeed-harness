@@ -21,6 +21,8 @@ struct ImportSheet: View {
     @State private var quantity = ""
     @State private var stlUnit: STLUnit?
     @State private var dropHover = false
+    /// Set when a dropped file was not STEP or STL, so the drop is not silently ignored.
+    @State private var dropNotice: String?
 
     private static let newPart = "__new__"
 
@@ -195,7 +197,10 @@ struct ImportSheet: View {
 
     private var footer: some View {
         HStack(spacing: 10) {
-            if let problem {
+            if let dropNotice {
+                Image(systemName: "exclamationmark.triangle").font(.system(size: 11)).foregroundStyle(Palette.warning)
+                Text(dropNotice).font(Typeface.caption).foregroundStyle(Palette.warning).lineLimit(2)
+            } else if let problem {
                 Image(systemName: "info.circle").font(.system(size: 11)).foregroundStyle(Palette.tertiary)
                 Text(problem).font(Typeface.caption).foregroundStyle(Palette.secondary).lineLimit(2)
             }
@@ -234,6 +239,7 @@ struct ImportSheet: View {
     }
 
     private func select(_ url: URL) {
+        dropNotice = nil
         file = url
         stlUnit = nil
         nameFromFile()
@@ -259,8 +265,14 @@ struct ImportSheet: View {
     private func handleDrop(_ providers: [NSItemProvider]) -> Bool {
         guard let provider = providers.first else { return false }
         _ = provider.loadObject(ofClass: URL.self) { url, _ in
-            guard let url, ["step", "stp", "stl"].contains(url.pathExtension.lowercased()) else { return }
-            Task { @MainActor in select(url) }
+            Task { @MainActor in
+                guard let url, ["step", "stp", "stl"].contains(url.pathExtension.lowercased()) else {
+                    dropNotice = "\(url?.lastPathComponent ?? "That file") is not a STEP or STL file, so it was not taken."
+                    return
+                }
+                dropNotice = nil
+                select(url)
+            }
         }
         return true
     }
