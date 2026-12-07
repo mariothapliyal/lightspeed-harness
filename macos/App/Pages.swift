@@ -339,7 +339,6 @@ struct EventLine: View {
         case .evidence: "checkmark.seal"
         case .requirements: "checklist"
         case .commercial: "doc.text"
-        case .shop: "gearshape.2"
         case .other: "circle"
         }
     }

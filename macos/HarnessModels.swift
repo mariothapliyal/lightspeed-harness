@@ -935,9 +935,9 @@ struct ThemeInk: Sendable {
 
 enum ThemeInks {
     /// Sober categorical tones for light grounds: slate, teal, ochre, plum, olive, warm grey.
-    static let lightSeries: [UInt32] = [0x2E5A9C, 0x2F7D72, 0xA5701C, 0x7D4F8A, 0x5C7A2A, 0x6E6A64]
+    static let lightSeries: [UInt32] = [0x2E5A9C, 0x2F7D72, 0xA5701C, 0x7D4F8A, 0x6E6A64]
     /// The same tones lifted for dark grounds.
-    static let darkSeries: [UInt32] = [0x84A7E0, 0x67B8AC, 0xD9A95A, 0xB792C4, 0xA2BE6C, 0xA7A29B]
+    static let darkSeries: [UInt32] = [0x84A7E0, 0x67B8AC, 0xD9A95A, 0xB792C4, 0xA7A29B]
 
     static let studioLight = ThemeInk(
         canvas: 0xF5F5F3, sidebar: 0xFBFBFA, card: 0xFFFFFF, raised: 0xF2F2EF, well: 0xF7F7F5,
@@ -1275,13 +1275,13 @@ struct LedgerEvent: Identifiable, Sendable, Equatable {
         case "requirement_added", "requirement_confirmed", "question_answered", "question_raised": .requirements
         case "quote_recorded": .commercial
         case "product": .design
-        default: type.contains("machine") || type.contains("price") ? .shop : .other
+        default: .other
         }
     }
 
     enum Category: String, CaseIterable, Sendable {
         case design = "Design", evidence = "Evidence", requirements = "Requirements"
-        case commercial = "Quotes", shop = "Shop", other = "Other"
+        case commercial = "Quotes", other = "Other"
     }
 
     /// A short human sentence describing the event.

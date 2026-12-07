@@ -43,6 +43,8 @@ struct HarnessSmokeTest {
         precondition(LedgerEvent(line: gateLine)?.title == "Product: passed", "A gate event reads as a sentence in Activity")
         let raised = Data(#"{"seq":2,"kind":{"type":"question_raised"}}"#.utf8)
         precondition(LedgerEvent(line: raised)?.category == .requirements, "A raised question files under Requirements with its answer")
+        precondition(!LedgerEvent.Category.allCases.map(\.rawValue).contains("Shop"),
+                     "The workspace log never holds shop events, so Activity has no Shop series")
         formRules()
         characteristicRules()
         dimensionRules()
@@ -505,7 +507,7 @@ struct HarnessSmokeTest {
                 let ratio = ColorMath.contrast(fore, back)
                 precondition(ratio >= 4.5, "\(name): \(label) is \(ratio), below 4.5")
             }
-            precondition(ink.series.count == 6, "\(name): one series colour per Activity category")
+            precondition(ink.series.count == LedgerEvent.Category.allCases.count, "\(name): one series colour per Activity category")
             for (index, color) in ink.series.enumerated() {
                 precondition(ColorMath.contrast(color, ink.shownCard) >= 3, "\(name): series \(index) is too faint on the card")
                 for other in ink.series[(index + 1)...] {
