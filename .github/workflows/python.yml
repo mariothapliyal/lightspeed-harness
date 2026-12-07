@@ -96,5 +96,5 @@ jobs:
       # A skipped real-engine test would pass unseen, so any skip fails the job.
       - run: |
           python -m unittest discover -t . -s tests -p "test_specify_pmi*.py" -v 2>&1 | tee "$RUNNER_TEMP/specify-pmi.log"
-          ! grep -q "skipped" "$RUNNER_TEMP/specify-pmi.log"
+          ! grep -qE "\.\.\. skipped|skipped=" "$RUNNER_TEMP/specify-pmi.log"
         working-directory: python
