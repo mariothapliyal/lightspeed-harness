@@ -575,6 +575,7 @@ fn an_interrupted_or_terminated_lsh_stops_its_worker_and_removes_its_work_area()
             .args(["--design-worker", &slow])
             .args(["design", "submit", &spec, "--source", &source])
             .env_remove("LSH_DESIGN_WORKER")
+            .env_remove("LSH_ASSEMBLY_WORKER")
             .stdout(std::process::Stdio::null());
         // lsh leads a group of its own, as a shell's foreground job does, so
         // that the signal can go to the whole group, as Ctrl-C sends it.

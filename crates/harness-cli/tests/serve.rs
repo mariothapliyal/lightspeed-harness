@@ -11,7 +11,10 @@ fn lsh(root: &Path, tenant: &str) -> Command {
     command
         .arg("--root")
         .arg(root)
-        .args(["--tenant", tenant, "--actor", "tester"]);
+        .args(["--tenant", tenant, "--actor", "tester"])
+        // serve-mcp loads both workers: none is taken from the environment.
+        .env_remove("LSH_DESIGN_WORKER")
+        .env_remove("LSH_ASSEMBLY_WORKER");
     command
 }
 

@@ -26,6 +26,8 @@ impl Lsh {
         let output = Command::new(env!("CARGO_BIN_EXE_lsh"))
             .args(["--root", self.root.path().to_str().unwrap()])
             .args(["--tenant", "acme", "--actor", actor])
+            .env_remove("LSH_DESIGN_WORKER")
+            .env_remove("LSH_ASSEMBLY_WORKER")
             .args(args)
             .output()
             .unwrap();
@@ -348,6 +350,8 @@ fn a_parts_list_is_imported_from_a_file_and_exported_to_one() {
         .args(["--tenant", "acme", "--actor", "mario"])
         .args(["product", "export", revision, "--format", "csv"])
         .args(["--out", "/dev/stdout"])
+        .env_remove("LSH_DESIGN_WORKER")
+        .env_remove("LSH_ASSEMBLY_WORKER")
         .output()
         .unwrap();
     let said = String::from_utf8_lossy(&piped.stdout);
