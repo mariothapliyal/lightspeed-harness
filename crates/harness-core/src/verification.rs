@@ -19,7 +19,7 @@ use crate::error::{Error, Result};
 use crate::ids::{ActorId, BuildId, Digest, ProductId};
 use crate::product::{Decimal, Item, ProductEvent, ProductState};
 use crate::result::ToolResult;
-use crate::sourcing::{dollars_text, BuildCost, Env};
+use crate::sourcing::{ex_incl_text, BuildCost, Env};
 use crate::state::{statement, TenantState, MAX_STATEMENT_LEN};
 
 /// How a requirement is verified.
@@ -1172,16 +1172,19 @@ impl ProductState {
                 ),
                 Ok((build, bound)) => {
                     let total = build.priced_to_buy.ex_gst_cents;
+                    // The roll-up succeeded, so a policy is declared.
+                    let rate = self.sourcing.policy().map_or(0, |policy| policy.gst_basis_points);
+                    let money = |cents: u64| ex_incl_text(cents, rate);
                     if build.complete {
                         (
                             Outcome::of(total <= *cents_ex_gst),
-                            format!("Cost to buy {build_quantity} is {} ex GST; the limit is {} ex GST.", dollars_text(total), dollars_text(*cents_ex_gst)),
+                            format!("Cost to buy {build_quantity} is {}; the limit is {}.", money(total), money(*cents_ex_gst)),
                             bound,
                         )
                     } else {
                         (
                             Outcome::Uncertain,
-                            format!("The cost is incomplete ({} ex GST priced so far), so it cannot be compared with the limit of {} ex GST.", dollars_text(total), dollars_text(*cents_ex_gst)),
+                            format!("The cost is incomplete: {} is priced so far, so it cannot be compared with the limit of {}.", money(total), money(*cents_ex_gst)),
                             bound,
                         )
                     }

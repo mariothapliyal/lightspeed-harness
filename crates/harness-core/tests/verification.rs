@@ -199,7 +199,7 @@ fn a_requirement_is_verified_only_for_the_exact_revision_and_goes_stale_on_a_cha
     assert_eq!(ran.metadata["passed"], true);
     assert_eq!(
         ran.metadata["checks"][0]["finding"],
-        "Cost to buy 1 is $10.00 ex GST; the limit is $12.00 ex GST."
+        "Cost to buy 1 is $10.00 ex GST ($11.50 incl GST); the limit is $12.00 ex GST ($13.80 incl GST)."
     );
     // A measured result names the built unit and the stored data.
     ok(test_result(&hub, &load, &first, "unit-1", true));

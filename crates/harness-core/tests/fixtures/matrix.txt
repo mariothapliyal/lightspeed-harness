@@ -172,7 +172,7 @@
           "check": "cost_at_most"
         },
         "method": "analysis",
-        "reason": "Cost to buy 1 is $10.00 ex GST; the limit is $12.00 ex GST.",
+        "reason": "Cost to buy 1 is $10.00 ex GST ($11.50 incl GST); the limit is $12.00 ex GST ($13.80 incl GST).",
         "requirement": "6099ca1429f1bb8bed708539ba034308736524b6e21ba1f48957c7ea59da7a55",
         "result": {
           "content": {
@@ -188,7 +188,7 @@
             },
             "build": null,
             "by_hub": true,
-            "finding": "Cost to buy 1 is $10.00 ex GST; the limit is $12.00 ex GST.",
+            "finding": "Cost to buy 1 is $10.00 ex GST ($11.50 incl GST); the limit is $12.00 ex GST ($13.80 incl GST).",
             "method": "analysis",
             "outcome": "passed",
             "product_revision": "c8109e972c532ebc5168bada25c0207d5fb2d0f2a4fbd165ab02010a3c541106",
@@ -448,7 +448,7 @@
           "check": "cost_at_most"
         },
         "method": "analysis",
-        "reason": "The cost is incomplete ($10.00 ex GST priced so far), so it cannot be compared with the limit of $12.00 ex GST.",
+        "reason": "The cost is incomplete: $10.00 ex GST ($11.50 incl GST) is priced so far, so it cannot be compared with the limit of $12.00 ex GST ($13.80 incl GST).",
         "requirement": "6099ca1429f1bb8bed708539ba034308736524b6e21ba1f48957c7ea59da7a55",
         "result": {
           "content": {
@@ -464,7 +464,7 @@
             },
             "build": null,
             "by_hub": true,
-            "finding": "The cost is incomplete ($10.00 ex GST priced so far), so it cannot be compared with the limit of $12.00 ex GST.",
+            "finding": "The cost is incomplete: $10.00 ex GST ($11.50 incl GST) is priced so far, so it cannot be compared with the limit of $12.00 ex GST ($13.80 incl GST).",
             "method": "analysis",
             "outcome": "uncertain",
             "product_revision": "ede371ba696e51f98aabbbd9041c5b7fe840389fb6d18d6e38423492a26b774c",
@@ -606,7 +606,7 @@ The candidates that no other candidate beats on every measure.
 
 | Candidate | cost_at_1_cents_ex_gst (lower is better) | Note |
 |---|---|---|
-| `c8109e972c53` | 1000 |  |
+| `c8109e972c53` | $10.00 ex GST ($11.50 incl GST) |  |
 
 ## Verification of each finalist
 
@@ -615,7 +615,7 @@ The candidates that no other candidate beats on every measure.
 | Requirement | Method | State | Finding |
 |---|---|---|---|
 | Looks tidy. | none | no_method | the requirement names no verification method |
-| One stand costs at most $12.00 ex GST to buy. | analysis | verified_by_analysis | Cost to buy 1 is $10.00 ex GST; the limit is $12.00 ex GST. |
+| One stand costs at most $12.00 ex GST to buy. | analysis | verified_by_analysis | Cost to buy 1 is $10.00 ex GST ($11.50 incl GST); the limit is $12.00 ex GST ($13.80 incl GST). |
 | Fits the bench. | demonstration | verified_by_demonstration | Fitted on bench 2. |
 | Holds 200 N without slipping. | test | verified_by_measurement | Held 240 N for 60 s; no slip. |
 | Arrives within 5 days. | analysis | verified_by_analysis | The longest lead time is 3 day(s); the limit is 5. |
@@ -643,7 +643,7 @@ Best first, by the measures in their declared order.
   "ok": true,
   "summary": "Concluded study cost: 1 ranked, 1 finalist(s), 1 not ranked. The review packet says what is not proven first.",
   "artifacts": [
-    "1e9019d209b6dca087c8856e4dc42bf03982b8558d075163270f1bff2b4e9339"
+    "2fd8ceef6200c84cbc5d568c1a723153062e3f98b514a32c10ca103593a72f4d"
   ],
   "findings": [],
   "next_actions": [
@@ -651,17 +651,17 @@ Best first, by the measures in their declared order.
   ],
   "recovery_hint": null,
   "metadata": {
-    "event_digest": "74398183622002d39f2399c5f5d1ca7097fade6658453f3ce00bef5460def74c",
+    "event_digest": "312b633a2953de0a316e59b03e9b8af43cd526c1a801acbea5caeb836d7512b5",
     "event_seq": 39,
     "finalists": [
       "c8109e972c532ebc5168bada25c0207d5fb2d0f2a4fbd165ab02010a3c541106"
     ],
-    "packet": "1e9019d209b6dca087c8856e4dc42bf03982b8558d075163270f1bff2b4e9339",
+    "packet": "2fd8ceef6200c84cbc5d568c1a723153062e3f98b514a32c10ca103593a72f4d",
     "ranking": [
       "c8109e972c532ebc5168bada25c0207d5fb2d0f2a4fbd165ab02010a3c541106"
     ],
     "study": "cost",
-    "text": "# Review packet: study cost\n\n**Question:** Which is cheapest?\n\nProduct `stand`. 2 candidate(s) of a budget of 5: 1 ranked, 1 finalist(s), 1 not ranked. Opened by agent-1.\n\n## What is not proven\n\n- Every figure here is computed from records. A cost comes from supplier offers and shop quotes, not from money paid.\n- Reported worker time and model spend are what callers stated; the hub did not observe them.\n- No renders are included: the harness does not draw assemblies yet.\n- The packet is not compared with an earlier baseline: maturity gates do not feed the packet yet.\n- Candidate c8109e972c53: its figures were computed when it was added, at 2026-11-30 00:53:20 UTC (1796000000000 ms Unix time).\n- Candidate c8109e972c53: requirement \"Looks tidy.\" is no_method.\n- Candidate c8109e972c53: requirement \"Fits the bench.\" is verified_by_demonstration.\n- Candidate c8109e972c53: 2 requirement(s) are verified by analysis only. Nothing was measured.\n- Candidate c8109e972c53 rests on an open assumption: What is the wall made of?\n- Candidate c8109e972c53: a build was started but not finished, so no unit has been built.\n- Candidate c8109e972c53: no assembly check was run, so fit and clashes are not checked.\n\n## Finalists\n\nThe candidates that no other candidate beats on every measure.\n\n| Candidate | cost_at_1_cents_ex_gst (lower is better) | Note |\n|---|---|---|\n| `c8109e972c53` | 1000 |  |\n\n## Verification of each finalist\n\n### Candidate c8109e972c53\n\n| Requirement | Method | State | Finding |\n|---|---|---|---|\n| Looks tidy. | none | no_method | the requirement names no verification method |\n| One stand costs at most $12.00 ex GST to buy. | analysis | verified_by_analysis | Cost to buy 1 is $10.00 ex GST; the limit is $12.00 ex GST. |\n| Fits the bench. | demonstration | verified_by_demonstration | Fitted on bench 2. |\n| Holds 200 N without slipping. | test | verified_by_measurement | Held 240 N for 60 s; no slip. |\n| Arrives within 5 days. | analysis | verified_by_analysis | The longest lead time is 3 day(s); the limit is 5. |\n\n## Open questions and assumptions\n\n- Question: What is the wall made of? Assumed: Timber studs.\n\n## Not ranked\n\nKept on record so the same dead end is not explored again.\n\n| Candidate | Why |\n|---|---|\n| `ede371ba696e` | measure cost\\_at\\_1\\_cents\\_ex\\_gst is not known: the cost is incomplete: a line has no price, an estimate or a stale offer |\n\n## Ranking\n\nBest first, by the measures in their declared order.\n\n1. `c8109e972c53`\n",
+    "text": "# Review packet: study cost\n\n**Question:** Which is cheapest?\n\nProduct `stand`. 2 candidate(s) of a budget of 5: 1 ranked, 1 finalist(s), 1 not ranked. Opened by agent-1.\n\n## What is not proven\n\n- Every figure here is computed from records. A cost comes from supplier offers and shop quotes, not from money paid.\n- Reported worker time and model spend are what callers stated; the hub did not observe them.\n- No renders are included: the harness does not draw assemblies yet.\n- The packet is not compared with an earlier baseline: maturity gates do not feed the packet yet.\n- Candidate c8109e972c53: its figures were computed when it was added, at 2026-11-30 00:53:20 UTC (1796000000000 ms Unix time).\n- Candidate c8109e972c53: requirement \"Looks tidy.\" is no_method.\n- Candidate c8109e972c53: requirement \"Fits the bench.\" is verified_by_demonstration.\n- Candidate c8109e972c53: 2 requirement(s) are verified by analysis only. Nothing was measured.\n- Candidate c8109e972c53 rests on an open assumption: What is the wall made of?\n- Candidate c8109e972c53: a build was started but not finished, so no unit has been built.\n- Candidate c8109e972c53: no assembly check was run, so fit and clashes are not checked.\n\n## Finalists\n\nThe candidates that no other candidate beats on every measure.\n\n| Candidate | cost_at_1_cents_ex_gst (lower is better) | Note |\n|---|---|---|\n| `c8109e972c53` | $10.00 ex GST ($11.50 incl GST) |  |\n\n## Verification of each finalist\n\n### Candidate c8109e972c53\n\n| Requirement | Method | State | Finding |\n|---|---|---|---|\n| Looks tidy. | none | no_method | the requirement names no verification method |\n| One stand costs at most $12.00 ex GST to buy. | analysis | verified_by_analysis | Cost to buy 1 is $10.00 ex GST ($11.50 incl GST); the limit is $12.00 ex GST ($13.80 incl GST). |\n| Fits the bench. | demonstration | verified_by_demonstration | Fitted on bench 2. |\n| Holds 200 N without slipping. | test | verified_by_measurement | Held 240 N for 60 s; no slip. |\n| Arrives within 5 days. | analysis | verified_by_analysis | The longest lead time is 3 day(s); the limit is 5. |\n\n## Open questions and assumptions\n\n- Question: What is the wall made of? Assumed: Timber studs.\n\n## Not ranked\n\nKept on record so the same dead end is not explored again.\n\n| Candidate | Why |\n|---|---|\n| `ede371ba696e` | measure cost\\_at\\_1\\_cents\\_ex\\_gst is not known: the cost is incomplete: a line has no price, an estimate or a stale offer |\n\n## Ranking\n\nBest first, by the measures in their declared order.\n\n1. `c8109e972c53`\n",
     "unranked": [
       "ede371ba696e51f98aabbbd9041c5b7fe840389fb6d18d6e38423492a26b774c"
     ]
@@ -736,7 +736,7 @@ Best first, by the measures in their declared order.
             },
             "build": null,
             "by_hub": true,
-            "finding": "Cost to buy 1 is $10.00 ex GST; the limit is $12.00 ex GST.",
+            "finding": "Cost to buy 1 is $10.00 ex GST ($11.50 incl GST); the limit is $12.00 ex GST ($13.80 incl GST).",
             "method": "analysis",
             "outcome": "passed",
             "product_revision": "c8109e972c532ebc5168bada25c0207d5fb2d0f2a4fbd165ab02010a3c541106",
@@ -901,7 +901,7 @@ Best first, by the measures in their declared order.
           "check": "cost_at_most"
         },
         "method": "analysis",
-        "reason": "what the check used has changed: offer 62601778402e it used is past its validity period; run verification.check again. The stale result said: The cost is incomplete ($10.00 ex GST priced so far), so it cannot be compared with the limit of $12.00 ex GST.",
+        "reason": "what the check used has changed: offer 62601778402e it used is past its validity period; run verification.check again. The stale result said: The cost is incomplete: $10.00 ex GST ($11.50 incl GST) is priced so far, so it cannot be compared with the limit of $12.00 ex GST ($13.80 incl GST).",
         "requirement": "6099ca1429f1bb8bed708539ba034308736524b6e21ba1f48957c7ea59da7a55",
         "result": {
           "content": {
@@ -917,7 +917,7 @@ Best first, by the measures in their declared order.
             },
             "build": null,
             "by_hub": true,
-            "finding": "The cost is incomplete ($10.00 ex GST priced so far), so it cannot be compared with the limit of $12.00 ex GST.",
+            "finding": "The cost is incomplete: $10.00 ex GST ($11.50 incl GST) is priced so far, so it cannot be compared with the limit of $12.00 ex GST ($13.80 incl GST).",
             "method": "analysis",
             "outcome": "uncertain",
             "product_revision": "ede371ba696e51f98aabbbd9041c5b7fe840389fb6d18d6e38423492a26b774c",
@@ -1084,7 +1084,7 @@ Best first, by the measures in their declared order.
           "check": "cost_at_most"
         },
         "method": "analysis",
-        "reason": "what the check used has changed: offer 62601778402e it used is past its validity period; run verification.check again. The stale result said: The cost is incomplete ($10.00 ex GST priced so far), so it cannot be compared with the limit of $12.00 ex GST.",
+        "reason": "what the check used has changed: offer 62601778402e it used is past its validity period; run verification.check again. The stale result said: The cost is incomplete: $10.00 ex GST ($11.50 incl GST) is priced so far, so it cannot be compared with the limit of $12.00 ex GST ($13.80 incl GST).",
         "requirement": "6099ca1429f1bb8bed708539ba034308736524b6e21ba1f48957c7ea59da7a55",
         "result": {
           "content": {
@@ -1100,7 +1100,7 @@ Best first, by the measures in their declared order.
             },
             "build": null,
             "by_hub": true,
-            "finding": "The cost is incomplete ($10.00 ex GST priced so far), so it cannot be compared with the limit of $12.00 ex GST.",
+            "finding": "The cost is incomplete: $10.00 ex GST ($11.50 incl GST) is priced so far, so it cannot be compared with the limit of $12.00 ex GST ($13.80 incl GST).",
             "method": "analysis",
             "outcome": "uncertain",
             "product_revision": "ede371ba696e51f98aabbbd9041c5b7fe840389fb6d18d6e38423492a26b774c",
@@ -1277,7 +1277,7 @@ Best first, by the measures in their declared order.
             },
             "build": null,
             "by_hub": true,
-            "finding": "Cost to buy 1 is $10.00 ex GST; the limit is $12.00 ex GST.",
+            "finding": "Cost to buy 1 is $10.00 ex GST ($11.50 incl GST); the limit is $12.00 ex GST ($13.80 incl GST).",
             "method": "analysis",
             "outcome": "passed",
             "product_revision": "c8109e972c532ebc5168bada25c0207d5fb2d0f2a4fbd165ab02010a3c541106",

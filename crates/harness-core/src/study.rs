@@ -17,7 +17,7 @@ use crate::error::{Error, Result};
 use crate::ids::{ActorId, Digest, ProductId, StudyId};
 use crate::product::{ProductEvent, ProductState};
 use crate::result::ToolResult;
-use crate::sourcing::{BuildCost, Env};
+use crate::sourcing::{ex_incl_text, BuildCost, Env};
 use crate::state::{nonblank, TenantState, MAX_STATEMENT_LEN};
 use crate::verification::{Method, Outcome, ResultContent, Signed, VerificationEvent};
 
@@ -1080,6 +1080,17 @@ impl ProductState {
             .iter()
             .map(|candidate| (&candidate.revision, candidate))
             .collect();
+        // A cost measure in dollars, ex GST with incl GST alongside at the
+        // policy's rate; any other measure as its number.
+        let rate = self
+            .sourcing
+            .policy()
+            .map_or(0, |policy| policy.gst_basis_points);
+        let shown = |kind: &MeasureKind, value: Option<u64>| match (kind, value) {
+            (_, None) => "not known".to_owned(),
+            (MeasureKind::CostAt { .. }, Some(cents)) => ex_incl_text(cents, rate),
+            (_, Some(value)) => value.to_string(),
+        };
         let mut not_proven = vec![
             "Every figure here is computed from records. A cost comes from supplier offers and shop quotes, not from money paid.".to_owned(),
             "Reported worker time and model spend are what callers stated; the hub did not observe them.".to_owned(),
@@ -1102,14 +1113,13 @@ impl ProductState {
                 ));
                 for (spec, measure) in content.measures.iter().zip(&candidate.evaluation.measures) {
                     let now = self.measure(&spec.kind, revision, tenant, env)?;
-                    let was = measure
-                        .value
-                        .map_or("not known".to_owned(), |value| value.to_string());
+                    let was = shown(&spec.kind, measure.value);
                     match now {
                         Ok(value) if Some(value) == measure.value => {}
                         Ok(value) => not_proven.push(format!(
-                            "Candidate {label}: {} was {was} when it was added; computed now it is {value}.",
-                            measure.name
+                            "Candidate {label}: {} was {was} when it was added; computed now it is {}.",
+                            measure.name,
+                            shown(&spec.kind, Some(value))
                         )),
                         Err(why) => not_proven.push(format!(
                             "Candidate {label}: {} was {was} when it was added; it cannot be computed now: {}",
@@ -1245,13 +1255,8 @@ impl ProductState {
                 continue;
             };
             out.push_str(&format!("| `{}` |", revision.short()));
-            for measure in &candidate.evaluation.measures {
-                out.push_str(&format!(
-                    " {} |",
-                    measure
-                        .value
-                        .map_or("not known".to_owned(), |value| value.to_string())
-                ));
+            for (spec, measure) in content.measures.iter().zip(&candidate.evaluation.measures) {
+                out.push_str(&format!(" {} |", shown(&spec.kind, measure.value)));
             }
             out.push_str(&format!(
                 " {} |\n",

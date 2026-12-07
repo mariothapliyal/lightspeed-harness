@@ -1013,7 +1013,7 @@ fn the_packet_says_when_figures_were_computed_and_flags_one_that_changed() {
     );
     assert!(
         packet.contains(&format!(
-            "Candidate {label}: cost_at_1_cents_ex_gst was 100 when it was added; computed now it is 200."
+            "Candidate {label}: cost_at_1_cents_ex_gst was $1.00 ex GST ($1.15 incl GST) when it was added; computed now it is $2.00 ex GST ($2.30 incl GST)."
         )),
         "{packet}"
     );

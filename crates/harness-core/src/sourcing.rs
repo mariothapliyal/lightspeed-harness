@@ -424,6 +424,19 @@ pub(crate) fn dollars(cents: u64) -> String {
 }
 
 /// Cents as dollars for people to read, with thousands separators: `$1,500.00`.
+/// An amount ex GST, with the amount incl GST at `basis_points` alongside:
+/// "$10.00 ex GST ($11.50 incl GST)".
+pub(crate) fn ex_incl_text(cents_ex_gst: u64, basis_points: u32) -> String {
+    match amount(u128::from(cents_ex_gst), Gst::Excluded, basis_points) {
+        Some(both) => format!(
+            "{} ex GST ({} incl GST)",
+            dollars_text(both.ex_gst_cents),
+            dollars_text(both.incl_gst_cents)
+        ),
+        None => format!("{} ex GST", dollars_text(cents_ex_gst)),
+    }
+}
+
 pub(crate) fn dollars_text(cents: u64) -> String {
     let plain = dollars(cents);
     let (whole, fraction) = plain.split_once('.').unwrap_or((plain.as_str(), "00"));
