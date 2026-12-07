@@ -36,6 +36,8 @@ _UNITS = {"mm", "cm", "m", "in", "deg"}
 _BARE = {"count", "ratio"}
 _NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _NUMBER = re.compile(r"-?[0-9]+(\.[0-9]+)?")
+# Commands that reach past the design: the app, its settings, plugins and stored blobs.
+_OUTSIDE = {"config", "diagnostics", "engine", "panel", "plugin", "settings", "storage", "tab", "ui", "window"}
 
 
 class Refused(Exception):
@@ -59,6 +61,30 @@ def parameters(given: dict) -> dict[str, str]:
     return expressions
 
 
+def contained(commands: list) -> None:
+    """Refuses a command script that could reach a file outside the source tree. SolidCraft runs from the source
+    tree, so a relative name such as "bracket.step" is a submitted file; an absolute name, a home folder, a parent
+    folder, a URL, a backslash and a command outside the design are refused."""
+    def strings(value):
+        if isinstance(value, str):
+            yield value
+        elif isinstance(value, dict):
+            for item in value.values():
+                yield from strings(item)
+        elif isinstance(value, list):
+            for item in value:
+                yield from strings(item)
+
+    for index, step in enumerate(commands, 1):
+        if not isinstance(step, dict) or not isinstance(step.get("command"), str):
+            raise Refused(f"step {index} is not a command")
+        if step["command"].split(".")[0] in _OUTSIDE:
+            raise Refused(f"step {index}: {step['command']} reaches outside the design")
+        for text in strings(step.get("params", {})):
+            if text.startswith(("/", "~")) or ".." in text or "\\" in text or "://" in text:
+                raise Refused(f"step {index}: {text!r} names a file outside the source tree")
+
+
 def pinned(binary: pathlib.Path) -> None:
     digest = hashlib.sha256()
     try:
@@ -76,7 +102,7 @@ def engine(binary: pathlib.Path, work: pathlib.Path, *args: str) -> None:
         result = subprocess.run(
             [str(binary), "--max-file-size", "64MiB", "--plugins-dir", str(work / "plugins"), *args,
              "--quiet", "--validation", "each_step"],
-            cwd=work, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            cwd=work / "source", stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
             timeout=TIMEOUT_SECONDS, check=False,
         )
     except subprocess.TimeoutExpired as error:
@@ -96,6 +122,11 @@ def rebuild(binary: pathlib.Path, work: pathlib.Path) -> None:
         raise Refused("the entry file is outside the source tree")
     if entry.suffix not in (".sc", ".json"):
         raise Refused("the entry must be a SolidCraft design (.sc) or command script (.json)")
+    if entry.suffix == ".json":
+        steps = json.loads(entry.read_text(encoding="utf-8"))
+        if not isinstance(steps, dict) or not isinstance(steps.get("commands"), list):
+            raise Refused('a command script is {"commands": [...]}')
+        contained(steps["commands"])
     scratch = work / "solidcraft"
     scratch.mkdir()
     params = scratch / "parameters.json"
@@ -103,7 +134,13 @@ def rebuild(binary: pathlib.Path, work: pathlib.Path) -> None:
     measured = scratch / "measured.json"
     design = ["--in", str(entry)] if entry.suffix == ".sc" else [str(entry)]
     engine(binary, work, "eval", *design, "--params-file", str(params), "--json-out", str(measured))
-    bodies = json.loads(measured.read_text(encoding="utf-8")).get("bodies") or []
+    evaluated = json.loads(measured.read_text(encoding="utf-8"))
+    declared = {p.get("name"): p.get("unit") for p in evaluated.get("params") or [] if isinstance(p, dict)}
+    for name, value in request["parameters"].items():
+        if value["unit"] in _BARE and declared.get(name):
+            raise Refused(f"parameter {name!r} is a {value['unit']}, but the design gives it the unit "
+                          f"{declared[name]!r}")
+    bodies = evaluated.get("bodies") or []
     if not bodies:
         raise Refused("the design has no bodies")
     names = [body.get("name") for body in bodies]
@@ -124,9 +161,6 @@ def rebuild(binary: pathlib.Path, work: pathlib.Path) -> None:
         engine(binary, work, "run", str(script), "--in", str(entry), "--params-file", str(params),
                "--param-check", "strict")
     else:
-        steps = json.loads(entry.read_text(encoding="utf-8"))
-        if not isinstance(steps, dict) or not isinstance(steps.get("commands"), list):
-            raise Refused('a command script is {"commands": [...]}')
         script = scratch / "script.json"
         script.write_text(json.dumps({"commands": [*steps["commands"], *exports]}), encoding="utf-8")
         engine(binary, work, "run", str(script), "--params-file", str(params), "--param-check", "strict")

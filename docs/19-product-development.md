@@ -803,7 +803,11 @@ SolidCraft is the default design worker ([docs/05](05-geometry-and-cad.md)). Its
 
 - refuses any binary but the standalone `solidcraft-cli` 0.57.0 for Linux x86_64, by its SHA-256, so the recorded version names the engine that ran. No macOS build is pinned yet;
 - sets each parameter on the design's own parameters, as `<value> <unit>` for `mm`, `cm`, `m`, `in` and `deg` and as a bare number for `count` and `ratio`. Any other unit, or a value that is not a decimal number, stops it before SolidCraft runs. SolidCraft refuses a parameter the design does not have and a value of the wrong kind, such as an angle for a length;
-- writes one STEP file per body, named by the body. It refuses a design with no bodies, a body that is not a closed solid, two bodies with one name, and a name outside `[A-Za-z0-9_-]{1,64}`.
+- writes one STEP file per body, named by the body. It refuses a design with no bodies, a body that is not a closed solid, two bodies with one name, and a name outside `[A-Za-z0-9_-]{1,64}`;
+- runs SolidCraft from the submission's `source/` folder, so a relative file name in a command script is a submitted file. A command script that names an absolute path, a home folder, a parent folder (`..`), a URL or a backslash, or that calls a command outside the design (`plugin.*`, `storage.*`, `settings.*`, `config.*`, the app's windows and panels), is refused before SolidCraft runs;
+- refuses a `count` or `ratio` for a parameter the design gives a unit, which SolidCraft would otherwise read in that unit.
+
+These checks cover command scripts only; a `.sc` design is evaluated as it is. The worker is not a sandbox: until a Linux sandbox exists, a gateway serving more than one tenant runs it only for submissions it trusts.
 
 SolidCraft's measurements are not used: the hub's own STEP reader measures each output against the submission's predictions, as for any worker. The shipped declaration has `"sandbox": "none"`, so its submissions carry the unsandboxed finding. `python/tests/test_solidcraft_design_worker.py` runs the real engine where `LSH_SOLIDCRAFT_TEST_BIN` is set, which CI does: a two-body design rebuilt at 1 in and at 25.4 mm gives the same bytes, a command script rebuilds, an angle for a length is refused, and `lsh design submit` and `design rebuild` with the declaration measure both bodies and hold their predictions.
 

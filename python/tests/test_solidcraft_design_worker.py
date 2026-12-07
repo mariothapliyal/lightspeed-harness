@@ -72,6 +72,40 @@ class RefusalTest(unittest.TestCase):
                 run.assert_not_called()
 
 
+class ContainedTest(unittest.TestCase):
+    def test_a_script_naming_a_file_outside_the_source_never_runs(self):
+        for params in ({"path": "/etc/passwd"}, {"path": "../../escape.step"}, {"path": "~/x.step"},
+                       {"items": [{"url": "https://example.com/x.step"}]}, {"path": "a\\b.step"}):
+            script = {"commands": [{"command": "file.export", "params": params}]}
+            with tempfile.TemporaryDirectory() as folder:
+                work = work_area(folder, "part.json", {}, {"part.json": json.dumps(script).encode()})
+                with patch.object(worker, "pinned"), patch.object(worker.subprocess, "run") as run:
+                    with self.assertRaisesRegex(worker.Refused, "outside the source tree"):
+                        worker.rebuild(pathlib.Path("/engine"), work)
+                run.assert_not_called()
+
+    def test_a_command_outside_the_design_never_runs(self):
+        script = {"commands": [{"command": "plugin.install", "params": {"name": "x"}}]}
+        with tempfile.TemporaryDirectory() as folder:
+            work = work_area(folder, "part.json", {}, {"part.json": json.dumps(script).encode()})
+            with patch.object(worker, "pinned"), patch.object(worker.subprocess, "run") as run:
+                with self.assertRaisesRegex(worker.Refused, "outside the design"):
+                    worker.rebuild(pathlib.Path("/engine"), work)
+            run.assert_not_called()
+
+    def test_solidcraft_runs_in_the_source_tree_so_relative_names_are_submitted_files(self):
+        with tempfile.TemporaryDirectory() as folder:
+            work = pathlib.Path(folder)
+            with patch.object(worker.subprocess, "run") as run:
+                run.return_value.returncode = 0
+                worker.engine(pathlib.Path("/engine"), work, "eval")
+            self.assertEqual(run.call_args.kwargs["cwd"], work / "source")
+
+    def test_a_relative_file_and_an_expression_pass(self):
+        worker.contained([{"command": "file.import", "params": {"path": "parts/bracket.step"}},
+                          {"command": "solid.box", "params": {"length": "wall / 2", "width": 1, "height": 1}}])
+
+
 @unittest.skipUnless(ENGINE, "set LSH_SOLIDCRAFT_TEST_BIN to the pinned release executable")
 class RealEngine(unittest.TestCase):
     @classmethod
@@ -87,8 +121,8 @@ class RealEngine(unittest.TestCase):
     def tearDownClass(cls):
         cls.folder.cleanup()
 
-    def rebuild(self, folder, entry, files, wall):
-        work = work_area(folder, entry, {"wall": wall}, files)
+    def rebuild(self, folder, entry, files, wall=None):
+        work = work_area(folder, entry, {"wall": wall} if wall else {}, files)
         self.assertEqual(worker.main(["solidcraft_worker.py", ENGINE, str(work)]), 0)
         return {path.name: path.read_bytes() for path in (work / "out").iterdir()}
 
@@ -110,6 +144,13 @@ class RealEngine(unittest.TestCase):
     def test_an_angle_for_a_length_is_refused_and_nothing_is_written(self):
         with tempfile.TemporaryDirectory() as folder:
             work = work_area(folder, "plate.sc", {"wall": {"value": "30", "unit": "deg"}},
+                             {"plate.sc": self.design.read_bytes()})
+            self.assertEqual(worker.main(["solidcraft_worker.py", ENGINE, str(work)]), 1)
+            self.assertFalse((work / "out").exists())
+
+    def test_a_count_for_a_length_is_refused(self):
+        with tempfile.TemporaryDirectory() as folder:
+            work = work_area(folder, "plate.sc", {"wall": {"value": "3", "unit": "count"}},
                              {"plate.sc": self.design.read_bytes()})
             self.assertEqual(worker.main(["solidcraft_worker.py", ENGINE, str(work)]), 1)
             self.assertFalse((work / "out").exists())
