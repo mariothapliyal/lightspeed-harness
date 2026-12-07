@@ -362,6 +362,10 @@ impl Reads {
         }
         above.sort();
         above.dedup();
+        // The deny comes after the allow, so it wins for `work` itself: the
+        // worker writes inside its work folder but cannot remove, rename or
+        // change the mode of the folder, nor put a link in its place for
+        // `lsh` to follow when it takes `out`.
         Ok(format!(
             "(version 1)(deny default)\
              (allow process-fork)\
@@ -370,11 +374,13 @@ impl Reads {
              (allow file-map-executable{read}{exec})\
              (allow file-read-metadata{above})\
              (allow file-write*{work_rule})\
+             (deny file-write*{work_itself})\
              (allow file-write-data (literal \"/dev/null\"))\
              (allow sysctl-read)",
             exec = rule("literal", &runnable)?,
             read = rule("subpath", &readable)?,
             work_rule = rule("subpath", &[work])?,
+            work_itself = rule("literal", &[work])?,
             files = rule("literal", &files)?,
             above = rule("literal", &above)?,
         ))

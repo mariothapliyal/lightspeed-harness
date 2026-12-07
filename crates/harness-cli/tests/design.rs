@@ -661,6 +661,45 @@ fn an_output_folder_replaced_by_a_link_is_refused() {
     );
 }
 
+/// A folder outside the work area, on the same volume, that holds an `out`
+/// folder with a STEP file: what a worker that swaps its `work` folder for a
+/// link would try to have `lsh` move into its area, and remove.
+#[cfg(target_os = "macos")]
+fn victim(lsh: &Lsh) -> PathBuf {
+    let victim = PathBuf::from(lsh.path("victim"));
+    std::fs::create_dir_all(victim.join("out")).unwrap();
+    std::fs::copy(fixture(), victim.join("out/secret.step")).unwrap();
+    victim
+}
+
+/// A sandboxed worker cannot remove or replace its own `work` folder, so it
+/// cannot make `lsh` move a folder from elsewhere into its area.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_sandboxed_worker_cannot_replace_its_work_folder_with_a_link() {
+    let lsh = Lsh::new();
+    lsh.write("src/main.py", "x\n");
+    let spec = lsh.spec();
+    let victim = victim(&lsh);
+    let worker = lsh.worker(
+        "macos",
+        &format!(
+            "cd /\nrm -rf \"$1\"\nln -s '{}' \"$1\"\nexit 0\n",
+            victim.display()
+        ),
+    );
+    let (code, refused) = lsh.run(
+        Some(&worker),
+        &["design", "submit", &spec, "--source", &lsh.path("src")],
+    );
+    assert_eq!(code, 1, "{refused:#}");
+    assert!(
+        victim.join("out/secret.step").is_file(),
+        "the folder outside the work area was moved: {refused:#}"
+    );
+    assert!(!refused.to_string().contains("secret"), "{refused:#}");
+}
+
 /// A process the worker started in a process group of its own outlives the
 /// group kill. Its outputs are moved out of its reach before they are read,
 /// so it cannot swap one for a link to another file while `lsh` reads it.
