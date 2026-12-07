@@ -189,6 +189,11 @@ fn a_stand_in_model_understands_a_part_end_to_end() {
         .as_f64()
         .unwrap();
     assert!((volume - (60000.0 - 1000.0 * std::f64::consts::PI)).abs() < 1e-6);
+    // The plate itself is a thin floor, reported for the FieldCraft DFM check.
+    let sections = inspect.metadata["thin_sections"].as_array().unwrap();
+    assert_eq!(sections.len(), 1, "{sections:?}");
+    assert_eq!(sections[0]["kind"], "floor");
+    assert_eq!(sections[0]["thickness_mm"], 10.0);
 
     // Render: an SVG artifact, flagged as display only.
     let svg = hub.artifact(&agent.tenant, &render.artifacts[0]).unwrap();
