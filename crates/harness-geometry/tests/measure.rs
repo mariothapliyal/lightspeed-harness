@@ -274,6 +274,17 @@ fn holes_in_touching_solids_are_one_each() {
 }
 
 #[test]
+fn a_pin_in_another_solid_does_not_close_a_hole() {
+    let features = inspect("pinned_plates.step", "model/step", None).features;
+    let holes: Vec<Option<bool>> = features
+        .iter()
+        .filter(|f| f.kind == FeatureKind::Hole)
+        .map(|f| f.through)
+        .collect();
+    assert_eq!(holes, [Some(true), Some(true)], "{features:?}");
+}
+
+#[test]
 fn feature_identifiers_are_stable_and_distinct() {
     let first = inspect("plate_with_hole.step", "model/step", None).features;
     let again = inspect("plate_with_hole.step", "model/step", None).features;

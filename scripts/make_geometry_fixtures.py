@@ -124,6 +124,17 @@ PARTS = {
             for z in (0, 10)
         ]
     ),
+    # The two plates above and a third solid, a 10 mm pin standing 20 mm up from the joint
+    # through the upper plate's hole.
+    "pinned_plates": cq.Workplane("XY").newObject(
+        [
+            *(
+                cq.Workplane("XY", origin=(0, 0, z)).box(50, 50, 10, centered=(True, True, False)).faces(">Z").workplane().hole(10).val()
+                for z in (0, 10)
+            ),
+            cq.Workplane("XY", origin=(0, 0, 10)).circle(5).extrude(20).val(),
+        ]
+    ),
     # 50 x 50 x 30 mm block split by a 10 mm gap (x from -25 to 15, z from -5 to 5) into two
     # walls, with one 10 mm axis through both: a hole through the top wall, and below the gap
     # a hole drilled 5 mm into the bottom wall ending in a 118 degree drill point.

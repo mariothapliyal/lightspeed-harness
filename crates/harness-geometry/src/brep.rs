@@ -852,7 +852,7 @@ fn features(model: &Model) -> Vec<Feature> {
 
 /// A hole is blind when one face closes it: a flat floor, a drill point or a ball end,
 /// bounded by the hole's own circle at one of its ends and otherwise only by straight
-/// edges (a cone's seam), lying wholly inside the bore.
+/// edges (a cone's seam), lying wholly inside the bore, on the hole's own solid.
 fn has_floor(model: &Model, cylinder: &Cylinder) -> bool {
     let size = cylinder.radius.max(1.0);
     let on_axis = |p: Vec3| norm(cross(sub(p, cylinder.point), cylinder.direction));
@@ -866,18 +866,23 @@ fn has_floor(model: &Model, cylinder: &Cylinder) -> bool {
         }
         _ => false,
     };
-    model.solids.iter().flatten().any(|face| {
-        let steps = || face.loops.iter().flatten();
-        !matches!(face.surface, Surface::Cylinder { .. })
-            && face.loops.len() == 1
-            && steps().any(|step| rim(&step.curve))
-            && steps().all(|step| {
-                (rim(&step.curve) || matches!(step.curve, Curve::Line { .. }))
-                    && [step.from, step.to]
-                        .into_iter()
-                        .all(|p| on_axis(p) <= cylinder.radius + 1e-7 * size)
-            })
-    })
+    model
+        .solids
+        .get(cylinder.solid)
+        .into_iter()
+        .flatten()
+        .any(|face| {
+            let steps = || face.loops.iter().flatten();
+            !matches!(face.surface, Surface::Cylinder { .. })
+                && face.loops.len() == 1
+                && steps().any(|step| rim(&step.curve))
+                && steps().all(|step| {
+                    (rim(&step.curve) || matches!(step.curve, Curve::Line { .. }))
+                        && [step.from, step.to]
+                            .into_iter()
+                            .all(|p| on_axis(p) <= cylinder.radius + 1e-7 * size)
+                })
+        })
 }
 
 /// Chords per full turn when an arc is walked as a polygon.
