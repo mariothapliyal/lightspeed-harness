@@ -268,8 +268,10 @@ fn csv_rows(text: &str) -> Result<Vec<Vec<String>>> {
         match c {
             '"' if field.is_empty() => quoted = true,
             ',' => row.push(std::mem::take(&mut field)),
-            '\r' => {}
-            '\n' => {
+            // "\r\n" ends a row at its "\n"; a lone "\r" (an old Mac line
+            // end) ends one too.
+            '\r' if chars.peek() == Some(&'\n') => {}
+            '\r' | '\n' => {
                 row.push(std::mem::take(&mut field));
                 rows.push(std::mem::take(&mut row));
             }
@@ -1137,6 +1139,18 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[test]
+    fn a_csv_with_carriage_return_line_ends_reads_every_row() {
+        for text in [
+            "Name,Qty\rM5 screw,4\rM4 nut,2\r",
+            "Name,Qty\r\nM5 screw,4\r\nM4 nut,2\r\n",
+        ] {
+            let doc = parse(Format::Csv, text).unwrap();
+            let names: Vec<&str> = doc.rows.iter().map(|row| row.name.as_str()).collect();
+            assert_eq!(names, ["M5 screw", "M4 nut"], "{text:?}");
+        }
+    }
 
     #[test]
     fn a_quantity_is_a_count_or_a_number_with_a_known_unit() {
