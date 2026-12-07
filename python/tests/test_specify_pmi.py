@@ -140,6 +140,106 @@ class Contract(unittest.TestCase):
             report(analysis("s", features=[feature]), "s")
 
 
+class Quote(unittest.TestCase):
+    STEP = (b"#1=DESCRIPTIVE_REPRESENTATION_ITEM('material','Aluminium 6061-T6');\n"
+            b"#2=DESCRIPTIVE_REPRESENTATION_ITEM('tolerance class','ISO 2768-m');\n"
+            b"#3=(LENGTH_MEASURE_WITH_UNIT()MEASURE_REPRESENTATION_ITEM()"
+            b"MEASURE_WITH_UNIT(LENGTH_MEASURE(1.6),#9)REPRESENTATION_ITEM('characteristic value'));\n")
+
+    def test_the_one_line_stating_a_value_is_quoted_exactly(self):
+        start, end, excerpt = specify_pmi.quote(self.STEP, "material", "Aluminium 6061-T6")
+        self.assertEqual(self.STEP[start:end].decode(), excerpt)
+        self.assertTrue(excerpt.startswith("#1="))
+
+    def test_a_roughness_is_found_by_its_number(self):
+        start, _, excerpt = specify_pmi.quote(self.STEP, "surface_finish", "Ra 1.6")
+        self.assertTrue(excerpt.startswith("#3="), excerpt)
+        self.assertIsNone(specify_pmi.quote(self.STEP, "surface_finish", "Ra 3.2"))
+
+    def test_a_value_on_no_line_or_two_lines_is_not_quoted(self):
+        self.assertIsNone(specify_pmi.quote(self.STEP, "material", "Steel"))
+        twice = self.STEP + b"#4=DESCRIPTIVE_REPRESENTATION_ITEM('x','ISO 2768-m');\n"
+        self.assertIsNone(specify_pmi.quote(twice, "general_tolerance", "ISO 2768-m"))
+
+    def test_a_statement_in_a_comment_is_never_quoted(self):
+        data = (b"#1=DESCRIPTIVE_REPRESENTATION_ITEM('material', 'Aluminium 6061-T6');\n"
+                b"/* #99001=DESCRIPTIVE_REPRESENTATION_ITEM('decoy','Aluminium 6061-T6'); */\n")
+        start, end, excerpt = specify_pmi.quote(data, "material", "Aluminium 6061-T6")
+        self.assertEqual((start, excerpt), (0, "#1=DESCRIPTIVE_REPRESENTATION_ITEM('material', 'Aluminium 6061-T6');"))
+
+    def test_a_semicolon_in_a_string_does_not_end_the_statement(self):
+        data = b"#0=PLANE('a;b',#6);\n#1=DESCRIPTIVE_REPRESENTATION_ITEM('material','Aluminium; 6061-T6');\n"
+        _, _, excerpt = specify_pmi.quote(data, "material", "Aluminium; 6061-T6")
+        self.assertEqual(excerpt, "#1=DESCRIPTIVE_REPRESENTATION_ITEM('material','Aluminium; 6061-T6');")
+
+    def test_a_datum_is_quoted_by_its_callout(self):
+        entry = {"kind": "datum", "type": "A", "faces": [2], "text": "datum A"}
+        self.assertEqual(specify_pmi.callout_name(entry), "Datum A")
+        data = b"#488=DRAUGHTING_CALLOUT('Datum A',(#487));\n"
+        self.assertEqual(specify_pmi.quote_callout(data, "Datum A"), (0, 42, data[:42].decode()))
+        self.assertIsNone(specify_pmi.callout_name({"kind": "geometric_tolerance", "text": "flatness"}))
+
+    def test_a_requirement_tied_to_a_feature_when_confirmed_is_not_part_wide(self):
+        content = {"part": "p", "feature": None, "requirement": {"kind": "surface_finish"}}
+        self.assertTrue(specify_pmi.part_wide({"content": content, "feature": None}))
+        self.assertFalse(specify_pmi.part_wide({"content": content, "feature": "hole-1"}))
+        self.assertFalse(specify_pmi.part_wide({"content": {**content, "feature": "hole-1"}, "feature": None}))
+
+    def test_a_merged_pattern_question_names_the_holes_its_faces_cover(self):
+        holes = [{"id": f"holes:{n}", "family": "holes",
+                  "record": {"diameter": 5.0, "depth": 12.0, "bottom": "through",
+                             "location": [x, 0.0, 12.0], "axis": [0.0, 0.0, -1.0]}}
+                 for n, x in ((7, -25.0), (14, 25.0), (21, 50.0), (28, 75.0))]
+        patterns = [{"id": "hole_patterns.set:7.14", "family": "hole_patterns", "members": ["holes:7", "holes:14"]},
+                    {"id": "hole_patterns.set:21.28", "family": "hole_patterns", "members": ["holes:21", "holes:28"]}]
+        result = report(analysis("s", features=[*holes, *patterns]), "s")
+        # Hole 14 is a datum, asked about on its own; the equal pattern 21/28 shares the answer.
+        said = specify_pmi.describe_feature("hole_patterns.set:7.14", result, [7, 21, 28])
+        self.assertEqual(said, "the pattern of the Ø5 hole 12 deep through at (-25, 0, 12), "
+                               "the Ø5 hole 12 deep through at (50, 0, 12), "
+                               "the Ø5 hole 12 deep through at (75, 0, 12)")
+
+    def test_a_blind_pattern_question_names_its_holes_so_a_resize_asks_again(self):
+        def part(diameter: float) -> dict:
+            members = [{"id": f"holes:{n}.{n + 1}", "family": "holes",
+                        "record": {"diameter": diameter, "depth": 6.0, "bottom": "flat",
+                                   "location": [x, 0.0, 12.0], "axis": [0.0, 0.0, -1.0]}}
+                       for n, x in ((7, -25.0), (14, 25.0))]
+            pattern = {"id": "hole_patterns.set:7.8.14.15", "family": "hole_patterns",
+                       "members": ["holes:7.8", "holes:14.15"]}
+            return report(analysis("s", features=[*members, pattern]), "s")
+
+        # Specify PMI's question lists the bore faces only, not the floors.
+        first = specify_pmi.describe_feature("hole_patterns.set:7.8.14.15", part(8.0), [7, 14])
+        self.assertEqual(first, "the pattern of the Ø8 hole 6 deep at (-25, 0, 12), the Ø8 hole 6 deep at (25, 0, 12)")
+        self.assertNotEqual(specify_pmi.describe_feature("hole_patterns.set:7.8.14.15", part(10.0), [7, 14]), first)
+
+    def test_a_callout_is_quoted_by_its_name_as_step_writes_it(self):
+        data = b"#7=PLANE('a',#6);\n#8=DRAUGHTING_CALLOUT('\\X2\\2300\\X0\\20 H7',(#5));\n"
+        self.assertEqual(specify_pmi.quote_callout(data, "\u230020 H7"),
+                         (18, 66, "#8=DRAUGHTING_CALLOUT('\\X2\\2300\\X0\\20 H7',(#5));"))
+        self.assertIsNone(specify_pmi.quote_callout(data, "\u230020 H8"))
+
+    def test_a_pattern_question_names_each_hole_so_a_resize_asks_again(self):
+        def part(diameter: float) -> dict:
+            members = [{"id": f"holes:{n}", "family": "holes",
+                        "record": {"diameter": diameter, "depth": 12.0, "bottom": "through",
+                                   "location": [x, 0.0, 12.0], "axis": [0.0, 0.0, -1.0]}}
+                       for n, x in ((7, -25.0), (14, 25.0))]
+            pattern = {"id": "hole_patterns.set:7.14", "family": "hole_patterns", "members": ["holes:7", "holes:14"]}
+            return report(analysis("s", features=[*members, pattern]), "s")
+
+        first = specify_pmi.describe_feature("hole_patterns.set:7.14", part(5.0))
+        self.assertEqual(first, "the pattern of the Ø5 hole 12 deep through at (-25, 0, 12), "
+                                "the Ø5 hole 12 deep through at (25, 0, 12)")
+        self.assertNotEqual(specify_pmi.describe_feature("hole_patterns.set:7.14", part(6.0)), first)
+        self.assertIsNone(specify_pmi.describe_feature("planes:0-5", part(5.0)))
+
+    def test_a_roughness_goes_to_the_hub_as_a_length(self):
+        self.assertEqual(specify_pmi.hub_requirement({"kind": "surface_finish", "ra_max": "1.6 um"}),
+                         {"kind": "surface_finish", "ra_max": {"value": 1.6, "unit": "um"}})
+
+
 class CrossCheck(unittest.TestCase):
     def test_the_same_hole_seen_from_either_end_agrees(self):
         self.assertTrue(cross_check([pmi_hole()], [reader_hole()])["passed"])
@@ -229,6 +329,93 @@ class RealEngine(unittest.TestCase):
         self.assertIn({"kind": "material", "spec": "Aluminium 6061-T6"}, requirements)
         self.assertIn({"kind": "surface_finish", "ra_max": "1.6 um"}, requirements)
         self.assertNotIn("part.material", {q["id"] for q in result["questions"]})
+
+    def test_file_pmi_is_recorded_quoting_the_file_and_gaps_become_questions(self):
+        from lightspeed_agent.hub import Hub
+
+        with tempfile.TemporaryDirectory() as folder:
+            work = Path(folder)
+            answers = work / "answers.json"
+            answers.write_text(json.dumps({"part.material": "Aluminium 6061-T6", "part.surface_finish": "Ra 1.6"}))
+            written = work / "plate_pmi.step"
+            specify_pmi.run(specify_pmi.pinned(Path(ENGINE), specify_pmi.SPECIFY_PMI_SHA256),
+                            ["write", str(PLATE), str(answers), "--output", str(written)], work, 60)
+            hub = Hub(work / "data", "shop", "tester", lsh=lsh_path())
+            hub._command(["create-part", "--", "plate", "Plate"]).require()
+            [digest] = hub.add_artifact(written, "model/step").require().artifacts
+            revision = hub._command(["create-revision", f"--artifact=geometry={digest}", "--", "plate"]).require()
+            revision = revision.metadata["revision"]
+            with self.assertRaises(specify_pmi.SpecifyPmiError):
+                specify_pmi.record(hub, Path(ENGINE), revision, PLATE)
+            first = specify_pmi.record(hub, Path(ENGINE), revision, written)
+            again = specify_pmi.record(hub, Path(ENGINE), revision, written)
+            state = hub.state()
+        self.assertTrue(first["reader_check"]["passed"], first)
+        recorded = [state["requirements"][r] for r in first["requirements"]]
+        kinds = {r["content"]["requirement"]["kind"]: r for r in recorded}
+        self.assertEqual(kinds["material"]["content"]["requirement"]["spec"], "Aluminium 6061-T6")
+        self.assertEqual(kinds["surface_finish"]["content"]["requirement"]["ra_max"], {"value": 1.6, "unit": "um"})
+        for r in recorded:
+            self.assertIsNone(r["confirmed_by"])
+            self.assertEqual(r["content"]["source"]["artifact"], digest)
+        texts = {state["questions"][q]["content"]["text"]: state["questions"][q] for q in first["questions"]}
+        self.assertNotIn("The file does not state part.material.", texts)
+        tolerance = texts["The file does not state part.general_tolerance."]
+        self.assertIn("'ISO 2768-m', a tool suggestion and not a requirement", tolerance["content"]["source"]["text"])
+        self.assertIn("The file does not state hole.function:holes:6 for the Ø20 hole 10 deep through at (0, 0, 5).", texts)
+        self.assertNotIn("note", kinds)
+        self.assertEqual((again["requirements"], again["questions"]), ([], []))
+        self.assertEqual(len(state["requirements"]), len(first["requirements"]))
+
+    def written_revision(self, hub, work: Path, step: Path, answers: dict, name: str,
+                         parent: str | None = None) -> tuple[str, Path]:
+        edits = work / f"{name}.json"
+        edits.write_text(json.dumps({"fill": answers}))
+        written = work / f"{name}.step"
+        specify_pmi.run(specify_pmi.pinned(Path(ENGINE), specify_pmi.SPECIFY_PMI_SHA256),
+                        ["write", str(step), str(edits), "--output", str(written)], work, 60)
+        [digest] = hub.add_artifact(written, "model/step").require().artifacts
+        child = [f"--parent={parent}"] if parent else []
+        revision = hub._command(["create-revision", f"--artifact=geometry={digest}", *child, "--", "plate"]).require()
+        return revision.metadata["revision"], written
+
+    def test_a_feature_tolerance_is_recorded_quoting_its_callout(self):
+        from lightspeed_agent.hub import Hub
+
+        with tempfile.TemporaryDirectory() as folder:
+            work = Path(folder)
+            hub = Hub(work / "data", "shop", "tester", lsh=lsh_path())
+            hub._command(["create-part", "--", "plate", "Plate"]).require()
+            revision, written = self.written_revision(hub, work, PLATE, {"hole.function:holes:6": "fit:H7"}, "h7")
+            first = specify_pmi.record(hub, Path(ENGINE), revision, written)
+            state = hub.state()
+        notes = [state["requirements"][r]["content"] for r in first["requirements"]]
+        [fit] = [n for n in notes if n["requirement"]["kind"] == "note"]
+        self.assertEqual(fit["requirement"]["text"], "\u230020 H7 on faces [6]")
+        self.assertIn("DRAUGHTING_CALLOUT('\\X2\\2300\\X0\\20 H7'", fit["source"]["excerpt"])
+        texts = [state["questions"][q]["content"]["text"] for q in first["questions"]]
+        self.assertFalse([t for t in texts if "H7" in t or "hole.function" in t], texts)
+
+    def test_a_later_revision_asks_again_about_a_changed_hole_and_a_changed_material(self):
+        from lightspeed_agent.hub import Hub
+
+        with tempfile.TemporaryDirectory() as folder:
+            work = Path(folder)
+            hub = Hub(work / "data", "shop", "tester", lsh=lsh_path())
+            hub._command(["create-part", "--", "plate", "Plate"]).require()
+            first, step = self.written_revision(hub, work, PLATE, {"part.material": "6082-T6"}, "first")
+            specify_pmi.record(hub, Path(ENGINE), first, step)
+            later, step = self.written_revision(hub, work, FIXTURES / "blind_hole.step",
+                                                {"part.material": "7075-T6"}, "later", first)
+            second = specify_pmi.record(hub, Path(ENGINE), later, step)
+            state = hub.state()
+        materials = [r["content"]["requirement"]["spec"] for r in state["requirements"].values()
+                     if r["content"]["requirement"]["kind"] == "material"]
+        self.assertEqual(materials, ["6082-T6"])
+        texts = [state["questions"][q]["content"]["text"] for q in second["questions"]]
+        self.assertTrue([t for t in texts if "7075-T6" in t and "6082-T6" in t and t.endswith("which holds?")], texts)
+        self.assertTrue([t for t in texts if t.startswith("The file does not state hole.function:")
+                         and "for the Ø10 hole 15 deep at" in t], texts)
 
 
 if __name__ == "__main__":

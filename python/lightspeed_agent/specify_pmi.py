@@ -18,6 +18,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -119,10 +120,13 @@ def report(raw: Any, source: str, sha256: str = SPECIFY_PMI_SHA256) -> dict:
         "engine": engine(sha256),
         "source_sha256": source,
         "holes": [hole(feature) for feature in raw.get("features") or [] if feature.get("family") == "holes"],
+        "hole_patterns": {feature.get("id"): list(feature.get("members") or [])
+                          for feature in raw.get("features") or [] if feature.get("family") == "hole_patterns"},
         "existing_pmi": raw.get("existing") or [],
         "requirements": file_requirements(stated),
         "questions": [
-            {"id": row["id"], "suggestion": row.get("suggestion"), "suggestion_is": "tool_suggestion"}
+            {"id": row["id"], "suggestion": row.get("suggestion"), "suggestion_is": "tool_suggestion",
+             **({"faces": row["faces"]} if row.get("faces") else {})}
             for row in rows if isinstance(row, dict) and row.get("state") == "gap" and row.get("open")
         ],
     }
@@ -152,7 +156,8 @@ def file_requirements(stated: dict) -> list[dict]:
         values = stated_value if isinstance(stated_value, list) else [stated_value]
         for value in values:
             if isinstance(value, str) and value.strip():
-                drafts.append({"requirement": file_requirement(key, value), "source": "file", "confirmed": False})
+                drafts.append({"requirement": file_requirement(key, value), "source": "file", "confirmed": False,
+                               "stated": {"key": key, "value": value}})
     return drafts
 
 
@@ -260,6 +265,217 @@ def reader_features(hub: Any, part: str, step: Path) -> list[dict]:
     return inspected.metadata.get("features") or []
 
 
+RAISED_QUESTIONS = ("part.", "hole.function:", "diameter.fit:")
+# A STEP string (quotes doubled inside), a comment, the start of a statement, or its end.
+STEP_TOKEN = re.compile(rb"'(?:[^']|'')*'|/\*.*?(?:\*/|\Z)|#\d+\s*=|;", re.S)
+
+
+def statements(data: bytes) -> list[tuple[int, int]]:
+    """Where each `#n=...;` statement is: never inside a comment, and not ended by a `;` in a string."""
+    out, start = [], None
+    for token in STEP_TOKEN.finditer(data):
+        first = token.group()[:1]
+        if first == b"#" and start is None:
+            start = token.start()
+        elif first == b";" and start is not None:
+            out.append((start, token.end()))
+            start = None
+    return out
+
+
+def one_statement(data: bytes, pattern: re.Pattern, wanted: Any = None) -> tuple[int, int, str] | None:
+    """The one statement `pattern` matches (whose first group is `wanted`, when given), or None."""
+    hits = [(start, end) for start, end in statements(data)
+            if (found := pattern.search(data, start, end))
+            and (wanted is None or float(found.group(1)) == wanted)]
+    if len(hits) != 1:
+        return None
+    start, end = hits[0]
+    try:
+        return start, end, data[start:end].decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def step_text(value: str) -> bytes:
+    return value.replace("'", "''").encode("utf-8")
+
+
+def quote(data: bytes, key: str, value: str) -> tuple[int, int, str] | None:
+    """The one STEP statement that states `value` for `key`, as (start, end, excerpt), or None."""
+    if key == "surface_finish" and value.startswith("Ra "):
+        wanted = finite(float(value[3:]), "roughness")
+        pattern = re.compile(rb"LENGTH_MEASURE\(([-+0-9.Ee]+)\).*REPRESENTATION_ITEM\('characteristic value'\)", re.S)
+        return one_statement(data, pattern, wanted)
+    pattern = re.compile(rb"DESCRIPTIVE_REPRESENTATION_ITEM\('(?:[^']|'')*'\s*,\s*'" + re.escape(step_text(value)) + rb"'\)")
+    return one_statement(data, pattern)
+
+
+def step_string(text: str) -> bytes:
+    """`text` as a STEP string literal's contents: quotes doubled, anything past ASCII as \\X2\\ hex."""
+    out, wide = [], []
+    for char in text.replace("'", "''"):
+        if ord(char) < 128:
+            if wide:
+                out.append("\\X2\\" + "".join(f"{ord(c):04X}" for c in wide) + "\\X0\\")
+                wide = []
+            out.append(char)
+        else:
+            wide.append(char)
+    if wide:
+        out.append("\\X2\\" + "".join(f"{ord(c):04X}" for c in wide) + "\\X0\\")
+    return "".join(out).encode("ascii")
+
+
+def quote_callout(data: bytes, text: str) -> tuple[int, int, str] | None:
+    """The one DRAUGHTING_CALLOUT whose name is `text`, as (start, end, excerpt), or None."""
+    return one_statement(data, re.compile(rb"DRAUGHTING_CALLOUT\('" + re.escape(step_string(text)) + rb"'"))
+
+
+def callout_name(entry: dict) -> str | None:
+    """The name of the callout that states an existing PMI entry: a datum's is `Datum A`."""
+    if entry.get("kind") == "datum":
+        return f"Datum {entry['type']}" if entry.get("type") else None
+    return entry.get("text") if "value" in entry else None
+
+
+def describe_pmi(entry: dict) -> str:
+    text = entry.get("text") or entry.get("type") or entry.get("kind") or "PMI"
+    faces = entry.get("faces")
+    return f"{text} on faces {faces}" if faces else str(text)
+
+
+def describe_hole(hole_: dict) -> str:
+    x, y, z = (round(v, 3) + 0.0 for v in hole_["axis_point_mm"])
+    through = " through" if hole_["through"] else ""
+    return f"the Ø{hole_['diameter_mm']:g} hole {hole_['depth_mm']:g} deep{through} at ({x:g}, {y:g}, {z:g})"
+
+
+def hole_faces(hole_id: str) -> set[int]:
+    """The faces a Specify PMI feature id names: `holes:5.9` is faces 5 and 9."""
+    return {int(i) for i in hole_id.split(":", 1)[-1].split(".") if i.isdigit()}
+
+
+def describe_feature(feature: str, result: dict, faces: list | None = None) -> str | None:
+    """A hole or hole pattern by size and place, so a question about it changes when it does. A
+    pattern question's `faces` say which holes share its answer: those of equal patterns merged
+    into it, less any member asked about on its own as a datum. They are bore faces only, so a
+    blind hole whose id also names its floor is one of them."""
+    holes = {h["id"]: h for h in result["holes"]}
+    if feature in holes:
+        return describe_hole(holes[feature])
+    if feature not in result.get("hole_patterns", {}):
+        return None
+    if faces:
+        asked = set(faces)
+        members = [h for h in result["holes"] if hole_faces(h["id"]) & asked]
+    else:
+        members = [holes[m] for m in result["hole_patterns"][feature] if m in holes]
+    return f"the pattern of {', '.join(describe_hole(m) for m in members)}" if members else None
+
+
+def part_wide(record: dict) -> bool:
+    """A requirement for the whole part: no feature stated with it, and none named when confirmed."""
+    return record.get("feature") is None and record["content"].get("feature") is None
+
+
+def slot(requirement: dict) -> str | None:
+    """What a part has one of: its material, its finish, its general tolerance."""
+    if requirement["kind"] in ("material", "surface_finish"):
+        return requirement["kind"]
+    if requirement["kind"] == "note" and requirement["text"].startswith("general tolerance:"):
+        return "general tolerance"
+    return None
+
+
+def hub_requirement(requirement: dict) -> dict:
+    if requirement["kind"] == "surface_finish":
+        value, unit_name = requirement["ra_max"].split()
+        return {"kind": "surface_finish", "ra_max": {"value": float(value), "unit": unit_name}}
+    return requirement
+
+
+def record(hub: Any, binary: Path, revision: str, step: Path, *, sha256: str = SPECIFY_PMI_SHA256,
+           timeout_s: float = DEFAULT_TIMEOUT_S) -> dict:
+    """Records the PMI the revision's STEP file states as unconfirmed requirements quoting it, and what it
+    leaves out, and any hole the reader disagrees on, as open questions. Running it again adds nothing."""
+    state = hub.state()
+    content = state.get("revisions", {}).get(revision)
+    if content is None:
+        raise SpecifyPmiError(f"revision {revision} is not in this tenant")
+    part, digest = content["part"], content.get("artifacts", {}).get("geometry")
+    data = read_bounded(step, MAX_STEP_BYTES, "the STEP file")
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise SpecifyPmiError(f"the given STEP file is not the geometry of revision {revision}")
+    result = analyse(binary, step, sha256=sha256, timeout_s=timeout_s)
+    check = cross_check(result["holes"], reader_features(hub, part, step))
+    known = [(r["content"]["part"], r["content"]["requirement"], r["content"]["source"])
+             for r in state.get("requirements", {}).values()]
+    held = {(slot(r["content"]["requirement"]), json.dumps(r["content"]["requirement"], sort_keys=True))
+            for r in state.get("requirements", {}).values()
+            if r["content"]["part"] == part and part_wide(r)
+            and slot(r["content"]["requirement"])}
+    asked = {(q["content"]["part"], q["content"]["text"]) for q in state.get("questions", {}).values()}
+    done: dict[str, list] = {"requirements": [], "questions": [], "already_recorded": []}
+
+    def ask(text: str, said: str) -> None:
+        if (part, text) in asked:
+            done["already_recorded"].append(text)
+            return
+        raised = hub._command(["raise-question", "--said", said, "--", part, text]).require()
+        asked.add((part, text))
+        done["questions"].append(raised.metadata["question"])
+
+    def keep(requirement: dict, quoted: tuple[int, int, str]) -> None:
+        start, end, excerpt = quoted
+        source = {"from": "artifact", "artifact": digest, "start": start, "end": end, "excerpt": excerpt}
+        if (part, requirement, source) in known:
+            done["already_recorded"].append(excerpt)
+            return
+        added = hub._command(["add-file-requirement", f"--start={start}", f"--end={end}", f"--excerpt={excerpt}",
+                              f"--requirement={json.dumps(requirement)}", "--", part, digest]).require()
+        done["requirements"].append(added.metadata["requirement"])
+
+    unquoted = f"Specify PMI {SPECIFY_PMI_VERSION} read it, but no single line of the file states it to quote"
+    for draft in result["requirements"]:
+        key, value = draft["stated"]["key"], draft["stated"]["value"]
+        requirement = hub_requirement(draft["requirement"])
+        kind = slot(requirement)
+        other = sorted(r for k, r in held if k == kind and r != json.dumps(requirement, sort_keys=True))
+        if other:
+            ask(f"Revision {revision}'s file states {key.replace('_', ' ')} {value!r}, but the part already "
+                f"requires {', '.join(other)}; which holds?",
+                "a part has one; the hub keeps both until a person settles it")
+            continue
+        quoted = quote(data, key, value)
+        if quoted is None:
+            ask(f"The file states {key.replace('_', ' ')} {value!r}; confirm it.", unquoted)
+            continue
+        keep(requirement, quoted)
+    for entry in result["existing_pmi"]:
+        described = describe_pmi(entry)
+        name = callout_name(entry)
+        quoted = quote_callout(data, name) if name else None
+        if quoted is None:
+            ask(f"The file states {described}; confirm it.", unquoted)
+            continue
+        keep({"kind": "note", "text": described}, quoted)
+    for question in result["questions"]:
+        if not question["id"].startswith(RAISED_QUESTIONS):
+            continue
+        said = f"Specify PMI {SPECIFY_PMI_VERSION} found no answer to {question['id']} in the file"
+        if question["suggestion"]:
+            said += f"; it suggests {question['suggestion']!r}, a tool suggestion and not a requirement"
+        about = describe_feature(question["id"].split(":", 1)[-1], result, question.get("faces"))
+        about = f" for {about}" if about else ""
+        ask(f"The file does not state {question['id']}{about}.", said)
+    for hole_id in check["only_specify_pmi"] + check["only_reader"]:
+        ask(f"Specify PMI and the hub's STEP reader disagree on hole {hole_id}.",
+            "the reader cross-check paired no hole with it")
+    return {"evidence": "advisory", "engine": result["engine"], "part": part, "revision": revision,
+            "reader_check": check, **done}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m lightspeed_agent.specify_pmi")
     sub = parser.add_subparsers(dest="action", required=True)
@@ -270,10 +486,26 @@ def main(argv: list[str] | None = None) -> int:
     read.add_argument("--tenant", default=os.environ.get("LSH_TENANT"))
     read.add_argument("--actor", default=os.environ.get("LSH_ACTOR"))
     read.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S)
+    keep = sub.add_parser("record", help="record a revision's file PMI as requirements and its gaps as questions")
+    keep.add_argument("revision")
+    keep.add_argument("step", type=Path)
+    keep.add_argument("--binary", type=Path, default=os.environ.get("LSH_SPECIFY_PMI"), required=False)
+    keep.add_argument("--root", type=Path, required=True)
+    keep.add_argument("--tenant", default=os.environ.get("LSH_TENANT"), required=False)
+    keep.add_argument("--actor", default=os.environ.get("LSH_ACTOR"), required=False)
+    keep.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S)
     args = parser.parse_args(argv)
     if args.binary is None:
         parser.error("set --binary or LSH_SPECIFY_PMI to the pinned specify-pmi")
     try:
+        if args.action == "record":
+            from .hub import Hub
+
+            if not args.tenant or not args.actor:
+                parser.error("record needs --tenant and --actor")
+            hub = Hub(args.root, args.tenant, args.actor)
+            print(json.dumps(record(hub, args.binary, args.revision, args.step, timeout_s=args.timeout), indent=2))
+            return 0
         result = analyse(args.binary, args.step, timeout_s=args.timeout)
         if args.root is not None:
             from .hub import Hub

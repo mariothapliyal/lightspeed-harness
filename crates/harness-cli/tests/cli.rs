@@ -121,3 +121,55 @@ fn a_check_that_does_not_pass_exits_3() {
     assert_eq!(value["metadata"]["passed"], Value::Bool(false), "{value:#}");
     assert_eq!(code, 3);
 }
+
+#[test]
+fn a_file_requirement_must_quote_the_file_exactly() {
+    let lsh = Lsh::new();
+    lsh.ok(&["create-part", "plate", "Plate"]);
+    let file = lsh.root.path().join("plate.step");
+    std::fs::write(
+        &file,
+        "#1=DESCRIPTIVE_REPRESENTATION_ITEM('6061-T6','6061-T6');\n",
+    )
+    .unwrap();
+    let added = lsh.ok(&[
+        "add-artifact",
+        file.to_str().unwrap(),
+        "--media-type",
+        "model/step",
+    ]);
+    let artifact = added["artifacts"][0].as_str().unwrap();
+    let requirement = r#"--requirement={"kind":"material","spec":"6061-T6"}"#;
+    let quoted = "--excerpt=#1=DESCRIPTIVE_REPRESENTATION_ITEM('6061-T6','6061-T6');";
+    let (code, _) = lsh.run(&[
+        "add-file-requirement",
+        "--start=1",
+        "--end=57",
+        quoted,
+        requirement,
+        "plate",
+        artifact,
+    ]);
+    assert_eq!(code, 1, "a range one byte off is refused");
+    let recorded = lsh.ok(&[
+        "add-file-requirement",
+        "--start=0",
+        "--end=56",
+        quoted,
+        requirement,
+        "plate",
+        artifact,
+    ]);
+    assert!(
+        recorded["metadata"]["requirement"].is_string(),
+        "{recorded:#}"
+    );
+    let asked = lsh.ok(&[
+        "raise-question",
+        "plate",
+        "What finish?",
+        "--said",
+        "the file states none",
+    ]);
+    assert!(asked["metadata"]["question"].is_string(), "{asked:#}");
+}
