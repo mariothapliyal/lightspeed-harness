@@ -89,7 +89,7 @@ impl Hub {
                 Ok(Plan::new(result).event(event(AssemblyEvent::InterfaceDefined { content })))
             }
             AssemblyCommand::Show { revision } => {
-                state.products.revision(&revision)?;
+                let product = state.products.revision(&revision)?.product.clone();
                 let record = state.products.assembly.latest(&revision).ok_or_else(|| {
                     Error::invalid(
                         "assembly check",
@@ -98,13 +98,20 @@ impl Hub {
                         ),
                     )
                 })?;
-                Ok(Plan::new(
-                    ToolResult::success(format!(
-                        "The latest assembly check of product revision {revision} ran {} check(s).",
-                        record.content.checks.len()
-                    ))
-                    .meta("record", serde_json::to_value(record)?),
+                // As the prototype gate judges it.
+                let current = state.products.assembly.is_current(&revision, &product);
+                let mut result = ToolResult::success(format!(
+                    "The latest assembly check of product revision {revision} ran {} check(s).",
+                    record.content.checks.len()
                 ))
+                .meta("record", serde_json::to_value(record)?)
+                .meta("current", current);
+                if !current {
+                    result.findings.push(format!(
+                        "This check is out of date: the interfaces of product {product} changed after it was run. Run assembly.check again."
+                    ));
+                }
+                Ok(Plan::new(result))
             }
             AssemblyCommand::Check { revision } => {
                 let (content, facts) = self.check_assembly(context, state, shop, &revision)?;

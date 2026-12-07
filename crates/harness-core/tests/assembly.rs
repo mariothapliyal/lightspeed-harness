@@ -888,11 +888,28 @@ fn a_check_is_out_of_date_once_the_interfaces_change() {
     let (sound, _) = check(&hub, &f.base, &f.cover, json!([0, 0, 11]), "m5x16");
     let product = ProductId::parse("box").unwrap();
     let current = |hub: &Hub| {
-        hub.state(&mario().tenant)
+        let current = hub
+            .state(&mario().tenant)
             .unwrap()
             .products
             .assembly
-            .is_current(&sound, &product)
+            .is_current(&sound, &product);
+        // assembly.show says the same, with a finding when it is not current.
+        let shown = ok(assembly(
+            hub,
+            AssemblyCommand::Show {
+                revision: sound.clone(),
+            },
+        ));
+        assert_eq!(shown.metadata["current"], current, "{shown:#?}");
+        assert_eq!(
+            shown
+                .findings
+                .iter()
+                .any(|finding| finding.contains("out of date")),
+            !current
+        );
+        current
     };
     assert!(current(&hub));
     let state = hub.state(&mario().tenant).unwrap();
