@@ -395,6 +395,20 @@ fn a_bad_worker_declaration_blocks_only_the_commands_that_use_a_worker() {
             "{args:?}: {value:#}"
         );
     }
+    // Each command loads only its own worker: a bad assembly declaration
+    // leaves a design submission with a good design worker alone.
+    let design = lsh.worker(
+        "none",
+        &format!("cp '{}' \"$1/out/plate.step\"\n", fixture().display()),
+    );
+    let missing = lsh.path("missing.json");
+    let (code, value) = lsh.run_with(
+        "--design-worker",
+        Some(&design),
+        &[("LSH_ASSEMBLY_WORKER", &missing)],
+        &["design", "submit", &spec, "--source", &source],
+    );
+    assert_eq!(code, 0, "{value:#}");
 }
 
 /// A source folder is read without following links or opening anything but
