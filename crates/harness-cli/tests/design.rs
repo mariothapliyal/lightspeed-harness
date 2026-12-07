@@ -735,6 +735,42 @@ fn a_worker_that_writes_a_file_past_the_size_limit_is_stopped() {
     }
 }
 
+/// A worker that makes folders in its work area unreadable, or its work
+/// folder itself where it has no sandbox, is still cleaned up after: no work
+/// area is left in the temporary folder.
+#[test]
+fn a_worker_that_makes_its_folders_unreadable_leaves_no_work_area_behind() {
+    let lsh = Lsh::new();
+    lsh.write("src/main.py", "x\n");
+    let spec = lsh.spec();
+    let temporary = lsh.path("temporary");
+    std::fs::create_dir_all(&temporary).unwrap();
+    let sandboxes: &[&str] = if cfg!(target_os = "macos") {
+        &["none", "macos"]
+    } else {
+        &["none"]
+    };
+    for sandbox in sandboxes {
+        let worker = lsh.worker(
+            sandbox,
+            "mkdir \"$1/x\" \"$1/x/y\"\nchmod 000 \"$1/x/y\" \"$1/x\" \"$1/out\"\n\
+             chmod 000 \"$1\" 2>/dev/null\nexit 0\n",
+        );
+        let (code, refused) = lsh.run_with(
+            "--design-worker",
+            Some(&worker),
+            &[("TMPDIR", &temporary)],
+            &["design", "submit", &spec, "--source", &lsh.path("src")],
+        );
+        assert_eq!(code, 1, "{sandbox}: {refused:#}");
+        let left: Vec<_> = std::fs::read_dir(&temporary)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert!(left.is_empty(), "{sandbox}: left behind {left:?}");
+    }
+}
+
 /// A sandboxed worker cannot remove or replace its own `work` folder, so it
 /// cannot make `lsh` move a folder from elsewhere into its area.
 #[cfg(target_os = "macos")]

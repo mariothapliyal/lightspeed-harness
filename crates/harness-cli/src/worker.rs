@@ -632,6 +632,9 @@ impl ProcessWorker {
                 entries.saturating_add(self.area_growth.1),
             );
             let (mut command, mut stderr) = self.command_in(&work)?;
+            let deadline = Instant::now().checked_add(self.timeout).ok_or_else(|| {
+                self.bad("its timeout is too long; give timeout_seconds a number of seconds the clock can count, such as 600")
+            })?;
             let mut child = command
                 .spawn()
                 .map_err(|error| self.bad(format!("its command could not be started: {error}")))?;
@@ -640,14 +643,21 @@ impl ProcessWorker {
             if let Some(mut gate) = child.stdin.take() {
                 let _ = gate.write_all(b"go\n");
             }
-            let deadline = Instant::now() + self.timeout;
             // A quick worker is seen soon: the wait starts at 1 ms and
             // doubles up to 20 ms.
             let mut pause = Duration::from_millis(1);
             let mut measured = Instant::now();
             let status = loop {
-                if let Some(status) = child.try_wait()? {
-                    break status;
+                match child.try_wait() {
+                    Ok(Some(status)) => break status,
+                    Ok(None) => {}
+                    Err(error) => {
+                        stop_group(&mut child);
+                        let _ = child.wait();
+                        return Err(self.bad(format!(
+                            "it could not be waited on and was stopped: {error}"
+                        )));
+                    }
                 }
                 if Instant::now() >= deadline {
                     stop_group(&mut child);
@@ -715,7 +725,7 @@ impl ProcessWorker {
             }
             collect(&out)
         })();
-        let _ = fs::remove_dir_all(&area);
+        remove_area(&area);
         sentinel.finish();
         result
     }
@@ -822,6 +832,38 @@ fn file_too_large(status: &std::process::ExitStatus) -> bool {
     }
 }
 
+/// Removes the work area. If a folder in it cannot be opened or emptied (the
+/// worker took away its permissions), every folder in it is made the owner's
+/// to open again, never following a link, and the removal is tried again.
+fn remove_area(area: &Path) {
+    if fs::remove_dir_all(area).is_ok() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut folders = vec![area.to_path_buf()];
+        while let Some(folder) = folders.pop() {
+            let Ok(meta) = fs::symlink_metadata(&folder) else {
+                continue;
+            };
+            if !meta.file_type().is_dir() {
+                continue;
+            }
+            // Only a folder the owner cannot open is changed.
+            if meta.permissions().mode() & 0o700 != 0o700
+                && fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).is_err()
+            {
+                continue;
+            }
+            if let Ok(listing) = fs::read_dir(&folder) {
+                folders.extend(listing.flatten().map(|entry| entry.path()));
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(area);
+}
+
 /// A folder's device and inode, looked at without following a link. A link,
 /// or anything that is not a folder, gives an error.
 fn folder_identity(path: &Path) -> std::io::Result<(u64, u64)> {
@@ -889,6 +931,7 @@ if [ \"$done\" != done ]; then
     ''|*[!0-9]*) ;;
     *) /bin/kill -KILL -- \"-$group\" 2>/dev/null ;;
   esac
+  chmod -R u+rwx -- \"$1\" 2>/dev/null
   rm -rf -- \"$1\"
 fi
 ";
@@ -1119,6 +1162,25 @@ mod tests {
         drop(child.stdin.take());
         assert!(!child.wait().unwrap().success());
         assert!(!marker.exists(), "the program ran without the go-ahead");
+    }
+
+    /// A timeout too long to add to the clock is refused, not a panic.
+    #[test]
+    fn a_timeout_too_long_for_the_clock_is_refused() {
+        let folder = tempfile::tempdir().unwrap();
+        let script = folder.path().join("worker.sh");
+        fs::write(&script, "exit 0\n").unwrap();
+        let declaration = folder.path().join("worker.json");
+        let text = serde_json::json!({
+            "name": "w", "version": "1", "command": ["/bin/sh", script],
+            "sandbox": "none", "timeout_seconds": u64::MAX
+        });
+        fs::write(&declaration, text.to_string()).unwrap();
+        let worker = ProcessWorker::load("design worker", &declaration).unwrap();
+        let refused = worker
+            .run("design source", |_| Ok(()), |_| Ok(()))
+            .unwrap_err();
+        assert!(refused.to_string().contains("timeout"), "{refused}");
     }
 
     /// The file-size limit in `START` is `FILE_BLOCKS` (whose size against
