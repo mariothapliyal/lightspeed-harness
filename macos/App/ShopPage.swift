@@ -86,7 +86,7 @@ private struct MachineCard: View {
             }
             VStack(alignment: .leading, spacing: 8) {
                 MonoLabel("Tools")
-                FlowChips(items: profile.tools.map { "⌀\(Format.mm($0.diameter_mm)) × \(Format.mm($0.reach_mm)) reach" })
+                FlowChips(items: profile.tools.map { "⌀\(Format.mm($0.diameter_mm)) × \(Format.mm($0.reach_mm)) reach" }, minimum: 140)
             }
         }
         .card()
@@ -131,17 +131,21 @@ private struct EnvelopeGlyph: View {
 
 struct FlowChips: View {
     let items: [String]
+    /// The narrowest a chip may be; a longer text needs a wider minimum.
+    var minimum: CGFloat = 90
 
     var body: some View {
         if items.isEmpty {
             Text("None").font(Typeface.caption).foregroundStyle(Palette.tertiary)
         } else {
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 90), spacing: 6, alignment: .leading)], alignment: .leading, spacing: 6) {
-                ForEach(items, id: \.self) { item in
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: minimum), spacing: 6, alignment: .leading)], alignment: .leading, spacing: 6) {
+                // By position: the hub keeps tools as a list, so two can read the same.
+                ForEach(Array(items.enumerated()), id: \.offset) { _, item in
                     Text(item)
                         .font(Typeface.mono(10.5))
                         .foregroundStyle(Palette.text)
                         .lineLimit(1)
+                        .help(item)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 3)
                         .background(Capsule().fill(Palette.raised))
