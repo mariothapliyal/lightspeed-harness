@@ -115,13 +115,13 @@ class Hub:
         linked._link = f"{run}/{step}/{attempt}"
         return linked
 
-    def _ask(self, args: Sequence[str]) -> Any:
+    def _ask(self, args: Sequence[str], *, linked: bool = True) -> Any:
         argv = [
             self.lsh,
             f"--root={self.root}",
             f"--tenant={self.tenant}",
             f"--actor={self.actor}",
-            *([f"--link={self._link}"] if self._link is not None else []),
+            *([f"--link={self._link}"] if linked and self._link is not None else []),
             *args,
         ]
         try:
@@ -170,7 +170,7 @@ class Hub:
         raise HubError("no usable temporary folder; set TMPDIR to one outside the data directory")
 
     def _query(self, args: Sequence[str]) -> Any:
-        answer = self._ask(args)
+        answer = self._ask(args, linked=False)
         # A refused read comes back in the result shape; a served one does not.
         if isinstance(answer, dict) and answer.get("ok") is False and set(answer) == RESULT_KEYS:
             raise Refused(ToolResult.from_json(answer))
