@@ -881,7 +881,16 @@ impl VerificationState {
                     ));
                 }
                 for assumption in &content.assumptions {
-                    self.assumption(assumption)?;
+                    let named = &self.assumption(assumption)?.content.product;
+                    if named != &requirement.content.product {
+                        return Err(Error::invalid(
+                            "result",
+                            format!(
+                                "assumption {assumption} is about product {named}, not {}; name only assumptions about the requirement's product",
+                                requirement.content.product
+                            ),
+                        ));
+                    }
                 }
                 Ok(())
             }

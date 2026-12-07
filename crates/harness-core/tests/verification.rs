@@ -423,6 +423,29 @@ fn a_bad_requirement_result_or_assumption_is_refused_and_writes_nothing() {
         }]),
     );
     ok(test_result(&hub, &load, &first, "unit-1", true));
+    // An assumption about another product.
+    ok(product(
+        &hub,
+        "mario",
+        ProductCommand::Create {
+            product: ProductId::parse("shelf").unwrap(),
+            name: "Shelf".into(),
+        },
+    ));
+    let elsewhere = digest(
+        &ok(verify(
+            &hub,
+            "agent-1",
+            VerificationCommand::RecordAssumption {
+                content: serde_json::from_value(
+                    json!({ "product": "shelf", "question": "How deep?", "assumed": "300 mm." }),
+                )
+                .unwrap(),
+                revisions: vec![],
+            },
+        )),
+        "assumption",
+    );
     let data = hub
         .state(&actor("mario").tenant)
         .unwrap()
@@ -455,8 +478,11 @@ fn a_bad_requirement_result_or_assumption_is_refused_and_writes_nothing() {
     };
     let result = |requirement: &Digest, revision: &Digest, build: Value, artifact: Value| json!({ "requirement": requirement, "product_revision": revision, "passed": true, "finding": "ok", "build": build, "artifact": artifact });
     let unknown = Digest::of(b"never stored");
+    let mut naming_another = result(&load, &first, json!("unit-1"), json!(data));
+    naming_another["assumptions"] = json!([elsewhere]);
     let cases = [
         (add(cost_requirement()), "already exists"),
+        (record(naming_another), "is about product shelf"),
         (
             add(json!({ "product": "missing", "statement": "x", "source": "y" })),
             "not found",
