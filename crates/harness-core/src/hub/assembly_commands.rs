@@ -688,7 +688,18 @@ impl Hub {
                 format!("The screw on line {} needs a thread attribute such as M5 and a length attribute in mm.{unit}", fastener.screw),
             );
         };
-        let count = line.quantity.count().unwrap_or(0);
+        // As the mass check treats it: a line not counted in whole items
+        // says nothing about how many screws there are.
+        let Some(count) = line.quantity.count() else {
+            return result(
+                name,
+                Outcome::Uncertain,
+                format!(
+                    "Line {} is not counted in whole items (unit each), so the number of screws is not known.",
+                    fastener.screw
+                ),
+            );
+        };
         let (total, sharing) = match needed {
             Some((total, names)) => (*total, names.as_slice()),
             None => (pairs.len() as u64, &[][..]),

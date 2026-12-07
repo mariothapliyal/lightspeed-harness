@@ -1679,3 +1679,31 @@ fn a_re_import_keeps_the_part_revision_the_product_holds() {
         Some("Bought from the plate supplier.")
     );
 }
+
+#[test]
+fn a_screw_line_not_counted_in_whole_items_leaves_the_joint_uncertain() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path(), Some(StandIn { broken: false }));
+    let f = fixture(&hub);
+    let revision = digest(
+        &ok(product(
+            &hub,
+            ProductCommand::Revise {
+                change: None,
+                product: ProductId::parse("box").unwrap(),
+                parent: latest_box(&hub),
+                lines: serde_json::from_value(json!([
+                    { "designator": "A1", "item": { "part_revision": f.base }, "quantity": { "value": 1, "unit": "each" }, "route": "make", "placements": [{ "at": [0, 0, 0] }] },
+                    { "designator": "A2", "item": { "part_revision": f.cover }, "quantity": { "value": 1, "unit": "each" }, "route": "make", "placements": [{ "at": [0, 0, 11] }] },
+                    { "designator": "F1", "item": { "catalogue": "m5x16" }, "quantity": { "value": 10, "unit": "g" }, "route": "buy" }
+                ]))
+                .unwrap(),
+            },
+        )),
+        "product_revision",
+    );
+    let checked = ok(assembly(&hub, AssemblyCommand::Check { revision }));
+    let (state_of, finding) = outcome(&checked, "fastener:cover-to-base");
+    assert_eq!(state_of, "uncertain", "{finding}");
+    assert!(finding.contains("whole"), "{finding}");
+}
