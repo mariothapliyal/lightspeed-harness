@@ -654,8 +654,14 @@ struct HarnessSmokeTest {
               let total = price.total else {
             preconditionFailure("A quote should carry its price breakdown")
         }
-        precondition(total.exGST + total.gst == total.inclGST && price.quantity == 4,
+        precondition(total.exGST + total.gst == total.inclGST && price.quantity == 4 && total.gst > 0,
                      "Totals show ex GST, GST and incl GST")
+        let cents = { (fields: [String: JSON]) in Amount(.object(fields)) }
+        precondition(cents(["ex_gst_cents": .number(1000), "gst_cents": .number(150), "incl_gst_cents": .number(1150)])?.gst == 150
+                     && cents(["ex_gst_cents": .number(1000), "incl_gst_cents": .number(1150)]) == nil
+                     && cents(["ex_gst_cents": .number(1000), "gst_cents": .number(150)]) == nil
+                     && cents(["ex_gst_cents": .number(1000), "gst_cents": .number(150), "incl_gst_cents": .string("x")]) == nil,
+                     "An amount missing a figure is not shown as one with GST of zero")
         let fetched = try workspace.getQuote(id)
         precondition(fetched.metadata["status"]?.string == "valid",
                      "A fresh quote should be valid")

@@ -125,10 +125,12 @@ struct Amount: Sendable, Equatable {
     }
 
     init?(_ json: JSON?) {
-        guard let json, let ex = json["ex_gst_cents"]?.int else { return nil }
+        // An amount is shown only when all three figures read: a missing GST is not shown as zero.
+        guard let json, let ex = json["ex_gst_cents"]?.int, let gst = json["gst_cents"]?.int,
+              let incl = json["incl_gst_cents"]?.int else { return nil }
         exGST = ex
-        gst = json["gst_cents"]?.int ?? 0
-        inclGST = json["incl_gst_cents"]?.int ?? ex
+        self.gst = gst
+        inclGST = incl
     }
 
     static func dollars(_ cents: Int) -> String {
