@@ -151,6 +151,9 @@ struct HarnessSmokeTest {
         precondition(Format.wholeCount("10") == 10 && Format.wholeCount("+5") == nil && Format.wholeCount("99999999999") == nil
                      && Format.wholeCount("1,000") == nil && Format.wholeCount("") == nil && Format.wholeCount("4294967295") == 4_294_967_295
                      && Format.wholeCount("4294967296") == nil, "A count is digits only and fits the hub's u32")
+        precondition(Format.quoteQuantity(typed: "50", revision: 4) == 50 && Format.quoteQuantity(typed: nil, revision: 4) == 4
+                     && Format.quoteQuantity(typed: "x", revision: 4) == 4 && Format.quoteQuantity(typed: "0", revision: nil) == nil,
+                     "A quantity typed in the Quote step is the one quoted")
         precondition(OfferDraft.leadDays("14") == 14 && OfferDraft.leadDays("14 days") == nil
                      && OfferDraft.leadDays("2 weeks") == nil && OfferDraft.leadDays("4294967296") == nil,
                      "A lead time is a whole number of days the hub can hold")

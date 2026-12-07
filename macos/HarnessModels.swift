@@ -1489,6 +1489,12 @@ struct HubCache: Sendable {
 // MARK: - Formatting
 
 enum Format {
+    /// The quantity a quote is asked for: the one typed in the Quote step when it reads, else the revision's own.
+    static func quoteQuantity(typed: String?, revision: Int?) -> Int? {
+        if let typed, let count = wholeCount(typed), count > 0 { return count }
+        return revision
+    }
+
     /// A whole number typed as digits only (no sign, no group marks) that the hub can hold as a u32.
     static func wholeCount(_ text: String) -> Int? {
         let typed = text.trimmingCharacters(in: .whitespaces)

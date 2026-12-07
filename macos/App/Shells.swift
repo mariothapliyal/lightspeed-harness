@@ -172,7 +172,10 @@ struct RibbonBar: View {
                 }
                 group("Commercial") {
                     tool("Quote", "doc.text", enabled: ready { "quote:\($0.id)" }) {
-                        if let revision { Task { await store.requestQuote(revision.id, quantity: revision.quantity) } }
+                        if let revision {
+                            let quantity = Format.quoteQuantity(typed: store.keptQuantities[revision.id], revision: revision.quantity)
+                            Task { await store.requestQuote(revision.id, quantity: quantity) }
+                        }
                     }
                     tool("Quotes", "tray.full") { store.route = .quotes }
                 }
