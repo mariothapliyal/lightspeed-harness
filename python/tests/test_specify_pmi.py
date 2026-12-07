@@ -161,6 +161,44 @@ class Quote(unittest.TestCase):
         twice = self.STEP + b"#4=DESCRIPTIVE_REPRESENTATION_ITEM('x','ISO 2768-m');\n"
         self.assertIsNone(specify_pmi.quote(twice, "general_tolerance", "ISO 2768-m"))
 
+    def test_a_statement_in_a_comment_is_never_quoted(self):
+        data = (b"#1=DESCRIPTIVE_REPRESENTATION_ITEM('material', 'Aluminium 6061-T6');\n"
+                b"/* #99001=DESCRIPTIVE_REPRESENTATION_ITEM('decoy','Aluminium 6061-T6'); */\n")
+        start, end, excerpt = specify_pmi.quote(data, "material", "Aluminium 6061-T6")
+        self.assertEqual((start, excerpt), (0, "#1=DESCRIPTIVE_REPRESENTATION_ITEM('material', 'Aluminium 6061-T6');"))
+
+    def test_a_semicolon_in_a_string_does_not_end_the_statement(self):
+        data = b"#0=PLANE('a;b',#6);\n#1=DESCRIPTIVE_REPRESENTATION_ITEM('material','Aluminium; 6061-T6');\n"
+        _, _, excerpt = specify_pmi.quote(data, "material", "Aluminium; 6061-T6")
+        self.assertEqual(excerpt, "#1=DESCRIPTIVE_REPRESENTATION_ITEM('material','Aluminium; 6061-T6');")
+
+    def test_a_datum_is_quoted_by_its_callout(self):
+        entry = {"kind": "datum", "type": "A", "faces": [2], "text": "datum A"}
+        self.assertEqual(specify_pmi.callout_name(entry), "Datum A")
+        data = b"#488=DRAUGHTING_CALLOUT('Datum A',(#487));\n"
+        self.assertEqual(specify_pmi.quote_callout(data, "Datum A"), (0, 42, data[:42].decode()))
+        self.assertIsNone(specify_pmi.callout_name({"kind": "geometric_tolerance", "text": "flatness"}))
+
+    def test_a_requirement_tied_to_a_feature_when_confirmed_is_not_part_wide(self):
+        content = {"part": "p", "feature": None, "requirement": {"kind": "surface_finish"}}
+        self.assertTrue(specify_pmi.part_wide({"content": content, "feature": None}))
+        self.assertFalse(specify_pmi.part_wide({"content": content, "feature": "hole-1"}))
+        self.assertFalse(specify_pmi.part_wide({"content": {**content, "feature": "hole-1"}, "feature": None}))
+
+    def test_a_merged_pattern_question_names_the_holes_its_faces_cover(self):
+        holes = [{"id": f"holes:{n}", "family": "holes",
+                  "record": {"diameter": 5.0, "depth": 12.0, "bottom": "through",
+                             "location": [x, 0.0, 12.0], "axis": [0.0, 0.0, -1.0]}}
+                 for n, x in ((7, -25.0), (14, 25.0), (21, 50.0), (28, 75.0))]
+        patterns = [{"id": "hole_patterns.set:7.14", "family": "hole_patterns", "members": ["holes:7", "holes:14"]},
+                    {"id": "hole_patterns.set:21.28", "family": "hole_patterns", "members": ["holes:21", "holes:28"]}]
+        result = report(analysis("s", features=[*holes, *patterns]), "s")
+        # Hole 14 is a datum, asked about on its own; the equal pattern 21/28 shares the answer.
+        said = specify_pmi.describe_feature("hole_patterns.set:7.14", result, [7, 21, 28])
+        self.assertEqual(said, "the pattern of the Ø5 hole 12 deep through at (-25, 0, 12), "
+                               "the Ø5 hole 12 deep through at (50, 0, 12), "
+                               "the Ø5 hole 12 deep through at (75, 0, 12)")
+
     def test_a_callout_is_quoted_by_its_name_as_step_writes_it(self):
         data = b"#7=PLANE('a',#6);\n#8=DRAUGHTING_CALLOUT('\\X2\\2300\\X0\\20 H7',(#5));\n"
         self.assertEqual(specify_pmi.quote_callout(data, "\u230020 H7"),

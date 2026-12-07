@@ -125,7 +125,8 @@ def report(raw: Any, source: str, sha256: str = SPECIFY_PMI_SHA256) -> dict:
         "existing_pmi": raw.get("existing") or [],
         "requirements": file_requirements(stated),
         "questions": [
-            {"id": row["id"], "suggestion": row.get("suggestion"), "suggestion_is": "tool_suggestion"}
+            {"id": row["id"], "suggestion": row.get("suggestion"), "suggestion_is": "tool_suggestion",
+             **({"faces": row["faces"]} if row.get("faces") else {})}
             for row in rows if isinstance(row, dict) and row.get("state") == "gap" and row.get("open")
         ],
     }
@@ -265,7 +266,35 @@ def reader_features(hub: Any, part: str, step: Path) -> list[dict]:
 
 
 RAISED_QUESTIONS = ("part.", "hole.function:", "diameter.fit:")
-STATEMENT = re.compile(rb"#\d+\s*=[^;]*;")
+# A STEP string (quotes doubled inside), a comment, the start of a statement, or its end.
+STEP_TOKEN = re.compile(rb"'(?:[^']|'')*'|/\*.*?(?:\*/|\Z)|#\d+\s*=|;", re.S)
+
+
+def statements(data: bytes) -> list[tuple[int, int]]:
+    """Where each `#n=...;` statement is: never inside a comment, and not ended by a `;` in a string."""
+    out, start = [], None
+    for token in STEP_TOKEN.finditer(data):
+        first = token.group()[:1]
+        if first == b"#" and start is None:
+            start = token.start()
+        elif first == b";" and start is not None:
+            out.append((start, token.end()))
+            start = None
+    return out
+
+
+def one_statement(data: bytes, pattern: re.Pattern, wanted: Any = None) -> tuple[int, int, str] | None:
+    """The one statement `pattern` matches (whose first group is `wanted`, when given), or None."""
+    hits = [(start, end) for start, end in statements(data)
+            if (found := pattern.search(data, start, end))
+            and (wanted is None or float(found.group(1)) == wanted)]
+    if len(hits) != 1:
+        return None
+    start, end = hits[0]
+    try:
+        return start, end, data[start:end].decode("utf-8")
+    except UnicodeDecodeError:
+        return None
 
 
 def step_text(value: str) -> bytes:
@@ -277,17 +306,9 @@ def quote(data: bytes, key: str, value: str) -> tuple[int, int, str] | None:
     if key == "surface_finish" and value.startswith("Ra "):
         wanted = finite(float(value[3:]), "roughness")
         pattern = re.compile(rb"LENGTH_MEASURE\(([-+0-9.Ee]+)\).*REPRESENTATION_ITEM\('characteristic value'\)", re.S)
-        hits = [m for m in STATEMENT.finditer(data)
-                if (found := pattern.search(m.group())) and float(found.group(1)) == wanted]
-    else:
-        pattern = re.compile(rb"DESCRIPTIVE_REPRESENTATION_ITEM\('(?:[^']|'')*','" + re.escape(step_text(value)) + rb"'\)")
-        hits = [m for m in STATEMENT.finditer(data) if pattern.search(m.group())]
-    if len(hits) != 1:
-        return None
-    try:
-        return hits[0].start(), hits[0].end(), hits[0].group().decode("utf-8")
-    except UnicodeDecodeError:
-        return None
+        return one_statement(data, pattern, wanted)
+    pattern = re.compile(rb"DESCRIPTIVE_REPRESENTATION_ITEM\('(?:[^']|'')*'\s*,\s*'" + re.escape(step_text(value)) + rb"'\)")
+    return one_statement(data, pattern)
 
 
 def step_string(text: str) -> bytes:
@@ -308,11 +329,14 @@ def step_string(text: str) -> bytes:
 
 def quote_callout(data: bytes, text: str) -> tuple[int, int, str] | None:
     """The one DRAUGHTING_CALLOUT whose name is `text`, as (start, end, excerpt), or None."""
-    pattern = re.compile(rb"DRAUGHTING_CALLOUT\('" + re.escape(step_string(text)) + rb"'")
-    hits = [m for m in STATEMENT.finditer(data) if pattern.search(m.group())]
-    if len(hits) != 1:
-        return None
-    return hits[0].start(), hits[0].end(), hits[0].group().decode("ascii", "replace")
+    return one_statement(data, re.compile(rb"DRAUGHTING_CALLOUT\('" + re.escape(step_string(text)) + rb"'"))
+
+
+def callout_name(entry: dict) -> str | None:
+    """The name of the callout that states an existing PMI entry: a datum's is `Datum A`."""
+    if entry.get("kind") == "datum":
+        return f"Datum {entry['type']}" if entry.get("type") else None
+    return entry.get("text") if "value" in entry else None
 
 
 def describe_pmi(entry: dict) -> str:
@@ -327,13 +351,31 @@ def describe_hole(hole_: dict) -> str:
     return f"the Ø{hole_['diameter_mm']:g} hole {hole_['depth_mm']:g} deep{through} at ({x:g}, {y:g}, {z:g})"
 
 
-def describe_feature(feature: str, result: dict) -> str | None:
-    """A hole or hole pattern by size and place, so a question about it changes when it does."""
+def hole_faces(hole_id: str) -> set[int]:
+    """The faces a Specify PMI feature id names: `holes:5.9` is faces 5 and 9."""
+    return {int(i) for i in hole_id.split(":", 1)[-1].split(".") if i.isdigit()}
+
+
+def describe_feature(feature: str, result: dict, faces: list | None = None) -> str | None:
+    """A hole or hole pattern by size and place, so a question about it changes when it does. A
+    pattern question's `faces` say which holes share its answer: those of equal patterns merged
+    into it, less any member asked about on its own as a datum."""
     holes = {h["id"]: h for h in result["holes"]}
     if feature in holes:
         return describe_hole(holes[feature])
-    members = [holes[m] for m in result.get("hole_patterns", {}).get(feature, []) if m in holes]
+    if feature not in result.get("hole_patterns", {}):
+        return None
+    if faces:
+        asked = set(faces)
+        members = [h for h in result["holes"] if hole_faces(h["id"]) and hole_faces(h["id"]) <= asked]
+    else:
+        members = [holes[m] for m in result["hole_patterns"][feature] if m in holes]
     return f"the pattern of {', '.join(describe_hole(m) for m in members)}" if members else None
+
+
+def part_wide(record: dict) -> bool:
+    """A requirement for the whole part: no feature stated with it, and none named when confirmed."""
+    return record.get("feature") is None and record["content"].get("feature") is None
 
 
 def slot(requirement: dict) -> str | None:
@@ -370,7 +412,7 @@ def record(hub: Any, binary: Path, revision: str, step: Path, *, sha256: str = S
              for r in state.get("requirements", {}).values()]
     held = {(slot(r["content"]["requirement"]), json.dumps(r["content"]["requirement"], sort_keys=True))
             for r in state.get("requirements", {}).values()
-            if r["content"]["part"] == part and r["content"].get("feature") is None
+            if r["content"]["part"] == part and part_wide(r)
             and slot(r["content"]["requirement"])}
     asked = {(q["content"]["part"], q["content"]["text"]) for q in state.get("questions", {}).values()}
     done: dict[str, list] = {"requirements": [], "questions": [], "already_recorded": []}
@@ -411,7 +453,8 @@ def record(hub: Any, binary: Path, revision: str, step: Path, *, sha256: str = S
         keep(requirement, quoted)
     for entry in result["existing_pmi"]:
         described = describe_pmi(entry)
-        quoted = quote_callout(data, entry["text"]) if entry.get("text") and "value" in entry else None
+        name = callout_name(entry)
+        quoted = quote_callout(data, name) if name else None
         if quoted is None:
             ask(f"The file states {described}; confirm it.", unquoted)
             continue
@@ -422,7 +465,7 @@ def record(hub: Any, binary: Path, revision: str, step: Path, *, sha256: str = S
         said = f"Specify PMI {SPECIFY_PMI_VERSION} found no answer to {question['id']} in the file"
         if question["suggestion"]:
             said += f"; it suggests {question['suggestion']!r}, a tool suggestion and not a requirement"
-        about = describe_feature(question["id"].split(":", 1)[-1], result)
+        about = describe_feature(question["id"].split(":", 1)[-1], result, question.get("faces"))
         about = f" for {about}" if about else ""
         ask(f"The file does not state {question['id']}{about}.", said)
     for hole_id in check["only_specify_pmi"] + check["only_reader"]:
