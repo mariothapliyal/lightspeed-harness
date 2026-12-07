@@ -496,6 +496,9 @@ private struct PartRail: View {
                     ForEach(Array(findings.prefix(8).enumerated()), id: \.offset) { _, item in
                         AlertRow(text: item.0, tone: item.1 == .neutral ? .accent : item.1, detail: item.2)
                     }
+                    if findings.count > 8 {
+                        Text("and \(findings.count - 8) more").font(Typeface.caption).foregroundStyle(Palette.tertiary)
+                    }
                 }
             }
         }

@@ -189,7 +189,7 @@ struct ActivityPage: View {
                 .frame(maxWidth: 340)
                 Segmented(options: [("all", "ALL")] + LedgerEvent.Category.allCases.map { ($0.rawValue, $0.rawValue.uppercased()) }, selection: $category)
                 Spacer()
-                MonoLabel("\(events.count) of \(store.events.count)")
+                MonoLabel(events.count > 400 ? "Newest 400 of \(events.count) shown · search for older" : "\(events.count) of \(store.events.count)")
             }
             HStack(alignment: .top, spacing: Metric.gutter) {
                 timeline(events).frame(maxWidth: .infinity)
