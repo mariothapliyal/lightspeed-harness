@@ -893,6 +893,14 @@ impl Hub {
         for (slot, (name, part_id, revision, reused, count, placements)) in
             designators.into_iter().zip(pending)
         {
+            // A kept line keeps its parent line's route and note.
+            let kept_from = slot.as_ref().and_then(|designator| {
+                parent_lines
+                    .iter()
+                    .find(|line| &line.designator == designator)
+            });
+            let (route, note) =
+                kept_from.map_or((Route::Make, None), |line| (line.route, line.note.clone()));
             let designator = match slot {
                 Some(designator) => designator,
                 None => loop {
@@ -911,8 +919,8 @@ impl Hub {
                     value: count,
                     unit: Unit::Each,
                 },
-                route: Route::Make,
-                note: None,
+                route,
+                note,
                 placements,
             });
         }

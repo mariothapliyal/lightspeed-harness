@@ -1655,4 +1655,10 @@ fn a_re_import_keeps_the_part_revision_the_product_holds() {
     let revision = digest(&again, "product_revision");
     let line = hub.state(&mario().tenant).unwrap().products.revisions[&revision].lines[0].clone();
     assert_eq!(line.item, harness_core::product::Item::PartRevision(latest));
+    // A kept line keeps its route and note.
+    assert_eq!(line.route, harness_core::product::Route::BuyCustom);
+    assert_eq!(
+        line.note.as_deref(),
+        Some("Bought from the plate supplier.")
+    );
 }
