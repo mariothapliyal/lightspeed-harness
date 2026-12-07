@@ -176,6 +176,30 @@ PARTS = {
         .union(cq.Solid.makeCone(5, 0, 5 / math.tan(math.radians(59)), cq.Vector(0, 0, 0), cq.Vector(0, 0, -1)))
     )
     .cut(cq.Workplane("XY", origin=(15, 0, -10)).box(30, 60, 20)),
+    # 50 x 50 x 21 mm block with a 10 mm hole drilled 15 mm from the top to a 118 degree point that
+    # breaks into an R4 half-round cove running across the underside.
+    "drill_point_cove": cq.Workplane("XY")
+    .box(50, 50, 21, centered=(True, True, False))
+    .translate((0, 0, -6))
+    .cut(
+        cq.Workplane("XY")
+        .circle(5)
+        .extrude(16)
+        .union(cq.Solid.makeCone(5, 0, 5 / math.tan(math.radians(59)), cq.Vector(0, 0, 0), cq.Vector(0, 0, -1)))
+    )
+    .cut(cq.Workplane("XZ", origin=(0, 30, -6)).circle(4).extrude(60)),
+    # The same block with the cove's place taken by a 4 mm hole drilled across through the point:
+    # the point stays closed, the hole blind.
+    "drill_point_crossed": cq.Workplane("XY")
+    .box(50, 50, 21, centered=(True, True, False))
+    .translate((0, 0, -6))
+    .cut(
+        cq.Workplane("XY")
+        .circle(5)
+        .extrude(16)
+        .union(cq.Solid.makeCone(5, 0, 5 / math.tan(math.radians(59)), cq.Vector(0, 0, 0), cq.Vector(0, 0, -1)))
+    )
+    .cut(cq.Workplane("XZ", origin=(0, 30, -2)).circle(2).extrude(60)),
     # A 24 mm shaft 60 mm long along X with a flat milled 2 mm deep on top, and a 10 mm hole
     # drilled from the flat 20 mm to a 118 degree point that breaks out through the round underside.
     "drill_point_shaft": cq.Workplane("YZ", origin=(-30, 0, 0))

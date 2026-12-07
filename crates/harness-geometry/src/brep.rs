@@ -775,11 +775,37 @@ fn crossing_cylinder(
         .filter(|&&at| at != own)
         .filter_map(|&at| faces.and_then(|faces| faces.get(at)))
         .any(|face| match &face.surface {
-            Surface::Cylinder { frame, .. } if !face.same_sense => {
+            Surface::Cylinder { frame, radius } if !face.same_sense => {
                 unit(frame.axis).is_some_and(|axis| dot(axis, direction).abs() < 1.0 - 1e-9)
+                    && faces.is_some_and(|faces| round_all_the_way(faces, frame, *radius))
             }
             _ => false,
         })
+}
+
+/// Whether the bore on `frame` and `radius` goes all the way round somewhere: one of its faces
+/// has a whole circle of that radius, as a drilled hole's rim does. A cove or a half-round
+/// groove only ever has arcs.
+fn round_all_the_way(faces: &[Face], frame: &Frame, radius: f64) -> bool {
+    let tol = 1e-7 * radius.max(1.0);
+    let on_line = |p: Vec3| {
+        unit(frame.axis).is_some_and(|axis| norm(cross(sub(p, frame.origin), axis)) <= tol)
+    };
+    faces.iter().any(|face| match &face.surface {
+        Surface::Cylinder {
+            frame: other,
+            radius: r,
+        } => (r - radius).abs() <= tol
+            && on_line(other.origin)
+            && unit(other.axis)
+                .zip(unit(frame.axis))
+                .is_some_and(|(a, b)| dot(a, b).abs() >= 1.0 - 1e-9)
+            && face.loops.iter().flatten().any(|step| {
+                matches!(step.curve, Curve::Circle { radius: c, .. } if (c - radius).abs() <= tol)
+                    && distance(step.from, step.to) <= tol
+            }),
+        _ => false,
+    })
 }
 
 fn features(model: &Model) -> Vec<Feature> {

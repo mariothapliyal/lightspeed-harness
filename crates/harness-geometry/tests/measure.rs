@@ -294,6 +294,28 @@ fn a_drill_point_breaking_out_into_a_relief_leaves_the_hole_open() {
 }
 
 #[test]
+fn a_drill_point_breaking_into_a_cove_leaves_the_hole_open() {
+    let features = inspect("drill_point_cove.step", "model/step", None).features;
+    let holes: Vec<_> = features
+        .iter()
+        .filter(|f| f.kind == FeatureKind::Hole)
+        .collect();
+    let [hole] = holes.as_slice() else {
+        panic!("{features:?}");
+    };
+    assert_eq!(hole.through, Some(true), "{hole:?}");
+}
+
+#[test]
+fn a_drill_point_crossed_by_a_hole_stays_closed() {
+    let features = inspect("drill_point_crossed.step", "model/step", None).features;
+    let point = features
+        .iter()
+        .find(|f| f.kind == FeatureKind::Hole && (f.diameter_mm - 10.0).abs() < 1e-6);
+    assert_eq!(point.and_then(|f| f.through), Some(false), "{features:?}");
+}
+
+#[test]
 fn a_drill_point_breaking_out_of_a_round_shaft_leaves_the_hole_open() {
     let features = inspect("drill_point_shaft.step", "model/step", None).features;
     let holes: Vec<_> = features
