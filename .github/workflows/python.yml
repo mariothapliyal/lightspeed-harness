@@ -46,3 +46,26 @@ jobs:
           echo "LSH_SOLIDCRAFT_TEST_BIN=$RUNNER_TEMP/solidcraft-cli-0.57.0-linux-x86_64/solidcraft-cli" >> "$GITHUB_ENV"
       - run: python -m unittest discover -t . -s tests -p "test_solidcraft*.py" -v
         working-directory: python
+  specify-pmi:
+    # The PMI worker against the pinned Specify PMI release, checked against the hub's reader.
+    runs-on: ubuntu-latest
+    env:
+      SPECIFY_PMI_TARBALL: specify-pmi-v0.4.0-x86_64-unknown-linux-gnu.tar.gz
+      SPECIFY_PMI_TARBALL_SHA256: feee4ea0cd264b662eb273912b1eafd3d995b672c3095152b729c753624ba1e7
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build -p harness-cli --locked
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Fetch the pinned Specify PMI release
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/$SPECIFY_PMI_TARBALL" \
+            "https://github.com/pzfreo/specify-pmi/releases/download/v0.4.0/$SPECIFY_PMI_TARBALL"
+          echo "$SPECIFY_PMI_TARBALL_SHA256  $RUNNER_TEMP/$SPECIFY_PMI_TARBALL" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$SPECIFY_PMI_TARBALL" -C "$RUNNER_TEMP"
+          echo "LSH_SPECIFY_PMI_TEST_BIN=$RUNNER_TEMP/specify-pmi-v0.4.0-x86_64-unknown-linux-gnu/specify-pmi" >> "$GITHUB_ENV"
+      - run: python -m unittest discover -t . -s tests -p "test_specify_pmi*.py" -v
+        working-directory: python
