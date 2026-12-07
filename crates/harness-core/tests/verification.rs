@@ -813,3 +813,90 @@ fn a_lead_time_check_decides_from_current_offers_only() {
     assert_eq!(rerun.metadata["checks"][0]["outcome"], "uncertain");
     assert_eq!(rerun.metadata["passed"], false);
 }
+
+#[test]
+fn a_lead_time_result_goes_stale_when_the_roll_up_would_pick_another_offer() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START));
+    let hub = open(dir.path(), &clock);
+    let first = fixture(&hub);
+    let within = require(
+        &hub,
+        json!({ "product": "stand", "statement": "All parts arrive within 5 days.", "source": "Brief", "method": "analysis", "check": { "check": "lead_time_at_most", "build_quantity": 1, "days": 5 } }),
+    );
+    ok(run_checks(&hub, &first));
+    assert_eq!(
+        state_of(&matrix(&hub, &first), &within),
+        "verified_by_analysis"
+    );
+    // A cheaper offer that takes 10 days: the roll-up now picks it, and a
+    // re-run would fail.
+    ok(product(
+        &hub,
+        "agent-1",
+        ProductCommand::Sourcing(SourcingCommand::RecordOffer {
+            spec: serde_json::from_value(json!({
+                "item": { "catalogue": "screw" }, "supplier": "slow-co", "url": "https://example.com/m5-slow",
+                "price": { "minor_units": 900, "currency": "NZD", "gst": "included" },
+                "pack": { "value": 50, "unit": "each" }, "lead_time_days": 10,
+                "attributes": { "size": { "text": "M5" } }
+            }))
+            .unwrap(),
+            capture: b"<html>50 for $9.00</html>".to_vec(),
+            capture_media_type: "text/html".into(),
+        }),
+    ));
+    let now = matrix(&hub, &first);
+    assert_eq!(state_of(&now, &within), "stale");
+    let row = now.metadata["requirements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["requirement"] == within.as_str())
+        .unwrap()
+        .clone();
+    assert!(
+        row["reason"]
+            .as_str()
+            .unwrap()
+            .contains("the cost would now be worked out from other offers or quotes"),
+        "{row:#}"
+    );
+    // The impact report names the same cause for a result of the old revision.
+    let second = revise(
+        &hub,
+        Some(first.clone()),
+        json!([screw_line(), {
+            "designator": "F2", "item": { "catalogue": "screw" }, "quantity": { "value": 1, "unit": "each" }, "route": "buy"
+        }]),
+    );
+    let impact = ok(product(
+        &hub,
+        "agent-1",
+        ProductCommand::Impact {
+            from: first.clone(),
+            to: second,
+        },
+    ));
+    let entry = impact.metadata["requirements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["requirement"] == within.as_str())
+        .unwrap()
+        .clone();
+    assert_eq!(entry["class"], "basis_changed", "{entry:#}");
+    assert!(
+        entry["causes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|cause| cause == "the cost would now be worked out from other offers or quotes"),
+        "{entry:#}"
+    );
+    // A re-run records the new pick and is current again.
+    ok(run_checks(&hub, &first));
+    assert_eq!(state_of(&matrix(&hub, &first), &within), "failed");
+    let state = hub.state(&actor("mario").tenant).unwrap();
+    assert_eq!(hub.verify(&actor("mario").tenant).unwrap(), state);
+}

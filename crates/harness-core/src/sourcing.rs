@@ -1216,6 +1216,30 @@ impl SourcingState {
         Ok((build, rolled.bound))
     }
 
+    /// The offers and quotes the roll-up of `revision` at one build
+    /// quantity would use now: the same choice `roll_up` makes, line by line
+    /// through `line_cost`, without describing the lines.
+    pub(crate) fn picks_at(
+        &self,
+        revision: &Digest,
+        quantity: u32,
+        products: &ProductState,
+        env: &Env<'_>,
+    ) -> Result<(BTreeSet<Digest>, BTreeSet<Digest>)> {
+        let policy = self.policy()?;
+        let mut offers = BTreeSet::new();
+        let mut quotes = BTreeSet::new();
+        for (item, route, line) in &products.flatten(revision)? {
+            let need = u128::from(line.value.micro())
+                .checked_mul(u128::from(quantity))
+                .ok_or_else(|| Error::invalid("cost", "a total is too large to hold"))?;
+            let cost = self.line_cost(item, *route, need, line.unit, policy, env);
+            offers.extend(cost.offer);
+            quotes.extend(cost.quote);
+        }
+        Ok((offers, quotes))
+    }
+
     pub(crate) fn roll_up(
         &self,
         revision: &Digest,

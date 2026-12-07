@@ -1398,7 +1398,40 @@ impl ProductState {
     ) -> Result<Vec<String>> {
         let mut causes = self.read_changes(check, revision, bound)?;
         causes.extend(self.sourcing_changes(bound, env)?);
+        causes.extend(self.pick_changes(check, revision, bound, env));
         Ok(causes)
+    }
+
+    /// Whether the roll-up, run again now for a cost or lead-time check's
+    /// revision and quantity, would use other offers or quotes than the
+    /// result's bound. A result whose bound names no policy came from a
+    /// roll-up that failed; it changed only if the roll-up now succeeds.
+    pub(crate) fn pick_changes(
+        &self,
+        check: Option<&Check>,
+        revision: &Digest,
+        bound: &Bound,
+        env: &Env<'_>,
+    ) -> Vec<String> {
+        let (Some(Check::CostAtMost { build_quantity, .. })
+        | Some(Check::LeadTimeAtMost { build_quantity, .. })) = check
+        else {
+            return Vec::new();
+        };
+        let now = self.sourcing.picks_at(revision, *build_quantity, self, env);
+        let same = match (&bound.sourcing_policy, now) {
+            (Some(_), Ok((offers, quotes))) => {
+                offers == bound.offers.iter().cloned().collect::<BTreeSet<_>>()
+                    && quotes == bound.quotes.iter().cloned().collect::<BTreeSet<_>>()
+            }
+            (Some(_), Err(_)) => false,
+            (None, now) => now.is_err(),
+        };
+        if same {
+            Vec::new()
+        } else {
+            vec!["the cost would now be worked out from other offers or quotes".to_owned()]
+        }
     }
 
     /// Why the record a structural or assembly check result read no longer

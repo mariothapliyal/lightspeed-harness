@@ -1733,6 +1733,7 @@ impl ProductState {
                         Some(Check::CostAtMost { .. } | Check::LeadTimeAtMost { .. }) => {
                             let mut causes = touching(&["item", "quantity", "route"]);
                             causes.extend(self.sourcing_changes(&result.content.bound, env)?);
+                            causes.extend(self.pick_changes(record.content.check.as_ref(), from, &result.content.bound, env));
                             causes
                         }
                         Some(Check::DistinctItemsAtMost { .. }) => old_items
