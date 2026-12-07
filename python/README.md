@@ -156,7 +156,7 @@ The default tests run against the built `lsh` and fail if it is missing. They ne
 
 ## FieldCraft worker (opt-in)
 
-Steps 1 and 2 of the [FieldCraft plan](../docs/18-fieldcraft.md). `lightspeed_agent.fieldcraft` runs the official Linux x86_64 `fieldcraft-cli` from [FieldCraft v0.9.0](https://github.com/tangency-labs/fieldcraft/releases/tag/v0.9.0) as an MCP server over stdio. It checks the executable's SHA-256 first, limits reads and writes to a temporary work folder, clears the environment, caps the solver size and kills the engine if a call takes longer than its timeout. Before running anything it checks that the pinned release has every command it needs.
+Steps 1 to 3 of the [FieldCraft plan](../docs/18-fieldcraft.md). `lightspeed_agent.fieldcraft` runs the official Linux x86_64 `fieldcraft-cli` from [FieldCraft v0.9.0](https://github.com/tangency-labs/fieldcraft/releases/tag/v0.9.0) as an MCP server over stdio. It checks the executable's SHA-256 first, limits reads and writes to a temporary work folder, clears the environment, caps the solver size and kills the engine if a call takes longer than its timeout. Before running anything it checks that the pinned release has every command it needs.
 
 The known-answer check solves six closed-form cases, each on hex20 and tet10 meshes: a cantilever's tip deflection and its bending stress at mid-span, the peak von Mises stress of a bar in tension, the top of a long thin wall, the centre of a thin floor clamped on all four edges under pressure, and a cantilever's first frequency. Results are signed, so a deflection the wrong way fails. A case passes only if the result changes by at most 1% between two mesh densities and is within 2% of the closed form:
 
@@ -179,6 +179,16 @@ PYTHONPATH=python python3 -m lightspeed_agent.fieldcraft --fieldcraft /path/to/f
 ```
 
 Faces are `xmin`, `xmax`, `ymin`, `ymax`, `zmin` and `zmax` of the box from the origin to `size_mm`. Every field is required: FieldCraft gets no guessed input.
+
+`dfm` is the advisory thin-section check. It takes the part's STEP file and its `inspect_geometry` result (or the stored report) with `thin_sections`, runs the known-answer check, then solves the whole part in FieldCraft: held rigidly on its lowest flat faces in the file's Z, with the declared peak force pushed on a square patch of each section's face (`--contact-mm`, 6 mm by default, about the tool's diameter), one section at a time. FieldCraft splits the patch out of the face at the section's free edge (the top of a wall or fin held at its foot) and mid-way along it; a section held on every edge is pushed in its middle, and a report without held edges, or a face the patch cannot be cut from, is pushed over the whole face. The meshes are tet10 at a sixth and a ninth of each section's thickness on its faces, coarser elsewhere; when FieldCraft cannot solve that pair within its limits, coarser pairs are tried down to a half and a third. A section resting on the held base is skipped (the cut presses it into the support), as is one whose only flat face is the held base, and one FieldCraft cannot solve or probe on any of the meshes; the rest of the report still comes back. The eight thinnest sections are solved; the rest are listed as skipped. Each finding gives `deflection_mm` (mean movement of the patch along the force), `contact_patch` (whether the force acted on a patch rather than the whole face), `mesh_cells`, the change between the meshes, whether it converged within 1%, and with `--tolerance-mm`, whether it moves more than that. The report is simulated and advisory, and lists its assumptions and what it does not check. It records nothing in the hub.
+
+```sh
+PYTHONPATH=python python3 -m lightspeed_agent.fieldcraft --fieldcraft /path/to/fieldcraft-cli dfm \
+  --step part.step --report inspection.json --force-n 100 --tolerance-mm 0.02 \
+  --material '{"young_mpa": 69000, "poisson": 0.33, "density_t_per_mm3": 2.7e-9}'
+```
+
+On the L-bracket test part, 100 N across the 8 mm wall moves it 0.0078 mm; the 8 mm base floor rests on the held face and is skipped.
 
 To run the opt-in real-engine tests:
 
