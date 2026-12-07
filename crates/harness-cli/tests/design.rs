@@ -835,11 +835,14 @@ fn a_process_left_running_by_a_sandboxed_worker_cannot_swap_its_outputs() {
                 "{submitted:#}"
             ),
             _ => assert!(
-                // A copy caught half written is the worker's own bytes, not another file's.
+                // A copy caught half written is the worker's own bytes, not
+                // another file's: the hub refuses bytes that are not STEP, or
+                // STEP that is not a valid solid.
                 [
                     "not a regular file",
                     "do not match",
-                    "cannot be read as STEP"
+                    "is not STEP",
+                    "is not a valid solid"
                 ]
                 .iter()
                 .any(|said| submitted["summary"].as_str().unwrap().contains(said)),
