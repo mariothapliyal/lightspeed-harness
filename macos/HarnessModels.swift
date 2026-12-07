@@ -1340,6 +1340,18 @@ struct ReadOrder: Sendable {
 
 /// At most one read of a kind in flight. A request made while one runs is not started; it marks the
 /// read dirty, and the read runs once more when it ends.
+/// Which geometries failed to render and at which log position, so a failed render is not started
+/// again by every redraw of the view, only after the log has changed.
+struct RenderGate: Sendable, Equatable {
+    private var failedAt: [String: Int] = [:]
+
+    func mayStart(_ geometry: String, seq: Int) -> Bool { failedAt[geometry] != seq }
+
+    mutating func failed(_ geometry: String, seq: Int) { failedAt[geometry] = seq }
+
+    mutating func succeeded(_ geometry: String) { failedAt[geometry] = nil }
+}
+
 struct SingleFlight: Sendable, Equatable {
     private(set) var running = false
     private(set) var dirty = false

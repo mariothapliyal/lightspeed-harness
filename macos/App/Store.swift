@@ -133,6 +133,8 @@ final class WorkspaceStore: ObservableObject {
     private var rendering: Set<String> = []
     /// A render finished since the state was last read; the read waits until the batch of renders ends.
     private var renderFinished = false
+    /// Geometries whose render failed, with the log position; a redraw does not start them again.
+    private var renderGate = RenderGate()
     private var declarations = Declarations()
 
     init() {
@@ -386,7 +388,8 @@ final class WorkspaceStore: ObservableObject {
             drawingCache[geometry] = drawing
             return drawing
         }
-        if !rendering.contains(geometry), state.latestEvidence("geometry.inspect", for: revision.id)?.passed == true {
+        if !rendering.contains(geometry), renderGate.mayStart(geometry, seq: state.seq),
+           state.latestEvidence("geometry.inspect", for: revision.id)?.passed == true {
             rendering.insert(geometry)
             Task { await self.render(revision, geometry: geometry) }
         }
@@ -398,10 +401,18 @@ final class WorkspaceStore: ObservableObject {
     }
 
     private func render(_ revision: RevisionRecord, geometry: String) async {
-        guard let client else { return }
+        guard let client else {
+            rendering.remove(geometry)
+            renderGate.failed(geometry, seq: state.seq)
+            return
+        }
         let id = revision.id
+        let seq = state.seq
         let result = await Task.detached { try? client.render(id) }.value
         rendering.remove(geometry)
+        if result == nil { renderGate.failed(geometry, seq: seq) } else { renderGate.succeeded(geometry) }
+        // `rendering` is not published: tell the views that the spinner has stopped.
+        objectWillChange.send()
         if let result {
             renderIndex[geometry] = result
             defaults.set(renderIndex, forKey: renderIndexKey)
@@ -629,21 +640,24 @@ final class WorkspaceStore: ObservableObject {
     /// Asks the hub whether each quote is valid, expired or void. A quote it could not
     /// be asked about is "unknown", never left showing an older answer.
     func refreshQuoteStatuses() async {
-        guard let client, statusFlight.request() else { return }
+        guard statusFlight.request() else { return }
         repeat {
+            // The client is read with the workspace each time round: a rerun for a new workspace must not ask the old one.
             let workspace = workspaceKey
             let ids = state.quotes.map(\.id)
-            let statuses = await Task.detached { () -> [String: String] in
-                var result: [String: String] = [:]
-                for id in ids {
-                    result[id] = (try? client.getQuote(id).metadata["status"]?.string) ?? QuoteRecord.unknownStatus
+            if let client {
+                let statuses = await Task.detached { () -> [String: String] in
+                    var result: [String: String] = [:]
+                    for id in ids {
+                        result[id] = (try? client.getQuote(id).metadata["status"]?.string) ?? QuoteRecord.unknownStatus
+                    }
+                    return result
+                }.value
+                // A read asked for meanwhile runs next and lands instead.
+                if workspace == workspaceKey, !statusFlight.dirty {
+                    quoteStatus = statuses
+                    scheduleExpiryCheck()
                 }
-                return result
-            }.value
-            // A read asked for meanwhile runs next and lands instead.
-            if workspace == workspaceKey, !statusFlight.dirty {
-                quoteStatus = statuses
-                scheduleExpiryCheck()
             }
         } while statusFlight.finish()
     }

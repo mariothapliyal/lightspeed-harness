@@ -28,6 +28,15 @@ struct HarnessSmokeTest {
                      "An older read finishing last is dropped")
         precondition(!order.isCurrent(newer, workspace: "b"), "A read for another workspace is dropped")
 
+        // A render that failed is not started again by a redraw, only once the log has moved on.
+        var renders = RenderGate()
+        precondition(renders.mayStart("g", seq: 4), "A geometry never tried may start")
+        renders.failed("g", seq: 4)
+        precondition(!renders.mayStart("g", seq: 4) && renders.mayStart("h", seq: 4) && renders.mayStart("g", seq: 5),
+                     "A failed render waits for a change in the log, and only for its own geometry")
+        renders.succeeded("g")
+        precondition(renders.mayStart("g", seq: 4), "A render that worked clears the failure")
+
         try jsonRules()
         try hubCacheRules()
         let gateLine = Data(#"{"seq":1,"kind":{"type":"product","record":{"record":{"gate_event":"passed"}}}}"#.utf8)
