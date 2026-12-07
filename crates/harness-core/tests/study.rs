@@ -921,11 +921,17 @@ fn a_forged_candidate_is_refused_on_replay() {
         "minute(s) of study",
     );
     // No hub result behind the gate.
-    refused_with(replay(START, false, honest_evaluation.clone()), "result");
+    refused_with(
+        replay(START, false, honest_evaluation.clone()),
+        "is not the hub result recorded for it",
+    );
     // A gate that does not cover the fixed requirements.
     let mut bad = honest_evaluation.clone();
     bad.gates.clear();
-    refused_with(replay(START, true, bad), "fixed requirement");
+    refused_with(
+        replay(START, true, bad),
+        "its gates are not the study's fixed requirements in order",
+    );
     // A measure the study does not rank by.
     let mut bad = honest_evaluation.clone();
     bad.measures[0].name = "made_up".into();

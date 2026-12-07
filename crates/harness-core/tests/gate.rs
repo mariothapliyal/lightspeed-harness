@@ -928,7 +928,12 @@ fn a_tampered_basis_or_acceptance_fails_replay() {
         }),
     }))
     .unwrap_err();
-    assert!(error.to_string().contains("basis"), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("the basis recorded with the pass is not what the records give"),
+        "{error}"
+    );
 
     // An acceptance of a finding that is not acceptable.
     let content = AcceptanceContent {
