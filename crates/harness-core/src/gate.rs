@@ -33,7 +33,11 @@ use crate::verification::{
 pub const MAX_CLOSES: usize = 64;
 
 /// The longest time between deciding a gate (its basis's `as_of_ms`) and
-/// recording the pass: planning reads the clock before the commit does.
+/// recording the pass. Planning and the commit now share one clock read, so
+/// a pass the hub writes has no lag; the allowance is kept so that passes
+/// recorded by earlier builds, whose planning read the clock before the
+/// commit did, still replay. A hand-written pass may use it to be judged up
+/// to this much earlier than it was recorded.
 pub const MAX_DECISION_LAG_MS: u64 = 10 * 60_000;
 
 /// How far a product revision has been proven.
