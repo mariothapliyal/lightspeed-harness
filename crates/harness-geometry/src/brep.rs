@@ -720,8 +720,8 @@ fn edge_faces(model: &Model) -> Vec<HashMap<u64, Vec<usize>>> {
         .collect()
 }
 
-/// Whether another face on `edge` is a cylinder whose axis crosses `direction`: a hole
-/// (or boss) meeting this one from the side.
+/// Whether another face on `edge` is a hole's bore whose axis crosses `direction`: a hole
+/// meeting this one from the side (a round part's outside is not one).
 fn crossing_cylinder(
     model: &Model,
     edges: &[HashMap<u64, Vec<usize>>],
@@ -739,7 +739,7 @@ fn crossing_cylinder(
         .filter(|&&at| at != own)
         .filter_map(|&at| faces.and_then(|faces| faces.get(at)))
         .any(|face| match &face.surface {
-            Surface::Cylinder { frame, .. } => {
+            Surface::Cylinder { frame, .. } if !face.same_sense => {
                 unit(frame.axis).is_some_and(|axis| dot(axis, direction).abs() < 1.0 - 1e-9)
             }
             _ => false,

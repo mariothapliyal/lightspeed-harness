@@ -249,6 +249,19 @@ fn a_drill_point_breaking_out_into_a_relief_leaves_the_hole_open() {
 }
 
 #[test]
+fn a_drill_point_breaking_out_of_a_round_shaft_leaves_the_hole_open() {
+    let features = inspect("drill_point_shaft.step", "model/step", None).features;
+    let holes: Vec<_> = features
+        .iter()
+        .filter(|f| f.kind == FeatureKind::Hole)
+        .collect();
+    let [hole] = holes.as_slice() else {
+        panic!("{features:?}");
+    };
+    assert_eq!(hole.through, Some(true), "{hole:?}");
+}
+
+#[test]
 fn feature_identifiers_are_stable_and_distinct() {
     let first = inspect("plate_with_hole.step", "model/step", None).features;
     let again = inspect("plate_with_hole.step", "model/step", None).features;
