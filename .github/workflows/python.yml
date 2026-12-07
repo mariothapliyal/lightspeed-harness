@@ -3,11 +3,15 @@ on:
   pull_request:
   push:
     branches: [main]
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       matrix:
         python-version: ["3.10", "3.12"]
@@ -25,6 +29,7 @@ jobs:
   solidcraft:
     # The edit worker against the pinned SolidCraft release and the pinned CadQuery checker.
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     env:
       SOLIDCRAFT_TARBALL: solidcraft-cli-0.57.0-linux-x86_64.tar.gz
       SOLIDCRAFT_TARBALL_SHA256: 4550745e78cf9b00a900ab34af0cf15d080a86d4bec911172d19a7765cb6887d
@@ -44,7 +49,11 @@ jobs:
           echo "$SOLIDCRAFT_TARBALL_SHA256  $RUNNER_TEMP/$SOLIDCRAFT_TARBALL" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/$SOLIDCRAFT_TARBALL" -C "$RUNNER_TEMP"
           echo "LSH_SOLIDCRAFT_TEST_BIN=$RUNNER_TEMP/solidcraft-cli-0.57.0-linux-x86_64/solidcraft-cli" >> "$GITHUB_ENV"
-      - run: python -m unittest discover -t . -s tests -p "test_solidcraft*.py" -v
+      # A skipped real-engine test would pass unseen, so any skip fails the job.
+      - run: |
+          set -o pipefail
+          python -m unittest discover -t . -s tests -p "test_solidcraft*.py" -v 2>&1 | tee "$RUNNER_TEMP/solidcraft.log"
+          ! grep -qE "\.\.\. skipped|skipped=" "$RUNNER_TEMP/solidcraft.log"
         working-directory: python
 
   fieldcraft:
@@ -79,6 +88,7 @@ jobs:
   specify-pmi:
     # The PMI worker against the pinned Specify PMI release, checked against the hub's reader.
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     env:
       SPECIFY_PMI_TARBALL: specify-pmi-v0.4.0-x86_64-unknown-linux-gnu.tar.gz
       SPECIFY_PMI_TARBALL_SHA256: feee4ea0cd264b662eb273912b1eafd3d995b672c3095152b729c753624ba1e7

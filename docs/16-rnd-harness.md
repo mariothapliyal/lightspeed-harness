@@ -1,7 +1,7 @@
 ---
 title: "Harness: R&D harness"
 status: Current
-last_updated_utc: "2026-12-01"
+last_updated_utc: "2026-12-07"
 ---
 
 # R&D harness
@@ -18,7 +18,7 @@ It is a module of this repository, not a separate product: `crates/harness-core/
 |---|---|
 | The harness already forbids editing records and requires evidence | An experiment cannot be tidied up afterwards |
 | Principle 1: the model proposes; deterministic code decides | An agent may design and run an experiment, but it cannot declare its own idea a success |
-| Principle 8: every failure becomes permanent | Failed and inconclusive experiments stay on record, so the same idea is not retried blind |
+| Principle 11: every failure becomes a permanent test, rule or tool fix | Failed and inconclusive experiments stay on record, so the same idea is not retried blind |
 | One event log per tenant | A practice names its experiment, whose trials name their evidence artifacts |
 
 ## Records
@@ -175,7 +175,7 @@ These bounds depend on the supplied envelopes, tool and discretisation. The comm
 | An agent that designs experiments: proposes the arms, metrics and pass rule | The Python agent runtime and a live model |
 | Trials produced by the collision and limit verifier | Multi-axis engine step 3 |
 | Research commands over MCP and HTTP | The customer agent surface of phase 2 |
-| Simulated part and fixture deflection trials from [FieldCraft](18-fieldcraft.md) | The FieldCraft worker; no machine needed |
+| Simulated part and fixture deflection trials from [FieldCraft](18-fieldcraft.md) | Steps 1–3 (worker, oracle, block trials and advisory thin-section DFM) are built; fixture contact and measured X1 qualification remain pending |
 | Measured trials from machine and inspection records | Phases 5 and 7 |
 | Planners that consult practices | Phase 4 |
 | Who may promote or retire a practice | Identity and permissions |
