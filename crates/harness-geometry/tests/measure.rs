@@ -537,3 +537,23 @@ fn one_mm_walls_and_floors_are_found() {
     let all_round = [[true, true], [true, true]];
     assert_eq!(found, [(SectionKind::Floor, 1.0, [30.0, 30.0], all_round)]);
 }
+
+#[test]
+fn a_round_web_above_the_base_is_found() {
+    let web = inspect("round_web.step", "model/step", None);
+    let floors: Vec<_> = web
+        .thin_sections
+        .iter()
+        .filter(|s| s.thickness_mm < 3.0)
+        .collect();
+    assert_eq!(floors.len(), 1, "{:?}", web.thin_sections);
+    let floor = floors[0];
+    assert_eq!(floor.kind, SectionKind::Floor);
+    assert!((floor.thickness_mm - 2.0).abs() < 1e-9);
+    assert!((floor.centre_mm[2] - 11.0).abs() < 1e-9);
+    assert!(
+        floor.span_mm.iter().all(|s| (s - 20.0).abs() < 0.2),
+        "{floor:?}"
+    );
+    assert_eq!(floor.attached, [[true, true], [true, true]]);
+}

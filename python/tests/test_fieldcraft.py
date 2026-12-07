@@ -12,10 +12,10 @@ import unittest
 from pathlib import Path
 
 from lightspeed_agent.fieldcraft import (
-    ANALYSIS_COMMANDS, ALUMINIUM, DFM_CELLS, DFM_COMMANDS, BlockSpec, FieldCraftError, Worker, bar_peak_stress,
+    ANALYSIS_COMMANDS, ALUMINIUM, DFM_CELLS, MAX_CONVERGENCE_CHANGE, DFM_COMMANDS, BlockSpec, FieldCraftError, Worker, bar_peak_stress,
     cantilever_frequency, clamped_floor, cantilever_stress, cantilever_tip, check, dfm, file_digest, flat_faces,
-    held_faces, loaded_face, main, material_from, patch_planes, on_base, record_simulation, round_held_faces, thin_sections,
-    wall_top,
+    held_faces, loaded_face, main, material_from, patch_planes, plate_spans, record_simulation, round_faces, thin_sections, unplaced_faces,
+    section_size, wall_top,
 )
 from lightspeed_agent.hub import HubError
 from lightspeed_agent.research import RunnerError
@@ -75,6 +75,10 @@ FAKE = textwrap.dedent('''\
             reply(message["id"], "no such set", error=True)
         elif MODE == "hang_solve" and arguments["command"] == "solve.static":
             time.sleep(60)
+        elif MODE == "hang_fine" and arguments["command"] == "solve.static" and n > 1:
+            time.sleep(60)
+        elif MODE == "too_big_fine" and arguments["command"] == "solve.static" and n > 1:
+            reply(message["id"], "the factorization needs more than max_factor_entries", error=True)
         elif MODE == "too_big" and arguments["command"] == "solve.static":
             reply(message["id"], "the factorization needs more than max_factor_entries", error=True)
         elif MODE == "probe_fails" and arguments["command"] == "solve.probe":
@@ -442,6 +446,28 @@ class DfmCheck(unittest.TestCase):
         self.assertEqual([entry["section"] for entry in report["skipped"]], ["wall-9033f76a", "wall-a"])
         self.assertIn("10000 nodes", report["skipped"][0]["reason"])
 
+    def test_a_leftover_piece_of_a_plate_is_meshed_by_the_plate(self):
+        # The gusset's main piece and a small piece the reader left beside it along the slanted edge.
+        main = {"id": "wall-main", "kind": "wall", "thickness_mm": 2.0, "span_mm": [30.9, 30.8],
+                "centre_mm": [18.0, 0.0, 18.8], "normal": [0.0, 1.0, 0.0],
+                "span_directions": [[0.0, 0.0, 1.0], [1.0, 0.0, 0.0]], "attached": [[False, True], [True, False]]}
+        leftover = {**main, "id": "wall-left", "span_mm": [7.3, 6.2], "centre_mm": [36.5, 0.0, 10.3]}
+        # A separate pocket floor 1 mm past the leftover, across a wall: their enclosing circles overlap.
+        apart = {**leftover, "id": "wall-apart", "centre_mm": [43.7, 0.0, 10.3]}
+        behind = {**leftover, "id": "wall-behind", "centre_mm": [36.5, 5.0, 10.3]}
+        self.assertEqual(plate_spans(thin_sections({"thin_sections": [main, leftover, apart, behind]})),
+                         {"wall-main": 30.8, "wall-left": 30.8, "wall-apart": 6.2, "wall-behind": 6.2})
+        # The spans are centred on the middle of the piece, not on its probe point.
+        probed = {**leftover, "id": "wall-probed", "centre_mm": [40.0, 0.0, 10.3], "middle_mm": [36.5, 0.0, 10.3]}
+        self.assertEqual(plate_spans(thin_sections({"thin_sections": [main, probed]})),
+                         {"wall-main": 30.8, "wall-probed": 30.8})
+        wall = {**L_SECTIONS[1], "span_mm": [42.0, 60.0]}
+        report = self.run_check(sections=[wall, {**wall, "id": "wall-left", "span_mm": [6.0, 6.0],
+                                                 "centre_mm": [4.0, 12.5, 45.0], "middle_mm": [4.0, 12.5, 45.0]}])
+        self.assertEqual(len(report["findings"]), 2, report)
+        sizes = {call["size"] for call in self.commands("mesh.size.set") if call["name"] == "section"}
+        self.assertEqual(sizes, {section_size(wall, cells) for cells in DFM_CELLS[:2]})
+
     def test_a_floor_whose_only_flat_face_is_the_held_base_is_not_pushed(self):
         under_wall = {**L_SECTIONS[0], "id": "floor-x", "centre_mm": [4.0, 12.5, 4.0]}
         report = self.run_check(sections=[under_wall])
@@ -494,6 +520,39 @@ class DfmCheck(unittest.TestCase):
         solves = [line for line in engine.log.read_text().splitlines() if '"solve.static"' in line]
         self.assertEqual(len(solves), 2 * len(DFM_CELLS))
 
+    def test_coarse_meshes_that_agree_after_the_fine_ones_time_out_are_not_converged(self):
+        engine = Fake(self.folder, mode="hang_fine", commands=DFM_COMMANDS)
+        report = dfm(engine.path, self.step, {"thin_sections": [L_SECTIONS[1]]}, ALUMINIUM, 100.0,
+                     sha256=engine.sha256, timeout_s=0.5, known_answers=lambda: PASSED)
+        found = report["findings"][0]
+        self.assertEqual((found["mesh_cells"], found["mesh_change"]), ([4, 6], 0.0))
+        self.assertFalse(found["converged"])
+        self.assertIn("12 divisions: FieldCraft did not finish solve.static within 0.5 s", found["finer_unsolved"])
+        self.assertIsNone(self.run_check()["findings"][0]["finer_unsolved"])
+
+    def test_meshes_within_a_micrometre_of_each_other_have_converged(self):
+        # Far more than 1% apart, but by under a micrometre: no machining decision can turn on the difference.
+        stiff = self.run_check(sections=[L_SECTIONS[1]], reference=0.001, k=2.0)["findings"][0]
+        self.assertGreater(stiff["mesh_change"], MAX_CONVERGENCE_CHANGE)
+        self.assertLess(stiff["mesh_change_mm"], 0.001)
+        self.assertTrue(stiff["converged"])
+        # Unless the declared tolerance falls between them: then the difference decides the verdict.
+        split = self.run_check(sections=[L_SECTIONS[1]], tolerance=0.0005, reference=0.001, k=2.0)["findings"][0]
+        self.assertFalse(split["converged"])
+        self.assertTrue(self.run_check(sections=[L_SECTIONS[1]], tolerance=0.002, reference=0.001,
+                                       k=2.0)["findings"][0]["converged"])
+        loose = self.run_check(sections=[L_SECTIONS[1]], reference=0.01, k=2.0)["findings"][0]
+        self.assertGreater(loose["mesh_change_mm"], 0.001)
+        self.assertFalse(loose["converged"])
+
+    def test_coarser_meshes_past_ones_too_big_for_the_solver_can_be_converged(self):
+        # The solver cannot take the finer meshes at all, so the pair after them is the finest it can check.
+        found = self.run_check(mode="too_big_fine")["findings"][0]
+        self.assertEqual(found["mesh_cells"], [4, 6])
+        self.assertTrue(found["converged"])
+        self.assertIn("12 divisions: ", found["finer_unsolved"])
+        self.assertIn("max_factor_entries", found["finer_unsolved"])
+
     def test_a_section_with_no_flat_face_on_either_side_is_skipped(self):
         floating = {**L_SECTIONS[1], "id": "wall-x", "centre_mm": [30.0, 12.5, 29.0]}
         report = self.run_check(sections=[floating])
@@ -541,26 +600,29 @@ class RoundBase(unittest.TestCase):
         {"name": "F1:face:0|F1:face:2", "point": [15.0, 0.0, 10.0]},
         {"name": "F1:face:2|F1:face:3|F1:face:6", "point": [0.38, -2.67, 10.0]}]}
 
-    def test_a_disc_at_the_lowest_z_is_held(self):
-        centres = {"F1:face:1": [0.0, 0.0, 0.0], "F1:face:0": [0.0, 0.0, 5.0]}
-        asked = []
-        held = round_held_faces(self.BODY, [], 0.0, 50.0, lambda face: asked.append(face) or centres[face])
-        self.assertEqual(held, ["F1:face:1"])
-        # The side reaches the base only at the seam, so its centroid is never asked for.
-        self.assertEqual(asked, ["F1:face:1"])
+    def unplaced(self, centres):
+        return unplaced_faces(self.BODY, [], lambda face: {"from": "centroid", "point": centres.get(face, [0.0, 0.0, 5.0])})
 
-    def test_a_floor_on_a_round_base_rests_on_it(self):
-        floor = {"thickness_mm": 2.0, "centre_mm": [0.0, 0.0, 1.0], "normal": [0.0, 0.0, 1.0]}
-        self.assertTrue(on_base(floor, -1, 0.0, 50.0))
-        self.assertFalse(on_base(floor, 1, 0.0, 50.0))
-        raised = {**floor, "centre_mm": [0.0, 0.0, 6.0]}
-        self.assertFalse(on_base(raised, -1, 0.0, 50.0))
-        wall = {"thickness_mm": 2.0, "centre_mm": [1.0, 0.0, 20.0], "normal": [1.0, 0.0, 0.0]}
-        self.assertFalse(on_base(wall, -1, 0.0, 50.0))
+    def test_a_disc_at_the_lowest_z_is_held(self):
+        unplaced = self.unplaced({"F1:face:1": [0.0, 0.0, 0.0], "F1:face:2": [0.0, 0.0, 10.0]})
+        self.assertEqual(held_faces(round_faces(unplaced, [0.0, 0.0, 1.0], 50.0), 0.0, 50.0), ["F1:face:1"])
 
     def test_a_dome_touching_the_lowest_z_on_its_rim_is_not_held(self):
-        held = round_held_faces(self.BODY, [], 0.0, 50.0, lambda face: [0.0, 0.0, 3.0])
-        self.assertEqual(held, [])
+        unplaced = self.unplaced({"F1:face:1": [0.0, 0.0, 3.0]})
+        self.assertEqual(held_faces(round_faces(unplaced, [0.0, 0.0, 1.0], 50.0), 0.0, 50.0), [])
+
+    def test_a_hole_wall_centred_on_its_axis_is_not_a_round_face(self):
+        unplaced = unplaced_faces(self.BODY, [], lambda face: {"from": "circle", "point": [0.0, 0.0, 0.0]})
+        self.assertEqual(unplaced, {})
+
+    def test_a_floor_resting_on_a_round_base_finds_it_behind(self):
+        faces = round_faces(self.unplaced({"F1:face:1": [0.0, 0.0, 0.0]}), [0.0, 0.0, 1.0], 50.0)
+        floor = {"thickness_mm": 2.0, "centre_mm": [3.0, 4.0, 1.0], "normal": [0.0, 0.0, 1.0]}
+        self.assertEqual(loaded_face(faces, floor, 50.0, sides=(-1,))[0]["face"], "F1:face:1")
+        self.assertIsNone(loaded_face(faces, {**floor, "centre_mm": [0.0, 0.0, 6.0]}, 50.0, sides=(-1,)))
+        self.assertIsNone(loaded_face(faces, {**floor, "centre_mm": [20.0, 0.0, 1.0]}, 50.0, sides=(-1,)))
+        # Inside the disc's box but outside the disc: not on it.
+        self.assertIsNone(loaded_face(faces, {**floor, "centre_mm": [12.0, 12.0, 1.0]}, 50.0, sides=(-1,)))
 
 
 @unittest.skipUnless(ENGINE, "set LSH_FIELDCRAFT_TEST_BIN to the pinned release executable")
@@ -612,6 +674,21 @@ class RealEngineTrial(HubCase):
         # As the straight fin: 7.3 mm at the patch's middle by F a^3 / 3 E I, and the base gives a little.
         self.assertGreater(found["deflection_mm"], 6.5)
         self.assertLess(found["deflection_mm"], 9.3)
+
+    def test_a_round_web_above_the_base_is_pushed_on_its_disc(self):
+        web = {"id": "floor-25b8cf5f", "kind": "floor", "thickness_mm": 2.0,
+               "span_mm": [19.95184726672197, 19.90369453344394], "centre_mm": [0.3295183608809449, 0.0, 11.0],
+               "middle_mm": [0.0, 0.024076366639016022, 11.0], "normal": [0.0, 0.0, 1.0],
+               "span_directions": [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0]], "attached": [[True, True], [True, True]]}
+        report = dfm(Path(ENGINE), STEP_FIXTURES / "round_web.step", {"thin_sections": [web]}, ALUMINIUM, 100.0,
+                     known_answers=lambda: PASSED)
+        self.assertEqual(report["skipped"], [])
+        found = report["findings"][0]
+        self.assertEqual(found["loaded_face"], "F1:face:8")
+        # A clamped disc 20 mm across and 2 mm thick moves P a^2 / 16 pi D = 0.0039 mm under 100 N at its centre;
+        # the patch spreads the load, and the block round it gives a little.
+        self.assertGreater(found["deflection_mm"], 0.002)
+        self.assertLess(found["deflection_mm"], 0.006)
 
     def test_a_1_mm_wall_is_solved_on_meshes_sized_by_its_span(self):
         wall = {"id": "wall-1mm", "kind": "wall", "thickness_mm": 1.0, "centre_mm": [0.0, 0.0, 20.0],
