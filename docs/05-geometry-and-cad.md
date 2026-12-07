@@ -76,6 +76,8 @@ DFM checks compare a revision with **declared** machine profiles and tool librar
 
 Each finding offers options where possible, with the effect on cost and time from the quoting engine. This is the "optimising" service for customers: the agent proposes a change, the harness quantifies it, the customer decides.
 
+**Independent geometry verification (planned, Mario 2026-12-07):** [runout](https://github.com/Axial-Compute/runout), pinned, runs as a second, advisory check beside the reader. It measures wall thickness by casting rays inward from the surface, so it sees drafted, inclined and curved walls the reader does not cover yet; a wall it finds thinner than the limit that the reader did not report is a finding to look at, and the reader still supplies the sections FieldCraft solves. Its clearance and swept-removal checks are a second check of tool holder, fixture and part clearance beside the machining verifier, and of fit and disassembly for product assemblies. It works on a triangle mesh of the part, never decides on its own, and does not replace FieldCraft or SolidCraft.
+
 Limits are data, not code: they live in machine profiles and material records, so they improve as inspection results come in.
 
 ## Drawings
