@@ -62,6 +62,7 @@ pub fn parse(bytes: &[u8]) -> Result<Entities> {
     let mut parser = Parser {
         chars: data.as_bytes(),
         at: 0,
+        depth: 0,
     };
     let mut entities = HashMap::new();
     loop {
@@ -117,7 +118,13 @@ fn invalid(reason: impl Into<String>) -> Error {
 struct Parser<'a> {
     chars: &'a [u8],
     at: usize,
+    /// How many lists the reader is inside, so deep nesting is refused
+    /// before it overflows the stack.
+    depth: usize,
 }
+
+/// The deepest nesting of lists the reader follows. Real files nest a few levels.
+const MAX_DEPTH: usize = 64;
 
 impl Parser<'_> {
     fn error(&self, reason: &str) -> Error {
@@ -206,6 +213,16 @@ impl Parser<'_> {
     }
 
     fn list(&mut self) -> Result<Vec<Value>> {
+        if self.depth >= MAX_DEPTH {
+            return Err(self.error("lists are nested too deep"));
+        }
+        self.depth += 1;
+        let values = self.list_items();
+        self.depth -= 1;
+        values
+    }
+
+    fn list_items(&mut self) -> Result<Vec<Value>> {
         if !self.eat(b'(') {
             return Err(self.error("expected ("));
         }
@@ -380,5 +397,15 @@ mod tests {
         ] {
             assert!(parse(cut.as_bytes()).is_err(), "accepted {cut:?}");
         }
+    }
+
+    #[test]
+    fn lists_nested_too_deep_are_refused_without_overflowing_the_stack() {
+        let deep = format!(
+            "ISO-10303-21;\nDATA;\n#1=A({}{});\nENDSEC;\nEND-ISO-10303-21;\n",
+            "(".repeat(100_000),
+            ")".repeat(100_000)
+        );
+        assert!(parse(deep.as_bytes()).is_err());
     }
 }
