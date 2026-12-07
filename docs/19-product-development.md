@@ -1,7 +1,7 @@
 ---
 title: "Harness: product development"
 status: Steps 1 to 10, 3b and step 11 (gateway tools and Mac app Products screens) built and tested; steps 12 and 13 not started
-last_updated_utc: "2026-12-05"
+last_updated_utc: "2026-12-07"
 ---
 
 # Product development: spec and plan
@@ -729,7 +729,7 @@ A product revision rests on an assumption if it, or any revision it replaced, wa
 
 On replay, a result's kind of truth must fit its method: a hub result takes the truth of its check, otherwise analysis is `simulated`, inspection and test are `measured` and demonstration is `reported`. A result typed in as `uncertain` is refused. A structural check is `uncertain`, naming the parts, when its feature name is on more than one part revision of the product revision.
 
-Step 5 is in `crates/harness-core/src/design.rs` and `crates/harness-core/src/hub/design_commands.rs`, with the process runner in `crates/harness-cli/src/worker.rs` and a build123d worker in `python/workers/build123d_worker.py`. Its proof is in `crates/harness-geometry/tests/design.rs` (a stand-in worker and the real geometry worker) and `crates/harness-cli/tests/design.rs` (a worker run as a process, and the macOS sandbox).
+Step 5 is in `crates/harness-core/src/design.rs` and `crates/harness-core/src/hub/design_commands.rs`, with the process runner in `crates/harness-cli/src/worker.rs`, the default SolidCraft worker in `python/workers/solidcraft_worker.py` and a build123d worker in `python/workers/build123d_worker.py`. Its proof is in `crates/harness-geometry/tests/design.rs` (a stand-in worker and the real geometry worker) and `crates/harness-cli/tests/design.rs` (a worker run as a process, and the macOS sandbox).
 
 | Command | `lsh` form | What it does |
 |---|---|---|
@@ -799,7 +799,19 @@ Installs that `lsh` refuses unless a `read` entry covers them:
 
 A worker declared with `"sandbox": "none"` still runs, and every submission it makes records that and carries a finding.
 
-The build123d worker converts a parameter in `mm`, `cm`, `m` or `in` to millimetres, passes `deg` through, and takes `count` and `ratio` as bare numbers. Any other unit makes the worker stop before the script runs.
+SolidCraft is the default design worker ([docs/05](05-geometry-and-cad.md)). Its declaration is `python/workers/solidcraft-worker.example.json`, and a submission's source is a `script` source whose entry is a SolidCraft design (`.sc`) or a SolidCraft command script (`.json`). A `.sc` design is a recipe the worker rebuilds, which is what `script` means, so there is no separate source kind for it. The SolidCraft worker:
+
+- refuses any binary but the standalone `solidcraft-cli` 0.57.0 for Linux x86_64, by its SHA-256, so the recorded version names the engine that ran. No macOS build is pinned yet;
+- sets each parameter on the design's own parameters, as `<value> <unit>` for `mm`, `cm`, `m`, `in` and `deg` and as a bare number for `count` and `ratio`. Any other unit, or a value that is not a decimal number, stops it before SolidCraft runs. SolidCraft refuses a parameter the design does not have and a value of the wrong kind, such as an angle for a length;
+- writes one STEP file per body, named by the body. It refuses a design with no bodies, a body that is not a closed solid, two bodies with one name, and a name outside `[A-Za-z0-9_-]{1,64}`;
+- runs SolidCraft in a fresh copy of the submission's `source/` folder for each pass, so a relative file name in a command script is a submitted file and a file one pass saves is never read by the next. A command script that names an absolute path, a home folder, a parent folder (`..`), a URL or a backslash outside a comment, description, label, note or title, or that calls a command outside the design (`plugin.*`, `storage.*`, `settings.*`, `config.*`, the app's windows and panels, by `command` or `id`, in any case), is refused before SolidCraft runs;
+- refuses a `count` or `ratio` for a parameter the design gives a unit, which SolidCraft would otherwise read in that unit.
+
+These checks cover command scripts only; a `.sc` design is evaluated as it is. The worker is not a sandbox: until a Linux sandbox exists, a gateway serving more than one tenant runs it only for submissions it trusts.
+
+SolidCraft's measurements are not used: the hub's own STEP reader measures each output against the submission's predictions, as for any worker. The shipped declaration has `"sandbox": "none"`, so its submissions carry the unsandboxed finding. `python/tests/test_solidcraft_design_worker.py` runs the real engine where `LSH_SOLIDCRAFT_TEST_BIN` is set, which CI does: a two-body design rebuilt at 1 in and at 25.4 mm gives the same bytes, a command script rebuilds, an angle for a length is refused, and `lsh design submit` and `design rebuild` with the declaration measure both bodies and hold their predictions.
+
+The build123d worker converts a parameter in `mm`, `cm`, `m` or `in` to millimetres, passes `deg` through, and takes `count` and `ratio` as bare numbers. Any other unit makes the worker stop before the script runs. It stays for scripts written in build123d; the assembly worker still uses build123d.
 
 What was run by hand on 2026-12-05, at commit `df11330` (the last change to the worker runner before the merge that gave `5125972`), on one Mac, with the interpreter `~/projects/z1-cad/.venv/bin/python` and build123d 0.11.1, both workers in the macOS sandbox, declared with absolute paths and pins:
 
@@ -1099,7 +1111,7 @@ This is the one current list of what the built steps do not do. It replaces the 
 - **The geometry worker reads planes and cylinders.** For an output with other surfaces the prediction cannot be compared, so the submission is stored with the finding "not measured" and `predictions_hold` false.
 - **With no geometry worker configured, `design.submit` stores outputs without checking that they are STEP.** It adds a finding only when a prediction was given.
 - **A hand-made part revision can claim exact geometry** by carrying an `assembly_source` artifact key. The assembly worker still has to read the bytes.
-- **Repeatable bytes were shown for one simple build123d script.** `design.rebuild` is the check for any other.
+- **Repeatable bytes were shown for one simple build123d script and one two-body SolidCraft design.** `design.rebuild` is the check for any other.
 - **A parameter is a non-negative number with at most six decimal places.**
 - **A submission makes part revisions.** It does not make the product revision; the caller does that with `product.revise` or `product.update`.
 - **Who may name the design worker is not recorded.** Any actor who starts `lsh` with a worker declaration chooses it. Open decision; the default records the worker's name and its version, which includes a digest of the pinned and named files, with each submission and nothing more.
