@@ -67,5 +67,8 @@ jobs:
           echo "$SPECIFY_PMI_TARBALL_SHA256  $RUNNER_TEMP/$SPECIFY_PMI_TARBALL" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/$SPECIFY_PMI_TARBALL" -C "$RUNNER_TEMP"
           echo "LSH_SPECIFY_PMI_TEST_BIN=$RUNNER_TEMP/specify-pmi-v0.4.0-x86_64-unknown-linux-gnu/specify-pmi" >> "$GITHUB_ENV"
-      - run: python -m unittest discover -t . -s tests -p "test_specify_pmi*.py" -v
+      # A skipped real-engine test would pass unseen, so any skip fails the job.
+      - run: |
+          python -m unittest discover -t . -s tests -p "test_specify_pmi*.py" -v 2>&1 | tee "$RUNNER_TEMP/specify-pmi.log"
+          ! grep -q "skipped" "$RUNNER_TEMP/specify-pmi.log"
         working-directory: python
