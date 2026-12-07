@@ -703,7 +703,51 @@ struct Cylinder {
     swept: f64,
 }
 
+/// The faces of each solid that use each edge, by their place in the solid.
+fn edge_faces(model: &Model) -> Vec<HashMap<u64, Vec<usize>>> {
+    model
+        .solids
+        .iter()
+        .map(|faces| {
+            let mut map: HashMap<u64, Vec<usize>> = HashMap::new();
+            for (at, face) in faces.iter().enumerate() {
+                for step in face.loops.iter().flatten() {
+                    map.entry(step.edge).or_default().push(at);
+                }
+            }
+            map
+        })
+        .collect()
+}
+
+/// Whether another face on `edge` is a cylinder whose axis crosses `direction`: a hole
+/// (or boss) meeting this one from the side.
+fn crossing_cylinder(
+    model: &Model,
+    edges: &[HashMap<u64, Vec<usize>>],
+    solid: usize,
+    own: usize,
+    edge: u64,
+    direction: Vec3,
+) -> bool {
+    let faces = model.solids.get(solid);
+    edges
+        .get(solid)
+        .and_then(|map| map.get(&edge))
+        .into_iter()
+        .flatten()
+        .filter(|&&at| at != own)
+        .filter_map(|&at| faces.and_then(|faces| faces.get(at)))
+        .any(|face| match &face.surface {
+            Surface::Cylinder { frame, .. } => {
+                unit(frame.axis).is_some_and(|axis| dot(axis, direction).abs() < 1.0 - 1e-9)
+            }
+            _ => false,
+        })
+}
+
 fn features(model: &Model) -> Vec<Feature> {
+    let edges = edge_faces(model);
     let mut found: Vec<Cylinder> = Vec::new();
     for face in model.solids.iter().flatten() {
         let Surface::Cylinder { frame, radius } = &face.surface else {
@@ -758,7 +802,7 @@ fn features(model: &Model) -> Vec<Feature> {
         .into_iter()
         .filter(|c| (c.swept - TAU).abs() < 1e-6)
         .map(|c| {
-            let through = (c.kind == FeatureKind::Hole).then(|| !has_floor(model, &c));
+            let through = (c.kind == FeatureKind::Hole).then(|| !has_floor(model, &edges, &c));
             let name = match c.kind {
                 FeatureKind::Hole => "hole",
                 FeatureKind::Boss => "boss",
@@ -791,34 +835,84 @@ fn features(model: &Model) -> Vec<Feature> {
     features
 }
 
-/// A hole is blind when one face closes it: a flat floor, a drill point or a ball end,
-/// bounded by the hole's own circle at one of its ends and otherwise only by straight
-/// edges (a cone's seam), lying wholly inside the bore.
-fn has_floor(model: &Model, cylinder: &Cylinder) -> bool {
+/// A hole is blind when faces close one of its ends: a flat or radiused floor, a drill
+/// point or a ball end. They start at the hole's own circle at that end, lie wholly inside
+/// the bore beyond it, and every other edge they have joins
+/// another of them, or a hole crossing from the side (a cross-drilled point stays closed).
+fn has_floor(model: &Model, edges: &[HashMap<u64, Vec<usize>>], cylinder: &Cylinder) -> bool {
     let size = cylinder.radius.max(1.0);
+    let tol = 1e-7 * size;
     let on_axis = |p: Vec3| norm(cross(sub(p, cylinder.point), cylinder.direction));
-    let rim = |curve: &Curve| match curve {
-        Curve::Circle { frame, radius } => {
-            let height = dot(sub(frame.origin, cylinder.point), cylinder.direction);
-            (radius - cylinder.radius).abs() <= 1e-9 * size
-                && on_axis(frame.origin) <= 1e-7 * size
-                && ((height - cylinder.low).abs() <= 1e-7 * size
-                    || (height - cylinder.high).abs() <= 1e-7 * size)
-        }
-        _ => false,
-    };
-    model.solids.iter().flatten().any(|face| {
-        let steps = || face.loops.iter().flatten();
-        !matches!(face.surface, Surface::Cylinder { .. })
-            && face.loops.len() == 1
-            && steps().any(|step| rim(&step.curve))
-            && steps().all(|step| {
-                (rim(&step.curve) || matches!(step.curve, Curve::Line { .. }))
-                    && [step.from, step.to]
-                        .into_iter()
-                        .all(|p| on_axis(p) <= cylinder.radius + 1e-7 * size)
+    let height = |p: Vec3| dot(sub(p, cylinder.point), cylinder.direction);
+    let closes = |solid: usize, end: f64, beyond: f64| {
+        let (Some(faces), Some(map)) = (model.solids.get(solid), edges.get(solid)) else {
+            return false;
+        };
+        let rim = |curve: &Curve| match curve {
+            Curve::Circle { frame, radius } => {
+                (radius - cylinder.radius).abs() <= 1e-9 * size
+                    && on_axis(frame.origin) <= tol
+                    && (height(frame.origin) - end).abs() <= tol
+            }
+            _ => false,
+        };
+        let cap = |face: &Face| {
+            !matches!(face.surface, Surface::Cylinder { .. })
+                && face
+                    .loops
+                    .iter()
+                    .flatten()
+                    .flat_map(|s| [s.from, s.to])
+                    .all(|p| {
+                        on_axis(p) <= cylinder.radius + tol && (height(p) - end) * beyond >= -tol
+                    })
+        };
+        let mut caps: Vec<usize> = (0..faces.len())
+            .filter(|&at| {
+                faces.get(at).is_some_and(|face| {
+                    cap(face) && face.loops.iter().flatten().any(|step| rim(&step.curve))
+                })
             })
-    })
+            .collect();
+        if caps.is_empty() {
+            return false;
+        }
+        let mut next = 0;
+        while let Some(&at) = caps.get(next) {
+            next += 1;
+            let Some(face) = faces.get(at) else {
+                return false;
+            };
+            for step in face.loops.iter().flatten().filter(|step| !rim(&step.curve)) {
+                for &other in map
+                    .get(&step.edge)
+                    .into_iter()
+                    .flatten()
+                    .filter(|&&o| o != at)
+                {
+                    if caps.contains(&other) {
+                        continue;
+                    }
+                    match faces.get(other) {
+                        Some(f) if cap(f) => caps.push(other),
+                        Some(_)
+                            if crossing_cylinder(
+                                model,
+                                edges,
+                                solid,
+                                at,
+                                step.edge,
+                                cylinder.direction,
+                            ) => {}
+                        _ => return false,
+                    }
+                }
+            }
+        }
+        true
+    };
+    (0..model.solids.len())
+        .any(|solid| closes(solid, cylinder.low, -1.0) || closes(solid, cylinder.high, 1.0))
 }
 
 /// Chords per full turn when an arc is walked as a polygon.

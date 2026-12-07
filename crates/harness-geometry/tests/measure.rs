@@ -240,6 +240,15 @@ fn a_drill_point_breaking_out_through_a_slope_leaves_the_hole_open() {
 }
 
 #[test]
+fn a_drill_point_breaking_out_into_a_relief_leaves_the_hole_open() {
+    let features = inspect("drill_point_relief.step", "model/step", None).features;
+    let [hole] = features.as_slice() else {
+        panic!("{features:?}");
+    };
+    assert_eq!(hole.through, Some(true), "{hole:?}");
+}
+
+#[test]
 fn feature_identifiers_are_stable_and_distinct() {
     let first = inspect("plate_with_hole.step", "model/step", None).features;
     let again = inspect("plate_with_hole.step", "model/step", None).features;
