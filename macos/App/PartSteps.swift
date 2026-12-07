@@ -594,12 +594,19 @@ private struct OptionRow: View {
                         .font(Typeface.mono(10.5)).foregroundStyle(delta > 0 ? Palette.warning : Palette.positive)
                 }
                 if let material = option.proposedMaterial {
-                    Button("Create revision in \(material)") {
-                        Task { await store.revise(revision, material: material, quantity: revision.quantity) }
+                    if store.state.isLatest(revision) {
+                        Button("Create revision in \(material)") {
+                            Task { await store.revise(revision, material: material, quantity: revision.quantity) }
+                        }
+                        .buttonStyle(PrimaryButtonStyle())
+                        .disabled(store.isBusy("revise:\(revision.id)"))
+                        .padding(.top, 4)
+                    } else {
+                        // A revision made from an older one would drop the later revisions' changes.
+                        Text("Switch to the latest revision to create one in \(material).")
+                            .font(Typeface.caption).foregroundStyle(Palette.tertiary).multilineTextAlignment(.trailing)
+                            .fixedSize(horizontal: false, vertical: true).padding(.top, 4)
                     }
-                    .buttonStyle(PrimaryButtonStyle())
-                    .disabled(store.isBusy("revise:\(revision.id)"))
-                    .padding(.top, 4)
                 }
             }
         }

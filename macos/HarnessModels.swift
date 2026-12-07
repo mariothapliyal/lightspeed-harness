@@ -427,6 +427,9 @@ struct WorkspaceState: Sendable, Equatable {
         part.revisions.last.flatMap { revisions[$0] }
     }
 
+    /// True when the revision is its part's newest. New revisions are made from the latest one only.
+    func isLatest(_ revision: RevisionRecord) -> Bool { part(revision.part)?.revisions.last == revision.id }
+
     /// The most recent evidence of one kind for a revision.
     func latestEvidence(_ check: String, for revision: String) -> EvidenceRecord? {
         latestByCheck["\(revision)\n\(check)"].flatMap { evidence[$0] }

@@ -203,7 +203,11 @@ private struct PartHeader: View {
                 .buttonStyle(GhostButtonStyle())
             Menu {
                 Button("Add a revision from a new file…") { store.importRequest = ImportRequest(existingPart: part.id) }
-                Button("Cross-check with an STL export…") { meshPrompt = true }
+                if isLatest {
+                    Button("Cross-check with an STL export…") { meshPrompt = true }
+                } else {
+                    Button("Cross-check: switch to the latest revision first") {}.disabled(true)
+                }
                 Divider()
                 Button("Reveal stored geometry in Finder") { revealGeometry() }
                 Button("Copy revision identifier") { copyToPasteboard(revision.id) }

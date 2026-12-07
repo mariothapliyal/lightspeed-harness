@@ -391,6 +391,13 @@ struct HarnessSmokeTest {
                                  "e3": record("dfm.check", true, [])]),
             "evidence_order": .array([.string("e1"), .string("e2"), .string("e3")])
         ]))
+        let twoRevisions = WorkspaceState(json: .object([
+            "parts": .object(["p": .object(["name": .string("P"), "revisions": .array([.string("r1"), .string("r2")])])]),
+            "revisions": .object(["r1": .object(["part": .string("p")]), "r2": .object(["part": .string("p")])])
+        ]))
+        precondition(twoRevisions.revisions["r1"].map(twoRevisions.isLatest) == false
+                     && twoRevisions.revisions["r2"].map(twoRevisions.isLatest) == true,
+                     "Only a part's newest revision is the latest")
         precondition(superseded.latestEvidence(for: "r").map(\.id) == ["e3", "e2"]
                      && superseded.latestEvidence(for: "r").allSatisfy(\.passed),
                      "Alerts come from the latest run of each check, not from superseded ones")
