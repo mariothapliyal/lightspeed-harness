@@ -2069,7 +2069,7 @@ fn check_shared_design_worker(tenants: usize, unsandboxed: bool) -> Result<(), E
     if tenants > 1 && unsandboxed {
         return Err(Error::invalid(
             "design worker",
-            "it is declared with \"sandbox\": \"none\", and the credentials name more than one tenant; serve one tenant, or declare a sandboxed design worker",
+            "it is declared with \"sandbox\": \"none\", and the credentials name more than one tenant; serve one tenant, from an account that can reach only that tenant's files, or declare a sandboxed design worker",
         ));
     }
     Ok(())
