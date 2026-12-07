@@ -18,6 +18,7 @@ use crate::assembly::CheckResult;
 use crate::canonical;
 use crate::design::{SourceKind, SubmissionRecord};
 use crate::error::{Error, Result};
+use crate::evidence::EvidenceContent;
 use crate::hub::{INSPECT_CHECK, REQUIREMENTS_CHECK};
 use crate::ids::{ActorId, BuildId, Digest, ProductId};
 use crate::product::{Item, Line, ProductEvent, ProductRevisionContent, ProductState, Route};
@@ -366,6 +367,20 @@ impl Collect {
             acceptable: false,
         });
     }
+}
+
+/// A made part's latest requirements check that did not pass only because of
+/// what the hub can never check: a finding a named person may accept, listing
+/// what was not checked.
+fn part_unchecked(part: &Digest, label: &str, evidence: &EvidenceContent) -> Option<Condition> {
+    (!evidence.passed && !evidence.unchecked.is_empty()).then(|| Condition {
+        key: format!("part:{part}:unchecked"),
+        text: format!(
+            "Made part {label}: the hub cannot check these, so the latest part requirements check did not pass: {}. A named person may accept them with gate.accept.",
+            evidence.unchecked.join("; ")
+        ),
+        acceptable: true,
+    })
 }
 
 fn outcome_word(outcome: Outcome) -> &'static str {
@@ -902,6 +917,23 @@ impl ProductState {
                         ),
                     ] {
                         match tenant.latest_check(part, check) {
+                            Some(evidence) if check == REQUIREMENTS_CHECK => {
+                                if let Some(unchecked) = part_unchecked(part, &label, evidence) {
+                                    out.evidence.insert(evidence.id()?);
+                                    out.missing.push(unchecked);
+                                } else if evidence.passed {
+                                    out.evidence.insert(evidence.id()?);
+                                    out.met(
+                                        format!("part:{part}:{check}"),
+                                        format!("Made part {label}: the latest {name} passed."),
+                                    );
+                                } else {
+                                    out.missing(
+                                        format!("part:{part}:{check}:failed"),
+                                        format!("Made part {label}: the latest {name} did not pass ({}). Fix it and run {command} again.", evidence.findings.join("; ")),
+                                    );
+                                }
+                            }
                             Some(evidence) if evidence.passed => {
                                 out.evidence.insert(evidence.id()?);
                                 out.met(
@@ -1286,7 +1318,7 @@ impl ProductState {
                 let refuse = || {
                     Error::invalid(
                         "acceptance",
-                        format!("{} is not a finding a person may accept: only a requirement not verified by measurement at pilot, or an assembly check at prototype that is uncertain because the hub cannot check a line or knows no mass for it, can be accepted, and only while the hub reports it", content.key),
+                        format!("{} is not a finding a person may accept: only a requirement not verified by measurement at pilot, an assembly check at prototype that is uncertain because the hub cannot check a line or knows no mass for it, or a made part's requirements the hub cannot check at production, can be accepted, and only while the hub reports it", content.key),
                     )
                 };
                 if content.level == Level::Prototype {
@@ -1301,6 +1333,29 @@ impl ProductState {
                         .find(|condition| condition.key == content.key)
                         .is_some_and(|condition| condition.acceptable)
                     {
+                        return Err(refuse());
+                    }
+                    return Ok(());
+                }
+                if content.level == Level::Production {
+                    // Only a made part whose latest requirements check the
+                    // production gate reports as unchecked.
+                    let part = content
+                        .key
+                        .strip_prefix("part:")
+                        .and_then(|rest| rest.strip_suffix(":unchecked"))
+                        .and_then(|text| Digest::parse(text).ok())
+                        .ok_or_else(refuse)?;
+                    let made = self.flatten(&content.product_revision)?.into_iter().any(
+                        |(item, route, _)| {
+                            route == Route::Make && item == Item::PartRevision(part.clone())
+                        },
+                    );
+                    let reported = tenant
+                        .latest_check(&part, REQUIREMENTS_CHECK)
+                        .and_then(|evidence| part_unchecked(&part, "", evidence))
+                        .is_some_and(|condition| condition.key == content.key);
+                    if !made || !reported {
                         return Err(refuse());
                     }
                     return Ok(());

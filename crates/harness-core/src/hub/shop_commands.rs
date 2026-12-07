@@ -333,6 +333,7 @@ impl Hub {
             passed,
             findings: findings.clone(),
             features: shape.holes.into_iter().map(|f| f.id).collect(),
+            unchecked: Vec::new(),
         };
         let id = evidence.id()?;
         let mut result = ToolResult::success(if passed {
