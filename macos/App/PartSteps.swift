@@ -22,6 +22,15 @@ struct InspectStep: View {
                     method(inspection).frame(maxWidth: .infinity)
                 }
             }
+        } else if let recorded = store.state.latestEvidence("geometry.inspect", for: revision.id) {
+            // The log holds an inspection but its stored report cannot be read or fails its hash check.
+            Panel("Inspection") {
+                EmptyState(icon: "exclamationmark.triangle", title: "The stored inspection report cannot be read",
+                           message: "The log records an inspection (\(Format.short(recorded.id))) but its report file is missing or damaged. Verify Ledger in Activity shows which. Inspecting again records a new one.") {
+                    CommandButton("Inspect again", systemImage: "viewfinder", key: "inspect:\(revision.id)") { Task { await store.inspect(revision.id) } }
+                        .buttonStyle(AccentButtonStyle())
+                }
+            }
         } else {
             Panel("Inspection") {
                 EmptyState(icon: "viewfinder", title: "Not inspected yet",
