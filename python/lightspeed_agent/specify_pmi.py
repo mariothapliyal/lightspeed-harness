@@ -141,12 +141,32 @@ def hole(feature: dict) -> dict:
         "through": record.get("bottom") == "through",
         "axis_point_mm": vector(record.get("location"), "hole location"),
         "axis_direction": vector(record.get("axis"), "hole axis"),
-        "recesses": [
-            {"kind": kind, "diameter_mm": finite(recess.get("diameter"), f"{kind} diameter"),
-             "depth_mm": finite(recess.get("depth"), f"{kind} depth")}
-            for kind in ("cbore", "spotface") if isinstance(recess := record.get(kind), dict)
-        ],
+        "recesses": recesses(record),
+        "countersink": countersink(record.get("csink")),
     }
+
+
+def recesses(record: dict) -> list[dict]:
+    """Every cylindrical recess of a hole: its spotface, counterbore and each wider step above them.
+    Specify PMI states one counterbore at both ends of a through hole once, with a face at each end;
+    that is two recesses, the second at the far end."""
+    found = [(kind, recess) for kind in ("cbore", "spotface") if isinstance(recess := record.get(kind), dict)]
+    found += [(f"step{n}", step) for n, step in enumerate(record.get("outer_steps") or [], 1) if isinstance(step, dict)]
+    out = []
+    for kind, recess in found:
+        size = {"kind": kind, "diameter_mm": finite(recess.get("diameter"), f"{kind} diameter"),
+                "depth_mm": finite(recess.get("depth"), f"{kind} depth")}
+        both = record.get("bottom") == "through" and len(recess.get("faces") or []) == 2
+        out += [{**size, "end": end} for end in (("near", "far") if both else ("near",))]
+    return out
+
+
+def countersink(csink: Any) -> dict | None:
+    if not isinstance(csink, dict):
+        return None
+    return {"major_diameter_mm": finite(csink.get("major_diameter"), "countersink diameter"),
+            "included_angle_deg": finite(csink.get("included_angle"), "countersink angle"),
+            "depth_mm": finite(csink.get("depth"), "countersink depth")}
 
 
 def file_requirements(stated: dict) -> list[dict]:
@@ -219,16 +239,25 @@ def same_axis(a: dict, b: dict, tol: float) -> bool:
 
 
 def pieces(pmi: dict) -> list[dict]:
-    """A hole's cylinders from its rim, widest first: any spotface, counterbore, then the bore below them."""
+    """A hole's cylinders in order down its axis from the rim: the recesses at the rim widest first, the
+    bore, then any recesses at the far end, narrowest first. A countersink is a cone, not one of them."""
     direction = unit(pmi["axis_direction"]) or [0.0, 0.0, 0.0]
     down, out = 0.0, []
-    for recess in sorted(pmi.get("recesses", []), key=lambda r: -r["diameter_mm"]):
-        out.append({"id": f"{pmi['id']}:{recess['kind']}", "diameter_mm": recess["diameter_mm"], "through": True,
-                    "axis_point_mm": [p + d * down for p, d in zip(pmi["axis_point_mm"], direction)],
-                    "axis_direction": pmi["axis_direction"], "length_mm": recess["depth_mm"]})
-        down += recess["depth_mm"]
-    out.append({**pmi, "axis_point_mm": [p + d * down for p, d in zip(pmi["axis_point_mm"], direction)],
-                "length_mm": pmi["depth_mm"]})
+
+    def piece(id_: str, diameter: float, length: float, **rest: Any) -> None:
+        nonlocal down
+        out.append({"id": id_, "diameter_mm": diameter, "through": True, "axis_direction": pmi["axis_direction"],
+                    **rest, "axis_point_mm": [p + d * down for p, d in zip(pmi["axis_point_mm"], direction)],
+                    "length_mm": length})
+        down += length
+
+    near = [r for r in pmi.get("recesses", []) if r.get("end", "near") == "near"]
+    far = [r for r in pmi.get("recesses", []) if r.get("end") == "far"]
+    for recess in sorted(near, key=lambda r: -r["diameter_mm"]):
+        piece(f"{pmi['id']}:{recess['kind']}", recess["diameter_mm"], recess["depth_mm"])
+    piece(pmi["id"], pmi["diameter_mm"], pmi["depth_mm"], through=pmi["through"])
+    for recess in sorted(far, key=lambda r: r["diameter_mm"]):
+        piece(f"{pmi['id']}:{recess['kind']}:far", recess["diameter_mm"], recess["depth_mm"])
     return out
 
 
@@ -348,7 +377,14 @@ def describe_pmi(entry: dict) -> str:
 def describe_hole(hole_: dict) -> str:
     x, y, z = (round(v, 3) + 0.0 for v in hole_["axis_point_mm"])
     through = " through" if hole_["through"] else ""
-    return f"the Ø{hole_['diameter_mm']:g} hole {hole_['depth_mm']:g} deep{through} at ({x:g}, {y:g}, {z:g})"
+    said = f"the Ø{hole_['diameter_mm']:g} hole {hole_['depth_mm']:g} deep{through} at ({x:g}, {y:g}, {z:g})"
+    for recess in hole_.get("recesses", []):
+        far = " at the far end" if recess.get("end") == "far" else ""
+        said += f", recessed Ø{recess['diameter_mm']:g} x {recess['depth_mm']:g}{far}"
+    if sink := hole_.get("countersink"):
+        said += (f", countersunk Ø{sink['major_diameter_mm']:g} x {sink['included_angle_deg']:g}°"
+                 f" {sink['depth_mm']:g} deep")
+    return said
 
 
 def hole_faces(hole_id: str) -> set[int]:

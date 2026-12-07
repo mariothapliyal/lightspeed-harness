@@ -271,6 +271,39 @@ class CrossCheck(unittest.TestCase):
                   reader_hole(id="spotface", diameter_mm=20.0, length_mm=1.0, axis_origin_mm=[0.0, 0.0, 11.0])]
         self.assertTrue(cross_check([stepped], reader)["passed"])
 
+    def test_every_recess_and_a_countersink_are_kept(self):
+        # As specify-pmi 0.4.0 reads recessed_holes.step: a Ø6 hole counterbored Ø12 x 3 at both ends, a Ø4
+        # hole under a Ø8 x 2 counterbore and a Ø12 x 2 step, and a Ø6 hole countersunk Ø12 x 90°.
+        both = specify_pmi.hole({"id": "holes:8.12.20", "record": {
+            "diameter": 6.0, "depth": 14.0, "bottom": "through", "location": [15.0, 0.0, 10.0],
+            "axis": [0.0, 0.0, -1.0], "cbore": {"diameter": 12.0, "depth": 3.0, "faces": [8, 12]},
+            "spotface": None, "csink": None}})
+        reader = [reader_hole(id="bottom", diameter_mm=12.0, length_mm=3.0, axis_origin_mm=[15.0, 0.0, -10.0]),
+                  reader_hole(id="bore", diameter_mm=6.0, length_mm=14.0, axis_origin_mm=[15.0, 0.0, -7.0]),
+                  reader_hole(id="top", diameter_mm=12.0, length_mm=3.0, axis_origin_mm=[15.0, 0.0, 7.0])]
+        check = cross_check([both], reader)
+        self.assertTrue(check["passed"], check)
+        self.assertEqual([r["end"] for r in both["recesses"]], ["near", "far"])
+        stepped = specify_pmi.hole({"id": "holes:6.10.19", "record": {
+            "diameter": 4.0, "depth": 16.0, "bottom": "through", "location": [0.0, -10.0, 10.0],
+            "axis": [0.0, 0.0, -1.0], "cbore": {"diameter": 8.0, "depth": 2.0, "faces": [19]}, "spotface": None,
+            "outer_steps": [{"diameter": 12.0, "depth": 2.0, "faces": [6]}], "csink": None}})
+        reader = [reader_hole(id="bore", diameter_mm=4.0, length_mm=16.0, axis_origin_mm=[0.0, -10.0, -10.0]),
+                  reader_hole(id="cbore", diameter_mm=8.0, length_mm=2.0, axis_origin_mm=[0.0, -10.0, 6.0]),
+                  reader_hole(id="step", diameter_mm=12.0, length_mm=2.0, axis_origin_mm=[0.0, -10.0, 8.0])]
+        self.assertTrue(cross_check([stepped], reader)["passed"])
+        self.assertFalse(cross_check([stepped], reader[:2])["passed"])
+        sunk = specify_pmi.hole({"id": "holes:13", "record": {
+            "diameter": 6.0, "depth": 17.0, "bottom": "through", "location": [0.0, 10.0, 7.0],
+            "axis": [0.0, 0.0, -1.0], "cbore": None, "spotface": None,
+            "csink": {"major_diameter": 12.0, "included_angle": 90.0, "depth": 3.0, "faces": [9]}}})
+        self.assertEqual(sunk["countersink"],
+                         {"major_diameter_mm": 12.0, "included_angle_deg": 90.0, "depth_mm": 3.0})
+        self.assertIsNone(stepped["countersink"])
+        self.assertEqual(specify_pmi.describe_hole(both),
+                         "the Ø6 hole 14 deep through at (15, 0, 10), recessed Ø12 x 3, recessed Ø12 x 3 at the far end")
+        self.assertTrue(specify_pmi.describe_hole(sunk).endswith(", countersunk Ø12 x 90° 3 deep"))
+
     def test_a_hole_only_one_side_finds_is_a_finding(self):
         self.assertEqual(cross_check([], [reader_hole()])["only_reader"], ["hole-1"])
         self.assertEqual(cross_check([pmi_hole()], [])["only_specify_pmi"], ["holes:6"])
@@ -300,6 +333,18 @@ class RealEngine(unittest.TestCase):
                 check = cross_check(result["holes"], specify_pmi.reader_features(hub, "part", FIXTURES / name))
             self.assertTrue(check["passed"], (name, check))
             self.assertEqual(len(check["agreed"]), 2, name)
+
+    def test_every_recess_matches_the_hub_reader(self):
+        from lightspeed_agent.hub import Hub
+
+        result = specify_pmi.analyse(Path(ENGINE), FIXTURES / "recessed_holes.step")
+        with tempfile.TemporaryDirectory() as folder:
+            hub = Hub(Path(folder) / "data", "shop", "tester", lsh=lsh_path())
+            check = cross_check(result["holes"], specify_pmi.reader_features(hub, "part", FIXTURES / "recessed_holes.step"))
+        self.assertTrue(check["passed"], check)
+        self.assertEqual(len(check["agreed"]), 9)
+        self.assertEqual([h["countersink"] for h in result["holes"] if h["countersink"]],
+                         [{"major_diameter_mm": 12.0, "included_angle_deg": 90.0, "depth_mm": 3.0}])
 
     def test_pmi_it_wrote_is_read_back_as_file_requirements(self):
         with tempfile.TemporaryDirectory() as folder:
