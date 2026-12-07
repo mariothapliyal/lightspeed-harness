@@ -76,17 +76,30 @@ class Contract(unittest.TestCase):
             self.assertLessEqual(names, {"PATH", "HOME", "PWD", "SHLVL", "_", "OLDPWD"})
 
     def test_stated_pmi_is_a_draft_and_suggestions_stay_suggestions(self):
-        result = report(analysis("s", part={"material": "Aluminium 6061-T6", "surface_finish": "Ra 1.6",
+        result = report(analysis("s", part={"material": "Aluminium 6061-T6", "surface_finish": "Ra 1.6 um",
                                             "general_tolerance": "ISO 2768-m"},
                                  table={"rows": [{"id": "part.coating", "state": "gap", "open": True,
                                                   "suggestion": "none"}]}), "s")
         self.assertEqual(result["evidence"], "advisory")
         kinds = {draft["requirement"]["kind"]: draft for draft in result["requirements"]}
         self.assertEqual(kinds["material"]["requirement"]["spec"], "Aluminium 6061-T6")
-        self.assertEqual(kinds["surface_finish"]["requirement"]["ra_max"], "1.6 um")
+        self.assertEqual(kinds["surface_finish"]["requirement"]["ra_max"], {"value": 1.6, "unit": "um"})
         self.assertTrue(all(d["source"] == "file" and not d["confirmed"] for d in result["requirements"]))
         self.assertEqual(result["questions"], [{"id": "part.coating", "suggestion": "none",
                                                 "suggestion_is": "tool_suggestion"}])
+
+        # Microinch surface finish converts to exact Length in inches without guessing um.
+        uin = report(analysis("s", part={"surface_finish": "Ra 63 uin"}), "s")
+        self.assertEqual(uin["requirements"][0]["requirement"]["kind"], "surface_finish")
+        self.assertEqual(uin["requirements"][0]["requirement"]["ra_max"]["unit"], "in")
+        self.assertAlmostEqual(uin["requirements"][0]["requirement"]["ra_max"]["value"], 63e-6, places=12)
+        self.assertEqual(uin["questions"], [])
+
+        # Unitless Ra must never guess um; it becomes a note plus an open unit question.
+        unitless = report(analysis("s", part={"surface_finish": "Ra 63"}), "s")
+        self.assertEqual(unitless["requirements"][0]["requirement"],
+                         {"kind": "note", "text": "surface finish: Ra 63"})
+        self.assertIn("part.surface_finish_unit", {q["id"] for q in unitless["questions"]})
 
     def test_each_part_note_is_kept(self):
         result = report(analysis("s", part={"notes": ["Break all edges", "Deburr"]}), "s")
@@ -133,11 +146,34 @@ class Contract(unittest.TestCase):
         self.assertEqual((code, json.loads(out.getvalue())),
                          (2, {"status": "refused", "reason": f"no specify-pmi at {missing}"}))
 
-    def test_a_non_finite_hole_is_refused(self):
+    def test_a_non_finite_or_invalid_hole_is_refused(self):
         feature = {"id": "holes:1", "family": "holes", "record": {"diameter": float("nan"), "depth": 1,
                    "location": [0, 0, 0], "axis": [0, 0, 1]}}
         with self.assertRaisesRegex(SpecifyPmiError, "finite"):
             report(analysis("s", features=[feature]), "s")
+        for bad_record in (
+            {"diameter": -5, "depth": 1, "location": [0, 0, 0], "axis": [0, 0, 1]},
+            {"diameter": 5, "depth": 0, "location": [0, 0, 0], "axis": [0, 0, 1]},
+            {"diameter": 5, "depth": 1, "location": [0, 0, 0], "axis": [0, 0, 0]},
+        ):
+            with self.assertRaises(SpecifyPmiError):
+                report(analysis("s", features=[{"id": "holes:1", "family": "holes", "record": bad_record}]), "s")
+
+    def test_reader_features_refuses_when_inspection_did_not_pass(self):
+        from unittest import mock
+        from lightspeed_agent.hub import Hub, ToolResult
+
+        with tempfile.TemporaryDirectory() as folder:
+            hub = Hub(Path(folder) / "data", "shop", "tester", lsh=lsh_path())
+            failed = ToolResult(
+                ok=True,
+                summary="Inspection failed",
+                findings=("open shell",),
+                metadata={"passed": False, "features": []},
+            )
+            with mock.patch.object(Hub, "inspect_geometry", return_value=failed):
+                with self.assertRaisesRegex(SpecifyPmiError, "failed geometry inspection"):
+                    specify_pmi.reader_features(hub, "plate", PLATE)
 
 
 class CrossCheck(unittest.TestCase):
@@ -227,7 +263,8 @@ class RealEngine(unittest.TestCase):
             result = specify_pmi.analyse(Path(ENGINE), written)
         requirements = [d["requirement"] for d in result["requirements"]]
         self.assertIn({"kind": "material", "spec": "Aluminium 6061-T6"}, requirements)
-        self.assertIn({"kind": "surface_finish", "ra_max": "1.6 um"}, requirements)
+        self.assertIn({"kind": "note", "text": "surface finish: Ra 1.6"}, requirements)
+        self.assertIn("part.surface_finish_unit", {q["id"] for q in result["questions"]})
         self.assertNotIn("part.material", {q["id"] for q in result["questions"]})
 
 

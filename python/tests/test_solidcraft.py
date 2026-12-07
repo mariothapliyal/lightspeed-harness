@@ -227,11 +227,14 @@ class Recording(HubCase):
         step = PLATE.read_bytes() + b"\n"
         (self.folder / "plate.txt").write_bytes(step)
         self.hub.add_artifact(self.folder / "plate.txt", "text/plain").require()
+        artifacts_before = dict(self.hub.verify()["artifacts"])
         with self.stand_in(step=step):
             code, refused = self.run_edit()
         self.assertEqual(code, 1, refused)
         self.assertIn("'text/plain'", refused["reason"])
         self.assertEqual(list(self.hub.verify()["revisions"]), [self.parent])
+        # No orphan candidate.sc or check.json artifact was uploaded before the refusal.
+        self.assertEqual(self.hub.verify()["artifacts"], artifacts_before)
 
     def test_what_is_recorded_is_the_copy_the_reader_measured(self):
         measured = []
@@ -282,6 +285,40 @@ class Recording(HubCase):
             self.assertIn("give --root and --actor", refused["reason"])
             propose.assert_not_called()
         self.assertEqual(len(self.hub.verify()["revisions"]), 1)
+
+    def test_reader_measure_refuses_failed_inspection_and_record_preserves_parent_units_and_artifacts(self):
+        from lightspeed_agent.hub import ToolResult
+
+        failed = ToolResult(
+            ok=True,
+            summary="Inspection failed",
+            findings=("non-manifold solid",),
+            metadata={"passed": False, "measurements": {"volume_mm3": PLATE_VOLUME_MM3}},
+        )
+        with patch.object(Hub, "inspect_geometry", return_value=failed):
+            with self.assertRaisesRegex(EditRefused, "failed geometry inspection"):
+                solidcraft.reader_measure(self.hub, "plate", PLATE)
+
+        # Parent revision with an extra mesh artifact and unit preserves both on the child revision.
+        mesh = self.folder / "mesh.stl"
+        mesh.write_bytes(b"solid x\nendsolid x\n")
+        mesh_digest = self.hub.add_artifact(mesh, "model/stl").require().artifacts[0]
+        native = self.hub.add_artifact(self.design, "application/octet-stream").require().artifacts[0]
+        geometry = self.hub.add_artifact(PLATE, "model/step").require().artifacts[0]
+        self.parent = self.hub.create_revision(
+            "plate",
+            parent=self.parent,
+            artifacts={"native": native, "geometry": geometry, "mesh": mesh_digest},
+            units={"mesh": "mm"},
+            material="6061-T6",
+            quantity=4,
+        ).require().metadata["revision"]
+        with self.stand_in():
+            code, report = self.run_edit()
+        self.assertEqual(code, 0, report)
+        child = self.hub.verify()["revisions"][report["revision"]]
+        self.assertEqual(child["artifacts"]["mesh"], mesh_digest)
+        self.assertEqual(child["units"], {"mesh": "mm"})
 
 
 @unittest.skipUnless(ENGINE, "set LSH_SOLIDCRAFT_TEST_BIN to the pinned release executable")
