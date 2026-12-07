@@ -1603,12 +1603,16 @@ impl ProductState {
             .versions
             .as_ref()
             .is_some_and(|current| current.versions == content.versions);
-        if record.level > DesignLevel::D1 && in_force && content.qualifies(record.level).is_err() {
-            result.findings.push(format!(
-                "This run, with the versions in force, does not qualify class {} for its set level {}, so the class counts as D1 until a named person names a qualifying run.",
-                content.class,
-                record.level.as_str()
-            ));
+        // The same test the cap uses (`later_unqualified`): only a failed
+        // task at or below the set level counts against the class.
+        if record.level > DesignLevel::D1 && in_force {
+            if let Err(why) = content.failed_at_or_below(record.level) {
+                result.findings.push(format!(
+                    "This run, with the versions in force, counts against class {} at its set level {}: {why}. The class counts as D1 until a named person names a later qualifying run with autonomy.set_level.",
+                    content.class,
+                    record.level.as_str()
+                ));
+            }
         }
         result.findings.push("The hub records what the stored report says. It did not run the tasks and cannot rerun them.".to_owned());
         Ok((

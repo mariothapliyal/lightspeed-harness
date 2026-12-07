@@ -2224,8 +2224,9 @@ fn a_later_run_counts_against_a_class_only_when_it_failed_a_task_at_or_below_the
         Some(&full),
     ));
     assert_eq!(shown(hub, "bolted")["effective_level"], "D2");
-    // Another one after the raise: the class stays at D2.
-    ok(record_run(
+    // Another one after the raise: the class stays at D2, and the reply
+    // does not say it counts as D1.
+    let again = ok(record_run(
         hub,
         "agent-1",
         &report(
@@ -2235,6 +2236,11 @@ fn a_later_run_counts_against_a_class_only_when_it_failed_a_task_at_or_below_the
             &[("single-plate", "D1", true)],
         ),
     ));
+    assert!(
+        !again.findings.iter().any(|f| f.contains("counts as D1")),
+        "{:?}",
+        again.findings
+    );
     // A run that fails only a task above the set level does not count either.
     ok(record_run(
         hub,
@@ -2251,8 +2257,9 @@ fn a_later_run_counts_against_a_class_only_when_it_failed_a_task_at_or_below_the
         ),
     ));
     assert_eq!(shown(hub, "bolted")["effective_level"], "D2");
-    // A run that fails a task at or below the set level caps the class.
-    ok(record_run(
+    // A run that fails a task at or below the set level caps the class,
+    // and its reply says so.
+    let weak = ok(record_run(
         hub,
         "agent-1",
         &report(
@@ -2262,6 +2269,11 @@ fn a_later_run_counts_against_a_class_only_when_it_failed_a_task_at_or_below_the
             &[("single-plate", "D1", false)],
         ),
     ));
+    assert!(
+        weak.findings.iter().any(|f| f.contains("counts as D1")),
+        "{:?}",
+        weak.findings
+    );
     let class = shown(hub, "bolted");
     assert_eq!(class["effective_level"], "D1", "{class:#}");
     assert!(class["reason"].as_str().unwrap().contains("single-plate"));
