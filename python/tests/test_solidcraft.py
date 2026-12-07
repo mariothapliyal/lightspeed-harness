@@ -1,4 +1,4 @@
-"""Prototype contract tests; set LSH_SOLIDCRAFT_TEST_BIN to also run the real engine."""
+"""Edit worker contract tests; set LSH_SOLIDCRAFT_TEST_BIN to also run the real engine (CI does)."""
 
 import contextlib
 import io
@@ -12,8 +12,10 @@ import unittest
 from unittest.mock import patch
 
 from lightspeed_agent import Hub
+from lightspeed_agent import solidcraft
 from lightspeed_agent.solidcraft import (
-    Edit, EditRefused, MachiningLimits, checker, file_digest, main, reference, rounded_prism, run_engine,
+    Edit, EditRefused, MachiningLimits, checker, file_digest, find_binary, main, reference, rounded_prism,
+    run_engine,
 )
 
 from .support import HubCase
@@ -26,13 +28,17 @@ POCKET = {"kind": "rectangular_pocket_depth", "parameter": "pocket_depth",
 LIMITS = {"min_wall_mm": 1, "min_floor_mm": 1,
           "max_hole_depth_to_diameter": 3, "max_pocket_depth_to_diameter": 3}
 ENGINE = os.environ.get("LSH_SOLIDCRAFT_TEST_BIN")
+PLATE = Path(__file__).resolve().parents[2] / "crates" / "harness-geometry" / "tests" / "fixtures" / "plate_with_hole.step"
+# plate_with_hole.step as CadQuery/OCCT measures it: 100 x 60 x 10 mm with one 20 mm bore.
+PLATE_VOLUME_MM3 = 60000 - math.pi * 100 * 10
+PLATE_BOUNDS_MM = (-50.0, -30.0, -5.0, 50.0, 30.0, 5.0)
 
 
-def invoke(binary, design, baseline, request, out, limits):
+def invoke(binary, design, baseline, request, out, limits, *extra):
     printed = io.StringIO()
     with contextlib.redirect_stdout(printed):
-        code = main(["--solidcraft", str(binary), "--tenant", "acme", "--limits", str(limits),
-                     str(design), str(baseline), str(request), str(out)])
+        code = main([*(["--solidcraft", str(binary)] if binary else []), "--tenant", "acme",
+                     "--limits", str(limits), *extra, str(design), str(baseline), str(request), str(out)])
     return code, json.loads(printed.getvalue())
 
 
@@ -114,6 +120,168 @@ class Contract(unittest.TestCase):
                    side_effect=subprocess.TimeoutExpired("solidcraft-cli", 30)):
             with self.assertRaisesRegex(EditRefused, "timed out"):
                 run_engine(Path("/engine"), Path("/scratch"), "--in", "source.sc")
+
+
+class DefaultBinary(unittest.TestCase):
+    def test_the_binary_comes_from_the_flag_then_the_environment_then_the_path(self):
+        with patch.dict(os.environ, {"LSH_SOLIDCRAFT_BIN": "/opt/sc/solidcraft-cli"}):
+            self.assertEqual(find_binary(Path("/given")), Path("/given"))
+            self.assertEqual(find_binary(None), Path("/opt/sc/solidcraft-cli"))
+        with tempfile.TemporaryDirectory() as directory:
+            on_path = Path(directory) / "solidcraft-cli"
+            on_path.write_bytes(b"#!/bin/sh\n")
+            on_path.chmod(0o755)
+            with patch.dict(os.environ, {"LSH_SOLIDCRAFT_BIN": "", "PATH": directory}):
+                self.assertEqual(find_binary(None), on_path)
+            with patch.dict(os.environ, {"LSH_SOLIDCRAFT_BIN": "", "PATH": str(Path(directory) / "none")}):
+                with self.assertRaisesRegex(EditRefused, "no SolidCraft binary"):
+                    find_binary(None)
+
+    def test_an_unpinned_default_binary_is_refused_before_it_runs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fake = root / "solidcraft-cli"
+            fake.write_bytes(b"not the pinned release")
+            for name, text in (("part.sc", "source"), ("part.step", "baseline"),
+                               ("edit.json", json.dumps(HOLE)), ("limits.json", json.dumps(LIMITS))):
+                (root / name).write_text(text, encoding="utf-8")
+            with patch.dict(os.environ, {"LSH_SOLIDCRAFT_BIN": str(fake)}), \
+                    patch("lightspeed_agent.solidcraft.subprocess.run") as run:
+                code, refused = invoke(None, root / "part.sc", root / "part.step", root / "edit.json",
+                                       root / "out", root / "limits.json")
+            self.assertEqual(code, 1)
+            self.assertIn("SolidCraft 0.57.0", refused["reason"])
+            run.assert_not_called()
+
+
+class Recording(HubCase):
+    """Recording a checked candidate through the hub, with the engine and checker stood in."""
+
+    def setUp(self):
+        super().setUp()
+        self.design = self.folder / "part.sc"
+        self.design.write_bytes(b"made-up native design\n")
+        self.request = self.folder / "edit.json"
+        self.request.write_text(json.dumps(HOLE), encoding="utf-8")
+        self.limits = self.folder / "limits.json"
+        self.limits.write_text(json.dumps(LIMITS), encoding="utf-8")
+        self.assertTrue(self.hub._command(["create-part", "plate", "Plate"]).ok)
+        native = self.hub.add_artifact(self.design, "application/octet-stream").require().artifacts[0]
+        geometry = self.hub.add_artifact(PLATE, "model/step").require().artifacts[0]
+        result = self.hub._command(["create-revision", "plate", f"--artifact=native={native}",
+                                    f"--artifact=geometry={geometry}", "--material=6061-T6", "--quantity=4"])
+        self.parent = result.require().metadata["revision"]
+
+    def stand_in(self, volume=PLATE_VOLUME_MM3, step=PLATE.read_bytes()):
+        """Publishes the plate itself as the candidate, with the prediction a real run would carry."""
+
+        def propose(binary, design, baseline, request, output, tenant, limits):
+            output.mkdir()
+            (output / "candidate.sc").write_bytes(b"made-up edited design\n")
+            (output / "candidate.step").write_bytes(step)
+            report = {"status": "checked_candidate", "tenant": tenant,
+                      "check": {"expected_volume_mm3": volume, "expected_bounds_mm": PLATE_BOUNDS_MM}}
+            (output / "check.json").write_text(json.dumps(report), encoding="utf-8")
+            return report
+
+        return patch("lightspeed_agent.solidcraft.propose", side_effect=propose)
+
+    def run_edit(self, design=None, *, root=True):
+        hub = ["--root", str(self.root)] if root else []
+        return invoke(Path("/engine"), design or self.design, PLATE, self.request, self.folder / "candidate",
+                      self.limits, "--parent", self.parent, *hub, "--actor", "agent-1", "--lsh", self.hub.lsh)
+
+    def test_a_checked_candidate_becomes_a_child_revision_the_hub_measures(self):
+        with self.stand_in():
+            code, report = self.run_edit()
+        self.assertEqual(code, 0, report)
+        self.assertEqual(report["status"], "recorded")
+        self.assertTrue(report["reader"]["agrees_with_prediction"])
+        self.assertAlmostEqual(report["reader"]["volume_mm3"], PLATE_VOLUME_MM3, places=6)
+        child = self.hub.verify()["revisions"][report["revision"]]
+        self.assertEqual(child["parent"], self.parent)
+        self.assertEqual((child["material"], child["quantity"]), ("6061-T6", 4))
+        self.assertEqual(child["artifacts"], report["artifacts"])
+        self.assertEqual(set(child["artifacts"]), {"native", "geometry", "edit-check"})
+        self.assertEqual(child["artifacts"]["edit-check"], file_digest(self.folder / "candidate" / "check.json"))
+
+    def test_a_part_named_like_an_option_is_recorded(self):
+        self.assertTrue(self.hub._command(["create-part", "--", "-plate", "Plate"]).ok)
+        native = self.hub.add_artifact(self.design, "application/octet-stream").require().artifacts[0]
+        geometry = self.hub.add_artifact(PLATE, "model/step").require().artifacts[0]
+        self.parent = self.hub._command(["create-revision", f"--artifact=native={native}",
+                                         f"--artifact=geometry={geometry}", "--", "-plate"]).require().metadata["revision"]
+        with self.stand_in():
+            code, report = self.run_edit()
+        self.assertEqual(code, 0, report)
+        self.assertEqual(self.hub.verify()["revisions"][report["revision"]]["part"], "-plate")
+
+    def test_a_design_that_is_not_native_is_refused_with_a_parent_too(self):
+        renamed = self.folder / "part.txt"
+        renamed.write_bytes(self.design.read_bytes())
+        code, refused = self.run_edit(renamed)
+        self.assertEqual(code, 1, refused)
+        self.assertIn(".sc", refused["reason"])
+
+    def test_a_candidate_the_hub_holds_as_another_type_is_not_recorded(self):
+        step = PLATE.read_bytes() + b"\n"
+        (self.folder / "plate.txt").write_bytes(step)
+        self.hub.add_artifact(self.folder / "plate.txt", "text/plain").require()
+        with self.stand_in(step=step):
+            code, refused = self.run_edit()
+        self.assertEqual(code, 1, refused)
+        self.assertIn("'text/plain'", refused["reason"])
+        self.assertEqual(list(self.hub.verify()["revisions"]), [self.parent])
+
+    def test_what_is_recorded_is_the_copy_the_reader_measured(self):
+        measured = []
+        real = solidcraft.reader_measure
+
+        def swap_after(hub, part, step):
+            result = real(hub, part, step)
+            measured.append(file_digest(step))
+            (self.folder / "candidate" / "candidate.step").write_bytes(b"ISO-10303-21; swapped\n")
+            return result
+
+        with self.stand_in(), patch("lightspeed_agent.solidcraft.reader_measure", side_effect=swap_after):
+            code, report = self.run_edit()
+        self.assertEqual(code, 0, report)
+        self.assertEqual(report["artifacts"]["geometry"], measured[0])
+        self.assertEqual(measured[0], file_digest(PLATE))
+
+    def test_the_worker_edits_the_copies_it_checked(self):
+        seen = []
+
+        def snapshot(binary, design, baseline, request, output, tenant, limits):
+            seen.append((design.read_bytes(), design != self.design))
+            raise EditRefused("stop after the snapshot")
+
+        with patch("lightspeed_agent.solidcraft.propose", side_effect=snapshot):
+            code, _ = self.run_edit()
+        self.assertEqual(code, 1)
+        self.assertEqual(seen, [(self.design.read_bytes(), True)])
+
+    def test_a_candidate_the_reader_measures_differently_is_flagged(self):
+        with self.stand_in(volume=PLATE_VOLUME_MM3 + 0.01):
+            code, report = self.run_edit()
+        self.assertEqual(code, 1, report)
+        self.assertEqual(report["status"], "reader_disagrees")
+        self.assertIn("nothing was recorded", report["reason"])
+        self.assertFalse(report["reader"]["agrees_with_prediction"])
+        self.assertEqual(list(self.hub.verify()["revisions"]), [self.parent])
+
+    def test_only_the_parent_revisions_own_files_are_edited(self):
+        other = self.folder / "other.sc"
+        other.write_bytes(b"a different design\n")
+        with self.stand_in() as propose:
+            code, refused = self.run_edit(other)
+            self.assertEqual(code, 1, refused)
+            self.assertIn("native file is not the one in revision", refused["reason"])
+            code, refused = self.run_edit(root=False)
+            self.assertEqual(code, 1, refused)
+            self.assertIn("give --root and --actor", refused["reason"])
+            propose.assert_not_called()
+        self.assertEqual(len(self.hub.verify()["revisions"]), 1)
 
 
 @unittest.skipUnless(ENGINE, "set LSH_SOLIDCRAFT_TEST_BIN to the pinned release executable")
@@ -201,6 +369,25 @@ class RealEngine(HubCase):
         self.assertIn("edit-check", revisions[child]["artifacts"])
         isolated = Hub(self.root, "other", "agent-1", lsh=self.hub.lsh)
         self.assertFalse(isolated.verify()["revisions"])
+
+    def test_a_checked_edit_is_recorded_through_the_hub_and_measured_by_its_reader(self):
+        self.assertTrue(self.hub._command(["create-part", "plate", "Plate"]).ok)
+        parent = self.revision(self.design, self.baseline)
+        request = self.folder / "edit.json"
+        request.write_text(json.dumps(HOLE), encoding="utf-8")
+        limits = self.folder / "limits.json"
+        limits.write_text(json.dumps(LIMITS), encoding="utf-8")
+        code, report = invoke(self.engine, self.design, self.baseline, request, self.folder / "recorded", limits,
+                              "--parent", parent, "--root", str(self.root), "--actor", "agent-1",
+                              "--lsh", self.hub.lsh)
+        self.assertEqual(code, 0, report)
+        self.assertEqual(report["status"], "recorded")
+        self.assertTrue(report["reader"]["agrees_with_prediction"])
+        self.assertAlmostEqual(report["candidate"]["check"]["removed_mm3"], 282.7433388, places=5)
+        child = self.hub.verify()["revisions"][report["revision"]]
+        self.assertEqual(child["parent"], parent)
+        self.assertEqual(child["artifacts"]["geometry"],
+                         report["candidate"]["candidate_sha256"]["candidate.step"])
 
     def test_refuses_ambiguous_targets_wrong_hole_and_stale_baseline(self):
         edits = [

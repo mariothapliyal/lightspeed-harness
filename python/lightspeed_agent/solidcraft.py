@@ -1,4 +1,8 @@
-"""Local, opt-in Phase 3 worker. It generates candidates, not revisions."""
+"""Phase 3 edit worker on SolidCraft, the default CAD engine.
+
+It proposes one edit as a candidate checked by CadQuery/OCCT. Given a parent
+revision, it records the candidate through the hub as a child revision, which
+the hub then measures with its own STEP reader against the prediction."""
 
 from __future__ import annotations
 
@@ -19,9 +23,11 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Sequence
 
-SOLIDCRAFT_VERSION = "0.51.2"
+from .hub import Hub, HubError, Refused
+
+SOLIDCRAFT_VERSION = "0.57.0"
 # solidcraft-cli inside the official Linux x86_64 release tarball.
-SOLIDCRAFT_SHA256 = "a2d30d0dcf23e10d7f0bf9f0cf56915ffc30317cfbbaf36ce46211747cf6603a"
+SOLIDCRAFT_SHA256 = "d18c850d6e06f2190735f7f1794bb668ef92bad6757cc1481e376221bf9f5f52"
 CHECKER = {"cadquery": "2.7.0", "cadquery-ocp": "7.8.1.1.post1"}
 MAX_FILE_BYTES = 4 * 1024 * 1024
 MAX_SIZE_MM = 1000
@@ -35,6 +41,28 @@ VOLUME_TOL_MM3 = 0.001
 
 class EditRefused(Exception):
     """The worker could not establish that the requested edit is safe to propose."""
+
+
+class ReaderDisagrees(Exception):
+    """The hub's STEP reader measured the recorded candidate differently from the prediction."""
+
+    def __init__(self, report: dict):
+        super().__init__(report["reason"])
+        self.report = report
+
+
+def find_binary(explicit: Path | None) -> Path:
+    """The given binary, else LSH_SOLIDCRAFT_BIN, else solidcraft-cli on the PATH. Its hash is checked later."""
+    if explicit is not None:
+        return explicit
+    named = os.environ.get("LSH_SOLIDCRAFT_BIN")
+    if named:
+        return Path(named)
+    found = shutil.which("solidcraft-cli")
+    if found is None:
+        raise EditRefused(f"no SolidCraft binary: pass --solidcraft, set LSH_SOLIDCRAFT_BIN or put "
+                          f"solidcraft-cli {SOLIDCRAFT_VERSION} on the PATH")
+    return Path(found)
 
 
 def unique_fields(pairs: list[tuple[str, object]]) -> dict:
@@ -344,6 +372,7 @@ def propose(
                 "depth_to_diameter": material.depth_to_diameter,
             },
             "check": {"method": "CadQuery/OCCT solid difference", "removed_mm3": removed,
+                      "expected_volume_mm3": expected.Volume(), "expected_bounds_mm": bounds(expected),
                       "baseline_extra_mm3": base_extra, "baseline_missing_mm3": base_missing,
                       "extra_mm3": extra, "missing_mm3": missing, "bounds_mm": bounds(actual),
                       "linear_tolerance_mm": LINEAR_TOL_MM, "volume_tolerance_mm3": VOLUME_TOL_MM3},
@@ -355,10 +384,97 @@ def propose(
     return report
 
 
+def parent_revision(hub: Hub, parent: str, design: Path, baseline: Path) -> dict:
+    revision = hub.state().get("revisions", {}).get(parent)
+    if revision is None:
+        raise EditRefused(f"revision {parent} is not in this tenant")
+    artifacts = revision.get("artifacts", {})
+    for role, path in (("native", design), ("geometry", baseline)):
+        if artifacts.get(role) != hashlib.sha256(read_input(path)).hexdigest():
+            raise EditRefused(f"the given {role} file is not the one in revision {parent}")
+    return revision
+
+
+def reader_measure(hub: Hub, part: str, step: Path) -> dict:
+    """The hub's STEP reader on `step`, in a throwaway data directory so the tenant's own state is untouched."""
+    with tempfile.TemporaryDirectory(prefix="lsh-cad-reader-", dir=hub.scratch()) as folder:
+        scratch = Hub(Path(folder) / "data", hub.tenant, hub.actor, lsh=hub.lsh)
+        scratch._command(["create-part", "--", part, part]).require()
+        [digest] = scratch.add_artifact(step, "model/step").require().artifacts
+        revision = scratch._command(["create-revision", f"--artifact=geometry={digest}", "--", part]).require()
+        measured = scratch._command(["inspect-geometry", revision.metadata["revision"]]).require()
+    return measured.metadata.get("measurements") or {}
+
+
+def record(hub: Hub, parent: str, revision: dict, output: Path, report: dict) -> dict:
+    """Has the hub's reader measure the candidate, then stores it as a child of `parent` if it agrees."""
+    with tempfile.TemporaryDirectory(prefix="lsh-cad-candidate-", dir=hub.scratch()) as folder:
+        # One copy of each file is both measured and stored, so what is recorded is what was checked.
+        held = Path(folder)
+        for name in ("candidate.sc", "candidate.step", "check.json"):
+            (held / name).write_bytes(read_input(output / name))
+        return record_held(hub, parent, revision, held, report)
+
+
+def record_held(hub: Hub, parent: str, revision: dict, output: Path, report: dict) -> dict:
+    measured = reader_measure(hub, revision["part"], output / "candidate.step")
+    check = report["check"]
+    reader = {"volume_mm3": measured.get("volume_mm3"),
+              "bounds_mm": [*measured.get("bbox_min_mm", ()), *measured.get("bbox_max_mm", ())]}
+    agrees = (isinstance(reader["volume_mm3"], (int, float))
+              and close(reader["volume_mm3"], check["expected_volume_mm3"], VOLUME_TOL_MM3)
+              and len(reader["bounds_mm"]) == 6
+              and all(close(a, b, LINEAR_TOL_MM) for a, b in zip(reader["bounds_mm"], check["expected_bounds_mm"])))
+    reader["agrees_with_prediction"] = agrees
+    if not agrees:
+        raise ReaderDisagrees({"status": "reader_disagrees", "part": revision["part"], "parent": parent,
+                               "reader": reader, "candidate": report,
+                               "reason": "the hub's STEP reader measured the candidate differently from the "
+                                         "CadQuery/OCCT prediction; nothing was recorded in the hub"})
+    stored = {}
+    for role, name, media_type in (("native", "candidate.sc", "application/octet-stream"),
+                                   ("geometry", "candidate.step", "model/step"),
+                                   ("edit-check", "check.json", "application/json")):
+        [stored[role]] = hub.add_artifact(output / name, media_type).require().artifacts
+    kept = hub.state().get("artifacts", {}).get(stored["geometry"], {}).get("media_type")
+    if kept != "model/step":
+        raise EditRefused(f"the hub already holds the candidate STEP as {kept!r}, which its reader does not "
+                          "read; nothing was recorded")
+    args = ["create-revision", f"--parent={parent}",
+            *(f"--artifact={role}={digest}" for role, digest in stored.items())]
+    if revision.get("material") is not None:
+        args.append(f"--material={revision['material']}")
+    if revision.get("quantity") is not None:
+        args.append(f"--quantity={revision['quantity']}")
+    child = hub._command([*args, "--", revision["part"]]).require().metadata["revision"]
+    return {"status": "recorded", "part": revision["part"], "parent": parent, "revision": child,
+            "artifacts": stored, "reader": reader, "candidate": report}
+
+
+def edit(hub: Hub, binary: Path, design: Path, baseline: Path, request: Path, output: Path,
+         limits: Path, parent: str) -> dict:
+    """Proposes the edit on the parent revision's own files and records the checked candidate."""
+    with tempfile.TemporaryDirectory(prefix="lsh-cad-inputs-", dir=hub.scratch()) as folder:
+        # The worker reads these copies, so the files it checks are the files it edits.
+        (Path(folder) / "design").mkdir()
+        (Path(folder) / "baseline").mkdir()
+        design_copy, baseline_copy = Path(folder) / "design" / design.name, Path(folder) / "baseline" / baseline.name
+        design_copy.write_bytes(read_input(design))
+        baseline_copy.write_bytes(read_input(baseline))
+        revision = parent_revision(hub, parent, design_copy, baseline_copy)
+        report = propose(binary, design_copy, baseline_copy, request, output, hub.tenant, limits)
+    return record(hub, parent, revision, output, report)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--solidcraft", type=Path, required=True, help="official Linux x86_64 CLI binary")
-    parser.add_argument("--tenant", required=True, help="label for the local receipt; not authentication")
+    parser.add_argument("--solidcraft", type=Path,
+                        help="standalone Linux x86_64 solidcraft-cli (default LSH_SOLIDCRAFT_BIN, then the PATH)")
+    parser.add_argument("--tenant", required=True, help="the hub tenant, and the receipt's label")
+    parser.add_argument("--parent", help="record the candidate through the hub as a child of this revision")
+    parser.add_argument("--root", help="the hub's data directory (default LSH_ROOT); needed with --parent")
+    parser.add_argument("--actor", help="who asks for the edit (default LSH_ACTOR); needed with --parent")
+    parser.add_argument("--lsh", help="the lsh program (default LSH_BIN or lsh on the PATH)")
     parser.add_argument("--limits", type=Path, required=True, help="staff-selected machining limits JSON")
     parser.add_argument("design", type=Path)
     parser.add_argument("baseline", type=Path, help="approved matching STEP geometry")
@@ -366,8 +482,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("output", type=Path)
     args = parser.parse_args(argv)
     try:
-        report = propose(args.solidcraft, args.design, args.baseline, args.request, args.output, args.tenant, args.limits)
-    except (EditRefused, ValueError, OSError) as error:
+        binary = find_binary(args.solidcraft)
+        if args.parent is None:
+            report = propose(binary, args.design, args.baseline, args.request, args.output, args.tenant, args.limits)
+        else:
+            root, actor = args.root or os.environ.get("LSH_ROOT"), args.actor or os.environ.get("LSH_ACTOR")
+            if not root or not actor:
+                raise EditRefused("--parent records through the hub: give --root and --actor")
+            hub = Hub(root, args.tenant, actor, lsh=args.lsh)
+            report = edit(hub, binary, args.design, args.baseline, args.request, args.output, args.limits,
+                          args.parent)
+    except ReaderDisagrees as error:
+        print(json.dumps(error.report, allow_nan=False))
+        return 1
+    except Refused as error:
+        print(json.dumps({"status": "refused", "reason": f"the hub refused: {error}"}))
+        return 1
+    except (EditRefused, HubError, ValueError, OSError) as error:
         print(json.dumps({"status": "refused", "reason": str(error)}))
         return 1
     print(json.dumps(report, allow_nan=False))
