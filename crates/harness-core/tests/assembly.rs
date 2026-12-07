@@ -1532,17 +1532,6 @@ fn a_new_interface_names_lines_the_latest_revision_holds() {
         "Z1",
     );
     assert_eq!(hub.state(&mario().tenant).unwrap().seq, seq);
-    // Before a product has a revision, interfaces may be agreed ahead of design.
-    create_stack(&hub);
-    ok(assembly(
-        &hub,
-        AssemblyCommand::DefineInterface {
-            content: serde_json::from_value(
-                json!({ "product": "stack", "name": "agreed", "a": "A2", "b": "A1", "holes": 1 }),
-            )
-            .unwrap(),
-        },
-    ));
     // Written straight to the log, it fails replay.
     let error = forge(
         dir.path(),

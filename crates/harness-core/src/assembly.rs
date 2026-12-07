@@ -500,15 +500,19 @@ impl AssemblyState {
                     return Err(Error::invalid("interface", "it is already defined so"));
                 }
                 // A new interface names lines the product's latest revision
-                // holds. Before the product has a revision, interfaces may be
-                // agreed ahead of design; one a revision does not hold both
-                // lines of gives that revision no check result.
-                let latest = products
-                    .product(&content.product)?
-                    .revisions
-                    .last()
-                    .and_then(|revision| products.revisions.get(revision));
-                if let (None, Some(latest)) = (known, latest) {
+                // holds, so it applies to some revision.
+                if known.is_none() {
+                    let latest = products
+                        .product(&content.product)?
+                        .revisions
+                        .last()
+                        .and_then(|revision| products.revisions.get(revision));
+                    let Some(latest) = latest else {
+                        return Err(Error::invalid(
+                            "interface",
+                            format!("product {} has no revision yet; record one with the lines it joins first", content.product),
+                        ));
+                    };
                     for side in [&content.a, &content.b] {
                         if !latest.lines.iter().any(|line| &line.designator == side) {
                             return Err(Error::invalid(
