@@ -1707,3 +1707,33 @@ fn a_screw_line_not_counted_in_whole_items_leaves_the_joint_uncertain() {
     assert_eq!(state_of, "uncertain", "{finding}");
     assert!(finding.contains("whole"), "{finding}");
 }
+
+#[test]
+fn a_part_name_the_worker_gives_blank_or_too_long_refuses_the_import_and_names_the_part() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path(), Some(StandIn { broken: false }));
+    fixture(&hub);
+    create_stack(&hub);
+    let shape = |bytes: Vec<u8>| serde_json::from_slice::<Value>(&bytes).unwrap();
+    let long = format!("Bracket {}", "x".repeat(300));
+    for (name, needle) in [
+        ("   ", "part 2 of the file has a blank name"),
+        (long.as_str(), "Bracket xxx"),
+    ] {
+        let seq = hub.state(&mario().tenant).unwrap().seq;
+        let result = import_stack(
+            &hub,
+            json!([
+                { "name": "Base Plate", "shape": shape(base(0.0)), "at": [[0, 0, 0]] },
+                { "name": name, "shape": shape(block([10.0, 10.0, 5.0], &[])), "at": [[0, 0, 20]] }
+            ]),
+        );
+        refused(&result, needle);
+        assert!(
+            !result.summary.contains("artifact name"),
+            "{}",
+            result.summary
+        );
+        assert_eq!(hub.state(&mario().tenant).unwrap().seq, seq);
+    }
+}

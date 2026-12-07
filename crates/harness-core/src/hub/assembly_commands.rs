@@ -23,7 +23,7 @@ use crate::product::{
 };
 use crate::result::ToolResult;
 use crate::revision::RevisionContent;
-use crate::state::TenantState;
+use crate::state::{TenantState, MAX_FIELD_LEN};
 use crate::verification::Outcome;
 
 fn result(check: impl Into<String>, outcome: Outcome, finding: impl Into<String>) -> CheckResult {
@@ -813,7 +813,22 @@ impl Hub {
         };
         // Each part's line without its designator, given after every part is known.
         let mut pending = Vec::new();
-        for part in tree {
+        // A part's name becomes its part name and its file's name ("<name>.step").
+        let longest = MAX_FIELD_LEN - ".step".len();
+        for (index, part) in tree.into_iter().enumerate() {
+            if part.name.trim().is_empty() {
+                return Err(Error::invalid(
+                    "STEP assembly",
+                    format!("part {} of the file has a blank name; name every part in the CAD file and import it again", index + 1),
+                ));
+            }
+            if part.name.len() > longest {
+                let shown: String = part.name.chars().take(48).collect();
+                return Err(Error::invalid(
+                    "STEP assembly",
+                    format!("part {} of the file is named \"{shown}…\", which is longer than {longest} bytes; shorten the name in the CAD file and import it again", index + 1),
+                ));
+            }
             if part.placements.is_empty() {
                 return Err(Error::invalid(
                     "STEP assembly",
