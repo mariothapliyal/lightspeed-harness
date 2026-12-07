@@ -25,7 +25,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from .hub import HubError
+from .hub import HubError, Refused
 
 SPECIFY_PMI_VERSION = "0.4.0"
 SPECIFY_PMI_SHA256 = "ed668bb05a3f900b61ceb61edb950b55566e12bd3dc359347009337c724a37d2"
@@ -57,7 +57,10 @@ def engine(sha256: str = SPECIFY_PMI_SHA256) -> dict:
 
 
 def pinned(binary: Path, sha256: str) -> Path:
-    binary = binary.resolve(strict=True)
+    try:
+        binary = binary.resolve(strict=True)
+    except OSError as error:
+        raise SpecifyPmiError(f"no specify-pmi at {binary}") from error
     if not binary.is_file() or file_digest(binary) != sha256:
         raise SpecifyPmiError(f"use the official Linux x86_64 specify-pmi {SPECIFY_PMI_VERSION} release binary")
     return binary
@@ -279,7 +282,7 @@ def main(argv: list[str] | None = None) -> int:
                 parser.error("--root needs --tenant and --actor")
             hub = Hub(args.root, args.tenant, args.actor)
             result["reader_check"] = cross_check(result["holes"], reader_features(hub, "pmi-check", args.step))
-    except (SpecifyPmiError, HubError) as error:
+    except (SpecifyPmiError, HubError, Refused) as error:
         print(json.dumps({"status": "refused", "reason": str(error)}))
         return 2
     print(json.dumps(result, indent=2, allow_nan=False))
