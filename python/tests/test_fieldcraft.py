@@ -539,11 +539,24 @@ class DfmCheck(unittest.TestCase):
         # Unless the declared tolerance falls between them: then the difference decides the verdict.
         split = self.run_check(sections=[L_SECTIONS[1]], tolerance=0.0005, reference=0.001, k=2.0)["findings"][0]
         self.assertFalse(split["converged"])
-        self.assertTrue(self.run_check(sections=[L_SECTIONS[1]], tolerance=0.002, reference=0.001,
+        self.assertTrue(self.run_check(sections=[L_SECTIONS[1]], tolerance=0.02, reference=0.001,
                                        k=2.0)["findings"][0]["converged"])
+        # Under a tolerance of 2 µm, a tenth of it is the most the meshes may differ by.
+        self.assertFalse(self.run_check(sections=[L_SECTIONS[1]], tolerance=0.002, reference=0.001,
+                                        k=2.0)["findings"][0]["converged"])
         loose = self.run_check(sections=[L_SECTIONS[1]], reference=0.01, k=2.0)["findings"][0]
         self.assertGreater(loose["mesh_change_mm"], 0.001)
         self.assertFalse(loose["converged"])
+
+    def test_a_deflection_nearer_the_tolerance_than_its_mesh_change_is_not_converged(self):
+        found = self.run_check(sections=[L_SECTIONS[1]], reference=1.0, k=0.02)["findings"][0]
+        change, deflection = found["mesh_change_mm"], abs(found["deflection_mm"])
+        self.assertLessEqual(found["mesh_change"], MAX_CONVERGENCE_CHANGE)
+        # Both meshes are under this tolerance, but a finer mesh could cross it.
+        near = self.run_check(sections=[L_SECTIONS[1]], tolerance=deflection + change / 2, reference=1.0, k=0.02)
+        self.assertFalse(near["findings"][0]["converged"])
+        far = self.run_check(sections=[L_SECTIONS[1]], tolerance=deflection + 2 * change, reference=1.0, k=0.02)
+        self.assertTrue(far["findings"][0]["converged"])
 
     def test_coarser_meshes_past_ones_too_big_for_the_solver_can_be_converged(self):
         # The solver cannot take the finer meshes at all, so the pair after them is the finest it can check.
@@ -614,6 +627,28 @@ class RoundBase(unittest.TestCase):
     def test_a_hole_wall_centred_on_its_axis_is_not_a_round_face(self):
         unplaced = unplaced_faces(self.BODY, [], lambda face: {"from": "circle", "point": [0.0, 0.0, 0.0]})
         self.assertEqual(unplaced, {})
+
+    def test_a_base_with_a_hole_off_centre_is_bounded_by_its_rim_not_its_centroid(self):
+        # A Ø30 disc with a Ø12 hole 7 mm off centre, as FieldCraft 0.9.0 reads it, but with its seam on the far
+        # side: the area centroid is 1.33 mm from the rim's centre, so the circle through the seam missed a
+        # 2.7 mm strip of the rim beside the hole.
+        body = {"vertices": [{"name": "F1:face:0|F1:face:1", "point": [-15.0, 0.0, 0.0]},
+                             {"name": "F1:face:1|F1:face:3", "point": [1.0, 0.0, 0.0]}],
+                "edges": [{"name": "F1:face:0|F1:face:1", "length": 2 * math.pi * 15},
+                          {"name": "F1:face:1|F1:face:3", "length": 2 * math.pi * 6}]}
+        replies = {"F1:face:1": {"from": "centroid", "point": [-1.3333, 0.0, 0.0]},
+                   "F1:face:0": {"from": "circle", "point": [0.0, 0.0, 2.5]},
+                   "F1:face:3": {"from": "circle", "point": [7.0, 0.0, 2.5]}}
+        [base] = round_faces(unplaced_faces(body, [], replies.get), [0.0, 0.0, 1.0], 30.0)
+        self.assertEqual(base["centre"], [0.0, 0.0, 0.0])
+        self.assertAlmostEqual(base["radius"], 15.0)
+        floor = {"thickness_mm": 2.0, "centre_mm": [14.0, 0.0, 1.0], "normal": [0.0, 0.0, 1.0]}
+        self.assertEqual(loaded_face([base], floor, 30.0, sides=(-1,))[0]["face"], "F1:face:1")
+        self.assertIsNone(loaded_face([base], {**floor, "centre_mm": [15.5, 0.0, 1.0]}, 30.0, sides=(-1,)))
+        # Without its rim the face falls back to the circle round its centroid, which misses that strip.
+        del body["edges"]
+        [fallback] = round_faces(unplaced_faces(body, [], replies.get), [0.0, 0.0, 1.0], 30.0)
+        self.assertIsNone(loaded_face([fallback], floor, 30.0, sides=(-1,)))
 
     def test_a_floor_resting_on_a_round_base_finds_it_behind(self):
         faces = round_faces(self.unplaced({"F1:face:1": [0.0, 0.0, 0.0]}), [0.0, 0.0, 1.0], 50.0)
