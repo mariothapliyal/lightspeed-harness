@@ -1486,6 +1486,13 @@ struct HubCache: Sendable {
 // MARK: - Formatting
 
 enum Format {
+    /// A whole number typed as digits only (no sign, no group marks) that the hub can hold as a u32.
+    static func wholeCount(_ text: String) -> Int? {
+        let typed = text.trimmingCharacters(in: .whitespaces)
+        guard typed.wholeMatch(of: /[0-9]{1,10}/) != nil, let count = UInt32(typed) else { return nil }
+        return Int(count)
+    }
+
     static func mm(_ value: Double?) -> String {
         guard let value else { return "—" }
         return Inspection.formatMeasurement(value)
@@ -1863,11 +1870,7 @@ struct OfferDraft: Sendable {
     }
 
     /// A lead time as a whole number of days the hub can hold (a u32).
-    static func leadDays(_ text: String) -> Int? {
-        let typed = text.trimmingCharacters(in: .whitespaces)
-        guard typed.wholeMatch(of: /[0-9]{1,10}/) != nil, let days = UInt32(typed) else { return nil }
-        return Int(days)
-    }
+    static func leadDays(_ text: String) -> Int? { Format.wholeCount(text) }
 
     var minorUnits: Int? { Self.minorUnits(price) }
 

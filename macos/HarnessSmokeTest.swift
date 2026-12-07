@@ -146,6 +146,9 @@ struct HarnessSmokeTest {
         precondition(OfferDraft.minorUnits("0") == nil && OfferDraft.minorUnits("1e3") == nil
                      && OfferDraft.minorUnits("12345678901234567890123") == nil && OfferDraft.minorUnits("1.234") == nil,
                      "A zero, sub-cent or too long price is refused, not wrapped")
+        precondition(Format.wholeCount("10") == 10 && Format.wholeCount("+5") == nil && Format.wholeCount("99999999999") == nil
+                     && Format.wholeCount("1,000") == nil && Format.wholeCount("") == nil && Format.wholeCount("4294967295") == 4_294_967_295
+                     && Format.wholeCount("4294967296") == nil, "A count is digits only and fits the hub's u32")
         precondition(OfferDraft.leadDays("14") == 14 && OfferDraft.leadDays("14 days") == nil
                      && OfferDraft.leadDays("2 weeks") == nil && OfferDraft.leadDays("4294967296") == nil,
                      "A lead time is a whole number of days the hub can hold")

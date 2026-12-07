@@ -394,7 +394,7 @@ private struct PolicyPanel: View {
     }
 
     private var validity: Int? {
-        UInt32(days.trimmingCharacters(in: .whitespaces)).flatMap { $0 > 0 ? Int($0) : nil }
+        OfferDraft.leadDays(days).flatMap { $0 > 0 ? $0 : nil }
     }
 
     private var gstPoints: Int? { Format.basisPoints(fromPercent: gst) }
@@ -553,8 +553,8 @@ struct BuildTab: View {
                 Spacer()
                 MonoLabel("Units")
                 TextField("1", text: $quantity).textFieldStyle(.plain).fieldStyle().frame(width: 60)
-                CommandButton("Start a build", systemImage: "hammer", key: "build", enabled: (Int(quantity) ?? 0) >= 1) {
-                    guard let count = Int(quantity), count > 0 else { return }
+                CommandButton("Start a build", systemImage: "hammer", key: "build", enabled: (Format.wholeCount(quantity) ?? 0) >= 1) {
+                    guard let count = Format.wholeCount(quantity), count > 0 else { return }
                     Task { selected = await store.startBuild(product: product, revision: revision.id, quantity: count) ?? selected }
                 }
                 .buttonStyle(builds.isEmpty ? AnyButtonStyle(AccentButtonStyle()) : AnyButtonStyle(GhostButtonStyle()))
