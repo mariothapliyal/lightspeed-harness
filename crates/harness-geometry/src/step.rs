@@ -128,6 +128,16 @@ impl Parser<'_> {
         self.chars.get(self.at).copied()
     }
 
+    /// The input from the reader's position on; empty at or past the end.
+    fn rest(&self) -> &[u8] {
+        self.chars.get(self.at..).unwrap_or_default()
+    }
+
+    /// The bytes from `start` to the reader's position.
+    fn since(&self, start: usize) -> &[u8] {
+        self.chars.get(start..self.at).unwrap_or_default()
+    }
+
     fn eat(&mut self, c: u8) -> bool {
         if self.peek() == Some(c) {
             self.at += 1;
@@ -138,7 +148,7 @@ impl Parser<'_> {
     }
 
     fn eat_word(&mut self, word: &str) -> bool {
-        if self.chars[self.at..].starts_with(word.as_bytes()) {
+        if self.rest().starts_with(word.as_bytes()) {
             self.at += word.len();
             true
         } else {
@@ -151,8 +161,8 @@ impl Parser<'_> {
             while self.peek().is_some_and(|c| c.is_ascii_whitespace()) {
                 self.at += 1;
             }
-            if self.chars[self.at..].starts_with(b"/*") {
-                match self.chars[self.at..].windows(2).position(|w| w == b"*/") {
+            if self.rest().starts_with(b"/*") {
+                match self.rest().windows(2).position(|w| w == b"*/") {
                     Some(end) => self.at += end + 2,
                     None => self.at = self.chars.len(),
                 }
@@ -167,7 +177,7 @@ impl Parser<'_> {
         while self.peek().is_some_and(|c| c.is_ascii_digit()) {
             self.at += 1;
         }
-        std::str::from_utf8(&self.chars[start..self.at])
+        std::str::from_utf8(self.since(start))
             .ok()
             .and_then(|digits| digits.parse().ok())
             .ok_or_else(|| self.error("expected a number"))
@@ -184,7 +194,7 @@ impl Parser<'_> {
         if start == self.at {
             return Err(self.error("expected a name"));
         }
-        Ok(String::from_utf8_lossy(&self.chars[start..self.at]).into_owned())
+        Ok(String::from_utf8_lossy(self.since(start)).into_owned())
     }
 
     fn record(&mut self) -> Result<(String, Vec<Value>)> {
@@ -273,7 +283,9 @@ impl Parser<'_> {
                 while self.peek().is_some_and(|c| c != b'"') {
                     self.at += 1;
                 }
-                self.at += 1;
+                if !self.eat(b'"') {
+                    return Err(self.error("unterminated binary value"));
+                }
                 Ok(Value::Unset)
             }
             Some(c) if c.is_ascii_digit() || matches!(c, b'-' | b'+' | b'.') => {
@@ -284,7 +296,7 @@ impl Parser<'_> {
                 }) {
                     self.at += 1;
                 }
-                std::str::from_utf8(&self.chars[start..self.at])
+                std::str::from_utf8(self.since(start))
                     .ok()
                     .and_then(|text| text.parse::<f64>().ok())
                     .filter(|value| value.is_finite())
@@ -343,5 +355,30 @@ mod tests {
         assert!(parse(signed.as_bytes()).is_ok());
         let commented = format!("{cut}/* END-ISO-10303-21; */\n");
         assert!(parse(commented.as_bytes()).is_err());
+    }
+
+    /// Every token kind the reader has, each cut short at every byte: the
+    /// reader refuses, never panics.
+    #[test]
+    fn input_cut_short_inside_any_token_is_refused_without_a_panic() {
+        let whole = "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n/* note */ #1 = CARTESIAN_POINT('it''s',(0.,-1.5,2.E+01),\"0FF\",.MILLI.,$,*,#2,LENGTH_MEASURE(1.E-07));\n#2 = ( LENGTH_UNIT() NAMED_UNIT(*) );\nENDSEC;\nEND-ISO-10303-21;\n";
+        assert!(parse(whole.as_bytes()).is_ok());
+        let data = whole.find("DATA;").unwrap() + 5;
+        for end in data..whole.len() - 1 {
+            let cut = &whole[..end];
+            assert!(parse(cut.as_bytes()).is_err(), "accepted {cut:?}");
+        }
+        // The examples from the review: an unterminated binary value, and
+        // input that ends inside a comment, a word and a string.
+        for cut in [
+            "ISO-10303-21;\nDATA;\n#1=A(\"",
+            "ISO-10303-21;\nDATA;\n#1=A(\"0F",
+            "ISO-10303-21;\nDATA;\n/*",
+            "ISO-10303-21;\nDATA;\nENDS",
+            "ISO-10303-21;\nDATA;\n#1=A('x",
+            "ISO-10303-21;\nDATA;\n#1=A(.X",
+        ] {
+            assert!(parse(cut.as_bytes()).is_err(), "accepted {cut:?}");
+        }
     }
 }
