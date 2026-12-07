@@ -925,8 +925,40 @@ fn a_made_line_is_costed_from_a_valid_quote_for_exactly_the_quantity_needed() {
     }
     assert_eq!(checked.metadata["basis"]["quotes"], json!([quote]));
 
+    // A newer revision of the part: the quote is void for the shop's
+    // customer, but the product line pins the exact revision it was quoted
+    // for, so the roll-up and the gate still use it.
+    revision(&h, &part, Some(plate.clone()), PLATE, STEEL);
+    assert_eq!(get_quote(&h, &quote).metadata["status"], "void");
+    let costed = cost();
+    assert_eq!(costed.metadata["builds"][0]["lines"][0]["basis"], "quoted");
+    assert_eq!(costed.metadata["bound_to"]["quotes"], json!([quote]));
+    assert!(keys(&production(), "met").contains(&format!("part:{plate}:quote")));
+    // The quantity with no quote cannot be quoted again for a superseded
+    // revision, and the roll-up says what to do instead.
+    let four = costed.metadata["builds"][1]["lines"][0]["missing"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        four.contains("superseded") && four.contains("product.update"),
+        "{four}"
+    );
+
     // An expired quote prices nothing, and the made part has no valid quote.
     clock.store(START + 2 * DAY_MS, Ordering::Relaxed);
     assert_eq!(cost().metadata["builds"][0]["lines"][0]["basis"], "none");
-    assert!(keys(&production(), "missing").contains(&format!("part:{plate}:no_quote")));
+    let expired = production();
+    let no_quote = expired.metadata["missing"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|condition| condition["key"] == format!("part:{plate}:no_quote"))
+        .unwrap_or_else(|| panic!("no no_quote in {expired:#?}"))
+        .clone();
+    let text = no_quote["text"].as_str().unwrap();
+    assert!(
+        text.contains("superseded") && text.contains("product.update"),
+        "{text}"
+    );
 }

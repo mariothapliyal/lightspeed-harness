@@ -615,6 +615,29 @@ fn find_quote<'a>(state: &'a TenantState, quote: &Digest) -> Result<&'a QuoteCon
         .ok_or_else(|| Error::not_found("quote", quote))
 }
 
+/// Whether the price book and machine profile a quote was priced from are
+/// still the shop's.
+fn shop_current(shop: ShopRef<'_>, quote: &QuoteContent) -> bool {
+    shop.is_some_and(|(tenant, shop)| {
+        tenant == &quote.shop
+            && shop.price_book.as_ref() == Some(&quote.price_book)
+            && shop.machine_profiles.get(&quote.profile_name) == Some(&quote.profile)
+    })
+}
+
+/// Whether a quote counts for a product line that pins its exact part
+/// revision: as `quote_status` "valid", except that a newer revision of the
+/// part does not void it.
+pub(super) fn quote_usable_for_product(
+    state: &TenantState,
+    shop: ShopRef<'_>,
+    quote: &QuoteContent,
+    now: u64,
+) -> Result<bool> {
+    requested_revision(state, &quote.revision)?;
+    Ok(shop_current(shop, quote) && now < quote.expires_at_ms)
+}
+
 pub(super) fn quote_status(
     state: &TenantState,
     shop: ShopRef<'_>,
@@ -622,11 +645,7 @@ pub(super) fn quote_status(
     now: u64,
 ) -> Result<&'static str> {
     let revision = requested_revision(state, &quote.revision)?;
-    let shop_current = shop.is_some_and(|(tenant, shop)| {
-        tenant == &quote.shop
-            && shop.price_book.as_ref() == Some(&quote.price_book)
-            && shop.machine_profiles.get(&quote.profile_name) == Some(&quote.profile)
-    });
+    let shop_current = shop_current(shop, quote);
     Ok(
         if !current_revision(state, &quote.revision, revision) || !shop_current {
             "void"

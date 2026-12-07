@@ -749,8 +749,10 @@ impl Hub {
     ) -> Result<Env<'a>> {
         let mut valid_quotes = Vec::new();
         if reads_quotes {
+            // A product line pins one exact part revision, so a newer
+            // revision of the part does not void its quote here.
             for (digest, quote) in &state.quotes {
-                if shop_commands::quote_status(state, shop, quote, now_ms)? == "valid" {
+                if shop_commands::quote_usable_for_product(state, shop, quote, now_ms)? {
                     valid_quotes.push((digest, quote));
                 }
             }

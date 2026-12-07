@@ -933,6 +933,10 @@ impl ProductState {
                                 format!("Made part {label} has a valid quote {}.", quote.short()),
                             );
                         }
+                        None if tenant.is_superseded(part) => out.missing(
+                            format!("part:{part}:no_quote"),
+                            format!("Made part {label} has no valid quote, and part revision {part} is superseded, so the hub will not quote it. Move the product to the latest part revision with product.update."),
+                        ),
                         None => out.missing(
                             format!("part:{part}:no_quote"),
                             format!("Made part {label} has no valid quote. Run request_quote for part revision {part}."),

@@ -1093,11 +1093,14 @@ impl SourcingState {
         })
     }
 
+    /// `superseded`: a newer revision of the part is recorded, so the hub
+    /// will not quote this one; it only changes what the reason says.
     fn quoted(
         item: &Item,
         need_micro: u128,
         unit: Unit,
         env: &Env<'_>,
+        superseded: bool,
     ) -> std::result::Result<LineCost, String> {
         let Item::PartRevision(revision) = item else {
             return Err("only a part revision can be made in house".to_owned());
@@ -1112,9 +1115,15 @@ impl SourcingState {
             .filter(|(_, quote)| &quote.revision == revision && quote.price.quantity == count)
             .min_by_key(|(digest, quote)| (quote.price.total.ex_gst_cents, *digest));
         let Some((digest, quote)) = best else {
-            return Err(format!(
-                "no valid quote for a quantity of {count}; run request_quote for this revision with --quantity {count}"
-            ));
+            return Err(if superseded {
+                format!(
+                    "no valid quote for a quantity of {count}, and part revision {revision} is superseded, so the hub will not quote it; move the product to the latest part revision with product.update"
+                )
+            } else {
+                format!(
+                    "no valid quote for a quantity of {count}; run request_quote for this revision with --quantity {count}"
+                )
+            });
         };
         let total = quote.price.total;
         let cents = |value: i64| {
@@ -1175,6 +1184,9 @@ impl SourcingState {
         })
     }
 
+    // `superseded` only words a reason; folding it into another argument
+    // would hide that.
+    #[allow(clippy::too_many_arguments)]
     fn line_cost(
         &self,
         item: &Item,
@@ -1183,9 +1195,10 @@ impl SourcingState {
         unit: Unit,
         policy: &SourcingPolicy,
         env: &Env<'_>,
+        superseded: bool,
     ) -> LineCost {
         let firm = match route {
-            Route::Make => Self::quoted(item, need_micro, unit, env),
+            Route::Make => Self::quoted(item, need_micro, unit, env, superseded),
             Route::Buy | Route::BuyCustom => {
                 self.offered(item, need_micro, unit, policy, env.now_ms)
             }
@@ -1233,7 +1246,8 @@ impl SourcingState {
             let need = u128::from(line.value.micro())
                 .checked_mul(u128::from(quantity))
                 .ok_or_else(|| Error::invalid("cost", "a total is too large to hold"))?;
-            let cost = self.line_cost(item, *route, need, line.unit, policy, env);
+            // Whether a part is superseded changes only a reason, not the pick.
+            let cost = self.line_cost(item, *route, need, line.unit, policy, env, false);
             offers.extend(cost.offer);
             quotes.extend(cost.quote);
         }
@@ -1279,7 +1293,10 @@ impl SourcingState {
                 let need = u128::from(quantity.value.micro())
                     .checked_mul(u128::from(build))
                     .ok_or_else(too_large)?;
-                let cost = self.line_cost(item, *route, need, quantity.unit, policy, env);
+                let superseded =
+                    matches!(item, Item::PartRevision(part) if tenant.is_superseded(part));
+                let cost =
+                    self.line_cost(item, *route, need, quantity.unit, policy, env, superseded);
                 let described = products.describe(item, tenant);
                 let label = ProductState::label(&described, item);
                 if let Some(reason) = &cost.missing {
