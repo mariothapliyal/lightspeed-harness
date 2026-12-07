@@ -164,6 +164,18 @@ PARTS = {
         .extrude(18)
         .union(cq.Solid.makeCone(5, 0, 5 / math.tan(math.radians(59)), cq.Vector(0, 0, -3), cq.Vector(0, 0, -1)))
     ),
+    # 50 x 50 x 30 mm block with a 10 mm hole drilled 15 mm from the top to a 118 degree point,
+    # and an edge relief milled in from the +X side under the hole's shoulder that takes half the
+    # point away, so the hole breaks out sideways.
+    "drill_point_relief": cq.Workplane("XY")
+    .box(50, 50, 30)
+    .cut(
+        cq.Workplane("XY")
+        .circle(5)
+        .extrude(16)
+        .union(cq.Solid.makeCone(5, 0, 5 / math.tan(math.radians(59)), cq.Vector(0, 0, 0), cq.Vector(0, 0, -1)))
+    )
+    .cut(cq.Workplane("XY", origin=(15, 0, -10)).box(30, 60, 20)),
 }
 
 
