@@ -1,7 +1,7 @@
 ---
 title: "Harness: product development"
 status: Steps 1 to 10, 3b and step 11 (gateway tools and Mac app Products screens) built and tested; steps 12 and 13 not started
-last_updated_utc: "2026-12-05"
+last_updated_utc: "2026-12-07"
 ---
 
 # Product development: spec and plan
@@ -570,11 +570,23 @@ The [aids held in reserve](#aids-held-in-reserve) are not steps. Each is built o
 
 ## Review of 2026-12-04
 
-On 2026-12-04 the product development change was reviewed, in ten slices, each by one reviewer. Each slice was read line by line, except that a reviewer who had to follow a rule into code outside the slice read only the part the rule needed. The reviewers read the code and ran nothing, so each finding was treated as a candidate and checked against the code before anything was changed. The main classes of fault were these. A sandboxed worker could read outside its work area. Some rules were checked when a command was planned but not again when the log was replayed, so a hand-written log could pass them. Some checks passed without checking, for example an assembly check that read as a pass for lines it could not open. Data was wrong on import and export and in costing. The Mac app crashed on some input and lost what a person had typed. Most fixes came with a test written to fail without it. A fix that would have changed behaviour this page or a test describes on purpose was not made. Those are the open decisions in [Limits](#limits). This page was then corrected to match the code, and its per-step lists of limits were replaced by that one list. Fixes made after that first correction are described in the steps and limits below: the replay check of every named-person event, the gateway's refusal of approver identities, the cap that a later failing suite run puts on a class, a hub refusal of a left-out spend figure, and the cleanup of a worker when `lsh` is stopped. At commit `5125972` the fixes of both reviews were in one tree, and these were run on it and passed: `cargo fmt --all --check` (clean), `cargo clippy --workspace --all-targets -- -D warnings` (clean), `cargo test --workspace` (541 passed), the Python tests (129 run, 22 skipped because tools were not installed), `bash scripts/build_mac_app.sh` (no warnings), `bash scripts/test_mac_app.sh` and `python3 scripts/check_docs.py`. The 21 build123d worker tests were run by hand with the z1-cad interpreter and passed. The fixes were then reviewed in four slices at high effort. That second review found faults in them: gaps in the sandbox, a check for stale evidence that could not fire, an acceptance rule that was too wide, and a real "not met" result hidden in the Mac app. Those were fixed and tested. A macOS CI job for the command-line tests was added and has not yet run.
+On 2026-12-04 the product development change was reviewed, in ten slices, each by one reviewer. Each slice was read line by line, except that a reviewer who had to follow a rule into code outside the slice read only the part the rule needed. The reviewers read the code and ran nothing, so each finding was treated as a candidate and checked against the code before anything was changed. The main classes of fault were these. A sandboxed worker could read outside its work area. Some rules were checked when a command was planned but not again when the log was replayed, so a hand-written log could pass them. Some checks passed without checking, for example an assembly check that read as a pass for lines it could not open. Data was wrong on import and export and in costing. The Mac app crashed on some input and lost what a person had typed. Most fixes came with a test written to fail without it. A fix that would have changed behaviour this page or a test describes on purpose was not made. Those are the open decisions in [Limits](#limits). This page was then corrected to match the code, and its per-step lists of limits were replaced by that one list. Fixes made after that first correction are described in the steps and limits below: the replay check of every named-person event, the gateway's refusal of approver identities, the cap that a later failing suite run puts on a class, a hub refusal of a left-out spend figure, and the cleanup of a worker when `lsh` is stopped. At commit `5125972` the fixes of both reviews were in one tree, and these were run on it and passed: `cargo fmt --all --check` (clean), `cargo clippy --workspace --all-targets -- -D warnings` (clean), `cargo test --workspace` (541 passed), the Python tests (129 run, 22 skipped because tools were not installed), `bash scripts/build_mac_app.sh` (no warnings), `bash scripts/test_mac_app.sh` and `python3 scripts/check_docs.py`. The 21 build123d worker tests were run by hand with the z1-cad interpreter, at commit `e12e7d3`, and passed (nothing under `python/` changed between `e12e7d3` and `5125972`). The fixes were then reviewed in four slices at high effort. That second review found faults in them: gaps in the sandbox, a check for stale evidence that could not fire, an acceptance rule that was too wide, and a real "not met" result hidden in the Mac app. Those were fixed and tested. A macOS CI job for the command-line tests (`cli-macos`) was added.
+
+**Cleanup pass, final review and its fixes**
+
+- **Cleanup pass.** 49 commits (`0892a26..16381f3`) moved code and changed no behaviour. The proofs: the golden roll-up output did not change; a new golden test pins the verification matrix and the review packet; the gateway's published tool schemas were byte-identical before and after; the recorded worker version strings and the sandbox profile were unchanged.
+- **CI.** The checks ran on pull request 62 and were green on all seven (`test`, `cli-macos`, `check`, `test (3.10)`, `test (3.12)`, `package`, Devin Review) at `16381f3`. The first run failed on Linux on a helper used only by macOS tests; `0892a26` fixed that. At `16381f3` there were 542 Rust tests, 129 Python tests (22 skipped because tools were not installed) and 21 build123d worker tests run by hand; the Mac build had no warnings and the smoke test passed. The commits after `16381f3` had not been pushed when this was written, so the pull request shows the CI result for them; none is claimed here.
+- **Final review.** Ten reviewers read the whole stack at `16381f3` (products and sourcing, builds and verification, design and assembly, studies and gates, autonomy and the gateway, the command line and sandbox, the Mac app's data, the Mac app's screens, these documents, and end-to-end flows). They reported 126 issues. Each was checked against the code before anything was changed.
+- **Fixes.** 16 commits for the command line, sandbox and Python, 25 for the Mac app and 43 for the core, gateway and geometry, then three integration commits (`61d8747`, `93add8b`, `0955a12`). Most came with a test written to fail without the fix. Decisions that a person may overrule are open decisions in [Limits](#limits). These docs were then brought up to the code at `0955a12`.
+- **These fixes have had no review of their own.** Nobody has read them line by line after the fact, as the second review read the first fixes. They are covered by the tests below and by the by-hand runs below, and nothing else.
+- **Run at `0955a12`.** `cargo fmt --all --check` (clean), `cargo clippy --workspace --all-targets -- -D warnings` (clean), `cargo test --workspace` (578 passed, none failed), the Python tests (132 run, 22 skipped because tools were not installed), the 21 build123d worker tests run by hand with build123d 0.11.1 (passed; they are not in CI), `bash scripts/build_mac_app.sh` (no warnings), `bash scripts/test_mac_app.sh` (passed) and `python3 scripts/check_docs.py` (passed).
+- **Run by hand at `0955a12`, with real build123d 0.11.1 inside the sandbox profile.** `design submit` exited 0 (worker `build123d` `0.11.1+3ec27d69b4d1`, sandboxed). `design rebuild` gave the same files. `assembly check` exited 3: `completeness` passed, `interference` failed on a planted overlap of 28429.204 mm3 and `mass` was uncertain (no material) (worker `build123d-assembly` `0.11.1+2f92ed6ce54d`, sandboxed). `assembly show` reported `current: true`. A STEP assembly import gave 2 lines, and importing the same file again kept the same designators, part revisions and routes. `lsh verify` exited 0, and no worker folder was left behind. This run is by hand and is not in CI.
+- **The sandbox fixes were each shown with a real `sandbox-exec` run.** The work-folder swap, the file-size limit and the area-growth stop (see [Built so far](#built-so-far), step 5).
+- **On screen.** On the build of `db8da26` (the cleanup pass and the Mac fixes of the final review), Studio theme, with the Mac app's sample workspace, these were looked at and rendered correctly. In light: the Overview; a part page (header, sheet view, "Ready to quote?"); the Inspect table; the Requirements step and its dimension form; a product's Cost and Build tabs; the Shop page; Activity. In dark: the Overview; a part's Requirements step; a product's Sourcing tab. Not looked at: any sheet (a sheet cannot be captured in the background); the other five themes; the remaining screens in dark. On the build of `0955a12` only the Overview was captured (Studio light), and it rendered correctly. The Mac's screen was locked, so the Cost tab's changed lead-time tile was not looked at on screen; its rule is covered by the smoke test only.
 
 ## Logs written before the review
 
-Nothing was merged or in production use before these fixes. A sample workspace recorded before the review was replayed with `lsh verify` at commit `5125972`, and it replayed. A log that holds any of the records below would not replay.
+Nothing was merged or in production use before these fixes. The Mac app's sample workspace was replayed with `lsh verify` (exit 0) at `0955a12`. It holds a shop tenant with one machine profile and one price book (4 events), and a workspace tenant (66 events) with four parts, their inspections, one part requirement, DFM checks and one quote; a sourcing policy, four catalogue items and three offers; two products with one revision each; four product requirements, one assumption and two hub results; and one build with four line status changes. It holds no gate pass, acceptance, interface, assembly check, design submission, structural record, study or autonomy record, so its replay says nothing about those record kinds. It is not checked in. A log that holds any of the records below would not replay.
 
 **An acceptance the gate no longer allows**
 
@@ -600,10 +612,33 @@ Nothing was merged or in production use before these fixes. A sample workspace r
 - An offer capture with no content.
 - A design submission with more than 64 parameters.
 - A level set that names a suite run older than a later run with the same versions that failed a task at or below the level.
+- A product revision recorded as resting on an assumption after that assumption was answered differently.
+- A substitution recorded after a delivery or an install of the line's item, and a line set straight to `received` or `made` while its deliveries did not cover its need.
+- An interface redefined by an actor who is not a named person. Any staff actor could do this before.
+- A design parameter unit over 256 bytes, and an offer's attribute text over 256 bytes (the entry above on catalogue attribute text covers the catalogue only).
 
 **Named in the earlier fix reports**
 
 - An assembly confirmation with no plan digest, and an assembly plan of 63 or more steps.
+
+**A result that is stale only since a later cleanup**
+
+- A requirement result whose bound has `assembly_facts` and no `assembly_check` is stale once any assembly check of the revision exists. It was current while the facts matched. Results of that shape were written by builds between `b2ae796` and `12b53c5`, so a `pilot` pass from that window fails replay with `requirement:<digest>:stale`. This is not a record from before the review: it came from the cleanup pass (`7da674b`).
+
+**Logs written before the fixes of the final review**
+
+Nothing was merged or in production use then either. The command-line and Mac fixes changed no stored record. The core fixes mean that a log written by an earlier build of this branch fails replay when it holds any of these:
+
+- Any `prototype` or `pilot` pass that rested on an acceptance. An acceptance recorded without the new `about` field still replays but counts for nothing, so the pass is judged "not met" on replay. This is the largest class.
+- A `pilot` pass whose named build had a substituted line and no acceptance of it.
+- A `pilot` pass resting on a cost or lead-time result whose offers or quotes the roll-up would no longer pick at the time of the pass.
+- A structural record that repeats a report already recorded for the same product revision.
+- An interface defined by naming a designator that the product's latest revision lacked. An interface defined before the product had any revision still replays.
+- A new interface defined by an agent on a product whose design class was below D1.
+- A requirement result that names an assumption of another product.
+- A study candidate whose note was blank or over 256 bytes.
+- An estimate of zero.
+- Only in a hand-written log: a revision with more than 1,024 lines, a note over 256 bytes or a product name over 256 bytes; a `prototype` acceptance that relied on the second of two checks with the same name.
 
 ## Built so far
 
