@@ -700,7 +700,40 @@ struct Cylinder {
     direction: Vec3,
     low: f64,
     high: f64,
-    swept: f64,
+    area: f64,
+    /// Height along the axis and angle turned of each arc of its own circle on its faces.
+    rims: Vec<(f64, f64)>,
+}
+
+impl Cylinder {
+    fn joins(&self, other: &Cylinder) -> bool {
+        let size = self.radius.max(1.0);
+        self.kind == other.kind
+            && (self.radius - other.radius).abs() <= 1e-9 * size
+            && distance(self.point, other.point) <= 1e-7 * size
+            && dot(self.direction, other.direction) > 1.0 - 1e-12
+            && self.low <= other.high + 1e-7 * size
+            && other.low <= self.high + 1e-7 * size
+    }
+
+    /// Angle its own circle turns at `height`, over all its faces.
+    fn rim_at(&self, height: f64) -> f64 {
+        let size = self.radius.max(1.0);
+        self.rims
+            .iter()
+            .filter(|(h, _)| (h - height).abs() <= 1e-7 * size)
+            .map(|(_, turn)| turn)
+            .sum()
+    }
+
+    /// A whole cylinder: its faces go all the way round, or another feature cuts a
+    /// window in its side but its own circle closes both ends, as where two holes cross.
+    fn is_whole(&self) -> bool {
+        let swept = self.area / (self.radius * (self.high - self.low));
+        (swept - TAU).abs() < 1e-6
+            || ((self.rim_at(self.low) - TAU).abs() < 1e-6
+                && (self.rim_at(self.high) - TAU).abs() < 1e-6)
+    }
 }
 
 fn features(model: &Model) -> Vec<Feature> {
@@ -720,43 +753,60 @@ fn features(model: &Model) -> Vec<Feature> {
             .collect();
         let low = heights.iter().copied().fold(f64::INFINITY, f64::min);
         let high = heights.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let Ok((area, _)) = face_integrals(face) else {
-            continue;
-        };
+        // Where another feature crosses, the window's edges are curves the exact integrals
+        // don't cover; such a face counts no area, and is whole only if its rims close.
+        let area = face_integrals(face).map_or(0.0, |(area, _)| area);
         if high - low <= 0.0 {
             continue;
         }
-        let swept = area / (radius * (high - low));
         let kind = if face.same_sense {
             FeatureKind::Boss
         } else {
             FeatureKind::Hole
         };
         let size = radius.max(1.0);
-        let same = found.iter_mut().find(|c| {
-            c.kind == kind
-                && (c.radius - radius).abs() <= 1e-9 * size
-                && distance(c.point, point) <= 1e-7 * size
-                && dot(c.direction, direction) > 1.0 - 1e-12
-                && (c.low - low).abs() <= 1e-7 * size
-                && (c.high - high).abs() <= 1e-7 * size
-        });
-        match same {
-            Some(cylinder) => cylinder.swept += swept,
-            None => found.push(Cylinder {
-                kind,
-                radius: *radius,
-                point,
-                direction,
-                low,
-                high,
-                swept,
-            }),
+        let rims = face
+            .loops
+            .iter()
+            .flatten()
+            .filter_map(|step| match &step.curve {
+                Curve::Circle {
+                    frame: rim,
+                    radius: r,
+                } if (r - radius).abs() <= 1e-9 * size
+                    && norm(cross(sub(rim.origin, point), direction)) <= 1e-7 * size =>
+                {
+                    Some((
+                        dot(sub(rim.origin, point), direction),
+                        sweep(rim, step.from, step.to, step.with_curve),
+                    ))
+                }
+                _ => None,
+            })
+            .collect();
+        let mut cylinder = Cylinder {
+            kind,
+            radius: *radius,
+            point,
+            direction,
+            low,
+            high,
+            area,
+            rims,
+        };
+        // Faces of one cylinder that meet or overlap along its axis are one feature.
+        while let Some(at) = found.iter().position(|c| c.joins(&cylinder)) {
+            let other = found.swap_remove(at);
+            cylinder.low = cylinder.low.min(other.low);
+            cylinder.high = cylinder.high.max(other.high);
+            cylinder.area += other.area;
+            cylinder.rims.extend(other.rims);
         }
+        found.push(cylinder);
     }
     let mut features: Vec<Feature> = found
         .into_iter()
-        .filter(|c| (c.swept - TAU).abs() < 1e-6)
+        .filter(Cylinder::is_whole)
         .map(|c| {
             let through = (c.kind == FeatureKind::Hole).then(|| !has_floor(model, &c));
             let name = match c.kind {
