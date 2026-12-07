@@ -22,6 +22,29 @@ const MAX_PIECES: usize = 16;
 /// Thicknesses joined into one piece differ by at most this factor: a shallow
 /// groove, not a blind hole or a step.
 const JOIN_RATIO: f64 = 1.5;
+/// A narrow strip is also joined to material up to this many times its thickness
+/// that shares a face with it: the web under a deep groove is the floor's weak line.
+const GROOVE_RATIO: f64 = 4.0;
+
+/// A flat face of the solid in any direction, to find edges held by material
+/// that is not parallel to a section, such as the round base a wall stands on.
+struct Plane {
+    outward: Vec3,
+    offset: f64,
+    u: Vec3,
+    v: Vec3,
+    loops: Vec<Vec<Vec3>>,
+}
+
+/// The faces of one direction, gridded, and the solid they belong to.
+struct Class<'a> {
+    grid: Grid,
+    direction: Vec3,
+    u: Vec3,
+    v: Vec3,
+    tol: f64,
+    planes: &'a [Plane],
+}
 
 struct Flat {
     /// Whether the outward normal is the class direction.
@@ -51,14 +74,12 @@ pub(super) fn thin_sections(model: &Model) -> Vec<ThinSection> {
     let mut found = BTreeMap::new();
     for faces in &model.solids {
         let mut classes: Vec<(Vec3, Vec<Entry>)> = Vec::new();
+        let mut planes = Vec::new();
         for face in faces {
             let Surface::Plane { frame } = &face.surface else {
                 continue;
             };
             let outward = scale(frame.axis, if face.same_sense { 1.0 } else { -1.0 });
-            if !(outward[2].abs() > 1.0 - 1e-9 || outward[2].abs() < 1e-9) {
-                continue;
-            }
             let loops: Vec<Vec<Vec3>> = face
                 .loops
                 .iter()
@@ -66,6 +87,17 @@ pub(super) fn thin_sections(model: &Model) -> Vec<ThinSection> {
                 .filter(|ring| ring.len() >= 3)
                 .collect();
             if loops.is_empty() {
+                continue;
+            }
+            let (u, v) = in_plane_axes(outward);
+            planes.push(Plane {
+                outward,
+                offset: dot(frame.origin, outward),
+                u,
+                v,
+                loops: loops.clone(),
+            });
+            if !(outward[2].abs() > 1.0 - 1e-9 || outward[2].abs() < 1e-9) {
                 continue;
             }
             let direction = canonical_direction(outward);
@@ -93,7 +125,7 @@ pub(super) fn thin_sections(model: &Model) -> Vec<ThinSection> {
                     }
                 })
                 .collect();
-            for section in direction_sections(direction, u, v, &flats) {
+            for section in direction_sections(direction, u, v, &flats, &planes) {
                 found.entry(section.id.clone()).or_insert(section);
             }
         }
@@ -194,7 +226,13 @@ impl Grid {
     }
 }
 
-fn direction_sections(direction: Vec3, u: Vec3, v: Vec3, flats: &[Flat]) -> Vec<ThinSection> {
+fn direction_sections(
+    direction: Vec3,
+    u: Vec3,
+    v: Vec3,
+    flats: &[Flat],
+    planes: &[Plane],
+) -> Vec<ThinSection> {
     let extent = flats
         .iter()
         .map(|f| (f.high[0] - f.low[0]).max(f.high[1] - f.low[1]))
@@ -237,19 +275,29 @@ fn direction_sections(direction: Vec3, u: Vec3, v: Vec3, flats: &[Flat]) -> Vec<
             }
         }
     }
+    let pieces = components(&grid, tol);
+    let class = Class {
+        grid,
+        direction,
+        u,
+        v,
+        tol,
+        planes,
+    };
     let mut sections = Vec::new();
-    for component in components(&grid, tol) {
-        sections.extend(component_sections(&grid, &component, direction, u, v, tol));
+    for component in pieces {
+        sections.extend(component_sections(&class, &component));
     }
     sections
 }
 
-fn joinable(a: Interval, b: Interval, tol: f64) -> bool {
+/// Overlapping material on one face plane, the thicker at most `ratio` times the thinner.
+fn shares(a: Interval, b: Interval, tol: f64, ratio: f64) -> bool {
     let (ta, tb) = (a.thickness(), b.thickness());
     a.bottom < b.top - tol
         && b.bottom < a.top - tol
         && ((a.bottom - b.bottom).abs() <= tol || (a.top - b.top).abs() <= tol)
-        && ta.max(tb) <= JOIN_RATIO * ta.min(tb)
+        && ta.max(tb) <= ratio * ta.min(tb)
 }
 
 /// Connected pieces of material, each as the interval it has in each of its cells.
@@ -272,20 +320,60 @@ fn components(grid: &Grid, tol: f64) -> Vec<BTreeMap<(usize, usize), Interval>> 
         }
         x
     }
-    for a in 0..nodes.len() {
-        let (i, j, interval) = nodes[a];
+    fn join(parent: &mut [usize], a: usize, b: usize) {
+        let (ra, rb) = (root(parent, a), root(parent, b));
+        parent[ra.max(rb)] = ra.min(rb);
+    }
+    let mut touching = Vec::new();
+    for (a, &(i, j, _)) in nodes.iter().enumerate() {
         for (ni, nj) in [(i + 1, j), (i, j + 1)] {
             if ni >= grid.nu() || nj >= nv {
                 continue;
             }
             let cell = ni * nv + nj;
-            let range = first[cell]..first[cell + 1];
-            for (b, node) in nodes.iter().enumerate().take(range.end).skip(range.start) {
-                if joinable(interval, node.2, tol) {
-                    let (ra, rb) = (root(&mut parent, a), root(&mut parent, b));
-                    parent[ra.max(rb)] = ra.min(rb);
-                }
-            }
+            touching.extend((first[cell]..first[cell + 1]).map(|b| (a, b)));
+        }
+    }
+    for &(a, b) in &touching {
+        if shares(nodes[a].2, nodes[b].2, tol, JOIN_RATIO) {
+            join(&mut parent, a, b);
+        }
+    }
+    // Long strips too narrow to bend on their own, such as the web under a groove,
+    // from each piece's (low i, high i, low j, high j, thinnest).
+    let mut extents: BTreeMap<usize, (usize, usize, usize, usize, f64)> = BTreeMap::new();
+    for (index, &(i, j, interval)) in nodes.iter().enumerate() {
+        let r = root(&mut parent, index);
+        let e = extents
+            .entry(r)
+            .or_insert((i, i, j, j, interval.thickness()));
+        *e = (
+            e.0.min(i),
+            e.1.max(i),
+            e.2.min(j),
+            e.3.max(j),
+            e.4.min(interval.thickness()),
+        );
+    }
+    let narrow: Vec<bool> = (0..nodes.len())
+        .map(|index| {
+            let r = root(&mut parent, index);
+            extents.get(&r).is_some_and(|&(i0, i1, j0, j1, t)| {
+                let sides = [grid.us[i1 + 1] - grid.us[i0], grid.vs[j1 + 1] - grid.vs[j0]];
+                let (along, across) = (sides[0].max(sides[1]), sides[0].min(sides[1]));
+                across < SLENDER * t && along >= SLENDER * across
+            })
+        })
+        .collect();
+    for &(a, b) in &touching {
+        let (ia, ib) = (nodes[a].2, nodes[b].2);
+        let thinner = if ia.thickness() <= ib.thickness() {
+            a
+        } else {
+            b
+        };
+        if narrow[thinner] && shares(ia, ib, tol, GROOVE_RATIO) {
+            join(&mut parent, a, b);
         }
     }
     let mut groups: BTreeMap<usize, BTreeMap<(usize, usize), Interval>> = BTreeMap::new();
@@ -301,13 +389,10 @@ fn components(grid: &Grid, tol: f64) -> Vec<BTreeMap<(usize, usize), Interval>> 
 }
 
 fn component_sections(
-    grid: &Grid,
+    class: &Class,
     material: &BTreeMap<(usize, usize), Interval>,
-    direction: Vec3,
-    u: Vec3,
-    v: Vec3,
-    tol: f64,
 ) -> Vec<ThinSection> {
+    let grid = &class.grid;
     let Some((i_low, i_high, j_low, j_high)) = material.keys().fold(None, |acc, &(i, j)| {
         Some(match acc {
             None => (i, i, j, j),
@@ -331,12 +416,13 @@ fn component_sections(
         |i| width(i + i_low),
         |j| depth(j + j_low),
     );
+    let whole = usable.clone();
     let total: f64 = (0..w)
         .flat_map(|i| (0..h).map(move |j| (i, j)))
         .filter(|&(i, j)| usable[i * h + j])
         .map(|(i, j)| width(i + i_low) * depth(j + j_low))
         .sum();
-    let mut sections = Vec::new();
+    let mut sections: Vec<(ThinSection, [usize; 4])> = Vec::new();
     for _ in 0..MAX_PIECES {
         let Some((a0, a1, b0, b1, area)) =
             largest_rectangle(&usable, w, h, |i| width(i + i_low), |j| depth(j + j_low))
@@ -346,19 +432,109 @@ fn component_sections(
         if area < 0.005 * total {
             break;
         }
+        let piece = Piece {
+            material,
+            whole: &whole,
+            open: usable.clone(),
+            low: (i_low, j_low),
+            size: (w, h),
+        };
         for i in a0..=a1 {
             for j in b0..=b1 {
                 usable[i * h + j] = false;
             }
         }
         let (i0, i1, j0, j1) = (a0 + i_low, a1 + i_low, b0 + j_low, b1 + j_low);
-        if let Some(section) =
-            rectangle_section(grid, material, (i0, i1, j0, j1), direction, u, v, tol)
-        {
-            sections.push(section);
+        let Some((section, reach)) = rectangle_section(class, &piece, (i0, i1, j0, j1)) else {
+            continue;
+        };
+        // A sliver whose reach lies inside a larger piece's, no thinner, is that piece again.
+        let inside = sections.iter().any(|(kept, r)| {
+            r[0] <= reach[0]
+                && reach[1] <= r[1]
+                && r[2] <= reach[2]
+                && reach[3] <= r[3]
+                && section.thickness_mm >= kept.thickness_mm - class.tol
+        });
+        if !inside {
+            sections.push((section, reach));
         }
     }
-    sections
+    sections.into_iter().map(|(section, _)| section).collect()
+}
+
+/// One connected piece of material: its interval in each cell, the cells it
+/// covers once small holes are filled, and those no larger rectangle has taken,
+/// over the box from `low` of `size` cells.
+struct Piece<'a> {
+    material: &'a BTreeMap<(usize, usize), Interval>,
+    whole: &'a [bool],
+    open: Vec<bool>,
+    low: (usize, usize),
+    size: (usize, usize),
+}
+
+impl Piece<'_> {
+    fn index(&self, i: usize, j: usize) -> Option<usize> {
+        let (i_low, j_low) = self.low;
+        let (w, h) = self.size;
+        (i >= i_low && j >= j_low && i - i_low < w && j - j_low < h)
+            .then(|| (i - i_low) * h + (j - j_low))
+    }
+
+    /// Not yet taken by a larger rectangle, so this one reaches over it.
+    fn covers(&self, i: usize, j: usize) -> bool {
+        self.index(i, j).is_some_and(|k| self.open[k])
+    }
+
+    /// Taken by a larger rectangle of the same piece, which holds this one.
+    fn taken(&self, i: usize, j: usize) -> bool {
+        self.index(i, j)
+            .is_some_and(|k| self.whole[k] && !self.open[k])
+    }
+
+    /// The first and last cell of the piece's run through (i, j) along u.
+    fn run_u(&self, i: usize, j: usize) -> (usize, usize) {
+        let (mut first, mut last) = (i, i);
+        while first > 0 && self.covers(first - 1, j) {
+            first -= 1;
+        }
+        while self.covers(last + 1, j) {
+            last += 1;
+        }
+        (first, last)
+    }
+
+    fn run_v(&self, i: usize, j: usize) -> (usize, usize) {
+        let (mut first, mut last) = (j, j);
+        while first > 0 && self.covers(i, first - 1) {
+            first -= 1;
+        }
+        while self.covers(i, last + 1) {
+            last += 1;
+        }
+        (first, last)
+    }
+}
+
+/// Whether a flat face of another direction carries the edge at `point`: one
+/// facing back across it, on the edge's plane, just past the section's faces,
+/// so a narrow shoulder still holds it.
+fn held_across(class: &Class, point: Vec3, outward: Vec3, beside: [f64; 2]) -> bool {
+    let reach = 1e3 * class.tol;
+    class.planes.iter().any(|plane| {
+        dot(plane.outward, outward) < -1.0 + 1e-6
+            && (dot(point, plane.outward) - plane.offset).abs() <= reach
+            && beside.into_iter().any(|offset| {
+                let probe = add(point, scale(class.direction, offset));
+                contains(
+                    &plane.loops,
+                    plane.u,
+                    plane.v,
+                    [dot(probe, plane.u), dot(probe, plane.v)],
+                )
+            })
+    })
 }
 
 /// Fills enclosed gaps much smaller than the piece around them, such as a bolt hole in a plate.
@@ -459,15 +635,14 @@ fn largest_rectangle(
     best
 }
 
+/// A rectangle of a piece as a section, with how far the piece reaches through
+/// its middle, which sets its spans, as cells (first u, last u, first v, last v).
 fn rectangle_section(
-    grid: &Grid,
-    material: &BTreeMap<(usize, usize), Interval>,
+    class: &Class,
+    piece: &Piece,
     (i0, i1, j0, j1): (usize, usize, usize, usize),
-    direction: Vec3,
-    u: Vec3,
-    v: Vec3,
-    tol: f64,
-) -> Option<ThinSection> {
+) -> Option<(ThinSection, [usize; 4])> {
+    let (grid, direction, u, v, tol) = (&class.grid, class.direction, class.u, class.v, class.tol);
     let middle = [
         0.5 * (grid.us[i0] + grid.us[i1 + 1]),
         0.5 * (grid.vs[j0] + grid.vs[j1 + 1]),
@@ -475,12 +650,16 @@ fn rectangle_section(
     let mut thickness = f64::INFINITY;
     let (mut lowest, mut highest) = (f64::INFINITY, f64::NEG_INFINITY);
     let mut nearest: Option<([f64; 2], Interval, f64)> = None;
+    let mut thinnest: Option<Interval> = None;
     for i in i0..=i1 {
         for j in j0..=j1 {
-            let Some(&interval) = material.get(&(i, j)) else {
+            let Some(&interval) = piece.material.get(&(i, j)) else {
                 continue;
             };
-            thickness = thickness.min(interval.thickness());
+            if interval.thickness() < thickness {
+                thickness = interval.thickness();
+                thinnest = Some(interval);
+            }
             lowest = lowest.min(interval.bottom);
             highest = highest.max(interval.top);
             let c = grid.centre(i, j);
@@ -497,38 +676,104 @@ fn rectangle_section(
         }
     }
     let (site, interval, _) = nearest?;
+    // Where the site is thicker than the web under a groove, the section sits on
+    // the face they share, so a face lies half its thickness either side of it.
+    let mid = match thinnest {
+        Some(web) if interval.thickness() > thickness + tol => {
+            if (web.bottom - interval.bottom).abs() <= tol {
+                interval.bottom + 0.5 * thickness
+            } else {
+                interval.top - 0.5 * thickness
+            }
+        }
+        _ => 0.5 * (interval.bottom + interval.top),
+    };
     let nv = grid.nv();
     let solid = |i: usize, j: usize| {
-        grid.cells[i * nv + j]
-            .iter()
-            .any(|m| m.bottom < highest - tol && lowest < m.top - tol)
+        piece.taken(i, j)
+            || (piece.index(i, j).is_none_or(|k| !piece.whole[k])
+                && grid.cells[i * nv + j]
+                    .iter()
+                    .any(|m| m.bottom < highest - tol && lowest < m.top - tol))
     };
+    // The piece reaches past the rectangle through its middle row and column:
+    // the full width of a round floor or a slanted gusset, not the rectangle inside it.
+    let im = (i0..=i1)
+        .find(|&i| grid.us[i + 1] >= middle[0])
+        .unwrap_or(i1);
+    let jm = (j0..=j1)
+        .find(|&j| grid.vs[j + 1] >= middle[1])
+        .unwrap_or(j1);
+    let (u_first, u_last) = piece.run_u(i0, jm);
+    let (u_first, u_last) = (u_first, piece.run_u(i1, jm).1.max(u_last));
+    let (v_first, v_last) = piece.run_v(im, j0);
+    let (v_first, v_last) = (v_first, piece.run_v(im, j1).1.max(v_last));
+    let at = |x: f64, y: f64| add(scale(direction, mid), add(scale(u, x), scale(v, y)));
+    // Just past the section's outermost faces, which a thicker foot puts further out than the web.
+    let beside = [
+        highest - mid + 0.1 * thickness,
+        lowest - mid - 0.1 * thickness,
+    ];
+    let across = |point: Vec3, outward: Vec3| held_across(class, point, outward, beside);
+    // An edge is held where other material carries on past it, in this direction
+    // or across it, or a larger rectangle of the same piece does.
     let attached = [
         [
-            i0 > 0 && (j0..=j1).any(|j| solid(i0 - 1, j)),
-            i1 + 1 < grid.nu() && (j0..=j1).any(|j| solid(i1 + 1, j)),
+            (j0..=j1).any(|j| {
+                let first = piece.run_u(i0, j).0;
+                first > 0 && solid(first - 1, j)
+            }) || across(at(grid.us[u_first], middle[1]), scale(u, -1.0)),
+            (j0..=j1).any(|j| {
+                let last = piece.run_u(i1, j).1;
+                last + 1 < grid.nu() && solid(last + 1, j)
+            }) || across(at(grid.us[u_last + 1], middle[1]), u),
         ],
         [
-            j0 > 0 && (i0..=i1).any(|i| solid(i, j0 - 1)),
-            j1 + 1 < nv && (i0..=i1).any(|i| solid(i, j1 + 1)),
+            (i0..=i1).any(|i| {
+                let first = piece.run_v(i, j0).0;
+                first > 0 && solid(i, first - 1)
+            }) || across(at(middle[0], grid.vs[v_first]), scale(v, -1.0)),
+            (i0..=i1).any(|i| {
+                let last = piece.run_v(i, j1).1;
+                last + 1 < nv && solid(i, last + 1)
+            }) || across(at(middle[0], grid.vs[v_last + 1]), v),
         ],
     ];
-    let spans = [grid.us[i1 + 1] - grid.us[i0], grid.vs[j1 + 1] - grid.vs[j0]];
-    let held: Vec<usize> = (0..2)
-        .flat_map(|axis| attached[axis].iter().filter(|&&a| a).map(move |_| axis))
-        .collect();
-    // A piece held along one edge only bends away from it, like a fin or a cantilever.
-    let governing = match held.as_slice() {
-        [axis] => spans[*axis],
-        _ => spans[0].min(spans[1]),
+    let spans = [
+        grid.us[u_last + 1] - grid.us[u_first],
+        grid.vs[v_last + 1] - grid.vs[v_first],
+    ];
+    let held = attached.map(|ends| ends[0] || ends[1]);
+    // Held along one direction only, a piece bends away from its holds, like a
+    // fin or a strut between two bodies. Held nowhere, a bar slender across both
+    // its sides is measured along its length, and anything else as a plate.
+    let governing = match held {
+        [true, false] => spans[0],
+        [false, true] => spans[1],
+        [false, false] => {
+            let (long, short) = (spans[0].max(spans[1]), spans[0].min(spans[1]));
+            if long >= SLENDER * short.max(thickness) {
+                long
+            } else {
+                short
+            }
+        }
+        [true, true] => spans[0].min(spans[1]),
     };
     if SLENDER * thickness > governing && thickness > ALWAYS_THIN_MM {
         return None;
     }
-    let mid = 0.5 * (interval.bottom + interval.top);
     let centre = add(
         scale(direction, mid),
         add(scale(u, site[0]), scale(v, site[1])),
+    );
+    // The middle of the reach, which the spans are centred on.
+    let reach_middle = add(
+        scale(direction, mid),
+        add(
+            scale(u, 0.5 * (grid.us[u_first] + grid.us[u_last + 1])),
+            scale(v, 0.5 * (grid.vs[v_first] + grid.vs[v_last + 1])),
+        ),
     );
     let order = if spans[0] >= spans[1] { [0, 1] } else { [1, 0] };
     let axes = [u, v];
@@ -554,7 +799,7 @@ fn rectangle_section(
         tidy(spans[order[0]]),
         tidy(spans[order[1]]),
     );
-    Some(ThinSection {
+    let section = ThinSection {
         id: format!("{name}-{}", &Digest::of(key.as_bytes()).as_str()[..8]),
         kind,
         thickness_mm: thickness,
@@ -566,5 +811,7 @@ fn rectangle_section(
             axes[order[1]].map(|c| c + 0.0),
         ],
         attached: [attached[order[0]], attached[order[1]]],
-    })
+        middle_mm: Some(reach_middle.map(|c| c + 0.0)),
+    };
+    Some((section, [u_first, u_last, v_first, v_last]))
 }
