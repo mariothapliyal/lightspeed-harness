@@ -31,24 +31,24 @@ last_updated_utc: "2026-12-07"
 | SolidCraft kernel | Apache-2.0 / MIT | Built for agents, stable face names, permissive | Young; its own skill lists failing cases |
 | Commercial kernel | Paid | Robust | Cost and lock-in |
 
-**Proposal:** start with OCCT behind a worker boundary, through one adapter interface. Run CadQuery and build123d against the same fixture set and choose on results. Keep the interface narrow enough that a second kernel can be added and used as an independent check.
+**Decision (Mario, 2026-12-07):** SolidCraft is the default CAD engine for making and changing parts: phase 3 edits, scripted design and the product-development design worker. It runs as a pinned, hash-checked `solidcraft-cli` worker process, never linked into the hub. OCCT through CadQuery stays as the independent second kernel the checks use, and the hub's own Rust STEP reader stays its measure, so SolidCraft's output is never checked only by SolidCraft.
 
-The general kernel choice and PMI behaviour still need fixture-based qualification.
+An imported STEP part has no feature parameters. On v0.57.0, resizing a bore in an imported plate adds an offset-face feature, not a hole parameter. `inspect.holes` traces imported blind holes to the imported body, but for an imported through bore in a 10 mm plate it gave the entry at Z = 190.7 with no source feature. Hole positions and heights from SolidCraft therefore never set a drilling start height or a predicted hole position on customer STEP; the hub's own reader measures them. Edits to customer STEP are checked against a prediction like any other. SolidCraft's STEP import and PMI behaviour still need fixture-based qualification.
 
 ## Editing
 
 Two styles, both supported through one command set:
 
 1. **Direct commands**: `geometry.batch` with typed steps (sketch, extrude, hole, fillet, pattern). Best for small edits and for customer agents.
-2. **Scripted CAD**: the agent writes a parametric script that a sandboxed worker runs. Best for new parts and families of parts. The script is stored as an artifact, so the part can be rebuilt.
+2. **Scripted CAD**: the agent writes a parametric script, a SolidCraft command script by default, that a sandboxed worker runs. Best for new parts and families of parts. The script is stored as an artifact, so the part can be rebuilt.
 
 Either way, an edit produces a new revision plus a digest: bodies, volume, bounding box, face count and any failing features.
 
-The [opt-in SolidCraft prototype](../python/README.md#solidcraft-edit-prototype-opt-in) checks one native clearance-hole or radiused-pocket edit against a STEP prediction, then screens the edited feature against staff-supplied wall, floor and depth limits within conservative prototype bounds. The pocket floor check includes the material below the wall. It produces a candidate for staff review, not a hub mutation, customer-facing edit command or approval to generate toolpaths. It does not change the default geometry worker or establish general feature or tolerance preservation.
+The first SolidCraft worker, [still a prototype run by hand](../python/README.md#solidcraft-edit-prototype-opt-in), checks one native clearance-hole or radiused-pocket edit against a STEP prediction, then screens the edited feature against staff-supplied wall, floor and depth limits within conservative prototype bounds. The pocket floor check includes the material below the wall. It produces a candidate for staff review, not a hub mutation, customer-facing edit command or approval to generate toolpaths. The hub does not call it yet, and it does not establish general feature or tolerance preservation. Making it the edit worker the hub calls is the next step.
 
 ## Feature identity
 
-Agents need to say "this hole" and have it mean the same hole after an edit. OCCT does not guarantee this. The plan:
+Agents need to say "this hole" and have it mean the same hole after an edit. SolidCraft names the faces of parts it builds; imported geometry arrives without those names or any feature history. The plan:
 
 - Give features identifiers at creation when we create them.
 - For imported geometry, derive identifiers from geometry (type, axis, size, position) and report when an edit makes one ambiguous.
@@ -62,7 +62,7 @@ Agents need to say "this hole" and have it mean the same hole after an edit. OCC
 | Round trip | Export and re-import give the same volume, area and bounding box within tolerance |
 | Prediction | Measured values match what the agent predicted |
 | Requirements | Every requirement refers to geometry that exists |
-| Independent measure | A second method (second kernel or closed-form maths on test parts) agrees |
+| Independent measure | A second method (OCCT through CadQuery, the Rust STEP reader, or closed-form maths on test parts) agrees |
 
 ## Manufacturability (DFM)
 

@@ -1,7 +1,7 @@
 ---
 title: "Code reviews: what the source actually does"
 status: Current
-last_updated_utc: "2026-11-27"
+last_updated_utc: "2026-12-07"
 ---
 
 # Code reviews
@@ -21,7 +21,7 @@ Systems in the archive with no public source are listed at the bottom. For those
 |---|---|---|---|---|---|---|---|
 | [camlib](camlib.md) | `0251488` | MIT | Rust, Python | Tests run: 513 passed, 5 ignored | Job digest, per-move stock checks, decode the posted G-code, export gate | Not proven on a real machine; no 4/5-axis | Adopt the design; evaluate as CAM core |
 | [Backplane](backplane.md) | `73c00c4` | MIT | Rust, Swift, Kotlin, C++, Python | Read only | One hub serves every model the same tools; CAD session wrapper with checkpoint and recovery | No engineering verification; large operational surface | Copy the pattern |
-| [SolidCraft](solidcraft.md) | `41c56c9` | Apache-2.0 / MIT, brand licence | Rust | Read only | Everything is a command; predict-then-measure modelling skill; two-oracle tests | Young kernel; no CAM or PMI | Learn; do not depend on it yet |
+| [SolidCraft](solidcraft.md) | `41c56c9` | Apache-2.0 / MIT, brand licence | Rust | Read only | Everything is a command; predict-then-measure modelling skill; two-oracle tests | Young kernel; no CAM or PMI | Superseded: adopted as the default CAD engine ([decision](../../05-geometry-and-cad.md#kernel-choice), Mario, 2026-12-07) |
 | [CADGenBench](cadgenbench.md) | `33304cf` | Apache-2.0 | Python | Read only | Validity gate, separate interface score, edits scored against "do nothing" | No tolerances, machining or cost | Adopt scoring ideas; one outside benchmark |
 | [Draftwright](draftwright.md) | `b1e7484` | AGPL-3.0 | Rust | Read only | Declarative Spec embedded in every output; reports what it could not state | AGPL; draws but does not verify | Learn; do not link |
 | [Backplane KiCad fork](backplane-kicad.md) | `516c414` | GPL | C++ | Read only | Headless API over the same commands as the desktop | A listed command is not always implemented | Learn: discover capabilities by running them |

@@ -1,7 +1,7 @@
 ---
 title: "Harness: open questions"
 status: Current
-last_updated_utc: "2026-11-27"
+last_updated_utc: "2026-12-07"
 ---
 
 # Open questions
@@ -39,8 +39,8 @@ Items that need Mario's decision, outside advice or more evidence. Nothing here 
 | 5 | The X1's 5-axis kit axis names, trunnion design, pivot values and rotary limits. The [updated 4-axis kit](15-multi-axis-engine.md#tooldance-x1-4-axis-kit) has stated torque, work sizes and maximum load. | Maker's documentation, then measurement on the machine |
 | 5a | The X1's rotary sign convention, linear and rotary rates and accelerations, pole warning cone, travel margins and rotary centre height; whether the updated 4-axis kit's 6 N·m is holding or drive torque. | Maker's documentation, then qualification on the machine |
 | 6 | Which stock representation is accurate and fast enough for tilted tools | A measured comparison on fixed jobs |
-| 7 | Whether CadQuery or build123d reads AP242 PMI well enough | Run both on NIST test files |
-| 8 | How stable feature references are across edits in OCCT | A fixture set of edits |
+| 7 | How AP242 PMI is read: SolidCraft had none at the reviewed commit; whether CadQuery reads it well enough | Run both on NIST test files |
+| 8 | How stable SolidCraft's face and feature references are across edits, on parts it built and on imported STEP | A fixture set of edits |
 | 9 | Which models are good enough for each slot | The agent task suite |
 | 10 | Real cost per verified part | Measure once phase 3 runs |
 | 11 | The fifth article shown in the archive screenshots (@ByteMohit) | Not confirmed. AgentForge's README links a write-up that may be it; that page was not opened. |
