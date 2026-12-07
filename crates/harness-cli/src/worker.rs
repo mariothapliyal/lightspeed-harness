@@ -223,7 +223,7 @@ fn install_holds_more(install: &Path) -> Option<String> {
     ["var", "etc"]
         .iter()
         .find(|name| install.join(name).is_dir())
-        .map(|name| format!("it holds a {name} folder"))
+        .map(|name| format!("it holds a folder named {name}"))
 }
 
 /// The folder above `bin`, if the program sits in a `bin` folder.
@@ -304,7 +304,8 @@ impl Reads {
             }
             if let Some(why) = install_holds_more(&install) {
                 return Err(bad(format!(
-                    "its program's install {} would open more than the interpreter ({why}); list the folders it needs under \"read\"",
+                    "its program's install {} would open more than the interpreter ({why}); to open it, list the install folder {} itself, or a folder above it, under \"read\" (a folder inside it is not enough)",
+                    install.display(),
                     install.display()
                 )));
             }

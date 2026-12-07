@@ -986,6 +986,9 @@ fn the_macos_sandbox_keeps_a_worker_from_reading_outside_its_work_area() {
     let script = lsh.path("worker.sh");
     let home = std::env::var("HOME").unwrap();
     let wide = "which would open far more than its own files";
+    // The refusal says what lifts it: the install itself, or a folder above
+    // it, under `read`. A folder inside the install does not.
+    let lift = "itself, or a folder above it, under \"read\"";
     // A program in a folder that also holds settings or data (`etc`, `var`):
     // the folder is not opened to it unless the declaration says so.
     let tool = lsh.write(
@@ -1011,12 +1014,16 @@ fn the_macos_sandbox_keeps_a_worker_from_reading_outside_its_work_area() {
             json!({ "command": ["sh", script] }),
             "must be named by its full path",
         ),
-        (json!({ "command": [tool] }), "under \"read\""),
+        (json!({ "command": [tool] }), lift),
+        (
+            json!({ "command": [tool], "read": [lsh.path("tool/bin")] }),
+            lift,
+        ),
     ];
     // A program whose install is a folder straight under the home folder.
     let cargo = Path::new(&home).join(".cargo/bin/cargo");
     if cargo.exists() {
-        cases.push((json!({ "command": [cargo] }), "under \"read\""));
+        cases.push((json!({ "command": [cargo] }), lift));
     }
     for (bad, said) in cases {
         let mut declaration = json!({
