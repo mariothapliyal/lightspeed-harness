@@ -20,6 +20,10 @@ pub enum Strategy {
     /// The full factorial when it fits; otherwise exactly `max_arms` distinct
     /// combinations chosen by `seed`. The same seed always picks the same arms.
     Sampled { seed: u64 },
+    /// Stratified space-filling sample where every factor level appears evenly
+    /// (floor(n/L) or ceil(n/L) times) across `max_arms` arms. Falls back to
+    /// full factorial when the entire grid fits within `max_arms`.
+    LatinHypercube { seed: u64 },
 }
 
 /// One factor's value in an arm.
@@ -53,11 +57,72 @@ impl Arm {
 pub struct Plan {
     pub strategy: Strategy,
     pub max_arms: usize,
-    /// Size of the full factorial of the grid.
+    /// Size of the full factorial of the grid (`u64::MAX` when saturated for
+    /// strategies that do not enumerate the full grid).
     pub combinations: u64,
     /// True when the plan leaves out some of the full factorial.
     pub partial: bool,
     pub arms: Vec<Arm>,
+}
+
+impl Plan {
+    /// Returns a copy of this plan with its arms in deterministic shuffled
+    /// execution order, preserving each arm's stable `id` while updating `index`.
+    pub fn shuffled(&self, seed: u64) -> Self {
+        let mut arms = self.arms.clone();
+        let mut state = seed;
+        fisher_yates(&mut arms, &mut state);
+        for (index, arm) in arms.iter_mut().enumerate() {
+            arm.index = index;
+        }
+        Self {
+            arms,
+            ..self.clone()
+        }
+    }
+
+    /// Repeats each arm `replicates` times for repeated-trial measurement of
+    /// experimental variance, refusing counts below 1 or plans exceeding
+    /// [`HARD_ARM_LIMIT`].
+    pub fn with_replicates(&self, replicates: usize) -> Result<Self, DesignError> {
+        if replicates == 0 {
+            return Err(DesignError::InvalidReplicates { replicates });
+        }
+        let total = self
+            .arms
+            .len()
+            .checked_mul(replicates)
+            .ok_or(DesignError::InvalidLimit {
+                max_arms: HARD_ARM_LIMIT,
+            })?;
+        if total > HARD_ARM_LIMIT {
+            return Err(DesignError::TooManyArms {
+                required: total as u64,
+                max_arms: HARD_ARM_LIMIT,
+            });
+        }
+        let mut arms = Vec::with_capacity(total);
+        for rep in 1..=replicates {
+            for arm in &self.arms {
+                let index = arms.len();
+                let id = if replicates == 1 {
+                    arm.id.clone()
+                } else {
+                    format!("{}-r{rep}", arm.id)
+                };
+                arms.push(Arm {
+                    index,
+                    id,
+                    settings: arm.settings.clone(),
+                });
+            }
+        }
+        Ok(Self {
+            arms,
+            max_arms: self.max_arms.max(total),
+            ..self.clone()
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -78,10 +143,14 @@ pub enum DesignError {
     InvalidRange { factor: String },
     #[error("max_arms must be between 1 and {HARD_ARM_LIMIT}, got {max_arms}")]
     InvalidLimit { max_arms: usize },
+    #[error("replicates must be at least 1, got {replicates}")]
+    InvalidReplicates { replicates: usize },
     #[error("the plan needs {required} arms but at most {max_arms} are allowed")]
     TooManyArms { required: u64, max_arms: usize },
     #[error("the grid has more combinations than can be counted")]
     GridTooLarge,
+    #[error("no arms satisfied the feasibility filter")]
+    NoFeasibleArms,
 }
 
 impl Grid {
@@ -96,18 +165,22 @@ impl Grid {
             return Err(DesignError::InvalidLimit { max_arms });
         }
         self.validate()?;
-        let combinations = self.combinations().ok_or(DesignError::GridTooLarge)?;
+        let exact_combinations = self.combinations();
         let limit = max_arms as u64;
 
-        let choices: Vec<Vec<usize>> = match strategy {
+        let (combinations, choices): (u64, Vec<Vec<usize>>) = match strategy {
             Strategy::FullFactorial => {
+                let combinations = exact_combinations.ok_or(DesignError::GridTooLarge)?;
                 if combinations > limit {
                     return Err(DesignError::TooManyArms {
                         required: combinations,
                         max_arms,
                     });
                 }
-                (0..combinations).map(|rank| self.unrank(rank)).collect()
+                (
+                    combinations,
+                    (0..combinations).map(|rank| self.unrank(rank)).collect(),
+                )
             }
             Strategy::OneFactorAtATime => {
                 let required = self
@@ -126,17 +199,31 @@ impl Grid {
                         choices.push(choice);
                     }
                 }
-                choices
+                (exact_combinations.unwrap_or(u64::MAX), choices)
             }
             Strategy::Sampled { seed } => {
-                if combinations <= limit {
+                let combinations = exact_combinations.ok_or(DesignError::GridTooLarge)?;
+                let choices = if combinations <= limit {
                     (0..combinations).map(|rank| self.unrank(rank)).collect()
                 } else {
                     sample_ranks(seed, combinations, max_arms)
                         .into_iter()
                         .map(|rank| self.unrank(rank))
                         .collect()
-                }
+                };
+                (combinations, choices)
+            }
+            Strategy::LatinHypercube { seed } => {
+                let choices = if let Some(combinations) = exact_combinations {
+                    if combinations <= limit {
+                        (0..combinations).map(|rank| self.unrank(rank)).collect()
+                    } else {
+                        self.latin_hypercube(seed, max_arms)
+                    }
+                } else {
+                    self.latin_hypercube(seed, max_arms)
+                };
+                (exact_combinations.unwrap_or(u64::MAX), choices)
             }
         };
 
@@ -146,17 +233,7 @@ impl Grid {
             .map(|(index, choice)| Arm {
                 index,
                 id: format!("arm-{index:04}"),
-                settings: self
-                    .factors
-                    .iter()
-                    .zip(choice)
-                    .filter_map(|(factor, level)| {
-                        factor.levels.get(level).map(|level| Setting {
-                            factor: factor.name.clone(),
-                            level: level.clone(),
-                        })
-                    })
-                    .collect(),
+                settings: self.settings_for(&choice),
             })
             .collect();
 
@@ -164,9 +241,95 @@ impl Grid {
             strategy,
             max_arms,
             combinations,
-            partial: (arms.len() as u64) < combinations,
+            partial: exact_combinations.is_none_or(|total| (arms.len() as u64) < total),
             arms,
         })
+    }
+
+    /// Expands the grid and keeps only arms that satisfy `keep`, refusing when
+    /// no arms are feasible.
+    pub fn plan_filtered<F>(
+        &self,
+        strategy: Strategy,
+        max_arms: usize,
+        keep: F,
+    ) -> Result<Plan, DesignError>
+    where
+        F: Fn(&[Setting]) -> bool,
+    {
+        let mut plan = self.plan(strategy, max_arms)?;
+        let kept: Vec<Arm> = plan
+            .arms
+            .into_iter()
+            .filter(|arm| keep(&arm.settings))
+            .enumerate()
+            .map(|(index, mut arm)| {
+                arm.index = index;
+                arm.id = format!("arm-{index:04}");
+                arm
+            })
+            .collect();
+        if kept.is_empty() {
+            return Err(DesignError::NoFeasibleArms);
+        }
+        plan.partial = plan.partial || (kept.len() as u64) < plan.combinations;
+        plan.arms = kept;
+        Ok(plan)
+    }
+
+    fn settings_for(&self, choice: &[usize]) -> Vec<Setting> {
+        self.factors
+            .iter()
+            .zip(choice)
+            .filter_map(|(factor, &level)| {
+                factor.levels.get(level).map(|level| Setting {
+                    factor: factor.name.clone(),
+                    level: level.clone(),
+                })
+            })
+            .collect()
+    }
+
+    fn latin_hypercube(&self, seed: u64, count: usize) -> Vec<Vec<usize>> {
+        let mut state = seed;
+        let columns: Vec<Vec<usize>> = self
+            .factors
+            .iter()
+            .map(|factor| {
+                let levels = factor.levels.len();
+                let mut col: Vec<usize> = (0..count).map(|i| i % levels).collect();
+                fisher_yates(&mut col, &mut state);
+                col
+            })
+            .collect();
+        let mut rows: Vec<Vec<usize>> = (0..count)
+            .map(|row| columns.iter().map(|col| col[row]).collect())
+            .collect();
+        // Resolve rare duplicate rows deterministically by swapping one column entry
+        // with another row while preserving exact column level counts.
+        let mut seen = BTreeSet::new();
+        for i in 0..rows.len() {
+            if seen.insert(rows[i].clone()) {
+                continue;
+            }
+            'resolve: for col in 0..self.factors.len() {
+                for j in (i + 1)..rows.len() {
+                    if rows[i][col] == rows[j][col] {
+                        continue;
+                    }
+                    let mut cand_i = rows[i].clone();
+                    let mut cand_j = rows[j].clone();
+                    std::mem::swap(&mut cand_i[col], &mut cand_j[col]);
+                    if !seen.contains(&cand_i) && cand_i != cand_j {
+                        rows[i] = cand_i;
+                        rows[j] = cand_j;
+                        seen.insert(rows[i].clone());
+                        break 'resolve;
+                    }
+                }
+            }
+        }
+        rows
     }
 
     /// Level index per factor for the `rank`-th combination, last factor fastest.
@@ -178,6 +341,20 @@ impl Grid {
             rank /= radix;
         }
         choice
+    }
+}
+
+fn fisher_yates<T>(items: &mut [T], state: &mut u64) {
+    for i in (1..items.len()).rev() {
+        let bound = (i + 1) as u64;
+        let zone = u64::MAX - u64::MAX % bound;
+        let pick = loop {
+            let draw = splitmix64(state);
+            if draw < zone {
+                break (draw % bound) as usize;
+            }
+        };
+        items.swap(i, pick);
     }
 }
 
