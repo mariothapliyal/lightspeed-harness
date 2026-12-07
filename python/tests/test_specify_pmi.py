@@ -107,6 +107,32 @@ class Contract(unittest.TestCase):
                                      "--tenant", "t", "--actor", "a"])
         self.assertEqual((code, json.loads(out.getvalue())), (2, {"status": "refused", "reason": "not a solid"}))
 
+    def test_a_hub_command_refused_by_the_reader_is_reported_as_json(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from unittest import mock
+
+        from lightspeed_agent.hub import Refused, ToolResult
+
+        refused = Refused(ToolResult(ok=False, summary="geometry is not a closed solid"))
+        with mock.patch.object(specify_pmi, "analyse", return_value={"holes": []}), \
+                mock.patch.object(specify_pmi, "reader_features", side_effect=refused), \
+                redirect_stdout(StringIO()) as out:
+            code = specify_pmi.main(["analyse", str(PLATE), "--binary", "x", "--root", "r",
+                                     "--tenant", "t", "--actor", "a"])
+        self.assertEqual((code, json.loads(out.getvalue())),
+                         (2, {"status": "refused", "reason": "geometry is not a closed solid"}))
+
+    def test_a_missing_binary_is_reported_as_json(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+
+        with tempfile.TemporaryDirectory() as folder, redirect_stdout(StringIO()) as out:
+            missing = Path(folder) / "specify-pmi"
+            code = specify_pmi.main(["analyse", str(PLATE), "--binary", str(missing)])
+        self.assertEqual((code, json.loads(out.getvalue())),
+                         (2, {"status": "refused", "reason": f"no specify-pmi at {missing}"}))
+
     def test_a_non_finite_hole_is_refused(self):
         feature = {"id": "holes:1", "family": "holes", "record": {"diameter": float("nan"), "depth": 1,
                    "location": [0, 0, 0], "axis": [0, 0, 1]}}
