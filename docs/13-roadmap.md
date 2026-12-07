@@ -56,6 +56,7 @@ The [R&D harness](16-rnd-harness.md) runs alongside the phases. Its records and 
 | Backplane, Draftwright, FreeCAD CAM | **Learn** | Patterns, comparators; licence or maturity limits |
 | FieldCraft (FEA) | **Adopt** for part and fixture analysis, agent side, planned as mature by March 2027 | Pure Rust, MIT or Apache-2.0, verified against closed forms and benchmarks; simulated evidence first, gates once X1 cuts qualify it |
 | runout (geometry verification) | **Adopt** as an independent, advisory check beside the Rust STEP reader and the machining verifier (Mario, 2026-12-07) | Apache-2.0, Python, runs on CPU without a GPU; checks clearance, swept removal and wall thickness on a triangle mesh, so its accuracy follows the tessellation; v0.1.0, so pinned and never the only check |
+| Specify PMI (manufacturing intent) | **Adopt** as the AP242 PMI worker, built to production grade (Mario, 2026-12-07) | Apache-2.0, pure Rust, deterministic; reads and writes AP242 semantic PMI, with a CLI, a JSON-lines host and an MCP server. v0.4.0 with one maintainer, so pinned, read back after every write and cross-checked against the hub's reader |
 | Closed products in the landscape | **Watch** | No verifiable detail |
 
 ## Engineering practice
