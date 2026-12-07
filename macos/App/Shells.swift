@@ -327,8 +327,14 @@ struct ModelTree: View {
                 statusSquare(store.quoteStatus[quote.id] == "valid" ? .positive : .neutral)
                 Text("Quote \(Format.short(quote.id))").font(Typeface.ui(11.5))
                 Spacer()
-                Text(quote.price?.total.map { "\(Amount.dollars($0.exGST)) ex · \(Amount.dollars($0.inclGST)) incl" } ?? "")
-                    .font(Typeface.mono(11)).lineLimit(1)
+                if let total = quote.price?.total {
+                    // Two lines, ex GST first: both figures do not fit the tree's width on one.
+                    VStack(alignment: .trailing, spacing: 1) {
+                        Text("\(Amount.dollars(total.exGST)) ex").foregroundStyle(Palette.text)
+                        Text("\(Amount.dollars(total.inclGST)) incl").foregroundStyle(Palette.secondary)
+                    }
+                    .font(Typeface.mono(10.5)).lineLimit(1).minimumScaleFactor(0.8)
+                }
             } action: { store.route = .quotes }
         }
     }
