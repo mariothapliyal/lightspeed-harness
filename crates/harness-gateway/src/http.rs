@@ -84,6 +84,15 @@ impl Credentials {
         Ok(Self(entries))
     }
 
+    /// How many tenants the tokens belong to.
+    pub fn tenant_count(&self) -> usize {
+        self.0
+            .values()
+            .map(Identity::tenant)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+    }
+
     fn identify(&self, headers: &[httparse::Header<'_>]) -> Option<&Identity> {
         let (scheme, token) = header(headers, "Authorization").ok()??.split_once(' ')?;
         if !scheme.eq_ignore_ascii_case("Bearer") {

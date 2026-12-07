@@ -120,3 +120,60 @@ fn serve_mcp_lists_product_tools_only_with_staff() {
     assert!(staff.contains(&"product.create".to_owned()));
     assert_eq!(&staff[..customer.len()], &customer[..]);
 }
+
+#[test]
+fn serve_http_refuses_an_unsandboxed_design_worker_for_more_than_one_tenant() {
+    let dir = tempfile::tempdir().unwrap();
+    let declaration = dir.path().join("worker.json");
+    std::fs::write(
+        &declaration,
+        json!({
+            "name": "stand-in",
+            "version": "1",
+            "command": ["/bin/true"],
+            "sandbox": "none",
+            "timeout_seconds": 5
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let credentials = dir.path().join("credentials.json");
+    std::fs::write(
+        &credentials,
+        json!({
+            "token-a": {"tenant": "shop-a", "actor": "alice", "role": "staff"},
+            "token-b": {"tenant": "shop-b", "actor": "bob", "role": "staff"}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lsh"))
+        .arg("--root")
+        .arg(dir.path().join("root"))
+        .arg("--design-worker")
+        .arg(&declaration)
+        .args(["serve-http", "--bind", "127.0.0.1:0", "--credentials"])
+        .arg(&credentials)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // A server that started would never exit, so wait a bounded time.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while child.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() > deadline {
+            child.kill().unwrap();
+            panic!("serve-http started with an unsandboxed design worker and two tenants");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(text.contains("more than one tenant"), "{text}");
+}
