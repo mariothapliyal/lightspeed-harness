@@ -859,6 +859,35 @@ fn a_forged_candidate_is_refused_on_replay() {
 
     // The same evaluation and its result, inside the study's time: replays.
     replay(START, true, honest_evaluation.clone()).unwrap();
+    // A note is held to the same rules as a line note, on replay too.
+    let with_note = |note: &str| {
+        TenantState::replay(&forged(
+            dir.path(),
+            &honest,
+            "agent-1",
+            START,
+            vec![
+                ProductEvent::Verification {
+                    record: VerificationEvent::ResultRecorded {
+                        content: honest_result.clone(),
+                    },
+                },
+                ProductEvent::Study {
+                    record: StudyEvent::CandidateAdded {
+                        study: id("forged"),
+                        revision: second.clone(),
+                        evaluation: honest_evaluation.clone(),
+                        spend: Spend::default(),
+                        note: Some(note.to_owned()),
+                    },
+                },
+            ],
+        ))
+        .map(|_| ())
+    };
+    with_note("Lighter plate.").unwrap();
+    refused_with(with_note("   "), "candidate note");
+    refused_with(with_note(&"x".repeat(300)), "candidate note");
     // After the study's time.
     refused_with(
         replay(START + 61 * 60_000, true, honest_evaluation.clone()),

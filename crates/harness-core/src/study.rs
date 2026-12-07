@@ -18,7 +18,7 @@ use crate::ids::{ActorId, Digest, ProductId, StudyId};
 use crate::product::{ProductEvent, ProductState};
 use crate::result::ToolResult;
 use crate::sourcing::{BuildCost, Env};
-use crate::state::{TenantState, MAX_STATEMENT_LEN};
+use crate::state::{nonblank, TenantState, MAX_STATEMENT_LEN};
 use crate::verification::{Method, Outcome, ResultContent, Signed, VerificationEvent};
 
 /// Maximum number of measures a study ranks by.
@@ -490,8 +490,11 @@ impl StudyState {
                 revision,
                 spend,
                 evaluation,
-                ..
+                note,
             } => {
+                if let Some(note) = note {
+                    nonblank("candidate note", note)?;
+                }
                 let found = self.open(study)?;
                 products.revision_of(revision, &found.content.product, "candidate")?;
                 if found
