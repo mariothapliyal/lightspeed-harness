@@ -25,6 +25,8 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from .hub import HubError
+
 SPECIFY_PMI_VERSION = "0.4.0"
 SPECIFY_PMI_SHA256 = "ed668bb05a3f900b61ceb61edb950b55566e12bd3dc359347009337c724a37d2"
 DEFAULT_TIMEOUT_S = 120.0
@@ -138,17 +140,22 @@ def hole(feature: dict) -> dict:
 def file_requirements(stated: dict) -> list[dict]:
     """Part-wide PMI the file states, as draft requirements whose source is the file."""
     drafts = []
-    for key, value in sorted(stated.items()):
-        if not isinstance(value, str) or not value.strip():
-            continue
-        if key == "material":
-            requirement = {"kind": "material", "spec": value}
-        elif key == "surface_finish" and value.startswith("Ra "):
-            requirement = {"kind": "surface_finish", "ra_max": f"{value[3:].strip()} um"}
-        else:
-            requirement = {"kind": "note", "text": f"{key.replace('_', ' ')}: {value}"}
-        drafts.append({"requirement": requirement, "source": "file", "confirmed": False})
+    for key, stated_value in sorted(stated.items()):
+        values = stated_value if isinstance(stated_value, list) else [stated_value]
+        for value in values:
+            if isinstance(value, str) and value.strip():
+                drafts.append({"requirement": file_requirement(key, value), "source": "file", "confirmed": False})
     return drafts
+
+
+def file_requirement(key: str, value: str) -> dict:
+    if key == "material":
+        requirement = {"kind": "material", "spec": value}
+    elif key == "surface_finish" and value.startswith("Ra "):
+        requirement = {"kind": "surface_finish", "ra_max": f"{value[3:].strip()} um"}
+    else:
+        requirement = {"kind": "note", "text": f"{key.replace('_', ' ')}: {value}"}
+    return requirement
 
 
 def finite(value: Any, what: str) -> float:
@@ -161,6 +168,27 @@ def vector(value: Any, what: str) -> list[float]:
     if not isinstance(value, list) or len(value) != 3:
         raise SpecifyPmiError(f"{what} is not three numbers")
     return [finite(item, what) for item in value]
+
+
+def unit(direction: list[float]) -> list[float] | None:
+    norm = math.dist(direction, (0, 0, 0))
+    return [x / norm for x in direction] if norm > 0 else None
+
+
+def span(hole: dict, along: list[float]) -> tuple[float, float]:
+    """Where the hole starts and ends, measured along `along`."""
+    direction = unit(hole["axis_direction"]) or [0.0, 0.0, 0.0]
+    start = sum(p * a for p, a in zip(hole["axis_point_mm"], along))
+    end = start + hole["length_mm"] * sum(d * a for d, a in zip(direction, along))
+    return min(start, end), max(start, end)
+
+
+def same_hole(a: dict, b: dict, tol: float) -> bool:
+    """On one axis line, with the same diameter, the same start and end along it, and both through or both blind."""
+    if not same_axis(a, b, tol) or abs(a["diameter_mm"] - b["diameter_mm"]) > tol or a["through"] != b["through"]:
+        return False
+    along = unit(a["axis_direction"]) or [0.0, 0.0, 0.0]
+    return all(abs(x - y) <= tol for x, y in zip(span(a, along), span(b, along)))
 
 
 def same_axis(a: dict, b: dict, tol: float) -> bool:
@@ -178,17 +206,15 @@ def same_axis(a: dict, b: dict, tol: float) -> bool:
 
 
 def cross_check(pmi_holes: list[dict], reader_features: list[dict], tol: float = MATCH_TOL_MM) -> dict:
-    """Pairs Specify PMI's holes with the reader's by axis, diameter and whether they go through."""
+    """Pairs Specify PMI's holes with the reader's by axis line, extent along it, diameter and whether they go through."""
     reader = [
         {"id": f.get("id"), "diameter_mm": f["diameter_mm"], "through": bool(f.get("through")),
-         "axis_point_mm": f["axis_origin_mm"], "axis_direction": f["axis_direction"]}
+         "axis_point_mm": f["axis_origin_mm"], "axis_direction": f["axis_direction"], "length_mm": f["length_mm"]}
         for f in reader_features if f.get("kind") == "hole"
     ]
     agreed, only_pmi = [], []
     for pmi in pmi_holes:
-        match = next((r for r in reader if same_axis(pmi, r, tol)
-                      and abs(pmi["diameter_mm"] - r["diameter_mm"]) <= tol
-                      and pmi["through"] == r["through"]), None)
+        match = next((r for r in reader if same_hole({**pmi, "length_mm": pmi["depth_mm"]}, r, tol)), None)
         if match is None:
             only_pmi.append(pmi["id"])
         else:
@@ -234,7 +260,7 @@ def main(argv: list[str] | None = None) -> int:
                 parser.error("--root needs --tenant and --actor")
             hub = Hub(args.root, args.tenant, args.actor)
             result["reader_check"] = cross_check(result["holes"], reader_features(hub, "pmi-check", args.step))
-    except SpecifyPmiError as error:
+    except (SpecifyPmiError, HubError) as error:
         print(json.dumps({"status": "refused", "reason": str(error)}))
         return 2
     print(json.dumps(result, indent=2, allow_nan=False))

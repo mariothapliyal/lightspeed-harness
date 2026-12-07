@@ -29,7 +29,7 @@ def analysis(source: str, **extra) -> dict:
 
 
 def reader_hole(**change) -> dict:
-    return {"kind": "hole", "id": "hole-1", "diameter_mm": 20.0, "through": True,
+    return {"kind": "hole", "id": "hole-1", "diameter_mm": 20.0, "through": True, "length_mm": 10.0,
             "axis_origin_mm": [0.0, 0.0, -5.0], "axis_direction": [0.0, 0.0, 1.0], **change}
 
 
@@ -88,6 +88,25 @@ class Contract(unittest.TestCase):
         self.assertEqual(result["questions"], [{"id": "part.coating", "suggestion": "none",
                                                 "suggestion_is": "tool_suggestion"}])
 
+    def test_each_part_note_is_kept(self):
+        result = report(analysis("s", part={"notes": ["Break all edges", "Deburr"]}), "s")
+        self.assertEqual([d["requirement"] for d in result["requirements"]],
+                         [{"kind": "note", "text": "notes: Break all edges"}, {"kind": "note", "text": "notes: Deburr"}])
+
+    def test_a_hub_refusal_is_reported_as_json(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from unittest import mock
+
+        from lightspeed_agent.hub import HubError
+
+        with mock.patch.object(specify_pmi, "analyse", return_value={"holes": []}), \
+                mock.patch.object(specify_pmi, "reader_features", side_effect=HubError("not a solid")), \
+                redirect_stdout(StringIO()) as out:
+            code = specify_pmi.main(["analyse", str(PLATE), "--binary", "x", "--root", "r",
+                                     "--tenant", "t", "--actor", "a"])
+        self.assertEqual((code, json.loads(out.getvalue())), (2, {"status": "refused", "reason": "not a solid"}))
+
     def test_a_non_finite_hole_is_refused(self):
         feature = {"id": "holes:1", "family": "holes", "record": {"diameter": float("nan"), "depth": 1,
                    "location": [0, 0, 0], "axis": [0, 0, 1]}}
@@ -105,6 +124,17 @@ class CrossCheck(unittest.TestCase):
             result = cross_check([pmi_hole()], [reader])
             self.assertFalse(result["passed"])
             self.assertEqual((result["only_specify_pmi"], result["only_reader"]), (["holes:6"], ["hole-1"]))
+
+    def test_coaxial_blind_holes_pair_by_where_they_start_and_end(self):
+        upper = pmi_hole(id="holes:upper", through=False, depth_mm=8.0, axis_point_mm=[0.0, 0.0, 20.0])
+        lower = pmi_hole(id="holes:lower", through=False, axis_point_mm=[0.0, 0.0, 0.0], axis_direction=[0.0, 0.0, 1.0])
+        reader = [reader_hole(id="hole-lower", through=False, axis_origin_mm=[0.0, 0.0, 0.0]),
+                  reader_hole(id="hole-upper", through=False, length_mm=8.0, axis_origin_mm=[0.0, 0.0, 12.0])]
+        self.assertEqual(cross_check([upper, lower], reader)["agreed"],
+                         [{"specify_pmi": "holes:upper", "reader": "hole-upper"},
+                          {"specify_pmi": "holes:lower", "reader": "hole-lower"}])
+        self.assertFalse(cross_check([upper], [reader_hole(id="hole-lower", through=False, length_mm=8.0,
+                                                           axis_origin_mm=[0.0, 0.0, 0.0])])["passed"])
 
     def test_a_hole_only_one_side_finds_is_a_finding(self):
         self.assertEqual(cross_check([], [reader_hole()])["only_reader"], ["hole-1"])
@@ -124,6 +154,17 @@ class RealEngine(unittest.TestCase):
             hub = Hub(Path(folder) / "data", "shop", "tester", lsh=lsh_path())
             check = cross_check(result["holes"], specify_pmi.reader_features(hub, "plate", PLATE))
         self.assertTrue(check["passed"], check)
+
+    def test_coaxial_blind_holes_match_the_hub_reader(self):
+        from lightspeed_agent.hub import Hub
+
+        for name in ("round_web.step", "two_blind_holes.step"):
+            result = specify_pmi.analyse(Path(ENGINE), FIXTURES / name)
+            with tempfile.TemporaryDirectory() as folder:
+                hub = Hub(Path(folder) / "data", "shop", "tester", lsh=lsh_path())
+                check = cross_check(result["holes"], specify_pmi.reader_features(hub, "part", FIXTURES / name))
+            self.assertTrue(check["passed"], (name, check))
+            self.assertEqual(len(check["agreed"]), 2, name)
 
     def test_pmi_it_wrote_is_read_back_as_file_requirements(self):
         with tempfile.TemporaryDirectory() as folder:
