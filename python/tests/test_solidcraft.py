@@ -12,6 +12,7 @@ import unittest
 from unittest.mock import patch
 
 from lightspeed_agent import Hub
+from lightspeed_agent import solidcraft
 from lightspeed_agent.solidcraft import (
     Edit, EditRefused, MachiningLimits, checker, file_digest, find_binary, main, reference, rounded_prism,
     run_engine,
@@ -171,13 +172,13 @@ class Recording(HubCase):
                                     f"--artifact=geometry={geometry}", "--material=6061-T6", "--quantity=4"])
         self.parent = result.require().metadata["revision"]
 
-    def stand_in(self, volume=PLATE_VOLUME_MM3):
+    def stand_in(self, volume=PLATE_VOLUME_MM3, step=PLATE.read_bytes()):
         """Publishes the plate itself as the candidate, with the prediction a real run would carry."""
 
         def propose(binary, design, baseline, request, output, tenant, limits):
             output.mkdir()
             (output / "candidate.sc").write_bytes(b"made-up edited design\n")
-            (output / "candidate.step").write_bytes(PLATE.read_bytes())
+            (output / "candidate.step").write_bytes(step)
             report = {"status": "checked_candidate", "tenant": tenant,
                       "check": {"expected_volume_mm3": volume, "expected_bounds_mm": PLATE_BOUNDS_MM}}
             (output / "check.json").write_text(json.dumps(report), encoding="utf-8")
@@ -214,6 +215,39 @@ class Recording(HubCase):
             code, report = self.run_edit()
         self.assertEqual(code, 0, report)
         self.assertEqual(self.hub.verify()["revisions"][report["revision"]]["part"], "-plate")
+
+    def test_a_design_that_is_not_native_is_refused_with_a_parent_too(self):
+        renamed = self.folder / "part.txt"
+        renamed.write_bytes(self.design.read_bytes())
+        code, refused = self.run_edit(renamed)
+        self.assertEqual(code, 1, refused)
+        self.assertIn(".sc", refused["reason"])
+
+    def test_a_candidate_the_hub_holds_as_another_type_is_not_recorded(self):
+        step = PLATE.read_bytes() + b"\n"
+        (self.folder / "plate.txt").write_bytes(step)
+        self.hub.add_artifact(self.folder / "plate.txt", "text/plain").require()
+        with self.stand_in(step=step):
+            code, refused = self.run_edit()
+        self.assertEqual(code, 1, refused)
+        self.assertIn("'text/plain'", refused["reason"])
+        self.assertEqual(list(self.hub.verify()["revisions"]), [self.parent])
+
+    def test_what_is_recorded_is_the_copy_the_reader_measured(self):
+        measured = []
+        real = solidcraft.reader_measure
+
+        def swap_after(hub, part, step):
+            result = real(hub, part, step)
+            measured.append(file_digest(step))
+            (self.folder / "candidate" / "candidate.step").write_bytes(b"ISO-10303-21; swapped\n")
+            return result
+
+        with self.stand_in(), patch("lightspeed_agent.solidcraft.reader_measure", side_effect=swap_after):
+            code, report = self.run_edit()
+        self.assertEqual(code, 0, report)
+        self.assertEqual(report["artifacts"]["geometry"], measured[0])
+        self.assertEqual(measured[0], file_digest(PLATE))
 
     def test_the_worker_edits_the_copies_it_checked(self):
         seen = []

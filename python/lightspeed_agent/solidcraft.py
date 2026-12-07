@@ -408,6 +408,15 @@ def reader_measure(hub: Hub, part: str, step: Path) -> dict:
 
 def record(hub: Hub, parent: str, revision: dict, output: Path, report: dict) -> dict:
     """Has the hub's reader measure the candidate, then stores it as a child of `parent` if it agrees."""
+    with tempfile.TemporaryDirectory(prefix="lsh-cad-candidate-", dir=hub.scratch()) as folder:
+        # One copy of each file is both measured and stored, so what is recorded is what was checked.
+        held = Path(folder)
+        for name in ("candidate.sc", "candidate.step", "check.json"):
+            (held / name).write_bytes(read_input(output / name))
+        return record_held(hub, parent, revision, held, report)
+
+
+def record_held(hub: Hub, parent: str, revision: dict, output: Path, report: dict) -> dict:
     measured = reader_measure(hub, revision["part"], output / "candidate.step")
     check = report["check"]
     reader = {"volume_mm3": measured.get("volume_mm3"),
@@ -427,6 +436,10 @@ def record(hub: Hub, parent: str, revision: dict, output: Path, report: dict) ->
                                    ("geometry", "candidate.step", "model/step"),
                                    ("edit-check", "check.json", "application/json")):
         [stored[role]] = hub.add_artifact(output / name, media_type).require().artifacts
+    kept = hub.state().get("artifacts", {}).get(stored["geometry"], {}).get("media_type")
+    if kept != "model/step":
+        raise EditRefused(f"the hub already holds the candidate STEP as {kept!r}, which its reader does not "
+                          "read; nothing was recorded")
     args = ["create-revision", f"--parent={parent}",
             *(f"--artifact={role}={digest}" for role, digest in stored.items())]
     if revision.get("material") is not None:
@@ -443,7 +456,9 @@ def edit(hub: Hub, binary: Path, design: Path, baseline: Path, request: Path, ou
     """Proposes the edit on the parent revision's own files and records the checked candidate."""
     with tempfile.TemporaryDirectory(prefix="lsh-cad-inputs-", dir=hub.scratch()) as folder:
         # The worker reads these copies, so the files it checks are the files it edits.
-        design_copy, baseline_copy = Path(folder) / "part.sc", Path(folder) / "baseline.step"
+        (Path(folder) / "design").mkdir()
+        (Path(folder) / "baseline").mkdir()
+        design_copy, baseline_copy = Path(folder) / "design" / design.name, Path(folder) / "baseline" / baseline.name
         design_copy.write_bytes(read_input(design))
         baseline_copy.write_bytes(read_input(baseline))
         revision = parent_revision(hub, parent, design_copy, baseline_copy)

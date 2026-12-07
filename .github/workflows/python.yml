@@ -44,5 +44,5 @@ jobs:
           echo "$SOLIDCRAFT_TARBALL_SHA256  $RUNNER_TEMP/$SOLIDCRAFT_TARBALL" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/$SOLIDCRAFT_TARBALL" -C "$RUNNER_TEMP"
           echo "LSH_SOLIDCRAFT_TEST_BIN=$RUNNER_TEMP/solidcraft-cli-0.57.0-linux-x86_64/solidcraft-cli" >> "$GITHUB_ENV"
-      - run: python -m unittest tests.test_solidcraft -v
+      - run: python -m unittest discover -t . -s tests -p "test_solidcraft*.py" -v
         working-directory: python
