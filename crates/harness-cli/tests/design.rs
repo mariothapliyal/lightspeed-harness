@@ -706,6 +706,35 @@ fn a_work_folder_replaced_by_a_link_is_refused_and_what_it_points_to_is_left_alo
     );
 }
 
+/// A worker runs under a file-size limit: one that writes without end is
+/// stopped by the system, and the run is refused with the reason.
+#[test]
+fn a_worker_that_writes_a_file_past_the_size_limit_is_stopped() {
+    let lsh = Lsh::new();
+    lsh.write("src/main.py", "x\n");
+    let spec = lsh.spec();
+    let sandboxes: &[&str] = if cfg!(target_os = "macos") {
+        &["none", "macos"]
+    } else {
+        &["none"]
+    };
+    for sandbox in sandboxes {
+        let worker = lsh.worker(
+            sandbox,
+            "exec /bin/cat /dev/urandom > \"$1/out/plate.step\"\n",
+        );
+        let (code, refused) = lsh.run(
+            Some(&worker),
+            &["design", "submit", &spec, "--source", &lsh.path("src")],
+        );
+        assert_eq!(code, 1, "{sandbox}: {refused:#}");
+        assert!(
+            refused["summary"].as_str().unwrap().contains("size limit"),
+            "{sandbox}: {refused:#}"
+        );
+    }
+}
+
 /// A sandboxed worker cannot remove or replace its own `work` folder, so it
 /// cannot make `lsh` move a folder from elsewhere into its area.
 #[cfg(target_os = "macos")]

@@ -22,6 +22,22 @@ use serde::Deserialize;
 /// The largest facts or tree file a worker may hand back.
 const MAX_REPORT_BYTES: u64 = 32 * 1024 * 1024;
 
+/// How far a worker's work area may grow beyond what `lsh` put in it, in
+/// bytes and in entries, before `lsh` stops the worker: 1 GiB and 100 000.
+const AREA_GROWTH: (u64, u64) = (1024 * 1024 * 1024, 100_000);
+
+/// How often `lsh` measures the work area while the worker runs.
+const AREA_CHECK: Duration = Duration::from_millis(250);
+
+/// The file-size limit the worker runs under, in the blocks `/bin/sh`'s
+/// `ulimit -f` counts: 1024 bytes on macOS (128 MiB and 2 KiB), 512 where
+/// the shell counts as POSIX says (64 MiB and 1 KiB). Either way a file cut
+/// short at the limit is larger than any output or report `lsh` takes, so
+/// it is refused, never read as complete. Set in `START`.
+const FILE_BLOCKS: u64 = 131_074;
+const _: () =
+    assert!(FILE_BLOCKS * 512 > MAX_ARTIFACT_BYTES && FILE_BLOCKS * 512 > MAX_REPORT_BYTES);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Sandbox {
@@ -64,6 +80,8 @@ pub struct ProcessWorker {
     /// What the sandbox lets the worker read beyond the system's own folders.
     reads: Reads,
     timeout: Duration,
+    /// How far the work area may grow, in bytes and entries (`AREA_GROWTH`).
+    area_growth: (u64, u64),
     /// The pinned files and the digest of their contents when loaded. They
     /// are hashed again before each run, so that a long-running server never
     /// records the old version for a changed script.
@@ -457,6 +475,7 @@ impl ProcessWorker {
             sandbox: config.sandbox,
             reads,
             timeout: Duration::from_secs(config.timeout_seconds),
+            area_growth: AREA_GROWTH,
             pins,
             pinned,
             hashed,
@@ -606,6 +625,12 @@ impl ProcessWorker {
                 fs::create_dir_all(work.join(folder))?;
             }
             prepare(&work)?;
+            // What `lsh` put in the area; the worker may add `area_growth`.
+            let (bytes, entries) = area_size(&work, (u64::MAX, u64::MAX));
+            let most = (
+                bytes.saturating_add(self.area_growth.0),
+                entries.saturating_add(self.area_growth.1),
+            );
             let (mut command, mut stderr) = self.command_in(&work)?;
             let mut child = command
                 .spawn()
@@ -619,6 +644,7 @@ impl ProcessWorker {
             // A quick worker is seen soon: the wait starts at 1 ms and
             // doubles up to 20 ms.
             let mut pause = Duration::from_millis(1);
+            let mut measured = Instant::now();
             let status = loop {
                 if let Some(status) = child.try_wait()? {
                     break status;
@@ -631,12 +657,34 @@ impl ProcessWorker {
                         self.timeout.as_secs()
                     )));
                 }
+                if measured.elapsed() >= AREA_CHECK {
+                    measured = Instant::now();
+                    let (bytes, entries) = area_size(&work, most);
+                    if bytes > most.0 || entries > most.1 {
+                        stop_group(&mut child);
+                        let _ = child.wait();
+                        return Err(self.bad(format!(
+                            "its work area grew past {} MiB or {} entries more than lsh put in it, and it was stopped; a worker writes only its outputs and what it needs to make them",
+                            self.area_growth.0 / (1024 * 1024),
+                            self.area_growth.1
+                        )));
+                    }
+                }
                 std::thread::sleep(pause);
                 pause = (pause * 2).min(Duration::from_millis(20));
             };
             // Anything the worker started and left running is stopped too,
             // before its outputs are read.
             stop_group(&mut child);
+            if file_too_large(&status) {
+                return Err(Error::invalid(
+                    failed,
+                    format!(
+                        "the worker was stopped ({status}) for writing a file past its size limit; no output may be larger than {} MiB",
+                        MAX_ARTIFACT_BYTES / (1024 * 1024)
+                    ),
+                ));
+            }
             if !status.success() {
                 let tail = last_bytes(&mut stderr, 4096);
                 let said = String::from_utf8_lossy(&tail);
@@ -733,6 +781,47 @@ fn write_request(work: &Path, request: &serde_json::Value) -> Result<(), Error> 
     )?)
 }
 
+/// The bytes (file lengths) and entries under `folder`, never following a
+/// link. The count stops once either passes `most`. A folder that cannot be
+/// read is counted as one entry and not looked into.
+fn area_size(folder: &Path, most: (u64, u64)) -> (u64, u64) {
+    let (mut bytes, mut entries) = (0u64, 0u64);
+    let mut folders = vec![folder.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        let Ok(listing) = fs::read_dir(&folder) else {
+            continue;
+        };
+        for entry in listing.flatten() {
+            entries = entries.saturating_add(1);
+            let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            if meta.file_type().is_dir() {
+                folders.push(entry.path());
+            } else {
+                bytes = bytes.saturating_add(meta.len());
+            }
+            if bytes > most.0 || entries > most.1 {
+                return (bytes, entries);
+            }
+        }
+    }
+    (bytes, entries)
+}
+
+/// True when the worker was stopped for writing past its file-size limit.
+fn file_too_large(status: &std::process::ExitStatus) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::process::ExitStatusExt::signal(status) == Some(libc::SIGXFSZ)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = status;
+        false
+    }
+}
+
 /// A folder's device and inode, looked at without following a link. A link,
 /// or anything that is not a folder, gives an error.
 fn folder_identity(path: &Path) -> std::io::Result<(u64, u64)> {
@@ -772,7 +861,9 @@ fn last_bytes(file: &mut fs::File, count: u64) -> Vec<u8> {
 /// Starts the worker's program (its arguments) once `lsh` writes a line, with
 /// nothing on its standard input. If `lsh` ends first, the pipe closes and the
 /// program never starts: so no worker runs that the sentinel was not told of.
-const START: &str = "read -r go || exit 1; exec \"$@\" </dev/null";
+/// The program runs under a file-size limit of `FILE_BLOCKS`. Memory is not
+/// limited: macOS does not enforce `ulimit -v`.
+const START: &str = "read -r go || exit 1; ulimit -f 131074 || exit 1; exec \"$@\" </dev/null";
 
 /// Cleans up after a worker if `lsh` stops while it runs. The worker leads a
 /// process group of its own, so a Ctrl-C or a TERM signal sent to `lsh` does
@@ -1028,6 +1119,50 @@ mod tests {
         drop(child.stdin.take());
         assert!(!child.wait().unwrap().success());
         assert!(!marker.exists(), "the program ran without the go-ahead");
+    }
+
+    /// The file-size limit in `START` is `FILE_BLOCKS` (whose size against
+    /// the output limits is checked when compiled).
+    #[test]
+    fn the_file_size_limit_is_set_and_lies_above_every_output_limit() {
+        assert!(
+            START.contains(&format!("ulimit -f {FILE_BLOCKS} ")),
+            "{START}"
+        );
+    }
+
+    /// A worker whose work area keeps growing, in bytes or in entries, is
+    /// stopped while it runs, and the run is refused with the stated size.
+    #[test]
+    fn a_worker_whose_work_area_grows_too_far_is_stopped() {
+        let folder = tempfile::tempdir().unwrap();
+        for (growth, body) in [
+            (
+                (1024 * 1024, u64::MAX),
+                "i=0; while :; do i=$((i+1)); head -c 65536 /dev/zero > \"$1/tmp/f$i\"; sleep 0.01; done\n",
+            ),
+            (
+                (u64::MAX, 50),
+                "i=0; while :; do i=$((i+1)); : > \"$1/tmp/e$i\"; sleep 0.01; done\n",
+            ),
+        ] {
+            let script = folder.path().join("worker.sh");
+            fs::write(&script, body).unwrap();
+            let declaration = folder.path().join("worker.json");
+            let text = serde_json::json!({
+                "name": "w", "version": "1", "command": ["/bin/sh", script],
+                "sandbox": "none", "timeout_seconds": 20
+            });
+            fs::write(&declaration, text.to_string()).unwrap();
+            let mut worker = ProcessWorker::load("design worker", &declaration).unwrap();
+            worker.area_growth = growth;
+            let started = Instant::now();
+            let refused = worker
+                .run("design source", |_| Ok(()), |_| Ok(()))
+                .unwrap_err();
+            assert!(refused.to_string().contains("grew past"), "{refused}");
+            assert!(started.elapsed() < Duration::from_secs(10), "{refused}");
+        }
     }
 
     /// The program and every file the command names go into the version on
