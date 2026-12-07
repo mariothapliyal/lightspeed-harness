@@ -75,7 +75,7 @@ Taken from the reviewed projects:
 |---|---|
 | Building a multi-axis engine is a large, hard piece of work | Fixed build order where each step ends in a proof; five-axis foundations first; comparators at every step |
 | Multi-axis errors are costly on a real machine | Hazard checks that block export; qualification by cutting and measuring; people at the machine |
-| SolidCraft's kernel is young, and imported STEP has no feature history | Pinned versions; every edit checked against a prediction by OCCT and the STEP reader; our own identifiers and "reference changed" findings |
+| SolidCraft's kernel is young, and imported STEP has no feature history | Pinned versions; every edit to be checked against a prediction by OCCT and the STEP reader (today only the hand-run prototype checks two edit kinds, and the reader measures planes and cylinders only, so other faces rest on OCCT); our own identifiers and "reference changed" findings |
 | Scope is large for a small team | Each phase ends in a demonstrable proof and is useful on its own |
 | Models change quickly | Slots, evaluation sets and a second model kept passing |
 | Safety incident | Gates in code, people at the machine, autonomy earned by evidence |

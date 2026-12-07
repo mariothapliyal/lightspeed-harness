@@ -33,7 +33,7 @@ last_updated_utc: "2026-12-07"
 
 **Decision (Mario, 2026-12-07):** SolidCraft is the default CAD engine for making and changing parts: phase 3 edits, scripted design and the product-development design worker. It runs as a pinned, hash-checked `solidcraft-cli` worker process, never linked into the hub. OCCT through CadQuery stays as the independent second kernel the checks use, and the hub's own Rust STEP reader stays its measure, so SolidCraft's output is never checked only by SolidCraft.
 
-An imported STEP part has no feature parameters. On v0.57.0, `inspect.holes` finds a bore in an imported plate but traces it to the imported body, and resizing it adds an offset-face feature. Edits to customer STEP are therefore checked against a prediction like any other. SolidCraft's STEP import and PMI behaviour still need fixture-based qualification.
+An imported STEP part has no feature parameters. On v0.57.0, resizing a bore in an imported plate adds an offset-face feature, not a hole parameter. `inspect.holes` traces imported blind holes to the imported body, but for an imported through bore in a 10 mm plate it gave the entry at Z = 190.7 with no source feature. Hole positions and heights from SolidCraft therefore never set a drilling start height or a predicted hole position on customer STEP; the hub's own reader measures them. Edits to customer STEP are checked against a prediction like any other. SolidCraft's STEP import and PMI behaviour still need fixture-based qualification.
 
 ## Editing
 
