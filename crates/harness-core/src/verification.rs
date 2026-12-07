@@ -761,6 +761,21 @@ impl VerificationState {
                 if !tenant.artifacts.contains_key(&content.report) {
                     return Err(Error::not_found("artifact", &content.report));
                 }
+                // Recording a report again would make it the latest again, so a
+                // result bound to it would read current although another
+                // part's record came in between.
+                if self.structural.iter().any(|record| {
+                    record.content.product_revision == content.product_revision
+                        && record.content.report == content.report
+                }) {
+                    return Err(Error::invalid(
+                        "structural report",
+                        format!(
+                            "report {} is already recorded for product revision {}; record a new run of the worker instead",
+                            content.report, content.product_revision
+                        ),
+                    ));
+                }
                 statement("feature", &content.feature)?;
                 statement("engine name", &content.engine.name)?;
                 statement("engine version", &content.engine.version)?;
