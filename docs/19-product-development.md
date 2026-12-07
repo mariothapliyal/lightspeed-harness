@@ -773,11 +773,11 @@ Step 5 is in `crates/harness-core/src/design.rs` and `crates/harness-core/src/hu
 | `design.rebuild` | `lsh --design-worker <worker.json> design rebuild <submission>` | Runs the worker again from the stored source and records whether the same bytes came out. Exit code 3 when they did not |
 | `design.show` | `lsh design show <submission>` | The submission with its outputs, measurements, findings and rebuild checks |
 
-The spec file names `entry`, `parameters` (each with a value, a unit and an optional range), `outputs` (output name to part id) and `predictions` (volume and bounding box per output). `--claim <name>=<file>` sends the agent's own copy of an output; it must equal the rebuild or the submission is refused. Giving one output twice with `--exact` or `--claim`, or `entry` together with `--exact`, is refused. A source folder with a link in it, more than 64 files or more than 4 MiB is refused.
+The spec file names `entry`, `parameters` (each with a value, a unit and an optional range), `outputs` (output name to part id) and `predictions` (volume and bounding box per output). `--claim <name>=<file>` sends the agent's own copy of an output; it must equal the rebuild or the submission is refused. Giving one output twice with `--exact` or `--claim`, or `entry` together with `--exact`, is refused. A source folder with a link in it, anything in it that is not a regular file (a pipe, a socket or a device), more than 64 files or more than 4 MiB is refused.
 
 What else the hub refuses on a submission, when planned and on replay: no outputs or more than 64; an output name outside `[A-Za-z0-9_-]{1,64}`; two outputs for one part; more than 64 parameters; a parameter unit over 256 bytes; parameters sent with exact geometry. When a geometry worker is configured, an output that is not STEP at all (no ISO-10303-21 header, or text the worker cannot parse) is refused and nothing is stored. STEP that the worker cannot read or measure is stored. A prediction that could not be compared (no geometry worker, the worker could not read or measure the output, the worker gave no measurement, or a figure cannot be held exactly) is stored with the finding `Output X: not measured (...)`, and `predictions_hold` is false. A rebuild checks every path of the stored source tree, its file count and its byte limit before anything reaches the worker. The build123d worker converts a parameter in `mm`, `cm`, `m` or `in` to millimetres and passes `deg` through; any other unit makes the worker stop before the script runs.
 
-**The worker is declared, not built in.** A JSON file declares it, and `lsh` loads it only for `design submit --source`, `design rebuild`, `assembly check`, `assembly import`, `serve-mcp` and `serve-http`. Any other command, such as `product create`, `state` or `verify`, does not read a declaration, so a bad one does not stop it. The contract is small on purpose: any CAD scripting library, or a later kind of generator, fits behind it. The hub writes the source into a fresh work area, runs the command with the work area added as its last argument and a cleared environment (`PATH` is `/usr/bin:/bin`; `HOME` and `TMPDIR` are a folder inside the work area), and reads back `out/<name>.step`. A worker that fails is refused with the last line it wrote on standard error. That line is read from a file handle `lsh` itself holds, so a worker that swaps its `stderr.txt` for a link or a pipe cannot change what the refusal says.
+**The worker is declared, not built in.** A JSON file declares it, and `lsh` loads it only for `design submit --source`, `design rebuild`, `assembly check`, `assembly import`, `serve-mcp` and `serve-http`. Any other command, such as `product create`, `state` or `verify`, does not read a declaration, so a bad one does not stop it. The contract is small on purpose: any CAD scripting library, or a later kind of generator, fits behind it. The hub writes the source into a fresh work area, runs the command with the work area added as its last argument and a cleared environment (`PATH` is `/usr/bin:/bin`; `HOME` and `TMPDIR` are a folder inside the work area; `PYTHONDONTWRITEBYTECODE` is `1` and `PYTHONHASHSEED` is `0`, so a rebuild writes the same bytes), and reads back `out/<name>.step`. A worker that fails is refused with the last line it wrote on standard error. That line is read from a file handle `lsh` itself holds, so a worker that swaps its `stderr.txt` for a link or a pipe cannot change what the refusal says.
 
 What a declaration holds, and how the recorded version is formed:
 
@@ -796,7 +796,7 @@ What a sandboxed worker may read (the profile denies everything else; it is in `
 - The work area.
 - The pinned files, the absolute files the command names, and a listing of each of their folders.
 - The path `/` itself, `/dev/null`, `/dev/random`, `/dev/urandom` and `/private/var/select/sh`.
-- A look at each folder above any of these (to see that it is there), but not a listing of it.
+- A look at each folder above any of these (to see that it is there), but not a listing of it, and a look at `/var`, `/tmp` and `/etc`, the top-level links that lead into `/private`.
 
 What a sandboxed worker may run, by exact path only:
 
@@ -808,13 +808,14 @@ What a sandboxed worker may run, by exact path only:
 
 Where a sandboxed worker may write:
 
-- The work area, `<temporary folder>/lsh-worker-<process id>-<time>/work`, created with mode 0700.
+- Inside the work area, `<temporary folder>/lsh-worker-<process id>-<time>/work`, created with mode 0700. The work folder itself is the exception: the profile denies writes to that path, so a worker cannot remove, rename or change the mode of `work`, or put a link in its place. Creating, writing and renaming inside it work.
 - `/dev/null`.
 - Nowhere else, and it has no network.
 
 How its outputs are taken:
 
 - After the worker has ended and its process group is killed, `out` is moved to a folder beside the work area, `held`, where the profile gives the worker no write access. It must be a real folder and not a link to one.
+- `lsh` records the work folder's device and inode when it makes the folder. Just before it moves `out`, it looks at the folder again without following links and requires a folder with the same device and inode. If the folder was replaced, the outputs are not taken and the refusal says "its work folder was replaced while it ran". This holds for a worker declared `"sandbox": "none"` too, and what a replacing link points to is left alone.
 - Each file is looked at without following links, then opened without following links and without waiting on a pipe. The file opened must be the one looked at (same device and inode), and it must be a regular file. A link, a pipe or a device is refused.
 - A STEP output may be 64 MiB at most, a report 32 MiB. There are at most 64 outputs.
 
@@ -822,14 +823,18 @@ How it is stopped:
 
 - The worker leads its own process group. The hub kills the whole group on a timeout, and again after a normal exit, before it reads anything.
 - A Ctrl-C or TERM sent to `lsh` does not reach that group, so each run also starts a small shell, the sentinel, in a group of its own, holding a pipe to `lsh`. If `lsh` ends for any reason, including KILL or a crash, and has not said the run is done, the sentinel kills the worker's group and removes the whole area. This is tested for Ctrl-C and TERM in `crates/harness-cli/tests/design.rs`.
-- The worker's program starts only once the sentinel knows its group. A shell waits on a pipe for the word `go`, and `lsh` sends it after it has told the sentinel. If `lsh` dies first, the pipe closes and the program never runs. A unit test shows this.
+- The worker's program starts only once the sentinel knows its group. A shell waits on a pipe for a line (any line starts it; `lsh` sends `go`), and `lsh` sends it after it has told the sentinel. If `lsh` dies first, the pipe closes and the program never runs. A unit test shows this. Before it starts the program, the shell sets the file-size limit with `ulimit -f 131074`.
+- **File size.** A file the worker writes is limited by that `ulimit`: on macOS, whose `/bin/sh` counts 1,024-byte blocks, 128 MiB and 2 KiB; where the shell counts 512-byte blocks, as POSIX says, 64 MiB and 1 KiB (that case was not run). The limit lies above the 64 MiB and 32 MiB output limits, so a file cut short at the limit is refused as too large, never read as complete. A worker killed for it is reported as stopped "for writing a file past its size limit". CPython ignores the signal and gets "File too large" instead.
+- **Area size.** Every 250 ms `lsh` walks the work area without following links. It stops the worker's group when the area has grown by more than 1 GiB or 100,000 entries beyond what `lsh` put in it, and when the worker made a folder that `lsh` cannot list.
+- **Time.** A `timeout_seconds` too large for the clock to count is refused before the worker starts. If `lsh` cannot ask whether the worker ended, it stops the group, waits and refuses.
+- **Clean-up.** If removing the work area fails, `lsh` gives every real folder in it that lacks owner access mode 0700, without following links, and removes it again. The sentinel runs `chmod -R u+rwx` before it removes the area.
 
 Installs that `lsh` refuses unless a `read` entry covers them:
 
 - A folder straight under the home folder (`~/.cargo`, `~/.local`).
 - `/usr/local` and `/opt/homebrew`.
-- Any folder that holds `var` or `etc`. A framework Python, and a virtual environment that holds `etc` (as Jupyter makes), must therefore list what they need under `read`.
-- The refusal ends "list the folders it needs under \"read\"".
+- Any folder that holds `var` or `etc`. A framework Python, and a virtual environment that holds `etc` (as Jupyter makes), must therefore list the install folder itself, or a folder above it, under `read`. A folder inside the install is not enough.
+- The refusal says "list the install folder <path> itself, or a folder above it, under \"read\" (a folder inside it is not enough)", and names the folder it holds as "a folder named etc" or "a folder named var".
 - A program that is not in a `bin` folder, and a system program, gets no install: its program file alone can be read and run.
 
 A worker declared with `"sandbox": "none"` still runs, and every submission it makes records that and carries a finding.
@@ -1126,11 +1131,17 @@ This is the one current list of what the built steps do not do. It replaces the 
 ### Limits of design submissions
 
 - **Source kinds built are `script` and `exact`.** `recipe`, `mesh` and `template` are not.
-- **Only macOS has a sandbox.** A worker declared `"sandbox": "none"`, and every worker on Linux, runs with no sandbox at all. The macOS profile was tried and has not been audited. The sandbox tests and the process-group tests run only on macOS.
-- **A child process that leaves the worker's process group survives the kill.** A worker that starts a process with `setsid` or `set -m` escapes the group kill and the sentinel, and the child outlives `lsh` with no time limit (shown with no sandbox). Under the sandbox it keeps write access to the work area until the area is removed. A file it opened before `out` was moved can still change an output's bytes while `lsh` reads it; the refusal "cannot be read as STEP" was this. A file swapped between the look and the open is a refusal, not a read or a hang. Not tried: a survivor that keeps writing could make the removal of the work area fail. That error is ignored, so the area would stay behind.
+- **Only macOS has a sandbox.** A worker declared `"sandbox": "none"`, and every worker on Linux, runs with no sandbox at all. The macOS profile was tried and has not been audited. The sandbox tests and the process-group tests run only on macOS; in CI they run in the `cli-macos` job.
+- **A child process that leaves the worker's process group survives the kill.** A worker that starts a process with `setsid` or `set -m` escapes the group kill and the sentinel, and the child outlives `lsh` with no time limit (shown with no sandbox). Under the sandbox it can still write inside the work area, but it cannot remove, rename or change the mode of the work folder itself. It keeps the files it has open and its per-file size limit, gets no area-size check once the worker has exited, and has no time limit. A file it opened before `out` was moved can still change an output's bytes while `lsh` reads it; the test of this accepts the refusals the hub writes for it: "is not STEP", "is not a valid solid", "not a regular file" and "do not match". A file swapped between the look and the open is a refusal, not a read or a hang. A work area that cannot be removed is retried after its folders are made the owner's again; a removal that still fails is ignored and the area stays behind.
 - **What a sandboxed worker can still read:** the whole virtual environment, every package and every script in its `bin`; the whole install of the interpreter (the uv CPython folder, for the build123d declaration); all of `/bin`, `/usr/lib` and the three `/System` folders; a listing of `/` and of the folder of each pinned or named file; a look at each folder above those; and kernel settings through `sysctl`.
 - **A program in `<folder>/bin` opens all of `<folder>`** when the folder holds no `etc` or `var` and is not straight under the home folder, `/usr/local` or `/opt/homebrew` (for example a repository that has a `bin` folder). A `read` entry can still open `/opt/homebrew` and the like: only the rule against too wide an entry applies to it.
-- **It can run only the files named above**, and nothing else.
+- **It can run only the files named above**, and nothing else. `/bin/cp`, `cat`, `ls`, `rm`, `ln` and `sleep` are on the list only for the repository's shell test workers; the worker's own interpreter can already unlink, link, read and fork. Open decision: let a declaration name the extra system programs it runs, or move the tests to Python stand-ins and drop those six from the production list. The default is as built.
+- **Memory is not limited.** macOS refuses `ulimit -v`, so none is set.
+- **A file the worker unlinks but keeps open is not counted by the area check.** Only the per-file limit applies to it, times the number of files it can hold open. The area can also overshoot by up to 250 ms of writes before the stop.
+- **A `none` worker, or a survivor of one, can still swap `work` between the inode check and the rename.** A `none` worker already runs with the user's full rights.
+- **Clean-up follows a link swapped in during its walk.** Only a folder that lacks owner access is changed, so the worst case is giving the owner access to a folder that a survivor links in.
+- **The 512-byte-block case of `ulimit -f` was not run**, because it needs a shell that counts that way (Linux, dash).
+- **A source folder is looked at and then read**, so a file swapped between the two is a small race. Only the person's own folder is involved.
 - **The geometry worker reads planes and cylinders.** For an output with other surfaces the prediction cannot be compared, so the submission is stored with the finding "not measured" and `predictions_hold` false.
 - **With no geometry worker configured, `design.submit` stores outputs without checking that they are STEP.** It adds a finding only when a prediction was given.
 - **A hand-made part revision can claim exact geometry** by carrying an `assembly_source` artifact key. The assembly worker still has to read the bytes.
