@@ -891,3 +891,44 @@ fn a_description_column_names_the_item_and_unknown_columns_are_reported() {
     assert!(not_imported.contains("Item"), "{not_imported}");
     assert!(not_imported.contains("Supplier"), "{not_imported}");
 }
+
+#[test]
+fn a_long_measure_reads_back_exactly_through_bom_toml() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let me = ctx("lightspeed", "mario");
+    ok(product(
+        &hub,
+        &me,
+        ProductCommand::Sourcing(SourcingCommand::AddCatalogueItem {
+            item: CatalogueId::parse("rail").unwrap(),
+            content: serde_json::from_value(json!({
+                "name": "Rail", "class": "rail",
+                "attributes": {
+                    "length": { "value": "12345678901.123456", "unit": "mm" },
+                    "width": { "value": "20", "unit": "mm" }
+                }
+            }))
+            .unwrap(),
+        }),
+    ));
+    create(&hub, &me, "frame");
+    let original = revision_of(&ok(import(
+        &hub,
+        &me,
+        "frame",
+        Format::Csv,
+        "Name,Id,Quantity\nRail,rail,1\n",
+    )));
+    let toml = text_of(export(&hub, &me, &original, Format::BomToml, None));
+    let them = ctx("other", "sam");
+    create(&hub, &them, "copy");
+    let copied = ok(import(&hub, &them, "copy", Format::BomToml, &toml));
+    assert!(
+        copied.metadata["refused"].as_array().unwrap().is_empty(),
+        "{copied:#?}"
+    );
+    let ours = hub.state(&me.tenant).unwrap().products.sourcing.catalogue;
+    let theirs = hub.state(&them.tenant).unwrap().products.sourcing.catalogue;
+    assert_eq!(theirs, ours, "{toml}");
+}

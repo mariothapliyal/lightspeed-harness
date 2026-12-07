@@ -117,6 +117,21 @@ pub fn slug(text: &str) -> Option<CatalogueId> {
     CatalogueId::parse(&crate::ids::slug(text, 64)).ok()
 }
 
+/// Whether a bare TOML number for `value` reads back as the same value: a
+/// reader holds a number with a fraction as a double, about 15 significant
+/// digits, so a longer one is written in the long form.
+fn reads_back_as_float(value: &Decimal) -> bool {
+    let text = value.to_string();
+    if !text.contains('.') {
+        return true;
+    }
+    text.parse::<f64>()
+        .ok()
+        .and_then(|number| Decimal::parse(&number.to_string()).ok())
+        .as_ref()
+        == Some(value)
+}
+
 fn toml_text(value: &toml::Value) -> Option<String> {
     match value {
         toml::Value::String(text) => Some(text.clone()),
@@ -1044,6 +1059,7 @@ impl ProductState {
                         // attribute, or the key would be written twice.
                         AttrValue::Measure { value, unit }
                             if SPEC_UNITS.contains(&unit.as_str())
+                                && reads_back_as_float(value)
                                 && !record
                                     .content
                                     .attributes
