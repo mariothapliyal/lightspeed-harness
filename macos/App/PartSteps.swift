@@ -22,6 +22,15 @@ struct InspectStep: View {
                     method(inspection).frame(maxWidth: .infinity)
                 }
             }
+        } else if let recorded = store.state.latestEvidence("geometry.inspect", for: revision.id) {
+            // The log holds an inspection but its stored report cannot be read or fails its hash check.
+            Panel("Inspection") {
+                EmptyState(icon: "exclamationmark.triangle", title: "The stored inspection report cannot be read",
+                           message: "The log records an inspection (\(Format.short(recorded.id))) but its report file is missing or damaged. Verify Ledger in Activity shows which. Inspecting again records a new one.") {
+                    CommandButton("Inspect again", systemImage: "viewfinder", key: "inspect:\(revision.id)") { Task { await store.inspect(revision.id) } }
+                        .buttonStyle(AccentButtonStyle())
+                }
+            }
         } else {
             Panel("Inspection") {
                 EmptyState(icon: "viewfinder", title: "Not inspected yet",
@@ -211,7 +220,8 @@ private struct RequirementRow: View {
                     if let feature = requirement.feature { MonoLabel(feature) }
                 }
                 if let detail = Characteristic.verdictDetail(of: requirement, outcome: outcome) {
-                    Text(detail).font(Typeface.mono(10.5)).foregroundStyle(Palette.tertiary).lineLimit(1)
+                    Text(detail).font(Typeface.mono(10.5)).foregroundStyle(Palette.tertiary).lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true).help(detail)
                 }
             }
             Spacer(minLength: 8)
@@ -295,22 +305,26 @@ private struct DimensionForm: View {
                             .fieldStyle().font(Typeface.mono(12))
                     }
                     LabeledField(label: "+ Upper") { TextField("0.021", text: $draft.upper).fieldStyle().font(Typeface.mono(12)) }
-                    LabeledField(label: "− Lower") { TextField("0", text: $draft.lower).fieldStyle().font(Typeface.mono(12)) }
+                    LabeledField(label: "− Lower") {
+                        TextField("0", text: $draft.lower).fieldStyle().font(Typeface.mono(12))
+                            .help("Digits alone are recorded below the nominal. Type + to record a lower deviation above it.")
+                    }
                     LabeledField(label: "Unit") {
                         Segmented(options: [("mm", "MM"), ("um", "µM"), ("in", "IN")], selection: $draft.unit)
                             .onChange(of: draft.unit) { _ in prefill() }
                     }
                 }
-                LabeledField(label: "As stated") {
+                LabeledField(label: "As stated · required") {
                     TextField("e.g. Bore 20 H7, from the customer's drawing", text: $said).fieldStyle()
                 }
                 ForEach(draft.problems, id: \.self) { Text($0).font(Typeface.caption).foregroundStyle(Palette.warning) }
                 HStack {
-                    Text(preview).font(Typeface.mono(10.5)).foregroundStyle(Palette.tertiary)
+                    Text(draft.preview).font(Typeface.mono(10.5)).foregroundStyle(Palette.tertiary)
                     Spacer()
                     Button("Record dimension") { submit() }
                         .buttonStyle(PrimaryButtonStyle())
                         .disabled(!valid || store.isBusy("requirements:\(part.id)"))
+                        .help(valid ? "" : "Give the nominal size, each deviation as a number, and the words the requirement was stated in.")
                 }
             }
         }
@@ -337,15 +351,6 @@ private struct DimensionForm: View {
 
     private var valid: Bool {
         draft.arguments != nil && !said.trimmingCharacters(in: .whitespaces).isEmpty
-    }
-
-    /// What will be recorded, exactly as it will be sent.
-    private var preview: String {
-        guard let arguments = draft.arguments else { return "Enter a nominal size" }
-        func signed(_ text: String, positive: String) -> String {
-            text.hasPrefix("-") ? "−" + text.dropFirst() : positive + text
-        }
-        return "RECORDS \(arguments.nominal)  \(signed(arguments.upper, positive: "+"))  \(signed(arguments.lower, positive: "−"))"
     }
 
     /// Fills the nominal from the chosen feature, in the chosen unit, until the person types one.
@@ -599,12 +604,19 @@ private struct OptionRow: View {
                         .font(Typeface.mono(10.5)).foregroundStyle(delta > 0 ? Palette.warning : Palette.positive)
                 }
                 if let material = option.proposedMaterial {
-                    Button("Create revision in \(material)") {
-                        Task { await store.revise(revision, material: material, quantity: revision.quantity) }
+                    if store.state.isLatest(revision) {
+                        Button("Create revision in \(material)") {
+                            Task { await store.revise(revision, material: material, quantity: revision.quantity) }
+                        }
+                        .buttonStyle(PrimaryButtonStyle())
+                        .disabled(store.isBusy("revise:\(revision.id)"))
+                        .padding(.top, 4)
+                    } else {
+                        // A revision made from an older one would drop the later revisions' changes.
+                        Text("Switch to the latest revision to create one in \(material).")
+                            .font(Typeface.caption).foregroundStyle(Palette.tertiary).multilineTextAlignment(.trailing)
+                            .fixedSize(horizontal: false, vertical: true).padding(.top, 4)
                     }
-                    .buttonStyle(PrimaryButtonStyle())
-                    .disabled(store.isBusy("revise:\(revision.id)"))
-                    .padding(.top, 4)
                 }
             }
         }
@@ -622,13 +634,15 @@ struct QuoteStep: View {
     let go: (PartStep) -> Void
     @EnvironmentObject private var store: WorkspaceStore
     @State private var quantity = ""
+    /// The refusal of the last "Price this job" on this revision, shown beside the button.
+    @State private var refusal: Banner?
 
     private var checklist: [(String, Bool, PartStep?)] {
         let state = store.state
         return [
             ("Latest revision of the part", part.revisions.last == revision.id, nil),
-            ("Requirements met", state.latestEvidence("requirements.check", for: revision.id)?.passed == true, .requirements),
-            ("Manufacturability passed", state.latestEvidence("dfm.check", for: revision.id)?.passed == true, .manufacture),
+            ("Latest requirements check passed", state.latestEvidence("requirements.check", for: revision.id)?.passed == true, .requirements),
+            ("Latest manufacturability check passed", state.latestEvidence("dfm.check", for: revision.id)?.passed == true, .manufacture),
             ("No open questions", state.questions(for: part.id).allSatisfy { $0.answer != nil }, .requirements),
             ("Price book declared", store.priceBook != nil, nil)
         ]
@@ -654,12 +668,12 @@ struct QuoteStep: View {
         }
         // The quantity belongs to the revision shown: another revision starts from its own.
         .onAppear(perform: loadQuantity)
-        .onChange(of: revision.id) { _ in loadQuantity() }
+        .onChange(of: revision.id) { _ in loadQuantity(); refusal = nil }
         .onChange(of: quantity) { store.keptQuantities[revision.id] = $0 }
     }
 
     private var readiness: some View {
-        Panel("Ready to quote?", subtitle: "The hub refuses a quote until each of these holds.") {
+        Panel("Ready to quote?", subtitle: "These show the latest run of each check. The hub checks them again when the job is priced, and refuses if one is out of date.") {
             VStack(spacing: 8) {
                 ForEach(checklist, id: \.0) { item in
                     HStack(spacing: 10) {
@@ -689,12 +703,22 @@ struct QuoteStep: View {
                     }
                 }
                 Button {
-                    Task { await store.requestQuote(revision.id, quantity: Int(quantity)) }
+                    refusal = nil
+                    Task {
+                        let revisionID = revision.id
+                        let priced = await store.requestQuote(revisionID, quantity: Format.wholeCount(quantity))
+                        if !priced, revisionID == revision.id { refusal = store.failureBanner }
+                    }
                 } label: {
                     BusyLabel(title: "Price this job", systemImage: "dollarsign.circle", busy: store.isBusy("quote:\(revision.id)")).frame(maxWidth: .infinity)
                 }
                 .buttonStyle(AccentButtonStyle())
-                .disabled((Int(quantity) ?? 0) <= 0 || store.isBusy("quote:\(revision.id)"))
+                .disabled((Format.wholeCount(quantity) ?? 0) <= 0 || store.isBusy("quote:\(revision.id)"))
+                if (Format.wholeCount(quantity) ?? 0) <= 0 {
+                    Text("The quantity must be a whole number above zero, in digits only, such as 10.")
+                        .font(Typeface.caption).foregroundStyle(Palette.warning).fixedSize(horizontal: false, vertical: true)
+                }
+                SheetFailure(banner: refusal)
                 Text("NZD, from the shop's declared rates. A quote is void once a newer revision exists.")
                     .font(Typeface.caption).foregroundStyle(Palette.tertiary).fixedSize(horizontal: false, vertical: true)
             }
@@ -706,8 +730,9 @@ struct QuoteStep: View {
     }
 
     private func step(_ delta: Int) {
-        let (next, overflow) = (Int(quantity) ?? 0).addingReportingOverflow(delta)
-        quantity = String(overflow ? (Int(quantity) ?? 1) : max(1, next))
+        let current = Format.wholeCount(quantity) ?? 0
+        let (next, overflow) = current.addingReportingOverflow(delta)
+        quantity = String(overflow || next > Int(UInt32.max) ? max(1, current) : max(1, next))
     }
 }
 
@@ -728,6 +753,7 @@ struct QuoteCard: View {
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
                             Text(Amount.dollars(total.exGST)).font(.system(size: 40, weight: .medium)).tracking(-1)
                                 .foregroundStyle(Palette.text).monospacedDigit()
+                                .lineLimit(1).minimumScaleFactor(0.5)
                             Text("ex GST").font(Typeface.ui(13, .medium)).foregroundStyle(Palette.secondary)
                         }
                         Text("\(Amount.dollars(total.inclGST)) incl GST  ·  GST \(Amount.dollars(total.gst))")

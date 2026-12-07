@@ -125,10 +125,12 @@ struct Amount: Sendable, Equatable {
     }
 
     init?(_ json: JSON?) {
-        guard let json, let ex = json["ex_gst_cents"]?.int else { return nil }
+        // An amount is shown only when all three figures read: a missing GST is not shown as zero.
+        guard let json, let ex = json["ex_gst_cents"]?.int, let gst = json["gst_cents"]?.int,
+              let incl = json["incl_gst_cents"]?.int else { return nil }
         exGST = ex
-        gst = json["gst_cents"]?.int ?? 0
-        inclGST = json["incl_gst_cents"]?.int ?? ex
+        self.gst = gst
+        inclGST = incl
     }
 
     static func dollars(_ cents: Int) -> String {
@@ -238,6 +240,13 @@ struct Tolerance: Sendable, Equatable {
         return "\(sign)\(Format.exact(abs(value)))" + (withUnit ? " \(unit)" : "")
     }
 
+    /// "+0.021 / −0.007 mm" for deviations in one unit; each keeps its own unit when they differ.
+    static func band(upper: Tolerance, lower: Tolerance) -> String {
+        let shared = upper.unit == lower.unit
+        let text = "\(upper.deviation(upper: true, withUnit: !shared)) / \(lower.deviation(upper: false, withUnit: !shared))"
+        return text + (shared ? " \(upper.unit)" : "")
+    }
+
     /// Millimetres in one of a unit the hub writes (`units.rs`), or nil for any other.
     static func mmPerUnit(_ unit: String) -> Double? {
         switch unit {
@@ -288,7 +297,7 @@ struct RequirementRecord: Identifiable, Sendable, Equatable {
             let lower = Tolerance(detail["lower"])
             var text = "\(measure.capitalized) \(nominal?.text ?? "?")"
             if let upper, let lower {
-                text += "  \(upper.deviation(upper: true)) / \(lower.deviation(upper: false)) \(upper.unit)"
+                text += "  \(Tolerance.band(upper: upper, lower: lower))"
             }
             return text
         case "material":
@@ -417,6 +426,9 @@ struct WorkspaceState: Sendable, Equatable {
     func latestRevision(of part: PartRecord) -> RevisionRecord? {
         part.revisions.last.flatMap { revisions[$0] }
     }
+
+    /// True when the revision is its part's newest. New revisions are made from the latest one only.
+    func isLatest(_ revision: RevisionRecord) -> Bool { part(revision.part)?.revisions.last == revision.id }
 
     /// The most recent evidence of one kind for a revision.
     func latestEvidence(_ check: String, for revision: String) -> EvidenceRecord? {
@@ -620,10 +632,7 @@ struct Characteristic: Identifiable, Sendable {
 
     var toleranceText: String {
         guard let stated else { return "—" }
-        let shared = stated.upper.unit == stated.lower.unit
-        let upper = stated.upper.deviation(upper: true, withUnit: !shared)
-        let lower = stated.lower.deviation(upper: false, withUnit: !shared)
-        return "\(upper) / \(lower)" + (shared ? " \(stated.upper.unit)" : "")
+        return Tolerance.band(upper: stated.upper, lower: stated.lower)
     }
 
     /// Where the measurement sits in its tolerance band, 0 at the lower limit and 1 at the upper,
@@ -751,13 +760,14 @@ struct DimensionDraft: Sendable, Equatable {
         return "\(negative ? "-" : "")\(digits) \(unit)"
     }
 
-    /// The lower deviation, always below the nominal: "0.0015" and "-0.0015" both send "-0.0015".
-    /// An explicit "+" is refused, not turned into a minus.
+    /// The lower deviation: below the nominal unless it is typed with an explicit "+", so "0.0015" and
+    /// "-0.0015" both send "-0.0015" and "+0.0015" sends "0.0015".
     var lowerText: String? {
         let typed = lower.trimmingCharacters(in: .whitespaces)
         if typed.isEmpty { return "0 \(unit)" }
-        guard !typed.hasPrefix("+"), let digits = Self.magnitude(typed) else { return nil }
-        return Self.isZero(digits) ? "0 \(unit)" : "-\(digits) \(unit)"
+        guard let digits = Self.magnitude(typed) else { return nil }
+        if Self.isZero(digits) { return "0 \(unit)" }
+        return typed.hasPrefix("+") ? "\(digits) \(unit)" : "-\(digits) \(unit)"
     }
 
     /// The three lengths for `add-dimension`, or nil while one cannot be sent as typed.
@@ -772,15 +782,23 @@ struct DimensionDraft: Sendable, Equatable {
         if !nominal.trimmingCharacters(in: .whitespaces).isEmpty && nominalText == nil {
             found.append("The nominal must be a number such as 20 or 0.7874, with a point for decimals.")
         }
-        let typedLower = lower.trimmingCharacters(in: .whitespaces)
-        let plusLower = typedLower.hasPrefix("+") && Self.magnitude(typedLower) != nil
-        if plusLower {
-            found.append("The lower deviation is sent as typed, below the nominal: write 0.008 or -0.008, not +0.008.")
-        }
-        if upperText == nil || (lowerText == nil && !plusLower) {
+        if upperText == nil || lowerText == nil {
             found.append("Each deviation must be a number such as 0.021, with a point for decimals.")
         }
         return found
+    }
+
+    /// What will be recorded, exactly as it will be sent: a lower deviation above the nominal says so.
+    var preview: String {
+        guard let arguments else { return "Enter a nominal size" }
+        func isZero(_ text: String) -> Bool { Self.isZero(text.split(separator: " ").first.map(String.init) ?? "") }
+        func shown(_ text: String, zero: String) -> String {
+            if text.hasPrefix("-") { return "−" + text.dropFirst() }
+            return (isZero(text) ? zero : "+") + text
+        }
+        let above = !arguments.lower.hasPrefix("-") && !isZero(arguments.lower)
+        return "RECORDS \(arguments.nominal)  \(shown(arguments.upper, zero: "+"))  \(shown(arguments.lower, zero: "−"))"
+            + (above ? " (above the nominal)" : "")
     }
 
     /// Fills the nominal from the chosen feature's size until the person has typed one. With no size
@@ -917,9 +935,9 @@ struct ThemeInk: Sendable {
 
 enum ThemeInks {
     /// Sober categorical tones for light grounds: slate, teal, ochre, plum, olive, warm grey.
-    static let lightSeries: [UInt32] = [0x2E5A9C, 0x2F7D72, 0xA5701C, 0x7D4F8A, 0x5C7A2A, 0x6E6A64]
+    static let lightSeries: [UInt32] = [0x2E5A9C, 0x2F7D72, 0xA5701C, 0x7D4F8A, 0x6E6A64]
     /// The same tones lifted for dark grounds.
-    static let darkSeries: [UInt32] = [0x84A7E0, 0x67B8AC, 0xD9A95A, 0xB792C4, 0xA2BE6C, 0xA7A29B]
+    static let darkSeries: [UInt32] = [0x84A7E0, 0x67B8AC, 0xD9A95A, 0xB792C4, 0xA7A29B]
 
     static let studioLight = ThemeInk(
         canvas: 0xF5F5F3, sidebar: 0xFBFBFA, card: 0xFFFFFF, raised: 0xF2F2EF, well: 0xF7F7F5,
@@ -1152,8 +1170,11 @@ struct BookDraft: Identifiable, Sendable {
     var allowance = ""
     var gstPercent = "15"
     var validity = "14"
+    /// True when it starts from a declared price book; the example numbers are only for a first one.
+    private(set) var isRevision = false
 
     init(book: PriceBook?, profiles: [String]) {
+        isRevision = book != nil
         if let book {
             materials = book.materials.keys.sorted().compactMap { name in
                 book.materials[name].map {
@@ -1254,16 +1275,16 @@ struct LedgerEvent: Identifiable, Sendable, Equatable {
         switch type {
         case "part_created", "revision_created", "artifact_added": .design
         case "evidence_recorded": .evidence
-        case "requirement_added", "requirement_confirmed", "question_answered", "question_added": .requirements
+        case "requirement_added", "requirement_confirmed", "question_answered", "question_raised": .requirements
         case "quote_recorded": .commercial
         case "product": .design
-        default: type.contains("machine") || type.contains("price") ? .shop : .other
+        default: .other
         }
     }
 
     enum Category: String, CaseIterable, Sendable {
         case design = "Design", evidence = "Evidence", requirements = "Requirements"
-        case commercial = "Quotes", shop = "Shop", other = "Other"
+        case commercial = "Quotes", other = "Other"
     }
 
     /// A short human sentence describing the event.
@@ -1340,6 +1361,18 @@ struct ReadOrder: Sendable {
 
 /// At most one read of a kind in flight. A request made while one runs is not started; it marks the
 /// read dirty, and the read runs once more when it ends.
+/// Which geometries failed to render and at which log position, so a failed render is not started
+/// again by every redraw of the view, only after the log has changed.
+struct RenderGate: Sendable, Equatable {
+    private var failedAt: [String: Int] = [:]
+
+    func mayStart(_ geometry: String, seq: Int) -> Bool { failedAt[geometry] != seq }
+
+    mutating func failed(_ geometry: String, seq: Int) { failedAt[geometry] = seq }
+
+    mutating func succeeded(_ geometry: String) { failedAt[geometry] = nil }
+}
+
 struct SingleFlight: Sendable, Equatable {
     private(set) var running = false
     private(set) var dirty = false
@@ -1459,6 +1492,19 @@ struct HubCache: Sendable {
 // MARK: - Formatting
 
 enum Format {
+    /// The quantity a quote is asked for: the one typed in the Quote step when it reads, else the revision's own.
+    static func quoteQuantity(typed: String?, revision: Int?) -> Int? {
+        if let typed, let count = wholeCount(typed), count > 0 { return count }
+        return revision
+    }
+
+    /// A whole number typed as digits only (no sign, no group marks) that the hub can hold as a u32.
+    static func wholeCount(_ text: String) -> Int? {
+        let typed = text.trimmingCharacters(in: .whitespaces)
+        guard typed.wholeMatch(of: /[0-9]{1,10}/) != nil, let count = UInt32(typed) else { return nil }
+        return Int(count)
+    }
+
     static func mm(_ value: Double?) -> String {
         guard let value else { return "—" }
         return Inspection.formatMeasurement(value)
@@ -1702,6 +1748,8 @@ struct ProductsModel: Sendable, Equatable {
     let builds: [BuildRecord]
     /// The highest gate level each product revision holds.
     let heldLevels: [String: String]
+    /// Offers approved or rejected, requirements confirmed and assumptions answered, as the state now shows.
+    let settledIDs: Set<String>
 
     static let levelOrder = ["concept", "prototype", "pilot", "production"]
 
@@ -1756,7 +1804,21 @@ struct ProductsModel: Sendable, Equatable {
             held[revision] = level
         }
         heldLevels = held
+        var settled: Set<String> = []
+        func settle(_ records: JSON?, when fields: [String]) {
+            for (id, record) in records?.object ?? [:] where fields.contains(where: { !(record[$0]?.isNull ?? true) }) {
+                settled.insert(id)
+            }
+        }
+        settle(sourcing["offers"], when: ["approved_by", "rejected"])
+        settle(json["verification"]?["requirements"], when: ["confirmed"])
+        settle(json["verification"]?["assumptions"], when: ["answer"])
+        settledIDs = settled
     }
+
+    /// True once the state shows the offer decided, the requirement confirmed or the assumption answered: its
+    /// action is hidden then, though the answer on screen has not yet caught up.
+    func isSettled(_ id: String) -> Bool { settledIDs.contains(id) }
 
     func product(_ id: String) -> ProductRecord? { products.first { $0.id == id } }
 
@@ -1788,7 +1850,8 @@ struct OfferDraft: Sendable {
     var url = ""
     var price = ""
     var currency = "NZD"
-    var gstIncluded = true
+    /// Whether the listed price includes GST; nothing is assumed until the person says.
+    var gstIncluded: Bool?
     var packSize = ""
     var packUnit = "each"
     var leadDays = ""
@@ -1820,11 +1883,7 @@ struct OfferDraft: Sendable {
     }
 
     /// A lead time as a whole number of days the hub can hold (a u32).
-    static func leadDays(_ text: String) -> Int? {
-        let typed = text.trimmingCharacters(in: .whitespaces)
-        guard typed.wholeMatch(of: /[0-9]{1,10}/) != nil, let days = UInt32(typed) else { return nil }
-        return Int(days)
-    }
+    static func leadDays(_ text: String) -> Int? { Format.wholeCount(text) }
 
     var minorUnits: Int? { Self.minorUnits(price) }
 
@@ -1850,6 +1909,7 @@ struct OfferDraft: Sendable {
             found.append("The price must be a number above zero, with up to 12 digits and 2 decimals, such as 11.50.")
         }
         if filled(price) && currencyCode == nil { found.append("The currency must be a three-letter code, such as NZD.") }
+        if filled(price) && gstIncluded == nil { found.append("Say whether the listed price includes GST or not.") }
         if filled(leadDays) && Self.leadDays(leadDays) == nil { found.append("The lead time must be a whole number of days, such as 14.") }
         if let capture, captureMediaType == nil {
             found.append("The system does not know the type of \(capture.lastPathComponent). Save the listing as a page (.html, .webarchive), .pdf, .txt or an image, or give the file an extension that says what it is.")
@@ -1866,7 +1926,7 @@ struct OfferDraft: Sendable {
             "supplier": .string(supplier.trimmingCharacters(in: .whitespaces)),
             "url": .string(link ?? url.trimmingCharacters(in: .whitespaces))
         ]
-        if let minor = minorUnits, let code = currencyCode {
+        if let minor = minorUnits, let code = currencyCode, let gstIncluded {
             fields["price"] = .object([
                 "minor_units": .number(Double(minor)), "currency": .string(code),
                 "gst": .string(gstIncluded ? "included" : "excluded")

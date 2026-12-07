@@ -28,10 +28,23 @@ struct HarnessSmokeTest {
                      "An older read finishing last is dropped")
         precondition(!order.isCurrent(newer, workspace: "b"), "A read for another workspace is dropped")
 
+        // A render that failed is not started again by a redraw, only once the log has moved on.
+        var renders = RenderGate()
+        precondition(renders.mayStart("g", seq: 4), "A geometry never tried may start")
+        renders.failed("g", seq: 4)
+        precondition(!renders.mayStart("g", seq: 4) && renders.mayStart("h", seq: 4) && renders.mayStart("g", seq: 5),
+                     "A failed render waits for a change in the log, and only for its own geometry")
+        renders.succeeded("g")
+        precondition(renders.mayStart("g", seq: 4), "A render that worked clears the failure")
+
         try jsonRules()
         try hubCacheRules()
         let gateLine = Data(#"{"seq":1,"kind":{"type":"product","record":{"record":{"gate_event":"passed"}}}}"#.utf8)
         precondition(LedgerEvent(line: gateLine)?.title == "Product: passed", "A gate event reads as a sentence in Activity")
+        let raised = Data(#"{"seq":2,"kind":{"type":"question_raised"}}"#.utf8)
+        precondition(LedgerEvent(line: raised)?.category == .requirements, "A raised question files under Requirements with its answer")
+        precondition(!LedgerEvent.Category.allCases.map(\.rawValue).contains("Shop"),
+                     "The workspace log never holds shop events, so Activity has no Shop series")
         formRules()
         characteristicRules()
         dimensionRules()
@@ -135,11 +148,17 @@ struct HarnessSmokeTest {
         precondition(OfferDraft.minorUnits("0") == nil && OfferDraft.minorUnits("1e3") == nil
                      && OfferDraft.minorUnits("12345678901234567890123") == nil && OfferDraft.minorUnits("1.234") == nil,
                      "A zero, sub-cent or too long price is refused, not wrapped")
+        precondition(Format.wholeCount("10") == 10 && Format.wholeCount("+5") == nil && Format.wholeCount("99999999999") == nil
+                     && Format.wholeCount("1,000") == nil && Format.wholeCount("") == nil && Format.wholeCount("4294967295") == 4_294_967_295
+                     && Format.wholeCount("4294967296") == nil, "A count is digits only and fits the hub's u32")
+        precondition(Format.quoteQuantity(typed: "50", revision: 4) == 50 && Format.quoteQuantity(typed: nil, revision: 4) == 4
+                     && Format.quoteQuantity(typed: "x", revision: 4) == 4 && Format.quoteQuantity(typed: "0", revision: nil) == nil,
+                     "A quantity typed in the Quote step is the one quoted")
         precondition(OfferDraft.leadDays("14") == 14 && OfferDraft.leadDays("14 days") == nil
                      && OfferDraft.leadDays("2 weeks") == nil && OfferDraft.leadDays("4294967296") == nil,
                      "A lead time is a whole number of days the hub can hold")
         var draft = OfferDraft(item: ItemRef(kind: "catalogue", reference: "m5"), supplier: "fastener-co",
-                               url: "HTTPS://example.com", price: "11.50", currency: "nzd ", packSize: "50",
+                               url: "HTTPS://example.com", price: "11.50", currency: "nzd ", gstIncluded: true, packSize: "50",
                                leadDays: "2 weeks", capture: URL(fileURLWithPath: "/tmp/listing.zzqx9"))
         precondition(draft.problems.count == 3 && !draft.isReady, "Link, lead time and a capture with no usable type are refused before sending")
         for (name, type) in [("a.HTML", "text/html"), ("a.jpeg", "image/jpeg"), ("a.pdf", "application/pdf"),
@@ -152,6 +171,12 @@ struct HarnessSmokeTest {
         draft.leadDays = "3"
         draft.capture = URL(fileURLWithPath: "/tmp/listing.HTML")
         precondition(draft.isReady && draft.currencyCode == "NZD", "A valid draft is ready, with the currency trimmed")
+        draft.gstIncluded = nil
+        precondition(!draft.isReady && draft.problems.contains { $0.contains("includes GST") } && draft.spec["price"] == nil,
+                     "A price with no GST basis chosen is not recorded, and nothing is assumed")
+        draft.gstIncluded = false
+        precondition(draft.isReady && draft.spec["price"]?["gst"]?.string == "excluded", "Ex GST is sent when chosen")
+        draft.gstIncluded = true
         precondition(draft.spec["url"]?.string == "https://example.com/m5" && draft.spec["lead_time_days"]?.int == 3
                      && draft.spec["price"]?["minor_units"]?.int == 1150 && draft.spec["price"]?["currency"]?.string == "NZD",
                      "The offer file holds what was typed, checked")
@@ -180,6 +205,18 @@ struct HarnessSmokeTest {
         precondition(gated.heldLevel(of: "r2") == "prototype" && gated.heldLevel(of: "r1") == "pilot"
                      && gated.heldLevel(of: "r3") == nil, "The highest level a revision holds is read from the state")
         precondition(gated.product("p").map(gated.changeNeedsReason) == true, "A new revision after a held level needs a reason")
+        let settled = ProductsModel(json: .object([
+            "sourcing": .object(["offers": .object([
+                "o1": .object(["approved_by": .string("ann")]), "o2": .object(["approved_by": .null, "rejected": .null]),
+                "o3": .object(["rejected": .object(["reason": .string("no")])])])]),
+            "verification": .object([
+                "requirements": .object(["q1": .object(["confirmed": .object([:])]), "q2": .object(["confirmed": .null])]),
+                "assumptions": .object(["a1": .object(["answer": .object([:])]), "a2": .object(["answer": .null])])])
+        ]))
+        precondition(settled.isSettled("o1") && settled.isSettled("o3") && !settled.isSettled("o2")
+                     && settled.isSettled("q1") && !settled.isSettled("q2")
+                     && settled.isSettled("a1") && !settled.isSettled("a2"),
+                     "An offer approved or rejected, a requirement confirmed and an assumption answered are done in the state")
     }
 
     /// A hub length: a value and its unit.
@@ -301,6 +338,11 @@ struct HarnessSmokeTest {
                      && shown(-0.007, -0.02).statement == "Diameter 20 mm  −0.007 / −0.02 mm"
                      && shown(0.03, 0.008).statement == "Diameter 20 mm  +0.03 / +0.008 mm",
                      "A deviation is printed with its own sign: \(shown(-0.007, -0.02).statement)")
+        let mixed = RequirementRecord(id: "m", json: .object(["content": .object([
+            "part": .string("p"), "requirement": .object(["kind": .string("dimension"), "measure": .string("diameter"),
+                "nominal": length(20, "mm"), "upper": length(0.021, "mm"), "lower": length(-0.0005, "in")])])]))
+        precondition(mixed.statement == "Diameter 20 mm  +0.021 mm / −0.0005 in",
+                     "A lower deviation in another unit keeps its unit in the statement: \(mixed.statement)")
         func tolerance(_ upper: Double, _ lower: Double) -> String {
             let record = shown(upper, lower)
             guard let stated = Tolerance(record.detail["upper"]).flatMap({ up in
@@ -312,9 +354,18 @@ struct HarnessSmokeTest {
         precondition(tolerance(-0.007, -0.02) == "−0.007 / −0.02 mm" && tolerance(0.021, 0) == "+0.021 / −0 mm"
                      && tolerance(0.03, 0.008) == "+0.03 / +0.008 mm" && !tolerance(-0.007, -0.02).contains("+-"),
                      "The Inspect table prints the same signs: \(tolerance(-0.007, -0.02))")
-        let plus = DimensionDraft(nominal: "20", upper: "0.021", lower: "+0.008", unit: "mm")
-        precondition(plus.arguments == nil && plus.problems.contains { $0.contains("sent as typed") && $0.contains("-0.008") },
-                     "An explicit + on the lower deviation is refused with how to write it: \(plus.problems)")
+        // An explicit "+" on the lower deviation is recorded above the nominal; bare digits stay below it.
+        let plus = DimensionDraft(nominal: "20", upper: "+0.035", lower: "+0.022", unit: "mm")
+        precondition(plus.arguments.map { [$0.upper, $0.lower] } == ["0.035 mm", "0.022 mm"] && plus.problems.isEmpty
+                     && plus.preview == "RECORDS 20 mm  +0.035 mm  +0.022 mm (above the nominal)",
+                     "A + on the lower deviation is sent positive and the preview says so: \(String(describing: plus.arguments)) \(plus.preview)")
+        let bare = DimensionDraft(nominal: "20", upper: "0.021", lower: "0.008", unit: "mm")
+        precondition(bare.arguments?.lower == "-0.008 mm" && bare.preview == "RECORDS 20 mm  +0.021 mm  −0.008 mm",
+                     "Bare digits on the lower deviation stay negative: \(bare.preview)")
+        precondition(DimensionDraft(nominal: "20", upper: "0.021", lower: "+", unit: "mm").arguments == nil
+                     && DimensionDraft(nominal: "20", upper: "0.021", lower: "+x", unit: "mm").arguments == nil
+                     && DimensionDraft(nominal: "20", upper: "0.021", lower: "+0", unit: "mm").arguments?.lower == "0 mm",
+                     "A lone + is not a number, and +0 is zero")
         let prefilled = DimensionDraft(unit: "in").prefill(mm: 20)
         precondition(DimensionDraft(nominal: prefilled, unit: "in").arguments != nil && Double(prefilled) == 20 / 25.4,
                      "A prefilled size is in the chosen unit and can be sent as it is: \(prefilled)")
@@ -345,6 +396,13 @@ struct HarnessSmokeTest {
                                  "e3": record("dfm.check", true, [])]),
             "evidence_order": .array([.string("e1"), .string("e2"), .string("e3")])
         ]))
+        let twoRevisions = WorkspaceState(json: .object([
+            "parts": .object(["p": .object(["name": .string("P"), "revisions": .array([.string("r1"), .string("r2")])])]),
+            "revisions": .object(["r1": .object(["part": .string("p")]), "r2": .object(["part": .string("p")])])
+        ]))
+        precondition(twoRevisions.revisions["r1"].map(twoRevisions.isLatest) == false
+                     && twoRevisions.revisions["r2"].map(twoRevisions.isLatest) == true,
+                     "Only a part's newest revision is the latest")
         precondition(superseded.latestEvidence(for: "r").map(\.id) == ["e3", "e2"]
                      && superseded.latestEvidence(for: "r").allSatisfy(\.passed),
                      "Alerts come from the latest run of each check, not from superseded ones")
@@ -452,7 +510,7 @@ struct HarnessSmokeTest {
                 let ratio = ColorMath.contrast(fore, back)
                 precondition(ratio >= 4.5, "\(name): \(label) is \(ratio), below 4.5")
             }
-            precondition(ink.series.count == 6, "\(name): one series colour per Activity category")
+            precondition(ink.series.count == LedgerEvent.Category.allCases.count, "\(name): one series colour per Activity category")
             for (index, color) in ink.series.enumerated() {
                 precondition(ColorMath.contrast(color, ink.shownCard) >= 3, "\(name): series \(index) is too faint on the card")
                 for other in ink.series[(index + 1)...] {
@@ -617,8 +675,14 @@ struct HarnessSmokeTest {
               let total = price.total else {
             preconditionFailure("A quote should carry its price breakdown")
         }
-        precondition(total.exGST + total.gst == total.inclGST && price.quantity == 4,
+        precondition(total.exGST + total.gst == total.inclGST && price.quantity == 4 && total.gst > 0,
                      "Totals show ex GST, GST and incl GST")
+        let cents = { (fields: [String: JSON]) in Amount(.object(fields)) }
+        precondition(cents(["ex_gst_cents": .number(1000), "gst_cents": .number(150), "incl_gst_cents": .number(1150)])?.gst == 150
+                     && cents(["ex_gst_cents": .number(1000), "incl_gst_cents": .number(1150)]) == nil
+                     && cents(["ex_gst_cents": .number(1000), "gst_cents": .number(150)]) == nil
+                     && cents(["ex_gst_cents": .number(1000), "gst_cents": .number(150), "incl_gst_cents": .string("x")]) == nil,
+                     "An amount missing a figure is not shown as one with GST of zero")
         let fetched = try workspace.getQuote(id)
         precondition(fetched.metadata["status"]?.string == "valid",
                      "A fresh quote should be valid")
@@ -709,15 +773,15 @@ struct HarnessSmokeTest {
         }
         let screw = ItemRef(kind: "catalogue", reference: "m5-screw")
         let first = try record(OfferDraft(item: screw, supplier: "fastener-co", url: "https://example.com/m5", price: "11.50",
-                                          packSize: "50", leadDays: "3", capture: capture), as: workspace)
+                                          gstIncluded: true, packSize: "50", leadDays: "3", capture: capture), as: workspace)
         // A Safari page save is recorded under the system's type for it, which the CLI cannot tell from the name.
         let archive = root.appendingPathComponent("listing.webarchive")
         try Data("<html>M5 screw, pack of 50, $11.50</html>".utf8).write(to: archive)
-        _ = try record(OfferDraft(item: screw, supplier: "page-co", url: "https://example.com/p", price: "12.00",
+        _ = try record(OfferDraft(item: screw, supplier: "page-co", url: "https://example.com/p", price: "12.00", gstIncluded: true,
                                   packSize: "50", capture: archive), as: workspace)
         _ = try workspace.rejectOffer(first, reason: "- wrong pitch")
         let agent = workspace.with(tenant: workspace.tenant, actor: "agent-1")
-        let second = try record(OfferDraft(item: screw, supplier: "bolt-co", url: "https://example.com/b", price: "0.40",
+        let second = try record(OfferDraft(item: screw, supplier: "bolt-co", url: "https://example.com/b", price: "0.40", gstIncluded: true,
                                            packSize: "1", capture: capture), as: agent)
         _ = try workspace.approveOffer(second)
         let offers = try workspace.offers(for: screw).metadata["offers"]?.array ?? []
@@ -764,10 +828,11 @@ struct HarnessSmokeTest {
             preconditionFailure("The second build should hold its frozen lines")
         }
         // The hub read --run= and refused the run, rather than the call being malformed.
-        _ = try refusal("A run the hub does not hold is not a source") {
+        let runRefusal = try refusal("A run the hub does not hold is not a source") {
             try workspace.setBuildStatus("stand-b2", item: other.item, unit: other.unit, route: other.route,
                                          status: "received", source: .run("no-such-run"))
         }
+        precondition(runRefusal.contains("no-such-run"), "The refusal names the run it could not find: \(runRefusal)")
         _ = try workspace.setBuildStatus("stand-b2", item: other.item, unit: other.unit, route: other.route,
                                          status: "received", source: .stock("-from the shelf"))
         let fromStock = WorkspaceState(json: try workspace.state()).products.builds.first(where: { $0.id == "stand-b2" })?.lines.first

@@ -133,6 +133,10 @@ final class WorkspaceStore: ObservableObject {
     private var rendering: Set<String> = []
     /// A render finished since the state was last read; the read waits until the batch of renders ends.
     private var renderFinished = false
+    /// The refusal of the command that returned last, nil when it worked; read by a sheet that stays open.
+    private(set) var commandFailure: Banner?
+    /// Geometries whose render failed, with the log position; a redraw does not start them again.
+    private var renderGate = RenderGate()
     private var declarations = Declarations()
 
     init() {
@@ -386,7 +390,8 @@ final class WorkspaceStore: ObservableObject {
             drawingCache[geometry] = drawing
             return drawing
         }
-        if !rendering.contains(geometry), state.latestEvidence("geometry.inspect", for: revision.id)?.passed == true {
+        if !rendering.contains(geometry), renderGate.mayStart(geometry, seq: state.seq),
+           state.latestEvidence("geometry.inspect", for: revision.id)?.passed == true {
             rendering.insert(geometry)
             Task { await self.render(revision, geometry: geometry) }
         }
@@ -398,10 +403,18 @@ final class WorkspaceStore: ObservableObject {
     }
 
     private func render(_ revision: RevisionRecord, geometry: String) async {
-        guard let client else { return }
+        guard let client else {
+            rendering.remove(geometry)
+            renderGate.failed(geometry, seq: state.seq)
+            return
+        }
         let id = revision.id
+        let seq = state.seq
         let result = await Task.detached { try? client.render(id) }.value
         rendering.remove(geometry)
+        if result == nil { renderGate.failed(geometry, seq: seq) } else { renderGate.succeeded(geometry) }
+        // `rendering` is not published: tell the views that the spinner has stopped.
+        objectWillChange.send()
         if let result {
             renderIndex[geometry] = result
             defaults.set(renderIndex, forKey: renderIndexKey)
@@ -425,12 +438,14 @@ final class WorkspaceStore: ObservableObject {
     ) async -> T? {
         guard let runner = identity ?? client else {
             banner = Banner(kind: .failure, title: "This copy of the app is missing its bundled harness.")
+            commandFailure = banner
             return nil
         }
         // A second click while the first is still running does nothing.
         if let running = busy[key] {
             banner = Banner(kind: .info, title: "Another command is still running",
                             detail: "\(running) Try again when it has finished.", isBusyNotice: true)
+            commandFailure = banner
             return nil
         }
         busy[key] = message
@@ -440,20 +455,27 @@ final class WorkspaceStore: ObservableObject {
         let outcome = await Task.detached { Result { try work(runner) } }.value
         // The banner is set before the state is read again, whether the command worked or not.
         let value: T?
+        let failure: Banner?
         switch outcome {
         case .success(let result):
             if let success { banner = Banner(kind: .success, title: success) }
             value = result
+            failure = nil
         case .failure(let error):
             let hint = (error as? HarnessError)?.recoveryHint
-            banner = Banner(kind: .failure, title: error.localizedDescription, detail: hint)
+            let shown = Banner(kind: .failure, title: error.localizedDescription, detail: hint)
+            banner = shown
             value = nil
+            failure = shown
         }
         await refresh()
         // Any change can void or replace a quote: the hub is asked again, after the command returns, so
         // the command's own wait does not include one status read per quote. A command can also fail after
         // part of it was recorded, such as an import whose inspection failed.
         if changesState, (state.seq, shopState.seq) != seen { Task { await self.refreshQuoteStatuses() } }
+        // Set in the step that returns, so a sheet reads this command's own refusal: the shared banner may
+        // meanwhile have been replaced by another command or cleared by its timer.
+        commandFailure = failure
         return value
     }
 
@@ -468,7 +490,9 @@ final class WorkspaceStore: ObservableObject {
         importRequest = ImportRequest(file: sample)
     }
 
-    func importPart(_ request: ImportDraft) async {
+    /// True once the part is imported and inspected.
+    @discardableResult
+    func importPart(_ request: ImportDraft) async -> Bool {
         let file = request.file
         let existing = request.existingPart.flatMap { state.part($0) }
         let parent = existing.flatMap { state.latestRevision(of: $0) }
@@ -489,7 +513,7 @@ final class WorkspaceStore: ObservableObject {
             _ = try client.inspect(revision)
             return revision
         }
-        guard let revision else { return }
+        guard let revision else { return false }
         selectedRevision[partID] = revision
         route = .part(partID)
         let passed = state.latestEvidence("geometry.inspect", for: revision)?.passed ?? false
@@ -498,6 +522,7 @@ final class WorkspaceStore: ObservableObject {
             title: passed ? "Imported and inspected \(name)" : "Imported \(name); the inspection did not pass",
             detail: passed ? nil : "Open the Inspect step to see why."
         )
+        return true
     }
 
     func inspect(_ revision: String) async {
@@ -507,7 +532,9 @@ final class WorkspaceStore: ObservableObject {
     }
 
     /// Adds a mesh export to a new revision and measures the part by both methods.
-    func crossCheck(_ revision: RevisionRecord, mesh: URL, unit: STLUnit) async {
+    /// True once the revision is made and measured.
+    @discardableResult
+    func crossCheck(_ revision: RevisionRecord, mesh: URL, unit: STLUnit) async -> Bool {
         let existing = revision.artifacts
         var meshUnits = revision.units
         meshUnits["mesh"] = unit.rawValue
@@ -525,10 +552,10 @@ final class WorkspaceStore: ObservableObject {
             _ = try client.inspect(next, crossCheck: "mesh")
             return next
         }
-        if let created {
-            selectedRevision[part] = created
-            banner = Banner(kind: .success, title: "Created a revision with the mesh and cross-checked it")
-        }
+        guard let created else { return false }
+        selectedRevision[part] = created
+        banner = Banner(kind: .success, title: "Created a revision with the mesh and cross-checked it")
+        return true
     }
 
     /// Records a new revision with a different material, quantity or both, keeping the same files.
@@ -616,34 +643,39 @@ final class WorkspaceStore: ObservableObject {
         }
     }
 
-    func requestQuote(_ revision: String, quantity: Int?) async {
+    /// True once the hub has recorded the quote.
+    @discardableResult
+    func requestQuote(_ revision: String, quantity: Int?) async -> Bool {
         let reply: Reply? = await perform("quote:\(revision)", "Pricing the job…") { client in
             try client.requestQuote(revision, quantity: quantity)
         }
-        if let reply, let id = reply.metadata["quote"]?.string {
-            quoteStatus[id] = reply.metadata["status"]?.string
-            banner = Banner(kind: .success, title: "Quote recorded", detail: reply.summary)
-        }
+        guard let reply, let id = reply.metadata["quote"]?.string else { return false }
+        quoteStatus[id] = reply.metadata["status"]?.string
+        banner = Banner(kind: .success, title: "Quote recorded", detail: reply.summary)
+        return true
     }
 
     /// Asks the hub whether each quote is valid, expired or void. A quote it could not
     /// be asked about is "unknown", never left showing an older answer.
     func refreshQuoteStatuses() async {
-        guard let client, statusFlight.request() else { return }
+        guard statusFlight.request() else { return }
         repeat {
+            // The client is read with the workspace each time round: a rerun for a new workspace must not ask the old one.
             let workspace = workspaceKey
             let ids = state.quotes.map(\.id)
-            let statuses = await Task.detached { () -> [String: String] in
-                var result: [String: String] = [:]
-                for id in ids {
-                    result[id] = (try? client.getQuote(id).metadata["status"]?.string) ?? QuoteRecord.unknownStatus
+            if let client {
+                let statuses = await Task.detached { () -> [String: String] in
+                    var result: [String: String] = [:]
+                    for id in ids {
+                        result[id] = (try? client.getQuote(id).metadata["status"]?.string) ?? QuoteRecord.unknownStatus
+                    }
+                    return result
+                }.value
+                // A read asked for meanwhile runs next and lands instead.
+                if workspace == workspaceKey, !statusFlight.dirty {
+                    quoteStatus = statuses
+                    scheduleExpiryCheck()
                 }
-                return result
-            }.value
-            // A read asked for meanwhile runs next and lands instead.
-            if workspace == workspaceKey, !statusFlight.dirty {
-                quoteStatus = statuses
-                scheduleExpiryCheck()
             }
         } while statusFlight.finish()
     }
@@ -700,10 +732,11 @@ final class WorkspaceStore: ObservableObject {
 
     // MARK: Research and ledger
 
-    func openExperiment(id: String, spec: URL) async {
+    /// True once the experiment is open.
+    func openExperiment(id: String, spec: URL) async -> Bool {
         await perform("research", "Opening experiment \(id)…", success: "Opened experiment \(id)") { client in
             try client.openExperiment(id, spec: spec)
-        }
+        } != nil
     }
 
     func verify() async {

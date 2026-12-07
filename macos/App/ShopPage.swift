@@ -86,7 +86,7 @@ private struct MachineCard: View {
             }
             VStack(alignment: .leading, spacing: 8) {
                 MonoLabel("Tools")
-                FlowChips(items: profile.tools.map { "⌀\(Format.mm($0.diameter_mm)) × \(Format.mm($0.reach_mm)) reach" })
+                FlowChips(items: profile.tools.map { "⌀\(Format.mm($0.diameter_mm)) × \(Format.mm($0.reach_mm)) reach" }, minimum: 140)
             }
         }
         .card()
@@ -131,17 +131,21 @@ private struct EnvelopeGlyph: View {
 
 struct FlowChips: View {
     let items: [String]
+    /// The narrowest a chip may be; a longer text needs a wider minimum.
+    var minimum: CGFloat = 90
 
     var body: some View {
         if items.isEmpty {
             Text("None").font(Typeface.caption).foregroundStyle(Palette.tertiary)
         } else {
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 90), spacing: 6, alignment: .leading)], alignment: .leading, spacing: 6) {
-                ForEach(items, id: \.self) { item in
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: minimum), spacing: 6, alignment: .leading)], alignment: .leading, spacing: 6) {
+                // By position: the hub keeps tools as a list, so two can read the same.
+                ForEach(Array(items.enumerated()), id: \.offset) { _, item in
                     Text(item)
                         .font(Typeface.mono(10.5))
                         .foregroundStyle(Palette.text)
                         .lineLimit(1)
+                        .help(item)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 3)
                         .background(Capsule().fill(Palette.raised))
@@ -245,6 +249,7 @@ private struct ProfileEditor: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
+            DraftProblem(text: draft.problems.first)
             SheetFailure(banner: failure)
         } footer: {
             if !draft.isRevision {
@@ -252,7 +257,6 @@ private struct ProfileEditor: View {
                     .buttonStyle(GhostButtonStyle())
                     .help("Placeholder numbers to edit. They describe no real machine.")
             }
-            DraftProblem(text: draft.problems.first)
             Spacer()
             Button("Cancel") { dismiss() }.buttonStyle(GhostButtonStyle()).keyboardShortcut(.cancelAction)
             CommandButton("Declare…", systemImage: "checkmark", key: "shop", enabled: draft.profile != nil) { confirming = true }
@@ -342,12 +346,14 @@ private struct PriceBookEditor: View {
                 LabeledField(label: "GST · %") { TextField("15", text: $draft.gstPercent).fieldStyle().font(Typeface.mono(12)) }
                 LabeledField(label: "Valid · days") { TextField("14", text: $draft.validity).fieldStyle().font(Typeface.mono(12)) }
             }
+            DraftProblem(text: draft.problems.first)
             SheetFailure(banner: failure)
         } footer: {
-            Button("Fill example values") { fillExample() }
-                .buttonStyle(GhostButtonStyle())
-                .help("Placeholder numbers to edit. They are not real prices.")
-            DraftProblem(text: draft.problems.first)
+            if !draft.isRevision {
+                Button("Fill example values") { fillExample() }
+                    .buttonStyle(GhostButtonStyle())
+                    .help("Placeholder numbers to edit. They are not real prices.")
+            }
             Spacer()
             Button("Cancel") { dismiss() }.buttonStyle(GhostButtonStyle()).keyboardShortcut(.cancelAction)
             CommandButton("Declare…", systemImage: "checkmark", key: "shop", enabled: draft.book != nil) { confirming = true }
@@ -378,14 +384,16 @@ private struct PriceBookEditor: View {
     }
 }
 
-/// The first thing the hub would refuse in a draft, beside the Declare button.
+/// The first thing the hub would refuse in a draft, on its own row above the buttons so it is not cut.
 private struct DraftProblem: View {
     let text: String?
 
     var body: some View {
         if let text {
-            Image(systemName: "info.circle").font(.system(size: 11)).foregroundStyle(Palette.tertiary)
-            Text(text).font(Typeface.caption).foregroundStyle(Palette.secondary).lineLimit(2)
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Image(systemName: "info.circle").font(.system(size: 11)).foregroundStyle(Palette.tertiary)
+                Text(text).font(Typeface.caption).foregroundStyle(Palette.secondary).fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 }
