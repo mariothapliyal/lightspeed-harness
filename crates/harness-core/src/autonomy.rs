@@ -1496,7 +1496,7 @@ impl ProductState {
                     .collect();
                 if !capped.is_empty() {
                     result.findings.push(format!(
-                        "These classes now count as D1 until the suite is run again with these versions: {}.",
+                        "These classes now count as D1 until a named person names a suite run with these versions with autonomy.set_level: {}.",
                         capped.iter().map(|class| class.as_str()).collect::<Vec<_>>().join(", ")
                     ));
                 }
@@ -1534,13 +1534,22 @@ impl ProductState {
                 product_revision,
                 statement,
             } => {
-                let result = ToolResult::success(format!(
+                let mut result = ToolResult::success(format!(
                     "Recorded a serious finding against class {class} on revision {}.",
                     product_revision.short()
                 ))
                 .meta("class", class.as_str())
-                .meta("product_revision", product_revision.as_str())
-                .next("The class counts as D1 until a suite run recorded after this finding qualifies it again.");
+                .meta("product_revision", product_revision.as_str());
+                // Only a class set above D1 is capped; a later run alone
+                // lifts nothing until a named person names it.
+                if self
+                    .autonomy
+                    .classes
+                    .get(&class)
+                    .is_some_and(|record| record.level > DesignLevel::D1)
+                {
+                    result = result.next("The class is capped at D1 until a named person names a suite run recorded after this finding with autonomy.set_level.");
+                }
                 (
                     event(AutonomyEvent::FindingRecorded {
                         class,

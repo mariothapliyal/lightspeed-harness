@@ -520,7 +520,13 @@ fn a_class_starts_at_d0_or_d1_and_only_a_named_person_declares_assigns_and_finds
         )
     };
     refused(&finding("agent-1"), "not a declared approver");
-    ok(finding("mario"));
+    // The class is set at D1, so the finding caps nothing and says so.
+    let at_d1 = ok(finding("mario"));
+    assert!(
+        !at_d1.next_actions.iter().any(|n| n.contains("D1 until")),
+        "{:?}",
+        at_d1.next_actions
+    );
     // A finding names a revision of a product in that class.
     refused(
         &autonomy(
@@ -851,7 +857,7 @@ fn a_serious_finding_drops_the_effective_level_until_a_later_run() {
     let hub = &w.hub;
     let f = fixture(hub);
     let run = class_at(hub, DesignLevel::D2);
-    ok(autonomy(
+    let recorded = ok(autonomy(
         hub,
         "mario",
         AutonomyCommand::RecordFinding {
@@ -860,6 +866,15 @@ fn a_serious_finding_drops_the_effective_level_until_a_later_run() {
             statement: "The agent's bracket cracked in the first test.".into(),
         },
     ));
+    // A later run alone lifts nothing: a named person must name one.
+    assert!(
+        recorded
+            .next_actions
+            .iter()
+            .any(|n| n.contains("named person") && n.contains("autonomy.set_level")),
+        "{:?}",
+        recorded.next_actions
+    );
     let row = shown(hub, "bolted");
     assert_eq!(row["effective_level"], "D1");
     assert!(row["reason"].as_str().unwrap().contains("serious finding"));
