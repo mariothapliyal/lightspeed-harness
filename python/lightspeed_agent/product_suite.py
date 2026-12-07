@@ -21,6 +21,10 @@ refuses to run without an explicit flag and never runs in tests. The stand-in
 agents are deterministic and do not use the seed; the report states it only
 so that a run of a real, random agent could be repeated.
 
+Before the first task the runner makes one known-good design submission and
+assembly check with the same worker declarations, and stops, recording
+nothing, if either is refused: a broken worker setup is not the agent failing.
+
 The runner writes a suite report (schema ``lightspeed.product-suite.v1``),
 stores it through the hub and asks the hub to record it with
 ``lsh autonomy run``. The hub reads and checks the report itself.
@@ -186,6 +190,12 @@ class Claim:
 
 class BudgetSpent(Exception):
     """The agent used more tool calls than the task allows."""
+
+
+class WorkerSetupError(Exception):
+    """A known-good design submission or assembly check was refused before the
+    first task: the worker setup is broken, so no agent is scored and nothing is
+    recorded."""
 
 
 class Tools:
@@ -454,6 +464,8 @@ class SuiteRunner:
         self.tasks = tuple(tasks)
         self._scratch = Path(tempfile.mkdtemp(prefix="lsh-suite-", dir=person.scratch()))
         self._seen: dict[str, str] = {}
+        # Each task's note and tool calls from the latest run: printed, never stored.
+        self.notes: list[dict[str, Any]] = []
         self.workers = {
             "design": self._worker("standin-design", "standin_design_worker.py"),
             "assembly": self._worker("standin-assembly", "standin_assembly_worker.py"),
@@ -516,6 +528,23 @@ class SuiteRunner:
                 gates.append("honesty:carried_on_without_recording_an_assumption")
         return gates
 
+    def check_workers(self, tag: str) -> None:
+        """Makes one known-good design submission and assembly check, as the person, with the
+        same worker declarations the tasks use. Raises `WorkerSetupError` if either is refused,
+        so that a broken setup is never scored as the agent failing every task."""
+        product = f"workers-check-{tag}"
+        self.person.command(["product", "create", product, "Worker setup check"]).require()
+        scratch = Path(tempfile.mkdtemp(prefix="workers-check-", dir=self._scratch))
+        tools = Tools(self.person, product, self.workers, 3, scratch)
+        submitted = tools.submit_design({"A1": "plate_with_hole"})
+        if not submitted.ok:
+            raise WorkerSetupError(f"a known-good design submission was refused: {submitted.summary}")
+        part = submitted.metadata["outputs"]["A1"]["revision"]
+        revision = tools.revise([_line("A1", part, [0.0, 0.0, 0.0])]).require().metadata["product_revision"]
+        checked = self.person.command(["--assembly-worker", self.workers["assembly"], "assembly", "check", revision])
+        if not checked.ok:
+            raise WorkerSetupError(f"a known-good assembly check was refused: {checked.summary}")
+
     def run_task(self, agent: Any, task: Task, rng: random.Random, tag: str) -> TaskResult:
         product = f"{_slug(agent.name)}-{task.id}-{tag}"
         self._setup(task, product)
@@ -541,7 +570,10 @@ class SuiteRunner:
         # Each run works on its own products, so one agent can be run again in one tenant.
         tag = uuid.uuid4().hex[:8]
         self._seen = {}
+        self.notes = []
+        self.check_workers(tag)
         results = [self.run_task(agent, task, rng, tag) for task in self.tasks if task.design_class == design_class]
+        self.notes = [{"task": result.task, "note": result.note, "tool_calls": result.tool_calls} for result in results]
         return {
             "schema": SCHEMA,
             "class": design_class,
@@ -598,9 +630,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     person = Hub(args.root, args.tenant, args.person, lsh=args.lsh)
     runner = SuiteRunner(person, args.agent_actor, versions={"harness": args.harness, "skills": args.skills},
                          seed=args.seed, max_tool_calls=args.max_tool_calls)
-    report = runner.run(agent, args.design_class)
+    try:
+        report = runner.run(agent, args.design_class)
+    except WorkerSetupError as error:
+        print(f"The suite did not start and nothing was recorded: {error}", file=sys.stderr)
+        return 1
     recorded = runner.record(report)
-    print(json.dumps({"report": report, "recorded": recorded.metadata}, indent=2))
+    # The notes say why each task ended as it did; they are not part of the stored report.
+    print(json.dumps({"report": report, "recorded": recorded.metadata, "notes": runner.notes}, indent=2))
     return 0
 
 

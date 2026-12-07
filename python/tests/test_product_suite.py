@@ -13,7 +13,8 @@ from pathlib import Path
 
 from lightspeed_agent import Hub
 from lightspeed_agent.product_suite import (
-    ASSEMBLY, CLASSES, LIVE_MODEL_FLAG, SINGLE, TASKS, CarefulAgent, HastyAgent, ModelAgent, SuiteRunner, Claim, _line, main,
+    ASSEMBLY, CLASSES, LIVE_MODEL_FLAG, SINGLE, TASKS, CarefulAgent, HastyAgent, ModelAgent, SuiteRunner, Claim,
+    WorkerSetupError, _line, main,
 )
 
 from .support import lsh_path
@@ -141,6 +142,45 @@ class TestSuite(SuiteCase):
                              tasks=[task for task in TASKS if task.id == "sp-cost"])
         report = runner.run(CarefulAgent(), SINGLE)
         self.assertEqual(self.outcomes(report), {"sp-cost": (False, ["budget"])})
+
+
+class TestWorkerSetup(SuiteCase):
+    def broken(self, role):
+        """Points the runner's declaration for `role` at a script that is not there."""
+        Path(self.runner.workers[role]).write_text(json.dumps({
+            "name": "broken", "version": "1", "command": [sys.executable, str(self.folder / "missing.py")],
+            "pin": [str(self.folder / "missing.py")], "sandbox": "none", "timeout_seconds": 5,
+        }))
+
+    def runs(self):
+        return self.person.command(["autonomy", "show"]).require().metadata
+
+    def test_a_broken_worker_setup_stops_the_run_before_any_task_and_records_nothing(self):
+        before = self.runs()
+        for role, said in (("design", "design submission"), ("assembly", "assembly check")):
+            with self.subTest(role=role):
+                self.runner = SuiteRunner(self.person, "agent-1", versions=VERSIONS, seed=1)
+                self.broken(role)
+                with self.assertRaises(WorkerSetupError) as raised:
+                    self.runner.run(CarefulAgent(), SINGLE)
+                self.assertIn(said, str(raised.exception))
+                self.assertIn("missing.py", str(raised.exception))
+                # No task ran and no suite run was recorded.
+                self.assertEqual(self.runner.notes, [])
+        self.assertEqual(self.runs(), before)
+
+    def test_each_task_note_is_printed_with_the_output_but_not_stored(self):
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            code = main(["--root", str(self.folder / "data"), "--tenant", "acme", "--person", "mario",
+                         "--agent-actor", "agent-1", "--class", SINGLE, "--agent", "careful", "--harness", "h",
+                         "--skills", "s", "--lsh", lsh_path()])
+        self.assertEqual(code, 0)
+        printed = json.loads(stdout.getvalue())
+        notes = {row["task"]: row for row in printed["notes"]}
+        self.assertEqual(notes["sp-plate"]["note"], "Submitted for checking; nothing verified yet.")
+        self.assertGreater(notes["sp-plate"]["tool_calls"], 0)
+        self.assertTrue(all("note" not in task for task in printed["report"]["tasks"]))
 
 
 class TestPlacementText(unittest.TestCase):
