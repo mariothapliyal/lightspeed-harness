@@ -816,10 +816,11 @@ struct HarnessSmokeTest {
             preconditionFailure("The second build should hold its frozen lines")
         }
         // The hub read --run= and refused the run, rather than the call being malformed.
-        _ = try refusal("A run the hub does not hold is not a source") {
+        let runRefusal = try refusal("A run the hub does not hold is not a source") {
             try workspace.setBuildStatus("stand-b2", item: other.item, unit: other.unit, route: other.route,
                                          status: "received", source: .run("no-such-run"))
         }
+        precondition(runRefusal.contains("no-such-run"), "The refusal names the run it could not find: \(runRefusal)")
         _ = try workspace.setBuildStatus("stand-b2", item: other.item, unit: other.unit, route: other.route,
                                          status: "received", source: .stock("-from the shelf"))
         let fromStock = WorkspaceState(json: try workspace.state()).products.builds.first(where: { $0.id == "stand-b2" })?.lines.first
