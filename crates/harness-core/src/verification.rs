@@ -538,6 +538,63 @@ const MAX_FINDING_LEN: usize = MAX_STATEMENT_LEN;
 
 /// Cuts a finding the hub wrote to at most `max` bytes, on a character
 /// boundary, ending with how many bytes were left out.
+/// `interfaces_match` from an assembly check's results: failed when any joint
+/// failed, uncertain when none failed and any is uncertain, naming every
+/// joint that did not pass, the failed ones first.
+fn decide_joints(checks: &[crate::assembly::CheckResult]) -> (Outcome, String) {
+    let joints: Vec<_> = checks
+        .iter()
+        .filter(|result| {
+            result.check.starts_with("interface:") || result.check.starts_with("fastener:")
+        })
+        .collect();
+    if joints.is_empty() {
+        return (
+            Outcome::Uncertain,
+            "The product has no interface that names lines of this revision.".to_owned(),
+        );
+    }
+    let mut not_passed: Vec<_> = joints
+        .iter()
+        .filter(|result| result.outcome != Outcome::Passed)
+        .collect();
+    if not_passed.is_empty() {
+        return (
+            Outcome::Passed,
+            format!("All {} interface and joint check(s) passed.", joints.len()),
+        );
+    }
+    not_passed.sort_by_key(|result| result.outcome != Outcome::Failed);
+    let outcome = if not_passed
+        .iter()
+        .any(|result| result.outcome == Outcome::Failed)
+    {
+        Outcome::Failed
+    } else {
+        Outcome::Uncertain
+    };
+    let named: Vec<String> = not_passed
+        .iter()
+        .map(|result| {
+            format!(
+                "{} {}: {}",
+                result.check,
+                outcome_word(result.outcome),
+                result.finding
+            )
+        })
+        .collect();
+    (outcome, named.join("; "))
+}
+
+fn outcome_word(outcome: Outcome) -> &'static str {
+    match outcome {
+        Outcome::Passed => "passed",
+        Outcome::Failed => "failed",
+        Outcome::Uncertain => "uncertain",
+    }
+}
+
 fn cut_finding(text: String, max: usize) -> String {
     if text.len() <= max {
         return text;
@@ -1147,22 +1204,9 @@ impl ProductState {
                         (result.outcome, result.finding.clone())
                     })
             })?,
-            Check::InterfacesMatch => self.decide_from_assembly(revision, |record| {
-                let joints: Vec<_> = record
-                    .content
-                    .checks
-                    .iter()
-                    .filter(|result| result.check.starts_with("interface:") || result.check.starts_with("fastener:"))
-                    .collect();
-                match joints.iter().find(|result| result.outcome != Outcome::Passed) {
-                    Some(result) => (result.outcome, format!("{}: {}", result.check, result.finding)),
-                    None if joints.is_empty() => (
-                        Outcome::Uncertain,
-                        "The product has no interface that names lines of this revision.".to_owned(),
-                    ),
-                    None => (Outcome::Passed, format!("All {} interface and joint check(s) passed.", joints.len())),
-                }
-            })?,
+            Check::InterfacesMatch => {
+                self.decide_from_assembly(revision, |record| decide_joints(&record.content.checks))?
+            }
             Check::MassAtMost { grams } => self.decide_from_assembly(revision, |record| match record.content.mass_mg {
                 Some(mg) => (
                     Outcome::of(u128::from(mg) * 1000 <= u128::from(grams.micro())),
@@ -1868,20 +1912,25 @@ impl ProductState {
                 )
             } else if let Some(result) = latest {
                 let result = &result.content;
-                match self.result_stale(record.content.check.as_ref(), revision, result, Some(env))? {
+                match self.result_stale(
+                    record.content.check.as_ref(),
+                    revision,
+                    result,
+                    Some(env),
+                )? {
                     Some(stale) => ("stale", stale.reason(result)),
                     None => {
-                    let status = match (result.outcome, result.truth) {
-                        (Outcome::Failed, _) => "failed",
-                        (Outcome::Uncertain, _) => "uncertain",
-                        (Outcome::Passed, Truth::Measured) => "verified_by_measurement",
-                        (Outcome::Passed, Truth::Reported) => "verified_by_demonstration",
-                        (Outcome::Passed, Truth::Inferred | Truth::Simulated) => {
-                            "verified_by_analysis"
-                        }
-                    };
-                    (status, result.finding.clone())
-                }
+                        let status = match (result.outcome, result.truth) {
+                            (Outcome::Failed, _) => "failed",
+                            (Outcome::Uncertain, _) => "uncertain",
+                            (Outcome::Passed, Truth::Measured) => "verified_by_measurement",
+                            (Outcome::Passed, Truth::Reported) => "verified_by_demonstration",
+                            (Outcome::Passed, Truth::Inferred | Truth::Simulated) => {
+                                "verified_by_analysis"
+                            }
+                        };
+                        (status, result.finding.clone())
+                    }
                 }
             } else if let Some(other) = last.get(requirement) {
                 (
@@ -2019,5 +2068,34 @@ impl Matrix<'_> {
             ));
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{decide_joints, Outcome};
+    use crate::assembly::CheckResult;
+
+    fn joint(check: &str, outcome: Outcome, finding: &str) -> CheckResult {
+        CheckResult {
+            check: check.to_owned(),
+            outcome,
+            finding: finding.to_owned(),
+            because: None,
+        }
+    }
+
+    #[test]
+    fn interfaces_match_fails_on_a_failed_joint_listed_after_an_uncertain_one() {
+        let (outcome, finding) = decide_joints(&[
+            joint("interface:a", Outcome::Uncertain, "no hole size is listed"),
+            joint("fastener:b", Outcome::Failed, "the screw is too short"),
+            joint("interface:c", Outcome::Passed, "holes line up"),
+        ]);
+        assert_eq!(outcome, Outcome::Failed);
+        assert_eq!(
+            finding,
+            "fastener:b failed: the screw is too short; interface:a uncertain: no hole size is listed"
+        );
     }
 }
