@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::assembly::CheckResult;
+use crate::build::BuildRecord;
 use crate::canonical;
 use crate::design::{SourceKind, SubmissionRecord};
 use crate::error::{Error, Result};
@@ -816,15 +817,15 @@ impl ProductState {
         env: &Env<'_>,
         out: &mut Collect,
     ) -> Result<()> {
-        match self.builds.builds.iter().find(|(_, build)| {
-            &build.product_revision == revision && build.finished.is_some()
-        }) {
-            Some((id, _)) => {
+        match self.pilot_build(revision) {
+            Some((id, build)) => {
                 out.build = Some(id.clone());
                 out.met(
                     "build:finished",
                     format!("Build {id} of this exact revision is finished."),
                 );
+                out.missing
+                    .extend(self.substitutions_at_pilot(id, build, tenant));
             }
             None => out.missing(
                 "build:none_finished",
@@ -851,6 +852,43 @@ impl ProductState {
         }
         self.gate_cost(revision, false, tenant, env, out);
         Ok(())
+    }
+
+    /// The finished build of `revision` that `pilot` names.
+    fn pilot_build(&self, revision: &Digest) -> Option<(&BuildId, &BuildRecord)> {
+        self.builds
+            .builds
+            .iter()
+            .find(|(_, build)| &build.product_revision == revision && build.finished.is_some())
+    }
+
+    /// Each substituted line of the build `pilot` names: what was built is
+    /// not the revision as designed, which a named person may accept.
+    fn substitutions_at_pilot(
+        &self,
+        id: &BuildId,
+        build: &BuildRecord,
+        tenant: &TenantState,
+    ) -> Vec<Condition> {
+        build
+            .lines
+            .iter()
+            .enumerate()
+            .filter_map(|(index, line)| {
+                let substitution = line.substitution.as_ref()?;
+                let name = |item: &Item| Self::label(&self.describe(item, tenant), item);
+                Some(Condition {
+                    key: format!("build:{id}:substituted:{index}"),
+                    text: format!(
+                        "Build {id} line {index} used {} in place of the designed {} ({}), so the build is not this revision as designed. A named person may accept it with gate.accept.",
+                        name(&substitution.item),
+                        name(&line.planned.item),
+                        substitution.reason
+                    ),
+                    acceptable: true,
+                })
+            })
+            .collect()
     }
 
     fn gate_production(
@@ -1318,7 +1356,7 @@ impl ProductState {
                 let refuse = || {
                     Error::invalid(
                         "acceptance",
-                        format!("{} is not a finding a person may accept: only a requirement not verified by measurement at pilot, an assembly check at prototype that is uncertain because the hub cannot check a line or knows no mass for it, or a made part's requirements the hub cannot check at production, can be accepted, and only while the hub reports it", content.key),
+                        format!("{} is not a finding a person may accept: only a requirement not verified by measurement or a substituted build line at pilot, an assembly check at prototype that is uncertain because the hub cannot check a line or knows no mass for it, or a made part's requirements the hub cannot check at production, can be accepted, and only while the hub reports it", content.key),
                     )
                 };
                 if content.level == Level::Prototype {
@@ -1362,6 +1400,17 @@ impl ProductState {
                 }
                 if content.level != Level::Pilot {
                     return Err(refuse());
+                }
+                if content.key.starts_with("build:") {
+                    // Only a substitution in the build the pilot gate names.
+                    let reported =
+                        self.pilot_build(&content.product_revision)
+                            .is_some_and(|(id, build)| {
+                                self.substitutions_at_pilot(id, build, tenant)
+                                    .iter()
+                                    .any(|condition| condition.key == content.key)
+                            });
+                    return if reported { Ok(()) } else { Err(refuse()) };
                 }
                 let requirement = content
                     .key

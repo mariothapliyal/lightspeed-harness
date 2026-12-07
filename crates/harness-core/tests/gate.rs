@@ -2173,3 +2173,77 @@ fn the_packet_says_when_a_finalist_rests_on_an_assumption_since_answered_differe
         "{packet}"
     );
 }
+
+#[test]
+fn pilot_reports_a_substituted_line_of_its_build_as_a_finding_a_person_may_accept() {
+    let w = world();
+    let hub = &w.hub;
+    let f = box_fixture(hub);
+    let first = digest(
+        &ok(revise(hub, None, lines(&f.plate, 4), None)),
+        "product_revision",
+    );
+    catalogue(
+        hub,
+        "bolt",
+        json!({ "name": "M5 bolt", "class": "bolt", "attributes": {} }),
+    );
+    let plate = Item::PartRevision(f.plate.clone());
+    let screw = Item::Catalogue(CatalogueId::parse("screw").unwrap());
+    let build = BuildId::parse("unit-1").unwrap();
+    let run = |command| ok(product(hub, "mario", ProductCommand::Build(command)));
+    run(BuildCommand::Start {
+        build: build.clone(),
+        revision: first.clone(),
+        quantity: 1,
+    });
+    run(BuildCommand::Substitute {
+        build: build.clone(),
+        line: line(screw.clone()),
+        with: Item::Catalogue(CatalogueId::parse("bolt").unwrap()),
+        reason: "Out of screws.".into(),
+    });
+    run(BuildCommand::SetStatus {
+        build: build.clone(),
+        line: line(plate),
+        status: Status::Received,
+        source: Some(Source::Offer {
+            offer: f.plate_offer.clone(),
+            order_reference: None,
+        }),
+    });
+    run(BuildCommand::SetStatus {
+        build: build.clone(),
+        line: line(screw),
+        status: Status::Received,
+        source: Some(Source::Stock {
+            note: "Bolts from the shelf.".into(),
+        }),
+    });
+    run(BuildCommand::Finish {
+        build: build.clone(),
+    });
+    let pilot = check(hub, &first, Level::Pilot);
+    let found = pilot.metadata["missing"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|condition| {
+            condition["key"]
+                .as_str()
+                .unwrap()
+                .starts_with("build:unit-1:substituted:")
+        })
+        .unwrap_or_else(|| panic!("no substitution finding in {pilot:#?}"))
+        .clone();
+    assert_eq!(found["acceptable"], true);
+    let text = found["text"].as_str().unwrap();
+    assert!(
+        text.contains("M5 x 16 screw") && text.contains("M5 bolt"),
+        "{text}"
+    );
+    let key = found["key"].as_str().unwrap().to_owned();
+    ok(accept(hub, "mario", &first, Level::Pilot, &key));
+    assert!(keys(&check(hub, &first, Level::Pilot), "met").contains(&key));
+    hub.verify(&actor("mario").tenant).unwrap();
+}
