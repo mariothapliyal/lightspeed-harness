@@ -616,13 +616,15 @@ struct QuoteStep: View {
     let go: (PartStep) -> Void
     @EnvironmentObject private var store: WorkspaceStore
     @State private var quantity = ""
+    /// The refusal of the last "Price this job" on this revision, shown beside the button.
+    @State private var refusal: Banner?
 
     private var checklist: [(String, Bool, PartStep?)] {
         let state = store.state
         return [
             ("Latest revision of the part", part.revisions.last == revision.id, nil),
-            ("Requirements met", state.latestEvidence("requirements.check", for: revision.id)?.passed == true, .requirements),
-            ("Manufacturability passed", state.latestEvidence("dfm.check", for: revision.id)?.passed == true, .manufacture),
+            ("Latest requirements check passed", state.latestEvidence("requirements.check", for: revision.id)?.passed == true, .requirements),
+            ("Latest manufacturability check passed", state.latestEvidence("dfm.check", for: revision.id)?.passed == true, .manufacture),
             ("No open questions", state.questions(for: part.id).allSatisfy { $0.answer != nil }, .requirements),
             ("Price book declared", store.priceBook != nil, nil)
         ]
@@ -648,12 +650,12 @@ struct QuoteStep: View {
         }
         // The quantity belongs to the revision shown: another revision starts from its own.
         .onAppear(perform: loadQuantity)
-        .onChange(of: revision.id) { _ in loadQuantity() }
+        .onChange(of: revision.id) { _ in loadQuantity(); refusal = nil }
         .onChange(of: quantity) { store.keptQuantities[revision.id] = $0 }
     }
 
     private var readiness: some View {
-        Panel("Ready to quote?", subtitle: "The hub refuses a quote until each of these holds.") {
+        Panel("Ready to quote?", subtitle: "These show the latest run of each check. The hub checks them again when the job is priced, and refuses if one is out of date.") {
             VStack(spacing: 8) {
                 ForEach(checklist, id: \.0) { item in
                     HStack(spacing: 10) {
@@ -683,12 +685,18 @@ struct QuoteStep: View {
                     }
                 }
                 Button {
-                    Task { await store.requestQuote(revision.id, quantity: Int(quantity)) }
+                    refusal = nil
+                    Task {
+                        let revisionID = revision.id
+                        let priced = await store.requestQuote(revisionID, quantity: Int(quantity))
+                        if !priced, revisionID == revision.id { refusal = store.failureBanner }
+                    }
                 } label: {
                     BusyLabel(title: "Price this job", systemImage: "dollarsign.circle", busy: store.isBusy("quote:\(revision.id)")).frame(maxWidth: .infinity)
                 }
                 .buttonStyle(AccentButtonStyle())
                 .disabled((Int(quantity) ?? 0) <= 0 || store.isBusy("quote:\(revision.id)"))
+                SheetFailure(banner: refusal)
                 Text("NZD, from the shop's declared rates. A quote is void once a newer revision exists.")
                     .font(Typeface.caption).foregroundStyle(Palette.tertiary).fixedSize(horizontal: false, vertical: true)
             }

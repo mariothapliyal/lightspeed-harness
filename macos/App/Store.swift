@@ -638,14 +638,16 @@ final class WorkspaceStore: ObservableObject {
         }
     }
 
-    func requestQuote(_ revision: String, quantity: Int?) async {
+    /// True once the hub has recorded the quote.
+    @discardableResult
+    func requestQuote(_ revision: String, quantity: Int?) async -> Bool {
         let reply: Reply? = await perform("quote:\(revision)", "Pricing the job…") { client in
             try client.requestQuote(revision, quantity: quantity)
         }
-        if let reply, let id = reply.metadata["quote"]?.string {
-            quoteStatus[id] = reply.metadata["status"]?.string
-            banner = Banner(kind: .success, title: "Quote recorded", detail: reply.summary)
-        }
+        guard let reply, let id = reply.metadata["quote"]?.string else { return false }
+        quoteStatus[id] = reply.metadata["status"]?.string
+        banner = Banner(kind: .success, title: "Quote recorded", detail: reply.summary)
+        return true
     }
 
     /// Asks the hub whether each quote is valid, expired or void. A quote it could not
