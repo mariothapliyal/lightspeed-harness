@@ -542,7 +542,7 @@ impl Hub {
     pub fn gateway_approver_refusal(tenant: &TenantId, actor: &ActorId) -> ToolResult {
         ToolResult::refusal(
             format!(
-                "Refused: {actor} is a declared approver of tenant {tenant}, and named-person identities do not act through the gateway."
+                "Refused: {actor} is a declared approver of tenant {tenant}, and named-person identities do not act through the gateway with a staff credential."
             ),
             "Use a staff identity that is not named in the sourcing policy, or run the command with lsh on the hub as the named person.",
         )
@@ -749,8 +749,10 @@ impl Hub {
     ) -> Result<Env<'a>> {
         let mut valid_quotes = Vec::new();
         if reads_quotes {
+            // A product line pins one exact part revision, so a newer
+            // revision of the part does not void its quote here.
             for (digest, quote) in &state.quotes {
-                if shop_commands::quote_status(state, shop, quote, now_ms)? == "valid" {
+                if shop_commands::quote_usable_for_product(state, shop, quote, now_ms)? {
                     valid_quotes.push((digest, quote));
                 }
             }
@@ -1402,6 +1404,7 @@ impl Hub {
             passed,
             findings: findings.clone(),
             features: primary.features.iter().map(|f| f.id.clone()).collect(),
+            unchecked: Vec::new(),
         };
         let evidence = content.id()?;
         let summary = match (&primary.measurements, passed) {
@@ -1488,6 +1491,9 @@ impl Hub {
             serde_json::from_slice(&self.artifacts.get(&context.tenant, &inspection.report)?)?;
         let mut outcomes = Vec::new();
         let mut all_met = true;
+        // What the hub can never check, and whether anything else is not met.
+        let mut never = Vec::new();
+        let mut blocked = false;
         for (id, record) in state.requirements_of(&content.part) {
             let (status, detail) = requirement_outcome(record, content, &report.primary);
             if status != "met" {
@@ -1496,6 +1502,15 @@ impl Hub {
             let confirmed = record.confirmed_by.is_some();
             if !confirmed {
                 all_met = false;
+            }
+            if status != "met" && confirmed {
+                if let Some(what) = never_checkable(record, content) {
+                    never.push(format!("{what} (requirement {}): {detail}", id.as_str()));
+                } else {
+                    blocked = true;
+                }
+            } else if !confirmed {
+                blocked = true;
             }
             outcomes.push(json!({
                 "requirement": id.as_str(),
@@ -1533,7 +1548,13 @@ impl Hub {
         }
         if outcomes.is_empty() {
             findings.push("The part has no requirements to check.".to_owned());
+            never.push("The part has no requirements to check.".to_owned());
         }
+        let unchecked = if passed || blocked || !open.is_empty() {
+            Vec::new()
+        } else {
+            never
+        };
         let mut plan = Plan::new(ToolResult::success(""));
         let report_digest = plan.add_artifact(
             state,
@@ -1557,6 +1578,7 @@ impl Hub {
             passed,
             findings: findings.clone(),
             features: Vec::new(),
+            unchecked,
         };
         let evidence = evidence_content.id()?;
         let mut result = ToolResult::success(if passed {
@@ -1601,6 +1623,28 @@ fn check_measure_stated(requirement: &RequirementKind) -> Result<()> {
 }
 
 /// Whether one requirement is met: "met", "not_met" or "unchecked", and why.
+/// What `record` is, when the hub can never check it on this revision: a
+/// thread, a surface finish, a note, or a quantity on a revision that names
+/// none.
+fn never_checkable(
+    record: &crate::state::RequirementRecord,
+    revision: &RevisionContent,
+) -> Option<String> {
+    match &record.content.requirement {
+        RequirementKind::SurfaceFinish { ra_max } => {
+            Some(format!("surface finish Ra at most {} mm", ra_max.to_mm()))
+        }
+        RequirementKind::Thread { designation } => Some(format!("thread {designation}")),
+        RequirementKind::Note { .. } => Some("note".to_owned()),
+        RequirementKind::Quantity { count } if revision.quantity.is_none() => {
+            Some(format!("quantity {count} off"))
+        }
+        RequirementKind::Quantity { .. }
+        | RequirementKind::Dimension { .. }
+        | RequirementKind::Material { .. } => None,
+    }
+}
+
 fn requirement_outcome(
     record: &crate::state::RequirementRecord,
     revision: &RevisionContent,
@@ -1686,8 +1730,8 @@ fn requirement_outcome(
                 format!("the revision is for {quantity} off, not {count}"),
             ),
             None => (
-                "not_met",
-                format!("the revision names no quantity; {count} is required"),
+                "unchecked",
+                format!("the revision names no quantity, so {count} off cannot be checked"),
             ),
         },
         (

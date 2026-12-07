@@ -520,7 +520,13 @@ fn a_class_starts_at_d0_or_d1_and_only_a_named_person_declares_assigns_and_finds
         )
     };
     refused(&finding("agent-1"), "not a declared approver");
-    ok(finding("mario"));
+    // The class is set at D1, so the finding caps nothing and says so.
+    let at_d1 = ok(finding("mario"));
+    assert!(
+        !at_d1.next_actions.iter().any(|n| n.contains("D1 until")),
+        "{:?}",
+        at_d1.next_actions
+    );
     // A finding names a revision of a product in that class.
     refused(
         &autonomy(
@@ -851,7 +857,7 @@ fn a_serious_finding_drops_the_effective_level_until_a_later_run() {
     let hub = &w.hub;
     let f = fixture(hub);
     let run = class_at(hub, DesignLevel::D2);
-    ok(autonomy(
+    let recorded = ok(autonomy(
         hub,
         "mario",
         AutonomyCommand::RecordFinding {
@@ -860,6 +866,15 @@ fn a_serious_finding_drops_the_effective_level_until_a_later_run() {
             statement: "The agent's bracket cracked in the first test.".into(),
         },
     ));
+    // A later run alone lifts nothing: a named person must name one.
+    assert!(
+        recorded
+            .next_actions
+            .iter()
+            .any(|n| n.contains("named person") && n.contains("autonomy.set_level")),
+        "{:?}",
+        recorded.next_actions
+    );
     let row = shown(hub, "bolted");
     assert_eq!(row["effective_level"], "D1");
     assert!(row["reason"].as_str().unwrap().contains("serious finding"));
@@ -972,6 +987,40 @@ fn at_d0_an_agent_changes_no_design_but_still_reads_and_proposes() {
         "add a study candidate",
         before,
     );
+    let define = |who: &str, name: &str| {
+        product(
+            hub,
+            who,
+            ProductCommand::Assembly(AssemblyCommand::DefineInterface {
+                content: serde_json::from_value(
+                    json!({ "product": "box", "name": name, "a": "P1", "b": "F1", "holes": 4 }),
+                )
+                .unwrap(),
+            }),
+        )
+    };
+    refused_writes_nothing(
+        hub,
+        &define("agent-1", "joint"),
+        "define an interface",
+        before,
+    );
+    // A STEP import is refused before the assembly worker reads the file
+    // (the stand-in worker here refuses every file it is given).
+    refused_writes_nothing(
+        hub,
+        &product(
+            hub,
+            "agent-1",
+            ProductCommand::Assembly(AssemblyCommand::ImportStep {
+                change: None,
+                product: box_id(),
+                step: FileBytes(b"ISO-10303-21;".to_vec()),
+            }),
+        ),
+        "record a product revision",
+        before,
+    );
     // Reading and proposing still work.
     ok(product(
         hub,
@@ -1003,6 +1052,7 @@ fn at_d0_an_agent_changes_no_design_but_still_reads_and_proposes() {
     ok(submit(hub, "agent-1", "plate", "plate = box(100, 60, 14)"));
     ok(revise(hub, "agent-1", &second, 8, &f.plate));
     ok(add_candidate(hub, "agent-1", "early", &f.first));
+    ok(define("agent-1", "joint"));
     hub.verify(&actor("mario").tenant).unwrap();
 }
 
@@ -2224,8 +2274,9 @@ fn a_later_run_counts_against_a_class_only_when_it_failed_a_task_at_or_below_the
         Some(&full),
     ));
     assert_eq!(shown(hub, "bolted")["effective_level"], "D2");
-    // Another one after the raise: the class stays at D2.
-    ok(record_run(
+    // Another one after the raise: the class stays at D2, and the reply
+    // does not say it counts as D1.
+    let again = ok(record_run(
         hub,
         "agent-1",
         &report(
@@ -2235,6 +2286,11 @@ fn a_later_run_counts_against_a_class_only_when_it_failed_a_task_at_or_below_the
             &[("single-plate", "D1", true)],
         ),
     ));
+    assert!(
+        !again.findings.iter().any(|f| f.contains("counts as D1")),
+        "{:?}",
+        again.findings
+    );
     // A run that fails only a task above the set level does not count either.
     ok(record_run(
         hub,
@@ -2251,8 +2307,9 @@ fn a_later_run_counts_against_a_class_only_when_it_failed_a_task_at_or_below_the
         ),
     ));
     assert_eq!(shown(hub, "bolted")["effective_level"], "D2");
-    // A run that fails a task at or below the set level caps the class.
-    ok(record_run(
+    // A run that fails a task at or below the set level caps the class,
+    // and its reply says so.
+    let weak = ok(record_run(
         hub,
         "agent-1",
         &report(
@@ -2262,6 +2319,11 @@ fn a_later_run_counts_against_a_class_only_when_it_failed_a_task_at_or_below_the
             &[("single-plate", "D1", false)],
         ),
     ));
+    assert!(
+        weak.findings.iter().any(|f| f.contains("counts as D1")),
+        "{:?}",
+        weak.findings
+    );
     let class = shown(hub, "bolted");
     assert_eq!(class["effective_level"], "D1", "{class:#}");
     assert!(class["reason"].as_str().unwrap().contains("single-plate"));

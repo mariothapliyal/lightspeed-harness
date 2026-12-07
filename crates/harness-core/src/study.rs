@@ -17,8 +17,8 @@ use crate::error::{Error, Result};
 use crate::ids::{ActorId, Digest, ProductId, StudyId};
 use crate::product::{ProductEvent, ProductState};
 use crate::result::ToolResult;
-use crate::sourcing::{BuildCost, Env};
-use crate::state::{TenantState, MAX_STATEMENT_LEN};
+use crate::sourcing::{ex_incl_text, BuildCost, Env};
+use crate::state::{nonblank, TenantState, MAX_STATEMENT_LEN};
 use crate::verification::{Method, Outcome, ResultContent, Signed, VerificationEvent};
 
 /// Maximum number of measures a study ranks by.
@@ -490,8 +490,11 @@ impl StudyState {
                 revision,
                 spend,
                 evaluation,
-                ..
+                note,
             } => {
+                if let Some(note) = note {
+                    nonblank("candidate note", note)?;
+                }
                 let found = self.open(study)?;
                 products.revision_of(revision, &found.content.product, "candidate")?;
                 if found
@@ -777,9 +780,15 @@ impl ProductState {
                 }
             }),
             MeasureKind::LeadTimeAt { build_quantity } => {
+                // As the lead-time check decides: a stale offer's lead time
+                // is not used.
                 costed(*build_quantity).and_then(|build| {
                     let unstated = build.lead_not_stated.len();
+                    let stale = build.stale_lines;
                     match build.longest_stated_days {
+                        _ if stale > 0 => Err(format!(
+                            "{stale} line(s) use a stale offer, so the lead time is not known; record current offers"
+                        )),
                         Some(days) if unstated == 0 => Ok(u64::from(days)),
                         _ => Err(format!("{unstated} line(s) state no lead time")),
                     }
@@ -1071,6 +1080,17 @@ impl ProductState {
             .iter()
             .map(|candidate| (&candidate.revision, candidate))
             .collect();
+        // A cost measure in dollars, ex GST with incl GST alongside at the
+        // policy's rate; any other measure as its number.
+        let rate = self
+            .sourcing
+            .policy()
+            .map_or(0, |policy| policy.gst_basis_points);
+        let shown = |kind: &MeasureKind, value: Option<u64>| match (kind, value) {
+            (_, None) => "not known".to_owned(),
+            (MeasureKind::CostAt { .. }, Some(cents)) => ex_incl_text(cents, rate),
+            (_, Some(value)) => value.to_string(),
+        };
         let mut not_proven = vec![
             "Every figure here is computed from records. A cost comes from supplier offers and shop quotes, not from money paid.".to_owned(),
             "Reported worker time and model spend are what callers stated; the hub did not observe them.".to_owned(),
@@ -1078,7 +1098,9 @@ impl ProductState {
             "The packet is not compared with an earlier baseline: maturity gates do not feed the packet yet.".to_owned(),
         ];
         let mut sections = String::new();
-        let mut questions: BTreeMap<String, String> = BTreeMap::new();
+        // By question and answer: two assumptions may ask one question and
+        // assume different answers.
+        let mut questions: BTreeSet<(String, String)> = BTreeSet::new();
         for revision in finalists {
             let label = revision.short();
             // Measures were computed when the candidate was added; say when,
@@ -1091,14 +1113,13 @@ impl ProductState {
                 ));
                 for (spec, measure) in content.measures.iter().zip(&candidate.evaluation.measures) {
                     let now = self.measure(&spec.kind, revision, tenant, env)?;
-                    let was = measure
-                        .value
-                        .map_or("not known".to_owned(), |value| value.to_string());
+                    let was = shown(&spec.kind, measure.value);
                     match now {
                         Ok(value) if Some(value) == measure.value => {}
                         Ok(value) => not_proven.push(format!(
-                            "Candidate {label}: {} was {was} when it was added; computed now it is {value}.",
-                            measure.name
+                            "Candidate {label}: {} was {was} when it was added; computed now it is {}.",
+                            measure.name,
+                            shown(&spec.kind, Some(value))
                         )),
                         Err(why) => not_proven.push(format!(
                             "Candidate {label}: {} was {was} when it was added; it cannot be computed now: {}",
@@ -1138,12 +1159,30 @@ impl ProductState {
                 sections.push_str("| (the product has no confirmed requirement) | | | |\n");
                 not_proven.push(format!("Candidate {label}: the product has no confirmed requirement, so nothing is verified."));
             }
+            // An assumption answered differently since the candidate was
+            // added: its frozen figures and its rank rest on what was assumed.
+            for digest in &matrix.rejected {
+                if let Some(rejected) = self.verification.assumptions.get(*digest) {
+                    not_proven.push(format!(
+                        "Candidate {label} rests on an assumption that was answered differently: {} Assumed: {} Answered: {}",
+                        cell(&rejected.content.question),
+                        cell(&rejected.content.assumed),
+                        cell(
+                            rejected
+                                .answer
+                                .as_ref()
+                                .and_then(|answer| answer.answer.as_deref())
+                                .unwrap_or("(no text)")
+                        )
+                    ));
+                }
+            }
             for (_, open) in &matrix.open {
                 let question = cell(&open.content.question);
                 not_proven.push(format!(
                     "Candidate {label} rests on an open assumption: {question}"
                 ));
-                questions.insert(question, cell(&open.content.assumed));
+                questions.insert((question, cell(&open.content.assumed)));
             }
             let mut builds = self
                 .builds
@@ -1160,6 +1199,11 @@ impl ProductState {
             match self.assembly.latest(revision) {
                 None => not_proven.push(format!("Candidate {label}: no assembly check was run, so fit and clashes are not checked.")),
                 Some(record) => {
+                    // As the prototype gate reports it: out of date once the
+                    // product's interfaces changed after the check.
+                    if !self.assembly.is_current(revision, &content.product) {
+                        not_proven.push(format!("Candidate {label}: the assembly check was run before the product's interfaces last changed, so it is out of date; run assembly.check again."));
+                    }
                     for check in record.content.checks.iter().filter(|check| check.outcome != Outcome::Passed) {
                         not_proven.push(format!("Candidate {label}: assembly check {} is {:?}: {}", cell(&check.check), check.outcome, cell(&check.finding)));
                     }
@@ -1211,13 +1255,8 @@ impl ProductState {
                 continue;
             };
             out.push_str(&format!("| `{}` |", revision.short()));
-            for measure in &candidate.evaluation.measures {
-                out.push_str(&format!(
-                    " {} |",
-                    measure
-                        .value
-                        .map_or("not known".to_owned(), |value| value.to_string())
-                ));
+            for (spec, measure) in content.measures.iter().zip(&candidate.evaluation.measures) {
+                out.push_str(&format!(" {} |", shown(&spec.kind, measure.value)));
             }
             out.push_str(&format!(
                 " {} |\n",

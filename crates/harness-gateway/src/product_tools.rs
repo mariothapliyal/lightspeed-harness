@@ -3,8 +3,10 @@
 //! Each tool's name is the hub command it runs. A decision that only a named
 //! person may make is not here, and `registry::call` refuses every call by a
 //! staff identity that is a declared approver of its tenant at the time of
-//! the call, so a network token cannot act as a named person; see "Step 11's
-//! gateway tools" in docs/19-product-development.md.
+//! the call, so a staff network token cannot act as a named person. A
+//! customer credential is not checked this way: it reaches only the customer
+//! tools, and the hub refuses every product command to the customer role.
+//! See "Step 11's gateway tools" in docs/19-product-development.md.
 
 use std::collections::BTreeMap;
 

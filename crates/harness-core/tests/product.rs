@@ -717,3 +717,69 @@ fn a_tenant_without_products_keeps_the_state_shape_it_had_before() {
     let state = serde_json::to_value(hub.state(&ctx.tenant).unwrap()).unwrap();
     assert!(state.get("products").is_none());
 }
+
+#[test]
+fn a_forged_revision_or_product_over_the_limits_fails_replay() {
+    use harness_core::product::{ProductEvent, ProductRevisionContent};
+    let revision = |lines: Vec<Line>| {
+        let content = ProductRevisionContent {
+            product: product("box"),
+            parent: None,
+            lines,
+        };
+        ProductEvent::RevisionCreated {
+            revision: content.id().unwrap(),
+            content,
+        }
+    };
+    type Case = (fn(&Digest) -> Vec<Line>, &'static str);
+    let cases: [Case; 2] = [
+        (
+            |plate| {
+                let mut noted = made("P1", plate, "1");
+                noted.note = Some("n".repeat(300));
+                vec![noted]
+            },
+            "line note",
+        ),
+        (
+            |plate| {
+                (0..1025)
+                    .map(|n| made(&format!("P{n:04}"), plate, "1"))
+                    .collect()
+            },
+            "more than 1024 lines",
+        ),
+    ];
+    // Each forged log in its own folder: a forged entry stays on disk.
+    let setup = || {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        let ctx = context("lightspeed");
+        let plate = part_revision(&hub, &ctx, "plate", None, b"plate");
+        ok(create(&hub, &ctx, "box"));
+        (dir, plate)
+    };
+    for (lines, needle) in cases {
+        let (dir, plate) = setup();
+        let error = forge(dir.path(), "mario", revision(lines(&plate)))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(needle),
+            "{error} does not mention {needle:?}"
+        );
+    }
+    let (dir, _) = setup();
+    let error = forge(
+        dir.path(),
+        "mario",
+        ProductEvent::Created {
+            product: product("long"),
+            name: "x".repeat(300),
+        },
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("product name"), "{error}");
+}

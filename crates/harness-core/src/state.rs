@@ -438,6 +438,17 @@ impl TenantState {
             .find(|content| keep(content))
     }
 
+    /// Whether a newer revision of `revision`'s part is recorded. The hub
+    /// quotes only a part's latest revision.
+    pub fn is_superseded(&self, revision: &Digest) -> bool {
+        self.revisions.get(revision).is_some_and(|content| {
+            self.parts
+                .get(&content.part)
+                .and_then(|part| part.revisions.last())
+                .is_some_and(|latest| latest != revision)
+        })
+    }
+
     pub fn latest_check(&self, revision: &Digest, check: &str) -> Option<&EvidenceContent> {
         self.latest_evidence(|e| &e.revision == revision && e.check == check)
     }

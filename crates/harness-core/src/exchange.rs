@@ -117,6 +117,21 @@ pub fn slug(text: &str) -> Option<CatalogueId> {
     CatalogueId::parse(&crate::ids::slug(text, 64)).ok()
 }
 
+/// Whether a bare TOML number for `value` reads back as the same value: a
+/// reader holds a number with a fraction as a double, about 15 significant
+/// digits, so a longer one is written in the long form.
+fn reads_back_as_float(value: &Decimal) -> bool {
+    let text = value.to_string();
+    if !text.contains('.') {
+        return true;
+    }
+    text.parse::<f64>()
+        .ok()
+        .and_then(|number| Decimal::parse(&number.to_string()).ok())
+        .as_ref()
+        == Some(value)
+}
+
 fn toml_text(value: &toml::Value) -> Option<String> {
     match value {
         toml::Value::String(text) => Some(text.clone()),
@@ -253,8 +268,10 @@ fn csv_rows(text: &str) -> Result<Vec<Vec<String>>> {
         match c {
             '"' if field.is_empty() => quoted = true,
             ',' => row.push(std::mem::take(&mut field)),
-            '\r' => {}
-            '\n' => {
+            // "\r\n" ends a row at its "\n"; a lone "\r" (an old Mac line
+            // end) ends one too.
+            '\r' if chars.peek() == Some(&'\n') => {}
+            '\r' | '\n' => {
                 row.push(std::mem::take(&mut field));
                 rows.push(std::mem::take(&mut row));
             }
@@ -347,19 +364,18 @@ fn markdown_rows(text: &str) -> (Vec<(String, Vec<String>)>, Vec<String>) {
 /// into import rows, by column name.
 fn table_rows(rows: Vec<(String, Vec<String>)>) -> Result<ImportDoc> {
     let mut rows = rows.into_iter();
-    let header: Vec<String> = rows
-        .next()
-        .ok_or_else(|| bad("holds no table"))?
-        .1
-        .iter()
-        .map(|cell| cell.trim().to_lowercase())
-        .collect();
+    let raw = rows.next().ok_or_else(|| bad("holds no table"))?.1;
+    let header: Vec<String> = raw.iter().map(|cell| cell.trim().to_lowercase()).collect();
+    let read = std::cell::RefCell::new(BTreeSet::new());
+    // The first of `names`, in that order of preference, that the header holds.
     let column = |names: &[&str]| {
-        header
+        let found = names
             .iter()
-            .position(|cell| names.contains(&cell.as_str()))
+            .find_map(|name| header.iter().position(|cell| cell == name));
+        read.borrow_mut().extend(found);
+        found
     };
-    let name = column(&["name", "part", "item", "description"])
+    let name = column(&["name", "description", "part", "item"])
         .ok_or_else(|| bad("has no Name or Part column"))?;
     let quantity =
         column(&["quantity", "qty"]).ok_or_else(|| bad("has no Quantity or Qty column"))?;
@@ -375,6 +391,15 @@ fn table_rows(rows: Vec<(String, Vec<String>)>) -> Result<ImportDoc> {
         column(&["class", "section"]),
     );
     let mut doc = ImportDoc::default();
+    let read = read.into_inner();
+    for (at, title) in raw.iter().enumerate() {
+        if !read.contains(&at) && !title.trim().is_empty() {
+            doc.not_imported.push(format!(
+                "column {:?}: the importer does not read it",
+                title.trim()
+            ));
+        }
+    }
     for (at, cells) in rows {
         let cell = |at: Option<usize>| {
             at.and_then(|at| cells.get(at))
@@ -531,6 +556,10 @@ impl ProductState {
         };
         let mut used: BTreeSet<Designator> =
             lines.iter().map(|line| line.designator.clone()).collect();
+        // The lines the revision already holds. A row for one of their items
+        // is refused, so the same file imported again adds nothing; two rows
+        // of the file may name one item, as a revision may hold it twice.
+        let carried = lines.len();
         let mut next_number = 1u32;
         let mut events = Vec::new();
         let mut adding: BTreeMap<CatalogueId, CatalogueItem> = BTreeMap::new();
@@ -621,14 +650,21 @@ impl ProductState {
                         .catalogue
                         .get(&id)
                         .map(|record| &record.content);
-                    let same_name = |known: &CatalogueItem| known.name == content.name;
+                    // A table carries no attributes, so the name, and the
+                    // class and standard where the row states them, are what
+                    // it can agree on.
+                    let agrees = |known: &CatalogueItem| {
+                        known.name == content.name
+                            && row.class.as_ref().is_none_or(|class| class == &known.class)
+                            && row
+                                .standard
+                                .as_ref()
+                                .is_none_or(|standard| known.standard.as_ref() == Some(standard))
+                    };
                     match (existing, adding.get(&id)) {
-                        // A table carries no attributes, so the name is what it can agree on.
                         (Some(known), _)
                             if known == &content
-                                || (content.attributes.is_empty()
-                                    && row.class.is_none()
-                                    && same_name(known)) =>
+                                || (content.attributes.is_empty() && agrees(known)) =>
                         {
                             reusing = Some(id.to_string());
                         }
@@ -638,9 +674,12 @@ impl ProductState {
                             ));
                             continue;
                         }
+                        // Added by an earlier row of this file: a second line of
+                        // the same item, when the rows agree on it.
+                        (None, Some(known)) if known == &content => {}
                         (None, Some(_)) => {
                             refuse(format!(
-                                "catalogue item {id} appears more than once in the file"
+                                "catalogue item {id} appears more than once in the file with different specifications"
                             ));
                             continue;
                         }
@@ -661,7 +700,7 @@ impl ProductState {
                     Item::Catalogue(id)
                 }
             };
-            if let Some(line) = lines.iter().find(|line| line.item == item) {
+            if let Some(line) = lines.iter().take(carried).find(|line| line.item == item) {
                 refuse(format!("the item is already line {}", line.designator));
                 continue;
             }
@@ -1029,6 +1068,7 @@ impl ProductState {
                         // attribute, or the key would be written twice.
                         AttrValue::Measure { value, unit }
                             if SPEC_UNITS.contains(&unit.as_str())
+                                && reads_back_as_float(value)
                                 && !record
                                     .content
                                     .attributes
@@ -1099,6 +1139,18 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[test]
+    fn a_csv_with_carriage_return_line_ends_reads_every_row() {
+        for text in [
+            "Name,Qty\rM5 screw,4\rM4 nut,2\r",
+            "Name,Qty\r\nM5 screw,4\r\nM4 nut,2\r\n",
+        ] {
+            let doc = parse(Format::Csv, text).unwrap();
+            let names: Vec<&str> = doc.rows.iter().map(|row| row.name.as_str()).collect();
+            assert_eq!(names, ["M5 screw", "M4 nut"], "{text:?}");
+        }
+    }
 
     #[test]
     fn a_quantity_is_a_count_or_a_number_with_a_known_unit() {

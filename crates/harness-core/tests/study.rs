@@ -769,6 +769,33 @@ fn record_text_cannot_add_headings_rows_or_bullets_to_the_review_packet() {
 }
 
 #[test]
+fn two_open_assumptions_with_one_question_and_different_answers_are_both_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START));
+    let hub = open(dir.path(), &clock);
+    fixture(&hub);
+    let revision = revise(&hub, None, design(0).lines);
+    for assumed in ["Timber studs.", "Brick."] {
+        ok(product(
+            &hub,
+            "agent-1",
+            ProductCommand::Verify(VerificationCommand::RecordAssumption {
+                content: serde_json::from_value(json!({
+                    "product": "stand", "question": "What is the wall made of?", "assumed": assumed
+                }))
+                .unwrap(),
+                revisions: vec![revision.clone()],
+            }),
+        ));
+    }
+    let packet = concluded_packet(&hub, "walls", &[revision]);
+    for assumed in ["Timber studs.", "Brick."] {
+        let bullet = format!("- Question: What is the wall made of? Assumed: {assumed}");
+        assert!(packet.contains(&bullet), "no {bullet:?} in:\n{packet}");
+    }
+}
+
+#[test]
 fn the_packet_says_when_a_finalists_build_was_started_but_not_finished() {
     let dir = tempfile::tempdir().unwrap();
     let clock = Arc::new(AtomicU64::new(START));
@@ -859,17 +886,52 @@ fn a_forged_candidate_is_refused_on_replay() {
 
     // The same evaluation and its result, inside the study's time: replays.
     replay(START, true, honest_evaluation.clone()).unwrap();
+    // A note is held to the same rules as a line note, on replay too.
+    let with_note = |note: &str| {
+        TenantState::replay(&forged(
+            dir.path(),
+            &honest,
+            "agent-1",
+            START,
+            vec![
+                ProductEvent::Verification {
+                    record: VerificationEvent::ResultRecorded {
+                        content: honest_result.clone(),
+                    },
+                },
+                ProductEvent::Study {
+                    record: StudyEvent::CandidateAdded {
+                        study: id("forged"),
+                        revision: second.clone(),
+                        evaluation: honest_evaluation.clone(),
+                        spend: Spend::default(),
+                        note: Some(note.to_owned()),
+                    },
+                },
+            ],
+        ))
+        .map(|_| ())
+    };
+    with_note("Lighter plate.").unwrap();
+    refused_with(with_note("   "), "candidate note");
+    refused_with(with_note(&"x".repeat(300)), "candidate note");
     // After the study's time.
     refused_with(
         replay(START + 61 * 60_000, true, honest_evaluation.clone()),
         "minute(s) of study",
     );
     // No hub result behind the gate.
-    refused_with(replay(START, false, honest_evaluation.clone()), "result");
+    refused_with(
+        replay(START, false, honest_evaluation.clone()),
+        "is not the hub result recorded for it",
+    );
     // A gate that does not cover the fixed requirements.
     let mut bad = honest_evaluation.clone();
     bad.gates.clear();
-    refused_with(replay(START, true, bad), "fixed requirement");
+    refused_with(
+        replay(START, true, bad),
+        "its gates are not the study's fixed requirements in order",
+    );
     // A measure the study does not rank by.
     let mut bad = honest_evaluation.clone();
     bad.measures[0].name = "made_up".into();
@@ -951,7 +1013,7 @@ fn the_packet_says_when_figures_were_computed_and_flags_one_that_changed() {
     );
     assert!(
         packet.contains(&format!(
-            "Candidate {label}: cost_at_1_cents_ex_gst was 100 when it was added; computed now it is 200."
+            "Candidate {label}: cost_at_1_cents_ex_gst was $1.00 ex GST ($1.15 incl GST) when it was added; computed now it is $2.00 ex GST ($2.30 incl GST)."
         )),
         "{packet}"
     );
@@ -1054,4 +1116,52 @@ fn record_text_never_starts_a_list_item_in_the_review_packet() {
         bullets.iter().all(|line| line.starts_with("- Question: ")),
         "{packet}"
     );
+}
+
+#[test]
+fn a_lead_time_measure_is_not_known_while_a_line_uses_a_stale_offer() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START));
+    let hub = open(dir.path(), &clock);
+    fixture(&hub);
+    catalogue(
+        &hub,
+        "pin",
+        json!({ "name": "pin", "class": "hardware", "attributes": { "size": { "text": "M5" } } }),
+    );
+    ok(product(
+        &hub,
+        "agent-1",
+        ProductCommand::Sourcing(SourcingCommand::RecordOffer {
+            spec: serde_json::from_value(json!({
+                "item": { "catalogue": "pin" }, "supplier": "fastener-co", "url": "https://example.com/pin",
+                "price": { "minor_units": 115, "currency": "NZD", "gst": "included" },
+                "pack": { "value": 10, "unit": "each" }, "lead_time_days": 4,
+                "attributes": { "size": { "text": "M5" } }
+            }))
+            .unwrap(),
+            capture: b"<html>pin</html>".to_vec(),
+            capture_media_type: "text/html".into(),
+        }),
+    ));
+    // The offer is past its validity period when the study runs.
+    clock.store(START + 31 * DAY_MS, Ordering::Relaxed);
+    let revision = revise(
+        &hub,
+        None,
+        json!([{ "designator": "F1", "item": { "catalogue": "pin" }, "quantity": { "value": 2, "unit": "each" }, "route": "buy" }]),
+    );
+    ok(open_study(
+        &hub,
+        "slow",
+        json!({
+            "product": "stand", "question": "Which arrives first?", "fixed": [],
+            "measures": [{ "measure": "lead_time_at", "build_quantity": 1, "better": "lower" }],
+            "budget": { "max_candidates": 5, "wall_minutes": 60 }
+        }),
+    ));
+    let added = ok(add(&hub, "slow", &revision, Spend::default()));
+    assert_eq!(added.metadata["ranked"], false, "{:?}", added.metadata);
+    let evaluation = added.metadata["evaluation"].to_string();
+    assert!(evaluation.contains("stale offer"), "{evaluation}");
 }

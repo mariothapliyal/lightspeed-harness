@@ -691,6 +691,16 @@ fn bad_sourcing_records_are_refused_and_write_nothing() {
             sourcing(
                 hub,
                 "agent-1",
+                json!({ "do": "estimate", "content": {
+                    "item": { "catalogue": "m5x16-cap-screw" }, "per": { "value": 1, "unit": "each" }, "cents_ex_gst": 0, "reason": "A guess."
+                }}),
+            ),
+            "the estimate is zero",
+        ),
+        (
+            sourcing(
+                hub,
+                "agent-1",
                 json!({ "do": "show", "offer": Digest::of(b"never recorded") }),
             ),
             "not found",
@@ -937,7 +947,7 @@ fn the_hub_refuses_a_declared_approver_on_a_gateway_call() {
     assert!(!refused.ok, "{refused:#?}");
     assert_eq!(
         refused.summary,
-        "Refused: mario is a declared approver of tenant lightspeed, and named-person identities do not act through the gateway."
+        "Refused: mario is a declared approver of tenant lightspeed, and named-person identities do not act through the gateway with a staff credential."
     );
     assert!(refused.recovery_hint.is_some());
     assert_eq!(seq(&hub), before);

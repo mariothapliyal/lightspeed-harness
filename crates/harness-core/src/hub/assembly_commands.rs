@@ -23,7 +23,7 @@ use crate::product::{
 };
 use crate::result::ToolResult;
 use crate::revision::RevisionContent;
-use crate::state::TenantState;
+use crate::state::{TenantState, MAX_FIELD_LEN};
 use crate::verification::Outcome;
 
 fn result(check: impl Into<String>, outcome: Outcome, finding: impl Into<String>) -> CheckResult {
@@ -89,7 +89,7 @@ impl Hub {
                 Ok(Plan::new(result).event(event(AssemblyEvent::InterfaceDefined { content })))
             }
             AssemblyCommand::Show { revision } => {
-                state.products.revision(&revision)?;
+                let product = state.products.revision(&revision)?.product.clone();
                 let record = state.products.assembly.latest(&revision).ok_or_else(|| {
                     Error::invalid(
                         "assembly check",
@@ -98,13 +98,20 @@ impl Hub {
                         ),
                     )
                 })?;
-                Ok(Plan::new(
-                    ToolResult::success(format!(
-                        "The latest assembly check of product revision {revision} ran {} check(s).",
-                        record.content.checks.len()
-                    ))
-                    .meta("record", serde_json::to_value(record)?),
+                // As the prototype gate judges it.
+                let current = state.products.assembly.is_current(&revision, &product);
+                let mut result = ToolResult::success(format!(
+                    "The latest assembly check of product revision {revision} ran {} check(s).",
+                    record.content.checks.len()
                 ))
+                .meta("record", serde_json::to_value(record)?)
+                .meta("current", current);
+                if !current {
+                    result.findings.push(format!(
+                        "This check is out of date: the interfaces of product {product} changed after it was run. Run assembly.check again."
+                    ));
+                }
+                Ok(Plan::new(result))
             }
             AssemblyCommand::Check { revision } => {
                 let (content, facts) = self.check_assembly(context, state, shop, &revision)?;
@@ -134,6 +141,14 @@ impl Hub {
                     json!(content.mass_mg.map(|mg| mg as f64 / 1000.0)),
                 )
                 .meta("worker", json!(content.worker));
+                let left_out = Self::interfaces_left_out(state, &revision)?;
+                if !left_out.is_empty() {
+                    result.findings.push(format!(
+                        "Interfaces left out, since this revision does not hold both their lines: {}.",
+                        super::bounded_list(&left_out, "; ", "interface(s)")
+                    ));
+                }
+                result = result.meta("interfaces_left_out", json!(left_out));
                 for check in content
                     .checks
                     .iter()
@@ -388,19 +403,13 @@ impl Hub {
             }
         }
 
-        // Interfaces, and the screwed joint on each.
+        // Interfaces, and the screwed joint on each. One whose two lines are
+        // not both in this revision does not apply to it and gives no result
+        // (`interfaces_left_out` names it).
         for interface in state.products.assembly.interfaces_of(&content.product) {
             let name = format!("interface:{}", interface.name);
             let sides = (line_by(&interface.a), line_by(&interface.b));
             let (Some(a), Some(b)) = sides else {
-                checks.push(result(
-                    name,
-                    Outcome::Uncertain,
-                    format!(
-                        "Line {} or {} is not in this product revision.",
-                        interface.a, interface.b
-                    ),
-                ));
                 continue;
             };
             let placed = |line: usize| {
@@ -537,6 +546,37 @@ impl Hub {
         ))
     }
 
+    /// The product's interfaces that do not apply to `revision`, each with
+    /// the line it lacks.
+    fn interfaces_left_out(state: &TenantState, revision: &Digest) -> Result<Vec<String>> {
+        let content = state.products.revision(revision)?;
+        let holds = |side: &Designator| content.lines.iter().any(|line| &line.designator == side);
+        Ok(state
+            .products
+            .assembly
+            .interfaces_of(&content.product)
+            .filter_map(|interface| {
+                let missing: Vec<String> = [&interface.a, &interface.b]
+                    .into_iter()
+                    .filter(|side| !holds(side))
+                    .map(ToString::to_string)
+                    .collect();
+                (!missing.is_empty()).then(|| {
+                    let (word, verb) = if missing.len() == 1 {
+                        ("line", "is")
+                    } else {
+                        ("lines", "are")
+                    };
+                    format!(
+                        "{} ({word} {} {verb} not in it)",
+                        interface.name,
+                        missing.join(" and ")
+                    )
+                })
+            })
+            .collect())
+    }
+
     fn check_facts_shape(facts: &AssemblyFacts, parts: &[PlacedPart<'_>]) -> Result<()> {
         let bad = |reason: &str| {
             Error::invalid(
@@ -648,7 +688,18 @@ impl Hub {
                 format!("The screw on line {} needs a thread attribute such as M5 and a length attribute in mm.{unit}", fastener.screw),
             );
         };
-        let count = line.quantity.count().unwrap_or(0);
+        // As the mass check treats it: a line not counted in whole items
+        // says nothing about how many screws there are.
+        let Some(count) = line.quantity.count() else {
+            return result(
+                name,
+                Outcome::Uncertain,
+                format!(
+                    "Line {} is not counted in whole items (unit each), so the number of screws is not known.",
+                    fastener.screw
+                ),
+            );
+        };
         let (total, sharing) = match needed {
             Some((total, names)) => (*total, names.as_slice()),
             None => (pairs.len() as u64, &[][..]),
@@ -694,6 +745,12 @@ impl Hub {
         change: Option<ChangeRequest>,
     ) -> Result<Plan> {
         let record = state.products.product(&product)?;
+        // Refused before the worker reads the caller's file: design autonomy
+        // below D1, or a baselined product with no change reason.
+        state.products.agent_may_revise(env.actor, &product)?;
+        state
+            .products
+            .require_reason_if_baselined(&product, change.as_ref())?;
         let tree = self.assembly_worker()?.read_assembly(&step)?;
         if tree.is_empty() || tree.len() > MAX_LINES {
             return Err(Error::invalid(
@@ -731,16 +788,47 @@ impl Hub {
         }
         let mut kept: BTreeSet<Designator> = BTreeSet::new();
         let mut next_number = 0_usize;
-        // The first recorded revision of each geometry, as a scan in digest order would find it.
-        let mut by_geometry: BTreeMap<&Digest, (&Digest, &RevisionContent)> = BTreeMap::new();
+        // The part revision each geometry stands for. Among revisions with
+        // the same geometry: the one a parent line holds, then the latest
+        // revision of its part, then the lowest digest.
+        let mut by_geometry: BTreeMap<&Digest, Vec<(&Digest, &RevisionContent)>> = BTreeMap::new();
         for (revision, content) in &state.revisions {
             if let Some(geometry) = content.artifacts.get("geometry") {
-                by_geometry.entry(geometry).or_insert((revision, content));
+                by_geometry
+                    .entry(geometry)
+                    .or_default()
+                    .push((revision, content));
             }
         }
+        let rank = |(revision, content): &(&Digest, &RevisionContent)| {
+            let in_parent = parent_lines
+                .iter()
+                .any(|line| matches!(&line.item, Item::PartRevision(held) if held == *revision));
+            let latest = state
+                .parts
+                .get(&content.part)
+                .and_then(|part| part.revisions.last())
+                == Some(*revision);
+            (!in_parent, !latest, (*revision).clone())
+        };
         // Each part's line without its designator, given after every part is known.
         let mut pending = Vec::new();
-        for part in tree {
+        // A part's name becomes its part name and its file's name ("<name>.step").
+        let longest = MAX_FIELD_LEN - ".step".len();
+        for (index, part) in tree.into_iter().enumerate() {
+            if part.name.trim().is_empty() {
+                return Err(Error::invalid(
+                    "STEP assembly",
+                    format!("part {} of the file has a blank name; name every part in the CAD file and import it again", index + 1),
+                ));
+            }
+            if part.name.len() > longest {
+                let shown: String = part.name.chars().take(48).collect();
+                return Err(Error::invalid(
+                    "STEP assembly",
+                    format!("part {} of the file is named \"{shown}…\", which is longer than {longest} bytes; shorten the name in the CAD file and import it again", index + 1),
+                ));
+            }
             if part.placements.is_empty() {
                 return Err(Error::invalid(
                     "STEP assembly",
@@ -754,7 +842,10 @@ impl Hub {
                 &format!("{}.step", part.name),
             );
             // The same geometry already recorded is the same part, whatever it is called here.
-            let known = by_geometry.get(&geometry).copied();
+            let known = by_geometry
+                .get(&geometry)
+                .and_then(|candidates| candidates.iter().min_by_key(|candidate| rank(candidate)))
+                .copied();
             let (revision, part_id, reused) = match known {
                 Some((revision, content)) => (revision.clone(), content.part.clone(), true),
                 None => {
@@ -835,6 +926,14 @@ impl Hub {
         for (slot, (name, part_id, revision, reused, count, placements)) in
             designators.into_iter().zip(pending)
         {
+            // A kept line keeps its parent line's route and note.
+            let kept_from = slot.as_ref().and_then(|designator| {
+                parent_lines
+                    .iter()
+                    .find(|line| &line.designator == designator)
+            });
+            let (route, note) =
+                kept_from.map_or((Route::Make, None), |line| (line.route, line.note.clone()));
             let designator = match slot {
                 Some(designator) => designator,
                 None => loop {
@@ -853,8 +952,8 @@ impl Hub {
                     value: count,
                     unit: Unit::Each,
                 },
-                route: Route::Make,
-                note: None,
+                route,
+                note,
                 placements,
             });
         }

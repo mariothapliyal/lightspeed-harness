@@ -1280,6 +1280,17 @@ impl ProductState {
         Ok(())
     }
 
+    /// Whether `actor` may record a new revision of `product`, as
+    /// `check_actor` rules for `RevisionCreated`. Called before a worker
+    /// reads the caller's file, so nothing reaches it for a command the
+    /// level refuses.
+    pub(crate) fn agent_may_revise(&self, actor: &ActorId, product: &ProductId) -> Result<()> {
+        if self.named(actor) {
+            return Ok(());
+        }
+        self.agent_needs(actor, product, DesignLevel::D1, "record a product revision")
+    }
+
     /// Whether `passer` may pass `level` of `revision`. A named person may
     /// pass any level when nothing is missing. An agent may pass `concept`
     /// and `prototype` only for a product whose class is at effective D3 or
@@ -1389,6 +1400,11 @@ impl ProductState {
                 DesignLevel::D1,
                 "record a product revision",
             ),
+            // Redefining an interface needs a named person (`needs_person`);
+            // defining a new one is a design change, like a revision.
+            ProductEvent::Assembly {
+                record: crate::assembly::AssemblyEvent::InterfaceDefined { content },
+            } => self.agent_needs(actor, &content.product, DesignLevel::D1, "define an interface"),
             ProductEvent::Design {
                 record: crate::design::DesignEvent::Submitted { content, .. },
             } => self.agent_may_submit(
@@ -1496,7 +1512,7 @@ impl ProductState {
                     .collect();
                 if !capped.is_empty() {
                     result.findings.push(format!(
-                        "These classes now count as D1 until the suite is run again with these versions: {}.",
+                        "These classes now count as D1 until a named person names a suite run with these versions with autonomy.set_level: {}.",
                         capped.iter().map(|class| class.as_str()).collect::<Vec<_>>().join(", ")
                     ));
                 }
@@ -1534,13 +1550,22 @@ impl ProductState {
                 product_revision,
                 statement,
             } => {
-                let result = ToolResult::success(format!(
+                let mut result = ToolResult::success(format!(
                     "Recorded a serious finding against class {class} on revision {}.",
                     product_revision.short()
                 ))
                 .meta("class", class.as_str())
-                .meta("product_revision", product_revision.as_str())
-                .next("The class counts as D1 until a suite run recorded after this finding qualifies it again.");
+                .meta("product_revision", product_revision.as_str());
+                // Only a class set above D1 is capped; a later run alone
+                // lifts nothing until a named person names it.
+                if self
+                    .autonomy
+                    .classes
+                    .get(&class)
+                    .is_some_and(|record| record.level > DesignLevel::D1)
+                {
+                    result = result.next("The class is capped at D1 until a named person names a suite run recorded after this finding with autonomy.set_level.");
+                }
                 (
                     event(AutonomyEvent::FindingRecorded {
                         class,
@@ -1603,12 +1628,16 @@ impl ProductState {
             .versions
             .as_ref()
             .is_some_and(|current| current.versions == content.versions);
-        if record.level > DesignLevel::D1 && in_force && content.qualifies(record.level).is_err() {
-            result.findings.push(format!(
-                "This run, with the versions in force, does not qualify class {} for its set level {}, so the class counts as D1 until a named person names a qualifying run.",
-                content.class,
-                record.level.as_str()
-            ));
+        // The same test the cap uses (`later_unqualified`): only a failed
+        // task at or below the set level counts against the class.
+        if record.level > DesignLevel::D1 && in_force {
+            if let Err(why) = content.failed_at_or_below(record.level) {
+                result.findings.push(format!(
+                    "This run, with the versions in force, counts against class {} at its set level {}: {why}. The class counts as D1 until a named person names a later qualifying run with autonomy.set_level.",
+                    content.class,
+                    record.level.as_str()
+                ));
+            }
         }
         result.findings.push("The hub records what the stored report says. It did not run the tasks and cannot rerun them.".to_owned());
         Ok((
