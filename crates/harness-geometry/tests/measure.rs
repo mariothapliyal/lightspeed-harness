@@ -215,6 +215,31 @@ fn a_blind_hole_ending_in_a_drill_point_is_not_through() {
 }
 
 #[test]
+fn a_drill_point_closes_only_the_hole_it_ends() {
+    // One axis: a hole through the top wall, a drilled blind hole below the gap.
+    let features = inspect("through_over_drilled.step", "model/step", None).features;
+    let mut ends: Vec<(f64, Option<bool>)> = features
+        .iter()
+        .map(|f| (f.axis_origin_mm[2], f.through))
+        .collect();
+    ends.sort_by(|a, b| a.0.total_cmp(&b.0));
+    assert_eq!(
+        ends,
+        [(-10.0, Some(false)), (5.0, Some(true))],
+        "{features:?}"
+    );
+}
+
+#[test]
+fn a_drill_point_breaking_out_through_a_slope_leaves_the_hole_open() {
+    let features = inspect("drill_point_breakout.step", "model/step", None).features;
+    let [hole] = features.as_slice() else {
+        panic!("{features:?}");
+    };
+    assert_eq!(hole.through, Some(true), "{hole:?}");
+}
+
+#[test]
 fn feature_identifiers_are_stable_and_distinct() {
     let first = inspect("plate_with_hole.step", "model/step", None).features;
     let again = inspect("plate_with_hole.step", "model/step", None).features;
