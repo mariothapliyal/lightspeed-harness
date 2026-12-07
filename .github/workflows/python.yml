@@ -69,5 +69,9 @@ jobs:
           echo "$FIELDCRAFT_TARBALL_SHA256  $RUNNER_TEMP/$FIELDCRAFT_TARBALL" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/$FIELDCRAFT_TARBALL" -C "$RUNNER_TEMP"
           echo "LSH_FIELDCRAFT_TEST_BIN=$RUNNER_TEMP/fieldcraft-0.9.0-linux-x86_64/bin/fieldcraft-cli" >> "$GITHUB_ENV"
-      - run: python -m unittest tests.test_fieldcraft -v
+      # A skipped real-engine test would pass unseen, so any skip fails the job.
+      - run: |
+          set -o pipefail
+          python -m unittest tests.test_fieldcraft -v 2>&1 | tee "$RUNNER_TEMP/fieldcraft.log"
+          ! grep -qE "\.\.\. skipped|skipped=" "$RUNNER_TEMP/fieldcraft.log"
         working-directory: python
