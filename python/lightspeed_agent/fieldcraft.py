@@ -35,6 +35,8 @@ MAX_CONVERGENCE_CHANGE = 0.01
 # A DFM deflection whose meshes differ by less than this has converged for any machining decision, however
 # small and so relatively noisy it is: a micrometre is below what a finishing pass holds.
 MAX_CONVERGENCE_CHANGE_MM = 0.001
+# Under a declared tolerance the micrometre gives way to a tenth of it, the share of a tolerance a gauge may take.
+TOLERANCE_SHARE = 0.1
 COARSE, FINE = 2, 4  # elements across the thinnest side
 ANALYSIS_COMMANDS = (
     "mesh.block", "model.set.create", "model.material.create", "model.section.create",
@@ -865,43 +867,98 @@ def held_faces(faces: list[dict], base: float, size: float) -> list[str]:
             if abs(face["normal"][2]) >= 1 - 1e-6 and face["high"][2] - base <= 1e-6 * size]
 
 
-def unplaced_faces(body: Any, faces: list[dict], centre: Any) -> dict[str, tuple[list[list[float]], list[float]]]:
-    """Faces with too few corners to place by them, such as a disc bounded by one circle: their corners and
-    area centroid. `centre(face)` is FieldCraft's `geometry.centre` reply; a hole's wall, whose centre is its
-    axis rather than a point on it, is left out."""
+def unplaced_faces(body: Any, faces: list[dict], centre: Any) -> dict[str, tuple[list[list[float]], list[float], list]]:
+    """Faces with too few corners to place by them, such as a disc bounded by one circle: their corners, area
+    centroid and rims. `centre(face)` is FieldCraft's `geometry.centre` reply; a hole's wall, whose centre is its
+    axis rather than a point on it, is left out. A rim is an edge shared with such a wall: the wall's centre, the
+    edge's length and the points on it, from which `round_faces` finds the circle the face is bounded by."""
     placed = {face["face"] for face in faces}
     corners: dict[str, list[list[float]]] = {}
     for vertex in body.get("vertices", []):
         for face in vertex["name"].split("~")[0].split("|"):
             corners.setdefault(face, []).append([number(c) for c in vertex["point"]])
+    replies: dict[str, Any] = {}
+
+    def centre_of(face: str) -> Any:
+        if face not in replies:
+            replies[face] = centre(face)
+        return replies[face]
+
     unplaced = {}
     for face, points in sorted(corners.items()):
-        if face not in placed:
-            reply = centre(face)
-            if isinstance(reply, dict) and reply.get("from") == "centroid":
-                unplaced[face] = (points, [number(c) for c in reply.get("point", [])])
+        if face in placed:
+            continue
+        reply = centre_of(face)
+        if not (isinstance(reply, dict) and reply.get("from") == "centroid"):
+            continue
+        rims = []
+        for edge in body.get("edges", []):
+            pair = str(edge.get("name", "")).split("~")[0].split("|")
+            if len(pair) != 2 or face not in pair:
+                continue
+            wall = pair[1 - pair.index(face)]
+            axis = centre_of(wall)
+            if isinstance(axis, dict) and axis.get("from") == "circle":
+                on = [[number(c) for c in vertex["point"]] for vertex in body.get("vertices", [])
+                      if set(pair) <= set(vertex["name"].split("~")[0].split("|"))]
+                rims.append(([number(c) for c in axis.get("point", [])], number(edge["length"]), on))
+        unplaced[face] = (points, [number(c) for c in reply.get("point", [])], rims)
     return unplaced
 
 
-def round_faces(unplaced: dict[str, tuple[list[list[float]], list[float]]], normal: list[float],
+def rim_circle(rims: list, normal: list[float], offset: float, size: float,
+               corners: list[list[float]]) -> tuple[list[float], float] | None:
+    """The circle a flat face is bounded by, as its centre in the face's plane and its radius. Each rim's points on
+    the edge must be one radius from its wall's centre put on the plane; rims on one circle, such as the arcs of a
+    rim split at a seam, are added up, and their lengths must make its circumference (FieldCraft measures them on
+    the edges' polylines, so within 1%). The circle must hold every corner of the face, so a bore inside it is not
+    taken for its boundary."""
+    tol = 1e-6 * size
+    circles: list[tuple[list[float], float, float]] = []
+    for axis, length, on in rims:
+        if len(axis) != 3 or not on or length <= 0:
+            continue
+        height = sum(n * c for n, c in zip(normal, axis)) - offset
+        middle = [c - height * n for c, n in zip(axis, normal)]
+        radius = math.dist(on[0], middle)
+        if radius <= 0 or any(abs(math.dist(p, middle) - radius) > tol for p in on):
+            continue
+        for index, (other, other_radius, total) in enumerate(circles):
+            if math.dist(other, middle) <= tol and abs(other_radius - radius) <= tol:
+                circles[index] = (other, other_radius, total + length)
+                break
+        else:
+            circles.append((middle, radius, length))
+    found = None
+    for middle, radius, total in circles:
+        if abs(total - 2 * math.pi * radius) <= 0.01 * total and all(
+                math.dist(p, middle) <= radius + tol for p in corners):
+            if found is None or radius > found[1]:
+                found = (middle, radius)
+    return found
+
+
+def round_faces(unplaced: dict[str, tuple[list[list[float]], list[float], list]], normal: list[float],
                 size: float) -> list[dict]:
     """The unplaced faces lying flat across `normal`: every corner and the area centroid in one plane. A curved
-    face that meets the plane only at its rim has its centroid off it. The box is the circle round the centroid
-    through the farthest corner, which holds a disc."""
+    face that meets the plane only at its rim has its centroid off it. The box is the circle the face is bounded
+    by, from its widest rim. A face with none takes the circle round the centroid through the farthest corner,
+    which holds a disc but not one with a hole off its centre, whose centroid is off the circle's."""
     length = math.hypot(*normal)
     normal = [c / length for c in normal]
     tol = 1e-6 * size
     found = []
-    for face, (points, centroid) in unplaced.items():
+    for face, (points, centroid, rims) in unplaced.items():
         if len(centroid) != 3:
             continue
         offset = sum(n * c for n, c in zip(normal, centroid))
         if all(abs(sum(n * c for n, c in zip(normal, p)) - offset) <= tol for p in points):
-            radius = max(math.dist(p, centroid) for p in points)
+            middle, radius = rim_circle(rims, normal, offset, size, points) or (
+                centroid, max(math.dist(p, centroid) for p in points))
             reach = [radius * math.sqrt(max(0.0, 1 - n * n)) for n in normal]
-            found.append({"face": face, "normal": normal, "offset": offset, "centre": centroid, "radius": radius,
-                          "low": [c - r for c, r in zip(centroid, reach)],
-                          "high": [c + r for c, r in zip(centroid, reach)]})
+            found.append({"face": face, "normal": normal, "offset": offset, "centre": middle, "radius": radius,
+                          "low": [c - r for c, r in zip(middle, reach)],
+                          "high": [c + r for c, r in zip(middle, reach)]})
     return found
 
 
@@ -1102,16 +1159,18 @@ def dfm(binary: Path, step: Path, report: Any, material: Material, force_n: floa
                                 "reason": f"pushed on the same whole face as {faces[result['face']]}"})
                 continue
             faces[result["face"]] = section["id"]
-        change = result["mesh_change"]
+        change, deflection = result["mesh_change"], abs(result["deflection_mm"])
+        noise = MAX_CONVERGENCE_CHANGE_MM if tolerance_mm is None else min(MAX_CONVERGENCE_CHANGE_MM,
+                                                                          TOLERANCE_SHARE * tolerance_mm)
         findings.append({**section, "loaded_face": result["face"], "force_direction": result["direction"],
                          "contact_patch": result["patch"], "deflection_mm": result["deflection_mm"],
                          "mesh_cells": result["cells"], "mesh_change": change,
                          "mesh_change_mm": result["mesh_change_mm"], "finer_unsolved": result["finer_unsolved"],
                          "converged": (change is not None and change <= MAX_CONVERGENCE_CHANGE
-                                       or result["mesh_change_mm"] <= MAX_CONVERGENCE_CHANGE_MM)
+                                       or result["mesh_change_mm"] <= noise)
                          and not result["finer_timed_out"]
-                         and (tolerance_mm is None or (abs(result["deflection_mm"]) > tolerance_mm)
-                              == (abs(result["coarse_deflection_mm"]) > tolerance_mm)),
+                         # Nearer the tolerance than the meshes are to each other, a finer one could cross it.
+                         and (tolerance_mm is None or abs(deflection - tolerance_mm) > result["mesh_change_mm"]),
                          "exceeds_tolerance": None if tolerance_mm is None
                          else abs(result["deflection_mm"]) > tolerance_mm})
     return {"evidence": "simulated", "advisory": True, "engine": engine(sha256), "step_sha256": file_digest(step),
