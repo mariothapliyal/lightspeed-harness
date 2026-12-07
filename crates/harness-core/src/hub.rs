@@ -1252,7 +1252,11 @@ impl Hub {
             .meta("evidence", evidence.as_str())
             .meta("passed", passed)
             .meta("measurements", serde_json::to_value(&primary.measurements)?)
-            .meta("features", serde_json::to_value(&primary.features)?);
+            .meta("features", serde_json::to_value(&primary.features)?)
+            .meta(
+                "thin_sections",
+                serde_json::to_value(&primary.thin_sections)?,
+            );
         result.findings = findings;
         result = if passed {
             result.next("Tie requirements to features with confirm_requirement, then run check_requirements.")
