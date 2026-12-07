@@ -1,0 +1,235 @@
+import hashlib
+import json
+import os
+import stat
+import tempfile
+import unittest
+from pathlib import Path
+
+from lightspeed_agent import specify_pmi
+from lightspeed_agent.specify_pmi import SpecifyPmiError, TimedOut, cross_check, report
+
+from .support import lsh_path
+
+ENGINE = os.environ.get("LSH_SPECIFY_PMI_TEST_BIN")
+FIXTURES = Path(__file__).resolve().parents[2] / "crates" / "harness-geometry" / "tests" / "fixtures"
+PLATE = FIXTURES / "plate_with_hole.step"
+
+
+def fake(folder: Path, body: str) -> tuple[Path, str]:
+    script = folder / "specify-pmi"
+    script.write_text("#!/bin/sh\n" + body + "\n")
+    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+    return script, specify_pmi.file_digest(script)
+
+
+def analysis(source: str, **extra) -> dict:
+    return {"schema": 1, "binding": {"source_sha256": source}, "features": [], "existing": [],
+            "part": {}, "table": {"rows": []}, **extra}
+
+
+def reader_hole(**change) -> dict:
+    return {"kind": "hole", "id": "hole-1", "diameter_mm": 20.0, "through": True, "length_mm": 10.0,
+            "axis_origin_mm": [0.0, 0.0, -5.0], "axis_direction": [0.0, 0.0, 1.0], **change}
+
+
+def pmi_hole(**change) -> dict:
+    return {"id": "holes:6", "diameter_mm": 20.0, "depth_mm": 10.0, "through": True,
+            "axis_point_mm": [0.0, 0.0, 5.0], "axis_direction": [0.0, 0.0, -1.0], **change}
+
+
+class Contract(unittest.TestCase):
+    def test_an_unpinned_binary_never_runs(self):
+        with tempfile.TemporaryDirectory() as folder:
+            marker = Path(folder) / "ran"
+            script, _ = fake(Path(folder), f"touch {marker}")
+            with self.assertRaisesRegex(SpecifyPmiError, "official"):
+                specify_pmi.analyse(script, PLATE)
+            self.assertFalse(marker.exists())
+
+    def test_an_analysis_of_another_file_is_refused(self):
+        with tempfile.TemporaryDirectory() as folder:
+            body = json.dumps(analysis("0" * 64))
+            script, digest = fake(Path(folder), f"cat > \"$4\" <<'J'\n{body}\nJ")
+            with self.assertRaisesRegex(SpecifyPmiError, "another file"):
+                specify_pmi.analyse(script, PLATE, sha256=digest)
+
+    def test_a_slow_run_times_out(self):
+        with tempfile.TemporaryDirectory() as folder:
+            script, digest = fake(Path(folder), "sleep 5")
+            with self.assertRaises(TimedOut):
+                specify_pmi.analyse(script, PLATE, sha256=digest, timeout_s=0.2)
+
+    def test_the_worker_sees_only_path_and_its_own_home(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = hashlib.sha256(PLATE.read_bytes()).hexdigest()
+            body = json.dumps(analysis(source))
+            out = Path(folder) / "env.txt"
+            script, digest = fake(Path(folder), f"env > {out}\ncat > \"$4\" <<'J'\n{body}\nJ")
+            os.environ["LSH_SECRET_FOR_TEST"] = "x"
+            try:
+                specify_pmi.analyse(script, PLATE, sha256=digest)
+            finally:
+                del os.environ["LSH_SECRET_FOR_TEST"]
+            names = {line.split("=", 1)[0] for line in out.read_text().splitlines()}
+            self.assertNotIn("LSH_SECRET_FOR_TEST", names)
+            self.assertLessEqual(names, {"PATH", "HOME", "PWD", "SHLVL", "_", "OLDPWD"})
+
+    def test_stated_pmi_is_a_draft_and_suggestions_stay_suggestions(self):
+        result = report(analysis("s", part={"material": "Aluminium 6061-T6", "surface_finish": "Ra 1.6",
+                                            "general_tolerance": "ISO 2768-m"},
+                                 table={"rows": [{"id": "part.coating", "state": "gap", "open": True,
+                                                  "suggestion": "none"}]}), "s")
+        self.assertEqual(result["evidence"], "advisory")
+        kinds = {draft["requirement"]["kind"]: draft for draft in result["requirements"]}
+        self.assertEqual(kinds["material"]["requirement"]["spec"], "Aluminium 6061-T6")
+        self.assertEqual(kinds["surface_finish"]["requirement"]["ra_max"], "1.6 um")
+        self.assertTrue(all(d["source"] == "file" and not d["confirmed"] for d in result["requirements"]))
+        self.assertEqual(result["questions"], [{"id": "part.coating", "suggestion": "none",
+                                                "suggestion_is": "tool_suggestion"}])
+
+    def test_each_part_note_is_kept(self):
+        result = report(analysis("s", part={"notes": ["Break all edges", "Deburr"]}), "s")
+        self.assertEqual([d["requirement"] for d in result["requirements"]],
+                         [{"kind": "note", "text": "notes: Break all edges"}, {"kind": "note", "text": "notes: Deburr"}])
+
+    def test_a_hub_refusal_is_reported_as_json(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from unittest import mock
+
+        from lightspeed_agent.hub import HubError
+
+        with mock.patch.object(specify_pmi, "analyse", return_value={"holes": []}), \
+                mock.patch.object(specify_pmi, "reader_features", side_effect=HubError("not a solid")), \
+                redirect_stdout(StringIO()) as out:
+            code = specify_pmi.main(["analyse", str(PLATE), "--binary", "x", "--root", "r",
+                                     "--tenant", "t", "--actor", "a"])
+        self.assertEqual((code, json.loads(out.getvalue())), (2, {"status": "refused", "reason": "not a solid"}))
+
+    def test_a_hub_command_refused_by_the_reader_is_reported_as_json(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from unittest import mock
+
+        from lightspeed_agent.hub import Refused, ToolResult
+
+        refused = Refused(ToolResult(ok=False, summary="geometry is not a closed solid"))
+        with mock.patch.object(specify_pmi, "analyse", return_value={"holes": []}), \
+                mock.patch.object(specify_pmi, "reader_features", side_effect=refused), \
+                redirect_stdout(StringIO()) as out:
+            code = specify_pmi.main(["analyse", str(PLATE), "--binary", "x", "--root", "r",
+                                     "--tenant", "t", "--actor", "a"])
+        self.assertEqual((code, json.loads(out.getvalue())),
+                         (2, {"status": "refused", "reason": "geometry is not a closed solid"}))
+
+    def test_a_missing_binary_is_reported_as_json(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+
+        with tempfile.TemporaryDirectory() as folder, redirect_stdout(StringIO()) as out:
+            missing = Path(folder) / "specify-pmi"
+            code = specify_pmi.main(["analyse", str(PLATE), "--binary", str(missing)])
+        self.assertEqual((code, json.loads(out.getvalue())),
+                         (2, {"status": "refused", "reason": f"no specify-pmi at {missing}"}))
+
+    def test_a_non_finite_hole_is_refused(self):
+        feature = {"id": "holes:1", "family": "holes", "record": {"diameter": float("nan"), "depth": 1,
+                   "location": [0, 0, 0], "axis": [0, 0, 1]}}
+        with self.assertRaisesRegex(SpecifyPmiError, "finite"):
+            report(analysis("s", features=[feature]), "s")
+
+
+class CrossCheck(unittest.TestCase):
+    def test_the_same_hole_seen_from_either_end_agrees(self):
+        self.assertTrue(cross_check([pmi_hole()], [reader_hole()])["passed"])
+
+    def test_a_different_diameter_or_an_offset_axis_is_a_finding(self):
+        for reader in (reader_hole(diameter_mm=20.5), reader_hole(axis_origin_mm=[0.5, 0.0, -5.0]),
+                       reader_hole(through=False), reader_hole(axis_direction=[1.0, 0.0, 0.0])):
+            result = cross_check([pmi_hole()], [reader])
+            self.assertFalse(result["passed"])
+            self.assertEqual((result["only_specify_pmi"], result["only_reader"]), (["holes:6"], ["hole-1"]))
+
+    def test_coaxial_blind_holes_pair_by_where_they_start_and_end(self):
+        upper = pmi_hole(id="holes:upper", through=False, depth_mm=8.0, axis_point_mm=[0.0, 0.0, 20.0])
+        lower = pmi_hole(id="holes:lower", through=False, axis_point_mm=[0.0, 0.0, 0.0], axis_direction=[0.0, 0.0, 1.0])
+        reader = [reader_hole(id="hole-lower", through=False, axis_origin_mm=[0.0, 0.0, 0.0]),
+                  reader_hole(id="hole-upper", through=False, length_mm=8.0, axis_origin_mm=[0.0, 0.0, 12.0])]
+        self.assertEqual(cross_check([upper, lower], reader)["agreed"],
+                         [{"specify_pmi": "holes:upper", "reader": "hole-upper"},
+                          {"specify_pmi": "holes:lower", "reader": "hole-lower"}])
+        self.assertFalse(cross_check([upper], [reader_hole(id="hole-lower", through=False, length_mm=8.0,
+                                                           axis_origin_mm=[0.0, 0.0, 0.0])])["passed"])
+
+    def test_a_counterbored_holes_bore_starts_below_its_counterbore(self):
+        # As specify-pmi 0.4.0 and the reader see the Ø22 bore under a Ø32 x 4 counterbore in a 12 mm plate.
+        record = {"diameter": 22.0, "depth": 8.0, "bottom": "through", "location": [0.0, 0.0, 12.0],
+                  "axis": [0.0, 0.0, -1.0], "cbore": {"diameter": 32.0, "depth": 4.0, "faces": [13]},
+                  "spotface": None, "csink": None}
+        bored = specify_pmi.hole({"id": "holes:13.25", "record": record})
+        reader = [reader_hole(id="hole-bore", diameter_mm=22.0, length_mm=8.0, axis_origin_mm=[0.0, 0.0, 0.0]),
+                  reader_hole(id="hole-cbore", diameter_mm=32.0, length_mm=4.0, axis_origin_mm=[0.0, 0.0, 8.0])]
+        check = cross_check([bored], reader)
+        self.assertTrue(check["passed"], check)
+        self.assertEqual(check["agreed"], [{"specify_pmi": "holes:13.25:cbore", "reader": "hole-cbore"},
+                                           {"specify_pmi": "holes:13.25", "reader": "hole-bore"}])
+        self.assertFalse(cross_check([bored], reader[:1])["passed"])
+
+    def test_a_spotface_round_a_counterbore_is_nearest_the_rim(self):
+        record = {"diameter": 6.6, "depth": 6.0, "bottom": "through", "location": [0.0, 0.0, 12.0],
+                  "axis": [0.0, 0.0, -1.0], "cbore": {"diameter": 11.0, "depth": 5.0},
+                  "spotface": {"diameter": 20.0, "depth": 1.0}, "csink": None}
+        stepped = specify_pmi.hole({"id": "holes:1", "record": record})
+        reader = [reader_hole(id="bore", diameter_mm=6.6, length_mm=6.0, axis_origin_mm=[0.0, 0.0, 0.0]),
+                  reader_hole(id="cbore", diameter_mm=11.0, length_mm=5.0, axis_origin_mm=[0.0, 0.0, 6.0]),
+                  reader_hole(id="spotface", diameter_mm=20.0, length_mm=1.0, axis_origin_mm=[0.0, 0.0, 11.0])]
+        self.assertTrue(cross_check([stepped], reader)["passed"])
+
+    def test_a_hole_only_one_side_finds_is_a_finding(self):
+        self.assertEqual(cross_check([], [reader_hole()])["only_reader"], ["hole-1"])
+        self.assertEqual(cross_check([pmi_hole()], [])["only_specify_pmi"], ["holes:6"])
+
+
+@unittest.skipUnless(ENGINE, "set LSH_SPECIFY_PMI_TEST_BIN to the pinned specify-pmi release binary")
+class RealEngine(unittest.TestCase):
+    def test_the_plate_hole_matches_the_hub_reader(self):
+        from lightspeed_agent.hub import Hub
+
+        result = specify_pmi.analyse(Path(ENGINE), PLATE)
+        [hole] = result["holes"]
+        self.assertEqual((hole["diameter_mm"], hole["depth_mm"], hole["through"]), (20.0, 10.0, True))
+        self.assertIn("part.material", {q["id"] for q in result["questions"]})
+        with tempfile.TemporaryDirectory() as folder:
+            hub = Hub(Path(folder) / "data", "shop", "tester", lsh=lsh_path())
+            check = cross_check(result["holes"], specify_pmi.reader_features(hub, "plate", PLATE))
+        self.assertTrue(check["passed"], check)
+
+    def test_coaxial_blind_holes_match_the_hub_reader(self):
+        from lightspeed_agent.hub import Hub
+
+        for name in ("round_web.step", "two_blind_holes.step"):
+            result = specify_pmi.analyse(Path(ENGINE), FIXTURES / name)
+            with tempfile.TemporaryDirectory() as folder:
+                hub = Hub(Path(folder) / "data", "shop", "tester", lsh=lsh_path())
+                check = cross_check(result["holes"], specify_pmi.reader_features(hub, "part", FIXTURES / name))
+            self.assertTrue(check["passed"], (name, check))
+            self.assertEqual(len(check["agreed"]), 2, name)
+
+    def test_pmi_it_wrote_is_read_back_as_file_requirements(self):
+        with tempfile.TemporaryDirectory() as folder:
+            work = Path(folder)
+            answers = work / "answers.json"
+            answers.write_text(json.dumps({"part.material": "Aluminium 6061-T6", "part.surface_finish": "Ra 1.6"}))
+            written = work / "plate_pmi.step"
+            specify_pmi.run(specify_pmi.pinned(Path(ENGINE), specify_pmi.SPECIFY_PMI_SHA256),
+                            ["write", str(PLATE), str(answers), "--output", str(written)], work, 60)
+            result = specify_pmi.analyse(Path(ENGINE), written)
+        requirements = [d["requirement"] for d in result["requirements"]]
+        self.assertIn({"kind": "material", "spec": "Aluminium 6061-T6"}, requirements)
+        self.assertIn({"kind": "surface_finish", "ra_max": "1.6 um"}, requirements)
+        self.assertNotIn("part.material", {q["id"] for q in result["questions"]})
+
+
+if __name__ == "__main__":
+    unittest.main()
