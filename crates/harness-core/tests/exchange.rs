@@ -874,3 +874,20 @@ fn one_item_on_two_lines_imports_and_reads_back_as_two_lines() {
     );
     assert_eq!(lines(&hub, &them, &revision_of(&copied)), wanted);
 }
+
+#[test]
+fn a_description_column_names_the_item_and_unknown_columns_are_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let me = ctx("lightspeed", "mario");
+    create(&hub, &me, "frame");
+    let file = "Item,Qty,Description,Supplier\n1,4,M5 screw,fastener-co\n";
+    let result = ok(import(&hub, &me, "frame", Format::Csv, file));
+    assert_eq!(
+        result.metadata["catalogue_items_added"],
+        json!(["m5-screw"])
+    );
+    let not_imported = result.metadata["not_imported"].to_string();
+    assert!(not_imported.contains("Item"), "{not_imported}");
+    assert!(not_imported.contains("Supplier"), "{not_imported}");
+}

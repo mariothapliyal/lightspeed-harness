@@ -347,19 +347,18 @@ fn markdown_rows(text: &str) -> (Vec<(String, Vec<String>)>, Vec<String>) {
 /// into import rows, by column name.
 fn table_rows(rows: Vec<(String, Vec<String>)>) -> Result<ImportDoc> {
     let mut rows = rows.into_iter();
-    let header: Vec<String> = rows
-        .next()
-        .ok_or_else(|| bad("holds no table"))?
-        .1
-        .iter()
-        .map(|cell| cell.trim().to_lowercase())
-        .collect();
+    let raw = rows.next().ok_or_else(|| bad("holds no table"))?.1;
+    let header: Vec<String> = raw.iter().map(|cell| cell.trim().to_lowercase()).collect();
+    let read = std::cell::RefCell::new(BTreeSet::new());
+    // The first of `names`, in that order of preference, that the header holds.
     let column = |names: &[&str]| {
-        header
+        let found = names
             .iter()
-            .position(|cell| names.contains(&cell.as_str()))
+            .find_map(|name| header.iter().position(|cell| cell == name));
+        read.borrow_mut().extend(found);
+        found
     };
-    let name = column(&["name", "part", "item", "description"])
+    let name = column(&["name", "description", "part", "item"])
         .ok_or_else(|| bad("has no Name or Part column"))?;
     let quantity =
         column(&["quantity", "qty"]).ok_or_else(|| bad("has no Quantity or Qty column"))?;
@@ -375,6 +374,15 @@ fn table_rows(rows: Vec<(String, Vec<String>)>) -> Result<ImportDoc> {
         column(&["class", "section"]),
     );
     let mut doc = ImportDoc::default();
+    let read = read.into_inner();
+    for (at, title) in raw.iter().enumerate() {
+        if !read.contains(&at) && !title.trim().is_empty() {
+            doc.not_imported.push(format!(
+                "column {:?}: the importer does not read it",
+                title.trim()
+            ));
+        }
+    }
     for (at, cells) in rows {
         let cell = |at: Option<usize>| {
             at.and_then(|at| cells.get(at))
