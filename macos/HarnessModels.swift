@@ -1170,8 +1170,11 @@ struct BookDraft: Identifiable, Sendable {
     var allowance = ""
     var gstPercent = "15"
     var validity = "14"
+    /// True when it starts from a declared price book; the example numbers are only for a first one.
+    private(set) var isRevision = false
 
     init(book: PriceBook?, profiles: [String]) {
+        isRevision = book != nil
         if let book {
             materials = book.materials.keys.sorted().compactMap { name in
                 book.materials[name].map {

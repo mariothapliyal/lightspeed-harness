@@ -249,6 +249,7 @@ private struct ProfileEditor: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
+            DraftProblem(text: draft.problems.first)
             SheetFailure(banner: failure)
         } footer: {
             if !draft.isRevision {
@@ -256,7 +257,6 @@ private struct ProfileEditor: View {
                     .buttonStyle(GhostButtonStyle())
                     .help("Placeholder numbers to edit. They describe no real machine.")
             }
-            DraftProblem(text: draft.problems.first)
             Spacer()
             Button("Cancel") { dismiss() }.buttonStyle(GhostButtonStyle()).keyboardShortcut(.cancelAction)
             CommandButton("Declare…", systemImage: "checkmark", key: "shop", enabled: draft.profile != nil) { confirming = true }
@@ -346,12 +346,14 @@ private struct PriceBookEditor: View {
                 LabeledField(label: "GST · %") { TextField("15", text: $draft.gstPercent).fieldStyle().font(Typeface.mono(12)) }
                 LabeledField(label: "Valid · days") { TextField("14", text: $draft.validity).fieldStyle().font(Typeface.mono(12)) }
             }
+            DraftProblem(text: draft.problems.first)
             SheetFailure(banner: failure)
         } footer: {
-            Button("Fill example values") { fillExample() }
-                .buttonStyle(GhostButtonStyle())
-                .help("Placeholder numbers to edit. They are not real prices.")
-            DraftProblem(text: draft.problems.first)
+            if !draft.isRevision {
+                Button("Fill example values") { fillExample() }
+                    .buttonStyle(GhostButtonStyle())
+                    .help("Placeholder numbers to edit. They are not real prices.")
+            }
             Spacer()
             Button("Cancel") { dismiss() }.buttonStyle(GhostButtonStyle()).keyboardShortcut(.cancelAction)
             CommandButton("Declare…", systemImage: "checkmark", key: "shop", enabled: draft.book != nil) { confirming = true }
@@ -382,14 +384,16 @@ private struct PriceBookEditor: View {
     }
 }
 
-/// The first thing the hub would refuse in a draft, beside the Declare button.
+/// The first thing the hub would refuse in a draft, on its own row above the buttons so it is not cut.
 private struct DraftProblem: View {
     let text: String?
 
     var body: some View {
         if let text {
-            Image(systemName: "info.circle").font(.system(size: 11)).foregroundStyle(Palette.tertiary)
-            Text(text).font(Typeface.caption).foregroundStyle(Palette.secondary).lineLimit(2)
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Image(systemName: "info.circle").font(.system(size: 11)).foregroundStyle(Palette.tertiary)
+                Text(text).font(Typeface.caption).foregroundStyle(Palette.secondary).fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 }
