@@ -154,6 +154,16 @@ struct HarnessSmokeTest {
         precondition(Format.quoteQuantity(typed: "50", revision: 4) == 50 && Format.quoteQuantity(typed: nil, revision: 4) == 4
                      && Format.quoteQuantity(typed: "x", revision: 4) == 4 && Format.quoteQuantity(typed: "0", revision: nil) == nil,
                      "A quantity typed in the Quote step is the one quoted")
+        let staleBuild = JSON.object(["stale_lines": .number(1),
+                                      "lead_time": .object(["longest_stated_days": .number(3), "not_stated": .array([])])])
+        let currentBuild = JSON.object(["stale_lines": .number(0),
+                                        "lead_time": .object(["longest_stated_days": .number(3), "not_stated": .array([.string("A2")])])])
+        precondition(LeadTimeSummary(build: staleBuild).days == nil && !LeadTimeSummary(build: staleBuild).certain
+                     && LeadTimeSummary(build: staleBuild).caption == "Not known: 1 line uses a stale offer",
+                     "A lead time that rests on a stale offer is not shown")
+        precondition(LeadTimeSummary(build: currentBuild).days == 3 && !LeadTimeSummary(build: currentBuild).certain
+                     && LeadTimeSummary(build: currentBuild).caption == "1 line states none",
+                     "A current lead time is shown, with the lines that state none")
         precondition(OfferDraft.leadDays("14") == 14 && OfferDraft.leadDays("14 days") == nil
                      && OfferDraft.leadDays("2 weeks") == nil && OfferDraft.leadDays("4294967296") == nil,
                      "A lead time is a whole number of days the hub can hold")

@@ -1842,6 +1842,27 @@ struct ProductsModel: Sendable, Equatable {
     }
 }
 
+/// The lead-time tile of a cost roll-up. While a line is costed from a stale offer the longest lead
+/// time is not known: the hub's own lead-time check reads the same roll-up as uncertain.
+struct LeadTimeSummary: Sendable, Equatable {
+    let days: Int?
+    let caption: String
+    let certain: Bool
+
+    init(build: JSON) {
+        let stale = build["stale_lines"]?.int ?? 0
+        let unstated = build["lead_time"]?["not_stated"]?.array?.count ?? 0
+        if stale > 0 {
+            days = nil
+            caption = stale == 1 ? "Not known: 1 line uses a stale offer" : "Not known: \(stale) lines use a stale offer"
+        } else {
+            days = build["lead_time"]?["longest_stated_days"]?.int
+            caption = unstated == 0 ? "Every line states one" : "\(unstated) line\(unstated == 1 ? " states" : "s state") none"
+        }
+        certain = stale == 0 && unstated == 0
+    }
+}
+
 /// What a person enters to record a supplier's listing. Everything is checked
 /// here before it is sent, so a refusal never costs what was typed.
 struct OfferDraft: Sendable {

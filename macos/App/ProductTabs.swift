@@ -128,8 +128,7 @@ struct CostTab: View {
         let complete = build["complete"]?.bool ?? false
         let toBuy = build["priced_to_buy"]
         let used = build["priced_consumed"]
-        let lead = build["lead_time"]?["longest_stated_days"]?.int
-        let unstated = build["lead_time"]?["not_stated"]?.array?.count ?? 0
+        let lead = LeadTimeSummary(build: build)
         return HStack(spacing: Metric.gutter) {
             StatTile(label: complete ? "Cost to buy" : "Priced so far", value: money(toBuy, "ex_gst_cents"), unit: "ex GST",
                      caption: "\(money(toBuy, "incl_gst_cents")) incl GST · whole packs", tone: complete ? .positive : .warning, icon: "cart")
@@ -138,9 +137,8 @@ struct CostTab: View {
             StatTile(label: "Lines without a price", value: build["unpriced_lines"]?.int.map(String.init) ?? "—",
                      caption: "\(build["estimated_lines"]?.int.map(String.init) ?? "—") estimated · \(build["stale_lines"]?.int.map(String.init) ?? "—") stale",
                      tone: (build["unpriced_lines"]?.int ?? 0) > 0 ? .critical : .neutral, icon: "questionmark.circle")
-            StatTile(label: "Longest lead time", value: lead.map { "\($0)" } ?? "—", unit: lead == nil ? nil : "days",
-                     caption: unstated == 0 ? "Every line states one" : "\(unstated) line\(unstated == 1 ? "" : "s") state none",
-                     tone: unstated == 0 ? .neutral : .warning, icon: "clock")
+            StatTile(label: "Longest lead time", value: lead.days.map { "\($0)" } ?? "—", unit: lead.days == nil ? nil : "days",
+                     caption: lead.caption, tone: lead.certain ? .neutral : .warning, icon: "clock")
         }
     }
 
