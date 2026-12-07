@@ -5,6 +5,7 @@ Run once by hand with CadQuery 2.7.0 (OCCT 7.8.1); the outputs are committed so
 the test suite needs no CAD kernel. Expected values in the tests come from hand
 maths, not from this script.
 """
+import math
 import pathlib
 
 import cadquery as cq
@@ -105,6 +106,16 @@ PARTS = {
     .faces("<Z")
     .workplane()
     .hole(20, 10),
+    # 50 x 50 x 30 mm block with a 10 mm hole drilled 15 mm deep to its full diameter,
+    # ending in a 118 degree drill point.
+    "drilled_blind_hole": cq.Workplane("XY")
+    .box(50, 50, 30)
+    .cut(
+        cq.Workplane("XY", origin=(0, 0, 0))
+        .circle(5)
+        .extrude(15)
+        .union(cq.Solid.makeCone(5, 0, 5 / math.tan(math.radians(59)), cq.Vector(0, 0, 0), cq.Vector(0, 0, -1)))
+    ),
 }
 
 

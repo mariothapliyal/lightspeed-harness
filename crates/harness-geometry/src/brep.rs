@@ -791,19 +791,27 @@ fn features(model: &Model) -> Vec<Feature> {
     features
 }
 
-/// A hole is blind when a flat face bounded only by its own circle closes it.
+/// A hole is blind when one face closes it: a flat floor, a drill point or a ball end,
+/// bounded by the hole's own circle and lying wholly inside the bore.
 fn has_floor(model: &Model, cylinder: &Cylinder) -> bool {
     let size = cylinder.radius.max(1.0);
+    let on_axis = |p: Vec3| norm(cross(sub(p, cylinder.point), cylinder.direction));
+    let rim = |curve: &Curve| match curve {
+        Curve::Circle { frame, radius } => {
+            (radius - cylinder.radius).abs() <= 1e-9 * size && on_axis(frame.origin) <= 1e-7 * size
+        }
+        _ => false,
+    };
     model.solids.iter().flatten().any(|face| {
-        matches!(face.surface, Surface::Plane { .. })
+        let steps = || face.loops.iter().flatten();
+        !matches!(face.surface, Surface::Cylinder { .. })
             && face.loops.len() == 1
-            && face.loops.iter().flatten().all(|step| match &step.curve {
-                Curve::Circle { frame, radius } => {
-                    (radius - cylinder.radius).abs() <= 1e-9 * size
-                        && norm(cross(sub(frame.origin, cylinder.point), cylinder.direction))
-                            <= 1e-7 * size
-                }
-                _ => false,
+            && steps().any(|step| rim(&step.curve))
+            && steps().all(|step| {
+                (rim(&step.curve) || !matches!(step.curve, Curve::Circle { .. }))
+                    && [step.from, step.to]
+                        .into_iter()
+                        .all(|p| on_axis(p) <= cylinder.radius + 1e-7 * size)
             })
     })
 }

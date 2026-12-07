@@ -199,6 +199,22 @@ fn mesh_measurements_agree_with_hand_maths_and_the_exact_method() {
 }
 
 #[test]
+fn a_blind_hole_ending_in_a_drill_point_is_not_through() {
+    // The point's cone closes the hole as a flat floor would; the hole is the
+    // 15 mm drilled to full diameter, and the cone is left out of its length.
+    let features = inspect("drilled_blind_hole.step", "model/step", None).features;
+    let [hole] = features.as_slice() else {
+        panic!("{features:?}");
+    };
+    assert_eq!(hole.kind, FeatureKind::Hole);
+    assert!(
+        close(hole.diameter_mm, 10.0, 1e-9) && close(hole.length_mm, 15.0, 1e-9),
+        "{hole:?}"
+    );
+    assert_eq!(hole.through, Some(false));
+}
+
+#[test]
 fn feature_identifiers_are_stable_and_distinct() {
     let first = inspect("plate_with_hole.step", "model/step", None).features;
     let again = inspect("plate_with_hole.step", "model/step", None).features;
