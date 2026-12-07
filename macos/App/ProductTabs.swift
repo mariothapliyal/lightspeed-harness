@@ -498,7 +498,7 @@ private struct OfferSheet: View {
             HStack(alignment: .bottom, spacing: 12) {
                 LabeledField(label: "Price of one pack") { TextField("11.50", text: $draft.price).textFieldStyle(.plain).fieldStyle().frame(width: 110) }
                 LabeledField(label: "Currency") { TextField("NZD", text: $draft.currency).textFieldStyle(.plain).fieldStyle().frame(width: 70) }
-                LabeledField(label: "Price") { Segmented(options: [(true, "INCL GST"), (false, "EX GST")], selection: $draft.gstIncluded) }
+                LabeledField(label: "Price") { Segmented(options: [(Bool?.some(true), "INCL GST"), (Bool?.some(false), "EX GST")], selection: $draft.gstIncluded) }
                 LabeledField(label: "Pack holds · \(draft.packUnit)") { TextField("50", text: $draft.packSize).textFieldStyle(.plain).fieldStyle().frame(width: 100) }
             }
             LabeledField(label: "Saved copy of the listing · required") {

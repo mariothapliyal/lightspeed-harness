@@ -1838,7 +1838,8 @@ struct OfferDraft: Sendable {
     var url = ""
     var price = ""
     var currency = "NZD"
-    var gstIncluded = true
+    /// Whether the listed price includes GST; nothing is assumed until the person says.
+    var gstIncluded: Bool?
     var packSize = ""
     var packUnit = "each"
     var leadDays = ""
@@ -1896,6 +1897,7 @@ struct OfferDraft: Sendable {
             found.append("The price must be a number above zero, with up to 12 digits and 2 decimals, such as 11.50.")
         }
         if filled(price) && currencyCode == nil { found.append("The currency must be a three-letter code, such as NZD.") }
+        if filled(price) && gstIncluded == nil { found.append("Say whether the listed price includes GST or not.") }
         if filled(leadDays) && Self.leadDays(leadDays) == nil { found.append("The lead time must be a whole number of days, such as 14.") }
         if let capture, captureMediaType == nil {
             found.append("The system does not know the type of \(capture.lastPathComponent). Save the listing as a page (.html, .webarchive), .pdf, .txt or an image, or give the file an extension that says what it is.")
@@ -1912,7 +1914,7 @@ struct OfferDraft: Sendable {
             "supplier": .string(supplier.trimmingCharacters(in: .whitespaces)),
             "url": .string(link ?? url.trimmingCharacters(in: .whitespaces))
         ]
-        if let minor = minorUnits, let code = currencyCode {
+        if let minor = minorUnits, let code = currencyCode, let gstIncluded {
             fields["price"] = .object([
                 "minor_units": .number(Double(minor)), "currency": .string(code),
                 "gst": .string(gstIncluded ? "included" : "excluded")

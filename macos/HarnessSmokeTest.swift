@@ -153,7 +153,7 @@ struct HarnessSmokeTest {
                      && OfferDraft.leadDays("2 weeks") == nil && OfferDraft.leadDays("4294967296") == nil,
                      "A lead time is a whole number of days the hub can hold")
         var draft = OfferDraft(item: ItemRef(kind: "catalogue", reference: "m5"), supplier: "fastener-co",
-                               url: "HTTPS://example.com", price: "11.50", currency: "nzd ", packSize: "50",
+                               url: "HTTPS://example.com", price: "11.50", currency: "nzd ", gstIncluded: true, packSize: "50",
                                leadDays: "2 weeks", capture: URL(fileURLWithPath: "/tmp/listing.zzqx9"))
         precondition(draft.problems.count == 3 && !draft.isReady, "Link, lead time and a capture with no usable type are refused before sending")
         for (name, type) in [("a.HTML", "text/html"), ("a.jpeg", "image/jpeg"), ("a.pdf", "application/pdf"),
@@ -166,6 +166,12 @@ struct HarnessSmokeTest {
         draft.leadDays = "3"
         draft.capture = URL(fileURLWithPath: "/tmp/listing.HTML")
         precondition(draft.isReady && draft.currencyCode == "NZD", "A valid draft is ready, with the currency trimmed")
+        draft.gstIncluded = nil
+        precondition(!draft.isReady && draft.problems.contains { $0.contains("includes GST") } && draft.spec["price"] == nil,
+                     "A price with no GST basis chosen is not recorded, and nothing is assumed")
+        draft.gstIncluded = false
+        precondition(draft.isReady && draft.spec["price"]?["gst"]?.string == "excluded", "Ex GST is sent when chosen")
+        draft.gstIncluded = true
         precondition(draft.spec["url"]?.string == "https://example.com/m5" && draft.spec["lead_time_days"]?.int == 3
                      && draft.spec["price"]?["minor_units"]?.int == 1150 && draft.spec["price"]?["currency"]?.string == "NZD",
                      "The offer file holds what was typed, checked")
@@ -755,15 +761,15 @@ struct HarnessSmokeTest {
         }
         let screw = ItemRef(kind: "catalogue", reference: "m5-screw")
         let first = try record(OfferDraft(item: screw, supplier: "fastener-co", url: "https://example.com/m5", price: "11.50",
-                                          packSize: "50", leadDays: "3", capture: capture), as: workspace)
+                                          gstIncluded: true, packSize: "50", leadDays: "3", capture: capture), as: workspace)
         // A Safari page save is recorded under the system's type for it, which the CLI cannot tell from the name.
         let archive = root.appendingPathComponent("listing.webarchive")
         try Data("<html>M5 screw, pack of 50, $11.50</html>".utf8).write(to: archive)
-        _ = try record(OfferDraft(item: screw, supplier: "page-co", url: "https://example.com/p", price: "12.00",
+        _ = try record(OfferDraft(item: screw, supplier: "page-co", url: "https://example.com/p", price: "12.00", gstIncluded: true,
                                   packSize: "50", capture: archive), as: workspace)
         _ = try workspace.rejectOffer(first, reason: "- wrong pitch")
         let agent = workspace.with(tenant: workspace.tenant, actor: "agent-1")
-        let second = try record(OfferDraft(item: screw, supplier: "bolt-co", url: "https://example.com/b", price: "0.40",
+        let second = try record(OfferDraft(item: screw, supplier: "bolt-co", url: "https://example.com/b", price: "0.40", gstIncluded: true,
                                            packSize: "1", capture: capture), as: agent)
         _ = try workspace.approveOffer(second)
         let offers = try workspace.offers(for: screw).metadata["offers"]?.array ?? []
