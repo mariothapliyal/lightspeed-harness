@@ -19,9 +19,9 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Sequence
 
-SOLIDCRAFT_VERSION = "0.51.2"
+SOLIDCRAFT_VERSION = "0.57.0"
 # solidcraft-cli inside the official Linux x86_64 release tarball.
-SOLIDCRAFT_SHA256 = "a2d30d0dcf23e10d7f0bf9f0cf56915ffc30317cfbbaf36ce46211747cf6603a"
+SOLIDCRAFT_SHA256 = "d18c850d6e06f2190735f7f1794bb668ef92bad6757cc1481e376221bf9f5f52"
 CHECKER = {"cadquery": "2.7.0", "cadquery-ocp": "7.8.1.1.post1"}
 MAX_FILE_BYTES = 4 * 1024 * 1024
 MAX_SIZE_MM = 1000
