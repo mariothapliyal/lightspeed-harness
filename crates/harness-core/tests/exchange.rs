@@ -833,3 +833,44 @@ fn a_refused_row_does_not_mark_its_item_as_given_the_class_part() {
         "{result:#?}"
     );
 }
+
+#[test]
+fn one_item_on_two_lines_imports_and_reads_back_as_two_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let me = ctx("lightspeed", "mario");
+    create(&hub, &me, "frame");
+    // A third-party list naming the same screw in two sections.
+    let file = "Designator,Name,Quantity,Unit\nF1,M5 screw,4,each\nF2,M5 screw,2,each\n";
+    let first = ok(import(&hub, &me, "frame", Format::Csv, file));
+    assert!(
+        first.metadata["refused"].as_array().unwrap().is_empty(),
+        "{first:#?}"
+    );
+    assert_eq!(first.metadata["catalogue_items_added"], json!(["m5-screw"]));
+    let original = revision_of(&first);
+    let wanted = lines(&hub, &me, &original);
+    assert_eq!(wanted.len(), 2);
+    for (format, name) in [
+        (Format::Csv, "from-csv"),
+        (Format::Markdown, "from-markdown"),
+    ] {
+        let text = text_of(export(&hub, &me, &original, format, None));
+        create(&hub, &me, name);
+        let back = ok(import(&hub, &me, name, format, &text));
+        assert!(
+            back.metadata["refused"].as_array().unwrap().is_empty(),
+            "{format:?}: {back:#?}"
+        );
+        assert_eq!(lines(&hub, &me, &revision_of(&back)), wanted, "{format:?}");
+    }
+    let toml = text_of(export(&hub, &me, &original, Format::BomToml, None));
+    let them = ctx("other", "sam");
+    create(&hub, &them, "copy");
+    let copied = ok(import(&hub, &them, "copy", Format::BomToml, &toml));
+    assert!(
+        copied.metadata["refused"].as_array().unwrap().is_empty(),
+        "{copied:#?}"
+    );
+    assert_eq!(lines(&hub, &them, &revision_of(&copied)), wanted);
+}

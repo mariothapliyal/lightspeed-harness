@@ -531,6 +531,10 @@ impl ProductState {
         };
         let mut used: BTreeSet<Designator> =
             lines.iter().map(|line| line.designator.clone()).collect();
+        // The lines the revision already holds. A row for one of their items
+        // is refused, so the same file imported again adds nothing; two rows
+        // of the file may name one item, as a revision may hold it twice.
+        let carried = lines.len();
         let mut next_number = 1u32;
         let mut events = Vec::new();
         let mut adding: BTreeMap<CatalogueId, CatalogueItem> = BTreeMap::new();
@@ -638,9 +642,12 @@ impl ProductState {
                             ));
                             continue;
                         }
+                        // Added by an earlier row of this file: a second line of
+                        // the same item, when the rows agree on it.
+                        (None, Some(known)) if known == &content => {}
                         (None, Some(_)) => {
                             refuse(format!(
-                                "catalogue item {id} appears more than once in the file"
+                                "catalogue item {id} appears more than once in the file with different specifications"
                             ));
                             continue;
                         }
@@ -661,7 +668,7 @@ impl ProductState {
                     Item::Catalogue(id)
                 }
             };
-            if let Some(line) = lines.iter().find(|line| line.item == item) {
+            if let Some(line) = lines.iter().take(carried).find(|line| line.item == item) {
                 refuse(format!("the item is already line {}", line.designator));
                 continue;
             }
