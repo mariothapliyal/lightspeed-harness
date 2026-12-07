@@ -72,5 +72,5 @@ jobs:
       # A skipped real-engine test would pass unseen, so any skip fails the job.
       - run: |
           python -m unittest tests.test_fieldcraft -v 2>&1 | tee "$RUNNER_TEMP/fieldcraft.log"
-          ! grep -q "skipped" "$RUNNER_TEMP/fieldcraft.log"
+          ! grep -qE "\.\.\. skipped|skipped=" "$RUNNER_TEMP/fieldcraft.log"
         working-directory: python
