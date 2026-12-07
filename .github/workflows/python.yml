@@ -46,3 +46,28 @@ jobs:
           echo "LSH_SOLIDCRAFT_TEST_BIN=$RUNNER_TEMP/solidcraft-cli-0.57.0-linux-x86_64/solidcraft-cli" >> "$GITHUB_ENV"
       - run: python -m unittest discover -t . -s tests -p "test_solidcraft*.py" -v
         working-directory: python
+
+  fieldcraft:
+    # The FieldCraft worker's real-engine tests (known answers and whole-part DFM solves) against the pinned release.
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      FIELDCRAFT_TARBALL: fieldcraft-0.9.0-linux-x86_64.tar.gz
+      FIELDCRAFT_TARBALL_SHA256: f8b3b43436100e7c153410b88fbf70abb5e91f4b1881bb86f5755c64e0693dd7
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build -p harness-cli --locked
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Fetch the pinned FieldCraft CLI
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/$FIELDCRAFT_TARBALL" \
+            "https://github.com/tangency-labs/fieldcraft/releases/download/v0.9.0/$FIELDCRAFT_TARBALL"
+          echo "$FIELDCRAFT_TARBALL_SHA256  $RUNNER_TEMP/$FIELDCRAFT_TARBALL" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$FIELDCRAFT_TARBALL" -C "$RUNNER_TEMP"
+          echo "LSH_FIELDCRAFT_TEST_BIN=$RUNNER_TEMP/fieldcraft-0.9.0-linux-x86_64/bin/fieldcraft-cli" >> "$GITHUB_ENV"
+      - run: python -m unittest tests.test_fieldcraft -v
+        working-directory: python
