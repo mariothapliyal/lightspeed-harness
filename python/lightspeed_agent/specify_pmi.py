@@ -211,10 +211,10 @@ def same_axis(a: dict, b: dict, tol: float) -> bool:
 
 
 def pieces(pmi: dict) -> list[dict]:
-    """A hole's cylinders from its rim: any counterbore or spotface, then the bore below it."""
+    """A hole's cylinders from its rim, widest first: any spotface, counterbore, then the bore below them."""
     direction = unit(pmi["axis_direction"]) or [0.0, 0.0, 0.0]
     down, out = 0.0, []
-    for recess in pmi.get("recesses", []):
+    for recess in sorted(pmi.get("recesses", []), key=lambda r: -r["diameter_mm"]):
         out.append({"id": f"{pmi['id']}:{recess['kind']}", "diameter_mm": recess["diameter_mm"], "through": True,
                     "axis_point_mm": [p + d * down for p, d in zip(pmi["axis_point_mm"], direction)],
                     "axis_direction": pmi["axis_direction"], "length_mm": recess["depth_mm"]})

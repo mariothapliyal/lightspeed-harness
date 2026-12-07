@@ -150,6 +150,16 @@ class CrossCheck(unittest.TestCase):
                                            {"specify_pmi": "holes:13.25", "reader": "hole-bore"}])
         self.assertFalse(cross_check([bored], reader[:1])["passed"])
 
+    def test_a_spotface_round_a_counterbore_is_nearest_the_rim(self):
+        record = {"diameter": 6.6, "depth": 6.0, "bottom": "through", "location": [0.0, 0.0, 12.0],
+                  "axis": [0.0, 0.0, -1.0], "cbore": {"diameter": 11.0, "depth": 5.0},
+                  "spotface": {"diameter": 20.0, "depth": 1.0}, "csink": None}
+        stepped = specify_pmi.hole({"id": "holes:1", "record": record})
+        reader = [reader_hole(id="bore", diameter_mm=6.6, length_mm=6.0, axis_origin_mm=[0.0, 0.0, 0.0]),
+                  reader_hole(id="cbore", diameter_mm=11.0, length_mm=5.0, axis_origin_mm=[0.0, 0.0, 6.0]),
+                  reader_hole(id="spotface", diameter_mm=20.0, length_mm=1.0, axis_origin_mm=[0.0, 0.0, 11.0])]
+        self.assertTrue(cross_check([stepped], reader)["passed"])
+
     def test_a_hole_only_one_side_finds_is_a_finding(self):
         self.assertEqual(cross_check([], [reader_hole()])["only_reader"], ["hole-1"])
         self.assertEqual(cross_check([pmi_hole()], [])["only_specify_pmi"], ["holes:6"])
