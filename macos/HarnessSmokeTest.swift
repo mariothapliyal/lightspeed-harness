@@ -324,6 +324,11 @@ struct HarnessSmokeTest {
                      && shown(-0.007, -0.02).statement == "Diameter 20 mm  −0.007 / −0.02 mm"
                      && shown(0.03, 0.008).statement == "Diameter 20 mm  +0.03 / +0.008 mm",
                      "A deviation is printed with its own sign: \(shown(-0.007, -0.02).statement)")
+        let mixed = RequirementRecord(id: "m", json: .object(["content": .object([
+            "part": .string("p"), "requirement": .object(["kind": .string("dimension"), "measure": .string("diameter"),
+                "nominal": length(20, "mm"), "upper": length(0.021, "mm"), "lower": length(-0.0005, "in")])])]))
+        precondition(mixed.statement == "Diameter 20 mm  +0.021 mm / −0.0005 in",
+                     "A lower deviation in another unit keeps its unit in the statement: \(mixed.statement)")
         func tolerance(_ upper: Double, _ lower: Double) -> String {
             let record = shown(upper, lower)
             guard let stated = Tolerance(record.detail["upper"]).flatMap({ up in

@@ -238,6 +238,13 @@ struct Tolerance: Sendable, Equatable {
         return "\(sign)\(Format.exact(abs(value)))" + (withUnit ? " \(unit)" : "")
     }
 
+    /// "+0.021 / −0.007 mm" for deviations in one unit; each keeps its own unit when they differ.
+    static func band(upper: Tolerance, lower: Tolerance) -> String {
+        let shared = upper.unit == lower.unit
+        let text = "\(upper.deviation(upper: true, withUnit: !shared)) / \(lower.deviation(upper: false, withUnit: !shared))"
+        return text + (shared ? " \(upper.unit)" : "")
+    }
+
     /// Millimetres in one of a unit the hub writes (`units.rs`), or nil for any other.
     static func mmPerUnit(_ unit: String) -> Double? {
         switch unit {
@@ -288,7 +295,7 @@ struct RequirementRecord: Identifiable, Sendable, Equatable {
             let lower = Tolerance(detail["lower"])
             var text = "\(measure.capitalized) \(nominal?.text ?? "?")"
             if let upper, let lower {
-                text += "  \(upper.deviation(upper: true)) / \(lower.deviation(upper: false)) \(upper.unit)"
+                text += "  \(Tolerance.band(upper: upper, lower: lower))"
             }
             return text
         case "material":
@@ -620,10 +627,7 @@ struct Characteristic: Identifiable, Sendable {
 
     var toleranceText: String {
         guard let stated else { return "—" }
-        let shared = stated.upper.unit == stated.lower.unit
-        let upper = stated.upper.deviation(upper: true, withUnit: !shared)
-        let lower = stated.lower.deviation(upper: false, withUnit: !shared)
-        return "\(upper) / \(lower)" + (shared ? " \(stated.upper.unit)" : "")
+        return Tolerance.band(upper: stated.upper, lower: stated.lower)
     }
 
     /// Where the measurement sits in its tolerance band, 0 at the lower limit and 1 at the upper,
