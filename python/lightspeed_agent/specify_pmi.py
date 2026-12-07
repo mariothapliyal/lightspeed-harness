@@ -134,6 +134,11 @@ def hole(feature: dict) -> dict:
         "through": record.get("bottom") == "through",
         "axis_point_mm": vector(record.get("location"), "hole location"),
         "axis_direction": vector(record.get("axis"), "hole axis"),
+        "recesses": [
+            {"kind": kind, "diameter_mm": finite(recess.get("diameter"), f"{kind} diameter"),
+             "depth_mm": finite(recess.get("depth"), f"{kind} depth")}
+            for kind in ("cbore", "spotface") if isinstance(recess := record.get(kind), dict)
+        ],
     }
 
 
@@ -205,6 +210,20 @@ def same_axis(a: dict, b: dict, tol: float) -> bool:
     return math.dist(offset, [along * d for d in da]) <= tol
 
 
+def pieces(pmi: dict) -> list[dict]:
+    """A hole's cylinders from its rim: any counterbore or spotface, then the bore below it."""
+    direction = unit(pmi["axis_direction"]) or [0.0, 0.0, 0.0]
+    down, out = 0.0, []
+    for recess in pmi.get("recesses", []):
+        out.append({"id": f"{pmi['id']}:{recess['kind']}", "diameter_mm": recess["diameter_mm"], "through": True,
+                    "axis_point_mm": [p + d * down for p, d in zip(pmi["axis_point_mm"], direction)],
+                    "axis_direction": pmi["axis_direction"], "length_mm": recess["depth_mm"]})
+        down += recess["depth_mm"]
+    out.append({**pmi, "axis_point_mm": [p + d * down for p, d in zip(pmi["axis_point_mm"], direction)],
+                "length_mm": pmi["depth_mm"]})
+    return out
+
+
 def cross_check(pmi_holes: list[dict], reader_features: list[dict], tol: float = MATCH_TOL_MM) -> dict:
     """Pairs Specify PMI's holes with the reader's by axis line, extent along it, diameter and whether they go through."""
     reader = [
@@ -213,8 +232,8 @@ def cross_check(pmi_holes: list[dict], reader_features: list[dict], tol: float =
         for f in reader_features if f.get("kind") == "hole"
     ]
     agreed, only_pmi = [], []
-    for pmi in pmi_holes:
-        match = next((r for r in reader if same_hole({**pmi, "length_mm": pmi["depth_mm"]}, r, tol)), None)
+    for pmi in (piece for hole_ in pmi_holes for piece in pieces(hole_)):
+        match = next((r for r in reader if same_hole(pmi, r, tol)), None)
         if match is None:
             only_pmi.append(pmi["id"])
         else:

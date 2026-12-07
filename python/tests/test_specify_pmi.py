@@ -136,6 +136,20 @@ class CrossCheck(unittest.TestCase):
         self.assertFalse(cross_check([upper], [reader_hole(id="hole-lower", through=False, length_mm=8.0,
                                                            axis_origin_mm=[0.0, 0.0, 0.0])])["passed"])
 
+    def test_a_counterbored_holes_bore_starts_below_its_counterbore(self):
+        # As specify-pmi 0.4.0 and the reader see the Ø22 bore under a Ø32 x 4 counterbore in a 12 mm plate.
+        record = {"diameter": 22.0, "depth": 8.0, "bottom": "through", "location": [0.0, 0.0, 12.0],
+                  "axis": [0.0, 0.0, -1.0], "cbore": {"diameter": 32.0, "depth": 4.0, "faces": [13]},
+                  "spotface": None, "csink": None}
+        bored = specify_pmi.hole({"id": "holes:13.25", "record": record})
+        reader = [reader_hole(id="hole-bore", diameter_mm=22.0, length_mm=8.0, axis_origin_mm=[0.0, 0.0, 0.0]),
+                  reader_hole(id="hole-cbore", diameter_mm=32.0, length_mm=4.0, axis_origin_mm=[0.0, 0.0, 8.0])]
+        check = cross_check([bored], reader)
+        self.assertTrue(check["passed"], check)
+        self.assertEqual(check["agreed"], [{"specify_pmi": "holes:13.25:cbore", "reader": "hole-cbore"},
+                                           {"specify_pmi": "holes:13.25", "reader": "hole-bore"}])
+        self.assertFalse(cross_check([bored], reader[:1])["passed"])
+
     def test_a_hole_only_one_side_finds_is_a_finding(self):
         self.assertEqual(cross_check([], [reader_hole()])["only_reader"], ["hole-1"])
         self.assertEqual(cross_check([pmi_hole()], [])["only_specify_pmi"], ["holes:6"])
