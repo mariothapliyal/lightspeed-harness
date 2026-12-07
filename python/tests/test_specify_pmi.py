@@ -141,6 +141,21 @@ class Quote(unittest.TestCase):
                          (18, 66, "#8=DRAUGHTING_CALLOUT('\\X2\\2300\\X0\\20 H7',(#5));"))
         self.assertIsNone(specify_pmi.quote_callout(data, "\u230020 H8"))
 
+    def test_a_pattern_question_names_each_hole_so_a_resize_asks_again(self):
+        def part(diameter: float) -> dict:
+            members = [{"id": f"holes:{n}", "family": "holes",
+                        "record": {"diameter": diameter, "depth": 12.0, "bottom": "through",
+                                   "location": [x, 0.0, 12.0], "axis": [0.0, 0.0, -1.0]}}
+                       for n, x in ((7, -25.0), (14, 25.0))]
+            pattern = {"id": "hole_patterns.set:7.14", "family": "hole_patterns", "members": ["holes:7", "holes:14"]}
+            return report(analysis("s", features=[*members, pattern]), "s")
+
+        first = specify_pmi.describe_feature("hole_patterns.set:7.14", part(5.0))
+        self.assertEqual(first, "the pattern of the Ø5 hole 12 deep through at (-25, 0, 12), "
+                                "the Ø5 hole 12 deep through at (25, 0, 12)")
+        self.assertNotEqual(specify_pmi.describe_feature("hole_patterns.set:7.14", part(6.0)), first)
+        self.assertIsNone(specify_pmi.describe_feature("planes:0-5", part(5.0)))
+
     def test_a_roughness_goes_to_the_hub_as_a_length(self):
         self.assertEqual(specify_pmi.hub_requirement({"kind": "surface_finish", "ra_max": "1.6 um"}),
                          {"kind": "surface_finish", "ra_max": {"value": 1.6, "unit": "um"}})
@@ -268,7 +283,7 @@ class RealEngine(unittest.TestCase):
         self.assertNotIn("The file does not state part.material.", texts)
         tolerance = texts["The file does not state part.general_tolerance."]
         self.assertIn("'ISO 2768-m', a tool suggestion and not a requirement", tolerance["content"]["source"]["text"])
-        self.assertIn("The file does not state hole.function:holes:6 for the Ø20 through hole at (0, 0, 5).", texts)
+        self.assertIn("The file does not state hole.function:holes:6 for the Ø20 hole 10 deep through at (0, 0, 5).", texts)
         self.assertNotIn("note", kinds)
         self.assertEqual((again["requirements"], again["questions"]), ([], []))
         self.assertEqual(len(state["requirements"]), len(first["requirements"]))
@@ -321,7 +336,7 @@ class RealEngine(unittest.TestCase):
         texts = [state["questions"][q]["content"]["text"] for q in second["questions"]]
         self.assertTrue([t for t in texts if "7075-T6" in t and "6082-T6" in t and t.endswith("which holds?")], texts)
         self.assertTrue([t for t in texts if t.startswith("The file does not state hole.function:")
-                         and "for the Ø10 15 deep hole" in t], texts)
+                         and "for the Ø10 hole 15 deep at" in t], texts)
 
 
 if __name__ == "__main__":

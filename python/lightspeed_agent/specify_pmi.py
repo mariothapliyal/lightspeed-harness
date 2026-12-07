@@ -117,6 +117,8 @@ def report(raw: Any, source: str, sha256: str = SPECIFY_PMI_SHA256) -> dict:
         "engine": engine(sha256),
         "source_sha256": source,
         "holes": [hole(feature) for feature in raw.get("features") or [] if feature.get("family") == "holes"],
+        "hole_patterns": {feature.get("id"): list(feature.get("members") or [])
+                          for feature in raw.get("features") or [] if feature.get("family") == "hole_patterns"},
         "existing_pmi": raw.get("existing") or [],
         "requirements": file_requirements(stated),
         "questions": [
@@ -318,8 +320,17 @@ def describe_pmi(entry: dict) -> str:
 
 def describe_hole(hole_: dict) -> str:
     x, y, z = (round(v, 3) + 0.0 for v in hole_["axis_point_mm"])
-    depth = "through" if hole_["through"] else f"{hole_['depth_mm']:g} deep"
-    return f"the Ø{hole_['diameter_mm']:g} {depth} hole at ({x:g}, {y:g}, {z:g})"
+    through = " through" if hole_["through"] else ""
+    return f"the Ø{hole_['diameter_mm']:g} hole {hole_['depth_mm']:g} deep{through} at ({x:g}, {y:g}, {z:g})"
+
+
+def describe_feature(feature: str, result: dict) -> str | None:
+    """A hole or hole pattern by size and place, so a question about it changes when it does."""
+    holes = {h["id"]: h for h in result["holes"]}
+    if feature in holes:
+        return describe_hole(holes[feature])
+    members = [holes[m] for m in result.get("hole_patterns", {}).get(feature, []) if m in holes]
+    return f"the pattern of {', '.join(describe_hole(m) for m in members)}" if members else None
 
 
 def slot(requirement: dict) -> str | None:
@@ -356,7 +367,8 @@ def record(hub: Any, binary: Path, revision: str, step: Path, *, sha256: str = S
              for r in state.get("requirements", {}).values()]
     held = {(slot(r["content"]["requirement"]), json.dumps(r["content"]["requirement"], sort_keys=True))
             for r in state.get("requirements", {}).values()
-            if r["content"]["part"] == part and slot(r["content"]["requirement"])}
+            if r["content"]["part"] == part and r["content"].get("feature") is None
+            and slot(r["content"]["requirement"])}
     asked = {(q["content"]["part"], q["content"]["text"]) for q in state.get("questions", {}).values()}
     done: dict[str, list] = {"requirements": [], "questions": [], "already_recorded": []}
 
@@ -401,15 +413,14 @@ def record(hub: Any, binary: Path, revision: str, step: Path, *, sha256: str = S
             ask(f"The file states {described}; confirm it.", unquoted)
             continue
         keep({"kind": "note", "text": described}, quoted)
-    holes = {h["id"]: h for h in result["holes"]}
     for question in result["questions"]:
         if not question["id"].startswith(RAISED_QUESTIONS):
             continue
         said = f"Specify PMI {SPECIFY_PMI_VERSION} found no answer to {question['id']} in the file"
         if question["suggestion"]:
             said += f"; it suggests {question['suggestion']!r}, a tool suggestion and not a requirement"
-        hole_ = holes.get(question["id"].split(":", 1)[-1])
-        about = f" for {describe_hole(hole_)}" if hole_ else ""
+        about = describe_feature(question["id"].split(":", 1)[-1], result)
+        about = f" for {about}" if about else ""
         ask(f"The file does not state {question['id']}{about}.", said)
     for hole_id in check["only_specify_pmi"] + check["only_reader"]:
         ask(f"Specify PMI and the hub's STEP reader disagree on hole {hole_id}.",
