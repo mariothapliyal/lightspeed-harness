@@ -1149,6 +1149,24 @@ impl ProductState {
                 sections.push_str("| (the product has no confirmed requirement) | | | |\n");
                 not_proven.push(format!("Candidate {label}: the product has no confirmed requirement, so nothing is verified."));
             }
+            // An assumption answered differently since the candidate was
+            // added: its frozen figures and its rank rest on what was assumed.
+            for digest in &matrix.rejected {
+                if let Some(rejected) = self.verification.assumptions.get(*digest) {
+                    not_proven.push(format!(
+                        "Candidate {label} rests on an assumption that was answered differently: {} Assumed: {} Answered: {}",
+                        cell(&rejected.content.question),
+                        cell(&rejected.content.assumed),
+                        cell(
+                            rejected
+                                .answer
+                                .as_ref()
+                                .and_then(|answer| answer.answer.as_deref())
+                                .unwrap_or("(no text)")
+                        )
+                    ));
+                }
+            }
             for (_, open) in &matrix.open {
                 let question = cell(&open.content.question);
                 not_proven.push(format!(

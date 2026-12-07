@@ -2128,3 +2128,48 @@ fn the_packet_says_when_a_finalists_assembly_check_predates_the_interfaces() {
         "{packet}"
     );
 }
+
+#[test]
+fn the_packet_says_when_a_finalist_rests_on_an_assumption_since_answered_differently() {
+    let w = world();
+    let hub = &w.hub;
+    let f = box_fixture(hub);
+    let first = digest(
+        &ok(revise(hub, None, lines(&f.plate, 4), None)),
+        "product_revision",
+    );
+    let wall = assume(hub, "Is the wall timber?", &first);
+    let study = |command| product(hub, "agent-1", ProductCommand::Study(command));
+    ok(study(StudyCommand::Open {
+        study: StudyId::parse("walls").unwrap(),
+        content: serde_json::from_value(json!({
+            "product": "box", "question": "How many screws?", "fixed": [],
+            "measures": [{ "measure": "distinct_items", "better": "lower" }],
+            "budget": { "max_candidates": 5, "wall_minutes": 60 }
+        }))
+        .unwrap(),
+    }));
+    ok(study(StudyCommand::AddCandidate {
+        study: StudyId::parse("walls").unwrap(),
+        revision: first.clone(),
+        spend: Reported {
+            worker_seconds: Some(0),
+            model_cents: Some(0),
+        },
+        note: None,
+    }));
+    answer(hub, &wall, Some("No, brick."));
+    let packet = ok(study(StudyCommand::Conclude {
+        study: StudyId::parse("walls").unwrap(),
+    }))
+    .metadata["text"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let not_proven = &packet
+        [packet.find("## What is not proven").unwrap()..packet.find("## Finalists").unwrap()];
+    assert!(
+        not_proven.contains("rests on an assumption that was answered differently: Is the wall timber? Assumed: Yes. Answered: No, brick."),
+        "{packet}"
+    );
+}
