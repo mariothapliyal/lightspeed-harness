@@ -95,6 +95,7 @@ jobs:
           echo "LSH_SPECIFY_PMI_TEST_BIN=$RUNNER_TEMP/specify-pmi-v0.4.0-x86_64-unknown-linux-gnu/specify-pmi" >> "$GITHUB_ENV"
       # A skipped real-engine test would pass unseen, so any skip fails the job.
       - run: |
+          set -o pipefail
           python -m unittest discover -t . -s tests -p "test_specify_pmi*.py" -v 2>&1 | tee "$RUNNER_TEMP/specify-pmi.log"
           ! grep -qE "\.\.\. skipped|skipped=" "$RUNNER_TEMP/specify-pmi.log"
         working-directory: python
