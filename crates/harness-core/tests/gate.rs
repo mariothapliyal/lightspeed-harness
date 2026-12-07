@@ -1804,6 +1804,65 @@ fn an_assembly_check_recorded_without_its_reasons_is_never_acceptable() {
 }
 
 #[test]
+fn a_forged_acceptance_replays_only_where_planning_would_accept_it() {
+    let w = world();
+    let hub = &w.hub;
+    let f = box_fixture(hub);
+    let (revision, found) =
+        prototype_condition(hub, lines(&f.plate, 4), "assembly:completeness:uncertain");
+    assert_eq!(found["acceptable"], true);
+    // A forged check record with two `completeness` results: the first has
+    // no reasons (never acceptable), the second is the honest one. Planning
+    // reads the first, so replay must too.
+    let state = hub.state(&actor("mario").tenant).unwrap();
+    let mut content = state
+        .products
+        .assembly
+        .latest(&revision)
+        .unwrap()
+        .content
+        .clone();
+    let at = content
+        .checks
+        .iter()
+        .position(|result| result.check == "completeness")
+        .unwrap();
+    let mut first = content.checks[at].clone();
+    first.because = None;
+    content.checks.insert(at, first);
+    let acceptance = AcceptanceContent {
+        product_revision: revision,
+        level: Level::Prototype,
+        key: "assembly:completeness:uncertain".into(),
+        reason: "The bought box is fine.".into(),
+    };
+    let error = TenantState::replay(&forged(
+        w.root.path(),
+        &honest(w.root.path()),
+        "mario",
+        START,
+        vec![
+            ProductEvent::Assembly {
+                record: harness_core::assembly::AssemblyEvent::Checked { content },
+            },
+            ProductEvent::Gate {
+                record: GateEvent::Accepted {
+                    acceptance: acceptance.id().unwrap(),
+                    content: acceptance,
+                },
+            },
+        ],
+    ))
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("not a finding a person may accept"),
+        "{error}"
+    );
+}
+
+#[test]
 fn prototype_reports_an_out_of_date_assembly_check_and_refuses_to_accept_it() {
     let w = world();
     let hub = &w.hub;

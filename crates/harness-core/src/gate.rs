@@ -1286,13 +1286,16 @@ impl ProductState {
                     )
                 };
                 if content.level == Level::Prototype {
-                    // Only a finding the prototype gate reports as acceptable.
+                    // Only a finding the prototype gate reports as acceptable,
+                    // judged as planning judges it: the first condition with
+                    // the key.
                     let mut out = Collect::default();
                     self.gate_assembly(revision, &content.product_revision, &mut out);
                     if !out
                         .missing
                         .iter()
-                        .any(|condition| condition.key == content.key && condition.acceptable)
+                        .find(|condition| condition.key == content.key)
+                        .is_some_and(|condition| condition.acceptable)
                     {
                         return Err(refuse());
                     }
