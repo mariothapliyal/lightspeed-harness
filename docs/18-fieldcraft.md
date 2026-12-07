@@ -1,7 +1,7 @@
 ---
 title: "Harness: FieldCraft analysis"
 status: Approved
-last_updated_utc: 2026-12-07
+last_updated_utc: "2026-12-07"
 ---
 
 # FieldCraft analysis
@@ -26,7 +26,7 @@ Every result is stored as a hashed artifact with the FieldCraft version, the bin
 
 ## How it connects
 
-- **Agent side, not linked into the hub.** A Python worker in `python/lightspeed_agent` runs a pinned `fieldcraft-cli mcp` over stdio, as the [SolidCraft prototype](../python/README.md#solidcraft-edit-prototype-opt-in) runs `solidcraft-cli`: binary hash checked before running, `--automation-read-root` and `--automation-write-root` limited to the job folder, `max_dofs` lowered, a wall-clock timeout, no network. The Rust hub only stores and replays what the worker returns. This keeps FieldCraft's release cadence, GPU and UI dependencies and SolidCraft kernel out of the hub's build, and lets the pin move as new capabilities ship.
+- **Agent side, not linked into the hub.** A Python worker in `python/lightspeed_agent` runs a pinned `fieldcraft-cli mcp` over stdio, as the [SolidCraft edit worker](../python/README.md#solidcraft-edit-worker) runs `solidcraft-cli`: binary hash checked before running, `--automation-read-root` and `--automation-write-root` limited to the job folder, `max_dofs` lowered, a wall-clock timeout, no network. The Rust hub only stores and replays what the worker returns. This keeps FieldCraft's release cadence, GPU and UI dependencies and SolidCraft kernel out of the hub's build, and lets the pin move as new capabilities ship.
 - **Faces are chosen by geometry, not by name.** FieldCraft names imported STEP faces `F1:face:0`, `F1:face:1`, … in file order. These are not stable across revisions, so the worker picks faces from the harness's own feature records (normal and centroid) and checks them with `geometry.centre` before building sets.
 - **Loads come from the harness.** Cutting force from `harness-cutting`, material from the declared material record, supports from the job manifest's fixtures. FieldCraft gets no defaults.
 - **Our own oracle first.** Before any result is recorded, the worker passes harness test cases with closed-form answers (a cantilevered wall, a clamped plate, a cantilever's first frequency) and a mesh-refinement check that the reported number has converged.
