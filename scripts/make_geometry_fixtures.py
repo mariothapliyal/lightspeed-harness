@@ -176,6 +176,18 @@ PARTS = {
         .union(cq.Solid.makeCone(5, 0, 5 / math.tan(math.radians(59)), cq.Vector(0, 0, 0), cq.Vector(0, 0, -1)))
     )
     .cut(cq.Workplane("XY", origin=(15, 0, -10)).box(30, 60, 20)),
+    # A 24 mm shaft 60 mm long along X with a flat milled 2 mm deep on top, and a 10 mm hole
+    # drilled from the flat 20 mm to a 118 degree point that breaks out through the round underside.
+    "drill_point_shaft": cq.Workplane("YZ", origin=(-30, 0, 0))
+    .circle(12)
+    .extrude(60)
+    .cut(cq.Workplane("XY", origin=(0, 0, 10)).box(70, 30, 5, centered=(True, True, False)))
+    .cut(
+        cq.Workplane("XY", origin=(0, 0, -10))
+        .circle(5)
+        .extrude(25)
+        .union(cq.Solid.makeCone(5, 0, 5 / math.tan(math.radians(59)), cq.Vector(0, 0, -10), cq.Vector(0, 0, -1)))
+    ),
 }
 
 
