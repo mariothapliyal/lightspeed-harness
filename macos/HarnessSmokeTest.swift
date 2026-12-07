@@ -335,9 +335,18 @@ struct HarnessSmokeTest {
         precondition(tolerance(-0.007, -0.02) == "−0.007 / −0.02 mm" && tolerance(0.021, 0) == "+0.021 / −0 mm"
                      && tolerance(0.03, 0.008) == "+0.03 / +0.008 mm" && !tolerance(-0.007, -0.02).contains("+-"),
                      "The Inspect table prints the same signs: \(tolerance(-0.007, -0.02))")
-        let plus = DimensionDraft(nominal: "20", upper: "0.021", lower: "+0.008", unit: "mm")
-        precondition(plus.arguments == nil && plus.problems.contains { $0.contains("sent as typed") && $0.contains("-0.008") },
-                     "An explicit + on the lower deviation is refused with how to write it: \(plus.problems)")
+        // An explicit "+" on the lower deviation is recorded above the nominal; bare digits stay below it.
+        let plus = DimensionDraft(nominal: "20", upper: "+0.035", lower: "+0.022", unit: "mm")
+        precondition(plus.arguments.map { [$0.upper, $0.lower] } == ["0.035 mm", "0.022 mm"] && plus.problems.isEmpty
+                     && plus.preview == "RECORDS 20 mm  +0.035 mm  +0.022 mm (above the nominal)",
+                     "A + on the lower deviation is sent positive and the preview says so: \(String(describing: plus.arguments)) \(plus.preview)")
+        let bare = DimensionDraft(nominal: "20", upper: "0.021", lower: "0.008", unit: "mm")
+        precondition(bare.arguments?.lower == "-0.008 mm" && bare.preview == "RECORDS 20 mm  +0.021 mm  −0.008 mm",
+                     "Bare digits on the lower deviation stay negative: \(bare.preview)")
+        precondition(DimensionDraft(nominal: "20", upper: "0.021", lower: "+", unit: "mm").arguments == nil
+                     && DimensionDraft(nominal: "20", upper: "0.021", lower: "+x", unit: "mm").arguments == nil
+                     && DimensionDraft(nominal: "20", upper: "0.021", lower: "+0", unit: "mm").arguments?.lower == "0 mm",
+                     "A lone + is not a number, and +0 is zero")
         let prefilled = DimensionDraft(unit: "in").prefill(mm: 20)
         precondition(DimensionDraft(nominal: prefilled, unit: "in").arguments != nil && Double(prefilled) == 20 / 25.4,
                      "A prefilled size is in the chosen unit and can be sent as it is: \(prefilled)")

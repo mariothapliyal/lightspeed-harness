@@ -295,7 +295,10 @@ private struct DimensionForm: View {
                             .fieldStyle().font(Typeface.mono(12))
                     }
                     LabeledField(label: "+ Upper") { TextField("0.021", text: $draft.upper).fieldStyle().font(Typeface.mono(12)) }
-                    LabeledField(label: "− Lower") { TextField("0", text: $draft.lower).fieldStyle().font(Typeface.mono(12)) }
+                    LabeledField(label: "− Lower") {
+                        TextField("0", text: $draft.lower).fieldStyle().font(Typeface.mono(12))
+                            .help("Digits alone are recorded below the nominal. Type + to record a lower deviation above it.")
+                    }
                     LabeledField(label: "Unit") {
                         Segmented(options: [("mm", "MM"), ("um", "µM"), ("in", "IN")], selection: $draft.unit)
                             .onChange(of: draft.unit) { _ in prefill() }
@@ -306,7 +309,7 @@ private struct DimensionForm: View {
                 }
                 ForEach(draft.problems, id: \.self) { Text($0).font(Typeface.caption).foregroundStyle(Palette.warning) }
                 HStack {
-                    Text(preview).font(Typeface.mono(10.5)).foregroundStyle(Palette.tertiary)
+                    Text(draft.preview).font(Typeface.mono(10.5)).foregroundStyle(Palette.tertiary)
                     Spacer()
                     Button("Record dimension") { submit() }
                         .buttonStyle(PrimaryButtonStyle())
@@ -337,15 +340,6 @@ private struct DimensionForm: View {
 
     private var valid: Bool {
         draft.arguments != nil && !said.trimmingCharacters(in: .whitespaces).isEmpty
-    }
-
-    /// What will be recorded, exactly as it will be sent.
-    private var preview: String {
-        guard let arguments = draft.arguments else { return "Enter a nominal size" }
-        func signed(_ text: String, positive: String) -> String {
-            text.hasPrefix("-") ? "−" + text.dropFirst() : positive + text
-        }
-        return "RECORDS \(arguments.nominal)  \(signed(arguments.upper, positive: "+"))  \(signed(arguments.lower, positive: "−"))"
     }
 
     /// Fills the nominal from the chosen feature, in the chosen unit, until the person types one.

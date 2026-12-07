@@ -751,13 +751,14 @@ struct DimensionDraft: Sendable, Equatable {
         return "\(negative ? "-" : "")\(digits) \(unit)"
     }
 
-    /// The lower deviation, always below the nominal: "0.0015" and "-0.0015" both send "-0.0015".
-    /// An explicit "+" is refused, not turned into a minus.
+    /// The lower deviation: below the nominal unless it is typed with an explicit "+", so "0.0015" and
+    /// "-0.0015" both send "-0.0015" and "+0.0015" sends "0.0015".
     var lowerText: String? {
         let typed = lower.trimmingCharacters(in: .whitespaces)
         if typed.isEmpty { return "0 \(unit)" }
-        guard !typed.hasPrefix("+"), let digits = Self.magnitude(typed) else { return nil }
-        return Self.isZero(digits) ? "0 \(unit)" : "-\(digits) \(unit)"
+        guard let digits = Self.magnitude(typed) else { return nil }
+        if Self.isZero(digits) { return "0 \(unit)" }
+        return typed.hasPrefix("+") ? "\(digits) \(unit)" : "-\(digits) \(unit)"
     }
 
     /// The three lengths for `add-dimension`, or nil while one cannot be sent as typed.
@@ -772,15 +773,23 @@ struct DimensionDraft: Sendable, Equatable {
         if !nominal.trimmingCharacters(in: .whitespaces).isEmpty && nominalText == nil {
             found.append("The nominal must be a number such as 20 or 0.7874, with a point for decimals.")
         }
-        let typedLower = lower.trimmingCharacters(in: .whitespaces)
-        let plusLower = typedLower.hasPrefix("+") && Self.magnitude(typedLower) != nil
-        if plusLower {
-            found.append("The lower deviation is sent as typed, below the nominal: write 0.008 or -0.008, not +0.008.")
-        }
-        if upperText == nil || (lowerText == nil && !plusLower) {
+        if upperText == nil || lowerText == nil {
             found.append("Each deviation must be a number such as 0.021, with a point for decimals.")
         }
         return found
+    }
+
+    /// What will be recorded, exactly as it will be sent: a lower deviation above the nominal says so.
+    var preview: String {
+        guard let arguments else { return "Enter a nominal size" }
+        func isZero(_ text: String) -> Bool { Self.isZero(text.split(separator: " ").first.map(String.init) ?? "") }
+        func shown(_ text: String, zero: String) -> String {
+            if text.hasPrefix("-") { return "−" + text.dropFirst() }
+            return (isZero(text) ? zero : "+") + text
+        }
+        let above = !arguments.lower.hasPrefix("-") && !isZero(arguments.lower)
+        return "RECORDS \(arguments.nominal)  \(shown(arguments.upper, zero: "+"))  \(shown(arguments.lower, zero: "−"))"
+            + (above ? " (above the nominal)" : "")
     }
 
     /// Fills the nominal from the chosen feature's size until the person has typed one. With no size
