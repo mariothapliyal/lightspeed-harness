@@ -648,14 +648,21 @@ impl ProductState {
                         .catalogue
                         .get(&id)
                         .map(|record| &record.content);
-                    let same_name = |known: &CatalogueItem| known.name == content.name;
+                    // A table carries no attributes, so the name, and the
+                    // class and standard where the row states them, are what
+                    // it can agree on.
+                    let agrees = |known: &CatalogueItem| {
+                        known.name == content.name
+                            && row.class.as_ref().is_none_or(|class| class == &known.class)
+                            && row
+                                .standard
+                                .as_ref()
+                                .is_none_or(|standard| known.standard.as_ref() == Some(standard))
+                    };
                     match (existing, adding.get(&id)) {
-                        // A table carries no attributes, so the name is what it can agree on.
                         (Some(known), _)
                             if known == &content
-                                || (content.attributes.is_empty()
-                                    && row.class.is_none()
-                                    && same_name(known)) =>
+                                || (content.attributes.is_empty() && agrees(known)) =>
                         {
                             reusing = Some(id.to_string());
                         }

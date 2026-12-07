@@ -932,3 +932,45 @@ fn a_long_measure_reads_back_exactly_through_bom_toml() {
     let theirs = hub.state(&them.tenant).unwrap().products.sourcing.catalogue;
     assert_eq!(theirs, ours, "{toml}");
 }
+
+#[test]
+fn a_row_with_a_class_reuses_an_item_with_attributes_of_that_name_and_class() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let me = ctx("lightspeed", "mario");
+    ok(product(
+        &hub,
+        &me,
+        ProductCommand::Sourcing(SourcingCommand::AddCatalogueItem {
+            item: CatalogueId::parse("m5-screw").unwrap(),
+            content: serde_json::from_value(json!({
+                "name": "M5 screw", "class": "screw",
+                "attributes": { "thread": { "text": "M5" } }
+            }))
+            .unwrap(),
+        }),
+    ));
+    create(&hub, &me, "frame");
+    let reused = ok(import(
+        &hub,
+        &me,
+        "frame",
+        Format::Csv,
+        "Name,Qty,Class\nM5 screw,4,screw\n",
+    ));
+    assert!(
+        reused.metadata["refused"].as_array().unwrap().is_empty(),
+        "{reused:#?}"
+    );
+    assert_eq!(reused.metadata["catalogue_items_added"], json!([]));
+    // Another class is another item.
+    create(&hub, &me, "other");
+    let refused = import(
+        &hub,
+        &me,
+        "other",
+        Format::Csv,
+        "Name,Qty,Class\nM5 screw,4,bolt\n",
+    );
+    assert!(!refused.ok, "{refused:#?}");
+}
