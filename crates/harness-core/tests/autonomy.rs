@@ -987,6 +987,24 @@ fn at_d0_an_agent_changes_no_design_but_still_reads_and_proposes() {
         "add a study candidate",
         before,
     );
+    let define = |who: &str, name: &str| {
+        product(
+            hub,
+            who,
+            ProductCommand::Assembly(AssemblyCommand::DefineInterface {
+                content: serde_json::from_value(
+                    json!({ "product": "box", "name": name, "a": "P1", "b": "F1", "holes": 4 }),
+                )
+                .unwrap(),
+            }),
+        )
+    };
+    refused_writes_nothing(
+        hub,
+        &define("agent-1", "joint"),
+        "define an interface",
+        before,
+    );
     // Reading and proposing still work.
     ok(product(
         hub,
@@ -1018,6 +1036,7 @@ fn at_d0_an_agent_changes_no_design_but_still_reads_and_proposes() {
     ok(submit(hub, "agent-1", "plate", "plate = box(100, 60, 14)"));
     ok(revise(hub, "agent-1", &second, 8, &f.plate));
     ok(add_candidate(hub, "agent-1", "early", &f.first));
+    ok(define("agent-1", "joint"));
     hub.verify(&actor("mario").tenant).unwrap();
 }
 

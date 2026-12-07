@@ -1389,6 +1389,11 @@ impl ProductState {
                 DesignLevel::D1,
                 "record a product revision",
             ),
+            // Redefining an interface needs a named person (`needs_person`);
+            // defining a new one is a design change, like a revision.
+            ProductEvent::Assembly {
+                record: crate::assembly::AssemblyEvent::InterfaceDefined { content },
+            } => self.agent_needs(actor, &content.product, DesignLevel::D1, "define an interface"),
             ProductEvent::Design {
                 record: crate::design::DesignEvent::Submitted { content, .. },
             } => self.agent_may_submit(
