@@ -116,6 +116,14 @@ PARTS = {
         .extrude(15)
         .union(cq.Solid.makeCone(5, 0, 5 / math.tan(math.radians(59)), cq.Vector(0, 0, 0), cq.Vector(0, 0, -1)))
     ),
+    # Two 50 x 50 x 10 mm plates, two solids touching at z = 10, each with a 10 mm through
+    # hole on one axis.
+    "stacked_plates": cq.Workplane("XY").newObject(
+        [
+            cq.Workplane("XY", origin=(0, 0, z)).box(50, 50, 10, centered=(True, True, False)).faces(">Z").workplane().hole(10).val()
+            for z in (0, 10)
+        ]
+    ),
     # 50 x 50 x 30 mm block split by a 10 mm gap (x from -25 to 15, z from -5 to 5) into two
     # walls, with one 10 mm axis through both: a hole through the top wall, and below the gap
     # a hole drilled 5 mm into the bottom wall ending in a 118 degree drill point.

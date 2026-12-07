@@ -259,6 +259,21 @@ fn holes_that_cross_are_each_found_whole() {
 }
 
 #[test]
+fn holes_in_touching_solids_are_one_each() {
+    let features = inspect("stacked_plates.step", "model/step", None).features;
+    let mut found: Vec<(f64, f64, Option<bool>)> = features
+        .iter()
+        .map(|f| (f.axis_origin_mm[2], f.length_mm, f.through))
+        .collect();
+    found.sort_by(|a, b| a.0.total_cmp(&b.0));
+    assert_eq!(
+        found,
+        [(0.0, 10.0, Some(true)), (10.0, 10.0, Some(true))],
+        "{features:?}"
+    );
+}
+
+#[test]
 fn feature_identifiers_are_stable_and_distinct() {
     let first = inspect("plate_with_hole.step", "model/step", None).features;
     let again = inspect("plate_with_hole.step", "model/step", None).features;

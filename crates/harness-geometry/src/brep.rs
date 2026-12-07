@@ -694,6 +694,8 @@ fn topology_problems(faces: &[Face], size: f64) -> Vec<String> {
 }
 
 struct Cylinder {
+    /// Which solid of the model its faces are on; a hole never runs from one solid into another.
+    solid: usize,
     kind: FeatureKind,
     radius: f64,
     point: Vec3,
@@ -708,7 +710,8 @@ struct Cylinder {
 impl Cylinder {
     fn joins(&self, other: &Cylinder) -> bool {
         let size = self.radius.max(1.0);
-        self.kind == other.kind
+        self.solid == other.solid
+            && self.kind == other.kind
             && (self.radius - other.radius).abs() <= 1e-9 * size
             && distance(self.point, other.point) <= 1e-7 * size
             && dot(self.direction, other.direction) > 1.0 - 1e-12
@@ -738,7 +741,12 @@ impl Cylinder {
 
 fn features(model: &Model) -> Vec<Feature> {
     let mut found: Vec<Cylinder> = Vec::new();
-    for face in model.solids.iter().flatten() {
+    for (solid, face) in model
+        .solids
+        .iter()
+        .enumerate()
+        .flat_map(|(solid, faces)| faces.iter().map(move |face| (solid, face)))
+    {
         let Surface::Cylinder { frame, radius } = &face.surface else {
             continue;
         };
@@ -785,6 +793,7 @@ fn features(model: &Model) -> Vec<Feature> {
             })
             .collect();
         let mut cylinder = Cylinder {
+            solid,
             kind,
             radius: *radius,
             point,
