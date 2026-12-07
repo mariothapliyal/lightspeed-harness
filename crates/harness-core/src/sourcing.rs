@@ -677,6 +677,12 @@ impl SourcingState {
                 if content.per.value.micro() == 0 {
                     return Err(Error::invalid("estimate", "the amount it is for is zero"));
                 }
+                if content.cents_ex_gst == 0 {
+                    return Err(Error::invalid(
+                        "estimate",
+                        "the estimate is zero; a line is never estimated as free, so give a cost above zero",
+                    ));
+                }
                 nonblank("estimate reason", &content.reason)
             }
         }

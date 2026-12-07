@@ -691,6 +691,16 @@ fn bad_sourcing_records_are_refused_and_write_nothing() {
             sourcing(
                 hub,
                 "agent-1",
+                json!({ "do": "estimate", "content": {
+                    "item": { "catalogue": "m5x16-cap-screw" }, "per": { "value": 1, "unit": "each" }, "cents_ex_gst": 0, "reason": "A guess."
+                }}),
+            ),
+            "the estimate is zero",
+        ),
+        (
+            sourcing(
+                hub,
+                "agent-1",
                 json!({ "do": "show", "offer": Digest::of(b"never recorded") }),
             ),
             "not found",
