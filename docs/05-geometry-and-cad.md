@@ -44,7 +44,7 @@ Two styles, both supported through one command set:
 
 Either way, an edit produces a new revision plus a digest: bodies, volume, bounding box, face count and any failing features.
 
-The [opt-in SolidCraft prototype](../python/README.md#solidcraft-edit-prototype-opt-in) checks one native clearance-hole or radiused-pocket edit against a STEP prediction, then screens the edited feature against staff-supplied wall, floor and depth limits within conservative prototype bounds. The pocket floor check includes the material below the wall. It produces a candidate for staff review, not a hub mutation, customer-facing edit command or approval to generate toolpaths. It does not change the default geometry worker or establish general feature or tolerance preservation.
+The SolidCraft [edit worker](../python/README.md#solidcraft-edit-worker) checks one native clearance-hole or radiused-pocket edit against a STEP prediction made by CadQuery/OCCT, then screens the edited feature against staff-supplied wall, floor and depth limits within conservative bounds. The pocket floor check includes the material below the wall. Given a parent revision, it records the checked candidate through the hub as a child revision, and the hub's own STEP reader measures that revision against the prediction. It is not a customer-facing edit command or approval to generate toolpaths. Two edit kinds on native parts do not qualify SolidCraft or establish general feature or tolerance preservation.
 
 ## Feature identity
 

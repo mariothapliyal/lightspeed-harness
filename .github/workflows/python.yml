@@ -22,3 +22,27 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - run: python -m unittest discover -t . -s tests -v
         working-directory: python
+  solidcraft:
+    # The edit worker against the pinned SolidCraft release and the pinned CadQuery checker.
+    runs-on: ubuntu-latest
+    env:
+      SOLIDCRAFT_TARBALL: solidcraft-cli-0.57.0-linux-x86_64.tar.gz
+      SOLIDCRAFT_TARBALL_SHA256: 4550745e78cf9b00a900ab34af0cf15d080a86d4bec911172d19a7765cb6887d
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build -p harness-cli --locked
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install cadquery==2.7.0 cadquery-ocp==7.8.1.1.post1
+      - name: Fetch the pinned SolidCraft CLI
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/$SOLIDCRAFT_TARBALL" \
+            "https://github.com/tangency-labs/solidcraft/releases/download/v0.57.0/$SOLIDCRAFT_TARBALL"
+          echo "$SOLIDCRAFT_TARBALL_SHA256  $RUNNER_TEMP/$SOLIDCRAFT_TARBALL" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$SOLIDCRAFT_TARBALL" -C "$RUNNER_TEMP"
+          echo "LSH_SOLIDCRAFT_TEST_BIN=$RUNNER_TEMP/solidcraft-cli-0.57.0-linux-x86_64/solidcraft-cli" >> "$GITHUB_ENV"
+      - run: python -m unittest tests.test_solidcraft -v
+        working-directory: python
