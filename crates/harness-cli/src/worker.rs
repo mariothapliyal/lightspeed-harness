@@ -630,7 +630,9 @@ impl ProcessWorker {
             }
             prepare(&work)?;
             // What `lsh` put in the area; the worker may add `area_growth`.
-            let (bytes, entries) = area_size(&work, (u64::MAX, u64::MAX));
+            let (bytes, entries) = area_size(&work, (u64::MAX, u64::MAX)).map_err(|folder| {
+                self.bad(format!("its work area {} cannot be read", folder.display()))
+            })?;
             let most = (
                 bytes.saturating_add(self.area_growth.0),
                 entries.saturating_add(self.area_growth.1),
@@ -673,7 +675,16 @@ impl ProcessWorker {
                 }
                 if measured.elapsed() >= AREA_CHECK {
                     measured = Instant::now();
-                    let (bytes, entries) = area_size(&work, most);
+                    let measured_size = area_size(&work, most);
+                    if let Err(hidden) = &measured_size {
+                        stop_group(&mut child);
+                        let _ = child.wait();
+                        return Err(self.bad(format!(
+                            "it made a folder in its work area that lsh cannot read ({}), and it was stopped; a worker leaves every folder it makes readable",
+                            hidden.strip_prefix(&work).unwrap_or(hidden).display()
+                        )));
+                    }
+                    let (bytes, entries) = measured_size.unwrap_or_default();
                     if bytes > most.0 || entries > most.1 {
                         stop_group(&mut child);
                         let _ = child.wait();
@@ -796,14 +807,18 @@ fn write_request(work: &Path, request: &serde_json::Value) -> Result<(), Error> 
 }
 
 /// The bytes (file lengths) and entries under `folder`, never following a
-/// link. The count stops once either passes `most`. A folder that cannot be
-/// read is counted as one entry and not looked into.
-fn area_size(folder: &Path, most: (u64, u64)) -> (u64, u64) {
+/// link. The count stops once either passes `most`. A folder removed during
+/// the count is skipped; a folder that is there but cannot be listed (the
+/// worker took away its permissions, which would hide what it writes there)
+/// is given back as the error.
+fn area_size(folder: &Path, most: (u64, u64)) -> Result<(u64, u64), PathBuf> {
     let (mut bytes, mut entries) = (0u64, 0u64);
     let mut folders = vec![folder.to_path_buf()];
     while let Some(folder) = folders.pop() {
-        let Ok(listing) = fs::read_dir(&folder) else {
-            continue;
+        let listing = match fs::read_dir(&folder) {
+            Ok(listing) => listing,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Err(folder),
         };
         for entry in listing.flatten() {
             entries = entries.saturating_add(1);
@@ -816,11 +831,11 @@ fn area_size(folder: &Path, most: (u64, u64)) -> (u64, u64) {
                 bytes = bytes.saturating_add(meta.len());
             }
             if bytes > most.0 || entries > most.1 {
-                return (bytes, entries);
+                return Ok((bytes, entries));
             }
         }
     }
-    (bytes, entries)
+    Ok((bytes, entries))
 }
 
 /// True when the worker was stopped for writing past its file-size limit.
@@ -1166,6 +1181,33 @@ mod tests {
         drop(child.stdin.take());
         assert!(!child.wait().unwrap().success());
         assert!(!marker.exists(), "the program ran without the go-ahead");
+    }
+
+    /// A worker that makes a folder `lsh` cannot list, to hide what it
+    /// writes there from the size check, is stopped.
+    #[test]
+    fn a_worker_that_hides_a_folder_from_the_size_check_is_stopped() {
+        let folder = tempfile::tempdir().unwrap();
+        let script = folder.path().join("worker.sh");
+        fs::write(
+            &script,
+            "mkdir \"$1/h\"; chmod 300 \"$1/h\"\ni=0; while :; do i=$((i+1)); head -c 65536 /dev/zero > \"$1/h/f$i\"; sleep 0.01; done\n",
+        )
+        .unwrap();
+        let declaration = folder.path().join("worker.json");
+        let text = serde_json::json!({
+            "name": "w", "version": "1", "command": ["/bin/sh", script],
+            "sandbox": "none", "timeout_seconds": 20
+        });
+        fs::write(&declaration, text.to_string()).unwrap();
+        let mut worker = ProcessWorker::load("design worker", &declaration).unwrap();
+        worker.area_growth = (1024 * 1024, u64::MAX);
+        let started = Instant::now();
+        let refused = worker
+            .run("design source", |_| Ok(()), |_| Ok(()))
+            .unwrap_err();
+        assert!(refused.to_string().contains("cannot read"), "{refused}");
+        assert!(started.elapsed() < Duration::from_secs(10), "{refused}");
     }
 
     /// A Python worker hashes strings the same way on every run, so a set
