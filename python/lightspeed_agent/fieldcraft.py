@@ -906,19 +906,33 @@ def unplaced_faces(body: Any, faces: list[dict], centre: Any) -> dict[str, tuple
     return unplaced
 
 
-def rim_circle(rims: list, normal: list[float], offset: float, size: float) -> tuple[list[float], float] | None:
-    """The widest closed circle among a flat face's rims, as its centre in the face's plane and its radius: a rim
-    whose points on the edge are all one radius from its wall's centre put on the plane, and whose length is that
-    circle's circumference. FieldCraft measures the length on the edge's polyline, so it is held to 1%."""
-    found = None
+def rim_circle(rims: list, normal: list[float], offset: float, size: float,
+               corners: list[list[float]]) -> tuple[list[float], float] | None:
+    """The circle a flat face is bounded by, as its centre in the face's plane and its radius. Each rim's points on
+    the edge must be one radius from its wall's centre put on the plane; rims on one circle, such as the arcs of a
+    rim split at a seam, are added up, and their lengths must make its circumference (FieldCraft measures them on
+    the edges' polylines, so within 1%). The circle must hold every corner of the face, so a bore inside it is not
+    taken for its boundary."""
+    tol = 1e-6 * size
+    circles: list[tuple[list[float], float, float]] = []
     for axis, length, on in rims:
         if len(axis) != 3 or not on or length <= 0:
             continue
         height = sum(n * c for n, c in zip(normal, axis)) - offset
         middle = [c - height * n for c, n in zip(axis, normal)]
         radius = math.dist(on[0], middle)
-        if radius > 0 and abs(length - 2 * math.pi * radius) <= 0.01 * length and all(
-                abs(math.dist(p, middle) - radius) <= 1e-6 * size for p in on):
+        if radius <= 0 or any(abs(math.dist(p, middle) - radius) > tol for p in on):
+            continue
+        for index, (other, other_radius, total) in enumerate(circles):
+            if math.dist(other, middle) <= tol and abs(other_radius - radius) <= tol:
+                circles[index] = (other, other_radius, total + length)
+                break
+        else:
+            circles.append((middle, radius, length))
+    found = None
+    for middle, radius, total in circles:
+        if abs(total - 2 * math.pi * radius) <= 0.01 * total and all(
+                math.dist(p, middle) <= radius + tol for p in corners):
             if found is None or radius > found[1]:
                 found = (middle, radius)
     return found
@@ -939,7 +953,7 @@ def round_faces(unplaced: dict[str, tuple[list[list[float]], list[float], list]]
             continue
         offset = sum(n * c for n, c in zip(normal, centroid))
         if all(abs(sum(n * c for n, c in zip(normal, p)) - offset) <= tol for p in points):
-            middle, radius = rim_circle(rims, normal, offset, size) or (
+            middle, radius = rim_circle(rims, normal, offset, size, points) or (
                 centroid, max(math.dist(p, centroid) for p in points))
             reach = [radius * math.sqrt(max(0.0, 1 - n * n)) for n in normal]
             found.append({"face": face, "normal": normal, "offset": offset, "centre": middle, "radius": radius,

@@ -650,6 +650,25 @@ class RoundBase(unittest.TestCase):
         [fallback] = round_faces(unplaced_faces(body, [], replies.get), [0.0, 0.0, 1.0], 30.0)
         self.assertIsNone(loaded_face([fallback], floor, 30.0, sides=(-1,)))
 
+    def test_a_rim_split_at_a_seam_bounds_the_base_and_a_bore_inside_it_does_not(self):
+        # The Ø30 rim in two arcs, each half the circumference, around the Ø12 bore 7 mm off centre.
+        body = {"vertices": [{"name": "F1:face:0|F1:face:1", "point": [-15.0, 0.0, 0.0]},
+                             {"name": "F1:face:0|F1:face:1", "point": [15.0, 0.0, 0.0]},
+                             {"name": "F1:face:1|F1:face:3", "point": [1.0, 0.0, 0.0]}],
+                "edges": [{"name": "F1:face:0|F1:face:1", "length": math.pi * 15},
+                          {"name": "F1:face:0|F1:face:1~1", "length": math.pi * 15},
+                          {"name": "F1:face:1|F1:face:3", "length": 2 * math.pi * 6}]}
+        replies = {"F1:face:1": {"from": "centroid", "point": [-1.3333, 0.0, 0.0]},
+                   "F1:face:0": {"from": "circle", "point": [0.0, 0.0, 2.5]},
+                   "F1:face:3": {"from": "circle", "point": [7.0, 0.0, 2.5]}}
+        [base] = round_faces(unplaced_faces(body, [], replies.get), [0.0, 0.0, 1.0], 30.0)
+        self.assertEqual(base["centre"], [0.0, 0.0, 0.0])
+        self.assertAlmostEqual(base["radius"], 15.0)
+        # With only one arc of the rim, the bore is a whole circle but does not hold the face's corners.
+        body["edges"].pop(1)
+        [fallback] = round_faces(unplaced_faces(body, [], replies.get), [0.0, 0.0, 1.0], 30.0)
+        self.assertEqual(fallback["centre"], [-1.3333, 0.0, 0.0])
+
     def test_a_floor_resting_on_a_round_base_finds_it_behind(self):
         faces = round_faces(self.unplaced({"F1:face:1": [0.0, 0.0, 0.0]}), [0.0, 0.0, 1.0], 50.0)
         floor = {"thickness_mm": 2.0, "centre_mm": [3.0, 4.0, 1.0], "normal": [0.0, 0.0, 1.0]}
