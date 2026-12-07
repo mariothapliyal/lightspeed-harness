@@ -211,7 +211,8 @@ private struct RequirementRow: View {
                     if let feature = requirement.feature { MonoLabel(feature) }
                 }
                 if let detail = Characteristic.verdictDetail(of: requirement, outcome: outcome) {
-                    Text(detail).font(Typeface.mono(10.5)).foregroundStyle(Palette.tertiary).lineLimit(1)
+                    Text(detail).font(Typeface.mono(10.5)).foregroundStyle(Palette.tertiary).lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true).help(detail)
                 }
             }
             Spacer(minLength: 8)

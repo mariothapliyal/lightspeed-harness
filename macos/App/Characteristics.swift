@@ -50,7 +50,8 @@ private struct CharacteristicRow: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(row.title).font(Typeface.ui(12.5, .medium)).foregroundStyle(Palette.text)
                     if let detail = row.detail {
-                        Text(detail).font(Typeface.ui(11)).foregroundStyle(Palette.secondary).lineLimit(1)
+                        Text(detail).font(Typeface.ui(11)).foregroundStyle(Palette.secondary).lineLimit(3)
+                            .fixedSize(horizontal: false, vertical: true).help(detail)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
