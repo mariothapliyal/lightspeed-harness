@@ -192,7 +192,7 @@ PYTHONPATH=python python3 -m lightspeed_agent.fieldcraft --fieldcraft /path/to/f
 
 On the L-bracket test part, 100 N across the 8 mm wall moves it 0.0078 mm; the 8 mm base floor rests on the held face and is skipped.
 
-To run the opt-in real-engine tests:
+CI's `fieldcraft` job runs the real-engine tests on every PR against the pinned v0.9.0 release, after checking the release tarball's SHA-256. To run them locally:
 
 ```sh
 cd python
