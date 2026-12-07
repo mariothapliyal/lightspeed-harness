@@ -1829,7 +1829,7 @@ Priced total (complete),,,,10,builds,,25.98,3.90,29.88,20.78,3.12,23.90,,,
   "artifacts": [],
   "findings": [
     "measure cost_at_10_cents_ex_gst is not known: the cost is incomplete: a line has no price, an estimate or a stale offer",
-    "measure lead_time_at_10_days is not known: 3 line(s) state no lead time"
+    "measure lead_time_at_10_days is not known: 1 line(s) use a stale offer, so the lead time is not known; record current offers"
   ],
   "metadata": {
     "candidates": 1,
@@ -1844,17 +1844,17 @@ Priced total (complete),,,,10,builds,,25.98,3.90,29.88,20.78,3.12,23.90,,,
         },
         {
           "name": "lead_time_at_10_days",
-          "note": "3 line(s) state no lead time",
+          "note": "1 line(s) use a stale offer, so the lead time is not known; record current offers",
           "value": null
         }
       ],
       "ranked": false,
       "reasons": [
         "measure cost_at_10_cents_ex_gst is not known: the cost is incomplete: a line has no price, an estimate or a stale offer",
-        "measure lead_time_at_10_days is not known: 3 line(s) state no lead time"
+        "measure lead_time_at_10_days is not known: 1 line(s) use a stale offer, so the lead time is not known; record current offers"
       ]
     },
-    "event_digest": "f8c19b32dc59598dcc99f710179b854409cc9ad778aa7c630ebb043b33bd60db",
+    "event_digest": "4c1d5b1620ee79e0a58abb84c9ad4be6630faa684d4e20f5d9bc1119605f2348",
     "event_seq": 29,
     "product_revision": "2caa4d6d8c2b398da79479e05a35202b09014337c654dde68288fbc670f24e96",
     "ranked": false,
@@ -1889,7 +1889,7 @@ Priced total (complete),,,,10,builds,,25.98,3.90,29.88,20.78,3.12,23.90,,,
       "ranked": true,
       "reasons": []
     },
-    "event_digest": "b5d1dc63ac0eea6477c0f13c3a74f92e803e05bae8b37c03a1f1b2323d6a4e59",
+    "event_digest": "665e259a05f137b512d1713853174bb0f8f98a0b5bf0186eedc6f1cee06d5089",
     "event_seq": 30,
     "product_revision": "2c3508892bc58f5e558a36321f0189268031bfe26532194ab30a6b048e218f34",
     "ranked": true,
@@ -1929,5 +1929,5 @@ Priced total (complete),,,,10,builds,,25.98,3.90,29.88,20.78,3.12,23.90,,,
 {"seq":26,"at_ms":1798678400000,"tenant":"lightspeed","actor":"agent-1","kind":{"type":"product","record":{"kind":"verification","record":{"verification":"result_recorded","content":{"requirement":"0d5434dd8ef13dea465b1e14cc43b1690590e2e8fbac38e71b042ebd98691af0","product_revision":"2c3508892bc58f5e558a36321f0189268031bfe26532194ab30a6b048e218f34","method":"analysis","outcome":"failed","truth":"inferred","by_hub":true,"finding":"The longest lead time is 12 day(s); the limit is 10.","bound":{"sourcing_policy":"989d7a57d941473cf3165818f5184a458b1739298f53b46ff38aee4233e96b3d","offers":["8dc1b7a362c6dcd57e29786b90bab05a7d73d3e809344f3e2ddb9dfac2b696ca","c13d724c4a0c0e5d9bd48e29e27b88dd1f8b07118795a763824ab5ddd3e8620f"]},"build":null,"artifact":null}}}},"prev":"83a13005ba6eae78d7bba6ecf76a6fe96f81258504ce73af39fadf223b40061b","digest":"e036c527fc13d897c9af64078f1cca9b9e487be067dfb0d55431ad378d1d7f24"}
 {"seq":27,"at_ms":1798678400000,"tenant":"lightspeed","actor":"agent-1","kind":{"type":"product","record":{"kind":"verification","record":{"verification":"result_recorded","content":{"requirement":"6a2da93c7255cb99453d6ad099979821c2e68f15ddf7d5320269bb620458f2e3","product_revision":"2c3508892bc58f5e558a36321f0189268031bfe26532194ab30a6b048e218f34","method":"analysis","outcome":"passed","truth":"inferred","by_hub":true,"finding":"Cost to buy 1 is $17.99 ex GST; the limit is $50.00 ex GST.","bound":{"sourcing_policy":"989d7a57d941473cf3165818f5184a458b1739298f53b46ff38aee4233e96b3d","offers":["8dc1b7a362c6dcd57e29786b90bab05a7d73d3e809344f3e2ddb9dfac2b696ca","c13d724c4a0c0e5d9bd48e29e27b88dd1f8b07118795a763824ab5ddd3e8620f"]},"build":null,"artifact":null}}}},"prev":"e036c527fc13d897c9af64078f1cca9b9e487be067dfb0d55431ad378d1d7f24","digest":"cfaa95c96daca7605d260b3ff37a8055752072e9b16b26b5d186d73b1552c8d9"}
 {"seq":28,"at_ms":1798678400000,"tenant":"lightspeed","actor":"agent-1","kind":{"type":"product","record":{"kind":"study","record":{"study_event":"opened","study":"cost","content":{"product":"stand","question":"Which is cheapest?","fixed":[],"measures":[{"measure":"cost_at","build_quantity":10,"better":"lower"},{"measure":"lead_time_at","build_quantity":10,"better":"lower"}],"budget":{"max_candidates":5,"wall_minutes":60}}}}},"prev":"cfaa95c96daca7605d260b3ff37a8055752072e9b16b26b5d186d73b1552c8d9","digest":"70c86616040911a69c569b5aee0b21522176c3239c366a66f6c9e87d7d844ae6"}
-{"seq":29,"at_ms":1798678400000,"tenant":"lightspeed","actor":"agent-1","kind":{"type":"product","record":{"kind":"study","record":{"study_event":"candidate_added","study":"cost","revision":"2caa4d6d8c2b398da79479e05a35202b09014337c654dde68288fbc670f24e96","evaluation":{"gates":[],"measures":[{"name":"cost_at_10_cents_ex_gst","value":null,"note":"the cost is incomplete: a line has no price, an estimate or a stale offer"},{"name":"lead_time_at_10_days","value":null,"note":"3 line(s) state no lead time"}],"ranked":false,"reasons":["measure cost_at_10_cents_ex_gst is not known: the cost is incomplete: a line has no price, an estimate or a stale offer","measure lead_time_at_10_days is not known: 3 line(s) state no lead time"]},"spend":{"worker_seconds":0,"model_cents":0},"note":null}}},"prev":"70c86616040911a69c569b5aee0b21522176c3239c366a66f6c9e87d7d844ae6","digest":"f8c19b32dc59598dcc99f710179b854409cc9ad778aa7c630ebb043b33bd60db"}
-{"seq":30,"at_ms":1798678400000,"tenant":"lightspeed","actor":"agent-1","kind":{"type":"product","record":{"kind":"study","record":{"study_event":"candidate_added","study":"cost","revision":"2c3508892bc58f5e558a36321f0189268031bfe26532194ab30a6b048e218f34","evaluation":{"gates":[],"measures":[{"name":"cost_at_10_cents_ex_gst","value":2598,"note":null},{"name":"lead_time_at_10_days","value":12,"note":null}],"ranked":true,"reasons":[]},"spend":{"worker_seconds":0,"model_cents":0},"note":null}}},"prev":"f8c19b32dc59598dcc99f710179b854409cc9ad778aa7c630ebb043b33bd60db","digest":"b5d1dc63ac0eea6477c0f13c3a74f92e803e05bae8b37c03a1f1b2323d6a4e59"}
+{"seq":29,"at_ms":1798678400000,"tenant":"lightspeed","actor":"agent-1","kind":{"type":"product","record":{"kind":"study","record":{"study_event":"candidate_added","study":"cost","revision":"2caa4d6d8c2b398da79479e05a35202b09014337c654dde68288fbc670f24e96","evaluation":{"gates":[],"measures":[{"name":"cost_at_10_cents_ex_gst","value":null,"note":"the cost is incomplete: a line has no price, an estimate or a stale offer"},{"name":"lead_time_at_10_days","value":null,"note":"1 line(s) use a stale offer, so the lead time is not known; record current offers"}],"ranked":false,"reasons":["measure cost_at_10_cents_ex_gst is not known: the cost is incomplete: a line has no price, an estimate or a stale offer","measure lead_time_at_10_days is not known: 1 line(s) use a stale offer, so the lead time is not known; record current offers"]},"spend":{"worker_seconds":0,"model_cents":0},"note":null}}},"prev":"70c86616040911a69c569b5aee0b21522176c3239c366a66f6c9e87d7d844ae6","digest":"4c1d5b1620ee79e0a58abb84c9ad4be6630faa684d4e20f5d9bc1119605f2348"}
+{"seq":30,"at_ms":1798678400000,"tenant":"lightspeed","actor":"agent-1","kind":{"type":"product","record":{"kind":"study","record":{"study_event":"candidate_added","study":"cost","revision":"2c3508892bc58f5e558a36321f0189268031bfe26532194ab30a6b048e218f34","evaluation":{"gates":[],"measures":[{"name":"cost_at_10_cents_ex_gst","value":2598,"note":null},{"name":"lead_time_at_10_days","value":12,"note":null}],"ranked":true,"reasons":[]},"spend":{"worker_seconds":0,"model_cents":0},"note":null}}},"prev":"4c1d5b1620ee79e0a58abb84c9ad4be6630faa684d4e20f5d9bc1119605f2348","digest":"665e259a05f137b512d1713853174bb0f8f98a0b5bf0186eedc6f1cee06d5089"}

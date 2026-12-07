@@ -1117,3 +1117,51 @@ fn record_text_never_starts_a_list_item_in_the_review_packet() {
         "{packet}"
     );
 }
+
+#[test]
+fn a_lead_time_measure_is_not_known_while_a_line_uses_a_stale_offer() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START));
+    let hub = open(dir.path(), &clock);
+    fixture(&hub);
+    catalogue(
+        &hub,
+        "pin",
+        json!({ "name": "pin", "class": "hardware", "attributes": { "size": { "text": "M5" } } }),
+    );
+    ok(product(
+        &hub,
+        "agent-1",
+        ProductCommand::Sourcing(SourcingCommand::RecordOffer {
+            spec: serde_json::from_value(json!({
+                "item": { "catalogue": "pin" }, "supplier": "fastener-co", "url": "https://example.com/pin",
+                "price": { "minor_units": 115, "currency": "NZD", "gst": "included" },
+                "pack": { "value": 10, "unit": "each" }, "lead_time_days": 4,
+                "attributes": { "size": { "text": "M5" } }
+            }))
+            .unwrap(),
+            capture: b"<html>pin</html>".to_vec(),
+            capture_media_type: "text/html".into(),
+        }),
+    ));
+    // The offer is past its validity period when the study runs.
+    clock.store(START + 31 * DAY_MS, Ordering::Relaxed);
+    let revision = revise(
+        &hub,
+        None,
+        json!([{ "designator": "F1", "item": { "catalogue": "pin" }, "quantity": { "value": 2, "unit": "each" }, "route": "buy" }]),
+    );
+    ok(open_study(
+        &hub,
+        "slow",
+        json!({
+            "product": "stand", "question": "Which arrives first?", "fixed": [],
+            "measures": [{ "measure": "lead_time_at", "build_quantity": 1, "better": "lower" }],
+            "budget": { "max_candidates": 5, "wall_minutes": 60 }
+        }),
+    ));
+    let added = ok(add(&hub, "slow", &revision, Spend::default()));
+    assert_eq!(added.metadata["ranked"], false, "{:?}", added.metadata);
+    let evaluation = added.metadata["evaluation"].to_string();
+    assert!(evaluation.contains("stale offer"), "{evaluation}");
+}

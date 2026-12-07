@@ -780,9 +780,15 @@ impl ProductState {
                 }
             }),
             MeasureKind::LeadTimeAt { build_quantity } => {
+                // As the lead-time check decides: a stale offer's lead time
+                // is not used.
                 costed(*build_quantity).and_then(|build| {
                     let unstated = build.lead_not_stated.len();
+                    let stale = build.stale_lines;
                     match build.longest_stated_days {
+                        _ if stale > 0 => Err(format!(
+                            "{stale} line(s) use a stale offer, so the lead time is not known; record current offers"
+                        )),
                         Some(days) if unstated == 0 => Ok(u64::from(days)),
                         _ => Err(format!("{unstated} line(s) state no lead time")),
                     }
