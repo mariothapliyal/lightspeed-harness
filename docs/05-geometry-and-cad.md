@@ -11,7 +11,7 @@ last_updated_utc: "2026-12-07"
 | Input | Treatment |
 |---|---|
 | STEP with exact geometry | Preferred. Becomes the revision's geometry. |
-| STEP with semantic PMI (AP242) | Tolerances and datums become requirements with the file as source. |
+| STEP with semantic PMI (AP242) | Tolerances and datums become requirements with the file as source, read by the [PMI worker](#manufacturing-intent-pmi). |
 | Drawing (PDF, DXF) | Read for requirements. Each extracted value is a claim to confirm, not a fact. |
 | Mesh (STL, 3MF, OBJ) | Accepted for quoting, as the Quoting-engine does today. Marked approximate; not enough for tolerance work. |
 | Photo, sketch, scan, voice, email | Concept or requirement input only. Produces open questions, never shop geometry. |
@@ -79,6 +79,18 @@ Each finding offers options where possible, with the effect on cost and time fro
 **Independent geometry verification (planned, Mario 2026-12-07):** [runout](https://github.com/Axial-Compute/runout), pinned, runs as a second, advisory check beside the reader. It measures wall thickness by casting rays inward from the surface, so it sees drafted, inclined and curved walls the reader does not cover yet; a wall it finds thinner than the limit that the reader did not report is a finding to look at, and the reader still supplies the sections FieldCraft solves. Its clearance and swept-removal checks are a second check of tool holder, fixture and part clearance beside the machining verifier, and of fit and disassembly for product assemblies. It works on a triangle mesh of the part, never decides on its own, and does not replace FieldCraft or SolidCraft.
 
 Limits are data, not code: they live in machine profiles and material records, so they improve as inspection results come in.
+
+## Manufacturing intent (PMI)
+
+**Decision (Mario, 2026-12-07):** [Specify PMI](https://github.com/pzfreo/specify-pmi) (Apache-2.0, Rust) is adopted as the PMI worker, built to production grade. It runs as a pinned, hash-checked `specify-pmi` process with a timeout, size limits and no network, never linked into the hub, like the SolidCraft and FieldCraft workers.
+
+- **Read.** Each uploaded STEP is analysed for its features (holes, steps, plates) and any semantic PMI it already carries. Existing PMI becomes requirements with the file as source.
+- **Ask.** What a drawing would answer and the file does not (material, general tolerance, fits, finish, coating, hole function) becomes open questions to the customer. The worker's suggested answers (such as ISO 2768-m or Ra 3.2) are recorded as suggestions, never as requirements, until a named person confirms them.
+- **Write.** Confirmed requirements are written as AP242 semantic PMI into a new child revision through the hub; the original revision is never changed. The hub's own STEP reader then checks that the geometry is unchanged, and the worker reads the new file back to check every confirmed requirement is in it. A mismatch refuses the revision.
+- **Cross-check.** The worker's features are compared with the reader's on every part. A hole or size on which they disagree is a finding to resolve, never a value either one supplies alone.
+- **Upgrades.** A new release moves the pin only after it passes the known-answer parts in CI (holes, steps and plates with known sizes, and parts with known PMI), run against the real release.
+
+It records intent; it does not judge manufacturability, which stays with the DFM checks above.
 
 ## Drawings
 
