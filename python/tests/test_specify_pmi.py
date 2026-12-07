@@ -199,6 +199,21 @@ class Quote(unittest.TestCase):
                                "the Ø5 hole 12 deep through at (50, 0, 12), "
                                "the Ø5 hole 12 deep through at (75, 0, 12)")
 
+    def test_a_blind_pattern_question_names_its_holes_so_a_resize_asks_again(self):
+        def part(diameter: float) -> dict:
+            members = [{"id": f"holes:{n}.{n + 1}", "family": "holes",
+                        "record": {"diameter": diameter, "depth": 6.0, "bottom": "flat",
+                                   "location": [x, 0.0, 12.0], "axis": [0.0, 0.0, -1.0]}}
+                       for n, x in ((7, -25.0), (14, 25.0))]
+            pattern = {"id": "hole_patterns.set:7.8.14.15", "family": "hole_patterns",
+                       "members": ["holes:7.8", "holes:14.15"]}
+            return report(analysis("s", features=[*members, pattern]), "s")
+
+        # Specify PMI's question lists the bore faces only, not the floors.
+        first = specify_pmi.describe_feature("hole_patterns.set:7.8.14.15", part(8.0), [7, 14])
+        self.assertEqual(first, "the pattern of the Ø8 hole 6 deep at (-25, 0, 12), the Ø8 hole 6 deep at (25, 0, 12)")
+        self.assertNotEqual(specify_pmi.describe_feature("hole_patterns.set:7.8.14.15", part(10.0), [7, 14]), first)
+
     def test_a_callout_is_quoted_by_its_name_as_step_writes_it(self):
         data = b"#7=PLANE('a',#6);\n#8=DRAUGHTING_CALLOUT('\\X2\\2300\\X0\\20 H7',(#5));\n"
         self.assertEqual(specify_pmi.quote_callout(data, "\u230020 H7"),

@@ -395,7 +395,8 @@ def hole_faces(hole_id: str) -> set[int]:
 def describe_feature(feature: str, result: dict, faces: list | None = None) -> str | None:
     """A hole or hole pattern by size and place, so a question about it changes when it does. A
     pattern question's `faces` say which holes share its answer: those of equal patterns merged
-    into it, less any member asked about on its own as a datum."""
+    into it, less any member asked about on its own as a datum. They are bore faces only, so a
+    blind hole whose id also names its floor is one of them."""
     holes = {h["id"]: h for h in result["holes"]}
     if feature in holes:
         return describe_hole(holes[feature])
@@ -403,7 +404,7 @@ def describe_feature(feature: str, result: dict, faces: list | None = None) -> s
         return None
     if faces:
         asked = set(faces)
-        members = [h for h in result["holes"] if hole_faces(h["id"]) and hole_faces(h["id"]) <= asked]
+        members = [h for h in result["holes"] if hole_faces(h["id"]) & asked]
     else:
         members = [holes[m] for m in result["hole_patterns"][feature] if m in holes]
     return f"the pattern of {', '.join(describe_hole(m) for m in members)}" if members else None
