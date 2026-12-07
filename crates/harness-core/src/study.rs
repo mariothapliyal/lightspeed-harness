@@ -1081,7 +1081,9 @@ impl ProductState {
             "The packet is not compared with an earlier baseline: maturity gates do not feed the packet yet.".to_owned(),
         ];
         let mut sections = String::new();
-        let mut questions: BTreeMap<String, String> = BTreeMap::new();
+        // By question and answer: two assumptions may ask one question and
+        // assume different answers.
+        let mut questions: BTreeSet<(String, String)> = BTreeSet::new();
         for revision in finalists {
             let label = revision.short();
             // Measures were computed when the candidate was added; say when,
@@ -1146,7 +1148,7 @@ impl ProductState {
                 not_proven.push(format!(
                     "Candidate {label} rests on an open assumption: {question}"
                 ));
-                questions.insert(question, cell(&open.content.assumed));
+                questions.insert((question, cell(&open.content.assumed)));
             }
             let mut builds = self
                 .builds

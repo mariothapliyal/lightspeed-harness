@@ -769,6 +769,33 @@ fn record_text_cannot_add_headings_rows_or_bullets_to_the_review_packet() {
 }
 
 #[test]
+fn two_open_assumptions_with_one_question_and_different_answers_are_both_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START));
+    let hub = open(dir.path(), &clock);
+    fixture(&hub);
+    let revision = revise(&hub, None, design(0).lines);
+    for assumed in ["Timber studs.", "Brick."] {
+        ok(product(
+            &hub,
+            "agent-1",
+            ProductCommand::Verify(VerificationCommand::RecordAssumption {
+                content: serde_json::from_value(json!({
+                    "product": "stand", "question": "What is the wall made of?", "assumed": assumed
+                }))
+                .unwrap(),
+                revisions: vec![revision.clone()],
+            }),
+        ));
+    }
+    let packet = concluded_packet(&hub, "walls", &[revision]);
+    for assumed in ["Timber studs.", "Brick."] {
+        let bullet = format!("- Question: What is the wall made of? Assumed: {assumed}");
+        assert!(packet.contains(&bullet), "no {bullet:?} in:\n{packet}");
+    }
+}
+
+#[test]
 fn the_packet_says_when_a_finalists_build_was_started_but_not_finished() {
     let dir = tempfile::tempdir().unwrap();
     let clock = Arc::new(AtomicU64::new(START));
