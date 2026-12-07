@@ -294,13 +294,16 @@ def run_engine(binary: Path, work: Path, *args: str) -> None:
              "run", *args, "--quiet", "--param-check", "strict", "--validation", "each_step"],
             cwd=work, env={"HOME": str(work), "XDG_CONFIG_HOME": str(work / "config"),
                            "XDG_DATA_HOME": str(work / "data"), "PATH": os.defpath},
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
             timeout=30, check=False,
         )
     except subprocess.TimeoutExpired as error:
         raise EditRefused("SolidCraft timed out; no candidate was published") from error
     if result.returncode:
-        raise EditRefused("SolidCraft could not open, edit, or export the design")
+        detail = (result.stderr or b"").decode("utf-8", "replace").strip()
+        last = detail.splitlines()[-1][:500] if detail else ""
+        suffix = f": {last}" if last else ""
+        raise EditRefused(f"SolidCraft could not open, edit, or export the design{suffix}")
 
 
 def publish(work: Path, output: Path) -> None:
@@ -399,10 +402,13 @@ def reader_measure(hub: Hub, part: str, step: Path) -> dict:
     """The hub's STEP reader on `step`, in a throwaway data directory so the tenant's own state is untouched."""
     with tempfile.TemporaryDirectory(prefix="lsh-cad-reader-", dir=hub.scratch()) as folder:
         scratch = Hub(Path(folder) / "data", hub.tenant, hub.actor, lsh=hub.lsh)
-        scratch._command(["create-part", "--", part, part]).require()
+        scratch.create_part(part, part).require()
         [digest] = scratch.add_artifact(step, "model/step").require().artifacts
-        revision = scratch._command(["create-revision", f"--artifact=geometry={digest}", "--", part]).require()
-        measured = scratch._command(["inspect-geometry", revision.metadata["revision"]]).require()
+        revision = scratch.create_revision(part, artifacts={"geometry": digest}).require()
+        measured = scratch.inspect_geometry(revision.metadata["revision"]).require()
+    if measured.metadata.get("passed") is not True:
+        detail = "; ".join(measured.findings) or measured.summary
+        raise EditRefused(f"the hub's STEP reader failed geometry inspection: {detail}")
     return measured.metadata.get("measurements") or {}
 
 
@@ -411,8 +417,13 @@ def record(hub: Hub, parent: str, revision: dict, output: Path, report: dict) ->
     with tempfile.TemporaryDirectory(prefix="lsh-cad-candidate-", dir=hub.scratch()) as folder:
         # One copy of each file is both measured and stored, so what is recorded is what was checked.
         held = Path(folder)
+        expected_hashes = report.get("candidate_sha256")
         for name in ("candidate.sc", "candidate.step", "check.json"):
-            (held / name).write_bytes(read_input(output / name))
+            data = read_input(output / name)
+            if isinstance(expected_hashes, dict) and name in expected_hashes:
+                if hashlib.sha256(data).hexdigest() != expected_hashes[name]:
+                    raise EditRefused(f"{name} changed after check.json was written; nothing was recorded")
+            (held / name).write_bytes(data)
         return record_held(hub, parent, revision, held, report)
 
 
@@ -431,29 +442,56 @@ def record_held(hub: Hub, parent: str, revision: dict, output: Path, report: dic
                                "reader": reader, "candidate": report,
                                "reason": "the hub's STEP reader measured the candidate differently from the "
                                          "CadQuery/OCCT prediction; nothing was recorded in the hub"})
+    # Verify existing geometry media_type BEFORE uploading any artifact so a refusal leaves zero orphans.
+    expected_digests = {
+        role: file_digest(output / name)
+        for role, name in (("native", "candidate.sc"),
+                           ("geometry", "candidate.step"),
+                           ("edit-check", "check.json"))
+    }
+    existing_geom = hub.state().get("artifacts", {}).get(expected_digests["geometry"])
+    if existing_geom is not None and existing_geom.get("media_type") != "model/step":
+        kept = existing_geom.get("media_type")
+        raise EditRefused(f"the hub already holds the candidate STEP as {kept!r}, which its reader does not "
+                          "read; nothing was recorded")
     stored = {}
     for role, name, media_type in (("native", "candidate.sc", "application/octet-stream"),
                                    ("geometry", "candidate.step", "model/step"),
                                    ("edit-check", "check.json", "application/json")):
         [stored[role]] = hub.add_artifact(output / name, media_type).require().artifacts
+        if stored[role] != expected_digests[role]:
+            raise EditRefused(
+                f"the hub stored {name} as {stored[role]}, but its SHA-256 is {expected_digests[role]}"
+            )
     kept = hub.state().get("artifacts", {}).get(stored["geometry"], {}).get("media_type")
     if kept != "model/step":
         raise EditRefused(f"the hub already holds the candidate STEP as {kept!r}, which its reader does not "
                           "read; nothing was recorded")
-    args = ["create-revision", f"--parent={parent}",
-            *(f"--artifact={role}={digest}" for role, digest in stored.items())]
-    if revision.get("material") is not None:
-        args.append(f"--material={revision['material']}")
-    if revision.get("quantity") is not None:
-        args.append(f"--quantity={revision['quantity']}")
-    child = hub._command([*args, "--", revision["part"]]).require().metadata["revision"]
+    merged_artifacts = {**revision.get("artifacts", {}), **stored}
+    preserved_units = {
+        role: unit
+        for role, unit in (revision.get("units") or {}).items()
+        if role not in stored
+    }
+    child = hub.create_revision(
+        revision["part"],
+        parent=parent,
+        artifacts=merged_artifacts,
+        units=preserved_units,
+        material=revision.get("material"),
+        quantity=revision.get("quantity"),
+    ).require().metadata["revision"]
     return {"status": "recorded", "part": revision["part"], "parent": parent, "revision": child,
-            "artifacts": stored, "reader": reader, "candidate": report}
+            "artifacts": merged_artifacts, "reader": reader, "candidate": report}
 
 
 def edit(hub: Hub, binary: Path, design: Path, baseline: Path, request: Path, output: Path,
          limits: Path, parent: str) -> dict:
     """Proposes the edit on the parent revision's own files and records the checked candidate."""
+    root = hub.root.resolve()
+    resolved_output = output.resolve()
+    if resolved_output == root or root in resolved_output.parents:
+        raise EditRefused(f"output directory {output} cannot be inside the hub data directory {root}")
     with tempfile.TemporaryDirectory(prefix="lsh-cad-inputs-", dir=hub.scratch()) as folder:
         # The worker reads these copies, so the files it checks are the files it edits.
         (Path(folder) / "design").mkdir()

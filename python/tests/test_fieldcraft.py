@@ -85,6 +85,18 @@ FAKE = textwrap.dedent('''\
             reply(message["id"], "a probe takes at most 10000 nodes", error=True)
         elif MODE == "no_split" and arguments["command"] == "geometry.face.split":
             reply(message["id"], "the datum plane does not cross the face", error=True)
+        elif MODE == "partial_split_err" and arguments["command"] == "geometry.face.split" and arguments["params"]["name"] == "patch1":
+            reply(message["id"], "boolean split topology error", error=True)
+        elif MODE == "singular" and arguments["command"] == "solve.static":
+            reply(message["id"], "stiffness matrix is singular / unconstrained", error=True)
+        elif MODE == "notify_spam" and arguments["command"] == "solve.static":
+            for _ in range(100):
+                print(json.dumps({{"jsonrpc": "2.0", "method": "notifications/progress", "params": {{}}}}), flush=True)
+                time.sleep(0.05)
+        elif MODE == "crash_stderr" and arguments["command"] == "solve.static":
+            sys.stderr.write("fatal kernel panic: out of memory\\n")
+            sys.stderr.flush()
+            sys.exit(2)
         elif MODE == "huge_mesh" and arguments["command"] == "mesh.tet.generate":
             reply(message["id"], {{"bodies": [{{"nodes": 1000000}}]}})
         else:
@@ -603,6 +615,56 @@ class DfmCheck(unittest.TestCase):
             code = main(["--fieldcraft", str(self.folder / "missing"), "dfm", "--step", str(self.step), "--report",
                          str(self.step), "--force-n", "100", "--material", "aluminium"])
         self.assertEqual((code, json.loads(printed.getvalue())["status"]), (1, "refused"))
+
+    def test_partial_face_split_error_rolls_back_to_whole_face(self):
+        report = self.run_check(mode="partial_split_err")
+        self.assertEqual(len(report["findings"]), 1)
+        self.assertFalse(report["findings"][0]["contact_patch"])
+        cut = [s for s in self.commands("model.set.create") if s["name"] == "cut"]
+        self.assertEqual(cut[0]["geometry"][0]["face"], "F1:face:3")
+
+    def test_singular_solver_error_does_not_retry_all_coarser_meshes(self):
+        report = self.run_check(mode="singular")
+        self.assertEqual(report["findings"], [])
+        self.assertEqual(len(self.commands("solve.static")), 1)
+        self.assertIn("singular", report["skipped"][-1]["reason"].lower())
+
+    def test_monotonic_timeout_stops_notification_spam_and_crash_captures_stderr(self):
+        from lightspeed_agent.fieldcraft import TimedOut
+
+        spam = Fake(self.folder, mode="notify_spam")
+        with Worker(spam.path, self.folder, sha256=spam.sha256, timeout_s=0.3) as worker:
+            with self.assertRaises(TimedOut):
+                worker.execute("solve.static", {"step": "Load"})
+
+        crash = Fake(self.folder, mode="crash_stderr")
+        with Worker(crash.path, self.folder, sha256=crash.sha256, timeout_s=2.0) as worker:
+            with self.assertRaisesRegex(FieldCraftError, "fatal kernel panic"):
+                worker.execute("solve.static", {"step": "Load"})
+
+    def test_large_and_negative_deflection_warnings_and_balanced_clamping_loads(self):
+        from lightspeed_agent.fieldcraft import simulate
+
+        # Wall thickness is 8 mm; reference 5.0 gives deflection -5.0 mm (both > 0.5*8 and negative).
+        report = self.run_check(sections=[L_SECTIONS[1]], reference=5.0)
+        finding = report["findings"][0]
+        self.assertTrue(finding["large_deflection_warning"])
+        self.assertTrue(finding["negative_deflection_warning"])
+        self.assertTrue(finding["converged"])
+
+        # Balanced opposing clamping loads (total_force == [0, 0, 0]) are accepted and solved.
+        clamped = BlockSpec.parse({
+            **WALL,
+            "supports": [{"face": "zmin", "type": "fixed"}],
+            "loads": [
+                {"face": "xmin", "force_n": [100, 0, 0]},
+                {"face": "xmax", "force_n": [-100, 0, 0]},
+            ],
+        })
+        self.assertEqual(clamped.total_force(), (0.0, 0.0, 0.0))
+        engine = Fake(self.folder, reference=0.1, k=0.5, p=1)
+        sim = simulate(engine.path, clamped, sha256=engine.sha256)
+        self.assertIn("between 1x and 2x divisions", sim["failed"])
 
 
 class RoundBase(unittest.TestCase):
