@@ -191,6 +191,18 @@ struct HarnessSmokeTest {
         precondition(gated.heldLevel(of: "r2") == "prototype" && gated.heldLevel(of: "r1") == "pilot"
                      && gated.heldLevel(of: "r3") == nil, "The highest level a revision holds is read from the state")
         precondition(gated.product("p").map(gated.changeNeedsReason) == true, "A new revision after a held level needs a reason")
+        let settled = ProductsModel(json: .object([
+            "sourcing": .object(["offers": .object([
+                "o1": .object(["approved_by": .string("ann")]), "o2": .object(["approved_by": .null, "rejected": .null]),
+                "o3": .object(["rejected": .object(["reason": .string("no")])])])]),
+            "verification": .object([
+                "requirements": .object(["q1": .object(["confirmed": .object([:])]), "q2": .object(["confirmed": .null])]),
+                "assumptions": .object(["a1": .object(["answer": .object([:])]), "a2": .object(["answer": .null])])])
+        ]))
+        precondition(settled.isSettled("o1") && settled.isSettled("o3") && !settled.isSettled("o2")
+                     && settled.isSettled("q1") && !settled.isSettled("q2")
+                     && settled.isSettled("a1") && !settled.isSettled("a2"),
+                     "An offer approved or rejected, a requirement confirmed and an assumption answered are done in the state")
     }
 
     /// A hub length: a value and its unit.

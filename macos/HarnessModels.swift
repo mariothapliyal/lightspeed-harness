@@ -1714,6 +1714,8 @@ struct ProductsModel: Sendable, Equatable {
     let builds: [BuildRecord]
     /// The highest gate level each product revision holds.
     let heldLevels: [String: String]
+    /// Offers approved or rejected, requirements confirmed and assumptions answered, as the state now shows.
+    let settledIDs: Set<String>
 
     static let levelOrder = ["concept", "prototype", "pilot", "production"]
 
@@ -1768,7 +1770,21 @@ struct ProductsModel: Sendable, Equatable {
             held[revision] = level
         }
         heldLevels = held
+        var settled: Set<String> = []
+        func settle(_ records: JSON?, when fields: [String]) {
+            for (id, record) in records?.object ?? [:] where fields.contains(where: { !(record[$0]?.isNull ?? true) }) {
+                settled.insert(id)
+            }
+        }
+        settle(sourcing["offers"], when: ["approved_by", "rejected"])
+        settle(json["verification"]?["requirements"], when: ["confirmed"])
+        settle(json["verification"]?["assumptions"], when: ["answer"])
+        settledIDs = settled
     }
+
+    /// True once the state shows the offer decided, the requirement confirmed or the assumption answered: its
+    /// action is hidden then, though the answer on screen has not yet caught up.
+    func isSettled(_ id: String) -> Bool { settledIDs.contains(id) }
 
     func product(_ id: String) -> ProductRecord? { products.first { $0.id == id } }
 

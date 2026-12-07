@@ -355,7 +355,7 @@ struct SourcingTab: View {
                 }
                 Button("Copy identifier") { copyToPasteboard(id) }.buttonStyle(GhostButtonStyle(compact: true))
                 Spacer()
-                if offer["standing"]?.string == "alternate_needs_approval" {
+                if offer["standing"]?.string == "alternate_needs_approval", !store.state.products.isSettled(id) {
                     Button("Reject…") { rejecting = id }.buttonStyle(GhostButtonStyle(compact: true))
                         .disabled(store.isBusy("sourcing"))
                     CommandButton("Approve alternate", systemImage: "checkmark", key: "sourcing") { Task { await store.approveOffer(id) } }
@@ -650,7 +650,7 @@ struct BuildTab: View {
             HStack(spacing: 6) {
                 Spacer()
                 if let record, !build.finished {
-                    if status == "to_get" || status == "to_make" {
+                    if (status == "to_get" || status == "to_make"), record.status == "to_get" || record.status == "to_make" {
                         Button(made ? "In work" : "Ordered") {
                             Task { await store.setBuildStatus(build: build.id, line: record, status: made ? "in_work" : "ordered", source: nil) }
                         }
@@ -843,9 +843,11 @@ struct RequirementsTab: View {
                     HStack {
                         Text(proposal["statement"]?.string ?? "").font(Typeface.caption).foregroundStyle(Palette.text).fixedSize(horizontal: false, vertical: true)
                         Spacer()
-                        Button("Confirm") { Task { await store.confirmProductRequirement(proposal["requirement"]?.string ?? "") } }
-                            .buttonStyle(GhostButtonStyle(compact: true))
-                            .disabled(store.isBusy("requirement"))
+                        if !store.state.products.isSettled(proposal["requirement"]?.string ?? "") {
+                            Button("Confirm") { Task { await store.confirmProductRequirement(proposal["requirement"]?.string ?? "") } }
+                                .buttonStyle(GhostButtonStyle(compact: true))
+                                .disabled(store.isBusy("requirement"))
+                        }
                     }
                 }
             }
@@ -864,10 +866,12 @@ struct RequirementsTab: View {
                             Text("Assumed: \(assumption["assumed"]?.string ?? "")").font(Typeface.caption).foregroundStyle(Palette.secondary)
                         }
                         Spacer()
-                        Button("That's right") { Task { await store.answerAssumption(id, answer: nil) } }.buttonStyle(GhostButtonStyle(compact: true))
-                            .disabled(store.isBusy("assumption"))
-                        Button("Answer differently…") { answering = id }.buttonStyle(GhostButtonStyle(compact: true))
-                            .disabled(store.isBusy("assumption"))
+                        if !store.state.products.isSettled(id) {
+                            Button("That's right") { Task { await store.answerAssumption(id, answer: nil) } }.buttonStyle(GhostButtonStyle(compact: true))
+                                .disabled(store.isBusy("assumption"))
+                            Button("Answer differently…") { answering = id }.buttonStyle(GhostButtonStyle(compact: true))
+                                .disabled(store.isBusy("assumption"))
+                        }
                     }
                 }
             }
