@@ -580,7 +580,10 @@ impl ProductState {
     }
 
     /// Checks that `record` is allowed, before it is written and on replay.
+    /// Product events have no history from before their size limits, so
+    /// replay holds them to the limits too.
     pub fn check(&self, record: &ProductEvent, tenant: &TenantState) -> Result<()> {
+        Self::check_limits(record)?;
         match record {
             ProductEvent::Created { product, name } => {
                 if name.trim().is_empty() {
