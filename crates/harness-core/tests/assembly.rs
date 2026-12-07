@@ -1567,3 +1567,92 @@ fn an_interface_whose_lines_are_not_in_the_revision_gives_no_check_result() {
         checked.findings
     );
 }
+
+#[test]
+fn a_re_import_keeps_the_part_revision_the_product_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path(), Some(StandIn { broken: false }));
+    fixture(&hub);
+    create_stack(&hub);
+    let shape = |bytes: Vec<u8>| serde_json::from_slice::<Value>(&bytes).unwrap();
+    let file = |cover_height: f64| {
+        serde_json::to_vec(&json!({ "parts": [
+            { "name": "Base Plate", "shape": shape(base(0.0)), "at": [[0, 0, 0]] },
+            { "name": "Cover", "shape": shape(block([10.0, 10.0, cover_height], &[])), "at": [[0, 0, 20]] }
+        ]}))
+        .unwrap()
+    };
+    let import = |bytes: Vec<u8>| {
+        ok(assembly(
+            &hub,
+            AssemblyCommand::ImportStep {
+                change: None,
+                product: ProductId::parse("stack").unwrap(),
+                step: FileBytes(bytes),
+            },
+        ))
+    };
+    let first = import(file(5.0));
+    let imported = digest_of(&first, 0);
+    // A person records newer revisions of the base with the same geometry
+    // and a material, until the latest is not the lowest digest of them, so
+    // a scan in digest order would pick another one.
+    let state = hub.state(&mario().tenant).unwrap();
+    let geometry = state.revisions[&imported].artifacts["geometry"].clone();
+    let base_part = state.revisions[&imported].part.clone();
+    let mut chain = vec![imported.clone()];
+    for material in ["6061-T6", "7075-T6", "5083", "6082", "2024"] {
+        let made = ok(hub.execute(
+            &mario(),
+            Command::CreateRevision {
+                part: base_part.clone(),
+                parent: chain.last().cloned(),
+                artifacts: BTreeMap::from([("geometry".to_owned(), geometry.clone())]),
+                material: Some(material.into()),
+                quantity: None,
+                units: BTreeMap::new(),
+            },
+        ));
+        chain.push(Digest::parse(made.metadata["revision"].as_str().unwrap()).unwrap());
+        if chain.iter().min() != chain.last() {
+            break;
+        }
+    }
+    let latest = chain.last().unwrap().clone();
+    assert_ne!(chain.iter().min(), Some(&latest));
+    // The product moves to it, and a person sets the base's route and note.
+    ok(product(
+        &hub,
+        ProductCommand::Update {
+            product: ProductId::parse("stack").unwrap(),
+            change: None,
+        },
+    ));
+    let state = hub.state(&mario().tenant).unwrap();
+    let parent = state.products.products[&ProductId::parse("stack").unwrap()]
+        .revisions
+        .last()
+        .cloned()
+        .unwrap();
+    let mut lines = state.products.revisions[&parent].lines.clone();
+    assert_eq!(
+        lines[0].item,
+        harness_core::product::Item::PartRevision(latest.clone())
+    );
+    lines[0].route = harness_core::product::Route::BuyCustom;
+    lines[0].note = Some("Bought from the plate supplier.".into());
+    ok(product(
+        &hub,
+        ProductCommand::Revise {
+            change: None,
+            product: ProductId::parse("stack").unwrap(),
+            parent: Some(parent),
+            lines,
+        },
+    ));
+    // The CAD file changes the cover only, and is imported again.
+    let again = import(file(6.0));
+    let revision = digest(&again, "product_revision");
+    let line = hub.state(&mario().tenant).unwrap().products.revisions[&revision].lines[0].clone();
+    assert_eq!(line.item, harness_core::product::Item::PartRevision(latest));
+}

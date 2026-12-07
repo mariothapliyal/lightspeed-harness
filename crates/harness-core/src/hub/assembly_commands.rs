@@ -770,13 +770,29 @@ impl Hub {
         }
         let mut kept: BTreeSet<Designator> = BTreeSet::new();
         let mut next_number = 0_usize;
-        // The first recorded revision of each geometry, as a scan in digest order would find it.
-        let mut by_geometry: BTreeMap<&Digest, (&Digest, &RevisionContent)> = BTreeMap::new();
+        // The part revision each geometry stands for. Among revisions with
+        // the same geometry: the one a parent line holds, then the latest
+        // revision of its part, then the lowest digest.
+        let mut by_geometry: BTreeMap<&Digest, Vec<(&Digest, &RevisionContent)>> = BTreeMap::new();
         for (revision, content) in &state.revisions {
             if let Some(geometry) = content.artifacts.get("geometry") {
-                by_geometry.entry(geometry).or_insert((revision, content));
+                by_geometry
+                    .entry(geometry)
+                    .or_default()
+                    .push((revision, content));
             }
         }
+        let rank = |(revision, content): &(&Digest, &RevisionContent)| {
+            let in_parent = parent_lines
+                .iter()
+                .any(|line| matches!(&line.item, Item::PartRevision(held) if held == *revision));
+            let latest = state
+                .parts
+                .get(&content.part)
+                .and_then(|part| part.revisions.last())
+                == Some(*revision);
+            (!in_parent, !latest, (*revision).clone())
+        };
         // Each part's line without its designator, given after every part is known.
         let mut pending = Vec::new();
         for part in tree {
@@ -793,7 +809,10 @@ impl Hub {
                 &format!("{}.step", part.name),
             );
             // The same geometry already recorded is the same part, whatever it is called here.
-            let known = by_geometry.get(&geometry).copied();
+            let known = by_geometry
+                .get(&geometry)
+                .and_then(|candidates| candidates.iter().min_by_key(|candidate| rank(candidate)))
+                .copied();
             let (revision, part_id, reused) = match known {
                 Some((revision, content)) => (revision.clone(), content.part.clone(), true),
                 None => {
