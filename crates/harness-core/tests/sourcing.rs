@@ -937,7 +937,7 @@ fn the_hub_refuses_a_declared_approver_on_a_gateway_call() {
     assert!(!refused.ok, "{refused:#?}");
     assert_eq!(
         refused.summary,
-        "Refused: mario is a declared approver of tenant lightspeed, and named-person identities do not act through the gateway."
+        "Refused: mario is a declared approver of tenant lightspeed, and named-person identities do not act through the gateway with a staff credential."
     );
     assert!(refused.recovery_hint.is_some());
     assert_eq!(seq(&hub), before);

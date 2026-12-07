@@ -542,7 +542,7 @@ impl Hub {
     pub fn gateway_approver_refusal(tenant: &TenantId, actor: &ActorId) -> ToolResult {
         ToolResult::refusal(
             format!(
-                "Refused: {actor} is a declared approver of tenant {tenant}, and named-person identities do not act through the gateway."
+                "Refused: {actor} is a declared approver of tenant {tenant}, and named-person identities do not act through the gateway with a staff credential."
             ),
             "Use a staff identity that is not named in the sourcing policy, or run the command with lsh on the hub as the named person.",
         )

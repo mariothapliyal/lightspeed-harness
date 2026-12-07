@@ -93,8 +93,8 @@ pub fn call(
         .find(|tool| tool.name == name)
         .ok_or(CallError::UnknownTool)?;
     if identity.role == Role::Staff {
-        // A named person decides through `lsh` on the hub, never through
-        // the gateway. Checked here before the arguments are read, and again
+        // A named person decides through `lsh` on the hub, never with a
+        // staff credential on the gateway. Checked here before the arguments are read, and again
         // by the hub under the tenant lock, so a policy declared between the
         // two cannot let one call through.
         match hub.is_approver(&identity.tenant, &identity.actor) {
