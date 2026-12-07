@@ -134,6 +134,14 @@ impl Hub {
                     json!(content.mass_mg.map(|mg| mg as f64 / 1000.0)),
                 )
                 .meta("worker", json!(content.worker));
+                let left_out = Self::interfaces_left_out(state, &revision)?;
+                if !left_out.is_empty() {
+                    result.findings.push(format!(
+                        "Interfaces left out, since this revision does not hold both their lines: {}.",
+                        super::bounded_list(&left_out, "; ", "interface(s)")
+                    ));
+                }
+                result = result.meta("interfaces_left_out", json!(left_out));
                 for check in content
                     .checks
                     .iter()
@@ -388,19 +396,13 @@ impl Hub {
             }
         }
 
-        // Interfaces, and the screwed joint on each.
+        // Interfaces, and the screwed joint on each. One whose two lines are
+        // not both in this revision does not apply to it and gives no result
+        // (`interfaces_left_out` names it).
         for interface in state.products.assembly.interfaces_of(&content.product) {
             let name = format!("interface:{}", interface.name);
             let sides = (line_by(&interface.a), line_by(&interface.b));
             let (Some(a), Some(b)) = sides else {
-                checks.push(result(
-                    name,
-                    Outcome::Uncertain,
-                    format!(
-                        "Line {} or {} is not in this product revision.",
-                        interface.a, interface.b
-                    ),
-                ));
                 continue;
             };
             let placed = |line: usize| {
@@ -535,6 +537,37 @@ impl Hub {
             },
             bytes,
         ))
+    }
+
+    /// The product's interfaces that do not apply to `revision`, each with
+    /// the line it lacks.
+    fn interfaces_left_out(state: &TenantState, revision: &Digest) -> Result<Vec<String>> {
+        let content = state.products.revision(revision)?;
+        let holds = |side: &Designator| content.lines.iter().any(|line| &line.designator == side);
+        Ok(state
+            .products
+            .assembly
+            .interfaces_of(&content.product)
+            .filter_map(|interface| {
+                let missing: Vec<String> = [&interface.a, &interface.b]
+                    .into_iter()
+                    .filter(|side| !holds(side))
+                    .map(ToString::to_string)
+                    .collect();
+                (!missing.is_empty()).then(|| {
+                    let (word, verb) = if missing.len() == 1 {
+                        ("line", "is")
+                    } else {
+                        ("lines", "are")
+                    };
+                    format!(
+                        "{} ({word} {} {verb} not in it)",
+                        interface.name,
+                        missing.join(" and ")
+                    )
+                })
+            })
+            .collect())
     }
 
     fn check_facts_shape(facts: &AssemblyFacts, parts: &[PlacedPart<'_>]) -> Result<()> {

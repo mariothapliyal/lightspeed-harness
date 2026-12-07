@@ -495,12 +495,32 @@ impl AssemblyState {
                         "its least thread engagement is zero",
                     ));
                 }
-                if self
-                    .interfaces
-                    .get(&content.key())
-                    .is_some_and(|known| &known.content == content)
-                {
+                let known = self.interfaces.get(&content.key());
+                if known.is_some_and(|known| &known.content == content) {
                     return Err(Error::invalid("interface", "it is already defined so"));
+                }
+                // A new interface names lines the product's latest revision
+                // holds, so it applies to some revision.
+                if known.is_none() {
+                    let latest = products
+                        .product(&content.product)?
+                        .revisions
+                        .last()
+                        .and_then(|revision| products.revisions.get(revision));
+                    let Some(latest) = latest else {
+                        return Err(Error::invalid(
+                            "interface",
+                            format!("product {} has no revision yet; record one with the lines it joins first", content.product),
+                        ));
+                    };
+                    for side in [&content.a, &content.b] {
+                        if !latest.lines.iter().any(|line| &line.designator == side) {
+                            return Err(Error::invalid(
+                                "interface",
+                                format!("line {side} is not in the latest revision of product {}; name lines that revision holds", content.product),
+                            ));
+                        }
+                    }
                 }
                 Ok(())
             }

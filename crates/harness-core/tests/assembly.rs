@@ -306,6 +306,25 @@ fn fixture(hub: &Hub) -> Fixture {
             name: "Bolted box".into(),
         },
     ));
+    let fixture = Fixture {
+        base: part(hub, "base", base(0.0), None),
+        cover: part(hub, "cover", cover(), None),
+    };
+    // A new interface names lines the product's latest revision holds.
+    ok(product(
+        hub,
+        ProductCommand::Revise {
+            change: None,
+            product: ProductId::parse("box").unwrap(),
+            parent: None,
+            lines: serde_json::from_value(json!([
+                { "designator": "A1", "item": { "part_revision": fixture.base }, "quantity": { "value": 1, "unit": "each" }, "route": "make" },
+                { "designator": "A2", "item": { "part_revision": fixture.cover }, "quantity": { "value": 1, "unit": "each" }, "route": "make" },
+                { "designator": "F1", "item": { "catalogue": "m5x16" }, "quantity": { "value": 4, "unit": "each" }, "route": "buy" }
+            ]))
+            .unwrap(),
+        },
+    ));
     ok(assembly(
         hub,
         AssemblyCommand::DefineInterface {
@@ -316,10 +335,16 @@ fn fixture(hub: &Hub) -> Fixture {
             .unwrap(),
         },
     ));
-    Fixture {
-        base: part(hub, "base", base(0.0), None),
-        cover: part(hub, "cover", cover(), None),
-    }
+    fixture
+}
+
+/// The box's latest revision: the fixture records one so its interface names
+/// lines a revision holds.
+fn latest_box(hub: &Hub) -> Option<Digest> {
+    hub.state(&mario().tenant).unwrap().products.products[&ProductId::parse("box").unwrap()]
+        .revisions
+        .last()
+        .cloned()
 }
 
 /// Records a revision of the box and runs the assembly checks on it.
@@ -755,7 +780,7 @@ fn bad_interfaces_placements_and_worker_facts_are_refused_and_write_nothing() {
             ProductCommand::Revise {
                 change: None,
                 product: ProductId::parse("box").unwrap(),
-                parent: None,
+                parent: latest_box(&hub),
                 lines: serde_json::from_value(json!([
                     { "designator": "A1", "item": { "part_revision": f.base }, "quantity": { "value": 2, "unit": "each" }, "route": "make", "placements": placements }
                 ]))
@@ -980,7 +1005,7 @@ fn lines_the_hub_cannot_check_or_nothing_placed_are_uncertain_not_passed() {
             ProductCommand::Revise {
                 change: None,
                 product: ProductId::parse("box").unwrap(),
-                parent: None,
+                parent: latest_box(&hub),
                 lines: serde_json::from_value(json!([
                     { "designator": "F1", "item": { "catalogue": "m5x16" }, "quantity": { "value": 4, "unit": "each" }, "route": "buy" }
                 ]))
@@ -1069,7 +1094,7 @@ fn holes_of_turned_parts_pair_when_the_rotation_is_written_to_four_places() {
             ProductCommand::Revise {
                 change: None,
                 product: ProductId::parse("box").unwrap(),
-                parent: None,
+                parent: latest_box(&hub),
                 lines: serde_json::from_value(json!([
                     { "designator": "A1", "item": { "part_revision": f.base }, "quantity": { "value": 1, "unit": "each" }, "route": "make", "placements": [{ "at": [0, 0, 0], "rotation": turned }] },
                     { "designator": "A2", "item": { "part_revision": f.cover }, "quantity": { "value": 1, "unit": "each" }, "route": "make", "placements": [{ "at": [0, -5.5, 9.526], "rotation": turned }] }
@@ -1296,7 +1321,7 @@ fn a_mass_too_large_to_hold_is_not_known_and_planning_does_not_panic() {
             ProductCommand::Revise {
                 change: None,
                 product: ProductId::parse("box").unwrap(),
-                parent: None,
+                parent: latest_box(&hub),
                 lines: serde_json::from_value(json!([
                     { "designator": "A1", "item": { "part_revision": huge }, "quantity": { "value": 2, "unit": "each" }, "route": "make", "placements": [{ "at": [0, 0, 0] }, { "at": [0, 0, 10] }] },
                     { "designator": "A2", "item": { "part_revision": f.cover }, "quantity": { "value": 1, "unit": "each" }, "route": "make", "placements": [{ "at": [0, 0, 20] }] }
@@ -1354,7 +1379,7 @@ fn a_long_clash_list_is_cut_and_says_how_many_more_pairs_there_were() {
             ProductCommand::Revise {
                 change: None,
                 product: ProductId::parse("box").unwrap(),
-                parent: None,
+                parent: latest_box(&hub),
                 lines: serde_json::from_value(json!([
                     { "designator": "A2", "item": { "part_revision": f.cover }, "quantity": { "value": 100, "unit": "each" }, "route": "make", "placements": placements }
                 ]))
@@ -1421,7 +1446,7 @@ fn an_invalid_solid_fails_interference_and_a_part_with_no_material_has_no_mass()
             ProductCommand::Revise {
                 change: None,
                 product: ProductId::parse("box").unwrap(),
-                parent: None,
+                parent: latest_box(&hub),
                 lines: serde_json::from_value(json!([
                     { "designator": "A1", "item": { "part_revision": f.base }, "quantity": { "value": 1, "unit": "each" }, "route": "make", "placements": [{ "at": [0, 0, 0] }] },
                     { "designator": "A2", "item": { "part_revision": broken }, "quantity": { "value": 1, "unit": "each" }, "route": "make", "placements": [{ "at": [0, 0, 11] }] },
@@ -1471,4 +1496,74 @@ fn unit_symbols_in_capitals_are_read_and_a_unit_not_understood_is_named() {
     let (state_of, finding) = outcome(&odd, "mass");
     assert_eq!(state_of, "uncertain");
     assert!(finding.contains("\"Mg\""), "{finding}");
+}
+
+#[test]
+fn a_new_interface_names_lines_the_latest_revision_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path(), Some(StandIn { broken: false }));
+    fixture(&hub);
+    let ghost = json!({ "product": "box", "name": "ghost", "a": "Z1", "b": "Z2", "holes": 1 });
+    let seq = hub.state(&mario().tenant).unwrap().seq;
+    refused(
+        &assembly(
+            &hub,
+            AssemblyCommand::DefineInterface {
+                content: serde_json::from_value(ghost.clone()).unwrap(),
+            },
+        ),
+        "Z1",
+    );
+    assert_eq!(hub.state(&mario().tenant).unwrap().seq, seq);
+    // Written straight to the log, it fails replay.
+    let error = forge(
+        dir.path(),
+        "mario",
+        AssemblyEvent::InterfaceDefined {
+            content: serde_json::from_value(ghost).unwrap(),
+        },
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("Z1"), "{error}");
+}
+
+#[test]
+fn an_interface_whose_lines_are_not_in_the_revision_gives_no_check_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path(), Some(StandIn { broken: false }));
+    let f = fixture(&hub);
+    // A revision without the cover: the cover-to-base interface does not apply.
+    let revision = digest(
+        &ok(product(
+            &hub,
+            ProductCommand::Revise {
+                change: None,
+                product: ProductId::parse("box").unwrap(),
+                parent: latest_box(&hub),
+                lines: serde_json::from_value(json!([
+                    { "designator": "A1", "item": { "part_revision": f.base }, "quantity": { "value": 1, "unit": "each" }, "route": "make", "placements": [{ "at": [0, 0, 0] }] }
+                ]))
+                .unwrap(),
+            },
+        )),
+        "product_revision",
+    );
+    let checked = ok(assembly(&hub, AssemblyCommand::Check { revision }));
+    let checks = checked.metadata["checks"].as_array().unwrap();
+    assert!(
+        !checks
+            .iter()
+            .any(|check| check["check"].as_str().unwrap().starts_with("interface:")),
+        "{checks:#?}"
+    );
+    let left_out = checked.metadata["interfaces_left_out"].to_string();
+    assert!(left_out.contains("cover-to-base"), "{checked:#?}");
+    assert!(
+        checked
+            .findings
+            .iter()
+            .any(|finding| finding.contains("cover-to-base") && finding.contains("A2")),
+        "{:?}",
+        checked.findings
+    );
 }
