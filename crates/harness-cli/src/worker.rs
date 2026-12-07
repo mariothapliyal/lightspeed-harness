@@ -552,6 +552,9 @@ impl ProcessWorker {
             .env("HOME", &scratch)
             .env("TMPDIR", &scratch)
             .env("PYTHONDONTWRITEBYTECODE", "1")
+            // The same string hashes give the same set order on every run,
+            // so a rebuild writes the same bytes.
+            .env("PYTHONHASHSEED", "0")
             .stdin(if cfg!(unix) {
                 Stdio::piped()
             } else {
@@ -1162,6 +1165,34 @@ mod tests {
         drop(child.stdin.take());
         assert!(!child.wait().unwrap().success());
         assert!(!marker.exists(), "the program ran without the go-ahead");
+    }
+
+    /// A Python worker hashes strings the same way on every run, so a set
+    /// it iterates gives the same order and the same bytes on a rebuild.
+    #[test]
+    fn a_worker_runs_with_a_fixed_python_hash_seed() {
+        let folder = tempfile::tempdir().unwrap();
+        let script = folder.path().join("worker.sh");
+        fs::write(
+            &script,
+            "echo \"seed=$PYTHONHASHSEED\" > \"$1/out/seed.txt\"\n",
+        )
+        .unwrap();
+        let declaration = folder.path().join("worker.json");
+        let text = serde_json::json!({
+            "name": "w", "version": "1", "command": ["/bin/sh", script],
+            "sandbox": "none", "timeout_seconds": 5
+        });
+        fs::write(&declaration, text.to_string()).unwrap();
+        let worker = ProcessWorker::load("design worker", &declaration).unwrap();
+        let said = worker
+            .run(
+                "design source",
+                |_| Ok(()),
+                |out| Ok(fs::read_to_string(out.join("seed.txt"))?),
+            )
+            .unwrap();
+        assert_eq!(said.trim(), "seed=0");
     }
 
     /// A timeout too long to add to the clock is refused, not a panic.
