@@ -99,11 +99,11 @@ The JSON also reports `tier` for the tenant's `ledger-value` experiment. A hub-s
 
 SolidCraft is the default CAD engine; this is its phase 3 edit worker. It takes trusted, self-contained native `.sc` files only. It is not a sandbox or a customer MCP tool. It enlarges one isolated Z-axis clearance hole through the full stock height or deepens one isolated, radiused rectangular pocket from the +Z face of a single simple solid. It does not edit imported STEP, preserve tolerances or PMI, or plan machining.
 
-Use the standalone `solidcraft-cli` from the `solidcraft-cli-0.57.0-linux-x86_64.tar.gz` asset of [SolidCraft v0.57.0](https://github.com/tangency-labs/solidcraft/releases/tag/v0.57.0), not the launcher in the desktop bundle; the worker checks the extracted executable's SHA-256 before running it. Use a separate Python environment for the independent checker:
+Use the standalone `solidcraft-cli` from the `solidcraft-cli-0.57.0-linux-x86_64.tar.gz` asset of [SolidCraft v0.57.0](https://github.com/tangency-labs/solidcraft/releases/tag/v0.57.0), not the launcher in the desktop bundle; the worker checks the extracted executable's SHA-256 before running it. Use a separate Python environment for the independent checker, build123d 0.11.1 on OCCT 7.9.3 (`cadquery-ocp-novtk` is the name of the OCCT package build123d runs on):
 
 ```sh
 python3.12 -m venv .cad-venv
-.cad-venv/bin/python -m pip install cadquery==2.7.0 cadquery-ocp==7.8.1.1.post1
+.cad-venv/bin/python -m pip install build123d==0.11.1 cadquery-ocp-novtk==7.9.3.1.1
 PYTHONPATH=python .cad-venv/bin/python -m lightspeed_agent.solidcraft \
   --root data --tenant acme --actor agent-1 --parent <revision> --limits limits.json \
   part.sc approved.step edit.json candidate
@@ -127,11 +127,11 @@ Pass a separate limits file chosen by staff for the material, tool and setup. Th
 
 The screening rule requires continuous material for the declared wall around the edited feature and for the declared floor beneath a pocket. The floor check uses the widened wall outline, so it also refuses voids beside and below the pocket edge if they enter that volume. The hole ratio uses the new bore diameter and full stock height. The pocket ratio uses the new depth divided by twice the corner radius, the largest possible cutter diameter at the corners; passing this check does not prove a real tool fits or reaches.
 
-CadQuery/OCCT compares the source export with the supplied baseline STEP, predicts the edit from the baseline, and rejects geometry outside the prediction by comparing material in both directions. It checks the wall and floor envelopes on the exported candidate as well. A refusal does not publish a candidate. A successful run creates a new directory with `candidate.sc`, `candidate.step`, and `check.json` (input and output hashes, versions, measured differences, the predicted volume and bounds, and the local screening limits and result).
+build123d/OCCT compares the source export with the supplied baseline STEP, predicts the edit from the baseline, and rejects geometry outside the prediction by comparing material in both directions. It checks the wall and floor envelopes on the exported candidate as well. A refusal does not publish a candidate. A successful run creates a new directory with `candidate.sc`, `candidate.step`, and `check.json` (input and output hashes, versions, measured differences, the predicted volume and bounds, and the local screening limits and result).
 
-With `--parent`, the worker first checks that `part.sc` and `approved.step` are that revision's `native` and `geometry` files. The worker edits copies of those files, so what it checked is what it edits. The hub's own STEP reader then measures the candidate in a throwaway data directory. If its volume or bounds differ from the CadQuery/OCCT prediction, the worker prints `reader_disagrees`, exits 1 and records nothing. Otherwise it stores the three files and creates a child revision with the roles `native`, `geometry` and `edit-check`, carrying the parent's material and quantity. Rerun the normal geometry and requirement checks on it. The receipt and the revision are evidence, not authority to approve or release a part. Without `--parent`, nothing is written to the hub.
+With `--parent`, the worker first checks that `part.sc` and `approved.step` are that revision's `native` and `geometry` files. The worker edits copies of those files, so what it checked is what it edits. The hub's own STEP reader then measures the candidate in a throwaway data directory. If its volume or bounds differ from the build123d/OCCT prediction, the worker prints `reader_disagrees`, exits 1 and records nothing. Otherwise it stores the three files and creates a child revision with the roles `native`, `geometry` and `edit-check`, carrying the parent's material and quantity. Rerun the normal geometry and requirement checks on it. The receipt and the revision are evidence, not authority to approve or release a part. Without `--parent`, nothing is written to the hub.
 
-CI runs the end-to-end tests against the pinned release. To run them locally after building `lsh`:
+CI runs the end-to-end tests against the pinned release. The `Checker` tests in the same file need only the checker, so they also run where SolidCraft is not installed. To run them locally after building `lsh`:
 
 ```sh
 cd python
