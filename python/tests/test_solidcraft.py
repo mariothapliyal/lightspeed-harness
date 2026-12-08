@@ -14,8 +14,8 @@ from unittest.mock import patch
 from lightspeed_agent import Hub
 from lightspeed_agent import solidcraft
 from lightspeed_agent.solidcraft import (
-    Edit, EditRefused, MachiningLimits, checker, file_digest, find_binary, main, reference, rounded_prism,
-    run_engine,
+    Edit, EditRefused, MachiningLimits, bounds, checker, cut, cylinder, file_digest, find_binary, main, read_solid,
+    reference, rounded_prism, run_engine, same_solid, volume,
 )
 
 from .support import HubCase
@@ -28,8 +28,18 @@ POCKET = {"kind": "rectangular_pocket_depth", "parameter": "pocket_depth",
 LIMITS = {"min_wall_mm": 1, "min_floor_mm": 1,
           "max_hole_depth_to_diameter": 3, "max_pocket_depth_to_diameter": 3}
 ENGINE = os.environ.get("LSH_SOLIDCRAFT_TEST_BIN")
+
+
+def pinned_checker():
+    try:
+        return checker()
+    except EditRefused:
+        return None
+
+
+CAD = pinned_checker()
 PLATE = Path(__file__).resolve().parents[2] / "crates" / "harness-geometry" / "tests" / "fixtures" / "plate_with_hole.step"
-# plate_with_hole.step as CadQuery/OCCT measures it: 100 x 60 x 10 mm with one 20 mm bore.
+# plate_with_hole.step as OCCT measures it: 100 x 60 x 10 mm with one 20 mm bore.
 PLATE_VOLUME_MM3 = 60000 - math.pi * 100 * 10
 PLATE_BOUNDS_MM = (-50.0, -30.0, -5.0, 50.0, 30.0, 5.0)
 
@@ -467,14 +477,6 @@ class RealEngine(HubCase):
                                      limits=LIMITS | {"max_hole_depth_to_diameter": 1})
         self.assertEqual(code, 0, result)
 
-    def test_floor_is_checked_against_underside_voids_not_only_outline(self):
-        cq = checker()
-        block = cq.Solid.makeBox(100, 60, 10, cq.Vector(-50, -30, -5))
-        top = rounded_prism(cq, 0, 10, 2, 20, 14, 2, 3)
-        underside = cq.Solid.makeCylinder(1, 4.9, cq.Vector(0, 10, -5))
-        with self.assertRaisesRegex(EditRefused, "minimum floor"):
-            reference(cq, block.cut(top).cut(underside), Edit.read(POCKET), MachiningLimits.read(LIMITS))
-
     def test_staff_can_raise_the_clearance_hole_cap_for_thicker_stock(self):
         self.build_fixture(height=20, left_diameter=5)
         edit = HOLE | {"from_mm": 5, "to_mm": 6}
@@ -490,43 +492,114 @@ class RealEngine(HubCase):
         self.assertEqual(screen["limits"]["max_hole_depth_to_diameter"], 4)
         self.assertEqual(screen["limits"]["max_pocket_depth_to_diameter"], 3)
 
+
+@unittest.skipUnless(CAD, "install the pinned checker (build123d) to run the geometry checks")
+class Checker(unittest.TestCase):
+    """The independent checker on its own: no SolidCraft, expected values from hand maths."""
+
+    def block(self, length=100, width=60, height=10, z=-5):
+        return CAD.Solid.make_box(length, width, height, CAD.Plane((-length / 2, -width / 2, z)))
+
+    def plate(self, *, left=8, right=8, pocket=3):
+        """The real-engine fixture's shape: two through holes and a rounded pocket in the top face."""
+        holes = [cylinder(CAD, x, -15, -5, diameter / 2, 10) for x, diameter in ((-25, left), (-10, right))]
+        [solid] = cut(CAD, self.block(), [*holes, rounded_prism(CAD, 0, 10, 5 - pocket, 20, 14, 2, pocket)])
+        return solid
+
+    def along_x(self, radius, y, z):
+        return CAD.Solid.make_cylinder(radius, 100, CAD.Plane(origin=(-50, y, z), z_dir=(1, 0, 0)))
+
+    def test_reads_the_committed_plate_as_one_solid_with_its_volume_and_bounds(self):
+        solid = read_solid(CAD, PLATE)
+        self.assertAlmostEqual(volume(solid), PLATE_VOLUME_MM3, places=5)
+        for measured, expected in zip(bounds(solid), PLATE_BOUNDS_MM):
+            self.assertAlmostEqual(measured, expected, places=9)
+
+    def test_refuses_a_file_that_is_not_one_plain_solid(self):
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            box, far = self.block(10, 10, 10, 0), CAD.Solid.make_box(1, 1, 1, CAD.Plane((50, 0, 0)))
+            CAD.export_step(CAD.Compound([box]), str(folder / "wrapped.step"))
+            CAD.export_step(CAD.Compound([box, far]), str(folder / "two.step"))
+            CAD.export_step(CAD.Solid.make_sphere(5), str(folder / "ball.step"))
+            (folder / "junk.step").write_text("not a STEP file\n", encoding="utf-8")
+            self.assertAlmostEqual(volume(read_solid(CAD, folder / "wrapped.step")), 1000, places=6)
+            # Text that is not STEP is refused like any other file without one solid, not a crash.
+            for name in ("two.step", "junk.step"):
+                with self.subTest(file=name), self.assertRaisesRegex(EditRefused, "not one valid OCCT solid"):
+                    read_solid(CAD, folder / name)
+            with self.assertRaisesRegex(EditRefused, "planes and cylinders"):
+                read_solid(CAD, folder / "ball.step")
+
+    def test_predicts_a_hole_and_a_pocket_edit_and_accepts_only_that_edit(self):
+        limits = MachiningLimits.read(LIMITS)
+        before = self.plate()
+        for edit, removed, edited in (
+            (HOLE, math.pi * (5**2 - 4**2) * 10, self.plate(left=10)),
+            (POCKET, (20 * 14 - (4 - math.pi) * 2**2) * 2, self.plate(pocket=5)),
+        ):
+            with self.subTest(edit=edit["kind"]):
+                expected, predicted, material = reference(CAD, before, Edit.read(edit), limits)
+                self.assertAlmostEqual(predicted, removed, places=5)
+                extra, missing = same_solid(CAD, edited, expected, "candidate")
+                self.assertAlmostEqual(extra, 0, places=6)
+                self.assertAlmostEqual(missing, 0, places=6)
+                material.require_candidate(edited)
+                with self.assertRaisesRegex(EditRefused, "leaves material inside the declared cut"):
+                    material.require_candidate(before)
+        # Same volume and bounds are not enough: this candidate widened the other hole.
+        expected, _, _ = reference(CAD, before, Edit.read(HOLE), limits)
+        with self.assertRaisesRegex(EditRefused, "different geometry"):
+            same_solid(CAD, self.plate(right=10), expected, "candidate")
+        with self.assertRaisesRegex(EditRefused, "different solid volume"):
+            same_solid(CAD, before, expected, "candidate")
+
+    def test_refuses_thin_walls_thin_floors_merged_openings_and_a_wrong_start(self):
+        limits = MachiningLimits.read(LIMITS)
+        before = self.plate()
+        for edit, reason in (
+            (HOLE | {"to_mm": 21.97}, "minimum wall thickness"),
+            (POCKET | {"to_mm": 9.98}, "minimum floor thickness"),
+            (HOLE | {"to_mm": 24}, "another opening"),
+            (HOLE | {"from_mm": 9}, "starting cut does not match"),
+        ):
+            with self.subTest(edit=edit):
+                with self.assertRaisesRegex(EditRefused, reason):
+                    reference(CAD, before, Edit.read(edit), limits)
+
+    def test_floor_is_checked_against_underside_voids_not_only_outline(self):
+        top = rounded_prism(CAD, 0, 10, 2, 20, 14, 2, 3)
+        underside = cylinder(CAD, 0, 10, -5, 1, 4.9)
+        with self.assertRaisesRegex(EditRefused, "minimum floor"):
+            reference(CAD, cut(CAD, self.block(), [top, underside]), Edit.read(POCKET), MachiningLimits.read(LIMITS))
+
     def test_floor_edge_is_checked_against_diagonal_cross_holes(self):
-        cq = checker()
-        block = cq.Solid.makeBox(100, 60, 10, cq.Vector(-50, -30, -5))
-        before = block.cut(rounded_prism(cq, 0, 10, 2, 20, 14, 2, 3))
+        before = cut(CAD, self.block(), rounded_prism(CAD, 0, 10, 2, 20, 14, 2, 3))
         limits = MachiningLimits.read(LIMITS)
         edit = Edit.read(POCKET | {"to_mm": 6})
-        expected, _, material = reference(cq, before, edit, limits)
+        expected, _, material = reference(CAD, before, edit, limits)
         # Edge of the finished floor is at y=17, z=-1. The bores are
         # wholly beside and below that edge, but leave a thin diagonal web.
         for radius, web in ((1.5, 0.69), (0.5, 0.28), (0.25, 0.15)):
             with self.subTest(diameter=2 * radius):
                 offset = (radius + web) / math.sqrt(2)
-                bore = cq.Solid.makeCylinder(
-                    radius, 100, cq.Vector(-50, 17 + offset, -1 - offset), cq.Vector(1, 0, 0),
-                )
+                bore = self.along_x(radius, 17 + offset, -1 - offset)
                 with self.assertRaisesRegex(EditRefused, "minimum floor"):
-                    reference(cq, before.cut(bore), edit, limits)
+                    reference(CAD, cut(CAD, before, bore), edit, limits)
                 with self.assertRaisesRegex(EditRefused, "minimum floor"):
-                    material.require_candidate(expected.cut(bore))
-        outside = cq.Solid.makeCylinder(
-            1.5, 100, cq.Vector(-50, 19.5, -2.55), cq.Vector(1, 0, 0),
-        )
-        candidate, _, material = reference(cq, before.cut(outside), edit, limits)
+                    material.require_candidate(cut(CAD, expected, bore))
+        outside = self.along_x(1.5, 19.5, -2.55)
+        candidate, _, material = reference(CAD, cut(CAD, before, outside), edit, limits)
         material.require_candidate(candidate)
 
     def test_declared_radius_does_not_allow_sharp_profile(self):
-        cq = checker()
-        block = cq.Solid.makeBox(100, 60, 10, cq.Vector(-50, -30, -5))
-        sharp_top = cq.Solid.makeBox(20, 14, 3, cq.Vector(-10, 3, 2))
+        sharp_top = CAD.Solid.make_box(20, 14, 3, CAD.Plane((-10, 3, 2)))
         with self.assertRaisesRegex(EditRefused, "minimum wall"):
-            reference(cq, block.cut(sharp_top), Edit.read(POCKET), MachiningLimits.read(LIMITS))
+            reference(CAD, cut(CAD, self.block(), sharp_top), Edit.read(POCKET), MachiningLimits.read(LIMITS))
 
     def test_rejects_neighbor_intersection_below_the_volume_tolerance(self):
-        cq = checker()
-        first = cq.Solid.makeCylinder(4, 0.1, cq.Vector(0, 0, 0))
-        second = cq.Solid.makeCylinder(4, 0.1, cq.Vector(15, 0, 0))
-        plate = cq.Solid.makeBox(50, 50, 0.1, cq.Vector(-25, -25, 0)).cut(first).cut(second)
+        thin = self.block(50, 50, 0.1, 0)
+        plate = cut(CAD, thin, [cylinder(CAD, 0, 0, 0, 4, 0.1), cylinder(CAD, 15, 0, 0, 4, 0.1)])
         hole = Edit.read(HOLE | {"x_mm": 0, "y_mm": 0, "to_mm": 22.0004})
         with self.assertRaisesRegex(EditRefused, "another opening|minimum wall"):
-            reference(cq, plate, hole, MachiningLimits.read(LIMITS))
+            reference(CAD, plate, hole, MachiningLimits.read(LIMITS))

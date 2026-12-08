@@ -1,7 +1,7 @@
 ---
 title: "Harness: roadmap"
 status: Current
-last_updated_utc: "2026-12-07"
+last_updated_utc: "2026-12-08"
 ---
 
 # Roadmap
@@ -48,7 +48,7 @@ The [R&D harness](16-rnd-harness.md) runs alongside the phases. Its records and 
 | DFM rules and machine profiles | **Build** | Our shop knowledge |
 | Skills | **Build**, hand-written | Our shop practice |
 | Evaluation suite | **Build**, plus CADGenBench as an outside check | No public benchmark covers machining |
-| CAD engine | **Adopt** SolidCraft as the default, behind a pinned worker (Mario, 2026-12-07); OCCT through CadQuery kept as the independent check | Built for agents with one command set, permissive licence; the checker does not trust what it checks |
+| CAD engine | **Adopt** SolidCraft as the default, behind a pinned worker (Mario, 2026-12-07); OCCT through build123d kept as the independent check | Built for agents with one command set, permissive licence; the checker does not trust what it checks |
 | Machining engine: 3-axis, 4-axis, 3+2 and 5-axis | **Build** | Mario's decision; no reviewed open code covers 4 or 5-axis |
 | camlib | **Learn**, and use as a 3-axis comparator | Best verification design found; MIT |
 | Model runtime | **Adopt** providers and local runtimes behind slots | Swappable by rule |

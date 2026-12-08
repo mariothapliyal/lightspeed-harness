@@ -1,6 +1,6 @@
 """Phase 3 edit worker on SolidCraft, the default CAD engine.
 
-It proposes one edit as a candidate checked by CadQuery/OCCT. Given a parent
+It proposes one edit as a candidate checked by build123d/OCCT. Given a parent
 revision, it records the candidate through the hub as a child revision, which
 the hub then measures with its own STEP reader against the prediction."""
 
@@ -28,7 +28,8 @@ from .hub import Hub, HubError, Refused
 SOLIDCRAFT_VERSION = "0.57.0"
 # solidcraft-cli inside the official Linux x86_64 release tarball.
 SOLIDCRAFT_SHA256 = "d18c850d6e06f2190735f7f1794bb668ef92bad6757cc1481e376221bf9f5f52"
-CHECKER = {"cadquery": "2.7.0", "cadquery-ocp": "7.8.1.1.post1"}
+# build123d and the OCCT 7.9.3 binding it runs on (the package keeps its CadQuery project name).
+CHECKER = {"build123d": "0.11.1", "cadquery-ocp-novtk": "7.9.3.1.1"}
 MAX_FILE_BYTES = 4 * 1024 * 1024
 MAX_SIZE_MM = 1000
 MIN_GAP_MM = 0.01
@@ -174,41 +175,92 @@ def checker():
             actual = None
         if actual != version:
             raise EditRefused(f"install the pinned checker: {name}=={version}")
-    import cadquery
+    import build123d
 
-    return cadquery
+    return build123d
 
 
 def close(actual: float, expected: float, tolerance: float) -> bool:
     return math.isfinite(actual) and math.isfinite(expected) and abs(actual - expected) <= tolerance
 
 
-def read_solid(cq, step: Path):
+def solids(shape) -> list:
+    """The solids in a shape or in the result of a cut or intersection.
+
+    build123d gives such a result as one shape, as a list of shapes, or as None when nothing is shared."""
+    if shape is None:
+        return []
+    if isinstance(shape, (list, tuple)):
+        return [solid for item in shape for solid in solids(item)]
+    return list(shape.solids())
+
+
+def cut(cad, shape, tool) -> list:
+    """The solids of `shape` left outside `tool`. Any solid counts, however small."""
+    tools = solids(tool)
+    if not tools:
+        return solids(shape)
+    # The kernel's own result, without build123d merging faces afterwards.
+    with cad.SkipClean():
+        return [left for solid in solids(shape) for left in solids(solid.cut(*tools))]
+
+
+def common(cad, shape, tool) -> list:
+    """The solids `shape` and `tool` share. Any solid counts, however small."""
+    with cad.SkipClean():
+        return [shared for solid in solids(shape) for other in solids(tool)
+                for shared in solids(solid.intersect(other))]
+
+
+def volume(shape) -> float:
+    return math.fsum(solid.volume for solid in solids(shape))
+
+
+def read_solid(cad, step: Path):
     read_input(step)
-    shapes = cq.importers.importStep(str(step)).vals()
-    while len(shapes) == 1 and shapes[0].ShapeType() == "Compound":
-        shapes = list(shapes[0])
-    if len(shapes) != 1 or shapes[0].ShapeType() != "Solid" or not shapes[0].isValid():
+    try:
+        shape = cad.import_step(str(step))
+    except Exception as error:  # the reader's own failures are not one type; none may pass as a crash
+        raise ValueError(f"{step.name} could not be read as STEP") from error
+    # Text that is not STEP, or STEP that holds no shape, comes back as an empty shape.
+    if shape.is_null:
         raise EditRefused(f"{step.name} is not one valid OCCT solid")
-    solid = shapes[0]
-    faces = solid.Faces()
-    if len(faces) > 128 or any(face.geomType() not in {"PLANE", "CYLINDER"} for face in faces):
+    # A solid wrapped alone in a compound, at any depth, is that solid.
+    while isinstance(shape, cad.Compound):
+        members = list(shape)
+        if len(members) != 1:
+            break
+        shape = members[0]
+    if not isinstance(shape, cad.Solid) or not shape.is_valid:
+        raise EditRefused(f"{step.name} is not one valid OCCT solid")
+    faces = shape.faces()
+    if len(faces) > 128 or any(face.geom_type not in {cad.GeomType.PLANE, cad.GeomType.CYLINDER} for face in faces):
         raise EditRefused("the prototype only checks simple solids with planes and cylinders")
-    return solid
+    return shape
 
 
-def bounds(solid) -> tuple[float, ...]:
-    b = solid.BoundingBox()
-    return b.xmin, b.ymin, b.zmin, b.xmax, b.ymax, b.zmax
+def bounds(shape) -> tuple[float, ...]:
+    boxes = [solid.bounding_box() for solid in solids(shape)]
+    if not boxes:
+        raise ValueError("a shape with no solid has no bounds")
+    return (min(b.min.X for b in boxes), min(b.min.Y for b in boxes), min(b.min.Z for b in boxes),
+            max(b.max.X for b in boxes), max(b.max.Y for b in boxes), max(b.max.Z for b in boxes))
 
 
-def rounded_prism(cq, x, y, z, width, length, radius, height):
-    return (cq.Workplane("XY", origin=(x, y, z)).rect(width, length).extrude(height)
-            .edges("|Z").fillet(radius).val())
+def cylinder(cad, x, y, z, radius, height):
+    """An upright cylinder standing on (x, y, z)."""
+    return cad.Solid.make_cylinder(radius, height, cad.Plane((x, y, z)))
+
+
+def rounded_prism(cad, x, y, z, width, length, radius, height):
+    """A box centred on (x, y) and standing on z, with its four upright edges rounded."""
+    box = cad.Solid.make_box(width, length, height, cad.Plane((x - width / 2, y - length / 2, z)))
+    return box.fillet(radius, box.edges().filter_by(cad.Axis.Z))
 
 
 @dataclass(frozen=True)
 class MaterialCheck:
+    cad: object
     cut: object
     walls: object
     floor: object | None
@@ -219,18 +271,18 @@ class MaterialCheck:
     def require_material(self, solid) -> None:
         # A missing solid in the required envelope is not rounding noise
         # that can be waived by the overall volume tolerance.
-        if self.walls.cut(solid).Solids():
+        if cut(self.cad, self.walls, solid):
             raise EditRefused("the edit meets another opening or violates the minimum wall thickness")
-        if self.floor is not None and self.floor.cut(solid).Solids():
+        if self.floor is not None and cut(self.cad, self.floor, solid):
             raise EditRefused("the edit violates the minimum floor thickness")
 
     def require_candidate(self, solid) -> None:
-        if self.cut.intersect(solid).Solids():
+        if common(self.cad, self.cut, solid):
             raise EditRefused("the candidate leaves material inside the declared cut")
         self.require_material(solid)
 
 
-def reference(cq, before, edit: Edit, limits: MachiningLimits):
+def reference(cad, before, edit: Edit, limits: MachiningLimits):
     xmin, ymin, zmin, xmax, ymax, zmax = bounds(before)
     if not all(MIN_GAP_MM <= size <= MAX_SIZE_MM for size in (xmax - xmin, ymax - ymin, zmax - zmin)):
         raise EditRefused("part dimensions are outside the prototype's range")
@@ -244,44 +296,44 @@ def reference(cq, before, edit: Edit, limits: MachiningLimits):
         diameter = edit.to_mm
         if depth - limits.max_hole_depth_to_diameter * diameter > LINEAR_TOL_MM:
             raise EditRefused("the hole exceeds the maximum depth-to-diameter ratio")
-        origin = cq.Vector(x, y, zmin)
-        old_void = cq.Solid.makeCylinder(old_radius, depth, origin)
-        envelope = cq.Solid.makeCylinder(radius + wall, depth, origin)
-        cutter = cq.Solid.makeCylinder(radius, depth, origin)
+        old_void = cylinder(cad, x, y, zmin, old_radius, depth)
+        envelope = cylinder(cad, x, y, zmin, radius + wall, depth)
+        cutter = cylinder(cad, x, y, zmin, radius, depth)
     else:
         width, length, radius = edit.width_mm, edit.length_mm, edit.corner_radius_mm
         depth, diameter = edit.to_mm, 2 * radius
         if depth - limits.max_pocket_depth_to_diameter * diameter > LINEAR_TOL_MM:
             raise EditRefused("the pocket exceeds the maximum depth-to-corner-diameter ratio")
         base = zmax - depth
-        old_void = rounded_prism(cq, x, y, zmax - edit.from_mm, width, length, radius, edit.from_mm)
-        cutter = rounded_prism(cq, x, y, base, width, length, radius, depth)
+        old_void = rounded_prism(cad, x, y, zmax - edit.from_mm, width, length, radius, edit.from_mm)
+        cutter = rounded_prism(cad, x, y, base, width, length, radius, depth)
         outer_profile = (width + 2 * wall, length + 2 * wall, radius + wall)
-        envelope = rounded_prism(cq, x, y, base, *outer_profile, depth)
+        envelope = rounded_prism(cad, x, y, base, *outer_profile, depth)
         # Carry the wall offset below the floor to protect its edge from diagonal voids.
-        floor = rounded_prism(cq, x, y, base - limits.min_floor_mm, *outer_profile, limits.min_floor_mm)
-    if not close(before.intersect(old_void).Volume(), 0, VOLUME_TOL_MM3):
+        floor = rounded_prism(cad, x, y, base - limits.min_floor_mm, *outer_profile, limits.min_floor_mm)
+    if not close(volume(common(cad, before, old_void)), 0, VOLUME_TOL_MM3):
         raise EditRefused("the starting cut does not match the declared position and dimensions")
-    if cutter.cut(old_void).cut(before).Solids():
+    if cut(cad, cut(cad, cutter, old_void), before):
         raise EditRefused("the target is ambiguous or the edit meets another opening")
-    material = MaterialCheck(cutter, envelope.cut(cutter), floor, depth, diameter, depth / diameter)
+    material = MaterialCheck(cad, cutter, cut(cad, envelope, cutter), floor, depth, diameter, depth / diameter)
     material.require_material(before)
-    expected = before.cut(cutter)
-    if len(expected.Solids()) != 1 or not expected.isValid():
+    predicted = cut(cad, before, cutter)
+    if len(predicted) != 1 or not predicted[0].is_valid:
         raise EditRefused("the independent prediction is not one valid solid")
-    removed = before.Volume() - expected.Volume()
+    expected = predicted[0]
+    removed = volume(before) - volume(expected)
     if not math.isfinite(removed) or removed <= VOLUME_TOL_MM3:
         raise EditRefused("the expected edit removes too little material to verify")
     return expected, removed, material
 
 
-def same_solid(actual, expected, reason: str) -> tuple[float, float]:
+def same_solid(cad, actual, expected, reason: str) -> tuple[float, float]:
     if not all(close(a, b, LINEAR_TOL_MM) for a, b in zip(bounds(actual), bounds(expected))):
         raise EditRefused(f"{reason}: different part bounds")
-    if not close(actual.Volume(), expected.Volume(), VOLUME_TOL_MM3):
+    if not close(volume(actual), volume(expected), VOLUME_TOL_MM3):
         raise EditRefused(f"{reason}: different solid volume")
-    extra = actual.cut(expected).Volume()
-    missing = expected.cut(actual).Volume()
+    extra = volume(cut(cad, actual, expected))
+    missing = volume(cut(cad, expected, actual))
     if not all(close(value, 0, VOLUME_TOL_MM3) for value in (extra, missing)):
         raise EditRefused(f"{reason}: solids have different geometry")
     return extra, missing
@@ -334,17 +386,17 @@ def propose(
     binary = binary.resolve(strict=True)
     if not binary.is_file() or file_digest(binary) != SOLIDCRAFT_SHA256:
         raise EditRefused(f"use the official Linux x86_64 SolidCraft {SOLIDCRAFT_VERSION} binary")
-    cq = checker()
+    cad = checker()
     with tempfile.TemporaryDirectory(prefix=".lsh-cad-", dir=output.parent) as directory:
         work = Path(directory).resolve()
         (work / "source.sc").write_bytes(source)
         (work / "baseline.step").write_bytes(baseline_bytes)
         run_engine(binary, work, "--in", "source.sc", "--out", "before.step")
         try:
-            before = read_solid(cq, work / "baseline.step")
-            base_extra, base_missing = same_solid(read_solid(cq, work / "before.step"), before,
+            before = read_solid(cad, work / "baseline.step")
+            base_extra, base_missing = same_solid(cad, read_solid(cad, work / "before.step"), before,
                                                  "the native design does not match the baseline STEP")
-            expected, removed, material = reference(cq, before, edit, limits)
+            expected, removed, material = reference(cad, before, edit, limits)
         except (ValueError, RuntimeError) as error:
             raise EditRefused("the independent checker could not establish the starting geometry") from error
         run_engine(binary, work, "--in", "source.sc", "--save", "candidate.sc",
@@ -352,8 +404,8 @@ def propose(
         read_input(work / "candidate.sc")
         run_engine(binary, work, "--in", "candidate.sc", "--out", "candidate.step")
         try:
-            actual = read_solid(cq, work / "candidate.step")
-            extra, missing = same_solid(actual, expected, "the candidate does not match the requested edit")
+            actual = read_solid(cad, work / "candidate.step")
+            extra, missing = same_solid(cad, actual, expected, "the candidate does not match the requested edit")
             material.require_candidate(actual)
         except (ValueError, RuntimeError) as error:
             raise EditRefused("the independent checker could not verify the candidate") from error
@@ -374,8 +426,8 @@ def propose(
                 "diameter_basis": "through-hole diameter" if edit.hole_intent else "pocket corner diameter",
                 "depth_to_diameter": material.depth_to_diameter,
             },
-            "check": {"method": "CadQuery/OCCT solid difference", "removed_mm3": removed,
-                      "expected_volume_mm3": expected.Volume(), "expected_bounds_mm": bounds(expected),
+            "check": {"method": "build123d/OCCT solid difference", "removed_mm3": removed,
+                      "expected_volume_mm3": volume(expected), "expected_bounds_mm": bounds(expected),
                       "baseline_extra_mm3": base_extra, "baseline_missing_mm3": base_missing,
                       "extra_mm3": extra, "missing_mm3": missing, "bounds_mm": bounds(actual),
                       "linear_tolerance_mm": LINEAR_TOL_MM, "volume_tolerance_mm3": VOLUME_TOL_MM3},
@@ -441,7 +493,7 @@ def record_held(hub: Hub, parent: str, revision: dict, output: Path, report: dic
         raise ReaderDisagrees({"status": "reader_disagrees", "part": revision["part"], "parent": parent,
                                "reader": reader, "candidate": report,
                                "reason": "the hub's STEP reader measured the candidate differently from the "
-                                         "CadQuery/OCCT prediction; nothing was recorded in the hub"})
+                                         "build123d/OCCT prediction; nothing was recorded in the hub"})
     # Verify existing geometry media_type BEFORE uploading any artifact so a refusal leaves zero orphans.
     expected_digests = {
         role: file_digest(output / name)
