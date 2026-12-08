@@ -1,7 +1,7 @@
 ---
 title: "Harness: geometry and CAD"
 status: Current
-last_updated_utc: "2026-12-07"
+last_updated_utc: "2026-12-08"
 ---
 
 # Geometry and CAD
@@ -27,11 +27,13 @@ last_updated_utc: "2026-12-07"
 
 | Option | Licence | For | Against |
 |---|---|---|---|
-| OCCT through CadQuery or build123d | LGPL-2.1 kernel, Apache-2.0 wrappers | Mature, exact, reads and writes STEP; CadQuery is already an optional Quoting-engine dependency | Face references are not stable across edits; LGPL packaging duties |
+| OCCT through build123d (CadQuery is the alternative wrapper) | LGPL-2.1 kernel, Apache-2.0 wrappers | Mature, exact, reads and writes STEP; build123d is the OCCT library the harness checks use; CadQuery is already an optional Quoting-engine dependency | Face references are not stable across edits; LGPL packaging duties |
 | SolidCraft kernel | Apache-2.0 / MIT | Built for agents, stable face names, permissive | Young; its own skill lists failing cases |
 | Commercial kernel | Paid | Robust | Cost and lock-in |
 
-**Decision (Mario, 2026-12-07):** SolidCraft is the default CAD engine for making and changing parts: phase 3 edits, scripted design and the product-development design worker. It runs as a pinned, hash-checked `solidcraft-cli` worker process, never linked into the hub. OCCT through CadQuery stays as the independent second kernel the checks use, and the hub's own Rust STEP reader stays its measure, so SolidCraft's output is never checked only by SolidCraft.
+**Decision (Mario, 2026-12-07):** SolidCraft is the default CAD engine for making and changing parts: phase 3 edits, scripted design and the product-development design worker. It runs as a pinned, hash-checked `solidcraft-cli` worker process, never linked into the hub. OCCT through build123d stays as the independent second kernel the checks use, and the hub's own Rust STEP reader stays its measure, so SolidCraft's output is never checked only by SolidCraft.
+
+On 2026-12-08 Mario replaced CadQuery with build123d as the OCCT library the checks use, so the harness pins one OCCT library and one kernel version; CadQuery is kept for a later look, and for porting useful features, in [issue 87](https://github.com/mariothapliyal/lightspeed-harness/issues/87).
 
 An imported STEP part has no feature parameters. On v0.57.0, resizing a bore in an imported plate adds an offset-face feature, not a hole parameter. `inspect.holes` traces imported blind holes to the imported body, but for an imported through bore in a 10 mm plate it gave the entry at Z = 190.7 with no source feature. Hole positions and heights from SolidCraft therefore never set a drilling start height or a predicted hole position on customer STEP; the hub's own reader measures them. Edits to customer STEP are checked against a prediction like any other. SolidCraft's STEP import and PMI behaviour still need fixture-based qualification.
 
@@ -44,7 +46,7 @@ Two styles, both supported through one command set:
 
 Either way, an edit produces a new revision plus a digest: bodies, volume, bounding box, face count and any failing features.
 
-The SolidCraft [edit worker](../python/README.md#solidcraft-edit-worker) checks one native clearance-hole or radiused-pocket edit against a STEP prediction made by CadQuery/OCCT, then screens the edited feature against staff-supplied wall, floor and depth limits within conservative bounds. The pocket floor check includes the material below the wall. Given a parent revision, it records the checked candidate through the hub as a child revision, and the hub's own STEP reader measures that revision against the prediction. It is not a customer-facing edit command or approval to generate toolpaths. Two edit kinds on native parts do not qualify SolidCraft or establish general feature or tolerance preservation.
+The SolidCraft [edit worker](../python/README.md#solidcraft-edit-worker) checks one native clearance-hole or radiused-pocket edit against a STEP prediction made by build123d/OCCT, then screens the edited feature against staff-supplied wall, floor and depth limits within conservative bounds. The pocket floor check includes the material below the wall. Given a parent revision, it records the checked candidate through the hub as a child revision, and the hub's own STEP reader measures that revision against the prediction. It is not a customer-facing edit command or approval to generate toolpaths. Two edit kinds on native parts do not qualify SolidCraft or establish general feature or tolerance preservation.
 
 ## Feature identity
 
@@ -62,7 +64,7 @@ Agents need to say "this hole" and have it mean the same hole after an edit. Sol
 | Round trip | Export and re-import give the same volume, area and bounding box within tolerance |
 | Prediction | Measured values match what the agent predicted |
 | Requirements | Every requirement refers to geometry that exists |
-| Independent measure | A second method (OCCT through CadQuery, the Rust STEP reader, or closed-form maths on test parts) agrees |
+| Independent measure | A second method (OCCT through build123d, the Rust STEP reader, or closed-form maths on test parts) agrees |
 
 ## Manufacturability (DFM)
 
