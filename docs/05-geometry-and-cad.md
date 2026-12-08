@@ -1,7 +1,7 @@
 ---
 title: "Harness: geometry and CAD"
 status: Current
-last_updated_utc: "2026-12-07"
+last_updated_utc: "2026-12-08"
 ---
 
 # Geometry and CAD
@@ -93,6 +93,14 @@ Limits are data, not code: they live in machine profiles and material records, s
 **Built so far:** the pinned worker and the read and cross-check steps (`python/lightspeed_agent/specify_pmi.py`). `python -m lightspeed_agent.specify_pmi analyse` returns the part's holes, the PMI it states as unconfirmed requirements from the file, and its open questions with any suggestion marked as the tool's; with `--root` it also checks the holes against the hub's reader. Recording those requirements in the hub and writing PMI into a child revision come next. CI runs it against the real v0.4.0 release (`specify-pmi` job).
 
 It records intent; it does not judge manufacturability, which stays with the DFM checks above.
+
+## Mechanism motion and rigid-body dynamics
+
+**Planned (deferred, Mario 2026-12-08):** [Steel](https://github.com/skild-ai/steel) (`SolverSteel` in Newton, Apache-2.0; [overview](https://steel.skild.ai/start/overview/)) is the planned advisory rigid-body and articulated-mechanism dynamics worker once mechanism and joint definitions exist in the harness.
+
+- **In scope:** mechanism and assembly motion checks across joint travel (revolute, prismatic and ball joints, mimic gears, closed-loop linkages, joint limits, contact/friction, joint reaction forces and assembly insertion/fit), parallel batch evaluation of heterogeneous mechanism candidates in design studies, future robotic tending, gripper/workholding and part-seating simulation, and optional Apple Silicon playback (Steel on Metal / WebGPU).
+- **Out of scope:** does not replace `harness-kinematics` (conservative machining and toolpath collision verification), [FieldCraft](18-fieldcraft.md) (structural FEA stress and deflection), or exact B-rep geometry, PMI and wall-thickness checks (`SolidCraft`, OCCT, the Rust STEP reader, `Specify PMI` and `runout`).
+- **Limits and gating:** `SolverSteel` is marked experimental in Newton 1.8 and targets NVIDIA CUDA (with a separate Metal build for Apple Silicon), so adoption is deferred until mechanism records exist and the solver API stabilizes. When wired in, it runs as a pinned, sandboxed worker checked against known-answer scenes; its results are recorded as simulated evidence only, never decide or gate release on their own, and physical builds and measurements still close the loop.
 
 ## Drawings
 
