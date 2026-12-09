@@ -151,9 +151,8 @@ impl VerificationSetup<'_> {
         } else {
             movement.kind
         };
-        let rapid_traverse =
-            movement.mode == MotionMode::Rapid && movement.kind == MoveKind::Traverse;
-        let (contacts, mut replayed) = collision::check(self, &motion, kind, rapid_traverse, stock);
+        let allow_retract = kind == MoveKind::Traverse && movement.kind == MoveKind::Traverse;
+        let (contacts, mut replayed) = collision::check(self, &motion, kind, allow_retract, stock);
         let next_stock = (limits.is_empty() && contacts.is_empty()).then(|| {
             replayed.last_verified_cut = (kind == MoveKind::Cut).then(|| {
                 Box::new(VerifiedCutEnd {
