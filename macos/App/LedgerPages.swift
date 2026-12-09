@@ -116,7 +116,10 @@ private struct OpenExperimentSheet: View {
             Text("The specification fixes the arms and the pass rule before any trial is recorded. See docs/16-rnd-harness.md for the format.")
                 .font(Typeface.caption).foregroundStyle(Palette.secondary).fixedSize(horizontal: false, vertical: true)
             LabeledField(label: "Experiment identifier") {
-                TextField("stepover-finish-2026", text: Binding(get: { id }, set: { id = Format.slug($0) })).fieldStyle().font(Typeface.mono(12))
+                TextField("stepover-finish-2026", text: $id).fieldStyle().font(Typeface.mono(12))
+            }
+            if !id.isEmpty && !Format.isIdentifier(id) {
+                MonoLabel("Use 1 to 64 characters from a to z, 0 to 9, - and _", color: Palette.critical)
             }
             HStack {
                 Text(spec?.lastPathComponent ?? "No specification chosen").font(Typeface.mono(11.5)).foregroundStyle(Palette.text)
@@ -129,18 +132,9 @@ private struct OpenExperimentSheet: View {
                 .buttonStyle(GhostButtonStyle())
             }
             .card(padding: 12, fill: Palette.well)
-            HStack {
-                Spacer()
-                Button("Cancel") { dismiss() }.buttonStyle(GhostButtonStyle()).keyboardShortcut(.cancelAction)
-                Button("Open") {
-                    guard let spec else { return }
-                    let identifier = id
-                    dismiss()
-                    Task { await store.openExperiment(id: identifier, spec: spec) }
-                }
-                .buttonStyle(AccentButtonStyle())
-                .keyboardShortcut(.defaultAction)
-                .disabled(id.isEmpty || spec == nil)
+            SheetActions(title: "Open", systemImage: "play", enabled: Format.isIdentifier(id) && spec != nil) {
+                guard let spec else { return false }
+                return await store.openExperiment(id: id, spec: spec)
             }
         }
         .padding(24)
@@ -166,7 +160,8 @@ struct ActivityPage: View {
     }
 
     var body: some View {
-        PageScaffold(title: "Activity", subtitle: "The append-only event log. Each entry names the hash of the one before it.") {
+        let events = events
+        return PageScaffold(title: "Activity", subtitle: "The append-only event log. Each entry names the hash of the one before it.") {
             HStack(spacing: 8) {
                 Button { store.revealDataFolder() } label: { Label("Reveal data", systemImage: "folder") }
                     .buttonStyle(GhostButtonStyle())
@@ -185,24 +180,30 @@ struct ActivityPage: View {
                 .frame(maxWidth: 340)
                 Segmented(options: [("all", "ALL")] + LedgerEvent.Category.allCases.map { ($0.rawValue, $0.rawValue.uppercased()) }, selection: $category)
                 Spacer()
-                MonoLabel("\(events.count) of \(store.events.count)")
+                MonoLabel(events.count > 400 ? "Newest 400 of \(events.count) shown · search for older" : "\(events.count) of \(store.events.count)")
             }
             HStack(alignment: .top, spacing: Metric.gutter) {
-                timeline.frame(maxWidth: .infinity)
+                timeline(events).frame(maxWidth: .infinity)
                 detail.frame(width: 420)
             }
         }
     }
 
     private var verifyBanner: some View {
-        HStack(spacing: 12) {
-            Image(systemName: store.verifyResult?.ok == false ? "xmark.shield" : "checkmark.shield")
+        let result = store.verifyResult
+        let seq = store.state.seq
+        let current = result?.isCurrent(seq: seq) == true
+        return HStack(spacing: 12) {
+            Image(systemName: result?.ok == false ? "xmark.shield" : "checkmark.shield")
                 .font(.system(size: 18, weight: .medium))
-                .foregroundStyle(store.verifyResult.map { $0.ok ? Palette.positive : Palette.critical } ?? Palette.tertiary)
+                .foregroundStyle(result.map { $0.ok ? (current ? Palette.positive : Palette.tertiary) : Palette.critical } ?? Palette.tertiary)
             VStack(alignment: .leading, spacing: 2) {
-                Text(store.verifyResult.map { $0.ok ? "Ledger verified" : "Verification failed" } ?? "Not verified this session")
+                Text(result.map { $0.ok ? (current ? "Ledger verified" : "Ledger verified at event \($0.eventCount)") : "Verification failed" }
+                     ?? "Not verified this session")
                     .font(Typeface.headline).foregroundStyle(Palette.text)
-                Text(store.verifyResult?.summary ?? "Verification rebuilds the state from the log and re-checks the hash of every stored file.")
+                Text(result.map { $0.ok && !current && seq > $0.eventCount
+                        ? "\(seq - $0.eventCount) events were added since. Verify again to cover them." : $0.summary }
+                     ?? "Verification rebuilds the state from the log and re-checks the hash of every stored file.")
                     .font(Typeface.caption).foregroundStyle(Palette.secondary)
             }
             Spacer()
@@ -211,12 +212,12 @@ struct ActivityPage: View {
         .card()
     }
 
-    private var timeline: some View {
+    private func timeline(_ events: [LedgerEvent]) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             if events.isEmpty {
                 EmptyState(icon: "list.bullet.rectangle", title: "No events", message: "Events appear as you import parts and run checks.")
             } else {
-                ForEach(groupedDays, id: \.0) { day, items in
+                ForEach(groupedDays(events), id: \.0) { day, items in
                     MonoLabel(day.formatted(date: .complete, time: .omitted)).padding(.horizontal, 16).padding(.top, 14).padding(.bottom, 6)
                     ForEach(items) { event in
                         Button { selected = event.seq } label: {
@@ -240,7 +241,7 @@ struct ActivityPage: View {
         .card(padding: 0)
     }
 
-    private var groupedDays: [(Date, [LedgerEvent])] {
+    private func groupedDays(_ events: [LedgerEvent]) -> [(Date, [LedgerEvent])] {
         let calendar = Calendar.current
         let groups = Dictionary(grouping: events.prefix(400)) { calendar.startOfDay(for: $0.date) }
         return groups.sorted { $0.key > $1.key }.map { ($0.key, $0.value.sorted { $0.seq > $1.seq }) }
@@ -283,11 +284,13 @@ struct ActivityPage: View {
 // MARK: - Settings
 
 struct SettingsView: View {
+    @AppStorage("settingsTab") private var tab = "general"
+
     var body: some View {
-        TabView {
-            GeneralSettings().tabItem { Label("General", systemImage: "gearshape") }
-            AppearanceSettings().tabItem { Label("Appearance", systemImage: "paintpalette") }
-            AdvancedSettings().tabItem { Label("Advanced", systemImage: "wrench.and.screwdriver") }
+        TabView(selection: $tab) {
+            GeneralSettings().tabItem { Label("General", systemImage: "gearshape") }.tag("general")
+            AppearanceSettings().tabItem { Label("Appearance", systemImage: "paintpalette") }.tag("appearance")
+            AdvancedSettings().tabItem { Label("Advanced", systemImage: "wrench.and.screwdriver") }.tag("advanced")
         }
         .frame(width: 600, height: 560)
     }
@@ -311,8 +314,14 @@ private struct GeneralSettings: View {
             } header: {
                 Text("Identity")
             } footer: {
-                Text("Every command is recorded with the tenant and actor. Parts live in the workspace tenant; machines and prices in the shop tenant.")
-                    .font(.caption).foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Every command is recorded with the tenant and actor. Parts live in the workspace tenant; machines and prices in the shop tenant.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    if !valid {
+                        Text("Each name may use only a to z, 0 to 9, - and _, up to 64 characters. It is used exactly as typed: the actor must match the name in the sourcing policy.")
+                            .font(.caption).foregroundStyle(Palette.warning)
+                    }
+                }
             }
             HStack {
                 Spacer()
@@ -330,15 +339,14 @@ private struct GeneralSettings: View {
     }
 
     private var changed: Bool { draftTenant != tenant || draftActor != actor || draftShop != shop }
-    private var valid: Bool { [draftTenant, draftActor, draftShop].allSatisfy { !$0.trimmingCharacters(in: .whitespaces).isEmpty } }
+    /// Checked with the hub's rule and used as typed, never rewritten.
+    private var valid: Bool { [draftTenant, draftActor, draftShop].allSatisfy(Format.isIdentifier) }
 
     private func apply() {
-        tenant = Format.slug(draftTenant)
-        actor = Format.slug(draftActor)
-        shop = Format.slug(draftShop)
-        draftTenant = tenant
-        draftActor = actor
-        draftShop = shop
+        guard valid else { return }
+        tenant = draftTenant
+        actor = draftActor
+        shop = draftShop
         Task { await store.reloadForSettings() }
     }
 }

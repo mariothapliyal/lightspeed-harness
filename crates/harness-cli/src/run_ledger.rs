@@ -123,7 +123,11 @@ impl Find {
 pub(super) fn request(action: Action) -> Result<Request, Error> {
     let command = match action {
         Action::Procedure { file } => LedgerCommand::RegisterProcedure {
-            content: serde_json::from_slice(&read_bounded(&file, MAX_SPEC_BYTES, "procedure")?)?,
+            content: serde_json::from_slice(&read_bounded(
+                "procedure file",
+                &file,
+                MAX_SPEC_BYTES,
+            )?)?,
         },
         Action::Start {
             run,
@@ -134,9 +138,9 @@ pub(super) fn request(action: Action) -> Result<Request, Error> {
             run: RunId::parse(&run)?,
             procedure: Digest::parse(&procedure)?,
             environment: serde_json::from_slice(&read_bounded(
+                "environment file",
                 &env,
                 MAX_SPEC_BYTES,
-                "environment",
             )?)?,
             resumes: resumes.as_deref().map(RunId::parse).transpose()?,
         },

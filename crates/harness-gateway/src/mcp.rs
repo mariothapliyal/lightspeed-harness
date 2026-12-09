@@ -142,6 +142,7 @@ fn handle(hub: &Hub, identity: &Identity, request: &Value) -> io::Result<Option<
                 Err(CallError::InvalidArguments(message)) => {
                     return Ok(Some(error(id, -32602, &message)))
                 }
+                Err(CallError::Fault(message)) => return Ok(Some(error(id, -32603, &message))),
             };
             json!({
                 "content": [{"type": "text", "text": serde_json::to_string(&tool_result)?}],

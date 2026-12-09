@@ -6,38 +6,23 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use harness_core::hub::Clock;
 use harness_core::product::{Item, Line, ProductCommand};
 use harness_core::sourcing::SourcingCommand;
 use harness_core::{
-    ActorId, CatalogueId, Command, Context, Digest, Hub, PartId, ProductId, Role, TenantId,
-    ToolResult,
+    ActorId, CatalogueId, Command, Context, Digest, Hub, PartId, ProductId, TenantId, ToolResult,
 };
 use serde_json::{json, Value};
 
-const START: u64 = 1_796_000_000_000;
-const DAY_MS: u64 = 86_400_000;
-
-struct ControlledClock(Arc<AtomicU64>);
-
-impl Clock for ControlledClock {
-    fn now_ms(&self) -> u64 {
-        self.0.load(Ordering::Relaxed)
-    }
-}
+mod common;
+use common::*;
 
 struct World {
     hub: Hub,
     clock: Arc<AtomicU64>,
     _dir: Option<tempfile::TempDir>,
-}
-
-fn open(root: &Path, clock: &Arc<AtomicU64>) -> Hub {
-    Hub::with_clock(root, Box::new(ControlledClock(Arc::clone(clock))))
 }
 
 fn world() -> World {
@@ -48,30 +33,6 @@ fn world() -> World {
         clock,
         _dir: Some(dir),
     }
-}
-
-fn actor(name: &str) -> Context {
-    Context {
-        tenant: TenantId::parse("lightspeed").unwrap(),
-        actor: ActorId::parse(name).unwrap(),
-        role: Role::Staff,
-        run: None,
-    }
-}
-
-fn ok(result: ToolResult) -> ToolResult {
-    assert!(result.ok, "{result:#?}");
-    result
-}
-
-fn refused(result: &ToolResult, needle: &str) {
-    assert!(!result.ok, "accepted: {result:#?}");
-    assert!(
-        result.summary.contains(needle),
-        "{:?} does not mention {needle:?}",
-        result.summary
-    );
-    assert!(result.recovery_hint.is_some());
 }
 
 fn sourcing(hub: &Hub, who: &str, command: Value) -> ToolResult {
@@ -666,6 +627,14 @@ fn bad_sourcing_records_are_refused_and_write_nothing() {
         &with(&|p| p["fx"]["usd"] = p["fx"]["USD"].clone()),
         "three-letter code",
     );
+    // A rate is read as NZD per unit of a currency with 100 minor units; a
+    // currency such as JPY or KWD would be costed wrong, so it is refused.
+    for currency in ["JPY", "KWD", "XYZ"] {
+        refused(
+            &with(&|p| p["fx"][currency] = p["fx"]["USD"].clone()),
+            "100 minor units",
+        );
+    }
     ok(sourcing(hub, "mario", policy()));
     refused(&sourcing(hub, "mario", policy()), "already current");
     let before = hub.state(&actor("mario").tenant).unwrap();
@@ -677,6 +646,10 @@ fn bad_sourcing_records_are_refused_and_write_nothing() {
     };
     let cases = [
         (sourcing(hub, "mario", screw()), "already exists"),
+        (
+            sourcing(hub, "agent-1", screw_offer("fastener-co", 1150, 16, "")),
+            "capture is empty",
+        ),
         (
             offer(&|s| s["item"] = json!({ "catalogue": "missing" })),
             "not found",
@@ -693,6 +666,18 @@ fn bad_sourcing_records_are_refused_and_write_nothing() {
         ),
         (offer(&|s| s["pack"]["value"] = json!(0)), "zero"),
         (
+            offer(&|s| s["attributes"]["material"] = json!({ "text": "x".repeat(300) })),
+            "maximum length",
+        ),
+        (
+            offer(&|s| s["attributes"]["length"]["unit"] = json!("m".repeat(300))),
+            "maximum length",
+        ),
+        (
+            offer(&|s| s["attributes"]["k".repeat(300)] = json!({ "text": "x" })),
+            "maximum length",
+        ),
+        (
             sourcing(
                 hub,
                 "agent-1",
@@ -701,6 +686,16 @@ fn bad_sourcing_records_are_refused_and_write_nothing() {
                 }}),
             ),
             "empty",
+        ),
+        (
+            sourcing(
+                hub,
+                "agent-1",
+                json!({ "do": "estimate", "content": {
+                    "item": { "catalogue": "m5x16-cap-screw" }, "per": { "value": 1, "unit": "each" }, "cents_ex_gst": 0, "reason": "A guess."
+                }}),
+            ),
+            "the estimate is zero",
         ),
         (
             sourcing(
@@ -788,4 +783,187 @@ fn sourcing_records_replay_from_the_log_with_who_and_when() {
         })),
     );
     assert_eq!(ok(result).metadata["offers"], json!([]));
+}
+
+const SCREW: &str = "M5 x 16 socket head cap screw";
+
+#[test]
+fn an_offer_with_no_rate_or_a_pack_in_another_unit_is_left_out_with_its_reason() {
+    let w = world();
+    let (_, revision) = stand(&w.hub);
+    let mut euros = screw_offer("euro-co", 900, 16, "<html>EUR</html>");
+    euros["spec"]["price"]["currency"] = json!("EUR");
+    offer_id(sourcing(&w.hub, "agent-1", euros));
+    let mut by_length = screw_offer("length-co", 900, 16, "<html>per metre</html>");
+    by_length["spec"]["pack"] = json!({ "value": 1000, "unit": "mm" });
+    offer_id(sourcing(&w.hub, "agent-1", by_length));
+    let result = cost(&w.hub, &revision, &[1]);
+    let screws = line(&result.metadata["builds"][0], SCREW);
+    assert_eq!(screws["basis"], "none");
+    assert_eq!(
+        screws["missing"],
+        "an offer's pack is in mm, not each; no exchange rate is declared for EUR"
+    );
+}
+
+#[test]
+fn an_offer_in_a_currency_that_cannot_have_a_rate_yet_says_so() {
+    let w = world();
+    let (_, revision) = stand(&w.hub);
+    let mut yen = screw_offer("yen-co", 900, 16, "<html>JPY</html>");
+    yen["spec"]["price"]["currency"] = json!("JPY");
+    offer_id(sourcing(&w.hub, "agent-1", yen));
+    let result = cost(&w.hub, &revision, &[1]);
+    let screws = line(&result.metadata["builds"][0], SCREW);
+    assert_eq!(screws["basis"], "none");
+    let missing = screws["missing"].as_str().unwrap();
+    assert!(
+        missing.contains("no exchange rate can be declared for JPY yet")
+            && missing.contains("100 minor units"),
+        "{missing}"
+    );
+}
+
+#[test]
+fn a_current_offer_beats_a_cheaper_stale_one() {
+    let w = world();
+    let (_, revision) = stand(&w.hub);
+    offer_id(sourcing(
+        &w.hub,
+        "agent-1",
+        screw_offer("cheap-co", 575, 16, "<html>cheap, December</html>"),
+    ));
+    w.clock.store(START + 30 * DAY_MS, Ordering::Relaxed);
+    let dear = offer_id(sourcing(
+        &w.hub,
+        "agent-1",
+        screw_offer("dear-co", 2300, 16, "<html>dear, January</html>"),
+    ));
+    let result = cost(&w.hub, &revision, &[1]);
+    let screws = line(&result.metadata["builds"][0], SCREW);
+    assert_eq!(screws["source"]["offer"], dear.as_str());
+    assert_eq!(screws["stale"], false);
+    assert_eq!(screws["to_buy"], amount(2000, 300, 2300));
+}
+
+#[test]
+fn a_cost_too_large_to_hold_is_refused_not_wrapped() {
+    let w = world();
+    let (bracket, revision) = stand(&w.hub);
+    // One line whose own cost overflows is left out with its reason.
+    let mut huge = screw_offer("huge-co", u64::MAX, 16, "<html>huge</html>");
+    huge["spec"]["pack"] = json!({ "value": 1, "unit": "each" });
+    offer_id(sourcing(&w.hub, "agent-1", huge));
+    let result = cost(&w.hub, &revision, &[1]);
+    assert_eq!(
+        line(&result.metadata["builds"][0], SCREW)["missing"],
+        "an offer's cost is too large to hold"
+    );
+    // Two lines that each fit but whose total does not: the roll-up is refused.
+    offer_id(sourcing(
+        &w.hub,
+        "agent-1",
+        screw_offer("big-co", 10_000_000_000_000_000_000, 16, "<html>big</html>"),
+    ));
+    let mut dear_bracket = bracket_offer(&bracket);
+    dear_bracket["spec"]["price"]["minor_units"] = json!(6_000_000_000_000_000_000u64);
+    offer_id(sourcing(&w.hub, "agent-1", dear_bracket));
+    refused(
+        &sourcing(
+            &w.hub,
+            "agent-1",
+            json!({ "do": "cost", "revision": revision, "quantities": [1] }),
+        ),
+        "too large to hold",
+    );
+}
+
+/// A policy names at most `MAX_APPROVERS` approvers and `MAX_EXCHANGE_RATES`
+/// rates, when it is declared and when its log entry is read back.
+#[test]
+fn a_policy_with_too_many_approvers_or_rates_is_refused_when_planned_and_on_replay() {
+    use harness_core::product::ProductEvent;
+    use harness_core::sourcing::{SourcingEvent, MAX_APPROVERS, MAX_EXCHANGE_RATES};
+    use harness_core::state::TenantState;
+
+    let code = |n: usize| -> String {
+        let letter = |k: usize| char::from(b'A' + u8::try_from(k % 26).unwrap());
+        [letter(n / 676), letter(n / 26), letter(n)]
+            .iter()
+            .collect()
+    };
+    let approvers: Vec<String> = (0..=MAX_APPROVERS).map(|n| format!("person-{n}")).collect();
+    let rates: serde_json::Map<String, Value> = (0..=MAX_EXCHANGE_RATES)
+        .map(|n| {
+            (
+                code(n),
+                json!({ "nzd_per_unit": "1", "source": "sheet", "as_of": "2026-12-02" }),
+            )
+        })
+        .collect();
+    let mut many_approvers = policy();
+    many_approvers["content"]["approvers"] = json!(approvers);
+    let mut many_rates = policy();
+    many_rates["content"]["fx"] = Value::Object(rates);
+    for (content, needle) in [
+        (many_approvers, "approvers"),
+        (many_rates, "exchange rates"),
+    ] {
+        let w = world();
+        refused(&sourcing(&w.hub, "mario", content.clone()), needle);
+        let dir = tempfile::tempdir().unwrap();
+        let events = append_forged(
+            dir.path(),
+            "mario",
+            START,
+            vec![ProductEvent::Sourcing {
+                record: SourcingEvent::PolicyDeclared {
+                    content: serde_json::from_value(content["content"].clone()).unwrap(),
+                },
+            }],
+        );
+        let error = TenantState::replay(&events).unwrap_err();
+        assert!(error.to_string().contains(needle), "{error}");
+    }
+}
+
+#[test]
+fn the_hub_refuses_a_declared_approver_on_a_gateway_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let declare = |who: &str| {
+        Command::Product(ProductCommand::Sourcing(SourcingCommand::DeclarePolicy {
+            content: serde_json::from_value(
+                json!({ "offer_validity_days": 30, "gst_basis_points": 1500, "approvers": [who] }),
+            )
+            .unwrap(),
+        }))
+    };
+    // The policy is declared first; a call through the gateway then runs as
+    // that approver. The hub, under the tenant lock, refuses it.
+    ok(hub.execute(&actor("mario"), declare("mario")));
+    let before = seq(&hub);
+    let refused = hub.execute_via_gateway(&actor("mario"), declare("anna"));
+    assert!(!refused.ok, "{refused:#?}");
+    assert_eq!(
+        refused.summary,
+        "Refused: mario is a declared approver of tenant lightspeed, and named-person identities do not act through the gateway with a staff credential."
+    );
+    assert!(refused.recovery_hint.is_some());
+    assert_eq!(seq(&hub), before);
+    // A staff identity that is not an approver may use the gateway, and the
+    // approver still decides on the hub directly.
+    ok(hub.execute_via_gateway(
+        &actor("agent-1"),
+        Command::Product(ProductCommand::Sourcing(
+            SourcingCommand::AddCatalogueItem {
+                item: harness_core::CatalogueId::parse("screw").unwrap(),
+                content: serde_json::from_value(
+                    json!({ "name": "Screw", "class": "screw", "attributes": {} }),
+                )
+                .unwrap(),
+            },
+        )),
+    ));
+    ok(hub.execute(&actor("mario"), declare("anna")));
 }

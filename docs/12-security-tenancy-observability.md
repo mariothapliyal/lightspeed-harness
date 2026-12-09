@@ -36,14 +36,9 @@ The gateway (`crates/harness-gateway`) runs each call with the tenant, actor and
 
 A credentials file with any other role, or any other set of keys, is refused at start-up. A customer token does not see the staff tools; calling one gets the answer an unknown tool gets.
 
-What a staff token cannot do:
+What a staff token cannot do is listed in the [left-out table](19-product-development.md#built-so-far) under step 11's gateway tools: declaring the sourcing policy, every decision the hub keeps for a named approver, and every change to design autonomy. It can read the levels with `autonomy.show`. It also cannot declare shop machine profiles or price books, or confirm part requirements.
 
-- Declare the sourcing policy. The policy names the approvers. The first declaration in a tenant is open to any staff actor, so a token that could make it could name itself an approver; after that the hub requires a current approver.
-- Make any decision the hub keeps for a named approver: approve an alternate, prefer a catalogue item, confirm or withdraw a requirement, answer an assumption, record a delivery, mark a line received or made, finish a build, confirm an assembly order, choose a study finalist, accept a gate finding, or pass a gate at `pilot` or `production`. Rejecting an offer is also left out.
-- Change design autonomy: declare or assign a design class, declare the versions in force, set a level or the ceiling, record a serious finding, or record a suite run. It can read the levels with `autonomy.show`.
-- Declare shop machine profiles or price books, or confirm part requirements.
-
-The limit: the hub cannot tell a person from an agent. A staff token whose actor is named in the policy's approvers can pass `concept` and `prototype` gates and record a witnessed demonstration. Do not give a gateway credential an approver's actor name. Tokens do not expire. These were tested in `crates/harness-gateway/tests/product.rs`; nothing was run against a deployed server.
+The gateway refuses every call by a staff token whose actor is a declared approver ("named-person identities do not act through the gateway with a staff credential"), and the hub refuses it again under the tenant lock, so such a token cannot make those decisions. The refusal covers a staff credential only: a customer credential with an approver's actor name still calls the 20 customer tools, and no product command is reachable that way. What the hub cannot tell, a person from an agent, is stated once, in [limits of the gateway](19-product-development.md#limits-of-the-gateway). Tokens do not expire. These were tested in `crates/harness-gateway/tests/product.rs`; nothing was run against a deployed server.
 
 ## Threats and controls
 
@@ -51,7 +46,7 @@ The limit: the hub cannot tell a person from an agent. A staff token whose actor
 |---|---|
 | Instructions hidden in a file, drawing or email | Content is data; tools are authorised by caller identity, not by what text says; a checker reviews outputs |
 | A customer agent probing for others' data | Tenant scoping at gateway and store; red-team tests |
-| Malicious CAD or script input | Parsers and scripted CAD run in sandboxed workers: no network, limited files, time and memory limits |
+| Malicious CAD or script input | Parsers and scripted CAD run in sandboxed workers: no network, limited files, a time limit and a file-size and work-area limit; memory is not limited ([limits of design submissions](19-product-development.md#limits-of-design-submissions)) |
 | Data sent to a model vendor | Routing policy per data class; local models for sensitive work; vendor terms checked |
 | Leaked credentials | Secrets held in a vault, passed by reference, removed from logs and model context |
 | A compromised worker | Workers have no device access and no store write access except through the hub |

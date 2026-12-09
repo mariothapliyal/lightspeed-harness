@@ -70,6 +70,11 @@ impl Decimal {
         value.checked_mul(MICRO).map(Self)
     }
 
+    /// The value of `micro` millionths.
+    pub(crate) fn from_micro(micro: u64) -> Self {
+        Self(micro)
+    }
+
     /// The value in millionths.
     pub fn micro(self) -> u64 {
         self.0
@@ -78,6 +83,11 @@ impl Decimal {
     /// The value as a whole number, if it is one.
     pub fn whole(self) -> Option<u64> {
         self.0.is_multiple_of(MICRO).then_some(self.0 / MICRO)
+    }
+
+    /// The value as a float, for comparing with measured figures only.
+    pub fn as_f64(self) -> f64 {
+        self.0 as f64 / MICRO as f64
     }
 }
 
@@ -110,7 +120,25 @@ impl<'de> Deserialize<'de> for Decimal {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
         let text = match Value::deserialize(deserializer)? {
             Value::String(text) => text,
-            Value::Number(number) => number.to_string(),
+            Value::Number(number) => {
+                let text = number.to_string();
+                // A JSON number with a fraction is read as a double, which
+                // holds only about 15 significant digits exactly.
+                let digits = text
+                    .split(['e', 'E'])
+                    .next()
+                    .unwrap_or_default()
+                    .chars()
+                    .filter(char::is_ascii_digit)
+                    .collect::<String>();
+                let significant = digits.trim_start_matches('0').trim_end_matches('0').len();
+                if number.is_f64() && significant > 15 {
+                    return Err(serde::de::Error::custom(format!(
+                        "{text} has more digits than a JSON number holds exactly; write the value as a string"
+                    )));
+                }
+                text
+            }
             _ => {
                 return Err(serde::de::Error::custom(
                     "a quantity value is a number or a string holding one",
@@ -148,6 +176,15 @@ impl Unit {
 pub struct Quantity {
     pub value: Decimal,
     pub unit: Unit,
+}
+
+impl Quantity {
+    /// How many items, when the unit is each and the value a whole number.
+    pub fn count(&self) -> Option<u64> {
+        (self.unit == Unit::Each)
+            .then(|| self.value.whole())
+            .flatten()
+    }
 }
 
 /// A stable name for a position in a product, such as `A3` or `F1`.
@@ -333,7 +370,7 @@ impl ProductEvent {
                 })
                 .collect(),
             Self::Sourcing { record } => record.artifact().into_iter().collect(),
-            Self::Build { .. } => Vec::new(),
+            Self::Build { record } => record.artifact().into_iter().collect(),
             Self::Verification { record } => record.artifact().into_iter().collect(),
             Self::Design { .. } => Vec::new(),
             Self::Assembly { record } => record.artifact().into_iter().collect(),
@@ -440,6 +477,22 @@ impl ProductCommand {
             _ => None,
         }
     }
+
+    /// Whether planning reads the quotes that are valid now, and so the shop.
+    pub(crate) fn reads_quotes(&self) -> bool {
+        matches!(
+            self,
+            Self::Sourcing(SourcingCommand::RollUp { .. })
+                | Self::Export { .. }
+                | Self::Verify(_)
+                | Self::Study(_)
+                | Self::Gate(_)
+                | Self::Impact { .. }
+                | Self::Revise { .. }
+                | Self::Update { .. }
+                | Self::Import { .. }
+        )
+    }
 }
 
 /// A line's total in one flattened bill of materials.
@@ -527,7 +580,10 @@ impl ProductState {
     }
 
     /// Checks that `record` is allowed, before it is written and on replay.
+    /// Product events have no history from before their size limits, so
+    /// replay holds them to the limits too.
     pub fn check(&self, record: &ProductEvent, tenant: &TenantState) -> Result<()> {
+        Self::check_limits(record)?;
         match record {
             ProductEvent::Created { product, name } => {
                 if name.trim().is_empty() {
@@ -572,10 +628,7 @@ impl ProductState {
                 "its identifier is not the hash of its contents",
             ));
         }
-        let product = self
-            .products
-            .get(&content.product)
-            .ok_or_else(|| Error::not_found("product", &content.product))?;
+        let product = self.product(&content.product)?;
         if self.revisions.contains_key(revision) {
             return Err(Error::invalid(
                 "product revision",
@@ -619,7 +672,12 @@ impl ProductState {
         }
     }
 
-    fn check_line(&self, line: &Line, product: &ProductId, tenant: &TenantState) -> Result<()> {
+    pub(crate) fn check_line(
+        &self,
+        line: &Line,
+        product: &ProductId,
+        tenant: &TenantState,
+    ) -> Result<()> {
         let at = &line.designator;
         if line.quantity.value.micro() == 0 {
             return Err(Error::invalid(
@@ -646,10 +704,7 @@ impl ProductState {
             ));
         }
         if !line.placements.is_empty() {
-            let count = (line.quantity.unit == Unit::Each)
-                .then(|| line.quantity.value.whole())
-                .flatten();
-            if count != Some(line.placements.len() as u64) {
+            if line.quantity.count() != Some(line.placements.len() as u64) {
                 return Err(Error::invalid(
                     "placement",
                     format!("line {at} has {} placement(s) for a quantity of {} {}; give one per item or none", line.placements.len(), line.quantity.value, line.quantity.unit.as_str()),
@@ -659,26 +714,10 @@ impl ProductState {
                 placement.validate()?;
             }
         }
+        self.require_item(&line.item, tenant)?;
         match &line.item {
-            Item::PartRevision(revision) => {
-                if !tenant.revisions.contains_key(revision) {
-                    return Err(Error::not_found("part revision", revision));
-                }
-            }
-            Item::External(artifact) => {
-                if !tenant.artifacts.contains_key(artifact) {
-                    return Err(Error::not_found("artifact", artifact));
-                }
-            }
-            Item::Catalogue(id) => {
-                if !self.sourcing.catalogue.contains_key(id) {
-                    return Err(Error::not_found("catalogue item", id));
-                }
-            }
+            Item::PartRevision(_) | Item::External(_) | Item::Catalogue(_) => {}
             Item::ProductRevision(child) => {
-                if !self.revisions.contains_key(child) {
-                    return Err(Error::not_found("product revision", child));
-                }
                 if line.quantity.unit != Unit::Each {
                     return Err(Error::invalid(
                         "quantity",
@@ -694,6 +733,25 @@ impl ProductState {
             }
         }
         Ok(())
+    }
+
+    /// Refuses an item that is not recorded in the tenant, naming its kind.
+    pub(crate) fn require_item(&self, item: &Item, tenant: &TenantState) -> Result<()> {
+        let known = match item {
+            Item::PartRevision(revision) => tenant.revisions.contains_key(revision),
+            Item::ProductRevision(revision) => self.revisions.contains_key(revision),
+            Item::External(artifact) => tenant.artifacts.contains_key(artifact),
+            Item::Catalogue(id) => self.sourcing.catalogue.contains_key(id),
+        };
+        if known {
+            return Ok(());
+        }
+        Err(match item {
+            Item::PartRevision(revision) => Error::not_found("part revision", revision),
+            Item::ProductRevision(revision) => Error::not_found("product revision", revision),
+            Item::External(artifact) => Error::not_found("artifact", artifact),
+            Item::Catalogue(id) => Error::not_found("catalogue item", id),
+        })
     }
 
     /// Whether `revision`, or anything nested inside it, is a revision of `product`.
@@ -724,6 +782,7 @@ impl ProductState {
             ProductEvent::Build { record } => self.builds.apply(record, actor, at_ms),
             ProductEvent::Verification { record } => {
                 self.verification.apply(record, actor, at_ms);
+                self.note_answer(record);
             }
             ProductEvent::Design { record } => self.designs.apply(record, actor, at_ms),
             ProductEvent::Assembly { record } => self.assembly.apply(record, actor, at_ms),
@@ -748,10 +807,35 @@ impl ProductState {
         }
     }
 
-    fn revision(&self, revision: &Digest) -> Result<&ProductRevisionContent> {
+    pub(crate) fn product(&self, product: &ProductId) -> Result<&Product> {
+        self.products
+            .get(product)
+            .ok_or_else(|| Error::not_found("product", product))
+    }
+
+    pub(crate) fn revision(&self, revision: &Digest) -> Result<&ProductRevisionContent> {
         self.revisions
             .get(revision)
             .ok_or_else(|| Error::not_found("product revision", revision))
+    }
+
+    /// The revision, when it is a revision of `product`; refused as `what`
+    /// when it is of another product.
+    pub(crate) fn revision_of(
+        &self,
+        revision: &Digest,
+        product: &ProductId,
+        what: &'static str,
+    ) -> Result<&ProductRevisionContent> {
+        let content = self.revision(revision)?;
+        if &content.product == product {
+            Ok(content)
+        } else {
+            Err(Error::invalid(
+                what,
+                format!("{revision} is not a revision of product {product}"),
+            ))
+        }
     }
 
     fn latest(&self, product: &ProductId) -> Option<&Digest> {
@@ -871,7 +955,7 @@ impl ProductState {
     }
 
     /// Product revisions that hold `start` at any depth, nearest first.
-    fn holders(&self, start: &BTreeSet<Digest>) -> Vec<&Digest> {
+    pub(crate) fn holders(&self, start: &BTreeSet<Digest>) -> Vec<&Digest> {
         let mut found: Vec<&Digest> = Vec::new();
         let mut seen: BTreeSet<&Digest> = start.iter().collect();
         let mut frontier: BTreeSet<&Digest> = start.iter().collect();
@@ -889,6 +973,13 @@ impl ProductState {
             frontier = next;
         }
         found
+    }
+
+    /// The name in an item's description, or else its reference.
+    pub(crate) fn label(described: &Value, item: &Item) -> String {
+        described["name"]
+            .as_str()
+            .map_or_else(|| item.reference(), str::to_owned)
     }
 
     pub(crate) fn describe(&self, item: &Item, tenant: &TenantState) -> Value {
@@ -955,108 +1046,95 @@ impl ProductState {
                 Vec::new(),
                 self.plan_export(&revision, format, cost_at, tenant, env)?,
             )),
-            other => {
-                let change = match &other {
-                    ProductCommand::Revise { change, .. }
-                    | ProductCommand::Update { change, .. } => Some(change.clone()),
-                    _ => None,
-                };
-                let (record, mut result) = self.plan_one(other, tenant, env)?;
-                let events: Vec<ProductEvent> = record.into_iter().collect();
-                match change {
-                    Some(change) => {
-                        let events = self.with_change(events, change, &mut result, tenant, env)?;
-                        Ok((events, result))
-                    }
-                    None => Ok((events, result)),
-                }
+            // Planned by the hub, which runs the worker or writes the packet.
+            ProductCommand::Design(_) | ProductCommand::Assembly(_) | ProductCommand::Study(_) => {
+                Err(Error::invalid(
+                    "product command",
+                    "design, assembly and study commands are planned by the hub",
+                ))
             }
-        }
-    }
-
-    fn plan_one(
-        &self,
-        command: ProductCommand,
-        tenant: &TenantState,
-        env: &Env<'_>,
-    ) -> Result<(Option<ProductEvent>, ToolResult)> {
-        match command {
-            ProductCommand::Import { .. }
-            | ProductCommand::Export { .. }
-            | ProductCommand::Design(_)
-            | ProductCommand::Assembly(_)
-            | ProductCommand::Study(_)
-            | ProductCommand::Gate(_)
-            | ProductCommand::Autonomy(_)
-            | ProductCommand::Impact { .. }
-            | ProductCommand::Verify(_) => Err(Error::invalid(
-                "product command",
-                "import and export are planned separately",
-            )),
-            ProductCommand::Build(command) => self.plan_build(command, tenant, env),
+            ProductCommand::Build(command) => {
+                let (record, result) = self.plan_build(command, tenant, env)?;
+                Ok((record.into_iter().collect(), result))
+            }
             ProductCommand::Sourcing(command) => {
                 let (record, result) = self.sourcing.plan(command, self, tenant, env)?;
-                Ok((
-                    record.map(|record| ProductEvent::Sourcing { record }),
-                    result,
-                ))
+                let events = record
+                    .map(|record| ProductEvent::Sourcing { record })
+                    .into_iter()
+                    .collect();
+                Ok((events, result))
             }
             ProductCommand::Create { product, name } => {
                 let result = ToolResult::success(format!("Created product {product}."))
                     .meta("product", product.as_str())
                     .next("Record its lines with product.revise.");
-                Ok((Some(ProductEvent::Created { product, name }), result))
+                Ok((vec![ProductEvent::Created { product, name }], result))
             }
             ProductCommand::Revise {
                 product,
                 parent,
                 mut lines,
-                ..
+                change,
             } => {
                 lines.sort_by(|a, b| a.designator.cmp(&b.designator));
-                self.plan_revision(ProductRevisionContent {
+                let (record, mut result) = self.plan_revision(ProductRevisionContent {
                     product,
                     parent,
                     lines,
-                })
+                })?;
+                let events = record.into_iter().collect();
+                let events = self.with_change(events, change, &mut result, tenant, env)?;
+                Ok((events, result))
             }
-            ProductCommand::Update { product, .. } => {
-                let latest = self.latest(&product).ok_or_else(|| {
-                    Error::invalid(
-                        "product",
-                        format!(
-                            "{product} has no revision to update; record one with product.revise"
-                        ),
-                    )
-                })?;
-                let mut lines = self.revision(latest)?.lines.clone();
-                let mut moved = Vec::new();
-                for line in &mut lines {
-                    if let Some(newer) = self.newer(&line.item, tenant) {
-                        line.item = newer;
-                        moved.push(line.designator.to_string());
-                    }
-                }
-                if moved.is_empty() {
-                    return Err(Error::invalid(
-                        "product",
-                        format!(
-                            "every line of {product} already names the latest revision of its item"
-                        ),
-                    ));
-                }
-                let (record, result) = self.plan_revision(ProductRevisionContent {
-                    product,
-                    parent: Some(latest.clone()),
-                    lines,
-                })?;
-                Ok((record, result.meta("updated_lines", json!(moved))))
+            ProductCommand::Update { product, change } => {
+                let (record, mut result) = self.plan_update(product, tenant)?;
+                let events = record.into_iter().collect();
+                let events = self.with_change(events, change, &mut result, tenant, env)?;
+                Ok((events, result))
             }
             ProductCommand::Bom { revision, flatten } => {
-                Ok((None, self.bom(&revision, flatten, tenant)?))
+                Ok((Vec::new(), self.bom(&revision, flatten, tenant)?))
             }
-            ProductCommand::WhereUsed { target } => Ok((None, self.where_used(&target, tenant)?)),
+            ProductCommand::WhereUsed { target } => {
+                Ok((Vec::new(), self.where_used(&target, tenant)?))
+            }
         }
+    }
+
+    /// A new revision of `product` whose part and sub-assembly lines name the
+    /// latest revision of their item.
+    fn plan_update(
+        &self,
+        product: ProductId,
+        tenant: &TenantState,
+    ) -> Result<(Option<ProductEvent>, ToolResult)> {
+        let latest = self.latest(&product).ok_or_else(|| {
+            Error::invalid(
+                "product",
+                format!("{product} has no revision to update; record one with product.revise"),
+            )
+        })?;
+        let mut lines = self.revision(latest)?.lines.clone();
+        let mut moved = Vec::new();
+        for line in &mut lines {
+            if let Some(newer) = self.newer(&line.item, tenant) {
+                line.item = newer;
+                moved.push(line.designator.to_string());
+            }
+        }
+        if moved.is_empty() {
+            return Err(Error::invalid(
+                "product",
+                format!("every line of {product} already names the latest revision of its item"),
+            ));
+        }
+        let (record, result) = self.plan_revision(ProductRevisionContent {
+            product,
+            parent: Some(latest.clone()),
+            lines,
+        })?;
+        Ok((record, result.meta("updated_lines", json!(moved))))
     }
 
     fn plan_revision(
@@ -1155,13 +1233,7 @@ impl ProductState {
     fn where_used(&self, target: &Target, tenant: &TenantState) -> Result<ToolResult> {
         let items: Vec<Item> = match target {
             Target::Item(item) => {
-                let known = match item {
-                    Item::PartRevision(revision) => tenant.revisions.contains_key(revision),
-                    Item::ProductRevision(revision) => self.revisions.contains_key(revision),
-                    Item::External(artifact) => tenant.artifacts.contains_key(artifact),
-                    Item::Catalogue(id) => self.sourcing.catalogue.contains_key(id),
-                };
-                if !known {
+                if self.require_item(item, tenant).is_err() {
                     return Err(Error::not_found("item", item.reference()));
                 }
                 vec![item.clone()]
@@ -1176,9 +1248,7 @@ impl ProductState {
                 .map(Item::PartRevision)
                 .collect(),
             Target::Product(product) => self
-                .products
-                .get(product)
-                .ok_or_else(|| Error::not_found("product", product))?
+                .product(product)?
                 .revisions
                 .iter()
                 .cloned()
@@ -1278,6 +1348,20 @@ mod tests {
         assert!(serde_json::from_str::<Quantity>(r#"{"value":4}"#).is_err());
         assert!(serde_json::from_str::<Quantity>(r#"{"value":"about 60","unit":"each"}"#).is_err());
         assert!(serde_json::from_str::<Quantity>(r#"{"value":4,"unit":"metres"}"#).is_err());
+    }
+
+    #[test]
+    fn a_json_number_that_a_double_cannot_hold_exactly_is_refused() {
+        let read = |json: &str| serde_json::from_str::<Decimal>(json).map(|d| d.to_string());
+        assert_eq!(read("2.5").unwrap(), "2.5");
+        assert_eq!(read("12345678.123456").unwrap(), "12345678.123456");
+        // 17 significant digits: a double rounds them before they are read.
+        let error = read("12345678901.123456").unwrap_err();
+        assert!(error.to_string().contains("as a string"), "{error}");
+        assert_eq!(
+            read(r#""12345678901.123456""#).unwrap(),
+            "12345678901.123456"
+        );
     }
 
     #[test]

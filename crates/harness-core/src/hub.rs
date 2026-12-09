@@ -26,14 +26,14 @@ use crate::ids::{ActorId, Digest, PartId, TenantId};
 use crate::intake::{self, Proposal};
 use crate::ledger::{LedgerCommand, LedgerEvent, RunMeasureEvents};
 use crate::lots::UnitCommand;
-use crate::product::ProductCommand;
+use crate::product::{ProductCommand, ProductEvent};
 use crate::requirement::{Measure, QuestionContent, RequirementContent, RequirementKind, Source};
 use crate::research::ResearchCommand;
 use crate::result::ToolResult;
 use crate::revision::RevisionContent;
 use crate::shop::{MachineProfile, PriceBook};
 use crate::sourcing::{Env, SourcingCommand};
-use crate::state::TenantState;
+use crate::state::{TenantState, MAX_STATEMENT_LEN};
 use crate::study::StudyCommand;
 use crate::units::LengthUnit;
 use crate::verification::VerificationCommand;
@@ -41,6 +41,42 @@ use crate::verification::VerificationCommand;
 mod assembly_commands;
 mod design_commands;
 mod shop_commands;
+
+/// The media type the hub stores STEP geometry under.
+const STEP_MEDIA_TYPE: &str = "model/step";
+
+/// The most bytes of listed items one hub-written finding holds.
+const MAX_FINDING_BYTES: usize = MAX_STATEMENT_LEN;
+
+/// Joins `items` with `separator`, keeping the text within
+/// `MAX_FINDING_BYTES`. When items are left out it is cut on a character
+/// boundary and ends with how many more there were, as `and N more {what}`.
+fn bounded_list(items: &[String], separator: &str, what: &str) -> String {
+    let mut text = String::new();
+    for (index, item) in items.iter().enumerate() {
+        let gap = if index == 0 { "" } else { separator };
+        if text.len() + gap.len() + item.len() > MAX_FINDING_BYTES {
+            let mut shown = index;
+            if index == 0 {
+                let mut end = MAX_FINDING_BYTES;
+                while !item.is_char_boundary(end) {
+                    end -= 1;
+                }
+                text.push_str(item.get(..end).unwrap_or_default());
+                text.push('…');
+                shown = 1;
+            }
+            let more = items.len() - shown;
+            if more > 0 {
+                text.push_str(&format!("{separator}and {more} more {what}"));
+            }
+            return text;
+        }
+        text.push_str(gap);
+        text.push_str(item);
+    }
+    text
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
@@ -161,7 +197,8 @@ macro_rules! command_kinds {
             }
         }
 
-        pub(crate) fn is_known_kind(name: &str) -> bool {
+        /// Whether `name` is the name of a hub command.
+        pub fn is_known_kind(name: &str) -> bool {
             matches!(
                 name,
                 $($name)|+
@@ -292,18 +329,10 @@ impl Command {
                     | Self::GetQuote { .. }
                     | Self::CompareQuotes { .. }
                     | Self::GetCapabilities
-                    | Self::Product(ProductCommand::Sourcing(SourcingCommand::RollUp { .. }))
-                    | Self::Product(ProductCommand::Export { .. })
                     | Self::Product(ProductCommand::Assembly(AssemblyCommand::Check { .. }))
-                    | Self::Product(ProductCommand::Verify(_))
-                    | Self::Product(ProductCommand::Study(_))
-                    | Self::Product(ProductCommand::Gate(_))
-                    | Self::Product(ProductCommand::Impact { .. })
-                    | Self::Product(ProductCommand::Revise { .. })
-                    | Self::Product(ProductCommand::Update { .. })
-                    | Self::Product(ProductCommand::Import { .. })
                     | Self::Product(ProductCommand::Assembly(AssemblyCommand::ImportStep { .. }))
             )
+            || matches!(self, Self::Product(command) if command.reads_quotes())
     }
 }
 
@@ -311,7 +340,25 @@ impl Command {
 mod tests {
     use std::collections::BTreeSet;
 
-    use super::Command;
+    use super::{bounded_list, Command, MAX_FINDING_BYTES};
+
+    #[test]
+    fn a_bounded_list_is_cut_on_a_character_boundary_and_counts_the_rest() {
+        let short = vec!["A1".to_owned(), "A2".to_owned()];
+        assert_eq!(bounded_list(&short, ", ", "line(s)"), "A1, A2");
+        let many: Vec<String> = (0..1000).map(|n| format!("A{n:04}")).collect();
+        let text = bounded_list(&many, ", ", "line(s)");
+        assert!(text.len() < MAX_FINDING_BYTES + 32, "{}", text.len());
+        assert!(text.starts_with("A0000, A0001"));
+        assert!(text.ends_with(" more line(s)"), "{text}");
+        // One item longer than the limit, of two-byte characters, cut at an odd byte.
+        let wide = vec![
+            format!("x{}", "é".repeat(MAX_FINDING_BYTES)),
+            "A1".to_owned(),
+        ];
+        let text = bounded_list(&wide, "; ", "pair(s)");
+        assert!(text.ends_with("…; and 1 more pair(s)"), "{text}");
+    }
 
     #[test]
     fn every_implemented_command_kind_is_known_and_unique() {
@@ -342,6 +389,16 @@ impl Plan {
 
     fn event(mut self, kind: EventKind) -> Self {
         self.kinds.push(kind);
+        self
+    }
+
+    /// Adds each product record as an event, in order.
+    fn product_events(mut self, records: Vec<ProductEvent>) -> Self {
+        self.kinds.extend(
+            records
+                .into_iter()
+                .map(|record| EventKind::Product { record }),
+        );
         self
     }
 
@@ -469,16 +526,47 @@ impl Hub {
     /// Runs one command, returning underlying storage/corruption errors to
     /// callers (such as gateways) that need to map them to server errors.
     pub fn try_execute(&self, context: &Context, command: Command) -> Result<ToolResult> {
-        self.run(context, command)
+        self.run(context, command, false)
+    }
+
+    /// As `execute_via_gateway`, but returns storage and corruption errors
+    /// so the gateway can answer them as server errors.
+    pub fn try_execute_via_gateway(
+        &self,
+        context: &Context,
+        command: Command,
+    ) -> Result<ToolResult> {
+        self.run(context, command, true)
     }
 
     /// Runs one command. Never panics; a failure comes back as a refusal
     /// that says what went wrong and what to do about it.
     pub fn execute(&self, context: &Context, command: Command) -> ToolResult {
-        match self.run(context, command) {
+        match self.run(context, command, false) {
             Ok(result) => result,
             Err(error) => refusal(&error),
         }
+    }
+
+    /// Runs one command that came through the gateway. A named person
+    /// decides through `lsh` on the hub, never through the gateway, so a
+    /// staff actor who is a declared approver is refused, judged under the
+    /// tenant lock against the state the command is planned on.
+    pub fn execute_via_gateway(&self, context: &Context, command: Command) -> ToolResult {
+        match self.run(context, command, true) {
+            Ok(result) => result,
+            Err(error) => refusal(&error),
+        }
+    }
+
+    /// The refusal of a gateway call whose actor is a declared approver.
+    pub fn gateway_approver_refusal(tenant: &TenantId, actor: &ActorId) -> ToolResult {
+        ToolResult::refusal(
+            format!(
+                "Refused: {actor} is a declared approver of tenant {tenant}, and named-person identities do not act through the gateway with a staff credential."
+            ),
+            "Use a staff identity that is not named in the sourcing policy, or run the command with lsh on the hub as the named person.",
+        )
     }
 
     /// The tenant's current state.
@@ -486,6 +574,17 @@ impl Hub {
         let slot = self.slot(tenant)?;
         let mut cached = Self::lock(&slot)?;
         Ok(self.loaded(&mut cached, tenant)?.clone())
+    }
+
+    /// Whether `actor` is a declared approver in the tenant's sourcing policy now.
+    pub fn is_approver(&self, tenant: &TenantId, actor: &ActorId) -> Result<bool> {
+        let slot = self.slot(tenant)?;
+        let mut cached = Self::lock(&slot)?;
+        Ok(self
+            .loaded(&mut cached, tenant)?
+            .products
+            .sourcing
+            .is_approver(actor))
     }
 
     /// Reads run starts, outcomes and approval timestamps from one committed tenant log.
@@ -547,10 +646,10 @@ impl Hub {
             .ok_or_else(|| Error::not_found("tenant", tenant))
     }
 
-    fn run(&self, context: &Context, command: Command) -> Result<ToolResult> {
+    fn run(&self, context: &Context, command: Command, via_gateway: bool) -> Result<ToolResult> {
         if let Some(shop) = &self.shop {
             if command.records_shop_bindings() && shop != &context.tenant {
-                return self.run_shop_bound(context, shop, command);
+                return self.run_shop_bound(context, shop, command, via_gateway);
             }
         }
         let shop = self.shop.as_ref().filter(|_| command.reads_shop());
@@ -565,11 +664,13 @@ impl Hub {
         let mut cached = Self::lock(&slot)?;
         let state = self.loaded(&mut cached, &context.tenant)?;
         let shop = shop.map(|shop| (shop, shop_snapshot.as_ref().unwrap_or(state)));
-        let plan = self.plan(context, state, shop, command)?;
+        // One clock read: planning decides at the time the commit records.
+        let at_ms = self.clock.now_ms();
+        let plan = self.plan(context, state, shop, command, at_ms, via_gateway)?;
         if plan.kinds.is_empty() {
             return Ok(plan.result);
         }
-        self.commit_plan(&mut cached, context, &writer, self.clock.now_ms(), plan)
+        self.commit_plan(&mut cached, context, &writer, at_ms, plan)
     }
 
     fn run_shop_bound(
@@ -577,6 +678,7 @@ impl Hub {
         context: &Context,
         shop: &TenantId,
         command: Command,
+        via_gateway: bool,
     ) -> Result<ToolResult> {
         let customer_slot = self.slot(&context.tenant)?;
         let shop_slot = self.slot(shop)?;
@@ -585,6 +687,8 @@ impl Hub {
                 let mut cached = Self::lock(&shop_slot)?;
                 self.loaded(&mut cached, shop)?.clone()
             };
+            // One clock read: planning decides at the time the commit records.
+            let at_ms = self.clock.now_ms();
             let (base_seq, plan) = {
                 let mut cached = Self::lock(&customer_slot)?;
                 let state = self.loaded(&mut cached, &context.tenant)?;
@@ -593,13 +697,14 @@ impl Hub {
                     state,
                     Some((shop, &shop_snapshot)),
                     command.clone(),
+                    at_ms,
+                    via_gateway,
                 )?;
                 (state.seq, plan)
             };
             if !plan.result.ok {
                 return Ok(plan.result);
             }
-            let at_ms = self.clock.now_ms();
 
             // Take both locks in tenant order; another hub can use these tenants
             // in the opposite roles. Keep the shop locked through the append.
@@ -639,20 +744,36 @@ impl Hub {
         ))
     }
 
+    /// The bytes of a report the tenant has stored, read by the hub itself.
+    fn stored_report(
+        &self,
+        context: &Context,
+        state: &TenantState,
+        report: &Digest,
+    ) -> Result<Vec<u8>> {
+        if !state.artifacts.contains_key(report) {
+            return Err(Error::not_found("artifact", report));
+        }
+        self.artifacts.get(&context.tenant, report)
+    }
+
     /// What a product command may know besides the tenant's records: the
-    /// clock, the actor, and when asked, the quotes that are valid now.
+    /// time the command is recorded at, the actor, and when asked, the quotes
+    /// that are valid then.
     pub(crate) fn product_env<'a>(
         &self,
         context: &'a Context,
         state: &'a TenantState,
         shop: Option<(&TenantId, &TenantState)>,
         reads_quotes: bool,
+        now_ms: u64,
     ) -> Result<Env<'a>> {
-        let now_ms = self.clock.now_ms();
         let mut valid_quotes = Vec::new();
         if reads_quotes {
+            // A product line pins one exact part revision, so a newer
+            // revision of the part does not void its quote here.
             for (digest, quote) in &state.quotes {
-                if shop_commands::quote_status(state, shop, quote, now_ms)? == "valid" {
+                if shop_commands::quote_usable_for_product(state, shop, quote, now_ms)? {
                     valid_quotes.push((digest, quote));
                 }
             }
@@ -752,7 +873,19 @@ impl Hub {
         state: &TenantState,
         shop: Option<(&TenantId, &TenantState)>,
         command: Command,
+        now_ms: u64,
+        via_gateway: bool,
     ) -> Result<Plan> {
+        // Judged on the state planned on: the commit refuses if it changed.
+        if via_gateway
+            && context.role == Role::Staff
+            && state.products.sourcing.is_approver(&context.actor)
+        {
+            return Ok(Plan::new(Self::gateway_approver_refusal(
+                &context.tenant,
+                &context.actor,
+            )));
+        }
         if context.role == Role::Customer
             && matches!(
                 command,
@@ -1004,54 +1137,43 @@ impl Hub {
                     }
                     ProductCommand::Autonomy(AutonomyCommand::RecordSuiteRun { report }) => {
                         // The hub reads the stored report itself; the caller states nothing.
-                        if !state.artifacts.contains_key(&report) {
-                            return Err(Error::not_found("artifact", &report));
+                        // Too large a report is refused before it is read.
+                        if state.artifacts.get(&report).is_some_and(|info| {
+                            info.size > crate::autonomy::MAX_REPORT_BYTES as u64
+                        }) {
+                            return Err(Error::invalid(
+                                "suite report",
+                                format!(
+                                    "it is larger than {} bytes",
+                                    crate::autonomy::MAX_REPORT_BYTES
+                                ),
+                            ));
                         }
-                        let bytes = self.artifacts.get(&context.tenant, &report)?;
-                        let (records, result) = state.products.plan_suite_run(report, &bytes)?;
-                        let mut plan = Plan::new(result);
-                        for record in records {
-                            plan = plan.event(EventKind::Product { record });
-                        }
-                        return Ok(plan);
+                        let bytes = self.stored_report(context, state, &report)?;
+                        let (records, result) =
+                            state
+                                .products
+                                .plan_suite_run(&context.actor, report, &bytes)?;
+                        return Ok(Plan::new(result).product_events(records));
                     }
                     ProductCommand::Assembly(assembly) => {
-                        return self.plan_assembly(context, state, shop, assembly);
+                        return self.plan_assembly(context, state, shop, assembly, now_ms);
                     }
                     ProductCommand::Verify(VerificationCommand::RecordStructural {
                         product_revision,
                         report,
                     }) => {
                         // The hub reads the stored report itself; the caller states nothing.
-                        if !state.artifacts.contains_key(&report) {
-                            return Err(Error::not_found("artifact", &report));
-                        }
-                        let bytes = self.artifacts.get(&context.tenant, &report)?;
+                        let bytes = self.stored_report(context, state, &report)?;
                         let (records, result) =
                             state
                                 .products
                                 .plan_structural(product_revision, report, &bytes)?;
-                        let mut plan = Plan::new(result);
-                        for record in records {
-                            plan = plan.event(EventKind::Product { record });
-                        }
-                        return Ok(plan);
+                        return Ok(Plan::new(result).product_events(records));
                     }
                     other => other,
                 };
-                let reads_quotes = matches!(
-                    command,
-                    ProductCommand::Sourcing(SourcingCommand::RollUp { .. })
-                        | ProductCommand::Export { .. }
-                        | ProductCommand::Verify(_)
-                        | ProductCommand::Study(_)
-                        | ProductCommand::Gate(_)
-                        | ProductCommand::Impact { .. }
-                        | ProductCommand::Revise { .. }
-                        | ProductCommand::Update { .. }
-                        | ProductCommand::Import { .. }
-                );
-                let env = self.product_env(context, state, shop, reads_quotes)?;
+                let env = self.product_env(context, state, shop, command.reads_quotes(), now_ms)?;
                 let command = match command {
                     ProductCommand::Study(study) => {
                         let (records, result, packet) =
@@ -1060,10 +1182,7 @@ impl Hub {
                         if let Some(bytes) = packet {
                             plan.add_artifact(state, bytes, "text/markdown", "review-packet.md");
                         }
-                        for record in records {
-                            plan = plan.event(EventKind::Product { record });
-                        }
-                        return Ok(plan);
+                        return Ok(plan.product_events(records));
                     }
                     other => other,
                 };
@@ -1075,10 +1194,7 @@ impl Hub {
                 if let Some((bytes, media_type)) = capture {
                     plan.add_artifact(state, bytes, &media_type, "listing-capture");
                 }
-                for record in record {
-                    plan = plan.event(EventKind::Product { record });
-                }
-                plan
+                plan.product_events(record)
             }
             Command::DeclareMachineProfile { content } => {
                 self.plan_declare_profile(context, state, content)?
@@ -1320,6 +1436,7 @@ impl Hub {
             passed,
             findings: findings.clone(),
             features: primary.features.iter().map(|f| f.id.clone()).collect(),
+            unchecked: Vec::new(),
         };
         let evidence = content.id()?;
         let summary = match (&primary.measurements, passed) {
@@ -1410,6 +1527,9 @@ impl Hub {
             serde_json::from_slice(&self.artifacts.get(&context.tenant, &inspection.report)?)?;
         let mut outcomes = Vec::new();
         let mut all_met = true;
+        // What the hub can never check, and whether anything else is not met.
+        let mut never = Vec::new();
+        let mut blocked = false;
         for (id, record) in state.requirements_of(&content.part) {
             let (status, detail) = requirement_outcome(record, content, &report.primary);
             if status != "met" {
@@ -1418,6 +1538,15 @@ impl Hub {
             let confirmed = record.confirmed_by.is_some();
             if !confirmed {
                 all_met = false;
+            }
+            if status != "met" && confirmed {
+                if let Some(what) = never_checkable(record, content) {
+                    never.push(format!("{what} (requirement {}): {detail}", id.as_str()));
+                } else {
+                    blocked = true;
+                }
+            } else if !confirmed {
+                blocked = true;
             }
             outcomes.push(json!({
                 "requirement": id.as_str(),
@@ -1455,7 +1584,13 @@ impl Hub {
         }
         if outcomes.is_empty() {
             findings.push("The part has no requirements to check.".to_owned());
+            never.push("The part has no requirements to check.".to_owned());
         }
+        let unchecked = if passed || blocked || !open.is_empty() {
+            Vec::new()
+        } else {
+            never
+        };
         let mut plan = Plan::new(ToolResult::success(""));
         let report_digest = plan.add_artifact(
             state,
@@ -1479,6 +1614,7 @@ impl Hub {
             passed,
             findings: findings.clone(),
             features: Vec::new(),
+            unchecked,
         };
         let evidence = evidence_content.id()?;
         let mut result = ToolResult::success(if passed {
@@ -1523,6 +1659,28 @@ fn check_measure_stated(requirement: &RequirementKind) -> Result<()> {
 }
 
 /// Whether one requirement is met: "met", "not_met" or "unchecked", and why.
+/// What `record` is, when the hub can never check it on this revision: a
+/// thread, a surface finish, a note, or a quantity on a revision that names
+/// none.
+fn never_checkable(
+    record: &crate::state::RequirementRecord,
+    revision: &RevisionContent,
+) -> Option<String> {
+    match &record.content.requirement {
+        RequirementKind::SurfaceFinish { ra_max } => {
+            Some(format!("surface finish Ra at most {} mm", ra_max.to_mm()))
+        }
+        RequirementKind::Thread { designation } => Some(format!("thread {designation}")),
+        RequirementKind::Note { .. } => Some("note".to_owned()),
+        RequirementKind::Quantity { count } if revision.quantity.is_none() => {
+            Some(format!("quantity {count} off"))
+        }
+        RequirementKind::Quantity { .. }
+        | RequirementKind::Dimension { .. }
+        | RequirementKind::Material { .. } => None,
+    }
+}
+
 fn requirement_outcome(
     record: &crate::state::RequirementRecord,
     revision: &RevisionContent,
@@ -1608,8 +1766,8 @@ fn requirement_outcome(
                 format!("the revision is for {quantity} off, not {count}"),
             ),
             None => (
-                "not_met",
-                format!("the revision names no quantity; {count} is required"),
+                "unchecked",
+                format!("the revision names no quantity, so {count} off cannot be checked"),
             ),
         },
         (

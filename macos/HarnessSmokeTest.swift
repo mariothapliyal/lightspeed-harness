@@ -10,6 +10,47 @@ struct HarnessSmokeTest {
         precondition(Inspection.formatMeasurement(20) == 20.formatted(),
                      "Ordinary feature dimensions should remain unchanged")
 
+        // A hub number that an Int cannot hold exactly is not shown as one.
+        precondition(JSON.number(1.8446744073709552e19).int == nil, "A u64 above Int.max must not trap")
+        precondition(JSON.number(9_007_199_254_740_994).int == nil, "Above 2^53 the digits are already lost")
+        precondition(JSON.number(2.5).int == nil && JSON.number(.nan).int == nil, "A fraction is not a whole number")
+        precondition(JSON.number(42).int == 42 && JSON.number(-7).int == -7, "Whole numbers read as they are")
+        precondition(Format.whole(1e300) == nil && Format.whole(.infinity) == nil && Format.whole(12.9) == 12,
+                     "A computed figure out of range is not known")
+        precondition(Format.cents(fromMoneyText: "1e300") == nil && Format.cents(fromMoneyText: "12.5") == 1250,
+                     "A typed amount that cannot be held is refused")
+
+        // A read is applied only when it is the newest one and for the workspace now shown.
+        var order = ReadOrder()
+        let older = order.next(workspace: "a")
+        let newer = order.next(workspace: "a")
+        precondition(!order.isCurrent(older, workspace: "a") && order.isCurrent(newer, workspace: "a"),
+                     "An older read finishing last is dropped")
+        precondition(!order.isCurrent(newer, workspace: "b"), "A read for another workspace is dropped")
+
+        // A render that failed is not started again by a redraw, only once the log has moved on.
+        var renders = RenderGate()
+        precondition(renders.mayStart("g", seq: 4), "A geometry never tried may start")
+        renders.failed("g", seq: 4)
+        precondition(!renders.mayStart("g", seq: 4) && renders.mayStart("h", seq: 4) && renders.mayStart("g", seq: 5),
+                     "A failed render waits for a change in the log, and only for its own geometry")
+        renders.succeeded("g")
+        precondition(renders.mayStart("g", seq: 4), "A render that worked clears the failure")
+
+        try jsonRules()
+        try hubCacheRules()
+        let gateLine = Data(#"{"seq":1,"kind":{"type":"product","record":{"record":{"gate_event":"passed"}}}}"#.utf8)
+        precondition(LedgerEvent(line: gateLine)?.title == "Product: passed", "A gate event reads as a sentence in Activity")
+        let raised = Data(#"{"seq":2,"kind":{"type":"question_raised"}}"#.utf8)
+        precondition(LedgerEvent(line: raised)?.category == .requirements, "A raised question files under Requirements with its answer")
+        precondition(!LedgerEvent.Category.allCases.map(\.rawValue).contains("Shop"),
+                     "The workspace log never holds shop events, so Activity has no Shop series")
+        formRules()
+        characteristicRules()
+        dimensionRules()
+        shopDraftRules()
+        themeRules()
+
         let app = URL(fileURLWithPath: CommandLine.arguments[1])
         let root = URL(fileURLWithPath: CommandLine.arguments[2])
         let stlFixture = URL(fileURLWithPath: CommandLine.arguments[3])
@@ -95,7 +136,481 @@ struct HarnessSmokeTest {
 
         try workspaceFlow(app: app, root: root, step: step)
 
-        print("Packaged harness passed STEP, STL, refusal, failed-inspection and workspace smoke tests.")
+        print("Packaged harness passed STEP, STL, refusal, failed-inspection, workspace and product smoke tests.")
+    }
+
+    /// Runs a call that the hub must refuse and gives the refusal's summary. Any other error goes on up.
+    static func refusal(_ expected: String, _ call: () throws -> Reply) throws -> String {
+        do { _ = try call() } catch HarnessError.refused(let summary, _) { return summary }
+        preconditionFailure(expected)
+    }
+
+    /// What the forms accept before anything is sent to the hub.
+    static func formRules() {
+        precondition(Format.isIdentifier("john_smith") && Format.isIdentifier(String(repeating: "a", count: 64)),
+                     "The hub's rule allows a-z, 0-9, - and _ up to 64 characters")
+        precondition(!Format.isIdentifier("John") && !Format.isIdentifier("") && !Format.isIdentifier("a b")
+                     && !Format.isIdentifier("é") && !Format.isIdentifier(String(repeating: "a", count: 65)),
+                     "Anything else is refused, never rewritten")
+        let cut = String(repeating: "a", count: 47) + " b"
+        precondition(Format.slug(cut) == String(repeating: "a", count: 47) && Format.isIdentifier(Format.slug(cut)),
+                     "A slug that is cut at 48 characters never ends in a dash: \(Format.slug(cut))")
+        precondition(Format.slug("台灯", fallback: "") == "" && Format.slug("Stand A") == "stand-a",
+                     "A name with no ASCII letters suggests no identifier")
+
+        precondition(OfferDraft.minorUnits("11.50") == 1150 && OfferDraft.minorUnits("0.01") == 1
+                     && OfferDraft.minorUnits("999999999999.99") == 99_999_999_999_999, "Prices become whole cents")
+        precondition(OfferDraft.minorUnits("0") == nil && OfferDraft.minorUnits("1e3") == nil
+                     && OfferDraft.minorUnits("12345678901234567890123") == nil && OfferDraft.minorUnits("1.234") == nil,
+                     "A zero, sub-cent or too long price is refused, not wrapped")
+        precondition(Format.wholeCount("10") == 10 && Format.wholeCount("+5") == nil && Format.wholeCount("99999999999") == nil
+                     && Format.wholeCount("1,000") == nil && Format.wholeCount("") == nil && Format.wholeCount("4294967295") == 4_294_967_295
+                     && Format.wholeCount("4294967296") == nil, "A count is digits only and fits the hub's u32")
+        precondition(Format.quoteQuantity(typed: "50", revision: 4) == 50 && Format.quoteQuantity(typed: nil, revision: 4) == 4
+                     && Format.quoteQuantity(typed: "x", revision: 4) == 4 && Format.quoteQuantity(typed: "0", revision: nil) == nil,
+                     "A quantity typed in the Quote step is the one quoted")
+        let staleBuild = JSON.object(["stale_lines": .number(1),
+                                      "lead_time": .object(["longest_stated_days": .number(3), "not_stated": .array([])])])
+        let currentBuild = JSON.object(["stale_lines": .number(0),
+                                        "lead_time": .object(["longest_stated_days": .number(3), "not_stated": .array([.string("A2")])])])
+        precondition(LeadTimeSummary(build: staleBuild).days == nil && !LeadTimeSummary(build: staleBuild).certain
+                     && LeadTimeSummary(build: staleBuild).caption == "Not known: 1 line uses a stale offer",
+                     "A lead time that rests on a stale offer is not shown")
+        precondition(LeadTimeSummary(build: currentBuild).days == 3 && !LeadTimeSummary(build: currentBuild).certain
+                     && LeadTimeSummary(build: currentBuild).caption == "1 line states none",
+                     "A current lead time is shown, with the lines that state none")
+        precondition(OfferDraft.leadDays("14") == 14 && OfferDraft.leadDays("14 days") == nil
+                     && OfferDraft.leadDays("2 weeks") == nil && OfferDraft.leadDays("4294967296") == nil,
+                     "A lead time is a whole number of days the hub can hold")
+        var draft = OfferDraft(item: ItemRef(kind: "catalogue", reference: "m5"), supplier: "fastener-co",
+                               url: "HTTPS://example.com", price: "11.50", currency: "nzd ", gstIncluded: true, packSize: "50",
+                               leadDays: "2 weeks", capture: URL(fileURLWithPath: "/tmp/listing.zzqx9"))
+        precondition(draft.problems.count == 3 && !draft.isReady, "Link, lead time and a capture with no usable type are refused before sending")
+        for (name, type) in [("a.HTML", "text/html"), ("a.jpeg", "image/jpeg"), ("a.pdf", "application/pdf"),
+                             ("a.webarchive", "application/x-webarchive"), ("a.webp", "image/webp"), ("a.gif", "image/gif")] {
+            precondition(OfferDraft.mediaType(for: URL(fileURLWithPath: "/tmp/\(name)")) == type,
+                         "\(name) is recorded as \(type): \(String(describing: OfferDraft.mediaType(for: URL(fileURLWithPath: "/tmp/\(name)"))))")
+        }
+        precondition(OfferDraft.mediaType(for: URL(fileURLWithPath: "/tmp/listing")) == nil, "A file with no extension has no usable type")
+        draft.url = " https://example.com/m5 "
+        draft.leadDays = "3"
+        draft.capture = URL(fileURLWithPath: "/tmp/listing.HTML")
+        precondition(draft.isReady && draft.currencyCode == "NZD", "A valid draft is ready, with the currency trimmed")
+        draft.gstIncluded = nil
+        precondition(!draft.isReady && draft.problems.contains { $0.contains("includes GST") } && draft.spec["price"] == nil,
+                     "A price with no GST basis chosen is not recorded, and nothing is assumed")
+        draft.gstIncluded = false
+        precondition(draft.isReady && draft.spec["price"]?["gst"]?.string == "excluded", "Ex GST is sent when chosen")
+        draft.gstIncluded = true
+        precondition(draft.spec["url"]?.string == "https://example.com/m5" && draft.spec["lead_time_days"]?.int == 3
+                     && draft.spec["price"]?["minor_units"]?.int == 1150 && draft.spec["price"]?["currency"]?.string == "NZD",
+                     "The offer file holds what was typed, checked")
+
+        precondition(Format.basisPoints(fromPercent: "12.5") == 1250 && Format.basisPoints(fromPercent: "15") == 1500
+                     && Format.basisPoints(fromPercent: "12,5") == 1250 && Format.basisPoints(fromPercent: "100.01") == nil,
+                     "GST is read the same in every locale")
+        precondition(Format.percentText(basisPoints: 1250) == "12.5" && Format.percentText(basisPoints: 1500) == "15",
+                     "GST is shown the same in every locale")
+        let existing = JSON.object([
+            "offer_validity_days": .number(30), "gst_basis_points": .number(1500), "approvers": .array([.string("a")]),
+            "fx": .object(["USD": .object(["nzd_per_unit": .string("1.7"), "source": .string("bank"), "as_of": .string("2026-12-01")])])
+        ])
+        let changed = SourcingPolicyForm.json(keeping: existing, validityDays: 10, gstBasisPoints: 1250, approvers: ["b"])
+        precondition(changed["fx"] == existing["fx"] && changed["offer_validity_days"]?.int == 10
+                     && changed["approvers"]?.strings == ["b"], "A policy change keeps the exchange rates the form does not show")
+
+        let gated = ProductsModel(json: .object([
+            "products": .object(["p": .object(["name": .string("P"), "revisions": .array([.string("r1"), .string("r2")])])]),
+            "gates": .object(["passes": .array([
+                .object(["product_revision": .string("r1"), "level": .string("pilot")]),
+                .object(["product_revision": .string("r2"), "level": .string("concept")]),
+                .object(["product_revision": .string("r2"), "level": .string("prototype")])
+            ])])
+        ]))
+        precondition(gated.heldLevel(of: "r2") == "prototype" && gated.heldLevel(of: "r1") == "pilot"
+                     && gated.heldLevel(of: "r3") == nil, "The highest level a revision holds is read from the state")
+        precondition(gated.product("p").map(gated.changeNeedsReason) == true, "A new revision after a held level needs a reason")
+        let settled = ProductsModel(json: .object([
+            "sourcing": .object(["offers": .object([
+                "o1": .object(["approved_by": .string("ann")]), "o2": .object(["approved_by": .null, "rejected": .null]),
+                "o3": .object(["rejected": .object(["reason": .string("no")])])])]),
+            "verification": .object([
+                "requirements": .object(["q1": .object(["confirmed": .object([:])]), "q2": .object(["confirmed": .null])]),
+                "assumptions": .object(["a1": .object(["answer": .object([:])]), "a2": .object(["answer": .null])])])
+        ]))
+        precondition(settled.isSettled("o1") && settled.isSettled("o3") && !settled.isSettled("o2")
+                     && settled.isSettled("q1") && !settled.isSettled("q2")
+                     && settled.isSettled("a1") && !settled.isSettled("a2"),
+                     "An offer approved or rejected, a requirement confirmed and an assumption answered are done in the state")
+    }
+
+    /// A hub length: a value and its unit.
+    static func length(_ value: Double, _ unit: String) -> JSON { .object(["value": .number(value), "unit": .string(unit)]) }
+
+    /// The Inspect table: bands in mm whatever the stated unit, the hub's verdict, every requirement shown.
+    static func characteristicRules() {
+        func requirement(_ id: String, nominal: JSON, upper: JSON, lower: JSON, confirmedBy: String?) -> RequirementRecord {
+            var record: [String: JSON] = ["content": .object([
+                "part": .string("plate"), "feature": .string("f1"),
+                "source": .object(["text": .string("Bore"), "by": .string("customer")]),
+                "requirement": .object(["kind": .string("dimension"), "measure": .string("diameter"),
+                                        "nominal": nominal, "upper": upper, "lower": lower])
+            ])]
+            if let confirmedBy { record["confirmed_by"] = .string(confirmedBy) }
+            return RequirementRecord(id: id, json: .object(record))
+        }
+        let inspection = InspectionReport(json: .object(["features": .array([
+            .object(["id": .string("f1"), "kind": .string("hole"), "diameter_mm": .number(20.0), "through": .bool(true)])
+        ])]))
+        let inches = requirement("a-inch", nominal: length(0.7874, "in"), upper: length(0.0008, "in"), lower: length(0, "in"),
+                                 confirmedBy: "mario")
+        let microns = requirement("b-um", nominal: length(20, "mm"), upper: length(21, "um"), lower: length(0, "um"),
+                                  confirmedBy: "mario")
+        let unconfirmed = requirement("c-new", nominal: length(20, "mm"), upper: length(0.1, "mm"), lower: length(-0.1, "mm"),
+                                      confirmedBy: nil)
+        let outcomes: [JSON] = [
+            .object(["requirement": .string("a-inch"), "confirmed": .bool(true), "status": .string("met")]),
+            .object(["requirement": .string("b-um"), "confirmed": .bool(false), "status": .string("met")])
+        ]
+        let rows = Characteristic.rows(inspection: inspection, requirements: [inches, microns, unconfirmed], outcomes: outcomes)
+        let featureRows = rows.filter { $0.featureID == "f1" }
+        precondition(featureRows.count == 3 && Set(featureRows.map(\.id)).count == 3,
+                     "Every requirement on a feature gets its own row: \(featureRows.map(\.id))")
+        guard let inch = featureRows.first(where: { $0.id.hasSuffix("a-inch") }),
+              let micron = featureRows.first(where: { $0.id.hasSuffix("b-um") }),
+              let fresh = featureRows.first(where: { $0.id.hasSuffix("c-new") }) else {
+            preconditionFailure("Each requirement's row is found by its id")
+        }
+        guard let position = inch.bandPosition, position >= 0, position <= 1 else {
+            preconditionFailure("0.7874 in +0.0008/-0 holds a 20.0 mm bore: \(String(describing: inch.bandPosition))")
+        }
+        precondition(abs(position - (20.0 - 19.99996) / 0.02032) < 1e-6, "The band is computed in mm")
+        precondition(inch.status == .met && inch.nominalText == "0.7874 in" && inch.toleranceText == "+0.0008 / −0 in",
+                     "The stated figures are shown as stated, with their unit: \(inch.nominalText) \(inch.toleranceText)")
+        precondition(micron.status == .met && micron.detail?.hasSuffix("checked before it was confirmed") == true
+                     && inch.detail?.contains("checked before") == false,
+                     "A verdict recorded before the confirmation is shown as it is, with a note: \(String(describing: micron.detail))")
+        precondition(micron.bandPosition.map { abs($0) < 1e-9 } == true, "A 20 mm bore sits at the bottom of 20 mm +21/-0 µm")
+        precondition(fresh.status == .unconfirmed, "An unconfirmed requirement reads as unconfirmed")
+        let unchecked = Characteristic.rows(inspection: inspection, requirements: [inches], outcomes: [
+            .object(["requirement": .string("a-inch"), "confirmed": .bool(true), "status": .string("unchecked")])
+        ])
+        precondition(unchecked.first?.status == .notChecked, "The hub's \"unchecked\" is not \"not met\"")
+        let none = Characteristic.rows(inspection: inspection, requirements: [inches], outcomes: [])
+        precondition(none.first?.status == .notChecked, "A confirmed requirement with no check yet is not checked")
+        // The Requirements step row asks with the one outcome it holds: the same rule as the table.
+        precondition(Characteristic.status(of: microns, outcome: outcomes[1]) == .met,
+                     "A row shows the hub's status whether the check ran before or after the confirmation")
+        // The hub's not_met is never hidden, confirmed or not, and its detail line is kept.
+        let notMet: JSON = .object(["requirement": .string("a-inch"), "confirmed": .bool(false), "status": .string("not_met"),
+                                    "detail": .string("feature is 19.5 mm, outside 20 to 20.021 mm")])
+        precondition(Characteristic.status(of: inches, outcome: notMet) == .notMet
+                     && Characteristic.status(of: unconfirmed, outcome: notMet) == .notMet
+                     && Characteristic.rows(inspection: inspection, requirements: [inches], outcomes: [notMet]).first?.status == .notMet,
+                     "A not_met outcome reads NOT MET in the row and in the table")
+        precondition(Characteristic.verdictDetail(of: inches, outcome: notMet)
+                     == "feature is 19.5 mm, outside 20 to 20.021 mm · checked before it was confirmed"
+                     && Characteristic.verdictDetail(of: inches, outcome: outcomes[0]) == nil
+                     && Characteristic.verdictDetail(of: unconfirmed, outcome: notMet) == "feature is 19.5 mm, outside 20 to 20.021 mm",
+                     "The outcome's detail is kept; the note is added only for a confirmed requirement checked earlier")
+        // A feature named when the requirement was confirmed is kept on the record, and gets its row.
+        let named = RequirementRecord(id: "e-named", json: .object([
+            "content": .object(["part": .string("plate"), "source": .object(["text": .string("Bore"), "by": .string("customer")]),
+                                "requirement": .object(["kind": .string("dimension"), "measure": .string("diameter"),
+                                                        "nominal": length(20, "mm"), "upper": length(0.1, "mm"), "lower": length(-0.1, "mm")])]),
+            "confirmed_by": .string("mario"), "feature": .string("f1")
+        ]))
+        precondition(named.feature == "f1"
+                     && Characteristic.rows(inspection: inspection, requirements: [named], outcomes: []).contains { $0.id.hasSuffix("e-named") },
+                     "A requirement whose feature was named at confirmation gets its Inspect row")
+        precondition(Characteristic.status(of: inches, outcome: outcomes[0]) == .met
+                     && Characteristic.status(of: inches, outcome: nil) == .notChecked
+                     && Characteristic.status(of: unconfirmed, outcome: nil) == .unconfirmed,
+                     "The row rule gives met, not checked and unconfirmed as the table does")
+        let odd = requirement("d-odd", nominal: length(20, "furlong"), upper: length(1, "furlong"), lower: length(0, "furlong"),
+                              confirmedBy: "mario")
+        precondition(Characteristic.rows(inspection: inspection, requirements: [odd], outcomes: []).first?.bandPosition == nil,
+                     "A unit the app does not know draws no band")
+    }
+
+    /// The dimension form sends what was typed: never rounded, never regrouped, the lower deviation negative.
+    static func dimensionRules() {
+        for value in [1016.0, 1.5875, 0.0008, 0.00001, 12.5, 20 / 25.4, -0.007, 1.5e20] {
+            precondition(Double(Format.exact(value)) == value && !Format.exact(value).contains("e")
+                         && !Format.exact(value).contains(","), "\(value) is written so it reads back exactly: \(Format.exact(value))")
+        }
+        let inches = DimensionDraft(nominal: "20", upper: "0.0015", lower: "0.0015", unit: "in")
+        precondition(inches.arguments.map { [$0.nominal, $0.upper, $0.lower] } == ["20 in", "0.0015 in", "-0.0015 in"],
+                     "The lower deviation keeps every typed digit: \(String(describing: inches.arguments))")
+        let signed = DimensionDraft(nominal: " 20 ", upper: "+0.021", lower: "−0.0015", unit: "mm")
+        precondition(signed.arguments.map { [$0.nominal, $0.upper, $0.lower] } == ["20 mm", "0.021 mm", "-0.0015 mm"],
+                     "Typed signs are normalised, not doubled")
+        let shaft = DimensionDraft(nominal: "20", upper: "-0.007", lower: "0.020", unit: "mm")
+        precondition(shaft.arguments.map { [$0.upper, $0.lower] } == ["-0.007 mm", "-0.020 mm"], "An upper deviation below nominal keeps its sign")
+        let empty = DimensionDraft(nominal: "20", upper: "", lower: "0.000", unit: "um")
+        precondition(empty.arguments.map { [$0.upper, $0.lower] } == ["0 um", "0 um"], "An empty or zero deviation is zero")
+        for bad in ["1,234.5", "—", "nan", "inf", "1e5", "0x10", "-20", "12,5"] {
+            precondition(DimensionDraft(nominal: bad, unit: "mm").arguments == nil
+                         && !DimensionDraft(nominal: bad, unit: "mm").problems.isEmpty, "\(bad) is refused with a reason")
+        }
+        // Each deviation is printed with its own sign; no "+-", and a positive lower shows "+".
+        func shown(_ upper: Double, _ lower: Double, unit: String = "mm") -> RequirementRecord {
+            RequirementRecord(id: "s", json: .object(["content": .object([
+                "part": .string("p"), "requirement": .object(["kind": .string("dimension"), "measure": .string("diameter"),
+                    "nominal": length(20, unit), "upper": length(upper, unit), "lower": length(lower, unit)])])]))
+        }
+        precondition(shown(0.021, 0).statement == "Diameter 20 mm  +0.021 / −0 mm"
+                     && shown(-0.007, -0.02).statement == "Diameter 20 mm  −0.007 / −0.02 mm"
+                     && shown(0.03, 0.008).statement == "Diameter 20 mm  +0.03 / +0.008 mm",
+                     "A deviation is printed with its own sign: \(shown(-0.007, -0.02).statement)")
+        let mixed = RequirementRecord(id: "m", json: .object(["content": .object([
+            "part": .string("p"), "requirement": .object(["kind": .string("dimension"), "measure": .string("diameter"),
+                "nominal": length(20, "mm"), "upper": length(0.021, "mm"), "lower": length(-0.0005, "in")])])]))
+        precondition(mixed.statement == "Diameter 20 mm  +0.021 mm / −0.0005 in",
+                     "A lower deviation in another unit keeps its unit in the statement: \(mixed.statement)")
+        func tolerance(_ upper: Double, _ lower: Double) -> String {
+            let record = shown(upper, lower)
+            guard let stated = Tolerance(record.detail["upper"]).flatMap({ up in
+                Tolerance(record.detail["lower"]).map { (up, $0) } }) else { return "" }
+            return Characteristic(id: "x", balloon: "1", title: "", detail: nil, featureID: nil,
+                                  stated: (Tolerance(record.detail["nominal"]) ?? stated.0, stated.0, stated.1),
+                                  measured: nil, status: .reference).toleranceText
+        }
+        precondition(tolerance(-0.007, -0.02) == "−0.007 / −0.02 mm" && tolerance(0.021, 0) == "+0.021 / −0 mm"
+                     && tolerance(0.03, 0.008) == "+0.03 / +0.008 mm" && !tolerance(-0.007, -0.02).contains("+-"),
+                     "The Inspect table prints the same signs: \(tolerance(-0.007, -0.02))")
+        // An explicit "+" on the lower deviation is recorded above the nominal; bare digits stay below it.
+        let plus = DimensionDraft(nominal: "20", upper: "+0.035", lower: "+0.022", unit: "mm")
+        precondition(plus.arguments.map { [$0.upper, $0.lower] } == ["0.035 mm", "0.022 mm"] && plus.problems.isEmpty
+                     && plus.preview == "RECORDS 20 mm  +0.035 mm  +0.022 mm (above the nominal)",
+                     "A + on the lower deviation is sent positive and the preview says so: \(String(describing: plus.arguments)) \(plus.preview)")
+        let bare = DimensionDraft(nominal: "20", upper: "0.021", lower: "0.008", unit: "mm")
+        precondition(bare.arguments?.lower == "-0.008 mm" && bare.preview == "RECORDS 20 mm  +0.021 mm  −0.008 mm",
+                     "Bare digits on the lower deviation stay negative: \(bare.preview)")
+        precondition(DimensionDraft(nominal: "20", upper: "0.021", lower: "+", unit: "mm").arguments == nil
+                     && DimensionDraft(nominal: "20", upper: "0.021", lower: "+x", unit: "mm").arguments == nil
+                     && DimensionDraft(nominal: "20", upper: "0.021", lower: "+0", unit: "mm").arguments?.lower == "0 mm",
+                     "A lone + is not a number, and +0 is zero")
+        let prefilled = DimensionDraft(unit: "in").prefill(mm: 20)
+        precondition(DimensionDraft(nominal: prefilled, unit: "in").arguments != nil && Double(prefilled) == 20 / 25.4,
+                     "A prefilled size is in the chosen unit and can be sent as it is: \(prefilled)")
+        var stale = DimensionDraft(nominal: "20", unit: "mm")
+        stale.prefillNominal(mm: nil, edited: false)
+        var typed = DimensionDraft(nominal: "18", unit: "mm")
+        typed.prefillNominal(mm: nil, edited: true)
+        var filled = DimensionDraft(unit: "mm")
+        filled.prefillNominal(mm: 12.5, edited: false)
+        precondition(stale.nominal == "" && typed.nominal == "18" && filled.nominal == "12.5",
+                     "A prefilled nominal is cleared when the new choice has no size, and a typed one is kept")
+        precondition(DimensionDraft(unit: "mm").prefill(mm: 1234.5) == "1234.5", "A prefilled size is never grouped")
+
+        func quote(_ id: String, expires: Double) -> QuoteRecord {
+            QuoteRecord(id: id, json: .object(["revision": .string("r"), "expires_at_ms": .number(expires)]))
+        }
+        let quotes = [quote("a", expires: 5_000), quote("b", expires: 2_000), quote("c", expires: 1_000)]
+        precondition(QuoteRecord.nextExpiry(quotes, statuses: ["a": "valid", "b": "valid", "c": "expired"])
+                     == Date(timeIntervalSince1970: 2), "The status is asked again when the next valid quote runs out")
+        precondition(QuoteRecord.nextExpiry(quotes, statuses: ["a": QuoteRecord.unknownStatus]) == nil,
+                     "A quote whose status is unknown is not treated as valid")
+
+        func record(_ check: String, _ passed: Bool, _ findings: [String]) -> JSON {
+            .object(["revision": .string("r"), "check": .string(check), "passed": .bool(passed), "findings": .array(findings.map(JSON.string))])
+        }
+        let superseded = WorkspaceState(json: .object([
+            "evidence": .object(["e1": record("dfm.check", false, ["No machine"]), "e2": record("geometry.inspect", true, []),
+                                 "e3": record("dfm.check", true, [])]),
+            "evidence_order": .array([.string("e1"), .string("e2"), .string("e3")])
+        ]))
+        let twoRevisions = WorkspaceState(json: .object([
+            "parts": .object(["p": .object(["name": .string("P"), "revisions": .array([.string("r1"), .string("r2")])])]),
+            "revisions": .object(["r1": .object(["part": .string("p")]), "r2": .object(["part": .string("p")])])
+        ]))
+        precondition(twoRevisions.revisions["r1"].map(twoRevisions.isLatest) == false
+                     && twoRevisions.revisions["r2"].map(twoRevisions.isLatest) == true,
+                     "Only a part's newest revision is the latest")
+        precondition(superseded.latestEvidence(for: "r").map(\.id) == ["e3", "e2"]
+                     && superseded.latestEvidence(for: "r").allSatisfy(\.passed),
+                     "Alerts come from the latest run of each check, not from superseded ones")
+        precondition(superseded.latestEvidence("dfm.check", for: "r")?.id == "e3" && superseded.latestEvidence("dfm.check", for: "x") == nil,
+                     "The latest record of a check is the last one in the log's order")
+        var flight = SingleFlight()
+        precondition(flight.request() && !flight.request() && !flight.request() && flight.dirty,
+                     "A second and third request while one read runs do not start another")
+        precondition(flight.finish() && !flight.finish() && flight.request(),
+                     "The read runs once more for the requests made meanwhile, then the gate opens")
+        let verified = VerifyResult(ok: true, summary: "", eventCount: 50)
+        precondition(verified.isCurrent(seq: 50) && verified.status(seq: 50) == "verified"
+                     && !verified.isCurrent(seq: 57) && verified.status(seq: 57) == "verified at 50"
+                     && !VerifyResult(ok: false, summary: "", eventCount: 0).isCurrent(seq: 0),
+                     "Verified is shown only while it covers every event in the log")
+        // The sheet view at Studio's default size: 400 pt high, 54 pt inset. A cube's views are 340 by 340 in the render.
+        let cube = SheetLayout.rows(height: 400, topHeight: 340, frontHeight: 340, inset: 54)
+        precondition(cube.top == 200 && cube.front == 200, "A cube's top and front rows are the same height: \(cube)")
+        let cubeScale = min(
+            SheetLayout.fitScale(extentWidth: 340, extentHeight: 340, width: 400, height: cube.top, inset: 54),
+            SheetLayout.fitScale(extentWidth: 340, extentHeight: 340, width: 400, height: cube.front, inset: 54)
+        )
+        precondition(abs(cubeScale * 340 - 92) < 0.5, "A cube is drawn about 92 pt square, not 36: \(cubeScale * 340)")
+        let plate = SheetLayout.rows(height: 400, topHeight: 204, frontHeight: 34, inset: 54)
+        precondition(abs(plate.top + plate.front - 400) < 1e-9 && abs((plate.top - 108) / 204 - (plate.front - 108) / 34) < 1e-9,
+                     "The rows share the height so both views get one scale: \(plate)")
+    }
+
+    /// The machine and price book editors: an edit round trip changes nothing, and what the hub would refuse is refused here.
+    static func shopDraftRules() {
+        let machine = MachineProfile(name: "Haas VF-2", travel_mm: [1016, 508, 635], materials: ["6061-T6", "7075-T6"],
+                                     tools: [.init(diameter_mm: 1.5875, reach_mm: 12.7), .init(diameter_mm: 12, reach_mm: 36)])
+        let revised = ProfileDraft(profile: machine)
+        precondition(revised.x == "1016" && revised.tools.first?.diameter == "1.5875",
+                     "Editor fields are written in full, without grouping: \(revised.x) \(revised.tools.first?.diameter ?? "")")
+        precondition(revised.profile == machine, "Revising a machine without edits declares the same machine: \(String(describing: revised.profile))")
+        var halfTool = revised
+        halfTool.tools.append(.init(diameter: "6", reach: ""))
+        precondition(halfTool.profile == nil && halfTool.problems.contains { $0.contains("tool") },
+                     "A half-filled tool row is refused with a reason, not dropped: \(halfTool.problems)")
+        var fresh = ProfileDraft()
+        fresh.name = " Mill 2 "
+        fresh.x = "300"; fresh.y = "200"; fresh.z = "0"
+        fresh.materials = "6061-T6"
+        fresh.tools = [.init(diameter: "6", reach: "24")]
+        precondition(fresh.profile == nil && !fresh.problems.isEmpty, "A zero travel is refused as the hub would")
+        fresh.z = "150"
+        precondition(fresh.profile?.name == "Mill 2", "A new machine keeps its name as typed, trimmed")
+
+        let book = PriceBook(
+            materials: ["6061-T6": .init(density_kg_m3: 2700, price_per_kg_cents: 1250, removal_rate_mm3_min: 8000.5)],
+            machine_rate_cents_per_hour: ["Haas VF-2": 12_000], setup_cents: 125_050, per_hole_minutes: 0.25,
+            stock_allowance_mm_per_side: 1.5875, gst_basis_points: 1250, validity_days: 14
+        )
+        let draft = BookDraft(book: book, profiles: ["Haas VF-2"])
+        precondition(draft.setup == "1250.50" && draft.gstPercent == "12.5" && draft.allowance == "1.5875",
+                     "Money, GST and sizes are written the same in every locale: \(draft.setup) \(draft.gstPercent) \(draft.allowance)")
+        precondition(draft.book == book, "Revising a price book without edits declares the same book: \(String(describing: draft.book))")
+        precondition(Format.cents(fromMoneyText: "$1250.5") == 125_050 && Format.cents(fromMoneyText: "0") == 0
+                     && Format.cents(fromMoneyText: "12,50") == nil && Format.cents(fromMoneyText: "1,250.50") == nil
+                     && Format.cents(fromMoneyText: "1e3") == nil && Format.cents(fromMoneyText: "1.234") == nil,
+                     "Money is read as an exact decimal and a comma is refused, not dropped")
+        precondition(OfferDraft.minorUnits("0.40") == 40, "A price under a dollar is read as cents")
+
+        var firstSetup = BookDraft(book: nil, profiles: [])
+        firstSetup.materials = [.init(name: "6061-T6", density: "2700", pricePerKg: "12.00", removalRate: "8000")]
+        firstSetup.setup = "45.00"; firstSetup.perHole = "0.5"; firstSetup.allowance = "1.5"
+        precondition(firstSetup.book == nil && firstSetup.problems.contains { $0.contains("machine") },
+                     "With no machine to rate, the book is refused here, not after the sheet closes: \(firstSetup.problems)")
+        for (change, reason) in [
+            ({ (d: inout BookDraft) in d.gstPercent = "100.01" }, "GST above 100%"),
+            ({ (d: inout BookDraft) in d.validity = "0" }, "zero validity"),
+            ({ (d: inout BookDraft) in d.allowance = "-1" }, "negative allowance"),
+            ({ (d: inout BookDraft) in d.perHole = "-0.5" }, "negative time per hole"),
+            ({ (d: inout BookDraft) in d.materials[0].pricePerKg = "12,50" }, "a comma in a price"),
+            ({ (d: inout BookDraft) in d.materials[0].density = "0.0000001" }, "a density of zero at six decimals"),
+            ({ (d: inout BookDraft) in d.materials.append(.init(name: "", density: "2800")) }, "a material row with no name"),
+            ({ (d: inout BookDraft) in d.rates[0].hourly = "" }, "no hourly rate at all")
+        ] {
+            var edited = draft
+            change(&edited)
+            precondition(edited.book == nil && !edited.problems.isEmpty, "The editor refuses \(reason), as the hub would")
+        }
+    }
+
+    /// Every theme's text is readable on its grounds and its chart series can be told apart.
+    /// Minimums: text, secondary and tertiary text 4.5:1 on canvas, sidebar, card, raised and well
+    /// (WCAG AA for small text); text on accent, primary and inverse 4.5:1; status and accent colours,
+    /// used as marks and bold labels, 3:1; series colours 3:1 against the card and at least 20 apart (CIE76).
+    static func themeRules() {
+        precondition(abs(ColorMath.contrast(0x000000, 0xFFFFFF) - 21) < 1e-9 && abs(ColorMath.contrast(0x5B9BFF, 0xFFFFFF) - 2.77) < 0.01,
+                     "Contrast is the WCAG ratio")
+        for (name, ink) in ThemeInks.all {
+            let grounds = [ink.canvas, ink.sidebar, ink.shownCard, ink.raised, ink.well]
+            for (label, color, minimum) in [("text", ink.text, 4.5), ("secondary", ink.secondary, 4.5), ("tertiary", ink.tertiary, 4.5),
+                                            ("positive", ink.positive, 3.0), ("warning", ink.warning, 3.0),
+                                            ("critical", ink.critical, 3.0), ("accent", ink.accent, 3.0)] {
+                for ground in grounds {
+                    let ratio = ColorMath.contrast(color, ground)
+                    precondition(ratio >= minimum, "\(name): \(label) on \(String(ground, radix: 16)) is \(ratio), below \(minimum)")
+                }
+            }
+            for (label, fore, back) in [("on accent", ink.onAccent, ink.accent), ("on primary", ink.onPrimary, ink.primary),
+                                        ("on inverse", ink.onInverse, ink.inverse)] {
+                let ratio = ColorMath.contrast(fore, back)
+                precondition(ratio >= 4.5, "\(name): \(label) is \(ratio), below 4.5")
+            }
+            precondition(ink.series.count == LedgerEvent.Category.allCases.count, "\(name): one series colour per Activity category")
+            for (index, color) in ink.series.enumerated() {
+                precondition(ColorMath.contrast(color, ink.shownCard) >= 3, "\(name): series \(index) is too faint on the card")
+                for other in ink.series[(index + 1)...] {
+                    let difference = ColorMath.deltaE(color, other)
+                    precondition(difference >= 20, "\(name): series \(String(color, radix: 16)) and \(String(other, radix: 16)) differ by \(difference)")
+                }
+            }
+        }
+    }
+
+    /// What the hub's JSON text becomes: a true is a bool and a 1 stays a number, and so on.
+    static func jsonRules() throws {
+        let cases: [(String, JSON)] = [
+            ("true", .bool(true)), ("false", .bool(false)), ("1", .number(1)), ("0", .number(0)),
+            ("[true,1,false,0]", .array([.bool(true), .number(1), .bool(false), .number(0)])),
+            ("null", .null), ("42", .number(42)), ("-7", .number(-7)), ("0.5", .number(0.5)), ("2.25e2", .number(225)),
+            ("9007199254740993", .number(9_007_199_254_740_992)),
+            ("18446744073709551615", .number(1.8446744073709552e19)),
+            ("{}", .object([:])), ("[]", .array([])), ("\"\"", .string("")),
+            ("\"123\"", .string("123")), ("\"true\"", .string("true")), ("\"null\"", .string("null")),
+            ("\"a\\u00e9\\n\"", .string("a\u{e9}\n")),
+            (#"{"a":{"b":[1,{"c":null},"x",[]],"d":false},"e":1.5,"f":"2"}"#,
+             .object(["a": .object(["b": .array([.number(1), .object(["c": .null]), .string("x"), .array([])]),
+                                    "d": .bool(false)]),
+                      "e": .number(1.5), "f": .string("2")])),
+        ]
+        for (text, expected) in cases {
+            let read = try JSON.parse(Data(text.utf8))
+            precondition(read == expected, "JSON text \(text) must read as \(expected)")
+        }
+        for text in ["", "{", "[1,", "nope", "{\"a\":}", "1 2"] {
+            precondition((try? JSON.parse(Data(text.utf8))) == nil, "JSON text \"\(text)\" is not JSON and must be refused")
+        }
+    }
+
+    /// The Products screens' cache: answers expire, a failed run never replaces a
+    /// good answer, and an answer loaded across a log change is dropped.
+    static func hubCacheRules() throws {
+        let start = Date(timeIntervalSince1970: 1_000)
+        let good = JSON.object(["ok": .bool(true), "metadata": .object(["n": .number(1)])])
+        var cache = HubCache()
+        precondition(cache.needsLoad("k", now: start) && cache.shown("k") == nil, "Nothing is known before the first answer")
+        var ticket = cache.startLoad("k")
+        precondition(!cache.needsLoad("k", now: start), "A key that is loading is not asked again")
+        precondition(cache.finish("k", .answer(good), generation: ticket, now: start) && cache.shown("k") == good)
+        precondition(!cache.needsLoad("k", now: start.addingTimeInterval(119)) && cache.needsLoad("k", now: start.addingTimeInterval(121)),
+                     "A good answer is asked again after 120 seconds")
+
+        ticket = cache.startLoad("k")
+        cache.invalidate()
+        precondition(cache.shown("k") == good, "The last answer stays on screen while a fresh one loads")
+        precondition(!cache.finish("k", .answer(.object(["ok": .bool(true)])), generation: ticket, now: start),
+                     "An answer loaded across a log change is dropped")
+        precondition(cache.shown("k") == good && cache.needsLoad("k", now: start), "The dropped answer is asked again")
+
+        ticket = cache.startLoad("k")
+        precondition(cache.finish("k", .failure("lsh did not run"), generation: ticket, now: start))
+        precondition(cache.shown("k")?["metadata"] == good["metadata"] && cache.shown("k")?["refresh_error"]?.string == "lsh did not run",
+                     "A failed run keeps the good answer and says it could not refresh")
+        precondition(!cache.needsLoad("k", now: start.addingTimeInterval(4)) && cache.needsLoad("k", now: start.addingTimeInterval(6)),
+                     "A failed run is tried again after 5 seconds")
+        cache.invalidate()
+        precondition(cache.shown("k")?["metadata"] == good["metadata"], "A failure is never merged over the stale answer")
+
+        let first = cache.startLoad("other")
+        precondition(cache.finish("other", .failure("no report"), generation: first, now: start))
+        precondition(cache.shown("other")?["failed"]?.bool == true && cache.shown("other")?["ok"]?.bool == false,
+                     "A failure with nothing to keep is shown as a failure, not a refusal")
+        let refused = JSON.object(["ok": .bool(false), "summary": .string("Refused: no policy")])
+        let again = cache.startLoad("other")
+        precondition(cache.finish("other", .answer(refused), generation: again, now: start) && cache.shown("other") == refused)
+        precondition(cache.needsLoad("other", now: start.addingTimeInterval(6)), "A refusal is asked again after 5 seconds")
+
+        cache.reset()
+        precondition(cache.shown("k") == nil, "A workspace switch forgets every answer")
     }
 
     /// Drives the app's workspace path: shop declarations, a part, its checks and a quote.
@@ -118,8 +633,12 @@ struct HarnessSmokeTest {
         )
         let profileFile = root.appendingPathComponent("profile.json")
         let bookFile = root.appendingPathComponent("book.json")
-        try JSONEncoder().encode(profile).write(to: profileFile)
-        try JSONEncoder().encode(book).write(to: bookFile)
+        // What the editors produce from these, untouched, is what is declared.
+        guard let editedProfile = ProfileDraft(profile: profile).profile, let editedBook = BookDraft(book: book, profiles: []).book else {
+            preconditionFailure("The editors should accept a valid machine and price book as they are")
+        }
+        try JSONEncoder().encode(editedProfile).write(to: profileFile)
+        try JSONEncoder().encode(editedBook).write(to: bookFile)
         let declared = try shop.declareMachineProfile(profileFile)
         precondition(declared.ok, "The shop profile should be declared")
         let priced = try shop.declarePriceBook(bookFile)
@@ -137,24 +656,33 @@ struct HarnessSmokeTest {
         precondition(inspected.checkPassed, "The sample should inspect cleanly")
         let render = try workspace.render(revision)
         precondition(render.count == 64, "A render should be stored by digest")
+        // The app's parser puts each of render.rs's four quadrants in its own view.
+        let svg = try Data(contentsOf: HarnessClient.artifactURL(root: data, tenant: "workspace", digest: render))
+        let drawing = Drawing(svg: svg)
+        precondition(Drawing.View.allCases.allSatisfy { !drawing.lines($0).polylines.isEmpty }, "Every view of the plate has lines")
+        let top = drawing.lines(.top).bounds, front = drawing.lines(.front).bounds, side = drawing.lines(.right).bounds
+        precondition(abs(top.width / top.height - 100.0 / 60) < 0.02 && abs(front.width / front.height - 100.0 / 10) < 0.2
+                     && abs(side.width / side.height - 60.0 / 10) < 0.2,
+                     "Top, front and right are the 100 x 60 x 10 plate seen along Z, Y and X: \(top) \(front) \(side)")
 
         let unchecked = try workspace.checkRequirements(revision)
         precondition(!unchecked.checkPassed, "A part with no requirements cannot pass its check")
-        do {
-            _ = try workspace.requestQuote(revision, quantity: 4)
-            preconditionFailure("A quote needs passing requirement and DFM checks")
-        } catch let error as HarnessError {
-            precondition(!(error.errorDescription ?? "").isEmpty)
+        let quoteRefusal = try refusal("A quote needs passing requirement and DFM checks") {
+            try workspace.requestQuote(revision, quantity: 4)
         }
+        precondition(quoteRefusal.contains("requirements check"), "The quote refusal should say why: \(quoteRefusal)")
 
         var state = WorkspaceState(json: try workspace.state())
         guard let inspection = state.latestEvidence("geometry.inspect", for: revision),
               let hole = inspection.features.first else {
             preconditionFailure("The inspection should be recorded with its features")
         }
+        guard let typed = DimensionDraft(nominal: "20", upper: "0.05", lower: "0", unit: "mm").arguments else {
+            preconditionFailure("The form's draft should give the three lengths")
+        }
         let requirement = try workspace.addDimension(
-            part: "plate", nominal: "20 mm", upper: "0.05 mm", lower: "0 mm",
-            measure: "diameter", feature: hole, said: "Bore 20 mm"
+            part: "plate", nominal: typed.nominal, upper: typed.upper, lower: typed.lower,
+            measure: "diameter", feature: hole, said: "-Bore 20 mm"
         )
         state = WorkspaceState(json: try workspace.state())
         precondition(state.requirements(for: "plate").contains { $0.id == requirement && !$0.isConfirmed },
@@ -172,8 +700,14 @@ struct HarnessSmokeTest {
               let total = price.total else {
             preconditionFailure("A quote should carry its price breakdown")
         }
-        precondition(total.exGST + total.gst == total.inclGST && price.quantity == 4,
+        precondition(total.exGST + total.gst == total.inclGST && price.quantity == 4 && total.gst > 0,
                      "Totals show ex GST, GST and incl GST")
+        let cents = { (fields: [String: JSON]) in Amount(.object(fields)) }
+        precondition(cents(["ex_gst_cents": .number(1000), "gst_cents": .number(150), "incl_gst_cents": .number(1150)])?.gst == 150
+                     && cents(["ex_gst_cents": .number(1000), "incl_gst_cents": .number(1150)]) == nil
+                     && cents(["ex_gst_cents": .number(1000), "gst_cents": .number(150)]) == nil
+                     && cents(["ex_gst_cents": .number(1000), "gst_cents": .number(150), "incl_gst_cents": .string("x")]) == nil,
+                     "An amount missing a figure is not shown as one with GST of zero")
         let fetched = try workspace.getQuote(id)
         precondition(fetched.metadata["status"]?.string == "valid",
                      "A fresh quote should be valid")
@@ -183,7 +717,162 @@ struct HarnessSmokeTest {
         let events = LedgerEvent.read(from: data.appendingPathComponent("workspace/events.jsonl"))
         precondition(events.count == state.seq && events.last?.type == "quote_recorded",
                      "The event log should match the state")
+
+        // A real hub reply: the state dump reads as the same value after it is written out and read again.
+        let raw = try Lsh.run(app.appendingPathComponent("Contents/MacOS/lsh"),
+                              Lsh.arguments(identity: [.value("root", data.path), .value("tenant", "workspace"),
+                                                       .value("actor", "tester")], ["state"]), in: data)
+        let dump = try JSON.parse(raw.stdout)
+        precondition(dump["seq"]?.int == state.seq && dump.object?.isEmpty == false && dump["seq"]?.bool == nil,
+                     "A state dump keeps its sequence number as a number")
+        let again = try JSON.parse(Data(dump.prettyText.utf8))
+        precondition(again == dump, "A real hub reply reads the same after a round trip")
         let verified = try workspace.verify()
         precondition(verified.ok, "The workspace log and files should verify")
+
+        // Products: a parts list becomes a product, the hub costs it, and a unit is built.
+        let list = root.appendingPathComponent("parts.csv")
+        try Data("Name,Qty\nM5 screw,4\nZip ties,about 60\n".utf8).write(to: list)
+        // Text that starts with "-" is text, not an option.
+        let dashed = try workspace.createProduct("supply", name: "-48V supply")
+        precondition(dashed.ok, "A product name that starts with a dash should be recorded as typed")
+        let dashedState = WorkspaceState(json: try workspace.state())
+        precondition(dashedState.products.product("supply")?.name == "-48V supply",
+                     "The dashed name should be stored unchanged")
+        do {
+            _ = try workspace.command(["product", "create"], positionals: ["only-one"])
+            preconditionFailure("A command missing an argument should fail")
+        } catch HarnessError.message(let text) {
+            precondition(text.contains("required arguments"), "The harness's own message should be shown: \(text)")
+        }
+        precondition(Lsh.arguments(identity: [.value("actor", "-a")], ["offer", "reject"], options: [.value("reason", "- wrong pitch"), .flag("x")],
+                                   positionals: ["-o"])
+                     == ["--actor=-a", "offer", "reject", "--reason=- wrong pitch", "--x", "--", "-o"],
+                     "Option values go as --name=value and positionals after --")
+        _ = try workspace.createProduct("stand", name: "Stand")
+        let imported = try workspace.importPartsList(product: "stand", file: list)
+        guard let productRevision = imported.metadata["product_revision"]?.string else {
+            preconditionFailure("An import should record a product revision")
+        }
+        precondition(imported.metadata["refused"]?.array?.count == 1, "A quantity given as text is refused, not guessed")
+        state = WorkspaceState(json: try workspace.state())
+        precondition(state.products.product("stand")?.revisions == [productRevision]
+                     && state.products.catalogue["m5-screw"] != nil
+                     && state.products.revisions[productRevision]?.lines.first?.quantity == "4",
+                     "The product, its line and the catalogue item should be in the workspace state")
+        let bom = try workspace.productBOM(productRevision, flat: true)
+        precondition(bom.metadata["lines"]?.array?.count == 1 && bom.metadata["flat"]?.array?.count == 1,
+                     "The hub should return the bill of materials")
+        let costRefusal = try refusal("A cost needs a declared sourcing policy") {
+            try workspace.productCost(productRevision, quantity: 1)
+        }
+        precondition(costRefusal.contains("sourcing policy"), "The cost refusal should say why: \(costRefusal)")
+        let policyFile = root.appendingPathComponent("policy.json")
+        let policy = JSON.object([
+            "offer_validity_days": .number(30), "gst_basis_points": .number(1500),
+            "approvers": .array([.string(workspace.actor)])
+        ])
+        try JSONEncoder().encode(policy).write(to: policyFile)
+        _ = try workspace.declareSourcingPolicy(policyFile)
+        let cost = try workspace.productCost(productRevision, quantity: 10)
+        precondition(cost.metadata["complete"]?.bool == false
+                     && cost.metadata["builds"]?.array?.first?["unpriced_lines"]?.int == 1,
+                     "A line with no offer makes the cost incomplete")
+        let listed = try workspace.offers(for: ItemRef(kind: "catalogue", reference: "m5-screw"))
+        precondition(listed.metadata["offers"]?.array?.isEmpty == true, "No offer is recorded yet")
+
+        // The offer file the app writes is the one the hub records; a reason starting with "-" is kept.
+        let capture = root.appendingPathComponent("listing.html")
+        try Data("<html>M5 screw, pack of 50, $11.50</html>".utf8).write(to: capture)
+        func record(_ draft: OfferDraft, as client: HarnessClient) throws -> String {
+            precondition(draft.isReady, "The draft should be ready: \(draft.problems)")
+            guard let file = draft.capture, let type = draft.captureMediaType else {
+                preconditionFailure("The draft should name a capture of a known type")
+            }
+            let specFile = root.appendingPathComponent("offer-\(UUID().uuidString).json")
+            try JSONEncoder().encode(draft.spec).write(to: specFile)
+            guard let id = try client.recordOffer(spec: specFile, capture: file, mediaType: type).metadata["offer"]?.string else {
+                preconditionFailure("An offer should be recorded with its identifier")
+            }
+            return id
+        }
+        let screw = ItemRef(kind: "catalogue", reference: "m5-screw")
+        let first = try record(OfferDraft(item: screw, supplier: "fastener-co", url: "https://example.com/m5", price: "11.50",
+                                          gstIncluded: true, packSize: "50", leadDays: "3", capture: capture), as: workspace)
+        // A Safari page save is recorded under the system's type for it, which the CLI cannot tell from the name.
+        let archive = root.appendingPathComponent("listing.webarchive")
+        try Data("<html>M5 screw, pack of 50, $11.50</html>".utf8).write(to: archive)
+        _ = try record(OfferDraft(item: screw, supplier: "page-co", url: "https://example.com/p", price: "12.00", gstIncluded: true,
+                                  packSize: "50", capture: archive), as: workspace)
+        _ = try workspace.rejectOffer(first, reason: "- wrong pitch")
+        let agent = workspace.with(tenant: workspace.tenant, actor: "agent-1")
+        let second = try record(OfferDraft(item: screw, supplier: "bolt-co", url: "https://example.com/b", price: "0.40", gstIncluded: true,
+                                           packSize: "1", capture: capture), as: agent)
+        _ = try workspace.approveOffer(second)
+        let offers = try workspace.offers(for: screw).metadata["offers"]?.array ?? []
+        let rejected = offers.first { $0["offer"]?.string == first }
+        precondition(rejected?["rejected"]?["reason"]?.string == "- wrong pitch"
+                     && rejected?["content"]?["spec"]?["price"]?["minor_units"]?.int == 1150
+                     && rejected?["content"]?["spec"]?["lead_time_days"]?.int == 3,
+                     "The hub holds the offer as typed and the reason as written")
+        precondition(offers.first { $0["offer"]?.string == second }?["standing"]?.string == "approved_alternate",
+                     "An approver approves an offer another actor recorded")
+
+        // A policy change from the form keeps the declared exchange rates.
+        let withRates = SourcingPolicyForm.json(keeping: policy, validityDays: 30, gstBasisPoints: 1500, approvers: [workspace.actor])
+        var fields = withRates.object ?? [:]
+        fields["fx"] = .object(["USD": .object(["nzd_per_unit": .string("1.7"), "source": .string("bank"), "as_of": .string("2026-12-01")])])
+        try JSONEncoder().encode(JSON.object(fields)).write(to: policyFile)
+        _ = try workspace.declareSourcingPolicy(policyFile)
+        let declaredPolicy = WorkspaceState(json: try workspace.state()).products.policy
+        let changed = SourcingPolicyForm.json(keeping: declaredPolicy, validityDays: 14, gstBasisPoints: 1250, approvers: [workspace.actor])
+        try JSONEncoder().encode(changed).write(to: policyFile)
+        _ = try workspace.declareSourcingPolicy(policyFile)
+        let after = WorkspaceState(json: try workspace.state()).products.policy
+        precondition(after?["fx"]?["USD"] != nil && after?["gst_basis_points"]?.int == 1250,
+                     "The hub accepts the changed policy with its exchange rates kept")
+
+        _ = try workspace.startBuild("stand-b1", revision: productRevision, quantity: 2)
+        state = WorkspaceState(json: try workspace.state())
+        guard let build = state.products.builds.first, let buildLine = build.lines.first else {
+            preconditionFailure("The build and its frozen lines should be in the workspace state")
+        }
+        precondition(buildLine.need == "8" && buildLine.status == "to_get", "Two units need eight screws")
+        let receiptRefusal = try refusal("A line is in hand only with a source") {
+            try workspace.setBuildStatus("stand-b1", item: buildLine.item, unit: buildLine.unit, route: buildLine.route,
+                                         status: "received", source: nil)
+        }
+        precondition(receiptRefusal.contains("where its items came from"), "The receipt refusal should say why: \(receiptRefusal)")
+        _ = try workspace.setBuildStatus("stand-b1", item: buildLine.item, unit: buildLine.unit, route: buildLine.route,
+                                         status: "received", source: .offer(second, orderReference: "-PO 7"))
+        let sourced = WorkspaceState(json: try workspace.state()).products.builds.first?.lines.first
+        precondition(sourced?.inHand == true, "A line received from an approved offer is in hand")
+        // The other two sources are run too: stock with a note that starts with "-", and a run the hub does not know.
+        _ = try workspace.startBuild("stand-b2", revision: productRevision, quantity: 1)
+        guard let other = WorkspaceState(json: try workspace.state()).products.builds.first(where: { $0.id == "stand-b2" })?.lines.first else {
+            preconditionFailure("The second build should hold its frozen lines")
+        }
+        // The hub read --run= and refused the run, rather than the call being malformed.
+        let runRefusal = try refusal("A run the hub does not hold is not a source") {
+            try workspace.setBuildStatus("stand-b2", item: other.item, unit: other.unit, route: other.route,
+                                         status: "received", source: .run("no-such-run"))
+        }
+        precondition(runRefusal.contains("no-such-run"), "The refusal names the run it could not find: \(runRefusal)")
+        _ = try workspace.setBuildStatus("stand-b2", item: other.item, unit: other.unit, route: other.route,
+                                         status: "received", source: .stock("-from the shelf"))
+        let fromStock = WorkspaceState(json: try workspace.state()).products.builds.first(where: { $0.id == "stand-b2" })?.lines.first
+        precondition(fromStock?.inHand == true,
+                     "A line received from stock is in hand, with its note as written")
+        _ = try workspace.finishBuild("stand-b1")
+        let built = try workspace.asBuilt("stand-b1")
+        precondition(built.metadata["all_lines_in_hand"]?.bool == true && built.metadata["differences"]?.array?.isEmpty == true,
+                     "The as-built view should show every line in hand")
+        let matrix = try workspace.requirementMatrix(productRevision)
+        precondition(matrix.metadata["all_verified"]?.bool == false, "A product with no requirement is not verified")
+        state = WorkspaceState(json: try workspace.state())
+        precondition(state.products.builds.first(where: { $0.id == "stand-b1" })?.finished == true, "The finished build should be in the workspace state")
+        let productEvents = LedgerEvent.read(from: data.appendingPathComponent("workspace/events.jsonl"))
+        precondition(productEvents.count == state.seq && productEvents.contains { $0.title == "Created product Stand" },
+                     "Product events should read as sentences in the log")
     }
 }

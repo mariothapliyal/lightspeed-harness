@@ -13,14 +13,13 @@ use harness_core::product::ProductCommand;
 use harness_core::research::{
     ExperimentSpec, Number, Outcome, ResearchCommand, Subject, TruthKind, Verdict,
 };
-use harness_core::sourcing::SourcingCommand;
-use harness_core::study::{Spend, StudyCommand};
+use harness_core::study::{Reported, StudyCommand};
 use harness_core::verification::{Truth, VerificationCommand};
-use harness_core::{
-    ActorId, Command, Context, Digest, ExperimentId, Hub, PartId, PracticeId, ProductId, Role,
-    StudyId, TenantId, ToolResult,
-};
+use harness_core::{Command, Digest, ExperimentId, Hub, PartId, PracticeId, StudyId, ToolResult};
 use serde_json::{json, Value};
+
+mod common;
+use common::*;
 
 struct FixedClock;
 
@@ -32,46 +31,6 @@ impl Clock for FixedClock {
 
 fn open(root: &Path) -> Hub {
     Hub::with_clock(root, Box::new(FixedClock))
-}
-
-fn actor(name: &str) -> Context {
-    Context {
-        tenant: TenantId::parse("lightspeed").unwrap(),
-        actor: ActorId::parse(name).unwrap(),
-        role: Role::Staff,
-        run: None,
-    }
-}
-
-fn ok(result: ToolResult) -> ToolResult {
-    assert!(result.ok, "{result:#?}");
-    result
-}
-
-fn refused(result: &ToolResult, needle: &str) {
-    assert!(!result.ok, "accepted: {result:#?}");
-    assert!(
-        result.summary.contains(needle),
-        "{:?} does not mention {needle:?}",
-        result.summary
-    );
-    assert!(result.recovery_hint.is_some());
-}
-
-fn seq(hub: &Hub) -> u64 {
-    hub.state(&actor("mario").tenant).unwrap().seq
-}
-
-fn product(hub: &Hub, who: &str, command: ProductCommand) -> ToolResult {
-    hub.execute(&actor(who), Command::Product(command))
-}
-
-fn verify(hub: &Hub, who: &str, command: VerificationCommand) -> ToolResult {
-    product(hub, who, ProductCommand::Verify(command))
-}
-
-fn digest(result: &ToolResult, key: &str) -> Digest {
-    Digest::parse(result.metadata[key].as_str().unwrap()).unwrap()
 }
 
 fn store(hub: &Hub, bytes: Vec<u8>, media_type: &str) -> Digest {
@@ -113,28 +72,8 @@ fn part_revision(hub: &Hub, part: &str, model: &str) -> Digest {
     )
 }
 
-fn stand() -> ProductId {
-    ProductId::parse("stand").unwrap()
-}
-
 fn line(part: &Digest, count: u32) -> Value {
     json!({ "designator": "A1", "item": { "part_revision": part }, "quantity": { "value": count, "unit": "each" }, "route": "make" })
-}
-
-fn revise(hub: &Hub, parent: Option<Digest>, lines: Value) -> Digest {
-    digest(
-        &ok(product(
-            hub,
-            "mario",
-            ProductCommand::Revise {
-                change: None,
-                product: stand(),
-                parent,
-                lines: serde_json::from_value(lines).unwrap(),
-            },
-        )),
-        "product_revision",
-    )
 }
 
 struct Fixture {
@@ -146,13 +85,7 @@ struct Fixture {
 
 /// A stand of one bracket in two revisions, and a part that is on neither.
 fn fixture(hub: &Hub) -> Fixture {
-    ok(product(
-        hub,
-        "mario",
-        ProductCommand::Sourcing(SourcingCommand::DeclarePolicy {
-            content: serde_json::from_value(json!({ "offer_validity_days": 30, "gst_basis_points": 1500, "approvers": ["mario"] })).unwrap(),
-        }),
-    ));
+    ok(declare_policy(hub, "mario", &["mario"]));
     let bracket = part_revision(hub, "bracket", "bracket model");
     let other = part_revision(hub, "cover", "cover model");
     ok(product(
@@ -187,7 +120,7 @@ fn report(part: &Digest, deflection: f64, failed: Option<&str>) -> Value {
             "peak_von_mises_mpa": 41.5, "mesh_change_percent": 0.4, "first_frequency_hz": 204.156
         },
         "failed": failed,
-        "known_answers": { "passed": true, "cases": [] }
+        "known_answers": { "passed": true, "cases": [{ "case": "wall_top_deflection_tet10", "passed": true }] }
     })
 }
 
@@ -204,26 +137,13 @@ fn record(hub: &Hub, revision: &Digest, report: &Value) -> ToolResult {
 }
 
 fn require(hub: &Hub, check: Value) -> Digest {
-    let added = ok(verify(
+    common::require(
         hub,
-        "agent-1",
-        VerificationCommand::AddRequirement {
-            content: serde_json::from_value(json!({
-                "product": "stand", "statement": format!("The side wall meets {check}."),
-                "source": "Brief, section 4", "method": "analysis", "check": check
-            }))
-            .unwrap(),
-        },
-    ));
-    let requirement = digest(&added, "requirement");
-    ok(verify(
-        hub,
-        "mario",
-        VerificationCommand::ConfirmRequirement {
-            requirement: requirement.clone(),
-        },
-    ));
-    requirement
+        json!({
+            "product": "stand", "statement": format!("The side wall meets {check}."),
+            "source": "Brief, section 4", "method": "analysis", "check": check
+        }),
+    )
 }
 
 /// Runs the hub checks, then returns the requirement's matrix row.
@@ -331,6 +251,214 @@ fn a_stored_fieldcraft_report_decides_structural_requirements_as_simulated() {
 }
 
 #[test]
+fn a_newer_structural_record_makes_an_earlier_check_stale() {
+    let root = tempfile::tempdir().unwrap();
+    let hub = open(root.path());
+    let fix = fixture(&hub);
+    let stiff = require(
+        &hub,
+        json!({ "check": "deflection_at_most", "feature": "side wall", "mm": "0.5" }),
+    );
+    let row_of = |hub: &Hub| {
+        ok(verify(
+            hub,
+            "agent-1",
+            VerificationCommand::Matrix {
+                revision: fix.first.clone(),
+            },
+        ))
+        .metadata["requirements"][0]
+            .clone()
+    };
+    // Checked with no record, then a record arrives: the uncertain result is stale.
+    assert_eq!(checked(&hub, &fix.first, &stiff)["state"], "uncertain");
+    ok(record(&hub, &fix.first, &report(&fix.bracket, -0.41, None)));
+    assert_eq!(row_of(&hub)["state"], "stale");
+    assert_eq!(
+        checked(&hub, &fix.first, &stiff)["state"],
+        "verified_by_analysis"
+    );
+    // A newer report over the limit: the pass no longer stands until checked again.
+    ok(record(&hub, &fix.first, &report(&fix.bracket, -0.7, None)));
+    let row = row_of(&hub);
+    assert_eq!(row["state"], "stale", "{row:#}");
+    assert!(row["reason"]
+        .as_str()
+        .unwrap()
+        .contains("run verification.check again"));
+    assert_eq!(checked(&hub, &fix.first, &stiff)["state"], "failed");
+}
+
+#[test]
+fn a_feature_name_on_two_parts_of_a_revision_cannot_decide() {
+    let root = tempfile::tempdir().unwrap();
+    let hub = open(root.path());
+    let fix = fixture(&hub);
+    let stiff = require(
+        &hub,
+        json!({ "check": "deflection_at_most", "feature": "side wall", "mm": "0.5" }),
+    );
+    let both = revise(
+        &hub,
+        Some(fix.second.clone()),
+        json!([line(&fix.bracket, 1), { "designator": "A2", "item": { "part_revision": fix.other }, "quantity": { "value": 1, "unit": "each" }, "route": "make" }]),
+    );
+    // The bracket's side wall fails; then a report on the cover's side wall passes.
+    ok(record(&hub, &both, &report(&fix.bracket, -0.9, None)));
+    assert_eq!(checked(&hub, &both, &stiff)["state"], "failed");
+    ok(record(&hub, &both, &report(&fix.other, -0.1, None)));
+    let row = checked(&hub, &both, &stiff);
+    assert_eq!(row["state"], "uncertain", "{row:#}");
+    assert!(row["reason"]
+        .as_str()
+        .unwrap()
+        .contains("more than one part"));
+}
+
+#[test]
+fn a_structural_report_is_recorded_once_per_product_revision() {
+    let root = tempfile::tempdir().unwrap();
+    let hub = open(root.path());
+    let fix = fixture(&hub);
+    let stiff = require(
+        &hub,
+        json!({ "check": "deflection_at_most", "feature": "side wall", "mm": "0.5" }),
+    );
+    let both = revise(
+        &hub,
+        Some(fix.second.clone()),
+        json!([line(&fix.bracket, 1), { "designator": "A2", "item": { "part_revision": fix.other }, "quantity": { "value": 1, "unit": "each" }, "route": "make" }]),
+    );
+    let bracket = report(&fix.bracket, -0.4, None);
+    ok(record(&hub, &both, &bracket));
+    assert_eq!(
+        checked(&hub, &both, &stiff)["state"],
+        "verified_by_analysis"
+    );
+    ok(record(&hub, &both, &report(&fix.other, -0.1, None)));
+    // The bracket's report again would make it the latest again, and the
+    // pass would read current although two parts now carry the feature
+    // name. It is refused, and the pass stays stale.
+    refused(&record(&hub, &both, &bracket), "already recorded");
+    let row = ok(verify(
+        &hub,
+        "agent-1",
+        VerificationCommand::Matrix {
+            revision: both.clone(),
+        },
+    ))
+    .metadata["requirements"][0]
+        .clone();
+    assert_eq!(row["state"], "stale", "{row:#}");
+}
+
+#[test]
+fn impact_says_when_a_feature_name_on_two_parts_hides_which_part_a_result_rests_on() {
+    let root = tempfile::tempdir().unwrap();
+    let hub = open(root.path());
+    let fix = fixture(&hub);
+    let stiff = require(
+        &hub,
+        json!({ "check": "deflection_at_most", "feature": "side wall", "mm": "0.5" }),
+    );
+    let cover = json!({ "designator": "A2", "item": { "part_revision": fix.other }, "quantity": { "value": 1, "unit": "each" }, "route": "make" });
+    let both = revise(
+        &hub,
+        Some(fix.second.clone()),
+        json!([line(&fix.bracket, 1), cover.clone()]),
+    );
+    ok(record(&hub, &both, &report(&fix.bracket, -0.4, None)));
+    ok(record(&hub, &both, &report(&fix.other, -0.1, None)));
+    checked(&hub, &both, &stiff);
+    // The latest record names the cover, which stays; the bracket goes.
+    let cover_only = revise(&hub, Some(both.clone()), json!([cover]));
+    let impact = ok(product(
+        &hub,
+        "agent-1",
+        ProductCommand::Impact {
+            from: both,
+            to: cover_only,
+        },
+    ));
+    let row = impact.metadata["requirements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["requirement"] == stiff.as_str())
+        .unwrap()
+        .clone();
+    assert_eq!(row["class"], "basis_changed", "{row:#}");
+    assert!(row["causes"][0]
+        .as_str()
+        .unwrap()
+        .contains("more than one part"));
+}
+
+#[test]
+fn a_long_hub_finding_is_cut_and_the_check_is_still_recorded() {
+    let root = tempfile::tempdir().unwrap();
+    let hub = open(root.path());
+    let fix = fixture(&hub);
+    // A feature name near the field limit makes the finding longer than a finding may be.
+    let feature = "é".repeat(450);
+    let stiff = require(
+        &hub,
+        json!({ "check": "deflection_at_most", "feature": feature, "mm": "0.5" }),
+    );
+    let mut long = report(&fix.bracket, -0.41, None);
+    long["spec"]["feature"] = json!(feature);
+    ok(record(&hub, &fix.first, &long));
+    let row = checked(&hub, &fix.first, &stiff);
+    assert_eq!(row["state"], "verified_by_analysis", "{row:#}");
+    let finding = row["result"]["content"]["finding"].as_str().unwrap();
+    assert!(finding.len() <= 1024, "{}", finding.len());
+    assert!(finding.contains("more bytes"), "{finding}");
+}
+
+#[test]
+fn a_structural_limit_is_met_at_equality_and_a_missing_frequency_cannot_decide() {
+    let root = tempfile::tempdir().unwrap();
+    let hub = open(root.path());
+    let fix = fixture(&hub);
+    let stiff = require(
+        &hub,
+        json!({ "check": "deflection_at_most", "feature": "side wall", "mm": "0.41" }),
+    );
+    let lively = require(
+        &hub,
+        json!({ "check": "first_frequency_at_least", "feature": "side wall", "hz": "204.156" }),
+    );
+    let livelier = require(
+        &hub,
+        json!({ "check": "first_frequency_at_least", "feature": "side wall", "hz": "300" }),
+    );
+    // Exactly at each limit passes; below the least frequency fails.
+    ok(record(&hub, &fix.first, &report(&fix.bracket, -0.41, None)));
+    assert_eq!(
+        checked(&hub, &fix.first, &stiff)["state"],
+        "verified_by_analysis"
+    );
+    assert_eq!(
+        checked(&hub, &fix.first, &lively)["state"],
+        "verified_by_analysis"
+    );
+    assert_eq!(checked(&hub, &fix.first, &livelier)["state"], "failed");
+    // A report without a natural frequency cannot decide a frequency limit.
+    let mut no_modes = report(&fix.bracket, -0.41, None);
+    no_modes["measurements"]
+        .as_object_mut()
+        .unwrap()
+        .remove("first_frequency_hz");
+    ok(record(&hub, &fix.first, &no_modes));
+    let row = checked(&hub, &fix.first, &lively);
+    assert_eq!(row["state"], "uncertain", "{row:#}");
+    assert!(row["reason"]
+        .as_str()
+        .unwrap()
+        .contains("no natural frequency"));
+}
+
+#[test]
 fn a_report_the_hub_cannot_trust_is_refused_and_writes_nothing() {
     let root = tempfile::tempdir().unwrap();
     let hub = open(root.path());
@@ -348,7 +476,10 @@ fn a_report_the_hub_cannot_trust_is_refused_and_writes_nothing() {
     no_known.as_object_mut().unwrap().remove("known_answers");
     let mut negative = report(&fix.bracket, -0.41, None);
     negative["measurements"]["max_displacement_mm"] = json!(-1.0);
+    let mut no_cases = report(&fix.bracket, -0.41, None);
+    no_cases["known_answers"]["cases"] = json!([]);
     let cases = [
+        (no_cases, "names no known-answer case"),
         (
             failed,
             "known-answer checks did not pass; nothing is recorded",
@@ -438,7 +569,10 @@ fn a_study_gate_on_a_structural_check_records_a_simulated_result() {
         ProductCommand::Study(StudyCommand::AddCandidate {
             study,
             revision: fix.first.clone(),
-            spend: Spend::default(),
+            spend: Reported {
+                worker_seconds: Some(0),
+                model_cents: Some(0),
+            },
             note: None,
         }),
     ));
@@ -600,4 +734,106 @@ fn a_simulated_design_experiment_promotes_a_simulated_practice_found_by_lookup()
         0
     );
     assert_eq!(hub.verify(&tenant).unwrap(), state);
+}
+
+#[test]
+fn pilot_reports_a_result_stale_after_a_newer_structural_record() {
+    use harness_core::gate::{GateCommand, Level};
+    let root = tempfile::tempdir().unwrap();
+    let hub = open(root.path());
+    let fix = fixture(&hub);
+    let stiff = require(
+        &hub,
+        json!({ "check": "deflection_at_most", "feature": "side wall", "mm": "0.5" }),
+    );
+    ok(record(&hub, &fix.first, &report(&fix.bracket, -0.41, None)));
+    assert_eq!(
+        checked(&hub, &fix.first, &stiff)["state"],
+        "verified_by_analysis"
+    );
+    let pilot = |hub: &Hub| {
+        ok(product(
+            hub,
+            "agent-1",
+            ProductCommand::Gate(GateCommand::Check {
+                revision: fix.first.clone(),
+                level: Level::Pilot,
+            }),
+        ))
+    };
+    let stale = format!("requirement:{stiff}:stale");
+    let missing = |result: &ToolResult| -> Vec<Value> {
+        result.metadata["missing"].as_array().unwrap().clone()
+    };
+    assert!(!missing(&pilot(&hub))
+        .iter()
+        .any(|condition| condition["key"] == json!(stale)));
+    // A newer report on the same revision: pilot no longer counts the result.
+    ok(record(&hub, &fix.first, &report(&fix.bracket, -0.7, None)));
+    let found = missing(&pilot(&hub))
+        .into_iter()
+        .find(|condition| condition["key"] == json!(stale))
+        .unwrap();
+    assert_eq!(found["acceptable"], false);
+}
+
+#[test]
+fn impact_names_a_newer_structural_record_as_a_cause() {
+    let root = tempfile::tempdir().unwrap();
+    let hub = open(root.path());
+    let fix = fixture(&hub);
+    let stiff = require(
+        &hub,
+        json!({ "check": "deflection_at_most", "feature": "side wall", "mm": "0.5" }),
+    );
+    ok(record(&hub, &fix.first, &report(&fix.bracket, -0.41, None)));
+    assert_eq!(
+        checked(&hub, &fix.first, &stiff)["state"],
+        "verified_by_analysis"
+    );
+    // A newer report over the limit on the old revision, not checked again.
+    ok(record(&hub, &fix.first, &report(&fix.bracket, -0.7, None)));
+    let impact = ok(product(
+        &hub,
+        "agent-1",
+        ProductCommand::Impact {
+            from: fix.first.clone(),
+            to: fix.second.clone(),
+        },
+    ));
+    let row = impact.metadata["requirements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["requirement"] == stiff.as_str())
+        .unwrap()
+        .clone();
+    assert_eq!(row["class"], "basis_changed", "{row:#}");
+    assert!(
+        row["causes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|cause| cause.as_str().unwrap().contains("newer structural record")),
+        "{row:#}"
+    );
+}
+
+#[test]
+fn a_structural_report_is_not_held_to_the_suite_report_size_limit() {
+    let root = tempfile::tempdir().unwrap();
+    let hub = open(root.path());
+    let fix = fixture(&hub);
+    // Over 1 MiB, as a report with many mesh steps can be.
+    let mut bytes = serde_json::to_vec(&report(&fix.bracket, -0.41, None)).unwrap();
+    bytes.extend(std::iter::repeat_n(b' ', 1_100_000));
+    let stored = store(&hub, bytes, "application/json");
+    ok(verify(
+        &hub,
+        "agent-1",
+        VerificationCommand::RecordStructural {
+            product_revision: fix.first.clone(),
+            report: stored,
+        },
+    ));
 }

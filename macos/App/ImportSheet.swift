@@ -12,11 +12,17 @@ struct ImportSheet: View {
     @State private var name = ""
     @State private var partID = ""
     @State private var idEdited = false
+    /// Fields the person has typed in. The others follow the file and the chosen part.
+    @State private var nameEdited = false
+    @State private var materialEdited = false
+    @State private var quantityEdited = false
     @State private var target: String = ImportSheet.newPart
     @State private var material = ""
     @State private var quantity = ""
     @State private var stlUnit: STLUnit?
     @State private var dropHover = false
+    /// Set when a dropped file was not STEP or STL, so the drop is not silently ignored.
+    @State private var dropNotice: String?
 
     private static let newPart = "__new__"
 
@@ -29,6 +35,7 @@ struct ImportSheet: View {
         if existing == nil {
             if name.trimmingCharacters(in: .whitespaces).isEmpty { return "Give the part a name." }
             if partID.isEmpty { return "Give the part an identifier." }
+            if !Format.isIdentifier(partID) { return "The identifier must be 1 to 64 characters from a to z, 0 to 9, - and _." }
             if idTaken { return "A part called \(partID) already exists. Add a revision to it instead." }
         }
         if isSTL && stlUnit == nil { return "Choose the unit the STL was exported in." }
@@ -133,12 +140,12 @@ struct ImportSheet: View {
     private var identity: some View {
         HStack(alignment: .top, spacing: 12) {
             LabeledField(label: "Part name") {
-                TextField("Pump bracket", text: $name)
+                TextField("Pump bracket", text: Binding(get: { name }, set: { name = $0; nameEdited = true }))
                     .fieldStyle()
                     .onChange(of: name) { value in if !idEdited { partID = Format.slug(value) } }
             }
             LabeledField(label: "Identifier") {
-                TextField("pump-bracket", text: Binding(get: { partID }, set: { partID = Format.slug($0); idEdited = true }))
+                TextField("pump-bracket", text: Binding(get: { partID }, set: { partID = $0; idEdited = true }))
                     .fieldStyle()
                     .font(Typeface.mono(12))
             }
@@ -150,10 +157,12 @@ struct ImportSheet: View {
         HStack(alignment: .top, spacing: 12) {
             LabeledField(label: "Material (optional)") {
                 HStack(spacing: 6) {
-                    TextField("6061-T6", text: $material).fieldStyle()
+                    TextField("6061-T6", text: Binding(get: { material }, set: { material = $0; materialEdited = true })).fieldStyle()
                     if !knownMaterials.isEmpty {
                         Menu {
-                            ForEach(knownMaterials, id: \.self) { value in Button(value) { material = value } }
+                            ForEach(knownMaterials, id: \.self) { value in
+                                Button(value) { material = value; materialEdited = true }
+                            }
                         } label: {
                             Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold))
                         }
@@ -164,7 +173,8 @@ struct ImportSheet: View {
                 }
             }
             LabeledField(label: "Quantity (optional)") {
-                TextField("10", text: $quantity).fieldStyle().font(Typeface.mono(12))
+                TextField("10", text: Binding(get: { quantity }, set: { quantity = $0; quantityEdited = true }))
+                    .fieldStyle().font(Typeface.mono(12))
             }
             .frame(width: 130)
         }
@@ -177,10 +187,7 @@ struct ImportSheet: View {
     private var unitPicker: some View {
         LabeledField(label: "STL export unit · required") {
             VStack(alignment: .leading, spacing: 8) {
-                Segmented(
-                    options: [(STLUnit?.none, "—")] + STLUnit.allCases.map { (Optional($0), $0.label.uppercased()) },
-                    selection: $stlUnit
-                )
+                STLUnitPicker(selection: $stlUnit)
                 Text("STL files carry no unit. Pick the one used when the file was exported; the harness never guesses it.")
                     .font(Typeface.caption).foregroundStyle(Palette.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -189,23 +196,21 @@ struct ImportSheet: View {
     }
 
     private var footer: some View {
-        HStack(spacing: 10) {
-            if let problem {
-                Image(systemName: "info.circle").font(.system(size: 11)).foregroundStyle(Palette.tertiary)
-                Text(problem).font(Typeface.caption).foregroundStyle(Palette.secondary).lineLimit(2)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                if let dropNotice {
+                    Image(systemName: "exclamationmark.triangle").font(.system(size: 11)).foregroundStyle(Palette.warning)
+                    Text(dropNotice).font(Typeface.caption).foregroundStyle(Palette.warning).lineLimit(2)
+                } else if let problem {
+                    Image(systemName: "info.circle").font(.system(size: 11)).foregroundStyle(Palette.tertiary)
+                    Text(problem).font(Typeface.caption).foregroundStyle(Palette.secondary).lineLimit(2)
+                }
+                Spacer(minLength: 0)
             }
-            Spacer()
-            Button("Cancel") { dismiss() }
-                .buttonStyle(GhostButtonStyle())
-                .keyboardShortcut(.cancelAction)
-            Button {
-                submit()
-            } label: {
-                Label(existing == nil ? "Import and inspect" : "Add revision and inspect", systemImage: "arrow.right")
+            SheetActions(title: existing == nil ? "Import and inspect" : "Add revision and inspect", systemImage: "arrow.right",
+                         enabled: problem == nil && !store.isBusy("import")) {
+                await submit()
             }
-            .buttonStyle(AccentButtonStyle())
-            .keyboardShortcut(.defaultAction)
-            .disabled(problem != nil || store.isBusy("import"))
         }
         .padding(.horizontal, 22)
         .padding(.vertical, 14)
@@ -219,20 +224,28 @@ struct ImportSheet: View {
         prefillFromTarget()
     }
 
+    /// Material and quantity follow the chosen part's latest revision until the person types
+    /// their own, and clear again for a new part.
     private func prefillFromTarget() {
-        guard let existing, let latest = store.state.latestRevision(of: existing) else { return }
-        if material.isEmpty { material = latest.material ?? "" }
-        if quantity.isEmpty { quantity = latest.quantity.map(String.init) ?? "" }
+        let latest = existing.flatMap { store.state.latestRevision(of: $0) }
+        if !materialEdited { material = latest?.material ?? "" }
+        if !quantityEdited { quantity = latest?.quantity.map(String.init) ?? "" }
+        nameFromFile()
     }
 
     private func select(_ url: URL) {
+        dropNotice = nil
         file = url
         stlUnit = nil
-        if existing == nil && name.isEmpty {
-            let base = url.deletingPathExtension().lastPathComponent
-                .replacingOccurrences(of: "_", with: " ").replacingOccurrences(of: "-", with: " ")
-            name = base.prefix(1).uppercased() + base.dropFirst()
-        }
+        nameFromFile()
+    }
+
+    /// A new part is named after its file until the person types a name.
+    private func nameFromFile() {
+        guard existing == nil, !nameEdited, let file else { return }
+        let base = file.deletingPathExtension().lastPathComponent
+            .replacingOccurrences(of: "_", with: " ").replacingOccurrences(of: "-", with: " ")
+        name = base.prefix(1).uppercased() + base.dropFirst()
     }
 
     private func choose() {
@@ -247,14 +260,20 @@ struct ImportSheet: View {
     private func handleDrop(_ providers: [NSItemProvider]) -> Bool {
         guard let provider = providers.first else { return false }
         _ = provider.loadObject(ofClass: URL.self) { url, _ in
-            guard let url, ["step", "stp", "stl"].contains(url.pathExtension.lowercased()) else { return }
-            Task { @MainActor in select(url) }
+            Task { @MainActor in
+                guard let url, ["step", "stp", "stl"].contains(url.pathExtension.lowercased()) else {
+                    dropNotice = "\(url?.lastPathComponent ?? "That file") is not a STEP or STL file, so it was not taken."
+                    return
+                }
+                dropNotice = nil
+                select(url)
+            }
         }
         return true
     }
 
-    private func submit() {
-        guard let file, problem == nil else { return }
+    private func submit() async -> Bool {
+        guard let file, problem == nil else { return false }
         let draft = ImportDraft(
             file: file,
             name: existing?.name ?? name.trimmingCharacters(in: .whitespaces),
@@ -264,7 +283,16 @@ struct ImportSheet: View {
             stlUnit: isSTL ? stlUnit : nil,
             existingPart: existing?.id
         )
-        dismiss()
-        Task { await store.importPart(draft) }
+        return await store.importPart(draft)
+    }
+}
+
+/// The unit an STL was exported in. It starts unset: the harness never guesses it.
+struct STLUnitPicker: View {
+    @Binding var selection: STLUnit?
+
+    var body: some View {
+        Segmented(options: [(STLUnit?.none, "—")] + STLUnit.allCases.map { (Optional($0), $0.label.uppercased()) },
+                  selection: $selection)
     }
 }

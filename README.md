@@ -4,7 +4,7 @@ The engineering-agent harness for Lightspeed OS, by Lightspeed Metal Limited (Au
 
 The harness lets agents submit, inspect, check and quote parts, with results tied to evidence. The roadmap adds design edits, machining plans and release, including a planned machining engine for 3-axis, 4-axis, 3+2 and simultaneous 5-axis work. The same contracts serve Lightspeed's own component R&D and customers' agents.
 
-**Status: phases 0–2 of the [roadmap](docs/13-roadmap.md) and steps 1–3 of the [multi-axis engine](docs/15-multi-axis-engine.md) are built and tested.** Phase 2 adds design-for-manufacture (DFM) checks against declared shop capabilities, options with estimated cost effects, and revision-bound quotes over customer MCP and HTTP. No real machine, controller or live model was used in the phase 2 proof. The multi-axis verifier uses declared profiles and geometry; it has not been checked against a real machine, external simulator or controller.
+**Status: phases 0–2 of the [roadmap](docs/13-roadmap.md) and steps 1–3 of the [multi-axis engine](docs/15-multi-axis-engine.md) are built and tested.** Phase 2 adds design-for-manufacture (DFM) checks against declared shop capabilities, options with estimated cost effects, and revision-bound quotes over customer MCP and HTTP. No real machine, controller or live model was used in the phase 2 proof. Product development, steps 1 to 10, 3b and 11, is also built; steps 12 and 13 are not started ([docs/19](docs/19-product-development.md)). The multi-axis verifier uses declared profiles and geometry; it has not been checked against a real machine, external simulator or controller.
 
 ## How it fits together
 
@@ -59,6 +59,7 @@ To run it on your laptop, start with [Getting started](docs/getting-started.md).
 | R&D harness | [docs/16-rnd-harness.md](docs/16-rnd-harness.md) |
 | Run ledger | [docs/17-run-ledger.md](docs/17-run-ledger.md) |
 | FieldCraft analysis | [docs/18-fieldcraft.md](docs/18-fieldcraft.md) |
+| Product development | [docs/19-product-development.md](docs/19-product-development.md) |
 
 ## Research
 
@@ -106,6 +107,8 @@ The design rests on a review of 18 public code bases read at pinned commits, the
 | Shop declarations and advice | Staff declare versioned machine profiles and a price book; customers can discover machine limits, run DFM and ask for estimated effects of changes |
 | Quotes | Price the latest checked revision from declared rates, store the quote against evidence and shop declarations, and report its status or compare it with another quote |
 | Customer gateway | One tool list over MCP stdio and bearer-authenticated HTTP: customer tools for everyone, plus product development tools for a staff credential |
+| Product development | Products and product revisions, a bill of materials with sourcing, offers and cost roll-up, builds and lots, product requirements and a verification matrix, design submissions rebuilt in a sandboxed worker, assembly checks and STEP assembly import, design studies with a review packet, maturity gates and change impact, and design autonomy levels with a task suite. See [docs/19](docs/19-product-development.md); its limits are listed there. No real model has been run |
+| Mac app | A macOS app over `lsh`: parts, quotes, the shop, activity and a Products section. Built and tested by `scripts/build_mac_app.sh` and `scripts/test_mac_app.sh` |
 | `lsh` | Command-line client for the hub, including `lsh research` and `lsh run`, and launcher for both customer transports |
 
 The code is Rust, in `crates/harness-core`, `crates/harness-geometry`, `crates/harness-gateway`, `crates/harness-cli`, `crates/harness-kinematics`, `crates/harness-cutting`, [`crates/harness-measurements`](crates/harness-measurements/README.md) and `crates/harness-experiment-design`. The agent side is Python, in [`python/`](python/README.md).
@@ -143,7 +146,7 @@ python3 scripts/check_docs.py
 cargo build -p harness-cli && (cd python && python3 -m unittest discover -t . -s tests)
 ```
 
-All five run on each pull request. The docs check confirms that every document has frontmatter and that every relative link resolves.
+These run on each pull request, in four workflows: `rust` (`test` on Linux, and `test-macos`, which runs the workspace tests on macOS, among them the worker sandbox tests), `python` (Python 3.10 and 3.12, and the `solidcraft`, `fieldcraft` and `specify-pmi` worker jobs), `docs` and `Mac app` (`package`, which builds the app and runs its smoke test). The docs check confirms that every document has frontmatter and that every relative link resolves.
 
 ## Licence
 

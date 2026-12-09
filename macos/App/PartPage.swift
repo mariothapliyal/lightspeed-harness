@@ -36,7 +36,6 @@ struct PartPage: View {
     @State private var step: PartStep = .inspect
     @State private var selectedFeature: String?
     @State private var hoveredFeature: String?
-    @State private var chosenStep = false
 
     var body: some View {
         if let part = store.state.part(partID) {
@@ -89,7 +88,18 @@ struct PartPage: View {
             .frame(maxWidth: .infinity)
         }
         .animation(.easeOut(duration: 0.16), value: step)
-        .onAppear { if !chosenStep { step = suggestedStep(part: part, revision: revision) } }
+        // The step left last time on this revision comes back (after a theme change too); a
+        // revision opened fresh starts at the first step that has not passed.
+        .onAppear {
+            step = store.keptSteps[revision.id] ?? suggestedStep(part: part, revision: revision)
+            // Kept at once, not only after a change, so a theme change reopens on the step shown.
+            store.keptSteps[revision.id] = step
+        }
+        .onChange(of: step) { store.keptSteps[revision.id] = $0 }
+        // Another revision shown from the menu keeps the step on screen.
+        .onChange(of: revision.id) { newID in
+            if store.keptSteps[newID] == nil { store.keptSteps[newID] = step }
+        }
     }
 
     @ViewBuilder
@@ -197,14 +207,15 @@ private struct PartHeader: View {
             }
             Spacer()
             revisionMenu
-            Button { Task { await store.inspect(revision.id) } } label: {
-                BusyLabel(title: "Re-inspect", systemImage: "viewfinder", busy: store.isBusy("inspect:\(revision.id)"))
-            }
-            .buttonStyle(GhostButtonStyle())
-            .disabled(store.isBusy("inspect:\(revision.id)"))
+            CommandButton("Re-inspect", systemImage: "viewfinder", key: "inspect:\(revision.id)") { Task { await store.inspect(revision.id) } }
+                .buttonStyle(GhostButtonStyle())
             Menu {
                 Button("Add a revision from a new file…") { store.importRequest = ImportRequest(existingPart: part.id) }
-                Button("Cross-check with an STL export…") { meshPrompt = true }
+                if isLatest {
+                    Button("Cross-check with an STL export…") { meshPrompt = true }
+                } else {
+                    Button("Cross-check: switch to the latest revision first") {}.disabled(true)
+                }
                 Divider()
                 Button("Reveal stored geometry in Finder") { revealGeometry() }
                 Button("Copy revision identifier") { copyToPasteboard(revision.id) }
@@ -231,27 +242,9 @@ private struct PartHeader: View {
     private var dot: some View { Circle().fill(Palette.tertiary).frame(width: 3, height: 3) }
 
     private var revisionMenu: some View {
-        Menu {
-            ForEach(Array(part.revisions.enumerated().reversed()), id: \.element) { index, id in
-                Button {
-                    store.selectedRevision[part.id] = id
-                } label: {
-                    Text("Rev \(index + 1) · \(Format.short(id))\(id == part.revisions.last ? " · latest" : "")")
-                }
-            }
-        } label: {
-            HStack(spacing: 6) {
-                Circle().fill(isLatest ? Palette.positive : Palette.warning).frame(width: 6, height: 6)
-                Text("REV \(revisionNumber) · \(Format.short(revision.id))").font(Typeface.mono(11, .medium))
-            }
+        RevisionMenu(revisions: part.revisions, shown: revision.id, number: revisionNumber, isLatest: isLatest) {
+            store.selectedRevision[part.id] = $0
         }
-        .menuStyle(.borderlessButton)
-        .fixedSize()
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Palette.raised))
-        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Palette.hairline))
-        .hoverWash()
         .help(isLatest ? "Latest revision" : "An older revision; quotes need the latest")
         .accessibilityLabel("Revision")
     }
@@ -418,7 +411,7 @@ private struct PartRail: View {
     var body: some View {
         VStack(spacing: Metric.gutter) {
             summary
-            QuoteSummaryCard(part: part, revision: revision)
+            QuoteSummaryCard(revision: revision)
             MachineFitCard(revision: revision, inspection: inspection)
             alerts
             evidenceTrail
@@ -470,14 +463,16 @@ private struct PartRail: View {
     }
 
     private var subline: String {
-        let checks = store.state.evidence(for: revision.id)
+        let checks = store.state.latestEvidence(for: revision.id)
         let passed = checks.filter(\.passed).count
-        return checks.isEmpty ? "Run the steps on the left to build its evidence." : "\(passed) of \(checks.count) recorded checks passed on this revision."
+        return checks.isEmpty ? "Run the steps on the left to build its evidence." : "\(passed) of \(checks.count) checks pass on this revision, by their latest run."
     }
 
+    /// What needs attention: open questions, unconfirmed requirements and the findings of
+    /// the latest run of each check. A superseded run's findings are not repeated.
     private var findings: [(String, Tone, String)] {
         var result: [(String, Tone, String)] = []
-        for evidence in store.state.evidence(for: revision.id) {
+        for evidence in store.state.latestEvidence(for: revision.id) {
             let tone: Tone = evidence.passed ? .neutral : .warning
             for finding in evidence.findings {
                 result.append((finding, tone, evidence.checkTitle))
@@ -494,7 +489,8 @@ private struct PartRail: View {
     }
 
     private var alerts: some View {
-        Panel("Alerts", accessory: {
+        let findings = findings
+        return Panel("Alerts", accessory: {
             let count = findings.filter { $0.1 != .neutral }.count
             MonoLabel(count == 0 ? "Clear" : "\(count) open", color: count == 0 ? Palette.positive : Palette.warning)
         }) {
@@ -507,6 +503,9 @@ private struct PartRail: View {
                 VStack(alignment: .leading, spacing: 12) {
                     ForEach(Array(findings.prefix(8).enumerated()), id: \.offset) { _, item in
                         AlertRow(text: item.0, tone: item.1 == .neutral ? .accent : item.1, detail: item.2)
+                    }
+                    if findings.count > 8 {
+                        Text("and \(findings.count - 8) more").font(Typeface.caption).foregroundStyle(Palette.tertiary)
                     }
                 }
             }
@@ -567,20 +566,11 @@ private struct CrossCheckSheet: View {
             }
             .card(padding: 12, fill: Palette.well)
             LabeledField(label: "STL export unit · required") {
-                Segmented(options: [(STLUnit?.none, "—")] + STLUnit.allCases.map { (Optional($0), $0.label.uppercased()) },
-                          selection: $unit)
+                STLUnitPicker(selection: $unit)
             }
-            HStack {
-                Spacer()
-                Button("Cancel") { dismiss() }.buttonStyle(GhostButtonStyle()).keyboardShortcut(.cancelAction)
-                Button("Cross-check") {
-                    guard let file, let unit else { return }
-                    dismiss()
-                    Task { await store.crossCheck(revision, mesh: file, unit: unit) }
-                }
-                .buttonStyle(AccentButtonStyle())
-                .keyboardShortcut(.defaultAction)
-                .disabled(file == nil || unit == nil)
+            SheetActions(title: "Cross-check", systemImage: "arrow.triangle.2.circlepath", enabled: file != nil && unit != nil) {
+                guard let file, let unit else { return false }
+                return await store.crossCheck(revision, mesh: file, unit: unit)
             }
         }
         .padding(24)

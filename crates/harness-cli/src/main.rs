@@ -15,7 +15,8 @@ use harness_core::assembly::AssemblyCommand;
 use harness_core::autonomy::{AutonomyCommand, ClassContent, DesignLevel, Versions};
 use harness_core::build::{BuildCommand, LineRef, Source as BuildSource};
 use harness_core::design::{
-    DesignCommand, FileBytes, Parameter, Prediction, SourceInput, SubmitInput,
+    DesignCommand, FileBytes, Parameter, Prediction, SourceInput, SubmitInput, MAX_SOURCE_BYTES,
+    MAX_SOURCE_FILES,
 };
 use harness_core::exchange::{self, Format};
 use harness_core::gate::{ChangeRequest, GateCommand, GateTarget, Level};
@@ -25,7 +26,7 @@ use harness_core::requirement::{Measure, RequirementContent, RequirementKind, So
 use harness_core::research::stock_model::{record_stock_trial, StockTrialSpec};
 use harness_core::research::{Number, Outcome, ResearchCommand, Subject, TruthKind};
 use harness_core::sourcing::SourcingCommand;
-use harness_core::study::{Spend, StudyCommand};
+use harness_core::study::{Reported, StudyCommand};
 use harness_core::verification::VerificationCommand;
 use harness_core::{
     ActorId, BuildId, CatalogueId, Command, Context, DesignClassId, Digest, Error, ExperimentId,
@@ -375,7 +376,8 @@ enum Product {
 /// Why a new revision of a baselined product is made, and what it closes.
 #[derive(Args)]
 struct ChangeArgs {
-    /// Why this change is made. Required once a revision of the product holds a gate level.
+    /// Why this change is made. Required while the product's latest revision, or the new
+    /// revision's parent, holds a gate level.
     #[arg(long)]
     reason: Option<String>,
     /// A gate finding key, or a failed requirement, this change closes. May be given more than once.
@@ -491,7 +493,12 @@ enum Build {
     /// Propose the order of assembly from a JSON list of steps, each with title, tool and items.
     PlanAssembly { revision: String, steps: PathBuf },
     /// Confirm the assembly order. Only a person named in the sourcing policy may.
-    ConfirmAssembly { revision: String },
+    ConfirmAssembly {
+        revision: String,
+        /// The digest of the plan that was read, as plan-assembly returned it.
+        #[arg(long)]
+        plan: String,
+    },
     /// Finish a build once every line is received or made.
     Finish { build: String },
     /// Show what went into a build and how it differs from the design.
@@ -591,17 +598,11 @@ fn assembly(action: Assembly) -> Result<Request, Error> {
             change,
         } => AssemblyCommand::ImportStep {
             product: ProductId::parse(&product)?,
-            step: FileBytes(read_bounded(
-                &step,
-                MAX_ARTIFACT_BYTES,
-                "assembly STEP file",
-            )?),
+            step: FileBytes(read_bounded("STEP assembly", &step, MAX_ARTIFACT_BYTES)?),
             change: change.request(),
         },
     };
-    Ok(Request::Command(Box::new(Command::Product(
-        ProductCommand::Assembly(command),
-    ))))
+    product_request(ProductCommand::Assembly(command))
 }
 
 #[derive(Subcommand)]
@@ -614,12 +615,14 @@ enum Study {
         revision: String,
         #[arg(long)]
         note: Option<String>,
-        /// Worker time this candidate took, as you report it.
-        #[arg(long, default_value_t = 0)]
-        worker_seconds: u64,
-        /// Model spend this candidate took, in cents, as you report it.
-        #[arg(long, default_value_t = 0)]
-        model_cents: u64,
+        /// Worker time this candidate took, as you report it. Required when the
+        /// study has a worker-time budget.
+        #[arg(long)]
+        worker_seconds: Option<u64>,
+        /// Model spend this candidate took, in cents, as you report it. Required
+        /// when the study has a model-spend budget.
+        #[arg(long)]
+        model_cents: Option<u64>,
     },
     /// Close the study: the hub ranks the candidates and writes the review packet.
     Conclude {
@@ -635,7 +638,6 @@ enum Study {
 }
 
 fn study(action: Study) -> Result<Request, Error> {
-    let wrap = |command| Command::Product(ProductCommand::Study(command));
     let id = |text: &str| StudyId::parse(text);
     let command = match action {
         Study::Open { study, content } => StudyCommand::Open {
@@ -651,18 +653,18 @@ fn study(action: Study) -> Result<Request, Error> {
         } => StudyCommand::AddCandidate {
             study: id(&study)?,
             revision: Digest::parse(&revision)?,
-            spend: Spend {
+            spend: Reported {
                 worker_seconds,
                 model_cents,
             },
             note,
         },
         Study::Conclude { study, out } => {
-            let command = wrap(StudyCommand::Conclude { study: id(&study)? });
-            return Ok(match out {
-                Some(out) => Request::Export(Box::new(command), out),
-                None => Request::Command(Box::new(command)),
-            });
+            let command = StudyCommand::Conclude { study: id(&study)? };
+            return Ok(export_or_command(
+                Command::Product(ProductCommand::Study(command)),
+                out,
+            ));
         }
         Study::Choose { study, revision } => StudyCommand::Choose {
             study: id(&study)?,
@@ -670,7 +672,7 @@ fn study(action: Study) -> Result<Request, Error> {
         },
         Study::Show { study } => StudyCommand::Show { study: id(&study)? },
     };
-    Ok(Request::Command(Box::new(wrap(command))))
+    product_request(ProductCommand::Study(command))
 }
 
 #[derive(Subcommand)]
@@ -728,9 +730,7 @@ fn gate(action: Gate) -> Result<Request, Error> {
             },
         },
     };
-    Ok(Request::Command(Box::new(Command::Product(
-        ProductCommand::Gate(command),
-    ))))
+    product_request(ProductCommand::Gate(command))
 }
 
 #[derive(Subcommand)]
@@ -847,9 +847,7 @@ fn autonomy(action: Autonomy) -> Result<Request, Error> {
         },
         Autonomy::Show => AutonomyCommand::Show,
     };
-    Ok(Request::Command(Box::new(Command::Product(
-        ProductCommand::Autonomy(command),
-    ))))
+    product_request(ProductCommand::Autonomy(command))
 }
 
 #[derive(Subcommand)]
@@ -891,9 +889,12 @@ struct DesignSpec {
     predictions: BTreeMap<String, Prediction>,
 }
 
-/// Every file under `root`, by relative path. Hidden files and caches are left out.
+/// Every file under `root`, by relative path. Hidden files and caches are
+/// left out. Links are refused, not followed, and reading stops at the hub's
+/// limits on the number and total size of source files.
 fn source_files(root: &Path) -> Result<BTreeMap<String, FileBytes>, Error> {
     let mut files = BTreeMap::new();
+    let mut total: usize = 0;
     let mut folders = vec![root.to_path_buf()];
     while let Some(folder) = folders.pop() {
         for entry in std::fs::read_dir(&folder)? {
@@ -905,9 +906,33 @@ fn source_files(root: &Path) -> Result<BTreeMap<String, FileBytes>, Error> {
             if name.starts_with('.') || name == "__pycache__" {
                 continue;
             }
-            if path.is_dir() {
+            let kind = std::fs::symlink_metadata(&path)?.file_type();
+            if kind.is_symlink() {
+                return Err(Error::invalid(
+                    "design source",
+                    format!(
+                        "{} is a link; copy what it points to into the folder instead",
+                        path.display()
+                    ),
+                ));
+            }
+            if kind.is_dir() {
                 folders.push(path);
+            } else if !kind.is_file() {
+                return Err(Error::invalid(
+                    "design source",
+                    format!(
+                        "{} is not a regular file (a pipe, a socket or a device); remove it from the folder",
+                        path.display()
+                    ),
+                ));
             } else {
+                if files.len() >= MAX_SOURCE_FILES {
+                    return Err(Error::invalid(
+                        "design source",
+                        format!("the folder holds more than {MAX_SOURCE_FILES} files"),
+                    ));
+                }
                 let relative = path
                     .strip_prefix(root)
                     .map_err(|_| {
@@ -915,14 +940,15 @@ fn source_files(root: &Path) -> Result<BTreeMap<String, FileBytes>, Error> {
                     })?
                     .to_string_lossy()
                     .replace('\\', "/");
-                files.insert(
-                    relative,
-                    FileBytes(read_bounded(
-                        &path,
-                        MAX_ARTIFACT_BYTES,
-                        "design source file",
-                    )?),
-                );
+                let bytes = read_bounded("design source", &path, MAX_ARTIFACT_BYTES)?;
+                total = total.saturating_add(bytes.len());
+                if total > MAX_SOURCE_BYTES {
+                    return Err(Error::invalid(
+                        "design source",
+                        format!("the files total more than {MAX_SOURCE_BYTES} bytes"),
+                    ));
+                }
+                files.insert(relative, FileBytes(bytes));
             }
         }
     }
@@ -938,14 +964,26 @@ fn design(action: Design) -> Result<Request, Error> {
             claimed,
         } => {
             let spec: DesignSpec = spec_file(&spec)?;
-            let named_file =
-                |what: &'static str, entry: &str| -> Result<(String, Vec<u8>), Error> {
+            // NAME=FILE entries, each file read; a name given twice is refused.
+            let named_files = |what: &'static str,
+                               entries: &[String]|
+             -> Result<BTreeMap<String, Vec<u8>>, Error> {
+                let mut files = BTreeMap::new();
+                for entry in entries {
                     let (name, file) = key_value(what, entry)?;
-                    Ok((
-                        name.to_owned(),
-                        read_bounded(Path::new(file), MAX_ARTIFACT_BYTES, what)?,
-                    ))
-                };
+                    let bytes = read_bounded(what, Path::new(file), MAX_ARTIFACT_BYTES)?;
+                    if files.insert(name.to_owned(), bytes).is_some() {
+                        return Err(Error::invalid(what, format!("{name} is given twice")));
+                    }
+                }
+                Ok(files)
+            };
+            if source.is_none() && spec.entry.is_some() {
+                return Err(Error::invalid(
+                    "design",
+                    "the JSON names an entry file, which is for script source; leave it out with --exact",
+                ));
+            }
             let source = match source {
                 Some(folder) => SourceInput::Script {
                     files: source_files(&folder)?,
@@ -959,20 +997,17 @@ fn design(action: Design) -> Result<Request, Error> {
                         "give --source <folder> for a script, or --exact NAME=FILE.step for exact geometry",
                     ))
                 }
-                None => {
-                    let mut outputs = BTreeMap::new();
-                    for entry in &exact {
-                        let (name, bytes) = named_file("exact output", entry)?;
-                        outputs.insert(name, FileBytes(bytes));
-                    }
-                    SourceInput::Exact { outputs }
-                }
+                None => SourceInput::Exact {
+                    outputs: named_files("exact output", &exact)?
+                        .into_iter()
+                        .map(|(name, bytes)| (name, FileBytes(bytes)))
+                        .collect(),
+                },
             };
-            let mut claims = BTreeMap::new();
-            for entry in &claimed {
-                let (name, bytes) = named_file("claimed output", entry)?;
-                claims.insert(name, Digest::of(&bytes));
-            }
+            let claims = named_files("claimed output", &claimed)?
+                .into_iter()
+                .map(|(name, bytes)| (name, Digest::of(&bytes)))
+                .collect();
             let mut outputs = BTreeMap::new();
             for (name, part) in &spec.outputs {
                 outputs.insert(name.clone(), PartId::parse(part)?);
@@ -993,9 +1028,7 @@ fn design(action: Design) -> Result<Request, Error> {
             submission: Digest::parse(&submission)?,
         },
     };
-    Ok(Request::Command(Box::new(Command::Product(
-        ProductCommand::Design(command),
-    ))))
+    product_request(ProductCommand::Design(command))
 }
 
 #[derive(Subcommand)]
@@ -1021,8 +1054,10 @@ enum Offer {
         /// The saved copy of the listing, such as the page's HTML or a PDF.
         #[arg(long)]
         capture: PathBuf,
-        #[arg(long, default_value = "text/html")]
-        media_type: String,
+        /// The capture's media type. Without it, told from the file name:
+        /// .html, .htm, .pdf, .txt, .png, .jpg or .jpeg.
+        #[arg(long)]
+        media_type: Option<String>,
     },
     /// Approve an offer that does not fully match. Only a declared approver who did not record it may.
     Approve { offer: String },
@@ -1087,7 +1122,7 @@ fn research(action: Research) -> Result<Request, Error> {
     let command = match action {
         Research::Open { experiment, spec } => ResearchCommand::OpenExperiment {
             experiment: ExperimentId::parse(&experiment)?,
-            spec: serde_json::from_slice(&read_bounded(&spec, MAX_SPEC_BYTES, "specification")?)?,
+            spec: spec_file(&spec)?,
         },
         Research::Trial {
             experiment,
@@ -1140,11 +1175,7 @@ fn research(action: Research) -> Result<Request, Error> {
             return Ok(Request::SimulateStock {
                 experiment: ExperimentId::parse(&experiment)?,
                 arm,
-                input: serde_json::from_slice(&read_bounded(
-                    &spec,
-                    MAX_SPEC_BYTES,
-                    "specification",
-                )?)?,
+                input: spec_file(&spec)?,
             });
         }
         Research::Conclude { experiment } => ResearchCommand::ConcludeExperiment {
@@ -1188,17 +1219,27 @@ fn research(action: Research) -> Result<Request, Error> {
     Ok(Request::Command(Box::new(Command::Research(command))))
 }
 
+/// The command's reply written to `out` when given, or the command alone.
+fn export_or_command(command: Command, out: Option<PathBuf>) -> Request {
+    match out {
+        Some(out) => Request::Export(Box::new(command), out),
+        None => Request::Command(Box::new(command)),
+    }
+}
+
+fn product_request(command: ProductCommand) -> Result<Request, Error> {
+    Ok(Request::Command(Box::new(Command::Product(command))))
+}
+
 fn sourcing(command: SourcingCommand) -> Result<Request, Error> {
-    Ok(Request::Command(Box::new(Command::Product(
-        ProductCommand::Sourcing(command),
-    ))))
+    product_request(ProductCommand::Sourcing(command))
 }
 
 fn spec_file<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, Error> {
     Ok(serde_json::from_slice(&read_bounded(
+        "input file",
         path,
         MAX_SPEC_BYTES,
-        "specification",
     )?)?)
 }
 
@@ -1312,8 +1353,9 @@ fn build(action: Build) -> Result<Request, Error> {
             revision: Digest::parse(&revision)?,
             steps: spec_file(&steps)?,
         }),
-        Build::ConfirmAssembly { revision } => units(UnitCommand::ConfirmAssembly {
+        Build::ConfirmAssembly { revision, plan } => units(UnitCommand::ConfirmAssembly {
             revision: Digest::parse(&revision)?,
+            plan: Digest::parse(&plan)?,
         }),
         Build::Start {
             build,
@@ -1336,18 +1378,7 @@ fn build(action: Build) -> Result<Request, Error> {
             build: id(&build)?,
             line: line_ref(line)?,
             status: word("status", &status)?,
-            source: if let Some(offer) = offer {
-                Some(BuildSource::Offer {
-                    offer: Digest::parse(&offer)?,
-                    order_reference,
-                })
-            } else if let Some(run) = run {
-                Some(BuildSource::Run {
-                    run: harness_core::RunId::parse(&run)?,
-                })
-            } else {
-                stock.map(|note| BuildSource::Stock { note })
-            },
+            source: build_source(offer, order_reference, run, stock)?,
         },
         Build::Substitute {
             build,
@@ -1373,15 +1404,11 @@ fn build(action: Build) -> Result<Request, Error> {
             revision: Digest::parse(&revision)?,
         },
     };
-    Ok(Request::Command(Box::new(Command::Product(
-        ProductCommand::Build(command),
-    ))))
+    product_request(ProductCommand::Build(command))
 }
 
 fn verification(command: VerificationCommand) -> Result<Request, Error> {
-    Ok(Request::Command(Box::new(Command::Product(
-        ProductCommand::Verify(command),
-    ))))
+    product_request(ProductCommand::Verify(command))
 }
 
 fn requirement(action: Requirement) -> Result<Request, Error> {
@@ -1465,6 +1492,30 @@ fn catalogue(action: Catalogue) -> Result<Request, Error> {
     })
 }
 
+/// The media type of a saved listing, told from its file name.
+fn capture_media_type(capture: &Path) -> Result<String, Error> {
+    let extension = capture
+        .extension()
+        .map(|extension| extension.to_string_lossy().to_lowercase());
+    let known = match extension.as_deref() {
+        Some("html" | "htm") => "text/html",
+        Some("pdf") => "application/pdf",
+        Some("txt") => "text/plain",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        _ => {
+            return Err(Error::invalid(
+                "capture",
+                format!(
+                    "the media type of {} cannot be told from its name; give --media-type",
+                    capture.display()
+                ),
+            ))
+        }
+    };
+    Ok(known.to_owned())
+}
+
 fn offer(action: Offer) -> Result<Request, Error> {
     sourcing(match action {
         Offer::Policy { policy } => SourcingCommand::DeclarePolicy {
@@ -1476,8 +1527,11 @@ fn offer(action: Offer) -> Result<Request, Error> {
             media_type,
         } => SourcingCommand::RecordOffer {
             spec: spec_file(&offer)?,
-            capture: read_bounded(&capture, MAX_ARTIFACT_BYTES, "listing capture")?,
-            capture_media_type: media_type,
+            capture_media_type: match media_type {
+                Some(stated) => stated,
+                None => capture_media_type(&capture)?,
+            },
+            capture: read_bounded("capture", &capture, MAX_ARTIFACT_BYTES)?,
         },
         Offer::Approve { offer } => SourcingCommand::ApproveAlternate {
             offer: Digest::parse(&offer)?,
@@ -1539,7 +1593,7 @@ fn product(action: Product) -> Result<Request, Error> {
                         Error::invalid("format", "give --format; the file name has no extension")
                     })?,
             };
-            let bytes = read_bounded(&file, MAX_SPEC_BYTES, "import file")?;
+            let bytes = read_bounded("import file", &file, MAX_SPEC_BYTES)?;
             let text = String::from_utf8(bytes)
                 .map_err(|_| Error::invalid("import file", "it is not UTF-8 text"))?;
             ProductCommand::Import {
@@ -1559,10 +1613,7 @@ fn product(action: Product) -> Result<Request, Error> {
                 format: format(&stated)?,
                 cost_at: cost_quantity,
             });
-            return Ok(match out {
-                Some(out) => Request::Export(Box::new(command), out),
-                None => Request::Command(Box::new(command)),
-            });
+            return Ok(export_or_command(command, out));
         }
         Product::Estimate { estimate } => {
             return sourcing(SourcingCommand::RecordEstimate {
@@ -1590,11 +1641,7 @@ fn product(action: Product) -> Result<Request, Error> {
         } => ProductCommand::Revise {
             product: ProductId::parse(&product)?,
             parent: parent.as_deref().map(Digest::parse).transpose()?,
-            lines: serde_json::from_slice::<Vec<Line>>(&read_bounded(
-                &lines,
-                MAX_SPEC_BYTES,
-                "product lines",
-            )?)?,
+            lines: spec_file::<Vec<Line>>(&lines)?,
             change: change.request(),
         },
         Product::Update { product, change } => ProductCommand::Update {
@@ -1636,7 +1683,7 @@ fn product(action: Product) -> Result<Request, Error> {
             ProductCommand::WhereUsed { target }
         }
     };
-    Ok(Request::Command(Box::new(Command::Product(command))))
+    product_request(command)
 }
 
 /// Largest JSON specification file accepted.
@@ -1644,7 +1691,8 @@ const MAX_SPEC_BYTES: u64 = 128 * 1024;
 /// Largest JSON configuration file accepted (machine profile, price book, credentials).
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 
-fn read_bounded(path: &Path, max_bytes: u64, what: &'static str) -> Result<Vec<u8>, Error> {
+/// Reads a file of at most `max_bytes`; a larger one is refused as `what`.
+fn read_bounded(what: &'static str, path: &Path, max_bytes: u64) -> Result<Vec<u8>, Error> {
     let file = std::fs::File::open(path)?;
     let mut bytes = Vec::new();
     file.take(max_bytes.saturating_add(1))
@@ -1652,7 +1700,10 @@ fn read_bounded(path: &Path, max_bytes: u64, what: &'static str) -> Result<Vec<u
     if bytes.len() as u64 > max_bytes {
         return Err(Error::invalid(
             what,
-            format!("file exceeds maximum size of {max_bytes} bytes"),
+            format!(
+                "{} exceeds maximum size of {max_bytes} bytes",
+                path.display()
+            ),
         ));
     }
     Ok(bytes)
@@ -1665,7 +1716,7 @@ fn request(action: Action, actor: &ActorId) -> Result<Request, Error> {
             name,
         },
         Action::AddArtifact { file, media_type } => Command::AddArtifact {
-            bytes: read_bounded(&file, MAX_ARTIFACT_BYTES, "artifact")?,
+            bytes: read_bounded("artifact", &file, MAX_ARTIFACT_BYTES)?,
             media_type,
             name: file
                 .file_name()
@@ -1784,13 +1835,13 @@ fn request(action: Action, actor: &ActorId) -> Result<Request, Error> {
         },
         Action::DeclareMachineProfile { file } => Command::DeclareMachineProfile {
             content: serde_json::from_slice(&read_bounded(
+                "machine profile",
                 &file,
                 MAX_CONFIG_BYTES,
-                "machine profile",
             )?)?,
         },
         Action::DeclarePriceBook { file } => Command::DeclarePriceBook {
-            content: serde_json::from_slice(&read_bounded(&file, MAX_CONFIG_BYTES, "price book")?)?,
+            content: serde_json::from_slice(&read_bounded("price book", &file, MAX_CONFIG_BYTES)?)?,
         },
         Action::GetCapabilities => Command::GetCapabilities,
         Action::CheckDfm { revision } => Command::CheckDfm {
@@ -1862,14 +1913,39 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
         Some(shop) => hub.with_shop(TenantId::parse(&shop)?),
         None => hub,
     };
-    let hub = match &cli.design_worker {
+    // A worker is loaded only for a command that may run it (a script
+    // submitted or rebuilt runs the design worker, an assembly checked or
+    // imported the assembly worker, a server either), so a bad declaration
+    // does not stop `state`, `verify` or any other command.
+    let serves = matches!(
+        cli.action,
+        Action::ServeMcp { .. } | Action::ServeHttp { .. }
+    );
+    let uses_design_worker = serves
+        || matches!(
+            cli.action,
+            Action::Design(Design::Submit {
+                source: Some(_),
+                ..
+            }) | Action::Design(Design::Rebuild { .. })
+        );
+    let uses_assembly_worker = serves
+        || matches!(
+            cli.action,
+            Action::Assembly(Assembly::Check { .. }) | Action::Assembly(Assembly::Import { .. })
+        );
+    let hub = match cli.design_worker.as_ref().filter(|_| uses_design_worker) {
         Some(declaration) => hub.with_design_worker(Box::new(worker::ProcessWorker::load(
             "design worker",
             declaration,
         )?)),
         None => hub,
     };
-    let hub = match &cli.assembly_worker {
+    let hub = match cli
+        .assembly_worker
+        .as_ref()
+        .filter(|_| uses_assembly_worker)
+    {
         Some(declaration) => hub.with_assembly_worker(Box::new(worker::ProcessWorker::load(
             "assembly worker",
             declaration,
@@ -1882,7 +1958,7 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
         max_body_bytes,
     } = &cli.action
     {
-        let raw = read_bounded(credentials, MAX_CONFIG_BYTES, "credentials")?;
+        let raw = read_bounded("credentials", credentials, MAX_CONFIG_BYTES)?;
         let credentials = Credentials::from_json(&raw)?;
         let server = HttpServer::bind_with_body_limit(bind, &hub, credentials, *max_body_bytes)?;
         let address = server.local_addr()?;
@@ -1928,14 +2004,46 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
             Ok((serde_json::to_value(result)?, code))
         }
         Request::Export(command, out) => {
+            // The file is opened before the hub is asked, so a path that
+            // cannot be written is refused with nothing changed.
+            // A link counts as there before, even one to nothing.
+            let existed = std::fs::symlink_metadata(&out).is_ok();
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&out)
+                .map_err(|error| {
+                    Error::invalid("--out", format!("{} cannot be written: {error}", out.display()))
+                })?;
             let mut result = hub.execute(&context, *command);
+            let mut code = if result.ok { 0 } else { REFUSED };
+            if !result.ok && !existed {
+                let _ = std::fs::remove_file(&out);
+            }
             if result.ok {
                 if let Some(serde_json::Value::String(text)) = result.metadata.remove("text") {
-                    std::fs::write(&out, text)?;
-                    result = result.meta("written_to", out.to_string_lossy().into_owned());
+                    // Only a regular file is emptied first: a pipe or a
+                    // device (`/dev/stdout`) cannot be, and needs not be.
+                    let written = file
+                        .metadata()
+                        .and_then(|meta| if meta.is_file() { file.set_len(0) } else { Ok(()) })
+                        .and_then(|()| file.write_all(text.as_bytes()));
+                    result = match written {
+                        Ok(()) => result.meta("written_to", out.to_string_lossy().into_owned()),
+                        // The hub has applied the command: say so, and keep the text.
+                        Err(error) => {
+                            code = REFUSED;
+                            let mut result = result.meta("text", text);
+                            result.findings.push(format!(
+                                "The command was applied, but {} could not be written ({error}); the text is in metadata.text.",
+                                out.display()
+                            ));
+                            result
+                        }
+                    };
                 }
             }
-            let code = if result.ok { 0 } else { REFUSED };
             Ok((serde_json::to_value(result)?, code))
         }
         Request::SimulateStock {
@@ -2052,18 +2160,32 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sample.bin");
         std::fs::write(&path, b"0123456789").unwrap();
-        assert_eq!(
-            read_bounded(&path, 10, "credentials").unwrap(),
-            b"0123456789"
-        );
-        let err = read_bounded(&path, 9, "credentials").unwrap_err();
+        assert_eq!(read_bounded("artifact", &path, 10).unwrap(), b"0123456789");
         assert!(matches!(
-            err,
-            Error::Invalid {
+            read_bounded("artifact", &path, 9),
+            Err(Error::Invalid { .. })
+        ));
+        assert!(matches!(
+            read_bounded("credentials", &path, 9),
+            Err(Error::Invalid {
                 what: "credentials",
                 ..
-            }
+            })
         ));
+    }
+
+    /// An oversized spec is refused as what it is, naming the file.
+    #[test]
+    fn an_oversized_input_file_is_refused_as_what_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spec.json");
+        std::fs::write(&path, vec![b' '; (MAX_SPEC_BYTES + 1) as usize]).unwrap();
+        let refused = spec_file::<serde_json::Value>(&path)
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("input file"), "{refused}");
+        assert!(refused.contains("spec.json"), "{refused}");
+        assert!(!refused.contains("artifact"), "{refused}");
     }
 
     #[test]

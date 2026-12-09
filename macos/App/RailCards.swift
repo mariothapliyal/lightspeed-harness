@@ -2,7 +2,6 @@ import SwiftUI
 
 /// The latest quote on this revision, ex GST first, with the hub's status.
 struct QuoteSummaryCard: View {
-    let part: PartRecord
     let revision: RevisionRecord
     @EnvironmentObject private var store: WorkspaceStore
 
@@ -31,11 +30,17 @@ struct QuoteSummaryCard: View {
         }
     }
 
+    /// One cost line: ex GST first, incl GST beneath it.
     private func row(_ label: String, _ amount: Amount?) -> some View {
-        HStack {
+        HStack(alignment: .firstTextBaseline) {
             Text(label).font(Typeface.caption).foregroundStyle(Palette.secondary).lineLimit(1)
             Spacer()
-            Text(amount.map { Amount.dollars($0.exGST) } ?? "—").font(Typeface.mono(12)).foregroundStyle(Palette.text)
+            VStack(alignment: .trailing, spacing: 1) {
+                Text(amount.map { Amount.dollars($0.exGST) } ?? "—").font(Typeface.mono(12)).foregroundStyle(Palette.text)
+                if let amount {
+                    Text("\(Amount.dollars(amount.inclGST)) incl").font(Typeface.mono(10.5)).foregroundStyle(Palette.secondary)
+                }
+            }
         }
         .padding(.vertical, 5)
         .overlay(alignment: .top) { Divided() }

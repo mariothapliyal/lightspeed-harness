@@ -9,7 +9,7 @@ struct OverviewPage: View {
     var body: some View {
         PageScaffold(title: greeting, subtitle: subtitle) {
             HStack(spacing: 8) {
-                Button { importSample() } label: { Label("Try the sample", systemImage: "sparkles") }
+                Button { store.importSample() } label: { Label("Try the sample", systemImage: "sparkles") }
                     .buttonStyle(GhostButtonStyle())
                 Button { store.importRequest = ImportRequest() } label: { Label("Import part", systemImage: "plus") }
                     .buttonStyle(AccentButtonStyle())
@@ -59,14 +59,12 @@ struct OverviewPage: View {
                      caption: valid.isEmpty ? "\(state.quotes.count) recorded" : "\(Amount.dollars(validIncl)) incl GST · \(valid.count) quotes",
                      tone: valid.isEmpty ? .neutral : .positive, icon: "doc.text")
             StatTile(label: "Ledger", value: "\(state.seq)", unit: "events",
-                     caption: store.verifyResult.map { $0.ok ? "Verified this session" : "Verification failed" } ?? "Not verified this session",
-                     tone: store.verifyResult.map { $0.ok ? .positive : .critical } ?? .neutral, icon: "link")
+                     caption: store.verifyResult.map {
+                         $0.ok ? ($0.isCurrent(seq: state.seq) ? "Verified this session" : "Verified at event \($0.eventCount)") : "Verification failed"
+                     } ?? "Not verified this session",
+                     tone: store.verifyResult.map { $0.ok ? ($0.isCurrent(seq: state.seq) ? .positive : .neutral) : .critical } ?? .neutral,
+                     icon: "link")
         }
-    }
-
-    private func importSample() {
-        guard let sample = Bundle.main.url(forResource: "plate_with_hole", withExtension: "step") else { return }
-        store.importRequest = ImportRequest(file: sample)
     }
 }
 
@@ -83,11 +81,7 @@ private struct WelcomeHero: View {
                 Text("Import a STEP or STL file. The harness measures it exactly, records each requirement you confirm, checks it against your declared machines and prices it, keeping every result tied to evidence in an append-only log.")
                     .font(Typeface.body).foregroundStyle(Palette.secondary).fixedSize(horizontal: false, vertical: true)
                 HStack(spacing: 8) {
-                    Button {
-                        if let sample = Bundle.main.url(forResource: "plate_with_hole", withExtension: "step") {
-                            store.importRequest = ImportRequest(file: sample)
-                        }
-                    } label: { Label("Import the sample plate", systemImage: "sparkles") }
+                    Button { store.importSample() } label: { Label("Import the sample plate", systemImage: "sparkles") }
                         .buttonStyle(AccentButtonStyle())
                     Button("Choose your own file…") { store.importRequest = ImportRequest() }
                         .buttonStyle(GhostButtonStyle())
@@ -134,7 +128,6 @@ private struct WelcomeHero: View {
 private struct ActivityChart: View {
     let events: [LedgerEvent]
     @State private var range = 14
-    @Environment(\.accent) private var accent
 
     private struct Bucket: Identifiable {
         let day: Date
@@ -207,9 +200,8 @@ private struct ActivityChart: View {
         return start...end
     }
 
-    private var palette: [Color] {
-        [accent, accent.opacity(0.55), Palette.positive, Palette.warning, Palette.secondary, Palette.tertiary]
-    }
+    /// The theme's categorical series, one distinct colour per kind; status colours keep their meaning.
+    private var palette: [Color] { ThemeSpec.current.series }
 }
 
 private struct ShopReadiness: View {
@@ -224,7 +216,7 @@ private struct ShopReadiness: View {
                 row("Price book", value: store.priceBook == nil ? "Not declared" : "Declared", ok: store.priceBook != nil)
                 row("Materials priced", value: store.priceBook.map { "\($0.materials.count)" } ?? "—", ok: (store.priceBook?.materials.isEmpty == false))
                 if let book = store.priceBook {
-                    row("GST", value: "\((Double(book.gst_basis_points) / 100).formatted())%", ok: true)
+                    row("GST", value: "\(Format.percentText(basisPoints: book.gst_basis_points))%", ok: true)
                     row("Quote validity", value: "\(book.validity_days) days", ok: true)
                 }
                 if store.profiles.isEmpty || store.priceBook == nil {
@@ -347,7 +339,6 @@ struct EventLine: View {
         case .evidence: "checkmark.seal"
         case .requirements: "checklist"
         case .commercial: "doc.text"
-        case .shop: "gearshape.2"
         case .other: "circle"
         }
     }
@@ -460,8 +451,13 @@ private struct PartTableRow: View {
                 Text(inspection.map { $0.size.map { Format.mm($0) }.joined(separator: "×") } ?? "—")
                     .font(Typeface.mono(11.5)).frame(width: 150, alignment: .trailing)
                 Text("\(part.revisions.count)").font(Typeface.mono(11.5)).frame(width: 50, alignment: .trailing)
-                Text(quote?.price?.total.map { "\(Amount.dollars($0.exGST)) ex" } ?? "—")
-                    .font(Typeface.mono(11.5)).frame(width: 150, alignment: .trailing)
+                VStack(alignment: .trailing, spacing: 1) {
+                    Text(quote?.price?.total.map { "\(Amount.dollars($0.exGST)) ex GST" } ?? "—").font(Typeface.mono(11.5))
+                    if let total = quote?.price?.total {
+                        Text("\(Amount.dollars(total.inclGST)) incl").font(Typeface.mono(10.5)).foregroundStyle(Palette.secondary)
+                    }
+                }
+                .frame(width: 150, alignment: .trailing)
                 HStack { Spacer(); StatusPill(text: status.title.uppercased(), tone: status.tone) }.frame(width: 140)
             }
             .foregroundStyle(Palette.text)
@@ -551,7 +547,8 @@ struct QuotesPage: View {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(name).font(Typeface.ui(12.5, .semibold)).foregroundStyle(Palette.text)
-                    MonoLabel("\(quote.profileName) · \(quote.createdAt?.formatted(date: .abbreviated, time: .shortened) ?? "")")
+                    MonoLabel("\(quote.profileName) · \(quote.createdAt?.formatted(date: .abbreviated, time: .shortened) ?? "")", lines: 2)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 Text(quote.price.map { "\($0.quantity)" } ?? "—").frame(width: 50, alignment: .trailing)

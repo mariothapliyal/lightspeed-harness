@@ -4,7 +4,6 @@ skipped where that is not installed. Run it with an interpreter that has it:
     /path/to/venv/bin/python -m unittest tests.test_assembly_worker -v
 """
 
-import importlib.util
 import json
 import math
 import pathlib
@@ -17,10 +16,9 @@ try:
 except ImportError:  # pragma: no cover - the usual case in CI
     build123d = None
 
-_PATH = pathlib.Path(__file__).resolve().parents[1] / "workers" / "assembly_worker.py"
-_SPEC = importlib.util.spec_from_file_location("assembly_worker", _PATH)
-worker = importlib.util.module_from_spec(_SPEC)
-_SPEC.loader.exec_module(worker)
+from .worker_loader import load_worker
+
+worker = load_worker("assembly_worker")
 
 IDENTITY = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0]]
 PITCH = [(-40, -20), (-40, 20), (40, -20), (40, 20)]
@@ -98,6 +96,50 @@ class AssemblyWorkerTest(unittest.TestCase):
         facts = worker.facts(self.work, {"mode": "facts", "parts": [{"file": "parts/0.step", "placements": [IDENTITY]}]})
         self.assertEqual(facts["instances"][0]["holes"], [])
 
+    def one_part(self, shape):
+        export_step(shape, str(self.work / "parts" / "0.step"))
+        request = {"mode": "facts", "parts": [{"file": "parts/0.step", "placements": [IDENTITY]}]}
+        return worker.facts(self.work, request)["instances"][0]["holes"]
+
+    def test_two_coaxial_holes_with_a_gap_between_them_are_two_holes(self):
+        # A clevis: two 10 mm cheeks 20 mm apart, one 6 mm pin hole through both.
+        clevis = Pos(0, 0, -15) * Box(20, 20, 10) + Pos(0, 0, 15) * Box(20, 20, 10) - Cylinder(3, 60)
+        holes = self.one_part(clevis)
+        self.assertEqual(len(holes), 2)
+        self.assertEqual(sorted(round(hole["origin_mm"][2], 6) for hole in holes), [-20, 10])
+        self.assertTrue(all(abs(hole["length_mm"] - 10) < 1e-6 for hole in holes))
+
+    def test_an_inside_fillet_is_not_reported_as_a_hole(self):
+        bracket = Box(40, 10, 10) + Pos(-15, 0, 15) * Box(10, 10, 20)
+        corner = [
+            edge for edge in bracket.edges().filter_by(build123d.Axis.Y)
+            if abs(edge.center().X + 10) < 1e-6 and abs(edge.center().Z - 5) < 1e-6
+        ]
+        self.assertEqual(len(corner), 1)
+        self.assertEqual(self.one_part(build123d.fillet(corner, 3)), [])
+
+    def test_a_full_hole_touched_end_to_end_by_a_half_round_face_is_still_a_hole(self):
+        # A 6 mm hole through a 10 mm block, and above it the same cylinder as a
+        # half-round groove in a 10 mm wall. The groove's cutter is turned, so
+        # the kernel keeps the two faces apart (as other CAD tools often do).
+        lower = Box(40, 20, 10) - Cylinder(3, 10)
+        upper = Pos(0, 5, 10) * Box(40, 10, 10) - Pos(0, 0, 10) * build123d.Rot(0, 0, 90) * Cylinder(3, 10)
+        holes = self.one_part(lower + upper)
+        self.assertEqual(len(holes), 1, holes)
+        self.assertAlmostEqual(holes[0]["length_mm"], 10, places=6)
+        self.assertAlmostEqual(holes[0]["origin_mm"][2], -5, places=6)
+        self.assertAlmostEqual(holes[0]["diameter_mm"], 6, places=6)
+
+    def test_two_separate_shared_regions_are_added_together(self):
+        export_step(Pos(-30, 0, 0) * Box(10, 10, 10) + Pos(30, 0, 0) * Box(10, 10, 10), str(self.work / "parts" / "0.step"))
+        export_step(Box(80, 4, 4), str(self.work / "parts" / "1.step"))
+        request = {"mode": "facts", "parts": [
+            {"file": "parts/0.step", "placements": [IDENTITY]}, {"file": "parts/1.step", "placements": [IDENTITY]},
+        ]}
+        overlaps = worker.facts(self.work, request)["overlaps"]
+        self.assertEqual(len(overlaps), 1)
+        self.assertAlmostEqual(overlaps[0]["volume_mm3"], 2 * 10 * 4 * 4, places=6)
+
     def test_a_step_assembly_is_split_into_distinct_parts_by_geometry(self):
         copies = [self.base] + [self.cover.moved(Location((0, 0, 11 + 10 * index))) for index in range(3)]
         self.base.label = "base"
@@ -117,7 +159,7 @@ class AssemblyWorkerTest(unittest.TestCase):
 
 
 class UsageTest(unittest.TestCase):
-    def test_a_request_with_no_mode_is_a_usage_error(self):
+    def test_a_request_with_an_unknown_mode_is_a_usage_error(self):
         with tempfile.TemporaryDirectory() as folder:
             work = pathlib.Path(folder)
             (work / "request.json").write_text(json.dumps({"mode": "guess"}))

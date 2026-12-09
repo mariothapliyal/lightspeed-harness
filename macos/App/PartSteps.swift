@@ -22,13 +22,21 @@ struct InspectStep: View {
                     method(inspection).frame(maxWidth: .infinity)
                 }
             }
+        } else if let recorded = store.state.latestEvidence("geometry.inspect", for: revision.id) {
+            // The log holds an inspection but its stored report cannot be read or fails its hash check.
+            Panel("Inspection") {
+                EmptyState(icon: "exclamationmark.triangle", title: "The stored inspection report cannot be read",
+                           message: "The log records an inspection (\(Format.short(recorded.id))) but its report file is missing or damaged. Verify Ledger in Activity shows which. Inspecting again records a new one.") {
+                    CommandButton("Inspect again", systemImage: "viewfinder", key: "inspect:\(revision.id)") { Task { await store.inspect(revision.id) } }
+                        .buttonStyle(AccentButtonStyle())
+                }
+            }
         } else {
             Panel("Inspection") {
                 EmptyState(icon: "viewfinder", title: "Not inspected yet",
                            message: "Inspection checks the solid is closed, measures it exactly and finds holes and bosses.") {
-                    Button { Task { await store.inspect(revision.id) } } label: { BusyLabel(title: "Inspect now", systemImage: "viewfinder", busy: store.isBusy("inspect:\(revision.id)")) }
+                    CommandButton("Inspect now", systemImage: "viewfinder", key: "inspect:\(revision.id)") { Task { await store.inspect(revision.id) } }
                         .buttonStyle(AccentButtonStyle())
-                        .disabled(store.isBusy("inspect:\(revision.id)"))
                 }
             }
         }
@@ -100,35 +108,6 @@ struct InspectStep: View {
         }
     }
 
-    private func features(_ inspection: InspectionReport) -> some View {
-        Panel("Features", subtitle: "Select a feature to highlight it on the drawing.") {
-            if inspection.features.isEmpty {
-                Text("No holes or bosses found.").font(Typeface.caption).foregroundStyle(Palette.tertiary)
-            } else {
-                VStack(spacing: 0) {
-                    FeatureHeader()
-                    ForEach(inspection.features) { feature in
-                        FeatureRow(feature: feature, selected: selectedFeature == feature.id) {
-                            selectedFeature = selectedFeature == feature.id ? nil : feature.id
-                        }
-                    }
-                }
-            }
-            if !inspection.thinSections.isEmpty {
-                Divided()
-                MonoLabel("Thin sections")
-                ForEach(inspection.thinSections) { section in
-                    HStack {
-                        Text(section.kind.capitalized).font(Typeface.caption).foregroundStyle(Palette.text)
-                        Spacer()
-                        Text("\(Format.mm(section.thickness)) mm thick").font(Typeface.mono(11)).foregroundStyle(Palette.secondary)
-                        DigestLabel(digest: section.id, length: 14)
-                    }
-                }
-            }
-        }
-    }
-
     private func method(_ inspection: InspectionReport) -> some View {
         Panel("Method") {
             VStack(alignment: .leading, spacing: 10) {
@@ -146,58 +125,6 @@ struct InspectStep: View {
                 }
             }
         }
-    }
-}
-
-private struct FeatureHeader: View {
-    var body: some View {
-        HStack {
-            MonoLabel("Feature").frame(width: 120, alignment: .leading)
-            MonoLabel("Type").frame(maxWidth: .infinity, alignment: .leading)
-            MonoLabel("Ø mm").frame(width: 70, alignment: .trailing)
-            MonoLabel("Depth mm").frame(width: 80, alignment: .trailing)
-            MonoLabel("Axis").frame(width: 90, alignment: .trailing)
-        }
-        .padding(.horizontal, 10)
-        .padding(.bottom, 8)
-    }
-}
-
-private struct FeatureRow: View {
-    let feature: InspectionReport.Feature
-    let selected: Bool
-    let action: () -> Void
-    @Environment(\.accent) private var accent
-
-    var body: some View {
-        Button(action: action) {
-            HStack {
-                HStack(spacing: 7) {
-                    Circle().fill(selected ? accent : Palette.tertiary).frame(width: 6, height: 6)
-                    Text(feature.id).font(Typeface.mono(11)).foregroundStyle(Palette.text)
-                }
-                .frame(width: 120, alignment: .leading)
-                Text(feature.title).font(Typeface.caption).foregroundStyle(Palette.text).frame(maxWidth: .infinity, alignment: .leading)
-                Text(Format.mm(feature.diameter)).font(Typeface.mono(11.5)).frame(width: 70, alignment: .trailing)
-                Text(feature.length.map { Format.mm($0) } ?? "—").font(Typeface.mono(11.5)).frame(width: 80, alignment: .trailing)
-                Text(axisName).font(Typeface.mono(11)).foregroundStyle(Palette.secondary).frame(width: 90, alignment: .trailing)
-            }
-            .foregroundStyle(Palette.text)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(selected ? accent.opacity(0.1) : .clear))
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("\(feature.title) \(feature.id), diameter \(Format.mm(feature.diameter)) millimetres")
-    }
-
-    private var axisName: String {
-        let names = ["X", "Y", "Z"]
-        guard feature.axisDirection.count == 3,
-              let index = feature.axisDirection.indices.max(by: { abs(feature.axisDirection[$0]) < abs(feature.axisDirection[$1]) }),
-              abs(abs(feature.axisDirection[index]) - 1) < 1e-6 else { return "Oblique" }
-        return "Along \(names[index])"
     }
 }
 
@@ -219,12 +146,12 @@ struct RequirementsStep: View {
                 HStack(spacing: 8) {
                     Button { readRequest() } label: { Label("Read a request…", systemImage: "doc.text.magnifyingglass") }
                         .buttonStyle(GhostButtonStyle())
+                        .disabled(store.isBusy("requirements:\(part.id)"))
                         .help("Read a plain-text request into requirements and open questions")
-                    Button {
+                    CommandButton("Check requirements", systemImage: "checklist", key: "requirements-check:\(revision.id)") {
                         Task { await store.checkRequirements(revision.id) }
-                    } label: { BusyLabel(title: "Check requirements", systemImage: "checklist", busy: store.isBusy("requirements-check:\(revision.id)")) }
+                    }
                         .buttonStyle(AccentButtonStyle())
-                        .disabled(store.isBusy("requirements-check:\(revision.id)"))
                 }
             }) {
                 if requirements.isEmpty {
@@ -262,7 +189,7 @@ struct RequirementsStep: View {
 
     private func readRequest() {
         let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.plainText, .text]
+        panel.allowedContentTypes = [.plainText]
         panel.message = "Choose a plain-text request. Its lines are quoted exactly as data."
         if panel.runModal() == .OK, let url = panel.url {
             Task { await store.readIntake(part: part.id, file: url) }
@@ -292,13 +219,19 @@ private struct RequirementRow: View {
                     }
                     if let feature = requirement.feature { MonoLabel(feature) }
                 }
-                if let detail = outcome?["detail"]?.string {
-                    Text(detail).font(Typeface.mono(10.5)).foregroundStyle(Palette.tertiary).lineLimit(1)
+                if let detail = Characteristic.verdictDetail(of: requirement, outcome: outcome) {
+                    Text(detail).font(Typeface.mono(10.5)).foregroundStyle(Palette.tertiary).lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true).help(detail)
                 }
             }
             Spacer(minLength: 8)
-            if let status = outcome?["status"]?.string {
-                StatusPill(text: status.uppercased(), tone: status == "met" ? .positive : .warning)
+            if outcome != nil {
+                switch Characteristic.status(of: requirement, outcome: outcome) {
+                case .met: StatusPill(text: "MET", tone: .positive)
+                case .notMet: StatusPill(text: "NOT MET", tone: .warning)
+                case .notChecked: StatusPill(text: "NOT CHECKED", tone: .warning)
+                case .unconfirmed, .reference: EmptyView()
+                }
             }
             if requirement.isConfirmed {
                 MonoLabel("Confirmed · \(requirement.confirmedBy ?? "")", color: Palette.positive)
@@ -343,10 +276,8 @@ private struct DimensionForm: View {
     @EnvironmentObject private var store: WorkspaceStore
     @State private var feature = ""
     @State private var measure = "diameter"
-    @State private var nominal = ""
-    @State private var upper = ""
-    @State private var lower = ""
-    @State private var unit = "mm"
+    @State private var draft = DimensionDraft()
+    @State private var nominalEdited = false
     @State private var said = ""
 
     var body: some View {
@@ -361,68 +292,89 @@ private struct DimensionForm: View {
                             }
                         }
                         .labelsHidden()
-                        .onChange(of: feature) { value in prefill(value) }
+                        .onChange(of: feature) { _ in prefill() }
                     }
                     LabeledField(label: "Measures") {
                         Segmented(options: [("diameter", "DIAMETER"), ("length", "DEPTH")], selection: $measure)
+                            .onChange(of: measure) { _ in prefill() }
                     }
                 }
                 HStack(alignment: .top, spacing: 10) {
-                    LabeledField(label: "Nominal") { TextField("20", text: $nominal).fieldStyle().font(Typeface.mono(12)) }
-                    LabeledField(label: "+ Upper") { TextField("0.021", text: $upper).fieldStyle().font(Typeface.mono(12)) }
-                    LabeledField(label: "− Lower") { TextField("0", text: $lower).fieldStyle().font(Typeface.mono(12)) }
+                    LabeledField(label: "Nominal") {
+                        TextField("20", text: Binding(get: { draft.nominal }, set: { draft.nominal = $0; nominalEdited = true }))
+                            .fieldStyle().font(Typeface.mono(12))
+                    }
+                    LabeledField(label: "+ Upper") { TextField("0.021", text: $draft.upper).fieldStyle().font(Typeface.mono(12)) }
+                    LabeledField(label: "− Lower") {
+                        TextField("0", text: $draft.lower).fieldStyle().font(Typeface.mono(12))
+                            .help("Digits alone are recorded below the nominal. Type + to record a lower deviation above it.")
+                    }
                     LabeledField(label: "Unit") {
-                        Segmented(options: [("mm", "MM"), ("um", "µM"), ("in", "IN")], selection: $unit)
+                        Segmented(options: [("mm", "MM"), ("um", "µM"), ("in", "IN")], selection: $draft.unit)
+                            .onChange(of: draft.unit) { _ in prefill() }
                     }
                 }
-                LabeledField(label: "As stated") {
+                LabeledField(label: "As stated · required") {
                     TextField("e.g. Bore 20 H7, from the customer's drawing", text: $said).fieldStyle()
                 }
+                ForEach(draft.problems, id: \.self) { Text($0).font(Typeface.caption).foregroundStyle(Palette.warning) }
                 HStack {
-                    Text(preview).font(Typeface.mono(10.5)).foregroundStyle(Palette.tertiary)
+                    Text(draft.preview).font(Typeface.mono(10.5)).foregroundStyle(Palette.tertiary)
                     Spacer()
                     Button("Record dimension") { submit() }
                         .buttonStyle(PrimaryButtonStyle())
                         .disabled(!valid || store.isBusy("requirements:\(part.id)"))
+                        .help(valid ? "" : "Give the nominal size, each deviation as a number, and the words the requirement was stated in.")
                 }
             }
         }
+        .onAppear(perform: restore)
+        .onChange(of: draft) { _ in keep() }
+        .onChange(of: said) { _ in keep() }
+    }
+
+    /// The form as it stands, kept in the store so a theme change does not lose it.
+    private var kept: KeptDimension {
+        KeptDimension(feature: feature, measure: measure, draft: draft, nominalEdited: nominalEdited, said: said)
+    }
+
+    private func keep() { store.keptDimensions[part.id] = kept }
+
+    private func restore() {
+        guard let saved = store.keptDimensions[part.id] else { return }
+        feature = saved.feature
+        measure = saved.measure
+        draft = saved.draft
+        nominalEdited = saved.nominalEdited
+        said = saved.said
     }
 
     private var valid: Bool {
-        Double(nominal) != nil && Double(upper.isEmpty ? "0" : upper) != nil && Double(lower.isEmpty ? "0" : lower) != nil
-            && !said.trimmingCharacters(in: .whitespaces).isEmpty
+        draft.arguments != nil && !said.trimmingCharacters(in: .whitespaces).isEmpty
     }
 
-    private var lowerValue: Double { abs(Double(lower) ?? 0) }
-
-    private var preview: String {
-        guard let value = Double(nominal) else { return "Enter a nominal size" }
-        let up = Double(upper) ?? 0
-        return "ACCEPTS \(Format.mm(value - lowerValue)) – \(Format.mm(value + up)) \(unit.uppercased())"
-    }
-
-    private func prefill(_ id: String) {
-        guard let feature = inspection?.features.first(where: { $0.id == id }) else { return }
-        if nominal.isEmpty { nominal = Format.mm(measure == "diameter" ? feature.diameter : feature.length) }
+    /// Fills the nominal from the chosen feature, in the chosen unit, until the person types one.
+    private func prefill() {
+        defer { keep() }
+        let chosen = inspection?.features.first(where: { $0.id == feature })
+        draft.prefillNominal(mm: measure == "diameter" ? chosen?.diameter : chosen?.length, edited: nominalEdited)
     }
 
     private func submit() {
-        let lowerText = lowerValue == 0 ? "0 \(unit)" : "-\(Format.mm(lowerValue)) \(unit)"
-        let upperText = "\(upper.isEmpty ? "0" : upper) \(unit)"
+        guard let arguments = draft.arguments else { return }
         let partID = part.id
         let feature = feature.isEmpty ? nil : feature
         let measure = measure
-        let nominalText = "\(nominal) \(unit)"
         let saidText = said
         Task {
-            await store.addDimension(part: partID, nominal: nominalText, upper: upperText, lower: lowerText,
-                                     measure: measure, feature: feature, said: saidText)
+            // The form keeps what was typed until the hub has recorded it.
+            guard await store.addDimension(part: partID, nominal: arguments.nominal, upper: arguments.upper,
+                                           lower: arguments.lower, measure: measure, feature: feature, said: saidText) else { return }
+            draft = DimensionDraft(unit: draft.unit)
+            nominalEdited = false
+            said = ""
+            store.keptDimensions[partID] = nil
         }
-        nominal = ""
-        upper = ""
-        lower = ""
-        said = ""
     }
 }
 
@@ -452,11 +404,12 @@ private struct QuestionsPanel: View {
                                 HStack(spacing: 6) {
                                     TextField("Answer", text: binding(question.id)).fieldStyle()
                                     Button("Answer") {
-                                        let text = answers[question.id] ?? ""
+                                        let text = answers[question.id] ?? store.keptAnswers[question.id] ?? ""
                                         Task { await store.answer(question, with: text) }
                                     }
                                     .buttonStyle(GhostButtonStyle(compact: true))
-                                    .disabled((answers[question.id] ?? "").trimmingCharacters(in: .whitespaces).isEmpty)
+                                    .disabled((answers[question.id] ?? store.keptAnswers[question.id] ?? "").trimmingCharacters(in: .whitespaces).isEmpty
+                                              || store.isBusy("answer:\(question.id)"))
                                 }
                             }
                         }
@@ -466,8 +419,9 @@ private struct QuestionsPanel: View {
         }
     }
 
+    /// Answers being typed are kept in the store too, so a theme change does not lose them.
     private func binding(_ id: String) -> Binding<String> {
-        Binding(get: { answers[id] ?? "" }, set: { answers[id] = $0 })
+        Binding(get: { answers[id] ?? store.keptAnswers[id] ?? "" }, set: { answers[id] = $0; store.keptAnswers[id] = $0 })
     }
 }
 
@@ -480,19 +434,16 @@ struct ManufactureStep: View {
     let next: () -> Void
     @EnvironmentObject private var store: WorkspaceStore
 
-    private var stepModel: Bool {
-        guard let geometry = revision.artifacts["geometry"] else { return false }
-        return store.state.artifacts[geometry]?.mediaType == "model/step"
-    }
+    private var stepModel: Bool { store.state.hasStepModel(revision) }
 
     var body: some View {
         let report = store.dfm(for: revision.id)
         let evidence = store.state.latestEvidence("dfm.check", for: revision.id)
         VStack(alignment: .leading, spacing: Metric.gutter) {
             Panel("Manufacturability", subtitle: "Checks the part against the shop's declared machines: travel, material, and tool diameter and reach.", accessory: {
-                Button { Task { await store.checkDFM(revision.id) } } label: { BusyLabel(title: "Run check", systemImage: "gearshape.2", busy: store.isBusy("dfm:\(revision.id)")) }
+                CommandButton("Run check", systemImage: "gearshape.2", key: "dfm:\(revision.id)",
+                              enabled: !store.profiles.isEmpty && stepModel) { Task { await store.checkDFM(revision.id) } }
                     .buttonStyle(AccentButtonStyle())
-                    .disabled(store.profiles.isEmpty || !stepModel || store.isBusy("dfm:\(revision.id)"))
             }) {
                 if store.profiles.isEmpty {
                     EmptyState(icon: "gearshape.2", title: "No machines declared",
@@ -603,9 +554,8 @@ private struct OptionsPanel: View {
     var body: some View {
         let options = store.options[revision.id]
         Panel("Options", subtitle: "Estimated effects of changes. No CAD is edited and feasibility is not guaranteed.", accessory: {
-            Button { Task { await store.proposeOptions(revision.id) } } label: { BusyLabel(title: "Estimate options", systemImage: "wand.and.stars", busy: store.isBusy("options:\(revision.id)")) }
+            CommandButton("Estimate options", systemImage: "wand.and.stars", key: "options:\(revision.id)") { Task { await store.proposeOptions(revision.id) } }
                 .buttonStyle(GhostButtonStyle())
-                .disabled(store.isBusy("options:\(revision.id)"))
         }) {
             if let options {
                 if options.isEmpty {
@@ -649,16 +599,24 @@ private struct OptionRow: View {
                 }
                 if let before = option.before?.total, let after = option.after?.total {
                     let delta = after.exGST - before.exGST
-                    Text("\(delta >= 0 ? "+" : "−")\(Amount.dollars(abs(delta))) vs now")
+                    let deltaIncl = after.inclGST - before.inclGST
+                    Text("\(delta >= 0 ? "+" : "−")\(Amount.dollars(abs(delta))) ex · \(deltaIncl >= 0 ? "+" : "−")\(Amount.dollars(abs(deltaIncl))) incl vs now")
                         .font(Typeface.mono(10.5)).foregroundStyle(delta > 0 ? Palette.warning : Palette.positive)
                 }
                 if let material = option.proposedMaterial {
-                    Button("Create revision in \(material)") {
-                        Task { await store.revise(revision, material: material, quantity: revision.quantity) }
+                    if store.state.isLatest(revision) {
+                        Button("Create revision in \(material)") {
+                            Task { await store.revise(revision, material: material, quantity: revision.quantity) }
+                        }
+                        .buttonStyle(PrimaryButtonStyle())
+                        .disabled(store.isBusy("revise:\(revision.id)"))
+                        .padding(.top, 4)
+                    } else {
+                        // A revision made from an older one would drop the later revisions' changes.
+                        Text("Switch to the latest revision to create one in \(material).")
+                            .font(Typeface.caption).foregroundStyle(Palette.tertiary).multilineTextAlignment(.trailing)
+                            .fixedSize(horizontal: false, vertical: true).padding(.top, 4)
                     }
-                    .buttonStyle(PrimaryButtonStyle())
-                    .disabled(store.isBusy("revise:\(revision.id)"))
-                    .padding(.top, 4)
                 }
             }
         }
@@ -676,13 +634,15 @@ struct QuoteStep: View {
     let go: (PartStep) -> Void
     @EnvironmentObject private var store: WorkspaceStore
     @State private var quantity = ""
+    /// The refusal of the last "Price this job" on this revision, shown beside the button.
+    @State private var refusal: Banner?
 
     private var checklist: [(String, Bool, PartStep?)] {
         let state = store.state
         return [
             ("Latest revision of the part", part.revisions.last == revision.id, nil),
-            ("Requirements met", state.latestEvidence("requirements.check", for: revision.id)?.passed == true, .requirements),
-            ("Manufacturability passed", state.latestEvidence("dfm.check", for: revision.id)?.passed == true, .manufacture),
+            ("Latest requirements check passed", state.latestEvidence("requirements.check", for: revision.id)?.passed == true, .requirements),
+            ("Latest manufacturability check passed", state.latestEvidence("dfm.check", for: revision.id)?.passed == true, .manufacture),
             ("No open questions", state.questions(for: part.id).allSatisfy { $0.answer != nil }, .requirements),
             ("Price book declared", store.priceBook != nil, nil)
         ]
@@ -706,11 +666,14 @@ struct QuoteStep: View {
                 }
             }
         }
-        .onAppear { if quantity.isEmpty { quantity = revision.quantity.map(String.init) ?? "" } }
+        // The quantity belongs to the revision shown: another revision starts from its own.
+        .onAppear(perform: loadQuantity)
+        .onChange(of: revision.id) { _ in loadQuantity(); refusal = nil }
+        .onChange(of: quantity) { store.keptQuantities[revision.id] = $0 }
     }
 
     private var readiness: some View {
-        Panel("Ready to quote?", subtitle: "The hub refuses a quote until each of these holds.") {
+        Panel("Ready to quote?", subtitle: "These show the latest run of each check. The hub checks them again when the job is priced, and refuses if one is out of date.") {
             VStack(spacing: 8) {
                 ForEach(checklist, id: \.0) { item in
                     HStack(spacing: 10) {
@@ -740,20 +703,36 @@ struct QuoteStep: View {
                     }
                 }
                 Button {
-                    Task { await store.requestQuote(revision.id, quantity: Int(quantity)) }
+                    refusal = nil
+                    Task {
+                        let revisionID = revision.id
+                        let priced = await store.requestQuote(revisionID, quantity: Format.wholeCount(quantity))
+                        if !priced, revisionID == revision.id { refusal = store.failureBanner }
+                    }
                 } label: {
                     BusyLabel(title: "Price this job", systemImage: "dollarsign.circle", busy: store.isBusy("quote:\(revision.id)")).frame(maxWidth: .infinity)
                 }
                 .buttonStyle(AccentButtonStyle())
-                .disabled((Int(quantity) ?? 0) <= 0 || store.isBusy("quote:\(revision.id)"))
+                .disabled((Format.wholeCount(quantity) ?? 0) <= 0 || store.isBusy("quote:\(revision.id)"))
+                if (Format.wholeCount(quantity) ?? 0) <= 0 {
+                    Text("The quantity must be a whole number above zero, in digits only, such as 10.")
+                        .font(Typeface.caption).foregroundStyle(Palette.warning).fixedSize(horizontal: false, vertical: true)
+                }
+                SheetFailure(banner: refusal)
                 Text("NZD, from the shop's declared rates. A quote is void once a newer revision exists.")
                     .font(Typeface.caption).foregroundStyle(Palette.tertiary).fixedSize(horizontal: false, vertical: true)
             }
         }
     }
 
+    private func loadQuantity() {
+        quantity = store.keptQuantities[revision.id] ?? revision.quantity.map(String.init) ?? ""
+    }
+
     private func step(_ delta: Int) {
-        quantity = String(max(1, (Int(quantity) ?? 0) + delta))
+        let current = Format.wholeCount(quantity) ?? 0
+        let (next, overflow) = current.addingReportingOverflow(delta)
+        quantity = String(overflow || next > Int(UInt32.max) ? max(1, current) : max(1, next))
     }
 }
 
@@ -774,6 +753,7 @@ struct QuoteCard: View {
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
                             Text(Amount.dollars(total.exGST)).font(.system(size: 40, weight: .medium)).tracking(-1)
                                 .foregroundStyle(Palette.text).monospacedDigit()
+                                .lineLimit(1).minimumScaleFactor(0.5)
                             Text("ex GST").font(Typeface.ui(13, .medium)).foregroundStyle(Palette.secondary)
                         }
                         Text("\(Amount.dollars(total.inclGST)) incl GST  ·  GST \(Amount.dollars(total.gst))")
@@ -870,7 +850,8 @@ struct QuoteStatusPill: View {
         case "valid": StatusPill(text: "VALID", tone: .positive)
         case "expired": StatusPill(text: "EXPIRED", tone: .warning)
         case "void": StatusPill(text: "VOID", tone: .critical)
-        default: StatusPill(text: "CHECKING", tone: .neutral)
+        case nil: StatusPill(text: "CHECKING", tone: .neutral)
+        default: StatusPill(text: "UNKNOWN", tone: .neutral)
         }
     }
 }

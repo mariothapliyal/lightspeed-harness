@@ -5,101 +5,25 @@
 
 #![allow(clippy::unwrap_used, clippy::panic)]
 
-use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use harness_core::build::BuildCommand;
-use harness_core::hub::Clock;
 use harness_core::product::ProductCommand;
 use harness_core::sourcing::SourcingCommand;
 use harness_core::verification::VerificationCommand;
-use harness_core::{
-    ActorId, BuildId, CatalogueId, Command, Context, Digest, Hub, ProductId, Role, TenantId,
-    ToolResult,
-};
+use harness_core::{BuildId, Command, Context, Digest, Hub, ProductId, TenantId, ToolResult};
 use serde_json::{json, Value};
 
-const START: u64 = 1_796_000_000_000;
-const DAY_MS: u64 = 86_400_000;
-
-struct ControlledClock(Arc<AtomicU64>);
-
-impl Clock for ControlledClock {
-    fn now_ms(&self) -> u64 {
-        self.0.load(Ordering::Relaxed)
-    }
-}
-
-fn open(root: &Path, clock: &Arc<AtomicU64>) -> Hub {
-    Hub::with_clock(root, Box::new(ControlledClock(Arc::clone(clock))))
-}
-
-fn actor(name: &str) -> Context {
-    Context {
-        tenant: TenantId::parse("lightspeed").unwrap(),
-        actor: ActorId::parse(name).unwrap(),
-        role: Role::Staff,
-        run: None,
-    }
-}
-
-fn ok(result: ToolResult) -> ToolResult {
-    assert!(result.ok, "{result:#?}");
-    result
-}
-
-fn refused(result: &ToolResult, needle: &str) {
-    assert!(!result.ok, "accepted: {result:#?}");
-    assert!(
-        result.summary.contains(needle),
-        "{:?} does not mention {needle:?}",
-        result.summary
-    );
-    assert!(result.recovery_hint.is_some());
-}
-
-fn product(hub: &Hub, who: &str, command: ProductCommand) -> ToolResult {
-    hub.execute(&actor(who), Command::Product(command))
-}
-
-fn verify(hub: &Hub, who: &str, command: VerificationCommand) -> ToolResult {
-    product(hub, who, ProductCommand::Verify(command))
-}
-
-fn digest(result: &ToolResult, key: &str) -> Digest {
-    Digest::parse(result.metadata[key].as_str().unwrap()).unwrap()
-}
-
-fn stand() -> ProductId {
-    ProductId::parse("stand").unwrap()
-}
+mod common;
+use common::*;
 
 fn catalogue(hub: &Hub, id: &str, name: &str) {
-    ok(product(
+    common::catalogue(
         hub,
-        "mario",
-        ProductCommand::Sourcing(SourcingCommand::AddCatalogueItem {
-            item: CatalogueId::parse(id).unwrap(),
-            content: serde_json::from_value(json!({ "name": name, "class": "hardware", "attributes": { "size": { "text": "M5" } } })).unwrap(),
-        }),
-    ));
-}
-
-fn revise(hub: &Hub, parent: Option<Digest>, lines: Value) -> Digest {
-    digest(
-        &ok(product(
-            hub,
-            "mario",
-            ProductCommand::Revise {
-                change: None,
-                product: stand(),
-                parent,
-                lines: serde_json::from_value(lines).unwrap(),
-            },
-        )),
-        "product_revision",
-    )
+        id,
+        json!({ "name": name, "class": "hardware", "attributes": { "size": { "text": "M5" } } }),
+    );
 }
 
 fn screw_line() -> Value {
@@ -108,13 +32,7 @@ fn screw_line() -> Value {
 
 /// A stand of four screws, with a matching offer: one pack costs $10.00 ex GST and takes 3 days.
 fn fixture(hub: &Hub) -> Digest {
-    ok(product(
-        hub,
-        "mario",
-        ProductCommand::Sourcing(SourcingCommand::DeclarePolicy {
-            content: serde_json::from_value(json!({ "offer_validity_days": 30, "gst_basis_points": 1500, "approvers": ["mario", "priya"] })).unwrap(),
-        }),
-    ));
+    ok(declare_policy(hub, "mario", &["mario", "priya"]));
     catalogue(hub, "screw", "M5 screw");
     ok(product(
         hub,
@@ -140,26 +58,6 @@ fn fixture(hub: &Hub) -> Digest {
         },
     ));
     revise(hub, None, json!([screw_line()]))
-}
-
-/// Proposes a requirement as an agent and has Mario confirm it.
-fn require(hub: &Hub, content: Value) -> Digest {
-    let added = ok(verify(
-        hub,
-        "agent-1",
-        VerificationCommand::AddRequirement {
-            content: serde_json::from_value(content).unwrap(),
-        },
-    ));
-    let requirement = digest(&added, "requirement");
-    ok(verify(
-        hub,
-        "mario",
-        VerificationCommand::ConfirmRequirement {
-            requirement: requirement.clone(),
-        },
-    ));
-    requirement
 }
 
 fn cost_requirement() -> Value {
@@ -301,7 +199,7 @@ fn a_requirement_is_verified_only_for_the_exact_revision_and_goes_stale_on_a_cha
     assert_eq!(ran.metadata["passed"], true);
     assert_eq!(
         ran.metadata["checks"][0]["finding"],
-        "Cost to buy 1 is $10.00 ex GST; the limit is $12.00 ex GST."
+        "Cost to buy 1 is $10.00 ex GST ($11.50 incl GST); the limit is $12.00 ex GST ($13.80 incl GST)."
     );
     // A measured result names the built unit and the stored data.
     ok(test_result(&hub, &load, &first, "unit-1", true));
@@ -478,7 +376,11 @@ fn a_different_answer_to_an_assumption_marks_what_rested_on_it_as_stale() {
     // Answered differently: everything that rested on it is stale.
     let differed = ok(answer("priya", &wall, Some("Concrete block.")));
     assert_eq!(differed.metadata["confirmed"], false);
-    assert_eq!(differed.metadata["stale_product_revisions"], json!([first]));
+    assert_eq!(
+        differed.metadata["stale_product_revisions"],
+        json!([first, second])
+    );
+    assert!(differed.summary.contains("2 product revision(s)"));
     refused(&answer("mario", &wall, None), "already answered");
     for revision in [&first, &second] {
         let stale = matrix(&hub, revision);
@@ -521,6 +423,29 @@ fn a_bad_requirement_result_or_assumption_is_refused_and_writes_nothing() {
         }]),
     );
     ok(test_result(&hub, &load, &first, "unit-1", true));
+    // An assumption about another product.
+    ok(product(
+        &hub,
+        "mario",
+        ProductCommand::Create {
+            product: ProductId::parse("shelf").unwrap(),
+            name: "Shelf".into(),
+        },
+    ));
+    let elsewhere = digest(
+        &ok(verify(
+            &hub,
+            "agent-1",
+            VerificationCommand::RecordAssumption {
+                content: serde_json::from_value(
+                    json!({ "product": "shelf", "question": "How deep?", "assumed": "300 mm." }),
+                )
+                .unwrap(),
+                revisions: vec![],
+            },
+        )),
+        "assumption",
+    );
     let data = hub
         .state(&actor("mario").tenant)
         .unwrap()
@@ -553,8 +478,11 @@ fn a_bad_requirement_result_or_assumption_is_refused_and_writes_nothing() {
     };
     let result = |requirement: &Digest, revision: &Digest, build: Value, artifact: Value| json!({ "requirement": requirement, "product_revision": revision, "passed": true, "finding": "ok", "build": build, "artifact": artifact });
     let unknown = Digest::of(b"never stored");
+    let mut naming_another = result(&load, &first, json!("unit-1"), json!(data));
+    naming_another["assumptions"] = json!([elsewhere]);
     let cases = [
         (add(cost_requirement()), "already exists"),
+        (record(naming_another), "is about product shelf"),
         (
             add(json!({ "product": "missing", "statement": "x", "source": "y" })),
             "not found",
@@ -724,4 +652,251 @@ fn a_bad_requirement_result_or_assumption_is_refused_and_writes_nothing() {
         })),
     );
     assert!(!theirs.ok);
+}
+
+#[test]
+fn a_rejected_assumption_stops_at_the_first_revision_recorded_after_the_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START));
+    let hub = open(dir.path(), &clock);
+    let first = fixture(&hub);
+    let cost = require(&hub, cost_requirement());
+    let wall = digest(
+        &ok(verify(
+            &hub,
+            "agent-1",
+            VerificationCommand::RecordAssumption {
+                content: serde_json::from_value(json!({ "product": "stand", "question": "What is the wall made of?", "assumed": "Timber studs." })).unwrap(),
+                revisions: vec![first.clone()],
+            },
+        )),
+        "assumption",
+    );
+    // A child recorded before the answer rests on it through its parent.
+    let second = revise(&hub, Some(first.clone()), json!([screw_line()]));
+    ok(verify(
+        &hub,
+        "priya",
+        VerificationCommand::AnswerAssumption {
+            assumption: wall.clone(),
+            answer: Some("Concrete block.".into()),
+        },
+    ));
+    // The revision made for the real answer is free of it.
+    let third = revise(&hub, Some(second.clone()), json!([screw_line()]));
+    let fresh = matrix(&hub, &third);
+    assert_eq!(fresh.metadata["rejected_assumptions"], json!([]));
+    ok(run_checks(&hub, &third));
+    assert_eq!(
+        state_of(&matrix(&hub, &third), &cost),
+        "verified_by_analysis"
+    );
+    for revision in [&first, &second] {
+        let stale = matrix(&hub, revision);
+        assert_eq!(stale.metadata["rejected_assumptions"], json!([wall]));
+    }
+    // Nothing may rest on an assumption that was answered differently.
+    refused(
+        &verify(
+            &hub,
+            "agent-1",
+            VerificationCommand::RestOn {
+                assumption: wall.clone(),
+                revision: third.clone(),
+            },
+        ),
+        "answered differently",
+    );
+
+    let live = hub.state(&actor("mario").tenant).unwrap();
+    let reopened = open(dir.path(), &clock);
+    assert_eq!(reopened.verify(&actor("mario").tenant).unwrap(), live);
+}
+
+#[test]
+fn a_forged_result_whose_kind_of_truth_does_not_fit_its_method_fails_replay() {
+    use harness_core::product::ProductEvent;
+    use harness_core::state::TenantState;
+    use harness_core::verification::{
+        Bound, Method, Outcome, ResultContent, Truth, VerificationEvent,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START));
+    let hub = open(dir.path(), &clock);
+    let first = fixture(&hub);
+    let cost = require(&hub, cost_requirement());
+    let demo = require(
+        &hub,
+        json!({ "product": "stand", "statement": "Fits the bench.", "source": "Mario", "method": "demonstration" }),
+    );
+    let honest = honest(dir.path());
+    // Each forged entry is replayed on its own after the honest log.
+    let forge = |content: ResultContent| {
+        TenantState::replay(&forged(
+            dir.path(),
+            &honest,
+            "priya",
+            START,
+            vec![ProductEvent::Verification {
+                record: VerificationEvent::ResultRecorded { content },
+            }],
+        ))
+        .unwrap_err()
+        .to_string()
+    };
+    let result = |requirement: &Digest, method, outcome, truth, by_hub| ResultContent {
+        requirement: requirement.clone(),
+        product_revision: first.clone(),
+        method,
+        outcome,
+        truth,
+        by_hub,
+        finding: "Forged.".into(),
+        bound: Bound::default(),
+        build: None,
+        artifact: None,
+        assumptions: Vec::new(),
+    };
+    // A hub cost check is inferred, never measured.
+    let error = forge(result(
+        &cost,
+        Method::Analysis,
+        Outcome::Passed,
+        Truth::Measured,
+        true,
+    ));
+    assert!(error.contains("truth"), "{error}");
+    // A demonstration is reported, and a person's result passes or fails.
+    let error = forge(result(
+        &demo,
+        Method::Demonstration,
+        Outcome::Passed,
+        Truth::Measured,
+        false,
+    ));
+    assert!(error.contains("truth"), "{error}");
+    let error = forge(result(
+        &demo,
+        Method::Demonstration,
+        Outcome::Uncertain,
+        Truth::Reported,
+        false,
+    ));
+    assert!(error.contains("passes or fails"), "{error}");
+}
+
+#[test]
+fn a_lead_time_check_decides_from_current_offers_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START));
+    let hub = open(dir.path(), &clock);
+    let first = fixture(&hub);
+    let within = require(
+        &hub,
+        json!({ "product": "stand", "statement": "All parts arrive within 5 days.", "source": "Brief", "method": "analysis", "check": { "check": "lead_time_at_most", "build_quantity": 1, "days": 5 } }),
+    );
+    let tight = require(
+        &hub,
+        json!({ "product": "stand", "statement": "All parts arrive within 2 days.", "source": "Brief", "method": "analysis", "check": { "check": "lead_time_at_most", "build_quantity": 1, "days": 2 } }),
+    );
+    // The offer takes 3 days: within 5, over 2.
+    ok(run_checks(&hub, &first));
+    let ran = matrix(&hub, &first);
+    assert_eq!(state_of(&ran, &within), "verified_by_analysis");
+    assert_eq!(state_of(&ran, &tight), "failed");
+    // Once the offer is stale, the check cannot decide from it.
+    clock.store(START + 30 * DAY_MS, Ordering::Relaxed);
+    let rerun = ok(run_checks(&hub, &first));
+    let finding = rerun.metadata["checks"][0]["finding"].as_str().unwrap();
+    assert!(finding.contains("stale"), "{finding}");
+    assert_eq!(rerun.metadata["checks"][0]["outcome"], "uncertain");
+    assert_eq!(rerun.metadata["passed"], false);
+}
+
+#[test]
+fn a_lead_time_result_goes_stale_when_the_roll_up_would_pick_another_offer() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START));
+    let hub = open(dir.path(), &clock);
+    let first = fixture(&hub);
+    let within = require(
+        &hub,
+        json!({ "product": "stand", "statement": "All parts arrive within 5 days.", "source": "Brief", "method": "analysis", "check": { "check": "lead_time_at_most", "build_quantity": 1, "days": 5 } }),
+    );
+    ok(run_checks(&hub, &first));
+    assert_eq!(
+        state_of(&matrix(&hub, &first), &within),
+        "verified_by_analysis"
+    );
+    // A cheaper offer that takes 10 days: the roll-up now picks it, and a
+    // re-run would fail.
+    ok(product(
+        &hub,
+        "agent-1",
+        ProductCommand::Sourcing(SourcingCommand::RecordOffer {
+            spec: serde_json::from_value(json!({
+                "item": { "catalogue": "screw" }, "supplier": "slow-co", "url": "https://example.com/m5-slow",
+                "price": { "minor_units": 900, "currency": "NZD", "gst": "included" },
+                "pack": { "value": 50, "unit": "each" }, "lead_time_days": 10,
+                "attributes": { "size": { "text": "M5" } }
+            }))
+            .unwrap(),
+            capture: b"<html>50 for $9.00</html>".to_vec(),
+            capture_media_type: "text/html".into(),
+        }),
+    ));
+    let now = matrix(&hub, &first);
+    assert_eq!(state_of(&now, &within), "stale");
+    let row = now.metadata["requirements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["requirement"] == within.as_str())
+        .unwrap()
+        .clone();
+    assert!(
+        row["reason"]
+            .as_str()
+            .unwrap()
+            .contains("the cost would now be worked out from other offers or quotes"),
+        "{row:#}"
+    );
+    // The impact report names the same cause for a result of the old revision.
+    let second = revise(
+        &hub,
+        Some(first.clone()),
+        json!([screw_line(), {
+            "designator": "F2", "item": { "catalogue": "screw" }, "quantity": { "value": 1, "unit": "each" }, "route": "buy"
+        }]),
+    );
+    let impact = ok(product(
+        &hub,
+        "agent-1",
+        ProductCommand::Impact {
+            from: first.clone(),
+            to: second,
+        },
+    ));
+    let entry = impact.metadata["requirements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["requirement"] == within.as_str())
+        .unwrap()
+        .clone();
+    assert_eq!(entry["class"], "basis_changed", "{entry:#}");
+    assert!(
+        entry["causes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|cause| cause == "the cost would now be worked out from other offers or quotes"),
+        "{entry:#}"
+    );
+    // A re-run records the new pick and is current again.
+    ok(run_checks(&hub, &first));
+    assert_eq!(state_of(&matrix(&hub, &first), &within), "failed");
+    let state = hub.state(&actor("mario").tenant).unwrap();
+    assert_eq!(hub.verify(&actor("mario").tenant).unwrap(), state);
 }

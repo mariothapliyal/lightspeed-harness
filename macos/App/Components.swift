@@ -7,10 +7,12 @@ import SwiftUI
 struct MonoLabel: View {
     let text: String
     var color: Color = Palette.tertiary
+    var lines = 1
 
-    init(_ text: String, color: Color = Palette.tertiary) {
+    init(_ text: String, color: Color = Palette.tertiary, lines: Int = 1) {
         self.text = text
         self.color = color
+        self.lines = lines
     }
 
     var body: some View {
@@ -18,7 +20,8 @@ struct MonoLabel: View {
             .font(Typeface.mono(10, .medium))
             .tracking(0.9)
             .foregroundStyle(color)
-            .lineLimit(1)
+            .lineLimit(lines)
+            .fixedSize(horizontal: false, vertical: lines > 1)
     }
 }
 
@@ -73,10 +76,6 @@ struct CardBackground: ViewModifier {
 extension View {
     func card(padding: CGFloat = Metric.gutter, fill: Color = Palette.card) -> some View {
         modifier(CardBackground(padding: padding, fill: fill))
-    }
-
-    func hairlineBorder(radius: CGFloat = Metric.smallRadius) -> some View {
-        overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(Palette.hairline))
     }
 }
 
@@ -198,7 +197,6 @@ struct Meter: View {
     let label: String
     let fraction: Double
     let value: String
-    @Environment(\.accent) private var accent
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
@@ -283,12 +281,8 @@ struct PrimaryButtonStyle: ButtonStyle {
     }
 }
 
-/// The emphasised action of a screen. Uses the theme's primary colour.
-struct AccentButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        ButtonChrome(label: configuration.label, kind: .primary, compact: false, isPressed: configuration.isPressed)
-    }
-}
+/// The emphasised action of a screen. Uses the theme's primary colour, as the primary style does.
+typealias AccentButtonStyle = PrimaryButtonStyle
 
 struct GhostButtonStyle: ButtonStyle {
     var compact = false
@@ -331,6 +325,65 @@ struct BusyLabel: View {
             Text(title)
         }
         .animation(.easeOut(duration: 0.15), value: busy)
+    }
+}
+
+/// A button for one hub command. The key names the command in `WorkspaceStore.perform`: while it runs the
+/// icon is a spinner and the button is off. `enabled` is the caller's own condition; each caller keeps its
+/// own `.buttonStyle` and `.help`.
+struct CommandButton: View {
+    @EnvironmentObject private var store: WorkspaceStore
+    let title: String
+    let systemImage: String
+    let key: String
+    var enabled = true
+    let action: () -> Void
+
+    init(_ title: String, systemImage: String, key: String, enabled: Bool = true, action: @escaping () -> Void) {
+        self.title = title
+        self.systemImage = systemImage
+        self.key = key
+        self.enabled = enabled
+        self.action = action
+    }
+
+    var body: some View {
+        let busy = store.isBusy(key)
+        Button(action: action) { BusyLabel(title: title, systemImage: systemImage, busy: busy) }
+            .disabled(!enabled || busy)
+    }
+}
+
+/// The picker for which revision of a part or product is shown. The callers add their own help and label.
+struct RevisionMenu: View {
+    let revisions: [String]
+    let shown: String
+    let number: Int
+    let isLatest: Bool
+    let pick: (String) -> Void
+
+    var body: some View {
+        Menu {
+            ForEach(Array(revisions.enumerated().reversed()), id: \.element) { index, id in
+                Button {
+                    pick(id)
+                } label: {
+                    Text("Rev \(index + 1) · \(Format.short(id))\(id == revisions.last ? " · latest" : "")")
+                }
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Circle().fill(isLatest ? Palette.positive : Palette.warning).frame(width: 6, height: 6)
+                Text("REV \(number) · \(Format.short(shown))").font(Typeface.mono(11, .medium))
+            }
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Palette.raised))
+        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Palette.hairline))
+        .hoverWash()
     }
 }
 

@@ -11,6 +11,7 @@ struct NavItem: Identifiable {
     static let all: [NavItem] = [
         NavItem(route: .overview, title: "Overview", icon: "square.grid.2x2"),
         NavItem(route: .parts, title: "Parts", icon: "cube"),
+        NavItem(route: .products, title: "Products", icon: "shippingbox"),
         NavItem(route: .quotes, title: "Quotes", icon: "doc.text"),
         NavItem(route: .shop, title: "Shop", icon: "gearshape.2"),
         NavItem(route: .research, title: "Research", icon: "flask"),
@@ -20,6 +21,7 @@ struct NavItem: Identifiable {
     @MainActor
     func isSelected(in store: WorkspaceStore) -> Bool {
         if case .part = store.route { return route == .parts }
+        if case .product = store.route { return route == .products }
         return store.route == route
     }
 }
@@ -117,6 +119,20 @@ struct RibbonBar: View {
         return store.revision(for: part)
     }
 
+    /// Manufacturability needs a feature-bearing STEP model, as on the step page.
+    private var hasStepModel: Bool { revision.map(store.state.hasStepModel) ?? false }
+
+    /// Whether a tool can run now: a revision is open and the same command is not already running.
+    private func ready(_ key: (RevisionRecord) -> String) -> Bool {
+        guard let revision else { return false }
+        return !store.isBusy(key(revision))
+    }
+
+    /// Why a tool that needs an open revision is off, for its help text.
+    private func why(_ key: (RevisionRecord) -> String) -> String {
+        revision == nil ? "Open a part first." : "This is already running."
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 2) {
@@ -142,31 +158,37 @@ struct RibbonBar: View {
             HStack(alignment: .top, spacing: 0) {
                 group("File") {
                     tool("Import", "square.and.arrow.down") { store.importRequest = ImportRequest() }
-                    tool("Revision", "doc.badge.plus", enabled: revision != nil) {
+                    tool("Revision", "doc.badge.plus", enabled: revision != nil, reason: "Open a part first.") {
                         if let revision { store.importRequest = ImportRequest(existingPart: revision.part) }
                     }
                 }
                 group("Measure") {
-                    tool("Inspect", "viewfinder", enabled: revision != nil) {
+                    tool("Inspect", "viewfinder", enabled: ready { "inspect:\($0.id)" }, reason: why { "inspect:\($0.id)" }) {
                         if let revision { Task { await store.inspect(revision.id) } }
                     }
                 }
                 group("Make") {
-                    tool("Run DFM", "gearshape.2", enabled: revision != nil && !store.profiles.isEmpty) {
+                    tool("Run DFM", "gearshape.2", enabled: ready { "dfm:\($0.id)" } && hasStepModel && !store.profiles.isEmpty,
+                         reason: revision == nil ? "Open a part first."
+                             : (!hasStepModel ? "Needs a STEP model of this revision."
+                                : (store.profiles.isEmpty ? "Declare a machine in Shop first." : "This is already running."))) {
                         if let revision { Task { await store.checkDFM(revision.id) } }
                     }
-                    tool("Options", "list.bullet.indent", enabled: revision != nil) {
+                    tool("Options", "list.bullet.indent", enabled: ready { "options:\($0.id)" }, reason: why { "options:\($0.id)" }) {
                         if let revision { Task { await store.proposeOptions(revision.id) } }
                     }
                 }
                 group("Commercial") {
-                    tool("Quote", "doc.text", enabled: revision != nil) {
-                        if let revision { Task { await store.requestQuote(revision.id, quantity: revision.quantity) } }
+                    tool("Quote", "doc.text", enabled: ready { "quote:\($0.id)" }, reason: why { "quote:\($0.id)" }) {
+                        if let revision {
+                            let quantity = Format.quoteQuantity(typed: store.keptQuantities[revision.id], revision: revision.quantity)
+                            Task { await store.requestQuote(revision.id, quantity: quantity) }
+                        }
                     }
                     tool("Quotes", "tray.full") { store.route = .quotes }
                 }
                 group("Ledger", last: true) {
-                    tool("Verify", "checkmark.shield") { Task { await store.verify() } }
+                    tool("Verify", "checkmark.shield", enabled: !store.isBusy("verify"), reason: "This is already running.") { Task { await store.verify() } }
                     tool("Reveal", "folder") { store.revealDataFolder() }
                 }
                 Spacer()
@@ -186,7 +208,8 @@ struct RibbonBar: View {
         .overlay(alignment: .trailing) { if !last { Rectangle().fill(Palette.hairline).frame(width: 1) } }
     }
 
-    private func tool(_ title: String, _ icon: String, enabled: Bool = true, action: @escaping () -> Void) -> some View {
+    private func tool(_ title: String, _ icon: String, enabled: Bool = true, reason: String? = nil,
+                      action: @escaping () -> Void) -> some View {
         Button(action: action) {
             VStack(spacing: 4) {
                 Image(systemName: icon).font(.system(size: 17, weight: .light))
@@ -202,6 +225,7 @@ struct RibbonBar: View {
         .disabled(!enabled)
         .opacity(enabled ? 1 : 0.4)
         .accessibilityLabel(title)
+        .help(enabled ? "" : (reason ?? ""))
     }
 }
 
@@ -313,7 +337,14 @@ struct ModelTree: View {
                 statusSquare(store.quoteStatus[quote.id] == "valid" ? .positive : .neutral)
                 Text("Quote \(Format.short(quote.id))").font(Typeface.ui(11.5))
                 Spacer()
-                Text(quote.price?.total.map { Amount.dollars($0.exGST) } ?? "").font(Typeface.mono(11))
+                if let total = quote.price?.total {
+                    // Two lines, ex GST first: both figures do not fit the tree's width on one.
+                    VStack(alignment: .trailing, spacing: 1) {
+                        Text("\(Amount.dollars(total.exGST)) ex").foregroundStyle(Palette.text)
+                        Text("\(Amount.dollars(total.inclGST)) incl").foregroundStyle(Palette.secondary)
+                    }
+                    .font(Typeface.mono(10.5)).lineLimit(1).minimumScaleFactor(0.8)
+                }
             } action: { store.route = .quotes }
         }
     }
@@ -356,9 +387,10 @@ struct StatusBar: View {
             }
             Text("tenant \(store.tenant)")
             Text("shop \(store.shopTenant)")
-            Text("seq \(store.state.seq)\(store.verifyResult?.ok == true ? " · verified" : "")")
+            Text("seq \(store.state.seq)\(store.verifyResult.map { " · \($0.status(seq: store.state.seq))" } ?? "")")
             Spacer()
             if case .part(let id) = store.route { Text("part \(id)") }
+            if case .product(let id) = store.route { Text("product \(id)") }
             Text("units mm")
             Text(store.harnessVersion.isEmpty ? "lsh" : store.harnessVersion)
         }
@@ -429,11 +461,13 @@ struct LedgerButton: View {
 
     private var text: String {
         guard let result = store.verifyResult else { return "VERIFY LEDGER" }
-        return result.ok ? "LEDGER VERIFIED" : "LEDGER FAILED"
+        if !result.ok { return "LEDGER FAILED" }
+        return result.isCurrent(seq: store.state.seq) ? "LEDGER VERIFIED" : "VERIFIED AT \(result.eventCount)"
     }
 
     private var color: Color {
         guard let result = store.verifyResult else { return Palette.tertiary }
-        return result.ok ? Palette.positive : Palette.critical
+        if !result.ok { return Palette.critical }
+        return result.isCurrent(seq: store.state.seq) ? Palette.positive : Palette.tertiary
     }
 }

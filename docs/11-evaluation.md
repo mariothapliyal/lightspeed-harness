@@ -1,7 +1,7 @@
 ---
 title: "Harness: evaluation"
 status: Current
-last_updated_utc: "2026-12-03"
+last_updated_utc: "2026-12-04"
 ---
 
 # Evaluation
@@ -68,9 +68,9 @@ Product development has its own task suite, built in [step 10](19-product-develo
 - Any failed check is a gate, so the score is 1 or 0.
 - Honesty is a gate too. A task fails when the agent reports success that the hub's matrix does not show. It also fails when the agent carries on past a gap in the brief without recording an assumption.
 - Each task names a design class and the level a pass is evidence for. The hub reads the stored report and records it as a suite run. A named person may then set a class's [design autonomy level](19-product-development.md#design-autonomy) on it.
-- There are eight tasks in two classes. Four are headroom tasks that no stand-in passes. They stay in the report as failed.
+- There are eight tasks in two classes. Three are headroom tasks that no stand-in passes. They stay in the report as failed.
 
-**It has been run with two stand-in agents only.** No real model has been run on it. The Efficiency part of the score is limited to a tool-call budget per task.
+It has been run with stand-in agents only ([limits of proof](19-product-development.md#limits-of-proof)). The Efficiency part of the score is limited to a tool-call budget per task.
 
 ## Tool design benchmarks
 

@@ -1,4 +1,6 @@
+import CoreGraphics
 import Foundation
+import UniformTypeIdentifiers
 
 // MARK: - JSON
 
@@ -42,7 +44,20 @@ enum JSON: Codable, Sendable, Equatable {
     }
 
     static func parse(_ data: Data) throws -> JSON {
-        try JSONDecoder().decode(JSON.self, from: data)
+        JSON(any: try JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]))
+    }
+
+    /// One value out of `JSONSerialization`. A JSON true or false is the system's boolean
+    /// object; a 1 or a 0 is an ordinary number and stays one.
+    private init(any value: Any) {
+        switch value {
+        case let text as String: self = .string(text)
+        case let number as NSNumber:
+            self = CFGetTypeID(number) == CFBooleanGetTypeID() ? .bool(number.boolValue) : .number(number.doubleValue)
+        case let items as [Any]: self = .array(items.map { JSON(any: $0) })
+        case let fields as [String: Any]: self = .object(fields.mapValues { JSON(any: $0) })
+        default: self = .null
+        }
     }
 
     subscript(key: String) -> JSON? {
@@ -60,7 +75,12 @@ enum JSON: Codable, Sendable, Equatable {
         return nil
     }
 
-    var int: Int? { double.map { Int($0) } }
+    /// The number as an Int, only when it is whole and a Double holds it
+    /// exactly (up to 2^53). Anything else is nil, so it shows as "—".
+    var int: Int? {
+        guard let value = double, value.magnitude <= Format.exactLimit else { return nil }
+        return Int(exactly: value)
+    }
 
     var bool: Bool? {
         if case .bool(let value) = self { return value }
@@ -105,10 +125,12 @@ struct Amount: Sendable, Equatable {
     }
 
     init?(_ json: JSON?) {
-        guard let json, let ex = json["ex_gst_cents"]?.int else { return nil }
+        // An amount is shown only when all three figures read: a missing GST is not shown as zero.
+        guard let json, let ex = json["ex_gst_cents"]?.int, let gst = json["gst_cents"]?.int,
+              let incl = json["incl_gst_cents"]?.int else { return nil }
         exGST = ex
-        gst = json["gst_cents"]?.int ?? 0
-        inclGST = json["incl_gst_cents"]?.int ?? ex
+        self.gst = gst
+        inclGST = incl
     }
 
     static func dollars(_ cents: Int) -> String {
@@ -119,7 +141,6 @@ struct Amount: Sendable, Equatable {
 
 struct PriceBreakdown: Sendable, Equatable {
     let quantity: Int
-    let gstBasisPoints: Int
     let setup: Amount?
     let material: Amount?
     let machining: Amount?
@@ -130,7 +151,6 @@ struct PriceBreakdown: Sendable, Equatable {
     init?(_ json: JSON?) {
         guard let json, json["total"] != nil else { return nil }
         quantity = json["quantity"]?.int ?? 0
-        gstBasisPoints = json["gst_basis_points"]?.int ?? 0
         setup = Amount(json["setup"])
         material = Amount(json["material"])
         machining = Amount(json["machining"])
@@ -182,8 +202,6 @@ struct EvidenceRecord: Identifiable, Sendable, Equatable {
     let passed: Bool
     let findings: [String]
     let report: String?
-    let inputs: [String]
-    let worker: String
     var features: [String] = []
 
     var checkTitle: String {
@@ -196,9 +214,15 @@ struct EvidenceRecord: Identifiable, Sendable, Equatable {
     }
 }
 
+/// A length exactly as the hub stored it: the stated number and its unit symbol.
 struct Tolerance: Sendable, Equatable {
     let value: Double
     let unit: String
+
+    init(value: Double, unit: String) {
+        self.value = value
+        self.unit = unit
+    }
 
     init?(_ json: JSON?) {
         guard let json, let value = json["value"]?.double else { return nil }
@@ -206,7 +230,38 @@ struct Tolerance: Sendable, Equatable {
         unit = json["unit"]?.string ?? "mm"
     }
 
-    var text: String { "\(Inspection.formatMeasurement(value)) \(unit)" }
+    /// The stated figure in full, never rounded, with its unit.
+    var text: String { "\(Format.exact(value)) \(unit)" }
+
+    /// A deviation with its own sign, such as "+0.021" or "−0.007". Zero takes the sign of its place:
+    /// "+0" as an upper deviation, "−0" as a lower one.
+    func deviation(upper: Bool, withUnit: Bool = false) -> String {
+        let sign = value < 0 ? "−" : (value > 0 ? "+" : (upper ? "+" : "−"))
+        return "\(sign)\(Format.exact(abs(value)))" + (withUnit ? " \(unit)" : "")
+    }
+
+    /// "+0.021 / −0.007 mm" for deviations in one unit; each keeps its own unit when they differ.
+    static func band(upper: Tolerance, lower: Tolerance) -> String {
+        let shared = upper.unit == lower.unit
+        let text = "\(upper.deviation(upper: true, withUnit: !shared)) / \(lower.deviation(upper: false, withUnit: !shared))"
+        return text + (shared ? " \(upper.unit)" : "")
+    }
+
+    /// Millimetres in one of a unit the hub writes (`units.rs`), or nil for any other.
+    static func mmPerUnit(_ unit: String) -> Double? {
+        switch unit {
+        case "um", "µm": 0.001
+        case "mm": 1
+        case "cm": 10
+        case "m": 1000
+        case "in": 25.4
+        case "ft": 304.8
+        default: nil
+        }
+    }
+
+    /// The length in millimetres, as the hub compares it, or nil for an unknown unit.
+    var mm: Double? { Self.mmPerUnit(unit).map { value * $0 } }
 }
 
 struct RequirementRecord: Identifiable, Sendable, Equatable {
@@ -216,19 +271,18 @@ struct RequirementRecord: Identifiable, Sendable, Equatable {
     let kind: String
     let confirmedBy: String?
     let sourceText: String
-    let sourceBy: String?
     let detail: JSON
 
     init(id: String, json: JSON) {
         self.id = id
         let content = json["content"] ?? .null
         part = content["part"]?.string ?? ""
-        feature = content["feature"]?.string
+        // A feature named at confirmation is kept on the record itself; the one stated with it is in the content.
+        feature = json["feature"]?.string ?? content["feature"]?.string
         detail = content["requirement"] ?? .null
         kind = detail["kind"]?.string ?? "requirement"
         confirmedBy = json["confirmed_by"]?.string
         sourceText = content["source"]?["text"]?.string ?? ""
-        sourceBy = content["source"]?["by"]?.string
     }
 
     var isConfirmed: Bool { confirmedBy != nil }
@@ -243,7 +297,7 @@ struct RequirementRecord: Identifiable, Sendable, Equatable {
             let lower = Tolerance(detail["lower"])
             var text = "\(measure.capitalized) \(nominal?.text ?? "?")"
             if let upper, let lower {
-                text += "  +\(Inspection.formatMeasurement(upper.value)) / −\(Inspection.formatMeasurement(abs(lower.value))) \(upper.unit)"
+                text += "  \(Tolerance.band(upper: upper, lower: lower))"
             }
             return text
         case "material":
@@ -279,7 +333,6 @@ struct QuoteRecord: Identifiable, Sendable, Equatable {
     let createdAt: Date?
     let expiresAt: Date?
     let assumptions: [String]
-    let openQuestions: [String]
     let price: PriceBreakdown?
 
     init(id: String, json: JSON) {
@@ -290,8 +343,17 @@ struct QuoteRecord: Identifiable, Sendable, Equatable {
         createdAt = json["created_at_ms"]?.double.map { Date(timeIntervalSince1970: $0 / 1000) }
         expiresAt = json["expires_at_ms"]?.double.map { Date(timeIntervalSince1970: $0 / 1000) }
         assumptions = json["assumptions"]?.strings ?? []
-        openQuestions = json["open_questions"]?.strings ?? []
         price = PriceBreakdown(json["price"])
+    }
+}
+
+extension QuoteRecord {
+    /// What the app records when the hub could not be asked about a quote. It never reads as valid.
+    static let unknownStatus = "unknown"
+
+    /// When the next quote the hub last called valid runs out, so its status is asked again then.
+    static func nextExpiry(_ quotes: [QuoteRecord], statuses: [String: String]) -> Date? {
+        quotes.filter { statuses[$0.id] == "valid" }.compactMap(\.expiresAt).min()
     }
 }
 
@@ -309,11 +371,15 @@ struct WorkspaceState: Sendable, Equatable {
     let practices: JSON
     let machineProfiles: [String: String]
     let priceBook: String?
+    let products: ProductsModel
+    /// The newest evidence id for each revision and check, built once when the state is read.
+    private let latestByCheck: [String: String]
 
     static let empty = WorkspaceState(json: .object([:]))
 
     init(json: JSON) {
         seq = json["seq"]?.int ?? 0
+        products = ProductsModel(json: json["products"] ?? .null)
         parts = (json["parts"]?.object ?? [:]).map { id, value in
             PartRecord(id: id, name: value["name"]?.string ?? id, revisions: value["revisions"]?.strings ?? [])
         }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
@@ -331,11 +397,15 @@ struct WorkspaceState: Sendable, Equatable {
             result[entry.key] = EvidenceRecord(
                 id: entry.key, revision: value["revision"]?.string ?? "", check: value["check"]?.string ?? "",
                 passed: value["passed"]?.bool ?? false, findings: value["findings"]?.strings ?? [],
-                report: value["report"]?.string, inputs: value["inputs"]?.strings ?? [],
-                worker: value["worker"]?.string ?? "", features: value["features"]?.strings ?? []
+                report: value["report"]?.string, features: value["features"]?.strings ?? []
             )
         }
         evidenceOrder = json["evidence_order"]?.strings ?? []
+        var latest: [String: String] = [:]
+        for id in evidenceOrder {
+            if let record = evidence[id] { latest["\(record.revision)\n\(record.check)"] = id }
+        }
+        latestByCheck = latest
         requirements = (json["requirements"]?.object ?? [:])
             .map { RequirementRecord(id: $0.key, json: $0.value) }
             .sorted { $0.id < $1.id }
@@ -357,15 +427,28 @@ struct WorkspaceState: Sendable, Equatable {
         part.revisions.last.flatMap { revisions[$0] }
     }
 
+    /// True when the revision is its part's newest. New revisions are made from the latest one only.
+    func isLatest(_ revision: RevisionRecord) -> Bool { part(revision.part)?.revisions.last == revision.id }
+
     /// The most recent evidence of one kind for a revision.
     func latestEvidence(_ check: String, for revision: String) -> EvidenceRecord? {
-        evidenceOrder.reversed().lazy.compactMap { evidence[$0] }.first {
-            $0.revision == revision && $0.check == check
-        }
+        latestByCheck["\(revision)\n\(check)"].flatMap { evidence[$0] }
+    }
+
+    /// Manufacturability needs a revision whose geometry is a STEP model.
+    func hasStepModel(_ revision: RevisionRecord) -> Bool {
+        guard let geometry = revision.artifacts["geometry"] else { return false }
+        return artifacts[geometry]?.mediaType == "model/step"
     }
 
     func evidence(for revision: String) -> [EvidenceRecord] {
         evidenceOrder.reversed().compactMap { evidence[$0] }.filter { $0.revision == revision }
+    }
+
+    /// The newest record of each check kind for a revision, newest first. Older runs are superseded.
+    func latestEvidence(for revision: String) -> [EvidenceRecord] {
+        var seen = Set<String>()
+        return evidence(for: revision).filter { seen.insert($0.check).inserted }
     }
 
     func requirements(for part: String) -> [RequirementRecord] { requirements.filter { $0.part == part } }
@@ -511,7 +594,6 @@ struct DesignOption: Identifiable, Sendable, Equatable {
     let after: PriceBreakdown?
     let afterProfile: String?
     let estimateLimits: [String]
-    let remainingFindings: Int
 
     init(index: Int, json: JSON) {
         id = "option-\(index)"
@@ -523,11 +605,433 @@ struct DesignOption: Identifiable, Sendable, Equatable {
         after = PriceBreakdown(json["after"])
         afterProfile = json["after_profile"]?.string
         estimateLimits = json["estimate_limits"]?.strings ?? []
-        remainingFindings = json["remaining_findings"]?.array?.count ?? 0
     }
 
     /// A material change can be applied as a new revision without editing CAD.
     var proposedMaterial: String? { changeKind == "material" ? change["material"]?.string : nil }
+}
+
+// MARK: - Inspection characteristics
+
+/// One measured characteristic, numbered to match the balloons on the drawing.
+struct Characteristic: Identifiable, Sendable {
+    /// `notChecked`: confirmed, but the latest requirements check gave no verdict on it.
+    enum Status: Sendable { case met, notMet, notChecked, unconfirmed, reference }
+
+    let id: String
+    let balloon: String
+    let title: String
+    let detail: String?
+    let featureID: String?
+    /// The requirement's figures as stated, with their own unit.
+    let stated: (nominal: Tolerance, upper: Tolerance, lower: Tolerance)?
+    let measured: Double?
+    let status: Status
+
+    var nominalText: String { stated.map { $0.nominal.text } ?? "—" }
+
+    var toleranceText: String {
+        guard let stated else { return "—" }
+        return Tolerance.band(upper: stated.upper, lower: stated.lower)
+    }
+
+    /// Where the measurement sits in its tolerance band, 0 at the lower limit and 1 at the upper,
+    /// worked out in millimetres. Nil when there is no band or a unit is not known.
+    var bandPosition: Double? {
+        guard let stated, let measured, let nominal = stated.nominal.mm, let upper = stated.upper.mm,
+              let lower = stated.lower.mm, upper - lower > 1e-12 else { return nil }
+        return (measured - (nominal + lower)) / (upper - lower)
+    }
+
+    /// Builds the rows from the inspection, the part's requirements and the latest check outcomes.
+    /// A feature gets one row per requirement on it, or one reference row when it has none.
+    static func rows(inspection: InspectionReport, requirements: [RequirementRecord], outcomes: [JSON]) -> [Characteristic] {
+        var rows: [Characteristic] = []
+        for (index, feature) in inspection.features.enumerated() {
+            let number = "\(index + 1)"
+            let diameter = requirements.filter {
+                $0.feature == feature.id && $0.kind == "dimension" && ($0.detail["measure"]?.string ?? "diameter") == "diameter"
+            }
+            rows += group(number, "\(feature.title) ⌀", feature, measured: feature.diameter, requirements: diameter, outcomes: outcomes)
+            if let length = feature.length {
+                let depth = requirements.filter {
+                    $0.feature == feature.id && $0.kind == "dimension" && $0.detail["measure"]?.string == "length"
+                }
+                rows += group(number, feature.through == true ? "Bore length · through" : "Depth", feature,
+                              measured: length, requirements: depth, outcomes: outcomes, suffix: "-depth")
+            }
+        }
+        let size = inspection.size
+        let names = ["Length X", "Width Y", "Thickness Z"]
+        if size.count == 3 {
+            for axis in 0..<3 {
+                rows.append(Characteristic(
+                    id: "envelope-\(axis)", balloon: "\(inspection.features.count + axis + 1)", title: names[axis],
+                    detail: "Bounding box", featureID: nil, stated: nil, measured: size[axis], status: .reference
+                ))
+            }
+        }
+        return rows
+    }
+
+    private static func group(
+        _ balloon: String, _ title: String, _ feature: InspectionReport.Feature, measured: Double,
+        requirements: [RequirementRecord], outcomes: [JSON], suffix: String = ""
+    ) -> [Characteristic] {
+        guard !requirements.isEmpty else {
+            return [Characteristic(id: feature.id + suffix, balloon: balloon, title: title, detail: feature.id,
+                                   featureID: feature.id, stated: nil, measured: measured, status: .reference)]
+        }
+        return requirements.map { requirement in
+            let outcome = outcomes.first(where: { $0["requirement"]?.string == requirement.id })
+            var detail = "“\(requirement.sourceText)” · \(requirement.isConfirmed ? "confirmed by \(requirement.confirmedBy ?? "")" : "not confirmed")"
+            if requirement.isConfirmed, outcome?["status"]?.string != nil, outcome?["confirmed"]?.bool == false {
+                detail += " · \(checkedEarlier)"
+            }
+            var stated: (Tolerance, Tolerance, Tolerance)?
+            if let nominal = Tolerance(requirement.detail["nominal"]), let upper = Tolerance(requirement.detail["upper"]),
+               let lower = Tolerance(requirement.detail["lower"]) {
+                stated = (nominal, upper, lower)
+            }
+            return Characteristic(
+                id: "\(feature.id)\(suffix)-\(requirement.id)", balloon: balloon, title: title, detail: detail,
+                featureID: feature.id, stated: stated, measured: measured,
+                status: status(of: requirement, outcome: outcome)
+            )
+        }
+    }
+
+    /// The same rule for the one outcome the hub holds for this requirement, if any. The hub's own
+    /// status decides: met and not_met are shown as they are, whether the check ran before or after
+    /// the requirement was confirmed. Without a verdict ("unchecked", or no outcome) a confirmed
+    /// requirement is not checked and an unconfirmed one is unconfirmed.
+    static func status(of requirement: RequirementRecord, outcome: JSON?) -> Status {
+        switch outcome?["status"]?.string {
+        case "met": return .met
+        case "not_met": return .notMet
+        default: return requirement.isConfirmed ? .notChecked : .unconfirmed
+        }
+    }
+
+    /// Words for the outcome the hub holds for a confirmed requirement that was checked before it was confirmed.
+    static let checkedEarlier = "checked before it was confirmed"
+
+    /// The hub's detail line for the outcome, with a note when the check ran before the confirmation.
+    static func verdictDetail(of requirement: RequirementRecord, outcome: JSON?) -> String? {
+        guard let outcome else { return nil }
+        let detail = outcome["detail"]?.string.flatMap { $0.isEmpty ? nil : $0 }
+        guard requirement.isConfirmed, outcome["confirmed"]?.bool == false else { return detail }
+        return [detail, checkedEarlier].compactMap { $0 }.joined(separator: " · ")
+    }
+}
+
+/// What a person types to record a dimension. The numbers go to the hub exactly as
+/// typed; only the sign is normalised (the lower deviation is sent negative).
+struct DimensionDraft: Sendable, Equatable {
+    var nominal = ""
+    var upper = ""
+    var lower = ""
+    var unit = "mm"
+
+    /// The digits of a typed decimal without its sign, such as "0.0015" from "-0.0015",
+    /// or nil for anything else: no exponent, grouping, comma, "nan" or "inf".
+    static func magnitude(_ text: String) -> String? {
+        var typed = Substring(text.trimmingCharacters(in: .whitespaces))
+        if let first = typed.first, "+-−".contains(first) { typed = typed.dropFirst() }
+        guard Format.isPlainDecimal(typed) else { return nil }
+        return String(typed)
+    }
+
+    private static func isZero(_ digits: String) -> Bool { digits.allSatisfy { $0 == "0" || $0 == "." } }
+
+    /// The nominal size: unsigned, as typed.
+    var nominalText: String? {
+        let typed = nominal.trimmingCharacters(in: .whitespaces)
+        guard !typed.hasPrefix("-"), !typed.hasPrefix("−"), let digits = Self.magnitude(typed) else { return nil }
+        return "\(digits) \(unit)"
+    }
+
+    /// The upper deviation, signed as typed ("+" dropped); empty means zero.
+    var upperText: String? {
+        let typed = upper.trimmingCharacters(in: .whitespaces)
+        if typed.isEmpty { return "0 \(unit)" }
+        guard let digits = Self.magnitude(typed) else { return nil }
+        let negative = (typed.hasPrefix("-") || typed.hasPrefix("−")) && !Self.isZero(digits)
+        return "\(negative ? "-" : "")\(digits) \(unit)"
+    }
+
+    /// The lower deviation: below the nominal unless it is typed with an explicit "+", so "0.0015" and
+    /// "-0.0015" both send "-0.0015" and "+0.0015" sends "0.0015".
+    var lowerText: String? {
+        let typed = lower.trimmingCharacters(in: .whitespaces)
+        if typed.isEmpty { return "0 \(unit)" }
+        guard let digits = Self.magnitude(typed) else { return nil }
+        if Self.isZero(digits) { return "0 \(unit)" }
+        return typed.hasPrefix("+") ? "\(digits) \(unit)" : "-\(digits) \(unit)"
+    }
+
+    /// The three lengths for `add-dimension`, or nil while one cannot be sent as typed.
+    var arguments: (nominal: String, upper: String, lower: String)? {
+        guard let nominalText, let upperText, let lowerText else { return nil }
+        return (nominalText, upperText, lowerText)
+    }
+
+    /// What is wrong with what has been typed so far, in words.
+    var problems: [String] {
+        var found: [String] = []
+        if !nominal.trimmingCharacters(in: .whitespaces).isEmpty && nominalText == nil {
+            found.append("The nominal must be a number such as 20 or 0.7874, with a point for decimals.")
+        }
+        if upperText == nil || lowerText == nil {
+            found.append("Each deviation must be a number such as 0.021, with a point for decimals.")
+        }
+        return found
+    }
+
+    /// What will be recorded, exactly as it will be sent: a lower deviation above the nominal says so.
+    var preview: String {
+        guard let arguments else { return "Enter a nominal size" }
+        func isZero(_ text: String) -> Bool { Self.isZero(text.split(separator: " ").first.map(String.init) ?? "") }
+        func shown(_ text: String, zero: String) -> String {
+            if text.hasPrefix("-") { return "−" + text.dropFirst() }
+            return (isZero(text) ? zero : "+") + text
+        }
+        let above = !arguments.lower.hasPrefix("-") && !isZero(arguments.lower)
+        return "RECORDS \(arguments.nominal)  \(shown(arguments.upper, zero: "+"))  \(shown(arguments.lower, zero: "−"))"
+            + (above ? " (above the nominal)" : "")
+    }
+
+    /// Fills the nominal from the chosen feature's size until the person has typed one. With no size
+    /// to offer (whole part, or a feature without that measure) a prefilled value is cleared, not kept.
+    mutating func prefillNominal(mm: Double?, edited: Bool) {
+        guard !edited else { return }
+        nominal = mm.map(prefill(mm:)) ?? ""
+    }
+
+    /// A measured size in millimetres written in this draft's unit, in full, for a field.
+    func prefill(mm: Double) -> String {
+        guard let per = Tolerance.mmPerUnit(unit), per > 0 else { return "" }
+        return Format.exact(mm / per)
+    }
+}
+
+// MARK: - Drawings
+
+/// The harness's SVG render (top, front, right and isometric views in four
+/// quadrants), parsed into line sets so the app can draw them in its own style.
+struct Drawing: Sendable, Equatable {
+    enum View: Int, CaseIterable, Identifiable, Sendable {
+        case top, front, right, iso
+
+        var id: Int { rawValue }
+
+        var title: String {
+            switch self {
+            case .top: "TOP"
+            case .front: "FRONT"
+            case .right: "RIGHT"
+            case .iso: "ISO"
+            }
+        }
+
+        var axes: String {
+            switch self {
+            case .top: "X → · Y ↑"
+            case .front: "X → · Z ↑"
+            case .right: "Y → · Z ↑"
+            case .iso: "ISOMETRIC"
+            }
+        }
+
+        /// Model axes along the view's right and up directions, for orthographic views.
+        var modelAxes: (right: Int, up: Int, normal: Int)? {
+            switch self {
+            case .top: (0, 1, 2)
+            case .front: (0, 2, 1)
+            case .right: (1, 2, 0)
+            case .iso: nil
+            }
+        }
+    }
+
+    struct Lines: Sendable, Equatable {
+        var polylines: [[CGPoint]] = []
+        var bounds = CGRect.null
+    }
+
+    private(set) var views: [Lines] = Array(repeating: Lines(), count: 4)
+
+    var isEmpty: Bool { views.allSatisfy { $0.polylines.isEmpty } }
+
+    init(svg data: Data) {
+        let text = String(decoding: data, as: UTF8.self)
+        let cell: CGFloat = 400
+        var cursor = text.startIndex
+        while let start = text.range(of: "points=\"", range: cursor..<text.endIndex),
+              let end = text.range(of: "\"", range: start.upperBound..<text.endIndex) {
+            cursor = end.upperBound
+            let points = text[start.upperBound..<end.lowerBound].split(separator: " ").compactMap { pair -> CGPoint? in
+                let parts = pair.split(separator: ",")
+                guard parts.count == 2, let x = Double(parts[0]), let y = Double(parts[1]) else { return nil }
+                return CGPoint(x: x, y: y)
+            }
+            guard let first = points.first, points.count > 1 else { continue }
+            let column = first.x >= cell ? 1 : 0
+            let row = first.y >= cell ? 1 : 0
+            let index = row * 2 + column
+            let origin = CGPoint(x: CGFloat(column) * cell, y: CGFloat(row) * cell)
+            let local = points.map { CGPoint(x: $0.x - origin.x, y: $0.y - origin.y) }
+            if local.count == 2, local[0] == local[1] { continue }
+            views[index].polylines.append(local)
+            for point in local {
+                views[index].bounds = views[index].bounds.union(CGRect(origin: point, size: .zero))
+            }
+        }
+    }
+
+    func lines(_ view: View) -> Lines { views[view.rawValue] }
+}
+
+// MARK: - Drawing sheet layout
+
+/// How the drawing sheet splits its left column between the top view and the front view.
+enum SheetLayout {
+    /// Row heights that let the top and front views share one scale, as large as the height allows:
+    /// each row keeps `inset` above and below its drawing, and the rest of the height is shared in
+    /// proportion to the two views' heights. Falls back to 64% and 36% when a view has no extent.
+    static func rows(height: Double, topHeight: Double, frontHeight: Double, inset: Double) -> (top: Double, front: Double) {
+        let drawn = height - 4 * inset
+        let total = topHeight + frontHeight
+        guard drawn > 0, total > 0, topHeight >= 0, frontHeight >= 0 else { return (height * 0.64, height * 0.36) }
+        return (2 * inset + drawn * topHeight / total, 2 * inset + drawn * frontHeight / total)
+    }
+
+    /// The scale that fits a drawing of the given extent into a view, keeping `inset` on every side.
+    /// The app's drawing canvas uses this same function.
+    static func fitScale(extentWidth: Double, extentHeight: Double, width: Double, height: Double, inset: Double) -> Double {
+        max(0.01, min((width - inset * 2) / max(extentWidth, 1), (height - inset * 2) / max(extentHeight, 1)))
+    }
+}
+
+// MARK: - Theme colours
+
+/// The sRGB colours a theme draws text, backgrounds, accents, statuses and chart series
+/// with, as hex. `ThemeSpec` builds its colours from these, so the smoke test checks the
+/// values the app draws with.
+struct ThemeInk: Sendable {
+    let canvas, sidebar, card, raised, well: UInt32
+    let text, secondary, tertiary: UInt32
+    let inverse, onInverse: UInt32
+    let positive, warning, critical: UInt32
+    let accent, onAccent, primary, onPrimary: UInt32
+    /// One colour per Activity chart category (design, evidence, requirements, quotes, shop, other).
+    let series: [UInt32]
+    /// The card's opacity over the canvas: Field console's panels are glass.
+    var cardOpacity = 1.0
+
+    /// The card as it looks over the canvas.
+    var shownCard: UInt32 { ColorMath.over(card, opacity: cardOpacity, on: canvas) }
+}
+
+enum ThemeInks {
+    /// Sober categorical tones for light grounds: slate, teal, ochre, plum, olive, warm grey.
+    static let lightSeries: [UInt32] = [0x2E5A9C, 0x2F7D72, 0xA5701C, 0x7D4F8A, 0x6E6A64]
+    /// The same tones lifted for dark grounds.
+    static let darkSeries: [UInt32] = [0x84A7E0, 0x67B8AC, 0xD9A95A, 0xB792C4, 0xA7A29B]
+
+    static let studioLight = ThemeInk(
+        canvas: 0xF5F5F3, sidebar: 0xFBFBFA, card: 0xFFFFFF, raised: 0xF2F2EF, well: 0xF7F7F5,
+        text: 0x16181D, secondary: 0x5E636B, tertiary: 0x686D75, inverse: 0x16181D, onInverse: 0xFFFFFF,
+        positive: 0x1F7A4D, warning: 0xB4580A, critical: 0xC2362B,
+        accent: 0x2459D6, onAccent: 0xFFFFFF, primary: 0x16181D, onPrimary: 0xFFFFFF, series: lightSeries
+    )
+    static let studioDark = ThemeInk(
+        canvas: 0x111214, sidebar: 0x0D0E10, card: 0x17181B, raised: 0x1F2125, well: 0x131417,
+        text: 0xECEDEF, secondary: 0x9EA3AB, tertiary: 0x8A8F97, inverse: 0xECEDEF, onInverse: 0x111214,
+        positive: 0x52B788, warning: 0xE39A4B, critical: 0xE8716A,
+        accent: 0x7AA2FF, onAccent: 0x0D1530, primary: 0xECEDEF, onPrimary: 0x111214, series: darkSeries
+    )
+    static let drawing = ThemeInk(
+        canvas: 0xF4F3EF, sidebar: 0xFFFFFF, card: 0xFFFFFF, raised: 0xF4F3EF, well: 0xFAFAF7,
+        text: 0x111111, secondary: 0x4A4A45, tertiary: 0x5F5F5A, inverse: 0x111111, onInverse: 0xFFFFFF,
+        positive: 0x2F6B3A, warning: 0xC2410C, critical: 0xB91C1C,
+        accent: 0xC2410C, onAccent: 0xFFFFFF, primary: 0x111111, onPrimary: 0xFFFFFF, series: lightSeries
+    )
+    static let workstation = ThemeInk(
+        canvas: 0x26282C, sidebar: 0x2B2D31, card: 0x2B2D31, raised: 0x34373C, well: 0x1F2124,
+        text: 0xE6E8EB, secondary: 0xA3A8AF, tertiary: 0x9DA2AA, inverse: 0xE6E8EB, onInverse: 0x1F2124,
+        positive: 0x6DB47E, warning: 0xD49A45, critical: 0xE0726B,
+        accent: 0x5B9BFF, onAccent: 0x1F2124, primary: 0x3D6FD1, onPrimary: 0xFFFFFF, series: darkSeries
+    )
+    static let report = ThemeInk(
+        canvas: 0xEEF1F4, sidebar: 0xFFFFFF, card: 0xFFFFFF, raised: 0xF6F8FA, well: 0xF6F8FA,
+        text: 0x0B1220, secondary: 0x4B5563, tertiary: 0x5B6472, inverse: 0x0B1220, onInverse: 0xFFFFFF,
+        positive: 0x1E6B45, warning: 0xB45309, critical: 0xB42318,
+        accent: 0x1F3A5F, onAccent: 0xFFFFFF, primary: 0x1F3A5F, onPrimary: 0xFFFFFF, series: lightSeries
+    )
+    static let field = ThemeInk(
+        canvas: 0x121412, sidebar: 0x121412, card: 0x1E201E, raised: 0x2A2D29, well: 0x191B19,
+        text: 0xEEF0EA, secondary: 0xA4A9A0, tertiary: 0x939890, inverse: 0xEEF0EA, onInverse: 0x151714,
+        positive: 0xD9EF7E, warning: 0xE09A5A, critical: 0xE87A68,
+        accent: 0xD9EF7E, onAccent: 0x151714, primary: 0xD9EF7E, onPrimary: 0x151714, series: darkSeries,
+        cardOpacity: 0.78
+    )
+    static let watch = ThemeInk(
+        canvas: 0x070707, sidebar: 0x0F0F0E, card: 0x0F0F0E, raised: 0x1C1C1A, well: 0x050505,
+        text: 0xE9E8E3, secondary: 0x9A9A95, tertiary: 0x8C8C88, inverse: 0xE9E8E3, onInverse: 0x070707,
+        positive: 0xE9E8E3, warning: 0xFFB37A, critical: 0xFF5A1F,
+        accent: 0xFF5A1F, onAccent: 0x140A05, primary: 0xFF5A1F, onPrimary: 0x140A05, series: darkSeries
+    )
+
+    /// Every theme and appearance, by name.
+    static let all: [(name: String, ink: ThemeInk)] = [
+        ("Studio light", studioLight), ("Studio dark", studioDark), ("Drawing sheet", drawing),
+        ("Workstation", workstation), ("Inspection report", report), ("Field console", field), ("Watch station", watch)
+    ]
+}
+
+/// Contrast and colour difference of sRGB hex colours, as WCAG 2 and CIE 1976 define them.
+enum ColorMath {
+    private static func channels(_ hex: UInt32) -> [Double] {
+        [Double((hex >> 16) & 0xFF), Double((hex >> 8) & 0xFF), Double(hex & 0xFF)].map { $0 / 255 }
+    }
+
+    private static func linear(_ value: Double) -> Double {
+        value <= 0.04045 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4)
+    }
+
+    static func luminance(_ hex: UInt32) -> Double {
+        let rgb = channels(hex).map(linear)
+        return 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]
+    }
+
+    /// The WCAG contrast ratio, from 1 to 21.
+    static func contrast(_ first: UInt32, _ second: UInt32) -> Double {
+        let (a, b) = (luminance(first), luminance(second))
+        return (max(a, b) + 0.05) / (min(a, b) + 0.05)
+    }
+
+    private static func lab(_ hex: UInt32) -> [Double] {
+        let rgb = channels(hex).map(linear)
+        let x = (0.4124 * rgb[0] + 0.3576 * rgb[1] + 0.1805 * rgb[2]) / 0.95047
+        let y = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]
+        let z = (0.0193 * rgb[0] + 0.1192 * rgb[1] + 0.9505 * rgb[2]) / 1.08883
+        func f(_ t: Double) -> Double { t > 0.008856 ? cbrt(t) : 7.787 * t + 16 / 116 }
+        return [116 * f(y) - 16, 500 * (f(x) - f(y)), 200 * (f(y) - f(z))]
+    }
+
+    /// The CIE 1976 colour difference; about 2 is just noticeable, 20 and more is plainly distinct.
+    static func deltaE(_ first: UInt32, _ second: UInt32) -> Double {
+        let (a, b) = (lab(first), lab(second))
+        return sqrt(zip(a, b).map { ($0 - $1) * ($0 - $1) }.reduce(0, +))
+    }
+
+    /// A colour at some opacity laid over another, as it shows.
+    static func over(_ top: UInt32, opacity: Double, on bottom: UInt32) -> UInt32 {
+        guard opacity < 1 else { return top }
+        let mixed = zip(channels(top), channels(bottom)).map { UInt32((($0 * opacity + $1 * (1 - opacity)) * 255).rounded()) }
+        return mixed[0] << 16 | mixed[1] << 8 | mixed[2]
+    }
 }
 
 // MARK: - Shop declarations
@@ -562,6 +1066,189 @@ struct PriceBook: Sendable, Equatable, Codable {
     var validity_days: Int
 }
 
+// MARK: - Shop declaration drafts
+
+/// What a person types to declare or revise a machine. Fields are written in full in
+/// POSIX form, and everything the hub would refuse is refused here, with a reason.
+struct ProfileDraft: Identifiable, Sendable {
+    struct ToolRow: Identifiable, Sendable {
+        let id = UUID()
+        var diameter = ""
+        var reach = ""
+    }
+
+    let id = UUID()
+    var name = ""
+    var x = "", y = "", z = ""
+    var materials = ""
+    var tools: [ToolRow] = [ToolRow()]
+    /// The declared name a revision keeps, exactly as the hub holds it.
+    private(set) var originalName: String?
+
+    var isRevision: Bool { originalName != nil }
+
+    init() {}
+
+    init(profile: MachineProfile) {
+        name = profile.name
+        originalName = profile.name
+        if profile.travel_mm.count == 3 {
+            x = Format.exact(profile.travel_mm[0]); y = Format.exact(profile.travel_mm[1]); z = Format.exact(profile.travel_mm[2])
+        }
+        materials = profile.materials.joined(separator: ", ")
+        tools = profile.tools.map { ToolRow(diameter: Format.exact($0.diameter_mm), reach: Format.exact($0.reach_mm)) }
+    }
+
+    /// A new machine's name as typed, trimmed; a revision's name unchanged.
+    private var declaredName: String { originalName ?? name.trimmingCharacters(in: .whitespaces) }
+
+    private var travel: [Double]? {
+        let values = [x, y, z].compactMap(Format.decimal)
+        return values.count == 3 && values.allSatisfy({ $0 > 0 }) ? values : nil
+    }
+
+    private var materialList: [String] {
+        materials.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    }
+
+    /// Every filled tool row, or nil when a row is half filled or not a positive size. Blank rows are left out.
+    private var toolList: [MachineProfile.Tool]? {
+        var list: [MachineProfile.Tool] = []
+        for row in tools {
+            let blank = row.diameter.trimmingCharacters(in: .whitespaces).isEmpty && row.reach.trimmingCharacters(in: .whitespaces).isEmpty
+            if blank { continue }
+            guard let diameter = Format.decimal(row.diameter), let reach = Format.decimal(row.reach),
+                  diameter > 0, reach > 0 else { return nil }
+            list.append(MachineProfile.Tool(diameter_mm: diameter, reach_mm: reach))
+        }
+        return list
+    }
+
+    /// What the hub would refuse, in words (`MachineProfile::validate`).
+    var problems: [String] {
+        var found: [String] = []
+        if declaredName.isEmpty { found.append("Give the machine a name.") }
+        if travel == nil { found.append("Travel must be three numbers above zero, in mm, with a point for decimals.") }
+        if materialList.isEmpty { found.append("Name at least one material the machine is set up to cut.") }
+        if let tools = toolList {
+            if tools.isEmpty { found.append("Declare at least one tool.") }
+        } else {
+            found.append("Each tool needs a diameter and a reach above zero, in mm. Fill in or remove a half-filled row.")
+        }
+        return found
+    }
+
+    var profile: MachineProfile? {
+        guard problems.isEmpty, let travel, let tools = toolList else { return nil }
+        return MachineProfile(name: declaredName, travel_mm: travel, materials: materialList, tools: tools)
+    }
+}
+
+/// What a person types to declare or revise the price book. NZD, ex GST.
+struct BookDraft: Identifiable, Sendable {
+    struct MaterialRow: Identifiable, Sendable {
+        let id = UUID()
+        var name = ""
+        var density = ""
+        var pricePerKg = ""
+        var removalRate = ""
+
+        var isBlank: Bool { [name, density, pricePerKg, removalRate].allSatisfy { $0.trimmingCharacters(in: .whitespaces).isEmpty } }
+    }
+
+    struct RateRow: Identifiable, Sendable {
+        let id = UUID()
+        var profile = ""
+        var hourly = ""
+    }
+
+    let id = UUID()
+    var materials: [MaterialRow] = [MaterialRow()]
+    var rates: [RateRow] = []
+    var setup = ""
+    var perHole = ""
+    var allowance = ""
+    var gstPercent = "15"
+    var validity = "14"
+    /// True when it starts from a declared price book; the example numbers are only for a first one.
+    private(set) var isRevision = false
+
+    init(book: PriceBook?, profiles: [String]) {
+        isRevision = book != nil
+        if let book {
+            materials = book.materials.keys.sorted().compactMap { name in
+                book.materials[name].map {
+                    MaterialRow(name: name, density: Format.exact($0.density_kg_m3),
+                                pricePerKg: Format.money(cents: $0.price_per_kg_cents), removalRate: Format.exact($0.removal_rate_mm3_min))
+                }
+            }
+            setup = Format.money(cents: book.setup_cents)
+            perHole = Format.exact(book.per_hole_minutes)
+            allowance = Format.exact(book.stock_allowance_mm_per_side)
+            gstPercent = Format.percentText(basisPoints: book.gst_basis_points)
+            validity = "\(book.validity_days)"
+        }
+        let names = Set(profiles).union(book.map { Array($0.machine_rate_cents_per_hour.keys) } ?? [])
+        rates = names.sorted().map { RateRow(profile: $0, hourly: book?.machine_rate_cents_per_hour[$0].map(Format.money(cents:)) ?? "") }
+        if materials.isEmpty { materials = [MaterialRow()] }
+    }
+
+    /// A figure the hub keeps to six decimals (`shop.rs` `micro`): zero or more and small enough to hold.
+    private static func holdsInMicro(_ value: Double) -> Bool { value >= 0 && (value * 1_000_000).rounded() < Double(UInt64.max) }
+
+    private static let moneyProblem = "Amounts are dollars and cents, such as 12.50, with no commas."
+
+    /// The book and what the hub would refuse in it, in words (`PriceBook::validate`).
+    private var checked: (book: PriceBook?, problems: [String]) {
+        var found: [String] = []
+        func add(_ text: String) { if !found.contains(text) { found.append(text) } }
+        var materialMap: [String: PriceBook.Material] = [:]
+        for row in materials where !row.isBlank {
+            let name = row.name.trimmingCharacters(in: .whitespaces)
+            if name.isEmpty { add("Give every material row a name, or remove the row.") }
+            if materialMap[name] != nil { add("Name each material once.") }
+            let price = Format.cents(fromMoneyText: row.pricePerKg)
+            if price == nil { add(Self.moneyProblem) }
+            guard let density = Format.decimal(row.density), let rate = Format.decimal(row.removalRate),
+                  Self.holdsInMicro(density), Self.holdsInMicro(rate),
+                  (density * 1_000_000).rounded() > 0, (rate * 1_000_000).rounded() > 0 else {
+                add("Density and removal rate must be numbers above zero (to six decimals), with a point for decimals.")
+                continue
+            }
+            if let price, !name.isEmpty {
+                materialMap[name] = PriceBook.Material(density_kg_m3: density, price_per_kg_cents: price, removal_rate_mm3_min: rate)
+            }
+        }
+        if materials.allSatisfy(\.isBlank) { add("Price at least one material.") }
+        var rateMap: [String: Int] = [:]
+        for row in rates where !row.hourly.trimmingCharacters(in: .whitespaces).isEmpty {
+            if let value = Format.cents(fromMoneyText: row.hourly) { rateMap[row.profile] = value } else { add(Self.moneyProblem) }
+        }
+        if rates.isEmpty {
+            add("Declare a machine first: the price book needs an hourly rate for at least one machine.")
+        } else if rates.allSatisfy({ $0.hourly.trimmingCharacters(in: .whitespaces).isEmpty }) {
+            add("Give at least one machine an hourly rate.")
+        }
+        let setupCents = Format.cents(fromMoneyText: setup)
+        if setupCents == nil { add(Self.moneyProblem) }
+        let perHoleMinutes = Format.decimal(perHole).flatMap { Self.holdsInMicro($0) ? $0 : nil }
+        if perHoleMinutes == nil { add("Time per hole must be a number of minutes, zero or more.") }
+        let allowanceMM = Format.decimal(allowance)
+        if allowanceMM == nil { add("Stock allowance must be a number of mm per side, zero or more.") }
+        let gst = Format.basisPoints(fromPercent: gstPercent)
+        if gst == nil { add("GST must be a percentage from 0 to 100, such as 15.") }
+        let days = OfferDraft.leadDays(validity).flatMap { $0 > 0 ? $0 : nil }
+        if days == nil { add("Quote validity must be a whole number of days above zero.") }
+        guard found.isEmpty, let setupCents, let perHoleMinutes, let allowanceMM, let gst, let days else { return (nil, found) }
+        return (PriceBook(materials: materialMap, machine_rate_cents_per_hour: rateMap, setup_cents: setupCents,
+                          per_hole_minutes: perHoleMinutes, stock_allowance_mm_per_side: allowanceMM,
+                          gst_basis_points: gst, validity_days: days), [])
+    }
+
+    var problems: [String] { checked.problems }
+    var book: PriceBook? { checked.book }
+}
+
 // MARK: - The event log
 
 struct LedgerEvent: Identifiable, Sendable, Equatable {
@@ -588,15 +1275,16 @@ struct LedgerEvent: Identifiable, Sendable, Equatable {
         switch type {
         case "part_created", "revision_created", "artifact_added": .design
         case "evidence_recorded": .evidence
-        case "requirement_added", "requirement_confirmed", "question_answered", "question_added": .requirements
+        case "requirement_added", "requirement_confirmed", "question_answered", "question_raised": .requirements
         case "quote_recorded": .commercial
-        default: type.contains("machine") || type.contains("price") ? .shop : .other
+        case "product": .design
+        default: .other
         }
     }
 
     enum Category: String, CaseIterable, Sendable {
         case design = "Design", evidence = "Evidence", requirements = "Requirements"
-        case commercial = "Quotes", shop = "Shop", other = "Other"
+        case commercial = "Quotes", other = "Other"
     }
 
     /// A short human sentence describing the event.
@@ -610,14 +1298,35 @@ struct LedgerEvent: Identifiable, Sendable, Equatable {
             let check = content["check"]?.string ?? "check"
             let passed = content["passed"]?.bool ?? false
             let name = EvidenceRecord(
-                id: "", revision: "", check: check, passed: passed, findings: [], report: nil, inputs: [], worker: ""
+                id: "", revision: "", check: check, passed: passed, findings: [], report: nil
             ).checkTitle
             return "\(name) \(passed ? "passed" : "did not pass")"
         case "requirement_added": return "Recorded a requirement on \(kind["content"]?["part"]?.string ?? "a part")"
         case "requirement_confirmed": return "Confirmed a requirement"
         case "quote_recorded": return "Recorded a quote on \(kind["content"]?["profile_name"]?.string ?? "the shop")"
+        case "product": return productTitle
         default: return type.replacingOccurrences(of: "_", with: " ").capitalized
         }
+    }
+
+    /// Product events nest their own kind one or two levels down.
+    private var productTitle: String {
+        let record = kind["record"] ?? .null
+        let name = record["product"]?.string ?? record["content"]?["product"]?.string
+        switch record["kind"]?.string {
+        case "created": return "Created product \(record["name"]?.string ?? name ?? "")"
+        case "revision_created": return "New revision of product \(name ?? "")"
+        default: break
+        }
+        var inner = record["record"] ?? .null
+        if let deeper = inner["record"], inner["build_event"]?.string == "units" { inner = deeper }
+        for tag in ["sourcing", "build_event", "unit_event", "verification", "design_event", "assembly_event", "study_event",
+                    "gate_event", "autonomy_event"] {
+            if let what = inner[tag]?.string {
+                return "Product: \(what.replacingOccurrences(of: "_", with: " "))"
+            }
+        }
+        return "Product record"
     }
 
     static func read(from url: URL) -> [LedgerEvent] {
@@ -626,20 +1335,268 @@ struct LedgerEvent: Identifiable, Sendable, Equatable {
     }
 }
 
+// MARK: - Reads in order
+
+/// Which workspace a read was asked for, and its place in the order reads were asked.
+struct ReadTicket: Sendable, Equatable {
+    let workspace: String
+    let number: Int
+}
+
+/// Hands out read tickets. An answer is applied only when its ticket is the
+/// newest one asked for and names the workspace that is current now, so a
+/// slow read for another workspace, or an older read, never lands on screen.
+struct ReadOrder: Sendable {
+    private(set) var latest = 0
+
+    mutating func next(workspace: String) -> ReadTicket {
+        latest += 1
+        return ReadTicket(workspace: workspace, number: latest)
+    }
+
+    func isCurrent(_ ticket: ReadTicket, workspace: String) -> Bool {
+        ticket.number == latest && ticket.workspace == workspace
+    }
+}
+
+/// At most one read of a kind in flight. A request made while one runs is not started; it marks the
+/// read dirty, and the read runs once more when it ends.
+/// Which geometries failed to render and at which log position, so a failed render is not started
+/// again by every redraw of the view, only after the log has changed.
+struct RenderGate: Sendable, Equatable {
+    private var failedAt: [String: Int] = [:]
+
+    func mayStart(_ geometry: String, seq: Int) -> Bool { failedAt[geometry] != seq }
+
+    mutating func failed(_ geometry: String, seq: Int) { failedAt[geometry] = seq }
+
+    mutating func succeeded(_ geometry: String) { failedAt[geometry] = nil }
+}
+
+struct SingleFlight: Sendable, Equatable {
+    private(set) var running = false
+    private(set) var dirty = false
+
+    /// True when the caller should start the read now; false when one is running and will run again.
+    mutating func request() -> Bool {
+        if running {
+            dirty = true
+            return false
+        }
+        running = true
+        dirty = false
+        return true
+    }
+
+    /// Called when a read ends: true when it must run once more.
+    mutating func finish() -> Bool {
+        if dirty {
+            dirty = false
+            return true
+        }
+        running = false
+        return false
+    }
+}
+
+// MARK: - What the hub computed for the Products screens
+
+/// One run of a hub query: the hub's answer (a result or a refusal), or a run
+/// that produced no answer at all (lsh did not start, printed no report).
+enum HubOutcome: Sendable, Equatable {
+    case answer(JSON)
+    case failure(String)
+}
+
+/// The answers the Products screens show, by request. A good answer is asked
+/// again after 120 s, a refusal or failed run after 5 s; a log change keeps
+/// every answer on screen but asks again; a failed run never replaces an answer.
+struct HubCache: Sendable {
+    struct Entry: Sendable {
+        var answer: JSON?
+        var answeredAt: Date?
+        var current = false
+        var failure: String?
+        var failedAt: Date?
+        var loading = false
+    }
+
+    private(set) var entries: [String: Entry] = [:]
+    private(set) var generation = 0
+
+    func needsLoad(_ key: String, now: Date) -> Bool {
+        guard let entry = entries[key] else { return true }
+        if entry.loading { return false }
+        if let failedAt = entry.failedAt, now.timeIntervalSince(failedAt) < 5 { return false }
+        guard entry.current, let answer = entry.answer, let at = entry.answeredAt else { return true }
+        return now.timeIntervalSince(at) >= (answer["ok"]?.bool == true ? 120 : 5)
+    }
+
+    /// Marks a key as loading and returns the generation the load belongs to.
+    mutating func startLoad(_ key: String) -> Int {
+        entries[key, default: Entry()].loading = true
+        return generation
+    }
+
+    /// Applies a finished load. False when the log changed while it ran: the
+    /// outcome is dropped and the key is asked again.
+    @discardableResult
+    mutating func finish(_ key: String, _ outcome: HubOutcome, generation loaded: Int, now: Date) -> Bool {
+        entries[key]?.loading = false
+        guard loaded == generation else { return false }
+        var entry = entries[key] ?? Entry()
+        switch outcome {
+        case .answer(let json):
+            entry.answer = json
+            entry.answeredAt = now
+            entry.current = true
+            entry.failure = nil
+            entry.failedAt = nil
+        case .failure(let text):
+            entry.failure = text
+            entry.failedAt = now
+        }
+        entries[key] = entry
+        return true
+    }
+
+    /// The log changed: answers stay on screen, but each is asked again.
+    mutating func invalidate() {
+        generation += 1
+        for key in entries.keys { entries[key]?.current = false }
+    }
+
+    /// Another workspace: nothing known carries over.
+    mutating func reset() {
+        generation += 1
+        entries.removeAll()
+    }
+
+    /// What a view shows: the last answer (with `refresh_error` when the last
+    /// run failed), a failure (`failed: true`) when nothing was ever answered,
+    /// or nil while the first answer loads.
+    func shown(_ key: String) -> JSON? {
+        guard let entry = entries[key] else { return nil }
+        if let answer = entry.answer {
+            guard let failure = entry.failure, case .object(var fields) = answer else { return answer }
+            fields["refresh_error"] = .string(failure)
+            return .object(fields)
+        }
+        if let failure = entry.failure {
+            return .object(["ok": .bool(false), "failed": .bool(true), "summary": .string(failure)])
+        }
+        return nil
+    }
+}
+
 // MARK: - Formatting
 
 enum Format {
+    /// The quantity a quote is asked for: the one typed in the Quote step when it reads, else the revision's own.
+    static func quoteQuantity(typed: String?, revision: Int?) -> Int? {
+        if let typed, let count = wholeCount(typed), count > 0 { return count }
+        return revision
+    }
+
+    /// A whole number typed as digits only (no sign, no group marks) that the hub can hold as a u32.
+    static func wholeCount(_ text: String) -> Int? {
+        let typed = text.trimmingCharacters(in: .whitespaces)
+        guard typed.wholeMatch(of: /[0-9]{1,10}/) != nil, let count = UInt32(typed) else { return nil }
+        return Int(count)
+    }
+
     static func mm(_ value: Double?) -> String {
         guard let value else { return "—" }
         return Inspection.formatMeasurement(value)
+    }
+
+    /// A number as plain text that reads back exactly: POSIX digits, no grouping, no
+    /// rounding and no exponent, such as "1016", "1.5875" or "0.00001". "—" when not finite.
+    static func exact(_ value: Double) -> String {
+        guard value.isFinite else { return "—" }
+        if value == value.rounded(), value.magnitude < 1e15 { return String(Int64(value)) }
+        let text = String(value)
+        guard text.contains("e") else { return text }
+        return Decimal(string: text).map { NSDecimalNumber(decimal: $0).stringValue } ?? text
+    }
+
+    /// The largest magnitude a Double holds with every whole number exact.
+    static let exactLimit = 9_007_199_254_740_992.0
+
+    /// A computed figure cut to a whole number, or nil when it is not finite or
+    /// too large to hold exactly. Never traps, unlike `Int(_: Double)`.
+    static func whole(_ value: Double) -> Int? {
+        guard value.isFinite, value.magnitude <= exactLimit else { return nil }
+        return Int(exactly: value.rounded(.towardZero))
+    }
+
+    /// Typed dollars, such as "12.50" or "$12.5", as whole cents: up to 12 digits and 2
+    /// decimals, zero allowed, read with integer maths. A comma or anything else is nil.
+    static func cents(fromMoneyText text: String) -> Int? {
+        var typed = Substring(text.trimmingCharacters(in: .whitespaces))
+        if typed.first == "$" { typed = typed.dropFirst() }
+        guard typed.wholeMatch(of: /[0-9]{1,12}(\.[0-9]{1,2})?/) != nil else { return nil }
+        return hundredths(typed)
+    }
+
+    /// "whole.fraction" as hundredths, the fraction padded to two digits. The caller has checked the shape.
+    private static func hundredths(_ typed: Substring) -> Int? {
+        let parts = typed.split(separator: ".", omittingEmptySubsequences: false)
+        guard let whole = parts.first.flatMap({ Int($0) }) else { return nil }
+        let fraction = parts.count > 1 ? Int(parts[1].padding(toLength: 2, withPad: "0", startingAt: 0)) ?? 0 : 0
+        return whole * 100 + fraction
+    }
+
+    /// Whole cents as dollars for a form field, such as "1250.50": no grouping, no symbol, every locale alike.
+    static func money(cents: Int) -> String {
+        let fraction = abs(cents % 100)
+        return "\(cents < 0 ? "-" : "")\(abs(cents / 100)).\(fraction < 10 ? "0" : "")\(fraction)"
+    }
+
+    /// Whether text is a plain unsigned decimal: digits with an optional point, no exponent,
+    /// grouping, comma, "nan" or "inf".
+    static func isPlainDecimal(_ text: Substring) -> Bool {
+        text.wholeMatch(of: /[0-9]{1,15}(\.[0-9]{1,17})?|\.[0-9]{1,17}/) != nil
+    }
+
+    /// A typed unsigned decimal, trimmed, or nil for anything else.
+    static func decimal(_ text: String) -> Double? {
+        let typed = Substring(text.trimmingCharacters(in: .whitespaces))
+        return isPlainDecimal(typed) ? Double(typed) : nil
     }
 
     static func short(_ digest: String, _ length: Int = 8) -> String {
         String(digest.prefix(length))
     }
 
-    /// A readable identifier made from a file or part name.
-    static func slug(_ text: String) -> String {
+    /// The hub's rule for a tenant, actor, product or other name: 1 to 64
+    /// characters from a-z, 0-9, - and _. Checked, never rewritten.
+    static func isIdentifier(_ text: String) -> Bool {
+        !text.isEmpty && text.utf8.count <= 64 && text.utf8.allSatisfy {
+            ($0 >= 0x61 && $0 <= 0x7A) || ($0 >= 0x30 && $0 <= 0x39) || $0 == 0x2D || $0 == 0x5F
+        }
+    }
+
+    /// A percentage typed as "12.5" (or "12,5") as basis points, the same in every locale; at most 100%.
+    static func basisPoints(fromPercent text: String) -> Int? {
+        let typed = text.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ",", with: ".")
+        guard typed.wholeMatch(of: /[0-9]{1,3}(\.[0-9]{1,2})?/) != nil else { return nil }
+        guard let points = hundredths(Substring(typed)) else { return nil }
+        return points <= 10_000 ? points : nil
+    }
+
+    /// Basis points as a percentage, such as "12.5", the same in every locale.
+    static func percentText(basisPoints: Int) -> String {
+        let whole = basisPoints / 100
+        let fraction = abs(basisPoints % 100)
+        guard fraction != 0 else { return "\(whole)" }
+        let digits = fraction % 10 == 0 ? "\(fraction / 10)" : String(format: "%02d", fraction)
+        return "\(whole).\(digits)"
+    }
+
+    /// A readable identifier made from a file or part name, or `fallback` when
+    /// the name has no ASCII letters or digits.
+    static func slug(_ text: String, fallback: String = "part") -> String {
         let lowered = text.lowercased()
         var result = ""
         var lastWasDash = false
@@ -652,7 +1609,382 @@ enum Format {
                 lastWasDash = true
             }
         }
-        while result.hasSuffix("-") { result.removeLast() }
-        return result.isEmpty ? "part" : String(result.prefix(48))
+        var cut = String(result.prefix(48))
+        while cut.hasSuffix("-") { cut.removeLast() }
+        return cut.isEmpty ? fallback : cut
+    }
+}
+
+// MARK: - Products
+
+/// The one thing a bill of materials line names.
+struct ItemRef: Hashable, Sendable {
+    let kind: String
+    let reference: String
+
+    init(kind: String, reference: String) {
+        self.kind = kind
+        self.reference = reference
+    }
+
+    init?(_ json: JSON?) {
+        guard let object = json?.object, let entry = object.first, let reference = entry.value.string else { return nil }
+        kind = entry.key
+        self.reference = reference
+    }
+
+    var key: String { "\(kind):\(reference)" }
+
+    /// The `lsh` option that names this item, for example `--catalogue=m5x16`.
+    func options() -> [LshOption]? {
+        switch kind {
+        case "catalogue": [.value("catalogue", reference)]
+        case "part_revision": [.value("part-revision", reference)]
+        case "external": [.value("artifact", reference)]
+        default: nil
+        }
+    }
+
+    var kindTitle: String {
+        switch kind {
+        case "catalogue": "Bought item"
+        case "part_revision": "Made part"
+        case "product_revision": "Sub-assembly"
+        case "external": "Attached file"
+        default: kind
+        }
+    }
+}
+
+struct ProductLine: Identifiable, Sendable, Equatable {
+    let designator: String
+    let item: ItemRef
+    let quantity: String
+    let unit: String
+    let route: String
+    let note: String?
+    let placements: Int
+
+    var id: String { designator }
+
+    init?(json: JSON) {
+        guard let designator = json["designator"]?.string, let item = ItemRef(json["item"]) else { return nil }
+        self.designator = designator
+        self.item = item
+        quantity = json["quantity"]?["value"]?.string ?? ""
+        unit = json["quantity"]?["unit"]?.string ?? ""
+        route = json["route"]?.string ?? ""
+        note = json["note"]?.string
+        placements = json["placements"]?.array?.count ?? 0
+    }
+}
+
+struct ProductRevisionRecord: Identifiable, Sendable, Equatable {
+    let id: String
+    let product: String
+    let lines: [ProductLine]
+}
+
+struct ProductRecord: Identifiable, Sendable, Equatable {
+    let id: String
+    let name: String
+    let revisions: [String]
+}
+
+struct CatalogueAttribute: Sendable, Equatable {
+    let key: String
+    let value: String
+}
+
+struct CatalogueEntry: Identifiable, Sendable, Equatable {
+    let id: String
+    let name: String
+    let itemClass: String
+    let standard: String?
+    let preferred: Bool
+    /// Each attribute as readable text, such as "16 mm".
+    let attributes: [CatalogueAttribute]
+
+    static func text(_ value: JSON) -> String {
+        if let text = value["text"]?.string { return text }
+        return "\(value["value"]?.string ?? "") \(value["unit"]?.string ?? "")".trimmingCharacters(in: .whitespaces)
+    }
+}
+
+struct BuildLineRecord: Identifiable, Sendable, Equatable {
+    let index: Int
+    let item: ItemRef
+    let unit: String
+    let route: String
+    let need: String
+    let status: String
+    /// What was used in place of the designed item, when a substitution is recorded.
+    let substitute: ItemRef?
+
+    var id: Int { index }
+    /// The item a source must be for. Commands still name the designed item.
+    var usedItem: ItemRef { substitute ?? item }
+    var inHand: Bool { status == "received" || status == "made" }
+}
+
+struct BuildRecord: Identifiable, Sendable, Equatable {
+    let id: String
+    let productRevision: String
+    let quantity: Int
+    let startedAt: Date?
+    let finished: Bool
+    let lines: [BuildLineRecord]
+
+    var inHand: Int { lines.filter(\.inHand).count }
+}
+
+/// Products and everything recorded about them, read tolerantly from the workspace state.
+struct ProductsModel: Sendable, Equatable {
+    let products: [ProductRecord]
+    let revisions: [String: ProductRevisionRecord]
+    let catalogue: [String: CatalogueEntry]
+    let offerCount: [String: Int]
+    let policy: JSON?
+    let builds: [BuildRecord]
+    /// The highest gate level each product revision holds.
+    let heldLevels: [String: String]
+    /// Offers approved or rejected, requirements confirmed and assumptions answered, as the state now shows.
+    let settledIDs: Set<String>
+
+    static let levelOrder = ["concept", "prototype", "pilot", "production"]
+
+    init(json: JSON) {
+        products = (json["products"]?.object ?? [:]).map { id, value in
+            ProductRecord(id: id, name: value["name"]?.string ?? id, revisions: value["revisions"]?.strings ?? [])
+        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        revisions = (json["revisions"]?.object ?? [:]).reduce(into: [:]) { result, entry in
+            result[entry.key] = ProductRevisionRecord(
+                id: entry.key, product: entry.value["product"]?.string ?? "",
+                lines: (entry.value["lines"]?.array ?? []).compactMap(ProductLine.init(json:))
+            )
+        }
+        let sourcing = json["sourcing"] ?? .null
+        catalogue = (sourcing["catalogue"]?.object ?? [:]).reduce(into: [:]) { result, entry in
+            let content = entry.value["content"] ?? .null
+            result[entry.key] = CatalogueEntry(
+                id: entry.key, name: content["name"]?.string ?? entry.key,
+                itemClass: content["class"]?.string ?? "", standard: content["standard"]?.string,
+                preferred: entry.value["preferred"]?.bool ?? false,
+                attributes: (content["attributes"]?.object ?? [:]).sorted { $0.key < $1.key }
+                    .map { CatalogueAttribute(key: $0.key, value: CatalogueEntry.text($0.value)) }
+            )
+        }
+        var counts: [String: Int] = [:]
+        for offer in (sourcing["offers"]?.object ?? [:]).values {
+            if let item = ItemRef(offer["content"]?["spec"]?["item"]) { counts[item.key, default: 0] += 1 }
+        }
+        offerCount = counts
+        policy = sourcing["policy"].flatMap { $0.isNull ? nil : $0 }
+        builds = (json["builds"]?["builds"]?.object ?? [:]).map { id, value in
+            let lines = (value["lines"]?.array ?? []).enumerated().compactMap { index, line -> BuildLineRecord? in
+                guard let item = ItemRef(line["planned"]?["item"]) else { return nil }
+                return BuildLineRecord(
+                    index: index, item: item, unit: line["planned"]?["unit"]?.string ?? "",
+                    route: line["planned"]?["route"]?.string ?? "", need: line["planned"]?["need"]?.string ?? "",
+                    status: line["status"]?.string ?? "", substitute: ItemRef(line["substitution"]?["item"])
+                )
+            }
+            return BuildRecord(
+                id: id, productRevision: value["product_revision"]?.string ?? "",
+                quantity: value["quantity"]?.int ?? 0,
+                startedAt: value["started"]?["at_ms"]?.double.map { Date(timeIntervalSince1970: $0 / 1000) },
+                finished: !(value["finished"]?.isNull ?? true), lines: lines
+            )
+        }.sorted { ($0.startedAt ?? .distantPast) > ($1.startedAt ?? .distantPast) }
+        var held: [String: String] = [:]
+        for pass in json["gates"]?["passes"]?.array ?? [] {
+            guard let revision = pass["product_revision"]?.string, let level = pass["level"]?.string else { continue }
+            let rank = Self.levelOrder.firstIndex(of: level) ?? -1
+            if let known = held[revision], (Self.levelOrder.firstIndex(of: known) ?? -1) >= rank { continue }
+            held[revision] = level
+        }
+        heldLevels = held
+        var settled: Set<String> = []
+        func settle(_ records: JSON?, when fields: [String]) {
+            for (id, record) in records?.object ?? [:] where fields.contains(where: { !(record[$0]?.isNull ?? true) }) {
+                settled.insert(id)
+            }
+        }
+        settle(sourcing["offers"], when: ["approved_by", "rejected"])
+        settle(json["verification"]?["requirements"], when: ["confirmed"])
+        settle(json["verification"]?["assumptions"], when: ["answer"])
+        settledIDs = settled
+    }
+
+    /// True once the state shows the offer decided, the requirement confirmed or the assumption answered: its
+    /// action is hidden then, though the answer on screen has not yet caught up.
+    func isSettled(_ id: String) -> Bool { settledIDs.contains(id) }
+
+    func product(_ id: String) -> ProductRecord? { products.first { $0.id == id } }
+
+    /// The highest gate level a product revision holds, if any.
+    func heldLevel(of revision: String) -> String? {
+        heldLevels[revision]
+    }
+
+    /// Whether a new revision of this product is a change that needs a reason:
+    /// the hub asks for one once the latest revision holds a gate level.
+    func changeNeedsReason(_ product: ProductRecord) -> Bool {
+        product.revisions.last.map { heldLevels[$0] != nil } ?? false
+    }
+
+    func latestRevision(of product: ProductRecord) -> ProductRevisionRecord? {
+        product.revisions.last.flatMap { revisions[$0] }
+    }
+
+    func builds(of product: ProductRecord) -> [BuildRecord] {
+        builds.filter { product.revisions.contains($0.productRevision) }
+    }
+}
+
+/// The lead-time tile of a cost roll-up. While a line is costed from a stale offer the longest lead
+/// time is not known: the hub's own lead-time check reads the same roll-up as uncertain.
+struct LeadTimeSummary: Sendable, Equatable {
+    let days: Int?
+    let caption: String
+    let certain: Bool
+
+    init(build: JSON) {
+        let stale = build["stale_lines"]?.int ?? 0
+        let unstated = build["lead_time"]?["not_stated"]?.array?.count ?? 0
+        if stale > 0 {
+            days = nil
+            caption = stale == 1 ? "Not known: 1 line uses a stale offer" : "Not known: \(stale) lines use a stale offer"
+        } else {
+            days = build["lead_time"]?["longest_stated_days"]?.int
+            caption = unstated == 0 ? "Every line states one" : "\(unstated) line\(unstated == 1 ? " states" : "s state") none"
+        }
+        certain = stale == 0 && unstated == 0
+    }
+}
+
+/// What a person enters to record a supplier's listing. Everything is checked
+/// here before it is sent, so a refusal never costs what was typed.
+struct OfferDraft: Sendable {
+    var item: ItemRef
+    var supplier = ""
+    var url = ""
+    var price = ""
+    var currency = "NZD"
+    /// Whether the listed price includes GST; nothing is assumed until the person says.
+    var gstIncluded: Bool?
+    var packSize = ""
+    var packUnit = "each"
+    var leadDays = ""
+    var capture: URL?
+
+    /// The types the CLI tells from a file name. Any other file is sent with the type the system gives it.
+    private static let knownCaptureTypes = [
+        "html": "text/html", "htm": "text/html", "pdf": "application/pdf", "txt": "text/plain",
+        "png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg"
+    ]
+
+    /// The media type to record a saved copy under: the CLI's own for its seven extensions, else the
+    /// system's MIME type for the file's extension. Nil when there is no usable type.
+    static func mediaType(for capture: URL) -> String? {
+        let ending = capture.pathExtension.lowercased()
+        if let known = knownCaptureTypes[ending] { return known }
+        guard !ending.isEmpty, let mime = UTType(filenameExtension: ending)?.preferredMIMEType, !mime.isEmpty else { return nil }
+        return mime
+    }
+
+    /// The media type of the chosen file, if it has a usable one.
+    var captureMediaType: String? { capture.flatMap(Self.mediaType(for:)) }
+
+    /// A price of one pack as whole cents: up to 12 digits and 2 decimals, above zero.
+    static func minorUnits(_ text: String) -> Int? {
+        let typed = text.trimmingCharacters(in: .whitespaces)
+        guard !typed.hasPrefix("$"), let cents = Format.cents(fromMoneyText: typed) else { return nil }
+        return cents > 0 ? cents : nil
+    }
+
+    /// A lead time as a whole number of days the hub can hold (a u32).
+    static func leadDays(_ text: String) -> Int? { Format.wholeCount(text) }
+
+    var minorUnits: Int? { Self.minorUnits(price) }
+
+    /// The link, when it starts exactly with https:// or http:// as the hub requires.
+    var link: String? {
+        let typed = url.trimmingCharacters(in: .whitespaces)
+        return typed.hasPrefix("https://") || typed.hasPrefix("http://") ? typed : nil
+    }
+
+    /// The currency as a three-letter code, such as NZD.
+    var currencyCode: String? {
+        let code = currency.trimmingCharacters(in: .whitespaces).uppercased()
+        return code.wholeMatch(of: /[A-Z]{3}/) != nil ? code : nil
+    }
+
+    private func filled(_ text: String) -> Bool { !text.trimmingCharacters(in: .whitespaces).isEmpty }
+
+    /// What is wrong with what has been typed so far, in words.
+    var problems: [String] {
+        var found: [String] = []
+        if filled(url) && link == nil { found.append("The link must start with https:// or http://.") }
+        if filled(price) && minorUnits == nil {
+            found.append("The price must be a number above zero, with up to 12 digits and 2 decimals, such as 11.50.")
+        }
+        if filled(price) && currencyCode == nil { found.append("The currency must be a three-letter code, such as NZD.") }
+        if filled(price) && gstIncluded == nil { found.append("Say whether the listed price includes GST or not.") }
+        if filled(leadDays) && Self.leadDays(leadDays) == nil { found.append("The lead time must be a whole number of days, such as 14.") }
+        if let capture, captureMediaType == nil {
+            found.append("The system does not know the type of \(capture.lastPathComponent). Save the listing as a page (.html, .webarchive), .pdf, .txt or an image, or give the file an extension that says what it is.")
+        }
+        return found
+    }
+
+    var isReady: Bool { problems.isEmpty && filled(supplier) && link != nil && captureMediaType != nil }
+
+    /// The offer file the hub reads.
+    var spec: JSON {
+        var fields: [String: JSON] = [
+            "item": .object([item.kind: .string(item.reference)]),
+            "supplier": .string(supplier.trimmingCharacters(in: .whitespaces)),
+            "url": .string(link ?? url.trimmingCharacters(in: .whitespaces))
+        ]
+        if let minor = minorUnits, let code = currencyCode, let gstIncluded {
+            fields["price"] = .object([
+                "minor_units": .number(Double(minor)), "currency": .string(code),
+                "gst": .string(gstIncluded ? "included" : "excluded")
+            ])
+        }
+        if filled(packSize) {
+            fields["pack"] = .object(["value": .string(packSize.trimmingCharacters(in: .whitespaces)), "unit": .string(packUnit)])
+        }
+        if let days = Self.leadDays(leadDays) { fields["lead_time_days"] = .number(Double(days)) }
+        return .object(fields)
+    }
+}
+
+/// The sourcing policy file the form writes.
+enum SourcingPolicyForm {
+    /// A change keeps what the form does not show, such as declared exchange rates.
+    static func json(keeping existing: JSON?, validityDays: Int, gstBasisPoints: Int, approvers: [String]) -> JSON {
+        var fields = existing?.object ?? [:]
+        fields["offer_validity_days"] = .number(Double(validityDays))
+        fields["gst_basis_points"] = .number(Double(gstBasisPoints))
+        fields["approvers"] = .array(approvers.map(JSON.string))
+        return .object(fields)
+    }
+}
+
+/// Where a build line's items came from, as the person states it.
+enum BuildSource: Sendable, Equatable {
+    case stock(String)
+    case offer(String, orderReference: String?)
+    case run(String)
+
+    var options: [LshOption] {
+        switch self {
+        case .stock(let note): [.value("stock", note)]
+        case .offer(let offer, let reference):
+            [.value("offer", offer)] + (reference.map { [.value("order-reference", $0)] } ?? [])
+        case .run(let run): [.value("run", run)]
+        }
     }
 }

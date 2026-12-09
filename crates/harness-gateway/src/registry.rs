@@ -53,7 +53,11 @@ impl Identity {
 pub enum CallError {
     UnknownTool,
     InvalidArguments(String),
+    /// A storage or corruption fault in the hub, answered as a server error
+    /// with the hub's refusal.
     Internal(Box<ToolResult>),
+    /// A fault in the gateway itself, not in the caller's request.
+    Fault(String),
 }
 
 /// Whether a role may call a tool of this name. A tool the role may not use
@@ -125,19 +129,33 @@ pub fn call(
     let tool = visible(identity.role)
         .find(|tool| tool.name == name)
         .ok_or(CallError::UnknownTool)?;
+    if identity.role == Role::Staff {
+        // A named person decides through `lsh` on the hub, never with a
+        // staff credential on the gateway. Checked here before the arguments are read, and again
+        // by the hub under the tenant lock, so a policy declared between the
+        // two cannot let one call through.
+        match hub.is_approver(&identity.tenant, &identity.actor) {
+            Ok(false) => {}
+            Ok(true) => {
+                return Ok(Hub::gateway_approver_refusal(
+                    &identity.tenant,
+                    &identity.actor,
+                ))
+            }
+            Err(error) => {
+                return Ok(ToolResult::refusal(
+                    format!("Refused: the tenant's sourcing policy could not be read: {error}"),
+                    "Run lsh verify on the hub to find the fault. Nothing was changed.",
+                ))
+            }
+        }
+    }
     let args = Args::new(arguments, &tool.schema)?;
     let mut result = match tool.action {
         ToolAction::Command(build) => {
             let command = build(&args, &identity.actor)?;
-            // The registry's hub names are the boundary the docs and tests
-            // state; a tool may run only the hub command it names.
-            if command.kind() != tool.hub_name {
-                return Err(invalid(format!(
-                    "Tool {} does not run {}",
-                    tool.name, tool.hub_name
-                )));
-            }
-            map_hub_result(hub.try_execute(
+            runs_its_command(tool, &command)?;
+            map_hub_result(hub.try_execute_via_gateway(
                 &Context {
                     tenant: identity.tenant.clone(),
                     actor: identity.actor.clone(),
@@ -165,22 +183,47 @@ fn rewrite_guidance(result: &mut ToolResult, role: Role) {
     }
 }
 
+/// The registry's hub names are the boundary the docs and tests state; a
+/// tool may run only the hub command it names. A mismatch is a fault in the
+/// registry, not in the caller's arguments.
+fn runs_its_command(tool: &Tool, command: &Command) -> Result<(), CallError> {
+    if command.kind() == tool.hub_name {
+        Ok(())
+    } else {
+        Err(CallError::Fault(format!(
+            "Tool {} does not run {}",
+            tool.name, tool.hub_name
+        )))
+    }
+}
+
+/// What staff guidance says in place of a hub command that is not a tool.
+const NOT_A_TOOL: &str = "a command run outside the gateway";
+
 /// Rewrites hub command names in guidance to the tool names the caller sees.
-/// For a customer it also rewords steps that only a person may take.
+/// For a customer it also rewords steps that only a person may take. For
+/// staff, a hub command that is not one of the caller's tools is not named.
 fn guidance(text: &str, role: Role) -> String {
     let text = if role == Role::Customer {
         customer_wording(text)
     } else {
         text.to_owned()
     };
-    let tool_char = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let tool_char = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.';
     text.split_inclusive(|c| !tool_char(c)).fold(
         String::with_capacity(text.len()),
         |mut guidance, segment| {
-            let word = segment.trim_end_matches(|c| !tool_char(c));
-            let name = visible(role)
+            // A full stop that ends a sentence is not part of the name.
+            let word = segment
+                .trim_end_matches(|c| !tool_char(c))
+                .trim_end_matches('.');
+            let name = match visible(role)
                 .find(|tool| !tool.hub_name.is_empty() && tool.hub_name == word)
-                .map_or(word, |tool| tool.name);
+            {
+                Some(tool) => tool.name,
+                None if role == Role::Staff && Command::is_known_kind(word) => NOT_A_TOOL,
+                None => word,
+            };
             guidance.push_str(name);
             guidance.push_str(&segment[word.len()..]);
             guidance
@@ -630,11 +673,7 @@ fn registry() -> &'static [Tool] {
             schema: schema(fields),
             action: ToolAction::Read(read),
         };
-        let text = || json!({"type": "string"});
-        let name = || json!({"type": "string", "pattern": "^[a-z0-9_-]{1,64}$"});
-        let digest = || json!({"type": "string", "pattern": "^[0-9a-f]{64}$"});
-        let count = || json!({"type": "integer", "minimum": 1, "maximum": u32::MAX});
-        let rev = || [("revision", digest(), true)];
+        use field::{count, digest, name, rev, text};
         let mut tools = vec![
             tool(
                 "capabilities.get",
@@ -883,11 +922,61 @@ fn registry() -> &'static [Tool] {
     })
 }
 
+/// Argument schemas shared by every tool list.
+pub(crate) mod field {
+    use serde_json::{json, Value};
+
+    pub(crate) fn text() -> Value {
+        json!({"type": "string"})
+    }
+
+    pub(crate) fn name() -> Value {
+        json!({"type": "string", "pattern": "^[a-z0-9_-]{1,64}$"})
+    }
+
+    pub(crate) fn digest() -> Value {
+        json!({"type": "string", "pattern": "^[0-9a-f]{64}$"})
+    }
+
+    pub(crate) fn count() -> Value {
+        json!({"type": "integer", "minimum": 1, "maximum": u32::MAX})
+    }
+
+    /// The one `revision` argument most tools take.
+    pub(crate) fn rev() -> [(&'static str, Value, bool); 1] {
+        [("revision", digest(), true)]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[test]
+    fn a_tool_that_builds_another_command_is_a_server_fault() {
+        let wrong = Tool {
+            name: "product.create",
+            hub_name: "product.create",
+            description: "",
+            audience: Audience::Staff,
+            schema: schema(&[]),
+            action: ToolAction::Command(|_, _| Ok(Command::GetCapabilities)),
+        };
+        let command = Command::GetCapabilities;
+        match runs_its_command(&wrong, &command) {
+            Err(CallError::Fault(message)) => {
+                assert!(message.contains("does not run product.create"), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+        let right = registry()
+            .iter()
+            .find(|tool| tool.hub_name == "get_capabilities")
+            .unwrap();
+        assert_eq!(runs_its_command(right, &command), Ok(()));
+    }
 
     #[test]
     fn requirement_schema_exposes_dimension_measure_and_unit_enum() {

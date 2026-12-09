@@ -1,8 +1,12 @@
 //! Staff-only tools for product development (docs/19-product-development.md).
 //!
 //! Each tool's name is the hub command it runs. A decision that only a named
-//! person may make is not here, so a network token can never make one; see
-//! "Step 11's gateway tools" in docs/19-product-development.md.
+//! person may make is not here, and `registry::call` refuses every call by a
+//! staff identity that is a declared approver of its tenant at the time of
+//! the call, so a staff network token cannot act as a named person. A
+//! customer credential is not checked this way: it reaches only the customer
+//! tools, and the hub refuses every product command to the customer role.
+//! See "Step 11's gateway tools" in docs/19-product-development.md.
 
 use std::collections::BTreeMap;
 
@@ -15,7 +19,7 @@ use harness_core::gate::{ChangeRequest, GateCommand, GateTarget, Level};
 use harness_core::lots::UnitCommand;
 use harness_core::product::{Item, ProductCommand, Target};
 use harness_core::sourcing::SourcingCommand;
-use harness_core::study::{Spend, StudyCommand};
+use harness_core::study::{Reported, StudyCommand};
 use harness_core::verification::VerificationCommand;
 use harness_core::{
     BuildId, CatalogueId, Command, Digest, LotId, PartId, ProductId, SerialId, StudyId,
@@ -26,11 +30,16 @@ use serde_json::{json, Value};
 use crate::registry::{decode, invalid, schema, Args, ArgsResult, Audience, Tool, ToolAction};
 
 /// The levels a gateway caller may ask the hub to pass. The hub still decides.
-pub(crate) const GATEWAY_LEVELS: [&str; 2] = ["concept", "prototype"];
+pub(crate) const GATEWAY_LEVELS: [Level; 2] = [Level::Concept, Level::Prototype];
 
 /// Line statuses a gateway caller may set. `received` and `made` say that items
 /// are in hand, which only a named person may say.
-const GATEWAY_STATUSES: [&str; 4] = ["to_get", "ordered", "to_make", "in_work"];
+const GATEWAY_STATUSES: [Status; 4] = [
+    Status::ToGet,
+    Status::Ordered,
+    Status::ToMake,
+    Status::InWork,
+];
 
 fn parse<T: DeserializeOwned>(a: &Args<'_>, key: &str) -> ArgsResult<T> {
     serde_json::from_value(a.value(key)?.clone())
@@ -242,7 +251,7 @@ fn set_status(a: &Args<'_>) -> ArgsResult<Command> {
 
 fn pass(a: &Args<'_>) -> ArgsResult<Command> {
     let level: Level = parse(a, "level")?;
-    if !matches!(level, Level::Concept | Level::Prototype) {
+    if !GATEWAY_LEVELS.contains(&level) {
         return Err(invalid(
             "Over the gateway a gate may be passed at concept or prototype only",
         ));
@@ -273,10 +282,7 @@ pub(crate) fn tools() -> Vec<Tool> {
         schema: schema(fields),
         action: ToolAction::Command(command),
     };
-    let text = || json!({"type": "string"});
-    let name = || json!({"type": "string", "pattern": "^[a-z0-9_-]{1,64}$"});
-    let digest = || json!({"type": "string", "pattern": "^[0-9a-f]{64}$"});
-    let count = || json!({"type": "integer", "minimum": 1, "maximum": u32::MAX});
+    use crate::registry::field::{count, digest, name, rev, text};
     let base64 = || json!({"type": "string", "contentEncoding": "base64"});
     let files_schema = || json!({"type": "object", "additionalProperties": base64()});
     let object = |description: &str| json!({"type": "object", "description": description});
@@ -315,9 +321,8 @@ pub(crate) fn tools() -> Vec<Tool> {
             "additionalProperties": false,
         })
     };
-    let all_levels = || json!({"enum": ["concept", "prototype", "pilot", "production"]});
+    let all_levels = || json!({"enum": Level::ALL});
     let format = || json!({"enum": ["csv", "markdown", "bom_toml"]});
-    let rev = || [("revision", digest(), true)];
     vec![
         // Products
         staff(
@@ -841,9 +846,9 @@ pub(crate) fn tools() -> Vec<Tool> {
                 study(StudyCommand::AddCandidate {
                     study: id(a, "study", StudyId::parse)?,
                     revision: a.digest("revision")?,
-                    spend: Spend {
-                        worker_seconds: maybe(a, "worker_seconds")?.unwrap_or(0),
-                        model_cents: maybe(a, "model_cents")?.unwrap_or(0),
+                    spend: Reported {
+                        worker_seconds: maybe(a, "worker_seconds")?,
+                        model_cents: maybe(a, "model_cents")?,
                     },
                     note: a.maybe_text("note")?.map(str::to_owned),
                 })

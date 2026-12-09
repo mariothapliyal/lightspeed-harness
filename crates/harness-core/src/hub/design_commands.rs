@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::json;
 
-use super::{Context, Hub, Plan};
+use super::{Context, Hub, Plan, STEP_MEDIA_TYPE};
 use crate::canonical;
 use crate::design::{
     check_output_name, check_parameters, check_source_path, DesignCommand, DesignEvent, Measured,
@@ -22,23 +22,19 @@ use crate::result::ToolResult;
 use crate::revision::RevisionContent;
 use crate::state::TenantState;
 
-const STEP_MEDIA_TYPE: &str = "model/step";
-
 fn decimal(value: f64) -> Option<Decimal> {
+    // `abs` turns -0.0 (which passes `>= 0.0`) into 0, which formats without
+    // the sign `Decimal::parse` refuses.
     (value.is_finite() && value >= 0.0)
-        .then(|| Decimal::parse(&format!("{value:.6}")).ok())
+        .then(|| Decimal::parse(&format!("{:.6}", value.abs())).ok())
         .flatten()
-}
-
-fn as_f64(value: Decimal) -> f64 {
-    value.micro() as f64 / 1_000_000.0
 }
 
 /// Where a prediction and a measurement disagree beyond the tolerances.
 fn compare(name: &str, prediction: &Prediction, measured: &Measured) -> Vec<String> {
     let mut findings = Vec::new();
     if let Some(predicted) = prediction.volume_mm3 {
-        let (a, b) = (as_f64(predicted), as_f64(measured.volume_mm3));
+        let (a, b) = (predicted.as_f64(), measured.volume_mm3.as_f64());
         if (a - b).abs() > a.abs().max(b.abs()) * PREDICTION_RELATIVE {
             findings.push(format!(
                 "Output {name}: predicted volume {predicted} mm3, measured {}.",
@@ -51,7 +47,7 @@ fn compare(name: &str, prediction: &Prediction, measured: &Measured) -> Vec<Stri
             .iter()
             .zip(predicted.iter().zip(&measured.bbox_mm))
         {
-            if (as_f64(*want) - as_f64(*got)).abs() > PREDICTION_ABSOLUTE_MM {
+            if (want.as_f64() - got.as_f64()).abs() > PREDICTION_ABSOLUTE_MM {
                 findings.push(format!(
                     "Output {name}: predicted {axis} size {want} mm, measured {got}."
                 ));
@@ -255,8 +251,18 @@ impl Hub {
                     bytes: &bytes,
                     declared_unit: None,
                 }) {
+                    // Bytes that are not STEP at all are not stored; STEP the
+                    // worker cannot read or measure is stored, unmeasured.
                     Err(error) => {
-                        findings.push(format!("Output {name}: could not be measured ({error})."));
+                        if let Err(not_step) = worker.parse_step(&bytes) {
+                            return Err(Error::invalid(
+                                "design submission",
+                                format!("output {name} is not STEP ({not_step}); only STEP outputs are recorded"),
+                            ));
+                        }
+                        if prediction.is_some() {
+                            findings.push(format!("Output {name}: not measured ({error})."));
+                        }
                         None
                     }
                     Ok(report) if !report.valid => {
@@ -268,13 +274,32 @@ impl Hub {
                             ),
                         ));
                     }
-                    Ok(report) => report.measurements.and_then(|m| {
-                        let size = |axis: usize| decimal(m.bbox_max_mm[axis] - m.bbox_min_mm[axis]);
-                        Some(Measured {
-                            volume_mm3: decimal(m.volume_mm3)?,
-                            bbox_mm: [size(0)?, size(1)?, size(2)?],
-                        })
-                    }),
+                    Ok(report) => {
+                        let measured = report.measurements.as_ref().and_then(|m| {
+                            let size =
+                                |axis: usize| decimal(m.bbox_max_mm[axis] - m.bbox_min_mm[axis]);
+                            Some(Measured {
+                                volume_mm3: decimal(m.volume_mm3)?,
+                                bbox_mm: [size(0)?, size(1)?, size(2)?],
+                            })
+                        });
+                        // A prediction that could not be compared is a finding, with the reason.
+                        if measured.is_none() && prediction.is_some() {
+                            let reason = if report.measurements.is_none() {
+                                super::bounded_list(&report.findings, "; ", "reason(s)")
+                            } else {
+                                String::new()
+                            };
+                            let reason = if reason.is_empty() {
+                                "the geometry worker gave no measurement that can be held exactly"
+                                    .to_owned()
+                            } else {
+                                reason
+                            };
+                            findings.push(format!("Output {name}: not measured ({reason})."));
+                        }
+                        measured
+                    }
                 },
             };
             if let (Some(prediction), Some(measured)) = (&prediction, &measured) {
@@ -402,9 +427,37 @@ impl Hub {
         let worker = self.design_worker()?;
         let manifest: SourceTree =
             serde_json::from_slice(&self.artifacts.get(&context.tenant, tree)?)?;
+        // The stored tree is checked again before any file reaches the worker.
+        if manifest.files.is_empty() || manifest.files.len() > MAX_SOURCE_FILES {
+            return Err(Error::invalid(
+                "design source",
+                format!("the stored source tree must list 1 to {MAX_SOURCE_FILES} files"),
+            ));
+        }
+        for path in manifest.files.keys() {
+            check_source_path(path)?;
+        }
+        if !manifest.files.contains_key(&manifest.entry) {
+            return Err(Error::invalid(
+                "design source",
+                format!(
+                    "the entry file {} is not among the source files",
+                    manifest.entry
+                ),
+            ));
+        }
         let mut files = BTreeMap::new();
+        let mut total = 0_usize;
         for (path, digest) in &manifest.files {
-            files.insert(path.clone(), self.artifacts.get(&context.tenant, digest)?);
+            let bytes = self.artifacts.get(&context.tenant, digest)?;
+            total = total.saturating_add(bytes.len());
+            if total > MAX_SOURCE_BYTES {
+                return Err(Error::invalid(
+                    "design source",
+                    format!("the stored source tree holds more than {MAX_SOURCE_BYTES} bytes"),
+                ));
+            }
+            files.insert(path.clone(), bytes);
         }
         let built = worker.rebuild(&RebuildInput {
             files: &files,
@@ -454,5 +507,23 @@ impl Hub {
                 },
             },
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decimal;
+
+    #[test]
+    fn a_negative_zero_measurement_is_zero() {
+        assert_eq!(
+            decimal(-0.0).map(|value| value.to_string()),
+            Some("0".to_owned())
+        );
+        assert_eq!(
+            decimal(1.5).map(|value| value.to_string()),
+            Some("1.5".to_owned())
+        );
+        assert_eq!(decimal(-1.0), None);
     }
 }

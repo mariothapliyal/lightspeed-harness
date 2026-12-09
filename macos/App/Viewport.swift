@@ -1,81 +1,5 @@
 import SwiftUI
 
-/// The harness's SVG render (top, front, right and isometric views in four
-/// quadrants), parsed into line sets so the app can draw them in its own style.
-struct Drawing: Sendable, Equatable {
-    enum View: Int, CaseIterable, Identifiable, Sendable {
-        case top, front, right, iso
-
-        var id: Int { rawValue }
-
-        var title: String {
-            switch self {
-            case .top: "TOP"
-            case .front: "FRONT"
-            case .right: "RIGHT"
-            case .iso: "ISO"
-            }
-        }
-
-        var axes: String {
-            switch self {
-            case .top: "X → · Y ↑"
-            case .front: "X → · Z ↑"
-            case .right: "Y → · Z ↑"
-            case .iso: "ISOMETRIC"
-            }
-        }
-
-        /// Model axes along the view's right and up directions, for orthographic views.
-        var modelAxes: (right: Int, up: Int, normal: Int)? {
-            switch self {
-            case .top: (0, 1, 2)
-            case .front: (0, 2, 1)
-            case .right: (1, 2, 0)
-            case .iso: nil
-            }
-        }
-    }
-
-    struct Lines: Sendable, Equatable {
-        var polylines: [[CGPoint]] = []
-        var bounds = CGRect.null
-    }
-
-    private(set) var views: [Lines] = Array(repeating: Lines(), count: 4)
-
-    var isEmpty: Bool { views.allSatisfy { $0.polylines.isEmpty } }
-    var segmentCount: Int { views[View.iso.rawValue].polylines.count }
-
-    init(svg data: Data) {
-        let text = String(decoding: data, as: UTF8.self)
-        let cell: CGFloat = 400
-        var cursor = text.startIndex
-        while let start = text.range(of: "points=\"", range: cursor..<text.endIndex),
-              let end = text.range(of: "\"", range: start.upperBound..<text.endIndex) {
-            cursor = end.upperBound
-            let points = text[start.upperBound..<end.lowerBound].split(separator: " ").compactMap { pair -> CGPoint? in
-                let parts = pair.split(separator: ",")
-                guard parts.count == 2, let x = Double(parts[0]), let y = Double(parts[1]) else { return nil }
-                return CGPoint(x: x, y: y)
-            }
-            guard let first = points.first, points.count > 1 else { continue }
-            let column = first.x >= cell ? 1 : 0
-            let row = first.y >= cell ? 1 : 0
-            let index = row * 2 + column
-            let origin = CGPoint(x: CGFloat(column) * cell, y: CGFloat(row) * cell)
-            let local = points.map { CGPoint(x: $0.x - origin.x, y: $0.y - origin.y) }
-            if local.count == 2, local[0] == local[1] { continue }
-            views[index].polylines.append(local)
-            for point in local {
-                views[index].bounds = views[index].bounds.union(CGRect(origin: point, size: .zero))
-            }
-        }
-    }
-
-    func lines(_ view: View) -> Lines { views[view.rawValue] }
-}
-
 /// The part viewport. Its look follows the theme: a drafting sheet, a CAD
 /// viewport, a field view or a point cloud, all drawn from the harness render.
 struct DrawingViewport: View {
@@ -143,15 +67,19 @@ struct DrawingViewport: View {
             GeometryReader { proxy in
                 let height = proxy.size.height
                 let column = CGSize(width: proxy.size.width * 0.58, height: height)
+                let top = drawing.lines(.top).bounds, front = drawing.lines(.front).bounds
+                // The rows follow the two views' heights, so a part that is not a thin plate is not squeezed.
+                let rows = SheetLayout.rows(height: Double(height), topHeight: top.isNull ? 0 : Double(top.height),
+                                            frontHeight: front.isNull ? 0 : Double(front.height), inset: 54)
                 // Top and front share one scale so they align, as on a drawing.
                 let shared = min(
-                    PartCanvas.fitScale(drawing.lines(.top), in: CGSize(width: column.width, height: height * 0.64), inset: 54),
-                    PartCanvas.fitScale(drawing.lines(.front), in: CGSize(width: column.width, height: height * 0.36), inset: 54)
+                    PartCanvas.fitScale(drawing.lines(.top), in: CGSize(width: column.width, height: rows.top), inset: 54),
+                    PartCanvas.fitScale(drawing.lines(.front), in: CGSize(width: column.width, height: rows.front), inset: 54)
                 )
                 HStack(spacing: 0) {
                     VStack(spacing: 0) {
-                        labelled(drawing, .top, scale: shared).frame(height: height * 0.64)
-                        labelled(drawing, .front, scale: shared).frame(height: height * 0.36)
+                        labelled(drawing, .top, scale: shared).frame(height: rows.top)
+                        labelled(drawing, .front, scale: shared).frame(height: rows.front)
                     }
                     .frame(width: column.width)
                     labelled(drawing, .iso, scale: nil).frame(width: proxy.size.width * 0.42, height: height * 0.64)
@@ -202,8 +130,9 @@ struct DrawingViewport: View {
                 Spacer()
                 if spec.viewport == .cad { ViewCube().padding(.trailing, 6) }
                 HStack(spacing: 4) {
-                    IconButton(systemImage: "minus.magnifyingglass", label: "Zoom out") { zoom = max(0.4, zoom / 1.25) }
-                    IconButton(systemImage: "plus.magnifyingglass", label: "Zoom in") { zoom = min(8, zoom * 1.25) }
+                    // The buttons and a pinch share one base, so the next pinch starts where the buttons left off.
+                    IconButton(systemImage: "minus.magnifyingglass", label: "Zoom out") { zoom = max(0.4, zoom / 1.25); pinchStart = zoom }
+                    IconButton(systemImage: "plus.magnifyingglass", label: "Zoom in") { zoom = min(8, zoom * 1.25); pinchStart = zoom }
                     IconButton(systemImage: "arrow.up.left.and.down.right.and.arrow.up.right.and.down.left",
                                label: "Fit to view") { resetView() }
                 }
@@ -319,15 +248,15 @@ private struct PartCanvas: View {
 
     static func fitScale(_ lines: Drawing.Lines, in size: CGSize, inset: CGFloat) -> CGFloat {
         guard !lines.bounds.isNull else { return 1 }
-        return max(0.01, min((size.width - inset * 2) / max(lines.bounds.width, 1),
-                             (size.height - inset * 2) / max(lines.bounds.height, 1)))
+        return SheetLayout.fitScale(extentWidth: lines.bounds.width, extentHeight: lines.bounds.height,
+                                    width: size.width, height: size.height, inset: inset)
     }
 
     var body: some View {
         Canvas { context, size in
             guard !lines.bounds.isNull, lines.bounds.width + lines.bounds.height > 0 else { return }
             let transform = fit(in: size)
-            let path = linePath(transform)
+            let path = Self.linePath(lines, transform)
             switch spec.viewport {
             case .drawing:
                 context.stroke(path, with: .color(spec.ink), lineWidth: detailed ? 1.25 : 1)
@@ -349,7 +278,7 @@ private struct PartCanvas: View {
         }
     }
 
-    private func linePath(_ transform: CGAffineTransform) -> Path {
+    static func linePath(_ lines: Drawing.Lines, _ transform: CGAffineTransform) -> Path {
         var path = Path()
         for line in lines.polylines {
             guard let first = line.first else { continue }
@@ -371,7 +300,7 @@ private struct PartCanvas: View {
             for (a, b) in zip(line, line.dropFirst()) {
                 let p = a.applying(transform), q = b.applying(transform)
                 let length = hypot(q.x - p.x, q.y - p.y)
-                let count = max(1, Int(length / 2.6))
+                let count = min(max(1, Format.whole(length / 2.6) ?? 1), 4000)
                 for step in 0...count {
                     let t = CGFloat(step) / CGFloat(count)
                     let x = p.x + (q.x - p.x) * t + jitter() - 0.8
@@ -495,7 +424,7 @@ private struct PartCanvas: View {
             }
             guard along else { continue }
             // Coaxial features share a centre in this view; stack their balloons.
-            let key = "\(Int(centre.x.rounded()))x\(Int(centre.y.rounded()))"
+            let key = "\(Format.whole(centre.x.rounded()).map(String.init) ?? "-")x\(Format.whole(centre.y.rounded()).map(String.init) ?? "-")"
             let stack = stacked[key, default: 0]
             stacked[key] = stack + 1
             let anchor = CGPoint(x: centre.x + radius * 0.72, y: centre.y - radius * 0.72)
@@ -614,19 +543,11 @@ private struct ThumbCanvas: View {
     var body: some View {
         Canvas { context, size in
             guard !lines.bounds.isNull else { return }
-            let inset: CGFloat = 14
-            let scale = max(0.01, min((size.width - inset * 2) / max(lines.bounds.width, 1),
-                                      (size.height - inset * 2) / max(lines.bounds.height, 1)))
+            let scale = PartCanvas.fitScale(lines, in: size, inset: 14)
             let transform = CGAffineTransform(a: scale, b: 0, c: 0, d: scale,
                                               tx: size.width / 2 - lines.bounds.midX * scale,
                                               ty: size.height / 2 - lines.bounds.midY * scale)
-            var path = Path()
-            for line in lines.polylines {
-                guard let first = line.first else { continue }
-                path.move(to: first.applying(transform))
-                for point in line.dropFirst() { path.addLine(to: point.applying(transform)) }
-            }
-            context.stroke(path, with: .color(spec.ink.opacity(0.9)), lineWidth: 0.9)
+            context.stroke(PartCanvas.linePath(lines, transform), with: .color(spec.ink.opacity(0.9)), lineWidth: 0.9)
         }
     }
 }

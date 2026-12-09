@@ -17,6 +17,10 @@ pub const DEFAULT_MAX_BODY_BYTES: u64 = MAX_REQUEST_BYTES;
 const MAX_WORKERS: usize = 16;
 const MAX_HEAD_BYTES: u64 = 16 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
+/// After answering, how long and how much of an unread request the server
+/// still takes in before it closes the connection.
+const LINGER: Duration = Duration::from_millis(250);
+const LINGER_BYTES: usize = 1024 * 1024;
 
 pub struct Credentials(BTreeMap<Digest, Identity>);
 
@@ -241,6 +245,9 @@ impl<'a> HttpServer<'a> {
             let _ = write_response(stream, response.status, response.allow, &response.body);
         }
         let _ = stream.shutdown(Shutdown::Write);
+        if !expired {
+            discard_unread(stream);
+        }
     }
 
     fn read_request(&self, reader: &mut BufReader<RequestReader>) -> HttpResponse {
@@ -414,6 +421,11 @@ impl<'a> HttpServer<'a> {
                 &message,
                 "Use the tool schema from GET /v1/tools.",
             )),
+            Err(CallError::Fault(message)) => HttpResponse::from_tuple(refusal(
+                500,
+                &message,
+                "This is a fault in the gateway, not in the request. Nothing was changed.",
+            )),
         }
     }
 }
@@ -443,6 +455,28 @@ impl HttpResponse {
             status,
             allow: Some(allow),
             body,
+        }
+    }
+}
+
+/// Takes in what the client is still sending and throws it away.
+///
+/// A refusal can go out before the request body is read. Closing a socket
+/// with unread bytes resets the connection, and the client can then lose the
+/// answer it was just sent. Reading the rest first, within `LINGER` and
+/// `LINGER_BYTES`, lets the close be an ordinary one.
+fn discard_unread(stream: &mut TcpStream) {
+    let deadline = Instant::now() + LINGER;
+    let mut scratch = [0_u8; 8 * 1024];
+    let mut left = LINGER_BYTES;
+    while left > 0 {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() || stream.set_read_timeout(Some(remaining)).is_err() {
+            return;
+        }
+        match stream.read(&mut scratch) {
+            Ok(0) | Err(_) => return,
+            Ok(count) => left = left.saturating_sub(count),
         }
     }
 }
@@ -1322,5 +1356,39 @@ mod tests {
             internal_err.starts_with("HTTP/1.1 500 Internal Server Error\r\n"),
             "{internal_err}"
         );
+    }
+
+    #[test]
+    fn a_refusal_sent_before_the_body_is_read_still_reaches_the_client() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::open(dir.path());
+        let server = server(&hub);
+        let address = server.local_addr().unwrap();
+        let rounds = 20;
+        // More than the server reads in one go, so part of it is still unread
+        // when the server has refused the unknown tool and is ready to close.
+        let body = "x".repeat(64 * 1024);
+        let lost: Vec<String> = thread::scope(|scope| {
+            scope.spawn(|| {
+                server
+                    .serve_connections(server.listener.incoming().take(rounds), MAX_WORKERS)
+                    .unwrap()
+            });
+            (0..rounds)
+                .filter_map(|round| {
+                    let mut socket = TcpStream::connect(address).unwrap();
+                    socket
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    let _ = write!(socket, "POST /v1/tools/no.such.tool HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\nAuthorization: Bearer token\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                    thread::sleep(Duration::from_millis(20));
+                    let mut response = String::new();
+                    let read = socket.read_to_string(&mut response);
+                    (read.is_err() || !response.starts_with("HTTP/1.1 404 "))
+                        .then(|| format!("round {round}: {read:?} {:?}", response.get(..20)))
+                })
+                .collect()
+        });
+        assert!(lost.is_empty(), "{lost:#?}");
     }
 }

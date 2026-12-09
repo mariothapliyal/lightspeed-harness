@@ -13,19 +13,24 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::build::{
-    check_source, BuildCommand, BuildEvent, BuildLine, BuildRecord, BuildState, LineRef, Signed,
-    Source, StatusChange,
+    build_procedure, check_source, work_step, BuildEvent, BuildLine, BuildRecord, BuildState,
+    LineRef, Signed, Source, Status, StatusChange,
 };
 use crate::error::{Error, Result};
-use crate::ids::{ActorId, BuildId, Digest, LotId, ProcedureId, SerialId, StepId};
-use crate::ledger::{ProcedureContent, ProcedureStep};
+use crate::ids::{ActorId, BuildId, Digest, LotId, SerialId};
 use crate::product::{micro_text, Decimal, Item, ProductEvent, ProductState, Unit};
 use crate::result::ToolResult;
 use crate::sourcing::Env;
-use crate::state::{TenantState, MAX_FIELD_LEN};
+use crate::state::{nonblank, TenantState};
 
-/// Maximum number of steps in an assembly plan.
-pub const MAX_ASSEMBLY_STEPS: usize = 256;
+/// Maximum number of steps in an assembly plan. Stored plans are checked
+/// against it on replay, so it is its own number, not derived from the run
+/// ledger's tunable limit.
+pub const MAX_ASSEMBLY_STEPS: usize = 62;
+
+// The drafted procedure adds a start and a finish step, and must fit what the
+// run ledger accepts.
+const _: () = assert!(MAX_ASSEMBLY_STEPS + 2 <= crate::ledger::MAX_PROCEDURE_STEPS);
 
 /// One arrival of some of a line's items, from one lot.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,6 +96,9 @@ pub enum UnitEvent {
     },
     AssemblyConfirmed {
         revision: Digest,
+        /// The digest of the steps the person read and confirmed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plan: Option<Digest>,
     },
 }
 
@@ -119,40 +127,25 @@ pub enum UnitCommand {
         quantity: Decimal,
     },
     /// Finds every delivery of a lot and every unit that holds it.
-    WhereLot {
-        lot: LotId,
-    },
+    WhereLot { lot: LotId },
     /// Proposes the order of assembly for a product revision, with a tool per step.
     PlanAssembly {
         revision: Digest,
         steps: Vec<AssemblyStep>,
     },
-    ConfirmAssembly {
-        revision: Digest,
-    },
+    /// Confirms the plan with this digest, as `build.plan_assembly` returned it.
+    ConfirmAssembly { revision: Digest, plan: Digest },
 }
 
-fn nonblank(what: &'static str, value: &str) -> Result<()> {
-    if value.trim().is_empty() {
-        return Err(Error::invalid(what, "it is empty"));
-    }
-    if value.len() > MAX_FIELD_LEN {
-        return Err(Error::invalid(
-            what,
-            format!("exceeds maximum length of {MAX_FIELD_LEN} bytes"),
-        ));
-    }
-    Ok(())
+/// The digest of an assembly plan's steps, which a confirmation names.
+pub fn plan_digest(steps: &[AssemblyStep]) -> Result<Digest> {
+    crate::canonical::digest(&steps)
 }
 
 fn total(quantities: impl Iterator<Item = Decimal>) -> u128 {
     quantities
         .map(|quantity| u128::from(quantity.micro()))
         .sum()
-}
-
-fn text(micro: u128) -> String {
-    micro_text(micro)
 }
 
 impl BuildLine {
@@ -294,7 +287,7 @@ impl BuildState {
                 if amount > left {
                     return Err(Error::invalid(
                         "installed quantity",
-                        format!("only {} of lot {lot} is left to install", text(left)),
+                        format!("only {} of lot {lot} is left to install", micro_text(left)),
                     ));
                 }
                 let per_unit =
@@ -302,7 +295,7 @@ impl BuildState {
                 if found.installed_in(unit) + amount > per_unit {
                     return Err(Error::invalid(
                         "installed quantity",
-                        format!("one unit takes {} on this line", text(per_unit)),
+                        format!("one unit takes {} on this line", micro_text(per_unit)),
                     ));
                 }
                 Ok(())
@@ -364,7 +357,10 @@ impl BuildState {
                 }
                 Ok(())
             }
-            UnitEvent::AssemblyConfirmed { revision } => {
+            UnitEvent::AssemblyConfirmed {
+                revision,
+                plan: named,
+            } => {
                 let plan = self.assembly.get(revision).ok_or_else(|| {
                     Error::invalid(
                         "assembly plan",
@@ -374,7 +370,18 @@ impl BuildState {
                 if plan.confirmed.is_some() {
                     return Err(Error::invalid("assembly plan", "it is already confirmed"));
                 }
-                Ok(())
+                let recorded = plan_digest(&plan.steps)?;
+                match named {
+                    None => Err(Error::invalid(
+                        "assembly plan",
+                        "the confirmation names no plan; name the digest of the plan that was read",
+                    )),
+                    Some(named) if named != &recorded => Err(Error::invalid(
+                        "assembly plan",
+                        format!("{named} is not the plan recorded for product revision {revision}, which is {recorded}; read the current plan and confirm that one"),
+                    )),
+                    Some(_) => Ok(()),
+                }
             }
         }
     }
@@ -407,7 +414,7 @@ impl BuildState {
                 });
                 // The line is in hand only once what has arrived reaches what it needs.
                 if found.received_micro() >= u128::from(found.planned.need.micro()) {
-                    let status = found.status.done_for(found.planned.route);
+                    let status = Status::done_for(found.planned.route);
                     found.status = status;
                     found.source = Some(source.clone());
                     found.history.push(StatusChange {
@@ -452,7 +459,7 @@ impl BuildState {
                     },
                 );
             }
-            UnitEvent::AssemblyConfirmed { revision } => {
+            UnitEvent::AssemblyConfirmed { revision, .. } => {
                 if let Some(plan) = self.assembly.get_mut(revision) {
                     plan.confirmed = Some(signed());
                 }
@@ -515,14 +522,14 @@ impl ProductState {
                 let need = u128::from(found.planned.need.micro());
                 let result = ToolResult::success(format!(
                     "Recorded a delivery of {quantity} from lot {lot} on line {index} of build {build}: {} of {} received{}.",
-                    text(after),
-                    text(need),
+                    micro_text(after),
+                    micro_text(need),
                     if after >= need { "; the line is in hand" } else { "" }
                 ))
                 .meta("build", build.as_str())
                 .meta("line", index)
-                .meta("received", text(after))
-                .meta("need", text(need))
+                .meta("received", micro_text(after))
+                .meta("need", micro_text(need))
                 .meta("in_hand", after >= need);
                 Ok((
                     event(UnitEvent::Received {
@@ -569,24 +576,32 @@ impl ProductState {
             }
             UnitCommand::WhereLot { lot } => Ok((None, self.where_lot(&lot, tenant))),
             UnitCommand::PlanAssembly { revision, steps } => {
+                let plan = plan_digest(&steps)?;
                 let result = ToolResult::success(format!(
-                    "Recorded an assembly plan of {} step(s) for product revision {revision}. It is a proposal until a named person confirms the order.",
+                    "Recorded assembly plan {plan} of {} step(s) for product revision {revision}. It is a proposal until a named person confirms the order.",
                     steps.len()
                 ))
-                .meta("product_revision", revision.as_str());
+                .meta("product_revision", revision.as_str())
+                .meta("plan", plan.as_str())
+                .next("A named person reads the plan and confirms it with build.confirm_assembly, naming this plan digest.");
                 Ok((
                     event(UnitEvent::AssemblyPlanned { revision, steps }),
                     result,
                 ))
             }
-            UnitCommand::ConfirmAssembly { revision } => {
-                self.sourcing
-                    .require_approver(env.actor, "confirm an assembly order")?;
+            UnitCommand::ConfirmAssembly { revision, plan } => {
                 let result = ToolResult::success(format!(
-                    "Confirmed the assembly order for product revision {revision}."
+                    "Confirmed assembly plan {plan} for product revision {revision}."
                 ))
+                .meta("plan", plan.as_str())
                 .next("Draft the procedure with build.draft_procedure; it now follows this order.");
-                Ok((event(UnitEvent::AssemblyConfirmed { revision }), result))
+                Ok((
+                    event(UnitEvent::AssemblyConfirmed {
+                        revision,
+                        plan: Some(plan),
+                    }),
+                    result,
+                ))
             }
         }
     }
@@ -615,9 +630,10 @@ impl ProductState {
                 entry["build"] = json!(build);
                 entry["product_revision"] = json!(record.product_revision);
                 entry["line"] = json!(index);
-                entry["delivered"] = json!(text(delivered));
-                entry["not_installed"] =
-                    json!(text(delivered.saturating_sub(line.installed_from(lot))));
+                entry["delivered"] = json!(micro_text(delivered));
+                entry["not_installed"] = json!(micro_text(
+                    delivered.saturating_sub(line.installed_from(lot))
+                ));
                 entry["deliveries"] = json!(line
                     .deliveries
                     .iter()
@@ -645,50 +661,13 @@ impl ProductState {
         revision: &Digest,
         plan: &AssemblyPlan,
     ) -> Result<ToolResult> {
-        let content = self
-            .revisions
-            .get(revision)
-            .ok_or_else(|| Error::not_found("product revision", revision))?;
-        let mut steps = vec![ProcedureStep {
-            id: StepId::parse("start-build")?,
-            title: "Start the build".to_owned(),
-            expects: vec!["build.start".to_owned(), "build.assign_serials".to_owned()],
-            required: true,
-        }];
+        let content = self.revision(revision)?;
+        let mut steps = Vec::new();
         for (index, step) in plan.steps.iter().enumerate() {
-            let mut title = format!("{} (tool: {})", step.title.trim(), step.tool.trim());
-            title.truncate(
-                title
-                    .char_indices()
-                    .nth(240)
-                    .map_or(title.len(), |(at, _)| at),
-            );
-            steps.push(ProcedureStep {
-                id: StepId::parse(&format!("step-{:03}", index + 1))?,
-                title,
-                expects: BuildCommand::WORK_KINDS
-                    .iter()
-                    .map(|kind| (*kind).to_owned())
-                    .collect(),
-                required: true,
-            });
+            let title = format!("{} (tool: {})", step.title.trim(), step.tool.trim());
+            steps.push(work_step(&format!("step-{:03}", index + 1), title, 240)?);
         }
-        steps.push(ProcedureStep {
-            id: StepId::parse("assemble-and-finish")?,
-            title: "Finish the build".to_owned(),
-            expects: vec!["build.finish".to_owned()],
-            required: true,
-        });
-        let product = content.product.as_str();
-        let name = format!(
-            "build-{}",
-            product.get(..product.len().min(58)).unwrap_or(product)
-        );
-        let procedure = ProcedureContent {
-            name: ProcedureId::parse(&name)?,
-            parent: None,
-            steps,
-        };
+        let procedure = build_procedure(&content.product, steps, "Finish the build")?;
         Ok(ToolResult::success(format!(
             "Drafted an assembly procedure of {} step(s) in the confirmed order, each with its tool.",
             procedure.steps.len()

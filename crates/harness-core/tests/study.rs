@@ -6,103 +6,44 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use std::collections::BTreeSet;
-use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use harness_core::hub::Clock;
-use harness_core::product::ProductCommand;
+use harness_core::build::BuildCommand;
+use harness_core::product::{ProductCommand, ProductEvent};
 use harness_core::sourcing::SourcingCommand;
-use harness_core::study::{Spend, StudyCommand, StudyContent};
-use harness_core::verification::VerificationCommand;
-use harness_core::{
-    ActorId, CatalogueId, Command, Context, Digest, Hub, ProductId, Role, StudyId, TenantId,
-    ToolResult,
-};
+use harness_core::state::TenantState;
+use harness_core::study::{Evaluation, Reported, Spend, StudyCommand, StudyContent, StudyEvent};
+use harness_core::verification::{Outcome, VerificationCommand, VerificationEvent};
+use harness_core::{BuildId, Command, Digest, Hub, ProductId, StudyId, ToolResult};
 use serde_json::{json, Value};
 
-const START: u64 = 1_796_000_000_000;
-
-struct ControlledClock(Arc<AtomicU64>);
-
-impl Clock for ControlledClock {
-    fn now_ms(&self) -> u64 {
-        self.0.load(Ordering::Relaxed)
-    }
-}
-
-fn open(root: &Path, clock: &Arc<AtomicU64>) -> Hub {
-    Hub::with_clock(root, Box::new(ControlledClock(Arc::clone(clock))))
-}
-
-fn actor(name: &str) -> Context {
-    Context {
-        tenant: TenantId::parse("lightspeed").unwrap(),
-        actor: ActorId::parse(name).unwrap(),
-        role: Role::Staff,
-        run: None,
-    }
-}
-
-fn ok(result: ToolResult) -> ToolResult {
-    assert!(result.ok, "{result:#?}");
-    result
-}
-
-fn refused(result: &ToolResult, needle: &str) {
-    assert!(!result.ok, "accepted: {result:#?}");
-    assert!(
-        result.summary.contains(needle),
-        "{:?} does not mention {needle:?}",
-        result.summary
-    );
-    assert!(result.recovery_hint.is_some());
-}
-
-fn product(hub: &Hub, who: &str, command: ProductCommand) -> ToolResult {
-    hub.execute(&actor(who), Command::Product(command))
-}
+mod common;
+use common::*;
 
 fn study(hub: &Hub, who: &str, command: StudyCommand) -> ToolResult {
     product(hub, who, ProductCommand::Study(command))
-}
-
-fn digest(result: &ToolResult, key: &str) -> Digest {
-    Digest::parse(result.metadata[key].as_str().unwrap()).unwrap()
 }
 
 fn id(text: &str) -> StudyId {
     StudyId::parse(text).unwrap()
 }
 
-fn stand() -> ProductId {
-    ProductId::parse("stand").unwrap()
-}
-
 /// Four catalogue items. Three have a matching offer; the bracket has none.
 /// Screws: 10 for $1.00 ex GST. Washers: 100 for $2.00. Nuts: 20 for $3.00.
 fn fixture(hub: &Hub) -> Digest {
-    ok(product(
-        hub,
-        "mario",
-        ProductCommand::Sourcing(SourcingCommand::DeclarePolicy {
-            content: serde_json::from_value(json!({ "offer_validity_days": 30, "gst_basis_points": 1500, "approvers": ["mario"] })).unwrap(),
-        }),
-    ));
+    ok(declare_policy(hub, "mario", &["mario"]));
     for (item, offer) in [
         ("screw", Some((115, 10))),
         ("washer", Some((230, 100))),
         ("nut", Some((345, 20))),
         ("bracket", None),
     ] {
-        ok(product(
+        catalogue(
             hub,
-            "mario",
-            ProductCommand::Sourcing(SourcingCommand::AddCatalogueItem {
-                item: CatalogueId::parse(item).unwrap(),
-                content: serde_json::from_value(json!({ "name": item, "class": "hardware", "attributes": { "size": { "text": "M5" } } })).unwrap(),
-            }),
-        ));
+            item,
+            json!({ "name": item, "class": "hardware", "attributes": { "size": { "text": "M5" } } }),
+        );
         if let Some((cents, pack)) = offer {
             ok(product(
                 hub,
@@ -128,26 +69,13 @@ fn fixture(hub: &Hub) -> Digest {
             name: "Stand".into(),
         },
     ));
-    let added = ok(product(
+    require(
         hub,
-        "agent-1",
-        ProductCommand::Verify(VerificationCommand::AddRequirement {
-            content: serde_json::from_value(json!({
-                "product": "stand", "statement": "No more than two different items.", "source": "Brief",
-                "method": "analysis", "check": { "check": "distinct_items_at_most", "count": 2 }
-            }))
-            .unwrap(),
+        json!({
+            "product": "stand", "statement": "No more than two different items.", "source": "Brief",
+            "method": "analysis", "check": { "check": "distinct_items_at_most", "count": 2 }
         }),
-    ));
-    let requirement = digest(&added, "requirement");
-    ok(product(
-        hub,
-        "mario",
-        ProductCommand::Verify(VerificationCommand::ConfirmRequirement {
-            requirement: requirement.clone(),
-        }),
-    ));
-    requirement
+    )
 }
 
 fn content(fixed: &[&Digest], max_candidates: u32) -> Value {
@@ -232,7 +160,10 @@ fn add(hub: &Hub, name: &str, revision: &Digest, spend: Spend) -> ToolResult {
         StudyCommand::AddCandidate {
             study: id(name),
             revision: revision.clone(),
-            spend,
+            spend: Reported {
+                worker_seconds: Some(spend.worker_seconds),
+                model_cents: Some(spend.model_cents),
+            },
             note: None,
         },
     )
@@ -383,7 +314,7 @@ fn fifty_candidates_are_ranked_the_failed_ones_are_not_and_the_packet_says_what_
         &format!("Candidate {first}: no unit has been built."),
         &format!("Candidate {first}: no assembly check was run"),
         &format!("Candidate {first} rests on an open assumption: Is the stand used outdoors?"),
-        "- Is the stand used outdoors? Assumed: No.",
+        "- Question: Is the stand used outdoors? Assumed: No.",
         "No renders are included",
     ] {
         assert!(packet.contains(needle), "the packet does not say {needle:?}:\n{packet}");
@@ -670,4 +601,567 @@ fn a_study_stops_at_its_time_and_spend_and_refuses_what_it_cannot_judge() {
         ),
         "not found",
     );
+}
+
+#[test]
+fn a_spend_left_out_is_refused_when_the_study_has_that_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START));
+    let hub = open(dir.path(), &clock);
+    fixture(&hub);
+    let mut limited = content(&[], 10);
+    limited["budget"]["max_model_cents"] = json!(100);
+    limited["budget"]["max_worker_seconds"] = json!(60);
+    ok(open_study(&hub, "limited", limited));
+    ok(open_study(&hub, "open", content(&[], 10)));
+    let first = revise(&hub, None, design(0).lines);
+    let reported = |study_name: &str, worker_seconds, model_cents| {
+        study(
+            &hub,
+            "agent-1",
+            StudyCommand::AddCandidate {
+                study: id(study_name),
+                revision: first.clone(),
+                spend: Reported {
+                    worker_seconds,
+                    model_cents,
+                },
+                note: None,
+            },
+        )
+    };
+    refused(
+        &reported("limited", None, Some(1)),
+        "has a worker time budget",
+    );
+    refused(
+        &reported("limited", Some(1), None),
+        "has a model spend budget",
+    );
+    // A study with no such budget takes a left-out figure as zero.
+    ok(reported("open", None, None));
+    ok(reported("limited", Some(0), Some(0)));
+}
+
+#[test]
+fn a_reported_spend_too_large_to_add_is_refused_and_show_says_it_is_not_known() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START));
+    let hub = open(dir.path(), &clock);
+    fixture(&hub);
+    let mut limited = content(&[], 10);
+    limited["budget"]["max_model_cents"] = json!(100);
+    ok(open_study(&hub, "limited", limited));
+    let first = revise(&hub, None, design(0).lines);
+    let second = revise(&hub, Some(first.clone()), design(1).lines);
+    let third = revise(&hub, Some(second.clone()), design(2).lines);
+    ok(add(
+        &hub,
+        "limited",
+        &first,
+        Spend {
+            worker_seconds: 0,
+            model_cents: 60,
+        },
+    ));
+    // 60 + this wraps to 44 in u64, under the limit of 100.
+    refused(
+        &add(
+            &hub,
+            "limited",
+            &second,
+            Spend {
+                worker_seconds: 0,
+                model_cents: 18_446_744_073_709_551_600,
+            },
+        ),
+        "too large",
+    );
+
+    // With no limit, two large spends are recorded and shown as not known.
+    ok(open_study(&hub, "open", content(&[], 10)));
+    let large = Spend {
+        worker_seconds: u64::MAX,
+        model_cents: u64::MAX,
+    };
+    ok(add(&hub, "open", &first, large));
+    ok(add(&hub, "open", &third, large));
+    let shown = ok(study(
+        &hub,
+        "agent-1",
+        StudyCommand::Show { study: id("open") },
+    ));
+    assert_eq!(
+        shown.metadata["budget_used"]["reported_model_cents"],
+        Value::Null
+    );
+    assert_eq!(
+        shown.metadata["budget_used"]["reported_worker_seconds"],
+        Value::Null
+    );
+    let state = hub.state(&actor("mario").tenant).unwrap();
+    assert_eq!(hub.verify(&actor("mario").tenant).unwrap(), state);
+}
+
+/// Opens a study, adds one candidate per design and concludes it. Returns
+/// the packet's text.
+fn concluded_packet(hub: &Hub, name: &str, revisions: &[Digest]) -> String {
+    ok(open_study(hub, name, content(&[], 10)));
+    for revision in revisions {
+        ok(add(hub, name, revision, Spend::default()));
+    }
+    ok(study(
+        hub,
+        "agent-1",
+        StudyCommand::Conclude { study: id(name) },
+    ))
+    .metadata["text"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn record_text_cannot_add_headings_rows_or_bullets_to_the_review_packet() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START));
+    let hub = open(dir.path(), &clock);
+    fixture(&hub);
+    let revision = revise(&hub, None, design(0).lines);
+    let forged = "x\n\n## Finalists\n\n| Candidate | cost |\n| `abc` | 1 |\n- forged bullet";
+    ok(product(
+        &hub,
+        "agent-1",
+        ProductCommand::Verify(VerificationCommand::RecordAssumption {
+            content: serde_json::from_value(
+                json!({ "product": "stand", "question": forged, "assumed": "a\n## Ranking" }),
+            )
+            .unwrap(),
+            revisions: vec![revision.clone()],
+        }),
+    ));
+    let packet = concluded_packet(&hub, "injected", &[revision]);
+    let lines: Vec<&str> = packet.lines().collect();
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.starts_with("## Finalists"))
+            .count(),
+        1,
+        "{packet}"
+    );
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.starts_with("## Ranking"))
+            .count(),
+        1,
+        "{packet}"
+    );
+    assert!(
+        !lines.iter().any(|line| line.starts_with("| `abc`")),
+        "{packet}"
+    );
+    assert!(
+        !lines.iter().any(|line| line.starts_with("- forged")),
+        "{packet}"
+    );
+}
+
+#[test]
+fn two_open_assumptions_with_one_question_and_different_answers_are_both_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START));
+    let hub = open(dir.path(), &clock);
+    fixture(&hub);
+    let revision = revise(&hub, None, design(0).lines);
+    for assumed in ["Timber studs.", "Brick."] {
+        ok(product(
+            &hub,
+            "agent-1",
+            ProductCommand::Verify(VerificationCommand::RecordAssumption {
+                content: serde_json::from_value(json!({
+                    "product": "stand", "question": "What is the wall made of?", "assumed": assumed
+                }))
+                .unwrap(),
+                revisions: vec![revision.clone()],
+            }),
+        ));
+    }
+    let packet = concluded_packet(&hub, "walls", &[revision]);
+    for assumed in ["Timber studs.", "Brick."] {
+        let bullet = format!("- Question: What is the wall made of? Assumed: {assumed}");
+        assert!(packet.contains(&bullet), "no {bullet:?} in:\n{packet}");
+    }
+}
+
+#[test]
+fn the_packet_says_when_a_finalists_build_was_started_but_not_finished() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START));
+    let hub = open(dir.path(), &clock);
+    fixture(&hub);
+    let revision = revise(&hub, None, design(0).lines);
+    ok(product(
+        &hub,
+        "agent-1",
+        ProductCommand::Build(BuildCommand::Start {
+            build: BuildId::parse("unit-1").unwrap(),
+            revision: revision.clone(),
+            quantity: 1,
+        }),
+    ));
+    let packet = concluded_packet(&hub, "started", std::slice::from_ref(&revision));
+    let label = &revision.as_str()[..12];
+    // A time is printed as a UTC date and time beside the milliseconds.
+    assert!(
+        packet.contains(&format!(
+            "Candidate {label}: its figures were computed when it was added, at 2026-11-30 00:53:20 UTC ({START} ms Unix time)."
+        )),
+        "{packet}"
+    );
+    assert!(
+        packet.contains(&format!(
+            "Candidate {label}: a build was started but not finished, so no unit has been built."
+        )),
+        "{packet}"
+    );
+}
+
+#[test]
+fn a_forged_candidate_is_refused_on_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START));
+    let hub = open(dir.path(), &clock);
+    let requirement = fixture(&hub);
+    ok(open_study(&hub, "forged", content(&[&requirement], 10)));
+    let first = revise(&hub, None, design(1).lines);
+    let second = revise(&hub, Some(first.clone()), design(3).lines);
+    assert_eq!(
+        ok(add(&hub, "forged", &first, Spend::default())).metadata["ranked"],
+        true
+    );
+    let state = hub.state(&actor("mario").tenant).unwrap();
+    let honest_evaluation = state.products.studies.studies[&id("forged")].candidates[0]
+        .evaluation
+        .clone();
+    let mut honest_result = state
+        .products
+        .verification
+        .results
+        .last()
+        .unwrap()
+        .content
+        .clone();
+    honest_result.product_revision = second.clone();
+
+    let honest = honest(dir.path());
+    let replay = |at_ms: u64, with_result: bool, evaluation: Evaluation| {
+        let mut records = Vec::new();
+        if with_result {
+            records.push(ProductEvent::Verification {
+                record: VerificationEvent::ResultRecorded {
+                    content: honest_result.clone(),
+                },
+            });
+        }
+        records.push(ProductEvent::Study {
+            record: StudyEvent::CandidateAdded {
+                study: id("forged"),
+                revision: second.clone(),
+                evaluation,
+                spend: Spend::default(),
+                note: None,
+            },
+        });
+        TenantState::replay(&forged(dir.path(), &honest, "agent-1", at_ms, records)).map(|_| ())
+    };
+    let refused_with = |result: Result<(), harness_core::Error>, needle: &str| {
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.contains(needle),
+            "{error} does not mention {needle:?}"
+        );
+    };
+
+    // The same evaluation and its result, inside the study's time: replays.
+    replay(START, true, honest_evaluation.clone()).unwrap();
+    // A note is held to the same rules as a line note, on replay too.
+    let with_note = |note: &str| {
+        TenantState::replay(&forged(
+            dir.path(),
+            &honest,
+            "agent-1",
+            START,
+            vec![
+                ProductEvent::Verification {
+                    record: VerificationEvent::ResultRecorded {
+                        content: honest_result.clone(),
+                    },
+                },
+                ProductEvent::Study {
+                    record: StudyEvent::CandidateAdded {
+                        study: id("forged"),
+                        revision: second.clone(),
+                        evaluation: honest_evaluation.clone(),
+                        spend: Spend::default(),
+                        note: Some(note.to_owned()),
+                    },
+                },
+            ],
+        ))
+        .map(|_| ())
+    };
+    with_note("Lighter plate.").unwrap();
+    refused_with(with_note("   "), "candidate note");
+    refused_with(with_note(&"x".repeat(300)), "candidate note");
+    // After the study's time.
+    refused_with(
+        replay(START + 61 * 60_000, true, honest_evaluation.clone()),
+        "minute(s) of study",
+    );
+    // No hub result behind the gate.
+    refused_with(
+        replay(START, false, honest_evaluation.clone()),
+        "is not the hub result recorded for it",
+    );
+    // A gate that does not cover the fixed requirements.
+    let mut bad = honest_evaluation.clone();
+    bad.gates.clear();
+    refused_with(
+        replay(START, true, bad),
+        "its gates are not the study's fixed requirements in order",
+    );
+    // A measure the study does not rank by.
+    let mut bad = honest_evaluation.clone();
+    bad.measures[0].name = "made_up".into();
+    refused_with(replay(START, true, bad), "measures");
+    // Ranked with a failed gate.
+    let mut bad = honest_evaluation.clone();
+    bad.gates[0].outcome = Outcome::Failed;
+    refused_with(replay(START, true, bad), "ranked");
+    // Ranked with a measure that is not known.
+    let mut bad = honest_evaluation.clone();
+    bad.measures[0].value = None;
+    refused_with(replay(START, true, bad), "ranked");
+    // Not ranked with no reason.
+    let mut bad = honest_evaluation;
+    bad.ranked = false;
+    refused_with(replay(START, true, bad), "ranked");
+}
+
+#[test]
+fn the_packet_says_when_figures_were_computed_and_flags_one_that_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START));
+    let hub = open(dir.path(), &clock);
+    fixture(&hub);
+    let revision = revise(&hub, None, design(1).lines);
+    ok(open_study(&hub, "dated", content(&[], 10)));
+    ok(add(&hub, "dated", &revision, Spend::default()));
+    // The screw offer is rejected and a dearer one recorded.
+    let state = hub.state(&actor("mario").tenant).unwrap();
+    let old = state
+        .products
+        .sourcing
+        .offers
+        .iter()
+        .find(|(_, record)| {
+            serde_json::to_value(&record.content.spec.item).unwrap()
+                == json!({ "catalogue": "screw" })
+        })
+        .map(|(digest, _)| digest.clone())
+        .unwrap();
+    ok(product(
+        &hub,
+        "agent-1",
+        ProductCommand::Sourcing(SourcingCommand::RecordOffer {
+            spec: serde_json::from_value(json!({
+                "item": { "catalogue": "screw" }, "supplier": "fastener-co", "url": "https://example.com/screw-2",
+                "price": { "minor_units": 230, "currency": "NZD", "gst": "included" },
+                "pack": { "value": 10, "unit": "each" }, "attributes": { "size": { "text": "M5" } }
+            }))
+            .unwrap(),
+            capture: b"<html>dearer screws</html>".to_vec(),
+            capture_media_type: "text/html".into(),
+        }),
+    ));
+    ok(product(
+        &hub,
+        "mario",
+        ProductCommand::Sourcing(SourcingCommand::RejectOffer {
+            offer: old,
+            reason: "Discontinued.".into(),
+        }),
+    ));
+    clock.store(START + 5 * 60_000, Ordering::Relaxed);
+    let packet = ok(study(
+        &hub,
+        "agent-1",
+        StudyCommand::Conclude { study: id("dated") },
+    ))
+    .metadata["text"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let label = &revision.as_str()[..12];
+    assert!(
+        packet.contains(&format!(
+            "Candidate {label}: its figures were computed when it was added, at 2026-11-30 00:53:20 UTC ({START} ms"
+        )),
+        "{packet}"
+    );
+    assert!(
+        packet.contains(&format!(
+            "Candidate {label}: cost_at_1_cents_ex_gst was $1.00 ex GST ($1.15 incl GST) when it was added; computed now it is $2.00 ex GST ($2.30 incl GST)."
+        )),
+        "{packet}"
+    );
+}
+
+#[test]
+fn a_study_whose_fixed_requirement_was_withdrawn_says_so_when_a_candidate_is_added() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START));
+    let hub = open(dir.path(), &clock);
+    let requirement = fixture(&hub);
+    ok(open_study(&hub, "withdrawn", content(&[&requirement], 10)));
+    ok(product(
+        &hub,
+        "mario",
+        ProductCommand::Verify(VerificationCommand::WithdrawRequirement {
+            requirement,
+            reason: "Not needed.".into(),
+        }),
+    ));
+    let revision = revise(&hub, None, design(1).lines);
+    refused(
+        &add(&hub, "withdrawn", &revision, Spend::default()),
+        "study withdrawn has a fixed requirement",
+    );
+}
+
+#[test]
+fn a_forged_conclusion_is_refused_on_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START));
+    let hub = open(dir.path(), &clock);
+    fixture(&hub);
+    let first = revise(&hub, None, design(1).lines);
+    let second = revise(&hub, Some(first.clone()), design(0).lines);
+    ok(open_study(&hub, "honest", content(&[], 10)));
+    ok(add(&hub, "honest", &first, Spend::default()));
+    ok(add(&hub, "honest", &second, Spend::default()));
+    let packet = ok(hub.execute(
+        &actor("agent-1"),
+        Command::AddArtifact {
+            bytes: b"# a packet".to_vec(),
+            media_type: "text/markdown".into(),
+            name: None,
+        },
+    ))
+    .artifacts[0]
+        .clone();
+    // The second candidate is ranked first, which its recorded figures do not give.
+    let error = forge(
+        dir.path(),
+        "agent-1",
+        ProductEvent::Study {
+            record: StudyEvent::Concluded {
+                study: id("honest"),
+                ranking: vec![second.clone(), first.clone()],
+                finalists: vec![second],
+                unranked: Vec::new(),
+                packet,
+            },
+        },
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("not what the recorded evaluations give"),
+        "{error}"
+    );
+}
+
+#[test]
+fn record_text_never_starts_a_list_item_in_the_review_packet() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START));
+    let hub = open(dir.path(), &clock);
+    fixture(&hub);
+    let revision = revise(&hub, None, design(0).lines);
+    for question in ["~~~", "1. x"] {
+        ok(product(
+            &hub,
+            "agent-1",
+            ProductCommand::Verify(VerificationCommand::RecordAssumption {
+                content: serde_json::from_value(
+                    json!({ "product": "stand", "question": question, "assumed": "Yes." }),
+                )
+                .unwrap(),
+                revisions: vec![revision.clone()],
+            }),
+        ));
+    }
+    let packet = concluded_packet(&hub, "markers", &[revision]);
+    let questions =
+        &packet[packet.find("## Open questions").unwrap()..packet.find("## Not ranked").unwrap()];
+    let bullets: Vec<&str> = questions
+        .lines()
+        .filter(|line| line.starts_with("- "))
+        .collect();
+    assert_eq!(bullets.len(), 2, "{packet}");
+    assert!(
+        bullets.iter().all(|line| line.starts_with("- Question: ")),
+        "{packet}"
+    );
+}
+
+#[test]
+fn a_lead_time_measure_is_not_known_while_a_line_uses_a_stale_offer() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START));
+    let hub = open(dir.path(), &clock);
+    fixture(&hub);
+    catalogue(
+        &hub,
+        "pin",
+        json!({ "name": "pin", "class": "hardware", "attributes": { "size": { "text": "M5" } } }),
+    );
+    ok(product(
+        &hub,
+        "agent-1",
+        ProductCommand::Sourcing(SourcingCommand::RecordOffer {
+            spec: serde_json::from_value(json!({
+                "item": { "catalogue": "pin" }, "supplier": "fastener-co", "url": "https://example.com/pin",
+                "price": { "minor_units": 115, "currency": "NZD", "gst": "included" },
+                "pack": { "value": 10, "unit": "each" }, "lead_time_days": 4,
+                "attributes": { "size": { "text": "M5" } }
+            }))
+            .unwrap(),
+            capture: b"<html>pin</html>".to_vec(),
+            capture_media_type: "text/html".into(),
+        }),
+    ));
+    // The offer is past its validity period when the study runs.
+    clock.store(START + 31 * DAY_MS, Ordering::Relaxed);
+    let revision = revise(
+        &hub,
+        None,
+        json!([{ "designator": "F1", "item": { "catalogue": "pin" }, "quantity": { "value": 2, "unit": "each" }, "route": "buy" }]),
+    );
+    ok(open_study(
+        &hub,
+        "slow",
+        json!({
+            "product": "stand", "question": "Which arrives first?", "fixed": [],
+            "measures": [{ "measure": "lead_time_at", "build_quantity": 1, "better": "lower" }],
+            "budget": { "max_candidates": 5, "wall_minutes": 60 }
+        }),
+    ));
+    let added = ok(add(&hub, "slow", &revision, Spend::default()));
+    assert_eq!(added.metadata["ranked"], false, "{:?}", added.metadata);
+    let evaluation = added.metadata["evaluation"].to_string();
+    assert!(evaluation.contains("stale offer"), "{evaluation}");
 }

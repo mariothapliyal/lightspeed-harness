@@ -19,14 +19,36 @@ impl Lsh {
     }
 
     fn run(&self, args: &[&str]) -> (i32, Value) {
+        self.run_as("mario", args)
+    }
+
+    fn run_as(&self, actor: &str, args: &[&str]) -> (i32, Value) {
         let output = Command::new(env!("CARGO_BIN_EXE_lsh"))
             .args(["--root", self.root.path().to_str().unwrap()])
-            .args(["--tenant", "acme", "--actor", "mario"])
+            .args(["--tenant", "acme", "--actor", actor])
+            .env_remove("LSH_DESIGN_WORKER")
+            .env_remove("LSH_ASSEMBLY_WORKER")
             .args(args)
             .output()
             .unwrap();
         let value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
         (output.status.code().unwrap(), value)
+    }
+
+    /// Writes `value` as JSON to `name` in the root and returns its path.
+    fn write(&self, name: &str, value: Value) -> String {
+        let path = self.root.path().join(name);
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        path.to_str().unwrap().to_owned()
+    }
+
+    /// Declares the sourcing policy with `name` as its one approver.
+    fn approver(&self, name: &str) {
+        let policy = self.write(
+            "policy.json",
+            serde_json::json!({ "offer_validity_days": 30, "gst_basis_points": 1500, "approvers": [name] }),
+        );
+        self.ok(&["offer", "policy", &policy]);
     }
 
     fn ok(&self, args: &[&str]) -> Value {
@@ -140,11 +162,6 @@ fn a_product_is_recorded_read_back_and_found_by_where_used() {
         .to_owned();
     lsh.ok(&["product", "create", "stand", "Stand"]);
 
-    let write = |name: &str, lines: Value| {
-        let path = lsh.root.path().join(name);
-        std::fs::write(&path, serde_json::to_vec(&lines).unwrap()).unwrap();
-        path.to_str().unwrap().to_owned()
-    };
     let line = |quantity: Value| {
         serde_json::json!([{
             "designator": "A1",
@@ -162,13 +179,17 @@ fn a_product_is_recorded_read_back_and_found_by_where_used() {
         ),
         ("no-unit.json", serde_json::json!({ "value": 4 })),
     ] {
-        let (code, refused) =
-            lsh.run(&["product", "revise", "stand", &write(name, line(quantity))]);
+        let (code, refused) = lsh.run(&[
+            "product",
+            "revise",
+            "stand",
+            &lsh.write(name, line(quantity)),
+        ]);
         assert_eq!(code, 1, "{refused:#}");
         assert_eq!(refused["ok"], false);
     }
 
-    let lines = write(
+    let lines = lsh.write(
         "lines.json",
         line(serde_json::json!({ "value": 4, "unit": "each" })),
     );
@@ -195,17 +216,8 @@ fn a_product_is_recorded_read_back_and_found_by_where_used() {
 #[test]
 fn a_bought_item_is_catalogued_offered_and_costed_from_the_command_line() {
     let lsh = Lsh::new();
-    let write = |name: &str, value: Value| {
-        let path = lsh.root.path().join(name);
-        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
-        path.to_str().unwrap().to_owned()
-    };
-    let policy = write(
-        "policy.json",
-        serde_json::json!({ "offer_validity_days": 30, "gst_basis_points": 1500, "approvers": ["priya"] }),
-    );
-    lsh.ok(&["offer", "policy", &policy]);
-    let screw = write(
+    lsh.approver("priya");
+    let screw = lsh.write(
         "screw.json",
         serde_json::json!({
             "name": "M5 x 16 cap screw", "class": "screw",
@@ -214,7 +226,7 @@ fn a_bought_item_is_catalogued_offered_and_costed_from_the_command_line() {
     );
     lsh.ok(&["catalogue", "add", "m5x16", &screw]);
     lsh.ok(&["product", "create", "stand", "Stand"]);
-    let lines = write(
+    let lines = lsh.write(
         "lines.json",
         serde_json::json!([{
             "designator": "F1", "item": { "catalogue": "m5x16" },
@@ -231,7 +243,7 @@ fn a_bought_item_is_catalogued_offered_and_costed_from_the_command_line() {
 
     let capture = lsh.root.path().join("listing.html");
     std::fs::write(&capture, "<html>50 for $11.50</html>").unwrap();
-    let offer = write(
+    let offer = lsh.write(
         "offer.json",
         serde_json::json!({
             "item": { "catalogue": "m5x16" }, "supplier": "fastener-co",
@@ -250,6 +262,24 @@ fn a_bought_item_is_catalogued_offered_and_costed_from_the_command_line() {
     ]);
     let id = recorded["metadata"]["offer"].as_str().unwrap().to_owned();
     assert_eq!(recorded["metadata"]["standing"], "alternate_needs_approval");
+    // A capture whose type cannot be told from its name needs --media-type.
+    let unknown = lsh.root.path().join("listing.bin");
+    std::fs::write(&unknown, b"bytes").unwrap();
+    let (code, refused) = lsh.run(&[
+        "offer",
+        "record",
+        &offer,
+        "--capture",
+        unknown.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 1, "{refused:#}");
+    assert!(
+        refused["summary"]
+            .as_str()
+            .unwrap()
+            .contains("--media-type"),
+        "{refused:#}"
+    );
 
     // The actor here is mario, who the policy does not name.
     let (code, refused) = lsh.run(&["offer", "approve", &id]);
@@ -313,6 +343,60 @@ fn a_parts_list_is_imported_from_a_file_and_exported_to_one() {
         .unwrap()
         .starts_with("Designator,Kind,"));
 
+    // --out may be a pipe or a device as well as a file: here the text goes
+    // to standard output (a pipe), ahead of the reply.
+    let piped = Command::new(env!("CARGO_BIN_EXE_lsh"))
+        .args(["--root", lsh.root.path().to_str().unwrap()])
+        .args(["--tenant", "acme", "--actor", "mario"])
+        .args(["product", "export", revision, "--format", "csv"])
+        .args(["--out", "/dev/stdout"])
+        .env_remove("LSH_DESIGN_WORKER")
+        .env_remove("LSH_ASSEMBLY_WORKER")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&piped.stdout);
+    assert_eq!(piped.status.code(), Some(0), "{said}");
+    assert!(said.starts_with("Designator,Kind,"), "{said}");
+    assert!(said.contains("\"written_to\": \"/dev/stdout\""), "{said}");
+    // A refused export removes a file it created, and leaves a link that was
+    // there before (even one to nothing) where it was.
+    let unknown = "0".repeat(64);
+    let fresh = lsh.root.path().join("fresh.csv");
+    let dangling = lsh.root.path().join("dangling.csv");
+    std::os::unix::fs::symlink(lsh.root.path().join("nothing.csv"), &dangling).unwrap();
+    for out in [&fresh, &dangling] {
+        let (code, refused) = lsh.run(&[
+            "product",
+            "export",
+            &unknown,
+            "--format",
+            "csv",
+            "--out",
+            out.to_str().unwrap(),
+        ]);
+        assert_eq!(code, 1, "{refused:#}");
+    }
+    assert!(std::fs::symlink_metadata(&fresh).is_err());
+    assert!(std::fs::symlink_metadata(&dangling).is_ok());
+    // A write that fails after the hub answered keeps the text in the reply.
+    if Path::new("/dev/full").exists() {
+        let (code, failed) = lsh.run(&[
+            "product",
+            "export",
+            revision,
+            "--format",
+            "csv",
+            "--out",
+            "/dev/full",
+        ]);
+        assert_eq!(code, 1, "{failed:#}");
+        assert_eq!(failed["ok"], true);
+        assert!(failed["metadata"]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("Designator,Kind,"));
+    }
+
     let (code, _) = lsh.run(&[
         "product",
         "import",
@@ -329,17 +413,8 @@ fn a_parts_list_is_imported_from_a_file_and_exported_to_one() {
 #[test]
 fn a_build_is_tracked_from_the_command_line() {
     let lsh = Lsh::new();
-    let write = |name: &str, value: Value| {
-        let path = lsh.root.path().join(name);
-        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
-        path.to_str().unwrap().to_owned()
-    };
     // The actor in these tests is mario, so name him as a person who may sign.
-    let policy = write(
-        "policy.json",
-        serde_json::json!({ "offer_validity_days": 30, "gst_basis_points": 1500, "approvers": ["mario"] }),
-    );
-    lsh.ok(&["offer", "policy", &policy]);
+    lsh.approver("mario");
     lsh.ok(&["product", "create", "stand", "Stand"]);
     let list = lsh.root.path().join("bom.csv");
     std::fs::write(&list, "Name,Qty\nM5 screw,4\nM5 long screw,1\n").unwrap();
@@ -422,16 +497,7 @@ fn a_build_is_tracked_from_the_command_line() {
 #[test]
 fn a_product_requirement_is_checked_and_an_assumption_answered_from_the_command_line() {
     let lsh = Lsh::new();
-    let write = |name: &str, value: Value| {
-        let path = lsh.root.path().join(name);
-        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
-        path.to_str().unwrap().to_owned()
-    };
-    let policy = write(
-        "policy.json",
-        serde_json::json!({ "offer_validity_days": 30, "gst_basis_points": 1500, "approvers": ["mario"] }),
-    );
-    lsh.ok(&["offer", "policy", &policy]);
+    lsh.approver("mario");
     lsh.ok(&["product", "create", "stand", "Stand"]);
     let list = lsh.root.path().join("bom.csv");
     std::fs::write(&list, "Name,Qty\nM5 screw,4\n").unwrap();
@@ -441,7 +507,7 @@ fn a_product_requirement_is_checked_and_an_assumption_answered_from_the_command_
         .unwrap()
         .to_owned();
 
-    let requirement = write(
+    let requirement = lsh.write(
         "requirement.json",
         serde_json::json!({
             "product": "stand", "statement": "At most three different items.", "source": "Brief",
@@ -457,7 +523,7 @@ fn a_product_requirement_is_checked_and_an_assumption_answered_from_the_command_
     let matrix = lsh.ok(&["requirement", "matrix", &revision]);
     assert_eq!(matrix["metadata"]["all_verified"], true);
 
-    let assumption = write(
+    let assumption = lsh.write(
         "assumption.json",
         serde_json::json!({ "product": "stand", "question": "Indoor use only?", "assumed": "Yes." }),
     );
@@ -490,16 +556,7 @@ fn a_product_requirement_is_checked_and_an_assumption_answered_from_the_command_
 #[test]
 fn deliveries_lots_and_serial_numbers_are_recorded_from_the_command_line() {
     let lsh = Lsh::new();
-    let write = |name: &str, value: Value| {
-        let path = lsh.root.path().join(name);
-        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
-        path.to_str().unwrap().to_owned()
-    };
-    let policy = write(
-        "policy.json",
-        serde_json::json!({ "offer_validity_days": 30, "gst_basis_points": 1500, "approvers": ["mario"] }),
-    );
-    lsh.ok(&["offer", "policy", &policy]);
+    lsh.approver("mario");
     lsh.ok(&["product", "create", "stand", "Stand"]);
     let list = lsh.root.path().join("bom.csv");
     std::fs::write(&list, "Name,Qty\nM5 screw,4\n").unwrap();
@@ -509,12 +566,15 @@ fn deliveries_lots_and_serial_numbers_are_recorded_from_the_command_line() {
         .unwrap()
         .to_owned();
 
-    let steps = write(
+    let steps = lsh.write(
         "steps.json",
         serde_json::json!([{ "title": "Drive the screws", "tool": "4 mm hex key", "items": [{ "catalogue": "m5-screw" }] }]),
     );
-    lsh.ok(&["build", "plan-assembly", &revision, &steps]);
-    lsh.ok(&["build", "confirm-assembly", &revision]);
+    let plan = lsh.ok(&["build", "plan-assembly", &revision, &steps])["metadata"]["plan"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    lsh.ok(&["build", "confirm-assembly", &revision, "--plan", &plan]);
     let draft = lsh.ok(&["build", "draft-procedure", &revision]);
     assert_eq!(
         draft["metadata"]["procedure"]["steps"][1]["title"],
@@ -587,16 +647,7 @@ fn deliveries_lots_and_serial_numbers_are_recorded_from_the_command_line() {
 #[test]
 fn a_study_is_run_and_its_review_packet_written_from_the_command_line() {
     let lsh = Lsh::new();
-    let write = |name: &str, value: Value| {
-        let path = lsh.root.path().join(name);
-        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
-        path.to_str().unwrap().to_owned()
-    };
-    let policy = write(
-        "policy.json",
-        serde_json::json!({ "offer_validity_days": 30, "gst_basis_points": 1500, "approvers": ["mario"] }),
-    );
-    lsh.ok(&["offer", "policy", &policy]);
+    lsh.approver("mario");
     lsh.ok(&["product", "create", "stand", "Stand"]);
     let candidate = |name: &str, rows: &str| {
         let list = lsh.root.path().join(name);
@@ -610,7 +661,7 @@ fn a_study_is_run_and_its_review_packet_written_from_the_command_line() {
     let small = candidate("a.csv", "M5 screw,4\n");
     let large = candidate("b.csv", "M5 washer,4\nM5 nut,4\n");
 
-    let requirement = write(
+    let requirement = lsh.write(
         "requirement.json",
         serde_json::json!({
             "product": "stand", "statement": "At most two different items.", "source": "Brief",
@@ -622,7 +673,7 @@ fn a_study_is_run_and_its_review_packet_written_from_the_command_line() {
         .unwrap()
         .to_owned();
     lsh.ok(&["requirement", "confirm", &id]);
-    let study = write(
+    let study = lsh.write(
         "study.json",
         serde_json::json!({
             "product": "stand", "question": "How few items will do?", "fixed": [id],
@@ -639,8 +690,29 @@ fn a_study_is_run_and_its_review_packet_written_from_the_command_line() {
         lsh.ok(&["study", "add", "items", &large, "--model-cents", "12"])["metadata"]["ranked"],
         false
     );
-    let (code, _) = lsh.run(&["study", "add", "items", &small]);
-    assert_eq!(code, 1, "the budget of two is spent");
+    // A third, new candidate: refused because the budget of two is spent,
+    // not because it is already a candidate.
+    let third = candidate("c.csv", "M6 bolt,2\n");
+    let (code, spent) = lsh.run(&["study", "add", "items", &third]);
+    assert_eq!(code, 1, "{spent:#}");
+    assert!(
+        spent["summary"].as_str().unwrap().contains("budget"),
+        "{spent:#}"
+    );
+
+    // An --out file that cannot be written is refused before the study is
+    // concluded, so the command can be sent again.
+    let nowhere = lsh.root.path().join("no-such-folder/packet.md");
+    let (code, refused) = lsh.run(&[
+        "study",
+        "conclude",
+        "items",
+        "--out",
+        nowhere.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 1, "{refused:#}");
+    assert_eq!(refused["ok"], false);
+    assert!(lsh.ok(&["study", "show", "items"])["metadata"]["record"]["conclusion"].is_null());
 
     let out = lsh.root.path().join("packet.md");
     let concluded = lsh.ok(&["study", "conclude", "items", "--out", out.to_str().unwrap()]);
@@ -666,16 +738,7 @@ fn a_study_is_run_and_its_review_packet_written_from_the_command_line() {
 #[test]
 fn a_stored_fieldcraft_report_verifies_a_structural_requirement_from_the_command_line() {
     let lsh = Lsh::new();
-    let write = |name: &str, value: Value| {
-        let path = lsh.root.path().join(name);
-        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
-        path.to_str().unwrap().to_owned()
-    };
-    let policy = write(
-        "policy.json",
-        serde_json::json!({ "offer_validity_days": 30, "gst_basis_points": 1500, "approvers": ["mario"] }),
-    );
-    lsh.ok(&["offer", "policy", &policy]);
+    lsh.approver("mario");
     lsh.ok(&["create-part", "bracket", "Bracket"]);
     let model = lsh.add("block.step", "model/step");
     let part = lsh.ok(&[
@@ -688,7 +751,7 @@ fn a_stored_fieldcraft_report_verifies_a_structural_requirement_from_the_command
         .unwrap()
         .to_owned();
     lsh.ok(&["product", "create", "stand", "Stand"]);
-    let lines = write(
+    let lines = lsh.write(
         "lines.json",
         serde_json::json!([{ "designator": "A1", "item": { "part_revision": part }, "quantity": { "value": 1, "unit": "each" }, "route": "make" }]),
     );
@@ -703,10 +766,10 @@ fn a_stored_fieldcraft_report_verifies_a_structural_requirement_from_the_command
         "spec": { "revision": part, "feature": "side wall" },
         "measurements": { "deflection_mm": -0.41, "max_displacement_mm": 0.45, "peak_von_mises_mpa": 41.5, "mesh_change_percent": 0.4 },
         "failed": null,
-        "known_answers": { "passed": false, "cases": [] }
+        "known_answers": { "passed": false, "cases": [{ "case": "wall_top_deflection_tet10", "passed": false }] }
     });
     let store = |name: &str, value: &Value| {
-        let path = write(name, value.clone());
+        let path = lsh.write(name, value.clone());
         lsh.ok(&["add-artifact", &path, "--media-type", "application/json"])["artifacts"][0]
             .as_str()
             .unwrap()
@@ -720,11 +783,12 @@ fn a_stored_fieldcraft_report_verifies_a_structural_requirement_from_the_command
         .unwrap()
         .contains("known-answer checks did not pass"));
     report["known_answers"]["passed"] = Value::Bool(true);
+    report["known_answers"]["cases"][0]["passed"] = Value::Bool(true);
     let passing = store("passing.json", &report);
     let recorded = lsh.ok(&["requirement", "structural", &revision, &passing]);
     assert_eq!(recorded["metadata"]["evidence"], "simulated");
 
-    let requirement = write(
+    let requirement = lsh.write(
         "requirement.json",
         serde_json::json!({
             "product": "stand", "statement": "The side wall deflects at most 0.5 mm.", "source": "Brief",
@@ -746,16 +810,7 @@ fn a_stored_fieldcraft_report_verifies_a_structural_requirement_from_the_command
 #[test]
 fn a_product_passes_its_concept_gate_and_a_later_revision_needs_a_reason_from_the_command_line() {
     let lsh = Lsh::new();
-    let write = |name: &str, value: Value| {
-        let path = lsh.root.path().join(name);
-        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
-        path.to_str().unwrap().to_owned()
-    };
-    let policy = write(
-        "policy.json",
-        serde_json::json!({ "offer_validity_days": 30, "gst_basis_points": 1500, "approvers": ["mario"] }),
-    );
-    lsh.ok(&["offer", "policy", &policy]);
+    lsh.approver("mario");
     lsh.ok(&["product", "create", "stand", "Stand"]);
     let list = lsh.root.path().join("bom.csv");
     std::fs::write(&list, "Name,Qty\nM5 screw,4\n").unwrap();
@@ -780,7 +835,7 @@ fn a_product_passes_its_concept_gate_and_a_later_revision_needs_a_reason_from_th
     let (code, _) = lsh.run(&["gate", "pass", &revision, "concept"]);
     assert_eq!(code, 1, "a gate with something missing is refused");
 
-    let requirement = write(
+    let requirement = lsh.write(
         "requirement.json",
         serde_json::json!({
             "product": "stand", "statement": "At most three different items.", "source": "Brief",
@@ -803,7 +858,7 @@ fn a_product_passes_its_concept_gate_and_a_later_revision_needs_a_reason_from_th
     assert_eq!(shown["metadata"]["revisions"][0]["holds"], "concept");
 
     // The product is baselined: a new revision needs a reason.
-    let lines = write(
+    let lines = lsh.write(
         "lines.json",
         serde_json::json!([{ "designator": "B001", "item": { "catalogue": screw }, "quantity": { "value": 6, "unit": "each" }, "route": "buy" }]),
     );
@@ -840,26 +895,7 @@ fn a_product_passes_its_concept_gate_and_a_later_revision_needs_a_reason_from_th
 #[test]
 fn a_design_class_is_raised_on_a_suite_run_and_drops_when_versions_change_from_the_command_line() {
     let lsh = Lsh::new();
-    let write = |name: &str, value: Value| {
-        let path = lsh.root.path().join(name);
-        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
-        path.to_str().unwrap().to_owned()
-    };
-    let as_agent = |args: &[&str]| {
-        let output = Command::new(env!("CARGO_BIN_EXE_lsh"))
-            .args(["--root", lsh.root.path().to_str().unwrap()])
-            .args(["--tenant", "acme", "--actor", "agent-1"])
-            .args(args)
-            .output()
-            .unwrap();
-        let value: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
-        (output.status.code().unwrap(), value)
-    };
-    let policy = write(
-        "policy.json",
-        serde_json::json!({ "offer_validity_days": 30, "gst_basis_points": 1500, "approvers": ["mario"] }),
-    );
-    lsh.ok(&["offer", "policy", &policy]);
+    lsh.approver("mario");
     lsh.ok(&["product", "create", "stand", "Stand"]);
     lsh.ok(&[
         "autonomy",
@@ -881,7 +917,7 @@ fn a_design_class_is_raised_on_a_suite_run_and_drops_when_versions_change_from_t
         "--skills",
         "none",
     ]);
-    let report = write(
+    let report = lsh.write(
         "report.json",
         serde_json::json!({
             "schema": "lightspeed.product-suite.v1", "class": "bolted", "agent": "stand-in-a",
@@ -894,14 +930,22 @@ fn a_design_class_is_raised_on_a_suite_run_and_drops_when_versions_change_from_t
             ]
         }),
     );
-    let stored = as_agent(&["add-artifact", &report, "--media-type", "application/json"]).1;
+    let stored = lsh
+        .run_as(
+            "agent-1",
+            &["add-artifact", &report, "--media-type", "application/json"],
+        )
+        .1;
     let digest = stored["artifacts"][0].as_str().unwrap().to_owned();
-    let (code, recorded) = as_agent(&["autonomy", "run", &digest]);
+    let (code, recorded) = lsh.run_as("agent-1", &["autonomy", "run", &digest]);
     assert_eq!(code, 0, "{recorded:#}");
     assert_eq!(recorded["metadata"]["qualifies_for"], "D2");
 
     // An agent cannot set a level; a named person can, one step, on the run.
-    let (code, _) = as_agent(&["autonomy", "level", "bolted", "D2", "--run", &digest]);
+    let (code, _) = lsh.run_as(
+        "agent-1",
+        &["autonomy", "level", "bolted", "D2", "--run", &digest],
+    );
     assert_eq!(code, 1);
     let (code, refused) = lsh.run(&["autonomy", "level", "bolted", "D3", "--run", &digest]);
     assert_eq!(code, 1, "{refused:#}");
@@ -950,6 +994,102 @@ fn a_design_class_is_raised_on_a_suite_run_and_drops_when_versions_change_from_t
     assert_eq!(class["effective_level"], "D1");
     assert!(class["reason"].as_str().unwrap().contains("differ"));
     lsh.ok(&["verify"]);
+}
+
+#[test]
+fn a_product_requirement_that_fails_its_check_exits_3() {
+    let lsh = Lsh::new();
+    lsh.approver("mario");
+    lsh.ok(&["product", "create", "stand", "Stand"]);
+    let list = lsh.root.path().join("bom.csv");
+    std::fs::write(&list, "Name,Qty\nM5 screw,4\nM5 nut,4\n").unwrap();
+    let revision = lsh.ok(&["product", "import", "stand", list.to_str().unwrap()])["metadata"]
+        ["product_revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let requirement = lsh.write(
+        "requirement.json",
+        serde_json::json!({
+            "product": "stand", "statement": "One item only.", "source": "Brief",
+            "method": "analysis", "check": { "check": "distinct_items_at_most", "count": 1 }
+        }),
+    );
+    let id = lsh.ok(&["requirement", "add", &requirement])["metadata"]["requirement"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    lsh.ok(&["requirement", "confirm", &id]);
+    let (code, checked) = lsh.run(&["requirement", "check", &revision]);
+    assert_eq!(code, 3, "{checked:#}");
+    assert_eq!(checked["ok"], true);
+    assert_eq!(checked["metadata"]["passed"], false);
+}
+
+#[test]
+fn a_study_with_a_spend_budget_refuses_a_candidate_whose_spend_is_left_out_from_the_command_line() {
+    let lsh = Lsh::new();
+    lsh.ok(&["product", "create", "stand", "Stand"]);
+    let list = lsh.root.path().join("a.csv");
+    std::fs::write(&list, "Name,Qty\nM5 screw,4\n").unwrap();
+    let revision = lsh.ok(&["product", "import", "stand", list.to_str().unwrap()])["metadata"]
+        ["product_revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let study = lsh.write(
+        "study.json",
+        serde_json::json!({
+            "product": "stand", "question": "How few items will do?", "fixed": [],
+            "measures": [{ "measure": "distinct_items", "better": "lower" }],
+            "budget": { "max_candidates": 3, "wall_minutes": 30,
+                        "max_worker_seconds": 60, "max_model_cents": 100 }
+        }),
+    );
+    lsh.ok(&["study", "open", "items", &study]);
+    for (args, what) in [
+        (vec!["--model-cents", "1"], "worker time"),
+        (vec!["--worker-seconds", "1"], "model spend"),
+    ] {
+        let mut command = vec!["study", "add", "items", &revision];
+        command.extend(args);
+        let (code, refused) = lsh.run(&command);
+        assert_eq!(code, 1, "{refused:#}");
+        let summary = refused["summary"].as_str().unwrap();
+        assert!(
+            summary.contains(what) && summary.contains("budget"),
+            "{refused:#}"
+        );
+    }
+    // Both stated, even as zero: the candidate is taken.
+    lsh.ok(&[
+        "study",
+        "add",
+        "items",
+        &revision,
+        "--worker-seconds",
+        "0",
+        "--model-cents",
+        "0",
+    ]);
+}
+
+/// `--confirm` and `--answer` are one choice: given together they are refused
+/// before anything reaches the hub, never read as the answer alone.
+#[test]
+fn an_assumption_is_not_both_confirmed_and_answered_differently() {
+    let lsh = Lsh::new();
+    let assumption = "a".repeat(64);
+    for args in [
+        ["--confirm", "--answer", "no"],
+        ["--answer", "no", "--confirm"],
+    ] {
+        let mut command = vec!["assume", "answer", assumption.as_str()];
+        command.extend(args);
+        let (code, value) = lsh.run(&command);
+        assert_eq!(code, 2, "{args:?}: {value:#}");
+        assert_eq!(value, Value::Null, "{args:?}");
+    }
 }
 
 #[test]

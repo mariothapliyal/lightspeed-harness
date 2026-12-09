@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Error, Result};
 use crate::ids::{ActorId, Digest, ExperimentId, PracticeId};
 use crate::result::ToolResult;
-use crate::state::ArtifactInfo;
+use crate::state::{check_text, ArtifactInfo};
 
 pub mod stock_model;
 use stock_model::{StockBounds, StockRun, StockTrial};
@@ -401,19 +401,6 @@ fn check_name(what: &'static str, text: &str) -> Result<()> {
             format!("use 1 to {MAX_NAME_LEN} characters from a-z, 0-9, '-' and '_'"),
         ))
     }
-}
-
-fn check_text(what: &'static str, text: &str, max: usize) -> Result<()> {
-    if text.trim().is_empty() {
-        return Err(Error::invalid(what, "it is empty"));
-    }
-    if text.len() > max {
-        return Err(Error::invalid(
-            what,
-            format!("exceeds maximum length of {max} bytes"),
-        ));
-    }
-    Ok(())
 }
 
 fn check_entries(what: &'static str, entries: &BTreeMap<String, String>) -> Result<()> {

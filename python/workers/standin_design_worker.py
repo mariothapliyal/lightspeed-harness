@@ -14,6 +14,7 @@ any machine. It designs nothing.
 
 import json
 import pathlib
+import re
 import shutil
 import sys
 
@@ -33,6 +34,9 @@ def main(argv):
         print("the entry must name outputs", file=sys.stderr)
         return 1
     for name, shape in outputs.items():
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name):
+            print(f"output name {name!r} is not letters, digits, '_' and '-'", file=sys.stderr)
+            return 1
         if shape not in SHAPES:
             print(f"unknown shape {shape!r}; use one of {', '.join(SHAPES)}", file=sys.stderr)
             return 1

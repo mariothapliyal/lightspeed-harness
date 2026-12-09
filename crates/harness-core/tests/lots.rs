@@ -8,58 +8,18 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use std::collections::BTreeMap;
-use std::path::Path;
 
-use harness_core::build::{BuildCommand, LineRef, Source, Status};
-use harness_core::hub::Clock;
+use harness_core::build::{BuildCommand, Source, Status};
 use harness_core::lots::UnitCommand;
 use harness_core::product::{Decimal, Item, ProductCommand};
 use harness_core::sourcing::SourcingCommand;
 use harness_core::{
-    ActorId, BuildId, CatalogueId, Command, Context, Digest, Hub, LotId, PartId, ProductId, Role,
-    SerialId, TenantId, ToolResult,
+    CatalogueId, Command, Digest, Hub, LotId, PartId, ProductId, SerialId, ToolResult,
 };
 use serde_json::{json, Value};
 
-struct FixedClock;
-
-impl Clock for FixedClock {
-    fn now_ms(&self) -> u64 {
-        1_796_000_000_000
-    }
-}
-
-fn hub(root: &Path) -> Hub {
-    Hub::with_clock(root, Box::new(FixedClock))
-}
-
-fn actor(name: &str) -> Context {
-    Context {
-        tenant: TenantId::parse("lightspeed").unwrap(),
-        actor: ActorId::parse(name).unwrap(),
-        role: Role::Staff,
-        run: None,
-    }
-}
-
-fn ok(result: ToolResult) -> ToolResult {
-    assert!(result.ok, "{result:#?}");
-    result
-}
-
-fn refused(result: &ToolResult, needle: &str) {
-    assert!(!result.ok, "accepted: {result:#?}");
-    assert!(
-        result.summary.contains(needle),
-        "{:?} does not mention {needle:?}",
-        result.summary
-    );
-    assert!(result.recovery_hint.is_some());
-}
-
-fn product(hub: &Hub, who: &str, command: ProductCommand) -> ToolResult {
-    hub.execute(&actor(who), Command::Product(command))
-}
+mod common;
+use common::*;
 
 fn build(hub: &Hub, who: &str, command: BuildCommand) -> ToolResult {
     product(hub, who, ProductCommand::Build(command))
@@ -67,10 +27,6 @@ fn build(hub: &Hub, who: &str, command: BuildCommand) -> ToolResult {
 
 fn units(hub: &Hub, who: &str, command: UnitCommand) -> ToolResult {
     build(hub, who, BuildCommand::Units(command))
-}
-
-fn id(text: &str) -> BuildId {
-    BuildId::parse(text).unwrap()
 }
 
 fn lot(text: &str) -> LotId {
@@ -83,14 +39,6 @@ fn serial(text: &str) -> SerialId {
 
 fn amount(text: &str) -> Decimal {
     Decimal::parse(text).unwrap()
-}
-
-fn on(item: &Item) -> LineRef {
-    LineRef {
-        item: item.clone(),
-        unit: None,
-        route: None,
-    }
 }
 
 fn stock(note: &str) -> Source {
@@ -142,21 +90,12 @@ fn fixture(hub: &Hub) -> Fixture {
             .unwrap(),
     )
     .unwrap();
-    ok(product(
+    ok(declare_policy(hub, "mario", &["mario", "priya"]));
+    catalogue(
         hub,
-        "mario",
-        ProductCommand::Sourcing(SourcingCommand::DeclarePolicy {
-            content: serde_json::from_value(json!({ "offer_validity_days": 30, "gst_basis_points": 1500, "approvers": ["mario", "priya"] })).unwrap(),
-        }),
-    ));
-    ok(product(
-        hub,
-        "mario",
-        ProductCommand::Sourcing(SourcingCommand::AddCatalogueItem {
-            item: CatalogueId::parse("m5x16").unwrap(),
-            content: serde_json::from_value(json!({ "name": "M5 x 16 screw", "class": "screw", "attributes": { "length": { "value": 16, "unit": "mm" } } })).unwrap(),
-        }),
-    ));
+        "m5x16",
+        json!({ "name": "M5 x 16 screw", "class": "screw", "attributes": { "length": { "value": 16, "unit": "mm" } } }),
+    );
     let offer = Digest::parse(
         ok(product(
             hub,
@@ -441,7 +380,6 @@ fn two_units_take_one_line_in_two_deliveries_from_two_lots_and_each_lot_is_trace
     let reopened = self::hub(dir.path());
     assert_eq!(reopened.state(&actor("mario").tenant).unwrap(), live);
     assert_eq!(reopened.verify(&actor("mario").tenant).unwrap(), live);
-    let _ = Status::Received;
 }
 
 #[test]
@@ -503,51 +441,33 @@ fn the_drafted_procedure_follows_the_order_a_person_confirmed_with_a_tool_per_st
         "not an item of the product revision",
     );
     refused(&plan(json!([])), "give 1 to");
-    refused(
-        &units(
+    let confirm = |who: &str, digest: &Digest| {
+        units(
             &hub,
-            "mario",
+            who,
             UnitCommand::ConfirmAssembly {
                 revision: f.stand.clone(),
+                plan: digest.clone(),
             },
-        ),
-        "none is recorded",
-    );
+        )
+    };
+    refused(&confirm("mario", &f.stand), "none is recorded");
 
     // An agent may propose the order. It changes nothing until a named person confirms it.
-    ok(plan(json!([fit.clone(), drive.clone()])));
+    let reversed = digest(&ok(plan(json!([drive.clone(), fit.clone()]))), "plan");
+    let proposed = ok(plan(json!([fit.clone(), drive.clone()])));
+    let read = digest(&proposed, "plan");
     refused(
         &plan(json!([fit.clone(), drive.clone()])),
         "same as the plan already recorded",
     );
     assert_eq!(ids(&draft()), ids(&unordered));
-    refused(
-        &units(
-            &hub,
-            "agent-1",
-            UnitCommand::ConfirmAssembly {
-                revision: f.stand.clone(),
-            },
-        ),
-        "not a declared approver",
-    );
-    ok(units(
-        &hub,
-        "mario",
-        UnitCommand::ConfirmAssembly {
-            revision: f.stand.clone(),
-        },
-    ));
-    refused(
-        &units(
-            &hub,
-            "priya",
-            UnitCommand::ConfirmAssembly {
-                revision: f.stand.clone(),
-            },
-        ),
-        "already confirmed",
-    );
+    assert_eq!(draft().metadata["proposed_plan"]["plan"], read.as_str());
+    refused(&confirm("agent-1", &read), "not a declared approver");
+    // A person confirms the plan they read, not one that replaced it.
+    refused(&confirm("mario", &reversed), "is not the plan recorded");
+    ok(confirm("mario", &read));
+    refused(&confirm("priya", &read), "already confirmed");
 
     let ordered = draft();
     assert_eq!(ordered.metadata["order"], "confirmed");
@@ -577,4 +497,368 @@ fn the_drafted_procedure_follows_the_order_a_person_confirmed_with_a_tool_per_st
     assert_eq!(ids(&draft()), ids(&unordered));
     let state = hub.state(&actor("mario").tenant).unwrap();
     assert!(state.products.builds.assembly[&f.stand].confirmed.is_none());
+}
+
+#[test]
+fn a_substitution_is_refused_once_items_arrived_and_a_mistaken_one_is_withdrawn() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let f = fixture(&hub);
+    catalogue(
+        &hub,
+        "m5x20",
+        json!({ "name": "M5 x 20 screw", "class": "screw", "attributes": { "length": { "value": 20, "unit": "mm" } } }),
+    );
+    let longer = Item::Catalogue(CatalogueId::parse("m5x20").unwrap());
+    for name in ["b1", "b2"] {
+        ok(build(
+            &hub,
+            "mario",
+            BuildCommand::Start {
+                build: id(name),
+                revision: f.stand.clone(),
+                quantity: 1,
+            },
+        ));
+    }
+    let substitute = |name: &str, with: &Item| {
+        build(
+            &hub,
+            "agent-1",
+            BuildCommand::Substitute {
+                build: id(name),
+                line: on(&f.screw),
+                with: with.clone(),
+                reason: "Out of stock.".into(),
+            },
+        )
+    };
+    let differences = |name: &str| {
+        ok(build(
+            &hub,
+            "agent-1",
+            BuildCommand::AsBuilt { build: id(name) },
+        ))
+        .metadata["differences"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+
+    // A mistaken substitution is withdrawn by naming the designed item again.
+    refused(&substitute("b1", &f.screw), "nothing was substituted");
+    ok(substitute("b1", &longer));
+    assert_eq!(differences("b1"), 1);
+    assert!(ok(substitute("b1", &f.screw)).summary.contains("Withdrew"));
+    assert_eq!(differences("b1"), 0);
+
+    // Once some items have arrived, the line's item is fixed.
+    ok(receive(
+        &hub,
+        "mario",
+        &f.screw,
+        "2",
+        "lot-a",
+        stock("Bin 3"),
+    ));
+    refused(&substitute("b1", &longer), "already has deliveries");
+    // A direct "received" may not cover a partial delivery.
+    refused(
+        &build(
+            &hub,
+            "mario",
+            BuildCommand::SetStatus {
+                build: id("b1"),
+                line: on(&f.screw),
+                status: Status::Received,
+                source: Some(stock("Bin 3")),
+            },
+        ),
+        "deliveries",
+    );
+
+    // A cancelled order drops its source; a backward move names none.
+    let set = |status: Status, source: Option<Source>| {
+        build(
+            &hub,
+            "agent-1",
+            BuildCommand::SetStatus {
+                build: id("b2"),
+                line: on(&f.screw),
+                status,
+                source,
+            },
+        )
+    };
+    let offer = Source::Offer {
+        offer: f.offer.clone(),
+        order_reference: None,
+    };
+    ok(set(Status::Ordered, Some(offer.clone())));
+    // Moving back clears the source, even one named with the move.
+    ok(set(Status::ToGet, Some(offer)));
+    let b2 = ok(build(
+        &hub,
+        "agent-1",
+        BuildCommand::AsBuilt { build: id("b2") },
+    ));
+    assert_eq!(b2.metadata["lines"][1]["source"], Value::Null);
+
+    // After a substitution, items of the substitute arrive and are installed.
+    ok(substitute("b2", &longer));
+    ok(units(
+        &hub,
+        "mario",
+        UnitCommand::Receive {
+            build: id("b2"),
+            line: on(&f.screw),
+            quantity: amount("4"),
+            lot: lot("lot-b"),
+            source: stock("Bin 4"),
+        },
+    ));
+    ok(units(
+        &hub,
+        "agent-1",
+        UnitCommand::AssignSerials {
+            build: id("b2"),
+            serials: vec![serial("sn-201")],
+        },
+    ));
+    ok(units(
+        &hub,
+        "agent-1",
+        UnitCommand::Install {
+            build: id("b2"),
+            line: on(&f.screw),
+            unit: serial("sn-201"),
+            lot: lot("lot-b"),
+            quantity: amount("4"),
+        },
+    ));
+    let traced = ok(units(
+        &hub,
+        "agent-1",
+        UnitCommand::WhereLot { lot: lot("lot-b") },
+    ));
+    assert_eq!(traced.metadata["uses"][0]["item"], json!(longer));
+
+    let live = hub.state(&actor("mario").tenant).unwrap();
+    let reopened = self::hub(dir.path());
+    assert_eq!(reopened.verify(&actor("mario").tenant).unwrap(), live);
+}
+
+#[test]
+fn a_drafted_procedure_never_has_more_steps_than_the_run_ledger_takes() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let f = fixture(&hub);
+    let step =
+        |title: &str, items: Value| json!({ "title": title, "tool": "by hand", "items": items });
+    let plan = |steps: Vec<Value>| {
+        units(
+            &hub,
+            "agent-1",
+            UnitCommand::PlanAssembly {
+                revision: f.stand.clone(),
+                steps: serde_json::from_value(json!(steps)).unwrap(),
+            },
+        )
+    };
+    let mut steps = vec![
+        step("Fit the bracket", json!([f.bracket])),
+        step("Drive the screws", json!([f.screw])),
+    ];
+    steps.extend((3..=63).map(|n| step(&format!("Check {n}"), json!([]))));
+    // A start and a finish step are added, so 62 is the most a plan may hold.
+    refused(&plan(steps.clone()), "give 1 to 62 steps");
+    steps.pop();
+    let planned = Digest::parse(ok(plan(steps)).metadata["plan"].as_str().unwrap()).unwrap();
+    ok(units(
+        &hub,
+        "mario",
+        UnitCommand::ConfirmAssembly {
+            revision: f.stand.clone(),
+            plan: planned,
+        },
+    ));
+    let drafted = ok(build(
+        &hub,
+        "agent-1",
+        BuildCommand::DraftProcedure {
+            revision: f.stand.clone(),
+        },
+    ));
+    let content: harness_core::ledger::ProcedureContent =
+        serde_json::from_value(drafted.metadata["procedure"].clone()).unwrap();
+    assert_eq!(content.steps.len(), 64);
+    ok(hub.execute(
+        &actor("mario"),
+        Command::Ledger(harness_core::LedgerCommand::RegisterProcedure { content }),
+    ));
+
+    // With no confirmed order, a revision of 63 lines cannot be drafted one step per line.
+    let mut lines = Vec::new();
+    for n in 1..=63 {
+        let item = format!("part-{n:03}");
+        catalogue(
+            &hub,
+            &item,
+            json!({ "name": item, "class": "hardware", "attributes": {} }),
+        );
+        lines.push(json!({ "designator": format!("F{n}"), "item": { "catalogue": item }, "quantity": { "value": 1, "unit": "each" }, "route": "buy" }));
+    }
+    let wide = Digest::parse(
+        ok(product(
+            &hub,
+            "mario",
+            ProductCommand::Revise {
+                change: None,
+                product: ProductId::parse("stand").unwrap(),
+                parent: Some(f.stand.clone()),
+                lines: serde_json::from_value(json!(lines)).unwrap(),
+            },
+        ))
+        .metadata["product_revision"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    refused(
+        &build(
+            &hub,
+            "agent-1",
+            BuildCommand::DraftProcedure {
+                revision: wide.clone(),
+            },
+        ),
+        "build.plan_assembly",
+    );
+
+    // An agent proposes an order that groups the lines; a named person reads
+    // the plan and its digest from the hub before confirming it.
+    let items: Vec<Value> = (1..=63)
+        .map(|n| json!({ "catalogue": format!("part-{n:03}") }))
+        .collect();
+    let proposed = ok(units(
+        &hub,
+        "agent-1",
+        UnitCommand::PlanAssembly {
+            revision: wide.clone(),
+            steps: serde_json::from_value(json!([
+                { "title": "Fit the first half", "tool": "by hand", "items": items[..32] },
+                { "title": "Fit the rest", "tool": "by hand", "items": items[32..] }
+            ]))
+            .unwrap(),
+        },
+    ));
+    let read = ok(build(
+        &hub,
+        "mario",
+        BuildCommand::DraftProcedure {
+            revision: wide.clone(),
+        },
+    ));
+    let plan = &read.metadata["proposed_plan"];
+    assert_eq!(plan["plan"], proposed.metadata["plan"], "{read:#?}");
+    assert_eq!(plan["steps"].as_array().unwrap().len(), 2);
+    assert_eq!(plan["proposed"]["by"], "agent-1");
+    assert!(read.metadata.get("procedure").is_none());
+    let digest = Digest::parse(plan["plan"].as_str().unwrap()).unwrap();
+    ok(units(
+        &hub,
+        "mario",
+        UnitCommand::ConfirmAssembly {
+            revision: wide,
+            plan: digest,
+        },
+    ));
+}
+
+#[test]
+fn a_forged_assembly_confirmation_that_names_no_plan_fails_replay() {
+    use harness_core::build::BuildEvent;
+
+    use harness_core::lots::UnitEvent;
+    use harness_core::product::ProductEvent;
+
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let f = fixture(&hub);
+    let step =
+        |title: &str, items: Value| json!({ "title": title, "tool": "by hand", "items": items });
+    ok(units(
+        &hub,
+        "agent-1",
+        UnitCommand::PlanAssembly {
+            revision: f.stand.clone(),
+            steps: serde_json::from_value(json!([step("Fit", json!([f.bracket, f.screw]))]))
+                .unwrap(),
+        },
+    ));
+    let error = forge(
+        dir.path(),
+        "mario",
+        ProductEvent::Build {
+            record: BuildEvent::Units {
+                record: UnitEvent::AssemblyConfirmed {
+                    revision: f.stand.clone(),
+                    plan: None,
+                },
+            },
+        },
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("names no plan"), "{error}");
+}
+
+#[test]
+fn a_substitute_file_is_read_intact_before_the_substitution_is_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let f = fixture(&hub);
+    ok(build(
+        &hub,
+        "mario",
+        BuildCommand::Start {
+            build: id("b1"),
+            revision: f.stand.clone(),
+            quantity: 1,
+        },
+    ));
+    let drawing = ok(hub.execute(
+        &actor("agent-1"),
+        Command::AddArtifact {
+            bytes: b"screw drawing".to_vec(),
+            media_type: "application/pdf".into(),
+            name: None,
+        },
+    ))
+    .artifacts[0]
+        .clone();
+    let text = drawing.as_str();
+    std::fs::write(
+        dir.path()
+            .join("lightspeed")
+            .join("artifacts")
+            .join(&text[..2])
+            .join(text),
+        b"changed on disk",
+    )
+    .unwrap();
+    let before = hub.state(&actor("mario").tenant).unwrap();
+    let result = build(
+        &hub,
+        "agent-1",
+        BuildCommand::Substitute {
+            build: id("b1"),
+            line: on(&f.screw),
+            with: Item::External(drawing),
+            reason: "A drawn screw.".into(),
+        },
+    );
+    assert!(!result.ok, "{result:#?}");
+    assert!(result.summary.contains("damaged"), "{}", result.summary);
+    assert_eq!(hub.state(&actor("mario").tenant).unwrap(), before);
 }

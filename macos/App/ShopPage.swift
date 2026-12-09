@@ -56,7 +56,6 @@ private struct MachineCard: View {
     let profile: MachineProfile
     let rate: Int?
     let edit: () -> Void
-    @Environment(\.accent) private var accent
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -87,7 +86,7 @@ private struct MachineCard: View {
             }
             VStack(alignment: .leading, spacing: 8) {
                 MonoLabel("Tools")
-                FlowChips(items: profile.tools.map { "⌀\(Format.mm($0.diameter_mm)) × \(Format.mm($0.reach_mm)) reach" })
+                FlowChips(items: profile.tools.map { "⌀\(Format.mm($0.diameter_mm)) × \(Format.mm($0.reach_mm)) reach" }, minimum: 140)
             }
         }
         .card()
@@ -132,17 +131,21 @@ private struct EnvelopeGlyph: View {
 
 struct FlowChips: View {
     let items: [String]
+    /// The narrowest a chip may be; a longer text needs a wider minimum.
+    var minimum: CGFloat = 90
 
     var body: some View {
         if items.isEmpty {
             Text("None").font(Typeface.caption).foregroundStyle(Palette.tertiary)
         } else {
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 90), spacing: 6, alignment: .leading)], alignment: .leading, spacing: 6) {
-                ForEach(items, id: \.self) { item in
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: minimum), spacing: 6, alignment: .leading)], alignment: .leading, spacing: 6) {
+                // By position: the hub keeps tools as a list, so two can read the same.
+                ForEach(Array(items.enumerated()), id: \.offset) { _, item in
                     Text(item)
                         .font(Typeface.mono(10.5))
                         .foregroundStyle(Palette.text)
                         .lineLimit(1)
+                        .help(item)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 3)
                         .background(Capsule().fill(Palette.raised))
@@ -168,7 +171,7 @@ private struct PriceBookPanel: View {
                         KeyValueRow(key: "Setup per job", value: "\(Amount.dollars(book.setup_cents)) ex GST")
                         KeyValueRow(key: "Time per hole", value: "\(book.per_hole_minutes.formatted()) min")
                         KeyValueRow(key: "Stock allowance", value: "\(Format.mm(book.stock_allowance_mm_per_side)) mm per side")
-                        KeyValueRow(key: "GST", value: "\((Double(book.gst_basis_points) / 100).formatted())%")
+                        KeyValueRow(key: "GST", value: "\(Format.percentText(basisPoints: book.gst_basis_points))%")
                         KeyValueRow(key: "Quote validity", value: "\(book.validity_days) days")
                     }
                     .frame(width: 300)
@@ -206,50 +209,12 @@ private struct PriceBookPanel: View {
 
 // MARK: - Editors
 
-struct ProfileDraft: Identifiable {
-    struct ToolRow: Identifiable {
-        let id = UUID()
-        var diameter = ""
-        var reach = ""
-    }
-
-    let id = UUID()
-    var name = ""
-    var x = "", y = "", z = ""
-    var materials = ""
-    var tools: [ToolRow] = [ToolRow()]
-    var isRevision = false
-
-    init() {}
-
-    init(profile: MachineProfile) {
-        name = profile.name
-        if profile.travel_mm.count == 3 {
-            x = Format.mm(profile.travel_mm[0]); y = Format.mm(profile.travel_mm[1]); z = Format.mm(profile.travel_mm[2])
-        }
-        materials = profile.materials.joined(separator: ", ")
-        tools = profile.tools.map { ToolRow(diameter: Format.mm($0.diameter_mm), reach: Format.mm($0.reach_mm)) }
-        isRevision = true
-    }
-
-    var profile: MachineProfile? {
-        guard !name.trimmingCharacters(in: .whitespaces).isEmpty,
-              let x = Double(x), let y = Double(y), let z = Double(z), x > 0, y > 0, z > 0 else { return nil }
-        let materials = self.materials.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-        let tools = self.tools.compactMap { row -> MachineProfile.Tool? in
-            guard let d = Double(row.diameter), let r = Double(row.reach), d > 0, r > 0 else { return nil }
-            return MachineProfile.Tool(diameter_mm: d, reach_mm: r)
-        }
-        guard !materials.isEmpty, !tools.isEmpty else { return nil }
-        return MachineProfile(name: Format.slug(name), travel_mm: [x, y, z], materials: materials, tools: tools)
-    }
-}
-
 private struct ProfileEditor: View {
     @State var draft: ProfileDraft
     @EnvironmentObject private var store: WorkspaceStore
     @Environment(\.dismiss) private var dismiss
     @State private var confirming = false
+    @State private var failure: Banner?
 
     var body: some View {
         EditorFrame(title: draft.isRevision ? "Revise \(draft.name)" : "Declare a machine",
@@ -284,6 +249,8 @@ private struct ProfileEditor: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
+            DraftProblem(text: draft.problems.first)
+            SheetFailure(banner: failure)
         } footer: {
             if !draft.isRevision {
                 Button("Fill example values") { fillExample() }
@@ -292,15 +259,17 @@ private struct ProfileEditor: View {
             }
             Spacer()
             Button("Cancel") { dismiss() }.buttonStyle(GhostButtonStyle()).keyboardShortcut(.cancelAction)
-            Button("Declare…") { confirming = true }
+            CommandButton("Declare…", systemImage: "checkmark", key: "shop", enabled: draft.profile != nil) { confirming = true }
                 .buttonStyle(AccentButtonStyle())
-                .disabled(draft.profile == nil)
         }
         .confirmationDialog("Declare \(draft.profile?.name ?? "") to the shop?", isPresented: $confirming) {
             Button("Declare") {
                 guard let profile = draft.profile else { return }
-                dismiss()
-                Task { await store.declare(profile: profile) }
+                failure = nil
+                Task {
+                    // The sheet keeps what was typed until the shop has recorded it.
+                    if await store.declare(profile: profile) { dismiss() } else { failure = store.failureBanner }
+                }
             }
         } message: {
             Text("This is written to the shop's append-only log and cannot be removed. Check the travel, materials and tools match the real machine.")
@@ -323,85 +292,12 @@ private struct ProfileEditor: View {
     }
 }
 
-struct BookDraft: Identifiable {
-    struct MaterialRow: Identifiable {
-        let id = UUID()
-        var name = ""
-        var density = ""
-        var pricePerKg = ""
-        var removalRate = ""
-    }
-
-    struct RateRow: Identifiable {
-        let id = UUID()
-        var profile = ""
-        var hourly = ""
-    }
-
-    let id = UUID()
-    var materials: [MaterialRow] = [MaterialRow()]
-    var rates: [RateRow] = []
-    var setup = ""
-    var perHole = ""
-    var allowance = ""
-    var gstPercent = "15"
-    var validity = "14"
-
-    init(book: PriceBook?, profiles: [String]) {
-        if let book {
-            materials = book.materials.keys.sorted().compactMap { name in
-                book.materials[name].map {
-                    MaterialRow(name: name, density: $0.density_kg_m3.formatted(.number.grouping(.never)),
-                                pricePerKg: dollars($0.price_per_kg_cents), removalRate: $0.removal_rate_mm3_min.formatted(.number.grouping(.never)))
-                }
-            }
-            setup = dollars(book.setup_cents)
-            perHole = book.per_hole_minutes.formatted(.number.grouping(.never))
-            allowance = Format.mm(book.stock_allowance_mm_per_side)
-            gstPercent = (Double(book.gst_basis_points) / 100).formatted(.number.grouping(.never))
-            validity = "\(book.validity_days)"
-        }
-        let names = Set(profiles).union(book.map { Array($0.machine_rate_cents_per_hour.keys) } ?? [])
-        rates = names.sorted().map { RateRow(profile: $0, hourly: book?.machine_rate_cents_per_hour[$0].map(dollars) ?? "") }
-        if materials.isEmpty { materials = [MaterialRow()] }
-    }
-
-    var book: PriceBook? {
-        var materialMap: [String: PriceBook.Material] = [:]
-        for row in materials {
-            let name = row.name.trimmingCharacters(in: .whitespaces)
-            guard !name.isEmpty else { continue }
-            guard let density = Double(row.density), let price = cents(row.pricePerKg), let rate = Double(row.removalRate),
-                  density > 0, rate > 0 else { return nil }
-            materialMap[name] = PriceBook.Material(density_kg_m3: density, price_per_kg_cents: price, removal_rate_mm3_min: rate)
-        }
-        var rateMap: [String: Int] = [:]
-        for row in rates where !row.hourly.isEmpty {
-            guard let value = cents(row.hourly) else { return nil }
-            rateMap[row.profile] = value
-        }
-        guard !materialMap.isEmpty, let setup = cents(setup), let perHole = Double(perHole), let allowance = Double(allowance),
-              let gst = Double(gstPercent), let validity = Int(validity), validity > 0 else { return nil }
-        return PriceBook(materials: materialMap, machine_rate_cents_per_hour: rateMap, setup_cents: setup,
-                         per_hole_minutes: perHole, stock_allowance_mm_per_side: allowance,
-                         gst_basis_points: Int((gst * 100).rounded()), validity_days: validity)
-    }
-
-    private func cents(_ text: String) -> Int? {
-        guard let value = Double(text.replacingOccurrences(of: "$", with: "").replacingOccurrences(of: ",", with: "")), value >= 0 else { return nil }
-        return Int((value * 100).rounded())
-    }
-}
-
-private func dollars(_ cents: Int) -> String {
-    (Double(cents) / 100).formatted(.number.precision(.fractionLength(2)).grouping(.never))
-}
-
 private struct PriceBookEditor: View {
     @State var draft: BookDraft
     @EnvironmentObject private var store: WorkspaceStore
     @Environment(\.dismiss) private var dismiss
     @State private var confirming = false
+    @State private var failure: Banner?
 
     var body: some View {
         EditorFrame(title: "Price book", subtitle: "NZD, entered ex GST. The whole book is declared at once and replaces the previous one for new quotes.") {
@@ -450,21 +346,27 @@ private struct PriceBookEditor: View {
                 LabeledField(label: "GST · %") { TextField("15", text: $draft.gstPercent).fieldStyle().font(Typeface.mono(12)) }
                 LabeledField(label: "Valid · days") { TextField("14", text: $draft.validity).fieldStyle().font(Typeface.mono(12)) }
             }
+            DraftProblem(text: draft.problems.first)
+            SheetFailure(banner: failure)
         } footer: {
-            Button("Fill example values") { fillExample() }
-                .buttonStyle(GhostButtonStyle())
-                .help("Placeholder numbers to edit. They are not real prices.")
+            if !draft.isRevision {
+                Button("Fill example values") { fillExample() }
+                    .buttonStyle(GhostButtonStyle())
+                    .help("Placeholder numbers to edit. They are not real prices.")
+            }
             Spacer()
             Button("Cancel") { dismiss() }.buttonStyle(GhostButtonStyle()).keyboardShortcut(.cancelAction)
-            Button("Declare…") { confirming = true }
+            CommandButton("Declare…", systemImage: "checkmark", key: "shop", enabled: draft.book != nil) { confirming = true }
                 .buttonStyle(AccentButtonStyle())
-                .disabled(draft.book == nil)
         }
         .confirmationDialog("Declare this price book?", isPresented: $confirming) {
             Button("Declare") {
                 guard let book = draft.book else { return }
-                dismiss()
-                Task { await store.declare(priceBook: book) }
+                failure = nil
+                Task {
+                    // The sheet keeps what was typed until the shop has recorded it.
+                    if await store.declare(priceBook: book) { dismiss() } else { failure = store.failureBanner }
+                }
             }
         } message: {
             Text("New quotes will use these rates. The declaration is permanent in the shop's log; existing quotes become void when the price book changes.")
@@ -479,6 +381,20 @@ private struct PriceBookEditor: View {
         draft.allowance = "1.5"
         draft.gstPercent = "15"
         draft.validity = "14"
+    }
+}
+
+/// The first thing the hub would refuse in a draft, on its own row above the buttons so it is not cut.
+private struct DraftProblem: View {
+    let text: String?
+
+    var body: some View {
+        if let text {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Image(systemName: "info.circle").font(.system(size: 11)).foregroundStyle(Palette.tertiary)
+                Text(text).font(Typeface.caption).foregroundStyle(Palette.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+        }
     }
 }
 

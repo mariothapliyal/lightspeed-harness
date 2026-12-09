@@ -24,8 +24,19 @@ use crate::verification::Outcome;
 pub const OVERLAP_TOLERANCE_MM3: f64 = 0.001;
 /// Two holes are in line when their axes are this close, in millimetres.
 pub const COAXIAL_TOLERANCE_MM: f64 = 0.05;
-/// Two axes are parallel when the cosine of their angle is this close to one.
+/// Two axes are parallel when the cosine of their angle is this close to one:
+/// an angle of up to about 1.4 milliradians.
 pub const PARALLEL_TOLERANCE: f64 = 1e-6;
+/// How far the rows of a placement's rotation may be from unit vectors at
+/// right angles, as a dot product. Such a rotation turns a direction by at
+/// most about 0.2 milliradians from the true one, well inside
+/// `PARALLEL_TOLERANCE`, once the hub has made each hole axis a unit vector.
+pub const ROTATION_TOLERANCE: f64 = 1e-4;
+/// How far from one the length of a hole axis a worker reports may be. A
+/// rotation within `ROTATION_TOLERANCE` stretches a direction by less than
+/// this; the hub refuses a longer or shorter axis and makes the rest unit
+/// vectors before pairing holes.
+pub const AXIS_TOLERANCE: f64 = 1e-3;
 
 const MICRO: i64 = 1_000_000;
 
@@ -39,7 +50,13 @@ impl SignedDecimal {
             Some(rest) => (true, rest),
             None => (false, text),
         };
-        let value = i64::try_from(Decimal::parse(digits)?.micro())
+        let magnitude = Decimal::parse(digits).map_err(|_| {
+            Error::invalid(
+                "number",
+                format!("{text:?} is not a number with at most six decimal places, such as 4, -12.5 or 0.25"),
+            )
+        })?;
+        let value = i64::try_from(magnitude.micro())
             .map_err(|_| Error::invalid("number", format!("{text} is too large")))?;
         Ok(Self(if negative { -value } else { value }))
     }
@@ -140,17 +157,29 @@ impl Placement {
             return Ok(());
         };
         let row = |index: usize| rotation[index].map(SignedDecimal::as_f64);
-        let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
         for a in 0..3 {
             for b in a..3 {
                 let want = if a == b { 1.0 } else { 0.0 };
-                if (dot(row(a), row(b)) - want).abs() > 1e-4 {
+                if (dot(row(a), row(b)) - want).abs() > ROTATION_TOLERANCE {
                     return Err(Error::invalid(
                         "placement",
                         "its rotation is not a rotation: rows must be unit vectors at right angles",
                     ));
                 }
             }
+        }
+        // The third row is the cross product of the first two, not its opposite.
+        let (x, y) = (row(0), row(1));
+        let cross = [
+            x[1] * y[2] - x[2] * y[1],
+            x[2] * y[0] - x[0] * y[2],
+            x[0] * y[1] - x[1] * y[0],
+        ];
+        if dot(cross, row(2)) <= 0.0 {
+            return Err(Error::invalid(
+                "placement",
+                "its rotation is a mirror image, not a rotation: model the mirrored part as its own part",
+            ));
         }
         Ok(())
     }
@@ -249,7 +278,7 @@ pub struct InterfaceContent {
 }
 
 impl InterfaceContent {
-    fn key(&self) -> String {
+    pub(crate) fn key(&self) -> String {
         format!("{}/{}", self.product, self.name)
     }
 }
@@ -266,6 +295,50 @@ pub struct CheckResult {
     pub check: String,
     pub outcome: Outcome,
     pub finding: String,
+    /// Why the check is uncertain, as data the prototype gate decides from.
+    /// Set on `completeness`, `interference` and `mass` when uncertain; left
+    /// out on checks recorded before it was kept, which no person may accept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub because: Option<Uncertain>,
+}
+
+/// The reasons an assembly check could not decide, by line.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Uncertain {
+    /// Part lines with exact geometry and no placement.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_placed: Vec<Designator>,
+    /// Part lines whose geometry is not exact (not STEP).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_exact: Vec<Designator>,
+    /// Lines the hub cannot open: catalogue items, external files and sub-assemblies.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cannot_open: Vec<Designator>,
+    /// The worker was given no instance, so nothing was checked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub nothing_placed: bool,
+    /// Lines with no known mass.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub no_mass: Vec<Designator>,
+    /// The total mass does not fit in milligrams.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mass_too_large: bool,
+}
+
+impl Uncertain {
+    /// True when the only reason a completeness or interference check is
+    /// uncertain is lines the hub cannot open, and something was placed and checked.
+    pub fn only_lines_the_hub_cannot_open(&self) -> bool {
+        self.not_placed.is_empty()
+            && self.not_exact.is_empty()
+            && !self.cannot_open.is_empty()
+            && !self.nothing_placed
+    }
+
+    /// True when the only reason the mass is uncertain is lines with no known mass.
+    pub fn only_unknown_masses(&self) -> bool {
+        !self.no_mass.is_empty() && !self.mass_too_large
+    }
 }
 
 /// One run of the assembly checks on one exact product revision.
@@ -280,6 +353,11 @@ pub struct AssemblyCheckContent {
     pub checks: Vec<CheckResult>,
     /// The mass in milligrams, when every line's mass is known.
     pub mass_mg: Option<u64>,
+    /// The digest of the product's interfaces the checks were judged
+    /// against: `AssemblyState::interface_digest`. Left out when the product
+    /// had none, as in checks recorded before this was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interfaces: Option<Digest>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -349,13 +427,39 @@ impl AssemblyState {
             .find(|record| &record.content.product_revision == revision)
     }
 
+    /// The digest of every interface of `product`, in key order, or `None`
+    /// when it has none.
+    pub fn interface_digest(&self, product: &ProductId) -> Result<Option<Digest>> {
+        let interfaces: Vec<&InterfaceContent> = self.interfaces_of(product).collect();
+        if interfaces.is_empty() {
+            return Ok(None);
+        }
+        crate::canonical::digest(&interfaces).map(Some)
+    }
+
+    /// Whether the latest assembly check of `revision` (a revision of
+    /// `product`) was judged against the product's interfaces as they are
+    /// now. False when no check is recorded, or the interfaces have been
+    /// defined or redefined since. A check recorded before the interface
+    /// digest was kept is current only while the product has no interfaces.
+    pub fn is_current(&self, revision: &Digest, product: &ProductId) -> bool {
+        match (self.latest(revision), self.interface_digest(product)) {
+            (Some(record), Ok(now)) => record.content.interfaces == now,
+            _ => false,
+        }
+    }
+
     pub fn interfaces_of<'a>(
         &'a self,
         product: &'a ProductId,
     ) -> impl Iterator<Item = &'a InterfaceContent> + 'a {
+        // Keys are "{product}/{name}", so the product's interfaces are one
+        // key range; the product test keeps the answer exact whatever the ids hold.
+        let prefix = format!("{product}/");
         self.interfaces
-            .values()
-            .map(|record| &record.content)
+            .range::<String, _>(prefix.clone()..)
+            .take_while(move |(key, _)| key.starts_with(&prefix))
+            .map(|(_, record)| &record.content)
             .filter(move |content| &content.product == product)
     }
 
@@ -368,9 +472,7 @@ impl AssemblyState {
     ) -> Result<()> {
         match record {
             AssemblyEvent::InterfaceDefined { content } => {
-                if !products.products.contains_key(&content.product) {
-                    return Err(Error::not_found("product", &content.product));
-                }
+                products.product(&content.product)?;
                 crate::design::check_output_name(&content.name).map_err(|_| {
                     Error::invalid("interface name", "use 1 to 64 letters, digits, '_' and '-'")
                 })?;
@@ -393,24 +495,51 @@ impl AssemblyState {
                         "its least thread engagement is zero",
                     ));
                 }
-                if self
-                    .interfaces
-                    .get(&content.key())
-                    .is_some_and(|known| &known.content == content)
-                {
+                let known = self.interfaces.get(&content.key());
+                if known.is_some_and(|known| &known.content == content) {
                     return Err(Error::invalid("interface", "it is already defined so"));
+                }
+                // A new interface names lines the product's latest revision
+                // holds. Before the product has a revision, interfaces may be
+                // agreed ahead of design; one a revision does not hold both
+                // lines of gives that revision no check result.
+                let latest = products
+                    .product(&content.product)?
+                    .revisions
+                    .last()
+                    .and_then(|revision| products.revisions.get(revision));
+                if let (None, Some(latest)) = (known, latest) {
+                    for side in [&content.a, &content.b] {
+                        if !latest.lines.iter().any(|line| &line.designator == side) {
+                            return Err(Error::invalid(
+                                "interface",
+                                format!("line {side} is not in the latest revision of product {}; name lines that revision holds", content.product),
+                            ));
+                        }
+                    }
                 }
                 Ok(())
             }
             AssemblyEvent::Checked { content } => {
-                if !products.revisions.contains_key(&content.product_revision) {
-                    return Err(Error::not_found(
-                        "product revision",
-                        &content.product_revision,
-                    ));
-                }
+                let revision = products.revision(&content.product_revision)?;
                 if !artifacts.contains_key(&content.facts) {
                     return Err(Error::not_found("assembly facts", &content.facts));
+                }
+                if content.checks.is_empty() {
+                    return Err(Error::invalid(
+                        "assembly check",
+                        "it records no checks; run assembly.check",
+                    ));
+                }
+                // A record with no digest was written before it was kept;
+                // `is_current` treats it as out of date once interfaces exist.
+                if content.interfaces.is_some()
+                    && content.interfaces != self.interface_digest(&revision.product)?
+                {
+                    return Err(Error::invalid(
+                        "assembly check",
+                        "it names interfaces other than the product's interfaces when it was recorded",
+                    ));
                 }
                 Ok(())
             }
@@ -507,18 +636,50 @@ pub fn thread_mm(attributes: &BTreeMap<String, AttrValue>) -> Option<f64> {
     digits.parse().ok().filter(|size: &f64| *size > 0.0)
 }
 
+/// Millimetres per unit of a length symbol. Exact SI symbols, and the
+/// all-capital forms that cannot be confused; "Mm" is a megametre, so it is
+/// not read as a millimetre.
+fn mm_per(unit: &str) -> Option<f64> {
+    match unit.trim() {
+        "mm" | "MM" => Some(1.0),
+        "cm" | "CM" => Some(10.0),
+        "m" => Some(1000.0),
+        _ => None,
+    }
+}
+
+/// Milligrams per unit of a mass symbol. Exact SI symbols, and the
+/// all-capital forms that cannot be confused; "Mg" is a megagram and "MG"
+/// could be either, so neither is read.
+fn mg_per(unit: &str) -> Option<u128> {
+    match unit.trim() {
+        "mg" => Some(1),
+        "g" | "G" => Some(1000),
+        "kg" | "KG" => Some(1_000_000),
+        _ => None,
+    }
+}
+
+/// The unit of a catalogue attribute that is a measure in a unit not
+/// understood as a length (or, for `mass`, a mass), to name in a finding.
+pub fn unknown_unit(attributes: &BTreeMap<String, AttrValue>, key: &str) -> Option<String> {
+    let AttrValue::Measure { unit, .. } = attributes.get(key)? else {
+        return None;
+    };
+    let understood = if key == "mass" {
+        mg_per(unit).is_some()
+    } else {
+        mm_per(unit).is_some()
+    };
+    (!understood).then(|| unit.clone())
+}
+
 /// A catalogue attribute as millimetres, if it is a length.
 pub fn length_mm(attributes: &BTreeMap<String, AttrValue>, key: &str) -> Option<f64> {
     let AttrValue::Measure { value, unit } = attributes.get(key)? else {
         return None;
     };
-    let scale = match unit.trim().to_lowercase().as_str() {
-        "mm" => 1.0,
-        "cm" => 10.0,
-        "m" => 1000.0,
-        _ => return None,
-    };
-    Some(value.micro() as f64 / 1_000_000.0 * scale)
+    Some(value.as_f64() * mm_per(unit)?)
 }
 
 /// A catalogue item's `mass` attribute in milligrams.
@@ -526,13 +687,9 @@ pub fn mass_mg(attributes: &BTreeMap<String, AttrValue>) -> Option<u128> {
     let AttrValue::Measure { value, unit } = attributes.get("mass")? else {
         return None;
     };
-    let per_unit: u128 = match unit.trim().to_lowercase().as_str() {
-        "mg" => 1,
-        "g" => 1000,
-        "kg" => 1_000_000,
-        _ => return None,
-    };
-    Some(u128::from(value.micro()) * per_unit / 1_000_000)
+    let per_unit = mg_per(unit)?;
+    // To the nearest milligram.
+    Some((u128::from(value.micro()) * per_unit + 500_000) / 1_000_000)
 }
 
 /// Judges one screwed joint from its pairs of holes. Returns the first
@@ -611,6 +768,10 @@ mod tests {
             assert_eq!(SignedDecimal::parse(text).unwrap().to_string(), canonical);
         }
         assert!(SignedDecimal::parse("--1").is_err());
+        // The refusal names the text as given, sign and all, and what a number looks like.
+        let refusal = SignedDecimal::parse("-1.5x").unwrap_err().to_string();
+        assert!(refusal.contains("-1.5x"), "{refusal}");
+        assert!(refusal.contains("-12.5"), "{refusal}");
         assert!(SignedDecimal::parse("1e3").is_err());
         let moved: Placement = serde_json::from_str(r#"{"at":[10,-5.5,"0"]}"#).unwrap();
         assert_eq!(
@@ -633,6 +794,18 @@ mod tests {
         ])
         .unwrap();
         assert!(skewed.validate().is_err());
+        // A mirror keeps lengths but is not a rotation.
+        let mirrored = Placement::from_matrix(&[
+            [-1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ])
+        .unwrap();
+        assert!(mirrored
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("mirror"));
     }
 
     #[test]
@@ -645,16 +818,16 @@ mod tests {
             hole(40.0, 0.0, 0.0, 4.2, 10.0),
             hole(0.0, 0.04, 0.0, 4.2, 10.0),
         ];
-        let refs = |holes: &'static [Hole]| holes.iter().collect::<Vec<_>>();
-        let (a, b): (&'static [Hole], &'static [Hole]) =
-            (Box::leak(Box::new(a)), Box::leak(Box::new(b)));
-        assert_eq!(hole_pairs(&refs(a), &refs(b)).len(), 2);
+        fn refs(holes: &[Hole]) -> Vec<&Hole> {
+            holes.iter().collect()
+        }
+        assert_eq!(hole_pairs(&refs(&a), &refs(&b)).len(), 2);
         // The planted fault: one hole of side B is 1 mm off.
-        let shifted: &'static [Hole] = Box::leak(Box::new([
+        let shifted = [
             hole(40.0, 0.0, 0.0, 4.2, 10.0),
             hole(1.0, 0.0, 0.0, 4.2, 10.0),
-        ]));
-        assert_eq!(hole_pairs(&refs(a), &refs(shifted)).len(), 1);
+        ];
+        assert_eq!(hole_pairs(&refs(&a), &refs(&shifted)).len(), 1);
         // A hole along another direction never pairs.
         let mut sideways = hole(0.0, 0.0, 0.0, 4.2, 10.0);
         sideways.axis = [1.0, 0.0, 0.0];
@@ -707,5 +880,31 @@ mod tests {
                 .unwrap();
         assert_eq!(thread_mm(&vague), None);
         assert_eq!(mass_mg(&vague), None);
+        // Unit symbols are read as written: "Mg" is a megagram and "Mm" a megametre.
+        let big: BTreeMap<String, AttrValue> = serde_json::from_str(
+            r#"{"length":{"value":1,"unit":"Mm"},"mass":{"value":1,"unit":"Mg"}}"#,
+        )
+        .unwrap();
+        assert_eq!(length_mm(&big, "length"), None);
+        assert_eq!(mass_mg(&big), None);
+        // A fraction of a milligram rounds to the nearest milligram.
+        let light: BTreeMap<String, AttrValue> =
+            serde_json::from_str(r#"{"mass":{"value":0.7,"unit":"mg"}}"#).unwrap();
+        assert_eq!(mass_mg(&light), Some(1));
+        // All-capital symbols that cannot be confused are read too.
+        let capitals: BTreeMap<String, AttrValue> = serde_json::from_str(
+            r#"{"length":{"value":16,"unit":"MM"},"width":{"value":2,"unit":"CM"},"mass":{"value":2.5,"unit":"G"},"heavy":{"value":1,"unit":"KG"}}"#,
+        )
+        .unwrap();
+        assert_eq!(length_mm(&capitals, "length"), Some(16.0));
+        assert_eq!(length_mm(&capitals, "width"), Some(20.0));
+        assert_eq!(mass_mg(&capitals), Some(2500));
+        assert_eq!(unknown_unit(&capitals, "mass"), None);
+        // "MG" could be a milligram or a megagram, so it is not read, and is named.
+        let unclear: BTreeMap<String, AttrValue> =
+            serde_json::from_str(r#"{"mass":{"value":1,"unit":"MG"}}"#).unwrap();
+        assert_eq!(mass_mg(&unclear), None);
+        assert_eq!(unknown_unit(&unclear, "mass").as_deref(), Some("MG"));
+        assert_eq!(unknown_unit(&big, "length").as_deref(), Some("Mm"));
     }
 }

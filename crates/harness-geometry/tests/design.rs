@@ -11,15 +11,19 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use harness_core::design::{
-    DesignCommand, DesignWorker, FileBytes, Parameter, Prediction, RebuildInput, SourceInput,
-    SubmitInput, WorkerId,
+    DesignCommand, DesignEvent, DesignWorker, FileBytes, Parameter, Prediction, RebuildInput,
+    SourceInput, SourceKind, SubmissionContent, SubmitInput, WorkerId,
 };
+use harness_core::event::{EventKind, FsEventLog};
+use harness_core::geometry::{GeometryInput, GeometryReport, GeometryWorker};
 use harness_core::hub::Clock;
-use harness_core::product::{Decimal, ProductCommand};
+use harness_core::product::{Decimal, ProductCommand, ProductEvent};
 use harness_core::sourcing::SourcingCommand;
+use harness_core::state::TenantState;
 use harness_core::verification::VerificationCommand;
 use harness_core::{
-    ActorId, Command, Context, Digest, Error, Hub, PartId, ProductId, Role, TenantId, ToolResult,
+    ActorId, Command, Context, Digest, Error, Hub, LengthUnit, PartId, ProductId, Role, TenantId,
+    ToolResult,
 };
 use harness_geometry::LocalGeometryWorker;
 use serde_json::{json, Value};
@@ -459,6 +463,142 @@ fn a_prediction_that_misses_is_a_finding_and_a_worker_that_drifts_is_caught() {
     );
 }
 
+/// A geometry worker that reads every file as a valid solid it cannot measure.
+struct Unmeasured;
+
+impl GeometryWorker for Unmeasured {
+    fn name(&self) -> &str {
+        "unmeasured"
+    }
+
+    fn version(&self) -> &str {
+        "1"
+    }
+
+    fn inspect(&self, _input: &GeometryInput<'_>) -> Result<GeometryReport, Error> {
+        Ok(GeometryReport {
+            method: "stand-in".into(),
+            source_unit: LengthUnit::Millimetre,
+            valid: true,
+            findings: vec!["2 B-spline face(s) are not covered by exact integration.".into()],
+            measurements: None,
+            features: Vec::new(),
+            thin_sections: Vec::new(),
+        })
+    }
+
+    fn render(&self, _input: &GeometryInput<'_>) -> Result<Vec<u8>, Error> {
+        Ok(Vec::new())
+    }
+}
+
+#[test]
+fn a_prediction_that_could_not_be_compared_is_a_finding() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Hub::with_clock(dir.path(), Box::new(FixedClock))
+        .with_geometry(Box::new(Unmeasured))
+        .with_design_worker(Box::new(StandIn::new(false)));
+    let mut input = script("plate\n", &[("plate", "plate")]);
+    input.predictions.insert(
+        "plate".to_owned(),
+        Prediction {
+            volume_mm3: Some(Decimal::parse("1").unwrap()),
+            bbox_mm: None,
+        },
+    );
+    let submitted = ok(submit(&hub, input));
+    assert_eq!(
+        submitted.metadata["predictions_hold"], false,
+        "{submitted:#?}"
+    );
+    assert!(
+        submitted
+            .findings
+            .iter()
+            .any(|finding| finding.contains("Output plate: not measured")
+                && finding.contains("B-spline")),
+        "{submitted:#?}"
+    );
+    let state = hub.state(&actor("mario").tenant).unwrap();
+    let record = &state.products.designs.submissions[&digest(&submitted, "submission")];
+    assert_eq!(record.content.findings.len(), 1);
+}
+
+/// A design worker whose every output is the same bytes.
+struct Emits(Vec<u8>);
+
+impl DesignWorker for Emits {
+    fn id(&self) -> WorkerId {
+        WorkerId {
+            name: "emits".into(),
+            version: "1".into(),
+            sandboxed: true,
+        }
+    }
+
+    fn rebuild(&self, _input: &RebuildInput<'_>) -> Result<BTreeMap<String, Vec<u8>>, Error> {
+        Ok(BTreeMap::from([("plate".to_owned(), self.0.clone())]))
+    }
+}
+
+fn emitting(root: &Path, bytes: Vec<u8>) -> Hub {
+    Hub::with_clock(root, Box::new(FixedClock))
+        .with_geometry(Box::new(LocalGeometryWorker))
+        .with_design_worker(Box::new(Emits(bytes)))
+}
+
+#[test]
+fn an_output_that_is_not_step_at_all_is_refused_and_not_stored() {
+    for bytes in [
+        b"plate = box(10, 10, 10)\n".to_vec(),
+        // A header, but no STEP text after it.
+        b"ISO-10303-21;\nnot a data section".to_vec(),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = emitting(dir.path(), bytes);
+        let before = hub.state(&actor("mario").tenant).unwrap();
+        refused(
+            &submit(&hub, script("plate\n", &[("plate", "plate")])),
+            "is not STEP",
+        );
+        assert_eq!(hub.state(&actor("mario").tenant).unwrap(), before);
+    }
+}
+
+#[test]
+fn step_the_geometry_worker_does_not_support_is_stored_with_a_finding() {
+    let dir = tempfile::tempdir().unwrap();
+    // Valid STEP in a length unit the worker does not read.
+    let text = String::from_utf8(PLATE.to_vec()).unwrap();
+    assert!(text.contains("SI_UNIT(.MILLI.,.METRE.)"));
+    let unsupported = text.replace("SI_UNIT(.MILLI.,.METRE.)", "SI_UNIT(.NANO.,.METRE.)");
+    let hub = emitting(dir.path(), unsupported.into_bytes());
+    let mut input = script("plate\n", &[("plate", "plate")]);
+    input.predictions.insert(
+        "plate".to_owned(),
+        Prediction {
+            volume_mm3: Some(Decimal::parse("1").unwrap()),
+            bbox_mm: None,
+        },
+    );
+    let submitted = ok(submit(&hub, input));
+    assert_eq!(
+        submitted.metadata["predictions_hold"], false,
+        "{submitted:#?}"
+    );
+    assert!(
+        submitted
+            .findings
+            .iter()
+            .any(|finding| finding.contains("Output plate: not measured")
+                && finding.contains("length unit")),
+        "{submitted:#?}"
+    );
+    let state = hub.state(&actor("mario").tenant).unwrap();
+    let record = &state.products.designs.submissions[&digest(&submitted, "submission")];
+    assert_eq!(record.content.findings.len(), 1);
+}
+
 #[test]
 fn a_stand_in_agent_takes_a_brief_to_a_checked_candidate() {
     let dir = tempfile::tempdir().unwrap();
@@ -552,4 +692,196 @@ fn a_stand_in_agent_takes_a_brief_to_a_checked_candidate() {
         matrix.metadata["requirements"][0]["requirement"],
         requirement.as_str()
     );
+}
+
+/// Appends a design event, signed by `who`, straight to the log and replays it.
+fn forge(root: &Path, who: &str, record: DesignEvent) -> Result<TenantState, Error> {
+    let tenant = actor("mario").tenant;
+    let log = FsEventLog::new(root);
+    let mut events = log.read(&tenant).unwrap();
+    let mut forged = log
+        .append_all(
+            &tenant,
+            &ActorId::parse(who).unwrap(),
+            FixedClock.now_ms(),
+            None,
+            vec![EventKind::Product {
+                record: ProductEvent::Design { record },
+            }],
+        )
+        .unwrap();
+    events.append(&mut forged);
+    TenantState::replay(&events)
+}
+
+/// The content of a recorded submission, changed and given its new id.
+fn forged_submission(
+    hub: &Hub,
+    submission: &Digest,
+    change: impl Fn(&mut SubmissionContent),
+) -> DesignEvent {
+    let state = hub.state(&actor("mario").tenant).unwrap();
+    let mut content = state.products.designs.submissions[submission]
+        .content
+        .clone();
+    change(&mut content);
+    DesignEvent::Submitted {
+        submission: content.id().unwrap(),
+        content,
+    }
+}
+
+/// A change made to a recorded submission before it is forged.
+type Change = dyn Fn(&mut SubmissionContent);
+
+#[test]
+fn a_forged_submission_that_planning_would_refuse_fails_replay() {
+    let number = |text: &str| Decimal::parse(text).unwrap();
+    let cases: [(&str, Box<Change>); 4] = [
+        (
+            "outside its declared range",
+            Box::new(|content| {
+                content
+                    .parameters
+                    .insert("blind".to_owned(), parameter("2"));
+            }),
+        ),
+        (
+            "is not 1 to 64 letters",
+            Box::new(|content| {
+                let output = content.outputs.remove("plate").unwrap();
+                content.outputs.insert("../plate".to_owned(), output);
+            }),
+        ),
+        (
+            "takes no parameters",
+            Box::new(move |content| {
+                content.kind = SourceKind::Exact;
+                content.tree = None;
+                content.worker = None;
+                content.parameters.insert(
+                    "wall".to_owned(),
+                    Parameter {
+                        value: number("3"),
+                        unit: "mm".into(),
+                        min: None,
+                        max: None,
+                    },
+                );
+            }),
+        ),
+        (
+            "same part",
+            Box::new(|content| {
+                let output = content.outputs["plate"].clone();
+                content.outputs.insert("plate2".to_owned(), output);
+            }),
+        ),
+    ];
+    for (needle, change) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path(), Some(StandIn::new(false)));
+        let submission = digest(
+            &ok(submit(&hub, script("plate\n", &[("plate", "plate")]))),
+            "submission",
+        );
+        let error = forge(
+            dir.path(),
+            "agent-1",
+            forged_submission(&hub, &submission, change),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains(needle), "{needle}: {error}");
+    }
+}
+
+#[test]
+fn a_rebuild_refuses_a_source_tree_with_a_path_outside_the_work_area() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path(), Some(StandIn::new(false)));
+    let submission = digest(
+        &ok(submit(&hub, script("plate\n", &[("plate", "plate")]))),
+        "submission",
+    );
+    let entry = ok(hub.execute(
+        &actor("agent-1"),
+        Command::AddArtifact {
+            bytes: b"plate\n".to_vec(),
+            media_type: "text/plain".into(),
+            name: None,
+        },
+    ))
+    .artifacts[0]
+        .clone();
+    let manifest = serde_json::to_vec(&json!({
+        "entry": "main.py",
+        "files": { "main.py": entry, "../../escape.py": entry }
+    }))
+    .unwrap();
+    let tree = ok(hub.execute(
+        &actor("agent-1"),
+        Command::AddArtifact {
+            bytes: manifest,
+            media_type: "application/json".into(),
+            name: None,
+        },
+    ))
+    .artifacts[0]
+        .clone();
+    let forged = forged_submission(&hub, &submission, |content| {
+        content.tree = Some(tree.clone());
+    });
+    let DesignEvent::Submitted {
+        submission: forged_id,
+        ..
+    } = &forged
+    else {
+        unreachable!()
+    };
+    let forged_id = forged_id.clone();
+    forge(dir.path(), "agent-1", forged).unwrap();
+    let reopened = self::hub(dir.path(), Some(StandIn::new(false)));
+    refused(
+        &design(
+            &reopened,
+            &actor("agent-1"),
+            DesignCommand::Rebuild {
+                submission: forged_id,
+            },
+        ),
+        "relative path",
+    );
+}
+
+#[test]
+fn parameters_have_a_count_and_unit_length_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path(), Some(StandIn::new(false)));
+    let mut many = script("plate\n", &[("plate", "plate")]);
+    for index in 0..65 {
+        many.parameters.insert(format!("p{index}"), parameter("0"));
+    }
+    refused(&submit(&hub, many), "at most 64 parameters");
+    let mut long = script("plate\n", &[("plate", "plate")]);
+    let mut wide = parameter("0");
+    wide.unit = "m".repeat(300);
+    long.parameters.insert("wall".to_owned(), wide);
+    refused(&submit(&hub, long), "unit");
+}
+
+#[test]
+fn a_prediction_with_no_geometry_worker_is_a_finding() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Hub::with_clock(dir.path(), Box::new(FixedClock))
+        .with_design_worker(Box::new(StandIn::new(false)));
+    let mut input = script("plate\n", &[("plate", "plate")]);
+    input
+        .predictions
+        .insert("plate".to_owned(), Prediction::default());
+    let submitted = ok(submit(&hub, input));
+    assert_eq!(submitted.metadata["predictions_hold"], false);
+    assert!(submitted
+        .findings
+        .iter()
+        .any(|finding| finding.contains("no geometry worker")));
 }

@@ -87,6 +87,8 @@ struct ThemeSpec {
     let grid: Color
     let accent, onAccent: Color
     let primary, onPrimary: Color
+    /// One colour per Activity chart category, distinct from each other in every theme.
+    let series: [Color]
 
     /// Drawing surface and ink for the part viewport.
     let paper, viewportTop, viewportBottom, ink, dimension: Color
@@ -123,21 +125,23 @@ struct ThemeSpec {
         switch theme {
         case .studio:
             let scheme: ColorScheme? = appearance == .system ? nil : (appearance == .dark ? .dark : .light)
-            func c(_ light: UInt32, _ dark: UInt32, _ darkAlpha: CGFloat = 1) -> Color {
-                Color(light: NSColor(hex: light), dark: NSColor(hex: dark, alpha: darkAlpha))
+            let (l, d) = (ThemeInks.studioLight, ThemeInks.studioDark)
+            func c(_ light: UInt32, _ dark: UInt32) -> Color {
+                Color(light: NSColor(hex: light), dark: NSColor(hex: dark))
             }
             return ThemeSpec(
                 theme: theme, colorScheme: scheme,
-                canvas: c(0xF5F5F3, 0x111214), sidebar: c(0xFBFBFA, 0x0D0E10), card: c(0xFFFFFF, 0x17181B),
-                raised: c(0xF2F2EF, 0x1F2125), well: c(0xF7F7F5, 0x131417),
+                canvas: c(l.canvas, d.canvas), sidebar: c(l.sidebar, d.sidebar), card: c(l.card, d.card),
+                raised: c(l.raised, d.raised), well: c(l.well, d.well),
                 hairline: Color(light: NSColor(hex: 0xE4E4E0), dark: NSColor(white: 1, alpha: 0.08)),
                 hairlineStrong: Color(light: NSColor(hex: 0xD6D6D1), dark: NSColor(white: 1, alpha: 0.15)),
-                text: c(0x16181D, 0xECEDEF), secondary: c(0x5E636B, 0x9EA3AB), tertiary: c(0x686D75, 0x8A8F97),
-                inverse: c(0x16181D, 0xECEDEF), onInverse: c(0xFFFFFF, 0x111214),
-                positive: c(0x1F7A4D, 0x52B788), warning: c(0xB4580A, 0xE39A4B), critical: c(0xC2362B, 0xE8716A),
+                text: c(l.text, d.text), secondary: c(l.secondary, d.secondary), tertiary: c(l.tertiary, d.tertiary),
+                inverse: c(l.inverse, d.inverse), onInverse: c(l.onInverse, d.onInverse),
+                positive: c(l.positive, d.positive), warning: c(l.warning, d.warning), critical: c(l.critical, d.critical),
                 grid: Color(light: NSColor(hex: 0xE3E3DE), dark: NSColor(white: 1, alpha: 0.06)),
-                accent: c(0x2459D6, 0x7AA2FF), onAccent: c(0xFFFFFF, 0x0D1530),
-                primary: c(0x16181D, 0xECEDEF), onPrimary: c(0xFFFFFF, 0x111214),
+                accent: c(l.accent, d.accent), onAccent: c(l.onAccent, d.onAccent),
+                primary: c(l.primary, d.primary), onPrimary: c(l.onPrimary, d.onPrimary),
+                series: zip(l.series, d.series).map { c($0, $1) },
                 paper: c(0xFFFFFF, 0x15161A), viewportTop: c(0xFFFFFF, 0x15161A), viewportBottom: c(0xFFFFFF, 0x15161A),
                 ink: c(0x16181D, 0xE4E6EA), dimension: c(0x5E636B, 0x9EA3AB),
                 sansDesign: .default, monoEverywhere: false, uppercaseTitles: false, density: 1,
@@ -146,32 +150,36 @@ struct ThemeSpec {
             )
         case .drawing:
             let black = Color(hex: 0x111111)
+            let ink = ThemeInks.drawing
             return ThemeSpec(
                 theme: theme, colorScheme: .light,
-                canvas: Color(hex: 0xF4F3EF), sidebar: Color(hex: 0xFFFFFF), card: Color(hex: 0xFFFFFF),
-                raised: Color(hex: 0xF4F3EF), well: Color(hex: 0xFAFAF7),
+                canvas: Color(hex: ink.canvas), sidebar: Color(hex: ink.sidebar), card: Color(hex: ink.card),
+                raised: Color(hex: ink.raised), well: Color(hex: ink.well),
                 hairline: Color(hex: 0xE3E2DC), hairlineStrong: black,
-                text: black, secondary: Color(hex: 0x4A4A45), tertiary: Color(hex: 0x5F5F5A),
-                inverse: black, onInverse: .white,
-                positive: Color(hex: 0x2F6B3A), warning: Color(hex: 0xC2410C), critical: Color(hex: 0xB91C1C),
-                grid: Color(hex: 0xE7E6E0), accent: Color(hex: 0xC2410C), onAccent: .white,
-                primary: black, onPrimary: .white,
+                text: Color(hex: ink.text), secondary: Color(hex: ink.secondary), tertiary: Color(hex: ink.tertiary),
+                inverse: Color(hex: ink.inverse), onInverse: Color(hex: ink.onInverse),
+                positive: Color(hex: ink.positive), warning: Color(hex: ink.warning), critical: Color(hex: ink.critical),
+                grid: Color(hex: 0xE7E6E0), accent: Color(hex: ink.accent), onAccent: Color(hex: ink.onAccent),
+                primary: Color(hex: ink.primary), onPrimary: Color(hex: ink.onPrimary),
+                series: ink.series.map { Color(hex: $0) },
                 paper: .white, viewportTop: .white, viewportBottom: .white, ink: black, dimension: Color(hex: 0x3B3B37),
                 sansDesign: .default, monoEverywhere: false, uppercaseTitles: false, density: 1,
                 radius: 2, smallRadius: 2, cardBorder: black,
                 nav: .topTabs, viewport: .drawing, steps: .strip, cardStyle: .outlined, statusBar: false
             )
         case .workstation:
+            let ink = ThemeInks.workstation
             return ThemeSpec(
                 theme: theme, colorScheme: .dark,
-                canvas: Color(hex: 0x26282C), sidebar: Color(hex: 0x2B2D31), card: Color(hex: 0x2B2D31),
-                raised: Color(hex: 0x34373C), well: Color(hex: 0x1F2124),
+                canvas: Color(hex: ink.canvas), sidebar: Color(hex: ink.sidebar), card: Color(hex: ink.card),
+                raised: Color(hex: ink.raised), well: Color(hex: ink.well),
                 hairline: Color(hex: 0x3A3D43), hairlineStrong: Color(hex: 0x4A4D53),
-                text: Color(hex: 0xE6E8EB), secondary: Color(hex: 0xA3A8AF), tertiary: Color(hex: 0x92979F),
-                inverse: Color(hex: 0xE6E8EB), onInverse: Color(hex: 0x1F2124),
-                positive: Color(hex: 0x6DB47E), warning: Color(hex: 0xD49A45), critical: Color(hex: 0xE0726B),
-                grid: Color(white: 1, opacity: 0.05), accent: Color(hex: 0x5B9BFF), onAccent: .white,
-                primary: Color(hex: 0x3D6FD1), onPrimary: .white,
+                text: Color(hex: ink.text), secondary: Color(hex: ink.secondary), tertiary: Color(hex: ink.tertiary),
+                inverse: Color(hex: ink.inverse), onInverse: Color(hex: ink.onInverse),
+                positive: Color(hex: ink.positive), warning: Color(hex: ink.warning), critical: Color(hex: ink.critical),
+                grid: Color(white: 1, opacity: 0.05), accent: Color(hex: ink.accent), onAccent: Color(hex: ink.onAccent),
+                primary: Color(hex: ink.primary), onPrimary: Color(hex: ink.onPrimary),
+                series: ink.series.map { Color(hex: $0) },
                 paper: Color(hex: 0x35383D), viewportTop: Color(hex: 0x45484E), viewportBottom: Color(hex: 0x2A2C30),
                 ink: Color(hex: 0xD4D7DC), dimension: Color(hex: 0xA3A8AF),
                 sansDesign: .default, monoEverywhere: false, uppercaseTitles: false, density: 0.94,
@@ -179,34 +187,36 @@ struct ThemeSpec {
                 nav: .ribbon, viewport: .cad, steps: .tabs, cardStyle: .flat, statusBar: true
             )
         case .report:
+            let ink = ThemeInks.report
             return ThemeSpec(
                 theme: theme, colorScheme: .light,
-                canvas: Color(hex: 0xEEF1F4), sidebar: Color(hex: 0xFFFFFF), card: Color(hex: 0xFFFFFF),
-                raised: Color(hex: 0xF6F8FA), well: Color(hex: 0xF6F8FA),
+                canvas: Color(hex: ink.canvas), sidebar: Color(hex: ink.sidebar), card: Color(hex: ink.card),
+                raised: Color(hex: ink.raised), well: Color(hex: ink.well),
                 hairline: Color(hex: 0xD9DEE5), hairlineStrong: Color(hex: 0xC5CCD6),
-                text: Color(hex: 0x0B1220), secondary: Color(hex: 0x4B5563), tertiary: Color(hex: 0x5B6472),
-                inverse: Color(hex: 0x0B1220), onInverse: .white,
-                positive: Color(hex: 0x1E6B45), warning: Color(hex: 0xB45309), critical: Color(hex: 0xB42318),
-                grid: Color(hex: 0xE3E7EC), accent: Color(hex: 0x1F3A5F), onAccent: .white,
-                primary: Color(hex: 0x1F3A5F), onPrimary: .white,
+                text: Color(hex: ink.text), secondary: Color(hex: ink.secondary), tertiary: Color(hex: ink.tertiary),
+                inverse: Color(hex: ink.inverse), onInverse: Color(hex: ink.onInverse),
+                positive: Color(hex: ink.positive), warning: Color(hex: ink.warning), critical: Color(hex: ink.critical),
+                grid: Color(hex: 0xE3E7EC), accent: Color(hex: ink.accent), onAccent: Color(hex: ink.onAccent),
+                primary: Color(hex: ink.primary), onPrimary: Color(hex: ink.onPrimary),
+                series: ink.series.map { Color(hex: $0) },
                 paper: .white, viewportTop: .white, viewportBottom: .white, ink: Color(hex: 0x0B1220), dimension: Color(hex: 0x4B5563),
                 sansDesign: .default, monoEverywhere: false, uppercaseTitles: false, density: 1,
                 radius: 6, smallRadius: 5, cardBorder: Color(hex: 0xD9DEE5),
                 nav: .rail, viewport: .drawing, steps: .tabs, cardStyle: .flat, statusBar: false
             )
         case .field:
-            let lime = Color(hex: 0xD9EF7E)
+            let ink = ThemeInks.field
             return ThemeSpec(
                 theme: theme, colorScheme: .dark,
-                canvas: Color(hex: 0x121412), sidebar: Color(hex: 0x121412),
-                card: Color(red: 30 / 255, green: 32 / 255, blue: 30 / 255, opacity: 0.78),
-                raised: Color(hex: 0x2A2D29), well: Color(hex: 0x191B19),
+                canvas: Color(hex: ink.canvas), sidebar: Color(hex: ink.sidebar), card: Color(hex: ink.card, alpha: ink.cardOpacity),
+                raised: Color(hex: ink.raised), well: Color(hex: ink.well),
                 hairline: Color(white: 1, opacity: 0.08), hairlineStrong: Color(white: 1, opacity: 0.15),
-                text: Color(hex: 0xEEF0EA), secondary: Color(hex: 0xA4A9A0), tertiary: Color(hex: 0x939890),
-                inverse: Color(hex: 0xEEF0EA), onInverse: Color(hex: 0x151714),
-                positive: lime, warning: Color(hex: 0xE09A5A), critical: Color(hex: 0xE87A68),
-                grid: Color(white: 1, opacity: 0.05), accent: lime, onAccent: Color(hex: 0x151714),
-                primary: lime, onPrimary: Color(hex: 0x151714),
+                text: Color(hex: ink.text), secondary: Color(hex: ink.secondary), tertiary: Color(hex: ink.tertiary),
+                inverse: Color(hex: ink.inverse), onInverse: Color(hex: ink.onInverse),
+                positive: Color(hex: ink.positive), warning: Color(hex: ink.warning), critical: Color(hex: ink.critical),
+                grid: Color(white: 1, opacity: 0.05), accent: Color(hex: ink.accent), onAccent: Color(hex: ink.onAccent),
+                primary: Color(hex: ink.primary), onPrimary: Color(hex: ink.onPrimary),
+                series: ink.series.map { Color(hex: $0) },
                 paper: Color(hex: 0x1B1D1B), viewportTop: Color(hex: 0x2C302B), viewportBottom: Color(hex: 0x101110),
                 ink: Color(hex: 0xDADDD5), dimension: Color(hex: 0xA4A9A0),
                 sansDesign: .rounded, monoEverywhere: false, uppercaseTitles: false, density: 1,
@@ -214,17 +224,18 @@ struct ThemeSpec {
                 nav: .glass, viewport: .field, steps: .tabs, cardStyle: .glass, statusBar: false
             )
         case .watch:
-            let orange = Color(hex: 0xFF5A1F)
+            let ink = ThemeInks.watch
             return ThemeSpec(
                 theme: theme, colorScheme: .dark,
-                canvas: Color(hex: 0x070707), sidebar: Color(hex: 0x0F0F0E), card: Color(hex: 0x0F0F0E),
-                raised: Color(hex: 0x1C1C1A), well: Color(hex: 0x050505),
+                canvas: Color(hex: ink.canvas), sidebar: Color(hex: ink.sidebar), card: Color(hex: ink.card),
+                raised: Color(hex: ink.raised), well: Color(hex: ink.well),
                 hairline: Color(hex: 0x262624), hairlineStrong: Color(hex: 0x3A3A37),
-                text: Color(hex: 0xE9E8E3), secondary: Color(hex: 0x9A9A95), tertiary: Color(hex: 0x8C8C88),
-                inverse: Color(hex: 0xE9E8E3), onInverse: Color(hex: 0x070707),
-                positive: Color(hex: 0xE9E8E3), warning: Color(hex: 0xFFB37A), critical: orange,
-                grid: Color(white: 1, opacity: 0.07), accent: orange, onAccent: Color(hex: 0x140A05),
-                primary: orange, onPrimary: Color(hex: 0x140A05),
+                text: Color(hex: ink.text), secondary: Color(hex: ink.secondary), tertiary: Color(hex: ink.tertiary),
+                inverse: Color(hex: ink.inverse), onInverse: Color(hex: ink.onInverse),
+                positive: Color(hex: ink.positive), warning: Color(hex: ink.warning), critical: Color(hex: ink.critical),
+                grid: Color(white: 1, opacity: 0.07), accent: Color(hex: ink.accent), onAccent: Color(hex: ink.onAccent),
+                primary: Color(hex: ink.primary), onPrimary: Color(hex: ink.onPrimary),
+                series: ink.series.map { Color(hex: $0) },
                 paper: Color(hex: 0x050505), viewportTop: Color(hex: 0x050505), viewportBottom: Color(hex: 0x050505),
                 ink: Color(hex: 0xE9E8E3), dimension: Color(hex: 0x9A9A95),
                 sansDesign: .monospaced, monoEverywhere: true, uppercaseTitles: true, density: 0.96,
@@ -287,7 +298,6 @@ enum Typeface {
     static var headline: Font { ui(13, .semibold) }
     static var body: Font { ui(13) }
     static var caption: Font { ui(11.5) }
-    static var number: Font { ui(30, .medium) }
 }
 
 enum Metric {

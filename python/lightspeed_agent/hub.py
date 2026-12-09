@@ -109,7 +109,9 @@ class Hub:
         actor: str,
         *,
         lsh: str | os.PathLike[str] | None = None,
-        timeout_s: float = 120.0,
+        # Longer than any declared worker's own limit (180 s in the examples),
+        # since one command may run a worker more than once.
+        timeout_s: float = 600.0,
     ):
         self.root = Path(root)
         self.tenant = tenant

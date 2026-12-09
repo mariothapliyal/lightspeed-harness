@@ -13,20 +13,34 @@ use serde_json::{json, Value};
 
 use crate::canonical;
 use crate::error::{Error, Result};
-use crate::ids::{ActorId, CatalogueId, Digest};
+use crate::ids::{ActorId, CatalogueId, Digest, ProductId};
 use crate::product::{Decimal, Item, ProductState, Quantity, Route, Unit};
 use crate::result::ToolResult;
-use crate::shop::QuoteContent;
-use crate::state::{TenantState, MAX_FIELD_LEN};
+use crate::shop::{round_ratio, QuoteContent, DAY_MS, MICRO};
+use crate::state::{nonblank, TenantState, MAX_FIELD_LEN};
 
-const MICRO: u128 = 1_000_000;
-const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 /// The currency every cost is reported in.
 pub const BASE_CURRENCY: &str = "NZD";
 /// Maximum number of attributes on a catalogue item or an offer.
 pub const MAX_ATTRIBUTES: usize = 64;
 /// Maximum number of build quantities in one cost roll-up.
 pub const MAX_BUILD_QUANTITIES: usize = 16;
+/// Maximum number of approvers a sourcing policy names.
+pub const MAX_APPROVERS: usize = 256;
+/// Maximum number of exchange rates a sourcing policy declares. Only the
+/// two-decimal currencies other than the base may have one today.
+pub const MAX_EXCHANGE_RATES: usize = 64;
+/// Currencies with 100 minor units to the unit. A price's minor units are
+/// converted as hundredths, so only these may have an exchange rate until
+/// the minor-unit exponent of other currencies is recorded.
+pub const TWO_DECIMAL_CURRENCIES: [&str; 10] = [
+    "NZD", "AUD", "USD", "EUR", "GBP", "CAD", "SGD", "CNY", "HKD", "CHF",
+];
+
+/// Whether a price in `currency` counts hundredths.
+pub(crate) fn two_decimal(currency: &str) -> bool {
+    TWO_DECIMAL_CURRENCIES.contains(&currency)
+}
 
 /// One stated property: words, or a number that always carries its unit.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,19 +96,18 @@ fn check_attributes(attributes: &BTreeMap<String, AttrValue>) -> Result<()> {
             return Err(Error::invalid("attribute", "a name is empty"));
         }
         value.validate(key)?;
-    }
-    Ok(())
-}
-
-fn check_text(what: &'static str, value: &str) -> Result<()> {
-    if value.trim().is_empty() {
-        return Err(Error::invalid(what, "it is empty"));
-    }
-    if value.len() > MAX_FIELD_LEN {
-        return Err(Error::invalid(
-            what,
-            format!("exceeds maximum length of {MAX_FIELD_LEN} bytes"),
-        ));
+        let written = match value {
+            AttrValue::Measure { unit, .. } => unit,
+            AttrValue::Text { text } => text,
+        };
+        for (what, text) in [("attribute name", key), ("attribute value", written)] {
+            if text.len() > MAX_FIELD_LEN {
+                return Err(Error::invalid(
+                    what,
+                    format!("exceeds maximum length of {MAX_FIELD_LEN} bytes"),
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -160,16 +173,43 @@ impl SourcingPolicy {
                 "name at least one person who may approve alternates",
             ));
         }
+        if self.approvers.len() > MAX_APPROVERS {
+            return Err(Error::invalid(
+                "approvers",
+                format!(
+                    "{} are named; a policy names at most {MAX_APPROVERS}",
+                    self.approvers.len()
+                ),
+            ));
+        }
+        if self.fx.len() > MAX_EXCHANGE_RATES {
+            return Err(Error::invalid(
+                "exchange rates",
+                format!(
+                    "{} are declared; a policy declares at most {MAX_EXCHANGE_RATES}",
+                    self.fx.len()
+                ),
+            ));
+        }
         for (currency, rate) in &self.fx {
             check_currency(currency)?;
+            if !two_decimal(currency) {
+                return Err(Error::invalid(
+                    "exchange rate",
+                    format!(
+                        "{currency} is not a currency with 100 minor units to the unit that the cost roll-up can convert ({}); a price in it would be costed wrong",
+                        TWO_DECIMAL_CURRENCIES.join(", ")
+                    ),
+                ));
+            }
             if currency == BASE_CURRENCY || rate.nzd_per_unit.micro() == 0 {
                 return Err(Error::invalid(
                     "exchange rate",
                     format!("{currency} needs a rate above zero and is not {BASE_CURRENCY}"),
                 ));
             }
-            check_text("exchange rate source", &rate.source)?;
-            check_text("exchange rate date", &rate.as_of)?;
+            nonblank("exchange rate source", &rate.source)?;
+            nonblank("exchange rate date", &rate.as_of)?;
         }
         Ok(())
     }
@@ -384,6 +424,19 @@ pub(crate) fn dollars(cents: u64) -> String {
 }
 
 /// Cents as dollars for people to read, with thousands separators: `$1,500.00`.
+/// An amount ex GST, with the amount incl GST at `basis_points` alongside:
+/// "$10.00 ex GST ($11.50 incl GST)".
+pub(crate) fn ex_incl_text(cents_ex_gst: u64, basis_points: u32) -> String {
+    match amount(u128::from(cents_ex_gst), Gst::Excluded, basis_points) {
+        Some(both) => format!(
+            "{} ex GST ({} incl GST)",
+            dollars_text(both.ex_gst_cents),
+            dollars_text(both.incl_gst_cents)
+        ),
+        None => format!("{} ex GST", dollars_text(cents_ex_gst)),
+    }
+}
+
 pub(crate) fn dollars_text(cents: u64) -> String {
     let plain = dollars(cents);
     let (whole, fraction) = plain.split_once('.').unwrap_or((plain.as_str(), "00"));
@@ -413,10 +466,6 @@ impl Amount {
             incl_gst_cents: self.incl_gst_cents.checked_add(other.incl_gst_cents)?,
         })
     }
-}
-
-fn round_ratio(num: u128, denom: u128) -> Option<u128> {
-    num.checked_add(denom / 2)?.checked_div(denom)
 }
 
 /// Splits an NZD amount into ex GST, GST and incl GST at `basis_points`.
@@ -449,15 +498,18 @@ pub enum Verdict {
 }
 
 /// What one flattened line costs at one build quantity.
-struct LineCost {
-    basis: &'static str,
-    to_buy: Option<Amount>,
-    consumed: Option<Amount>,
-    stale: bool,
-    supplier: Option<String>,
-    lead_time_days: Option<u32>,
-    detail: Value,
-    missing: Option<String>,
+pub(crate) struct LineCost {
+    pub(crate) basis: &'static str,
+    pub(crate) to_buy: Option<Amount>,
+    pub(crate) consumed: Option<Amount>,
+    pub(crate) stale: bool,
+    pub(crate) supplier: Option<String>,
+    pub(crate) lead_time_days: Option<u32>,
+    pub(crate) detail: Value,
+    pub(crate) missing: Option<String>,
+    /// The offer or quote it was costed from.
+    pub(crate) offer: Option<Digest>,
+    pub(crate) quote: Option<Digest>,
 }
 
 impl LineCost {
@@ -471,6 +523,8 @@ impl LineCost {
             lead_time_days: None,
             detail: Value::Null,
             missing: Some(reason),
+            offer: None,
+            quote: None,
         }
     }
 }
@@ -483,7 +537,7 @@ impl SourcingState {
             && self.estimates.is_empty()
     }
 
-    fn policy(&self) -> Result<&SourcingPolicy> {
+    pub(crate) fn policy(&self) -> Result<&SourcingPolicy> {
         self.policy.as_ref().ok_or_else(|| {
             Error::invalid(
                 "sourcing policy",
@@ -500,33 +554,13 @@ impl SourcingState {
 
     /// An offer or estimate is for something that exists and can be bought.
     fn check_item(&self, item: &Item, products: &ProductState, tenant: &TenantState) -> Result<()> {
+        products.require_item(item, tenant)?;
         match item {
-            Item::Catalogue(id) => self
-                .catalogue
-                .contains_key(id)
-                .then_some(())
-                .ok_or_else(|| Error::not_found("catalogue item", id)),
-            Item::PartRevision(revision) => tenant
-                .revisions
-                .contains_key(revision)
-                .then_some(())
-                .ok_or_else(|| Error::not_found("part revision", revision)),
-            Item::External(artifact) => tenant
-                .artifacts
-                .contains_key(artifact)
-                .then_some(())
-                .ok_or_else(|| Error::not_found("artifact", artifact)),
-            Item::ProductRevision(revision) => {
-                products
-                    .revisions
-                    .contains_key(revision)
-                    .then_some(())
-                    .ok_or_else(|| Error::not_found("product revision", revision))?;
-                Err(Error::invalid(
-                    "item",
-                    "a sub-assembly is costed from its own lines; price those instead",
-                ))
-            }
+            Item::ProductRevision(_) => Err(Error::invalid(
+                "item",
+                "a sub-assembly is costed from its own lines; price those instead",
+            )),
+            Item::Catalogue(_) | Item::PartRevision(_) | Item::External(_) => Ok(()),
         }
     }
 
@@ -545,10 +579,10 @@ impl SourcingState {
                         format!("catalogue item {item} already exists; a changed specification is a new item"),
                     ));
                 }
-                check_text("catalogue item name", &content.name)?;
-                check_text("catalogue item class", &content.class)?;
+                nonblank("catalogue item name", &content.name)?;
+                nonblank("catalogue item class", &content.class)?;
                 if let Some(standard) = &content.standard {
-                    check_text("standard", standard)?;
+                    nonblank("standard", standard)?;
                 }
                 check_attributes(&content.attributes)
             }
@@ -587,11 +621,17 @@ impl SourcingState {
                 self.policy()?;
                 let spec = &content.spec;
                 self.check_item(&spec.item, products, tenant)?;
+                if content.capture == Digest::of(&[]) {
+                    return Err(Error::invalid(
+                        "listing capture",
+                        "the capture is empty; store a copy of the listing as it was seen",
+                    ));
+                }
                 if !tenant.artifacts.contains_key(&content.capture) {
                     return Err(Error::not_found("listing capture", &content.capture));
                 }
-                check_text("supplier", &spec.supplier)?;
-                check_text("offer link", &spec.url)?;
+                nonblank("supplier", &spec.supplier)?;
+                nonblank("offer link", &spec.url)?;
                 if !(spec.url.starts_with("https://") || spec.url.starts_with("http://")) {
                     return Err(Error::invalid(
                         "offer link",
@@ -643,14 +683,20 @@ impl SourcingState {
                         format!("{offer} is already rejected"),
                     ));
                 }
-                check_text("reason", reason)
+                nonblank("reason", reason)
             }
             SourcingEvent::EstimateRecorded { content } => {
                 self.check_item(&content.item, products, tenant)?;
                 if content.per.value.micro() == 0 {
                     return Err(Error::invalid("estimate", "the amount it is for is zero"));
                 }
-                check_text("estimate reason", &content.reason)
+                if content.cents_ex_gst == 0 {
+                    return Err(Error::invalid(
+                        "estimate",
+                        "the estimate is zero; a line is never estimated as free, so give a cost above zero",
+                    ));
+                }
+                nonblank("estimate reason", &content.reason)
             }
         }
     }
@@ -735,14 +781,22 @@ impl SourcingState {
 
     /// Whether every wanted attribute is stated and agrees. A catalogue item
     /// with no attributes gives code nothing to compare, so a person decides.
+    /// The same answer as every verdict of `compare` being a match, without
+    /// building the map.
     fn full_match(&self, spec: &OfferSpec) -> bool {
-        let comparison = self.compare(spec);
-        if comparison.is_empty() && matches!(spec.item, Item::Catalogue(_)) {
+        let Item::Catalogue(id) = &spec.item else {
+            return true;
+        };
+        let Some(wanted) = self.catalogue.get(id) else {
             return false;
-        }
-        comparison
-            .values()
-            .all(|verdict| *verdict == Verdict::Match)
+        };
+        let attributes = &wanted.content.attributes;
+        !attributes.is_empty()
+            && attributes.iter().all(|(key, want)| {
+                spec.attributes
+                    .get(key)
+                    .is_some_and(|stated| want.matches(stated))
+            })
     }
 
     fn expires_at_ms(&self, record: &OfferRecord) -> Option<u64> {
@@ -784,6 +838,14 @@ impl SourcingState {
         })
     }
 
+    /// Whether `actor` is a named person in the sourcing policy; false when
+    /// no policy is declared.
+    pub(crate) fn is_approver(&self, actor: &ActorId) -> bool {
+        self.policy
+            .as_ref()
+            .is_some_and(|policy| policy.approvers.contains(actor))
+    }
+
     pub(crate) fn require_approver(&self, actor: &ActorId, action: &str) -> Result<()> {
         if self.policy()?.approvers.contains(actor) {
             Ok(())
@@ -814,7 +876,6 @@ impl SourcingState {
                 ))
             }
             SourcingCommand::Prefer { item, preferred } => {
-                self.require_approver(env.actor, "set a preferred item")?;
                 let result = ToolResult::success(format!(
                     "Catalogue item {item} is {} preferred.",
                     if preferred { "now" } else { "no longer" }
@@ -872,14 +933,7 @@ impl SourcingState {
                 ))
             }
             SourcingCommand::ApproveAlternate { offer } => {
-                let record = self.offer(&offer)?;
-                self.require_approver(env.actor, "approve an alternate")?;
-                if &record.recorded_by == env.actor {
-                    return Err(Error::invalid(
-                        "approver",
-                        format!("{} recorded this offer and cannot approve it; another named approver must", env.actor),
-                    ));
-                }
+                self.offer(&offer)?;
                 let result =
                     ToolResult::success(format!("Approved offer {offer} as an alternate."))
                         .meta("offer", offer.as_str());
@@ -928,7 +982,8 @@ impl SourcingState {
                 quantities,
             } => Ok((
                 None,
-                self.roll_up(&revision, &quantities, products, tenant, env)?,
+                self.roll_up(&revision, &quantities, products, tenant, env)?
+                    .into_result(),
             )),
         }
     }
@@ -936,7 +991,7 @@ impl SourcingState {
     /// The offer to cost a line from: not rejected, a match or an approved
     /// alternate, with a price and a pack size in the line's unit. A current
     /// offer beats a stale one; then the lowest cost to buy wins.
-    fn offered(
+    pub(crate) fn offered(
         &self,
         item: &Item,
         need_micro: u128,
@@ -951,7 +1006,8 @@ impl SourcingState {
             if &spec.item != item {
                 continue;
             }
-            match self.standing(record) {
+            let standing = self.standing(record);
+            match standing {
                 "rejected" => {
                     reasons.insert("an offer was rejected".to_owned());
                     continue;
@@ -974,10 +1030,18 @@ impl SourcingState {
                 ));
                 continue;
             }
+            let fx = policy.fx.get(&price.currency);
             let rate = if price.currency == BASE_CURRENCY {
                 MICRO
-            } else if let Some(rate) = policy.fx.get(&price.currency) {
+            } else if let Some(rate) = fx {
                 u128::from(rate.nzd_per_unit.micro())
+            } else if !two_decimal(&price.currency) {
+                reasons.insert(format!(
+                    "no exchange rate can be declared for {} yet: the cost roll-up converts prices as hundredths, so only currencies with 100 minor units to the unit may have one ({})",
+                    price.currency,
+                    TWO_DECIMAL_CURRENCIES.join(", ")
+                ));
+                continue;
             } else {
                 reasons.insert(format!(
                     "no exchange rate is declared for {}",
@@ -1019,15 +1083,16 @@ impl SourcingState {
                     detail: json!({
                         "offer": offer,
                         "supplier": spec.supplier,
-                        "standing": self.standing(record),
+                        "standing": standing,
                         "packs": u64::try_from(packs).ok(),
                         "pack": pack,
                         "pack_price": price,
-                        "nzd_per_unit": (price.currency != BASE_CURRENCY)
-                            .then(|| policy.fx.get(&price.currency)),
+                        "nzd_per_unit": (price.currency != BASE_CURRENCY).then_some(fx),
                     }),
                     missing: stale
                         .then(|| "its offer is past the declared validity period".to_owned()),
+                    offer: Some(offer.clone()),
+                    quote: None,
                 };
                 best = Some((stale, to_buy.ex_gst_cents, offer, cost));
             }
@@ -1041,11 +1106,14 @@ impl SourcingState {
         })
     }
 
+    /// `superseded`: a newer revision of the part is recorded, so the hub
+    /// will not quote this one; it only changes what the reason says.
     fn quoted(
         item: &Item,
         need_micro: u128,
         unit: Unit,
         env: &Env<'_>,
+        superseded: bool,
     ) -> std::result::Result<LineCost, String> {
         let Item::PartRevision(revision) = item else {
             return Err("only a part revision can be made in house".to_owned());
@@ -1060,9 +1128,15 @@ impl SourcingState {
             .filter(|(_, quote)| &quote.revision == revision && quote.price.quantity == count)
             .min_by_key(|(digest, quote)| (quote.price.total.ex_gst_cents, *digest));
         let Some((digest, quote)) = best else {
-            return Err(format!(
-                "no valid quote for a quantity of {count}; run request_quote for this revision with --quantity {count}"
-            ));
+            return Err(if superseded {
+                format!(
+                    "no valid quote for a quantity of {count}, and part revision {revision} is superseded, so the hub will not quote it; move the product to the latest part revision with product.update"
+                )
+            } else {
+                format!(
+                    "no valid quote for a quantity of {count}; run request_quote for this revision with --quantity {count}"
+                )
+            });
         };
         let total = quote.price.total;
         let cents = |value: i64| {
@@ -1087,6 +1161,8 @@ impl SourcingState {
                 "expires_at_ms": quote.expires_at_ms,
             }),
             missing: None,
+            offer: None,
+            quote: Some((*digest).clone()),
         })
     }
 
@@ -1116,9 +1192,14 @@ impl SourcingState {
             lead_time_days: None,
             detail: json!({ "estimate": record }),
             missing: Some("its cost is an estimate, not a quote or an offer".to_owned()),
+            offer: None,
+            quote: None,
         })
     }
 
+    // `superseded` only words a reason; folding it into another argument
+    // would hide that.
+    #[allow(clippy::too_many_arguments)]
     fn line_cost(
         &self,
         item: &Item,
@@ -1127,9 +1208,10 @@ impl SourcingState {
         unit: Unit,
         policy: &SourcingPolicy,
         env: &Env<'_>,
+        superseded: bool,
     ) -> LineCost {
         let firm = match route {
-            Route::Make => Self::quoted(item, need_micro, unit, env),
+            Route::Make => Self::quoted(item, need_micro, unit, env, superseded),
             Route::Buy | Route::BuyCustom => {
                 self.offered(item, need_micro, unit, policy, env.now_ms)
             }
@@ -1142,6 +1224,49 @@ impl SourcingState {
         }
     }
 
+    /// The roll-up at one build quantity: that build and what it read.
+    pub(crate) fn cost_at(
+        &self,
+        revision: &Digest,
+        quantity: u32,
+        products: &ProductState,
+        tenant: &TenantState,
+        env: &Env<'_>,
+    ) -> Result<(BuildCost, RollUpBound)> {
+        let rolled = self.roll_up(revision, &[quantity], products, tenant, env)?;
+        let build = rolled
+            .builds
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::invalid("cost", "the roll-up returned no build"))?;
+        Ok((build, rolled.bound))
+    }
+
+    /// The offers and quotes the roll-up of `revision` at one build
+    /// quantity would use now: the same choice `roll_up` makes, line by line
+    /// through `line_cost`, without describing the lines.
+    pub(crate) fn picks_at(
+        &self,
+        revision: &Digest,
+        quantity: u32,
+        products: &ProductState,
+        env: &Env<'_>,
+    ) -> Result<(BTreeSet<Digest>, BTreeSet<Digest>)> {
+        let policy = self.policy()?;
+        let mut offers = BTreeSet::new();
+        let mut quotes = BTreeSet::new();
+        for (item, route, line) in &products.flatten(revision)? {
+            let need = u128::from(line.value.micro())
+                .checked_mul(u128::from(quantity))
+                .ok_or_else(|| Error::invalid("cost", "a total is too large to hold"))?;
+            // Whether a part is superseded changes only a reason, not the pick.
+            let cost = self.line_cost(item, *route, need, line.unit, policy, env, false);
+            offers.extend(cost.offer);
+            quotes.extend(cost.quote);
+        }
+        Ok((offers, quotes))
+    }
+
     pub(crate) fn roll_up(
         &self,
         revision: &Digest,
@@ -1149,7 +1274,7 @@ impl SourcingState {
         products: &ProductState,
         tenant: &TenantState,
         env: &Env<'_>,
-    ) -> Result<ToolResult> {
+    ) -> Result<RollUp> {
         let policy = self.policy()?;
         if quantities.is_empty()
             || quantities.len() > MAX_BUILD_QUANTITIES
@@ -1160,10 +1285,7 @@ impl SourcingState {
                 format!("give 1 to {MAX_BUILD_QUANTITIES} quantities, each above zero"),
             ));
         }
-        let content = products
-            .revisions
-            .get(revision)
-            .ok_or_else(|| Error::not_found("product revision", revision))?;
+        let content = products.revision(revision)?;
         let flat = products.flatten(revision)?;
         let too_large = || Error::invalid("cost", "a total is too large to hold");
         let mut builds = Vec::new();
@@ -1172,7 +1294,7 @@ impl SourcingState {
         let mut quotes_used = BTreeSet::new();
         for &build in quantities {
             let mut lines = Vec::new();
-            let mut subtotals: BTreeMap<&str, Amount> = BTreeMap::new();
+            let mut subtotals: BTreeMap<&'static str, Amount> = BTreeMap::new();
             let mut to_buy = Amount::default();
             let mut consumed = Amount::default();
             let mut missing = Vec::new();
@@ -1184,22 +1306,13 @@ impl SourcingState {
                 let need = u128::from(quantity.value.micro())
                     .checked_mul(u128::from(build))
                     .ok_or_else(too_large)?;
-                let cost = self.line_cost(item, *route, need, quantity.unit, policy, env);
-                let mut entry = products.describe(item, tenant);
-                let label = entry["name"]
-                    .as_str()
-                    .map_or_else(|| item.reference(), str::to_owned);
-                entry["route"] = json!(route);
-                entry["need"] =
-                    json!({ "value": crate::product::micro_text(need), "unit": quantity.unit });
-                entry["basis"] = json!(cost.basis);
-                entry["to_buy"] = json!(cost.to_buy);
-                entry["consumed"] = json!(cost.consumed);
-                entry["stale"] = json!(cost.stale);
-                entry["lead_time_days"] = json!(cost.lead_time_days);
-                entry["source"] = cost.detail.clone();
+                let superseded =
+                    matches!(item, Item::PartRevision(part) if tenant.is_superseded(part));
+                let cost =
+                    self.line_cost(item, *route, need, quantity.unit, policy, env, superseded);
+                let described = products.describe(item, tenant);
+                let label = ProductState::label(&described, item);
                 if let Some(reason) = &cost.missing {
-                    entry["missing"] = json!(reason);
                     missing.push(format!("{label}: {reason}"));
                 }
                 match cost.basis {
@@ -1225,46 +1338,169 @@ impl SourcingState {
                     Some(days) => longest = Some(longest.map_or(days, |known| known.max(days))),
                     None => lead_not_stated.push(label),
                 }
-                if let Some(offer) = cost.detail.get("offer").and_then(Value::as_str) {
-                    offers_used.insert(offer.to_owned());
-                }
-                if let Some(quote) = cost.detail.get("quote").and_then(Value::as_str) {
-                    quotes_used.insert(quote.to_owned());
-                }
-                lines.push(entry);
+                offers_used.extend(cost.offer.clone());
+                quotes_used.extend(cost.quote.clone());
+                lines.push(CostedLine {
+                    item: item.clone(),
+                    described,
+                    route: *route,
+                    need,
+                    unit: quantity.unit,
+                    cost,
+                });
             }
             let complete = unpriced == 0 && estimated == 0 && stale == 0;
             all_complete &= complete;
-            builds.push(json!({
-                "build_quantity": build,
-                "complete": complete,
-                "lines": lines,
-                "subtotals_to_buy": subtotals,
-                "priced_to_buy": to_buy,
-                "priced_consumed": consumed,
-                "unpriced_lines": unpriced,
-                "estimated_lines": estimated,
-                "stale_lines": stale,
-                "missing": missing,
-                "by_supplier": suppliers
-                    .into_iter()
-                    .map(|(supplier, (lines, to_buy))| json!({ "supplier": supplier, "lines": lines, "to_buy": to_buy }))
-                    .collect::<Vec<_>>(),
-                "lead_time": { "longest_stated_days": longest, "not_stated": lead_not_stated },
-            }));
+            builds.push(BuildCost {
+                build_quantity: build,
+                complete,
+                lines,
+                subtotals_to_buy: subtotals,
+                priced_to_buy: to_buy,
+                priced_consumed: consumed,
+                unpriced_lines: unpriced,
+                estimated_lines: estimated,
+                stale_lines: stale,
+                missing,
+                by_supplier: suppliers,
+                longest_stated_days: longest,
+                lead_not_stated,
+            });
         }
+        Ok(RollUp {
+            product: content.product.clone(),
+            revision: revision.clone(),
+            complete: all_complete,
+            builds,
+            bound: RollUpBound {
+                sourcing_policy: policy.id()?,
+                offers: offers_used,
+                quotes: quotes_used,
+            },
+        })
+    }
+}
+
+/// One flattened line of a cost roll-up: the item's description, what one
+/// build needs of it and what it costs.
+pub(crate) struct CostedLine {
+    pub(crate) item: Item,
+    pub(crate) described: Value,
+    pub(crate) route: Route,
+    /// Millionths of the unit.
+    pub(crate) need: u128,
+    pub(crate) unit: Unit,
+    pub(crate) cost: LineCost,
+}
+
+/// A cost roll-up at one build quantity.
+pub(crate) struct BuildCost {
+    pub(crate) build_quantity: u32,
+    /// No line is unpriced, estimated or stale.
+    pub(crate) complete: bool,
+    pub(crate) lines: Vec<CostedLine>,
+    pub(crate) subtotals_to_buy: BTreeMap<&'static str, Amount>,
+    pub(crate) priced_to_buy: Amount,
+    pub(crate) priced_consumed: Amount,
+    pub(crate) unpriced_lines: u32,
+    pub(crate) estimated_lines: u32,
+    pub(crate) stale_lines: u32,
+    /// "label: reason" for each line with no price.
+    pub(crate) missing: Vec<String>,
+    /// Lines and the amount to buy, by supplier.
+    pub(crate) by_supplier: BTreeMap<String, (u32, Amount)>,
+    pub(crate) longest_stated_days: Option<u32>,
+    /// The labels of the lines that state no lead time.
+    pub(crate) lead_not_stated: Vec<String>,
+}
+
+/// What a cost roll-up used.
+pub(crate) struct RollUpBound {
+    pub(crate) sourcing_policy: Digest,
+    pub(crate) offers: BTreeSet<Digest>,
+    pub(crate) quotes: BTreeSet<Digest>,
+}
+
+/// A cost roll-up of one product revision at one or more build quantities.
+pub(crate) struct RollUp {
+    pub(crate) product: ProductId,
+    pub(crate) revision: Digest,
+    /// Every build's total is complete.
+    pub(crate) complete: bool,
+    pub(crate) builds: Vec<BuildCost>,
+    pub(crate) bound: RollUpBound,
+}
+
+impl RollUp {
+    /// The reply the hub gives for a cost roll-up.
+    pub(crate) fn into_result(self) -> ToolResult {
+        let RollUp {
+            product,
+            revision,
+            complete: all_complete,
+            builds,
+            bound,
+        } = self;
+        let count = builds.len();
+        let builds: Vec<Value> = builds
+            .into_iter()
+            .map(|build| {
+                let lines: Vec<Value> = build
+                    .lines
+                    .into_iter()
+                    .map(|line| {
+                        let CostedLine {
+                            item: _,
+                            described: mut entry,
+                            route,
+                            need,
+                            unit,
+                            cost,
+                        } = line;
+                        entry["route"] = json!(route);
+                        entry["need"] =
+                            json!({ "value": crate::product::micro_text(need), "unit": unit });
+                        entry["basis"] = json!(cost.basis);
+                        entry["to_buy"] = json!(cost.to_buy);
+                        entry["consumed"] = json!(cost.consumed);
+                        entry["stale"] = json!(cost.stale);
+                        entry["lead_time_days"] = json!(cost.lead_time_days);
+                        entry["source"] = cost.detail;
+                        if let Some(reason) = &cost.missing {
+                            entry["missing"] = json!(reason);
+                        }
+                        entry
+                    })
+                    .collect();
+                json!({
+                    "build_quantity": build.build_quantity,
+                    "complete": build.complete,
+                    "lines": lines,
+                    "subtotals_to_buy": build.subtotals_to_buy,
+                    "priced_to_buy": build.priced_to_buy,
+                    "priced_consumed": build.priced_consumed,
+                    "unpriced_lines": build.unpriced_lines,
+                    "estimated_lines": build.estimated_lines,
+                    "stale_lines": build.stale_lines,
+                    "missing": build.missing,
+                    "by_supplier": build.by_supplier
+                        .into_iter()
+                        .map(|(supplier, (lines, to_buy))| json!({ "supplier": supplier, "lines": lines, "to_buy": to_buy }))
+                        .collect::<Vec<_>>(),
+                    "lead_time": { "longest_stated_days": build.longest_stated_days, "not_stated": build.lead_not_stated },
+                })
+            })
+            .collect();
         let mut result = ToolResult::success(format!(
-            "Costed product {} revision {revision} at {} build quantit{}: {}.",
-            content.product,
-            quantities.len(),
-            if quantities.len() == 1 { "y" } else { "ies" },
+            "Costed product {product} revision {revision} at {count} build quantit{}: {}.",
+            if count == 1 { "y" } else { "ies" },
             if all_complete {
                 "every total is complete"
             } else {
                 "at least one total is incomplete"
             }
         ))
-        .meta("product", content.product.as_str())
+        .meta("product", product.as_str())
         .meta("product_revision", revision.as_str())
         .meta("currency", BASE_CURRENCY)
         .meta("complete", all_complete)
@@ -1273,9 +1509,9 @@ impl SourcingState {
             "bound_to",
             json!({
                 "product_revision": revision,
-                "sourcing_policy": policy.id()?,
-                "offers": offers_used,
-                "quotes": quotes_used,
+                "sourcing_policy": bound.sourcing_policy,
+                "offers": bound.offers,
+                "quotes": bound.quotes,
             }),
         )
         .meta(
@@ -1294,7 +1530,7 @@ impl SourcingState {
             );
             result = result.next("Read each build's missing list, then record offers, request quotes or get an alternate approved.");
         }
-        Ok(result)
+        result
     }
 }
 

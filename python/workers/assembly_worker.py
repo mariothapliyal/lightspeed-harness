@@ -19,6 +19,8 @@ import pathlib
 import sys
 
 OVERLAP_FLOOR_MM3 = 1e-9
+# Faces of one cylinder closer than this along its axis are one hole.
+_TOUCH_MM = 1e-4
 
 
 def _trsf(matrix):
@@ -41,7 +43,10 @@ def _rotate(matrix, vector):
 def _holes(shape):
     """Cylindrical faces whose material is outside them, in the shape's own coordinates.
 
-    Faces that share an axis and a radius are one hole, however the kernel split them.
+    Faces that share an axis and a radius, and whose lengths along it touch,
+    are one hole, however the kernel split them; faces on one axis with a gap
+    between them (a clevis) are two holes. A group of faces that does not go
+    all the way round (an inside fillet, a slot end) is not a hole.
     """
     from OCP.BRepAdaptor import BRepAdaptor_Surface
     from OCP.BRepGProp import BRepGProp_Face
@@ -81,17 +86,32 @@ def _holes(shape):
         base = [o[i] - base_along * d[i] for i in range(3)]
         lo, hi = v0 + base_along, v1 + base_along
         key = tuple(round(value, 4) for value in (*d, *base, radius))
-        if key in found:
-            found[key]["lo"] = min(found[key]["lo"], lo)
-            found[key]["hi"] = max(found[key]["hi"], hi)
-        else:
-            found[key] = {"axis": d, "base": base, "radius": radius, "lo": lo, "hi": hi}
+        turn = abs(surface.LastUParameter() - surface.FirstUParameter())
+        found.setdefault(key, {"axis": d, "base": base, "radius": radius, "faces": []})["faces"].append((lo, hi, turn))
     holes = []
-    for hole in found.values():
-        start = [hole["base"][i] + hole["lo"] * hole["axis"][i] for i in range(3)]
-        holes.append(
-            {"origin_mm": start, "axis": hole["axis"], "diameter_mm": 2 * hole["radius"], "length_mm": hole["hi"] - hole["lo"]}
-        )
+    for cylinder in found.values():
+        # Cut the axis at every face end; an interval is round when the faces
+        # over it turn a full circle between them (a fillet or a slot end does
+        # not). Round intervals that touch make one run.
+        cuts = sorted({end for lo, hi, _ in cylinder["faces"] for end in (lo, hi)})
+        runs = []
+        for lo, hi in zip(cuts, cuts[1:]):
+            if hi - lo <= _TOUCH_MM:
+                continue
+            middle = (lo + hi) / 2
+            turn = sum(t for a, b, t in cylinder["faces"] if a <= middle <= b)
+            if turn < 2 * math.pi * (1 - 1e-6):
+                continue  # does not go all the way round here
+            if runs and lo <= runs[-1]["hi"] + _TOUCH_MM:
+                runs[-1]["hi"] = hi
+            else:
+                runs.append({"lo": lo, "hi": hi})
+        for run in runs:
+            length = run["hi"] - run["lo"]
+            start = [cylinder["base"][i] + run["lo"] * cylinder["axis"][i] for i in range(3)]
+            holes.append(
+                {"origin_mm": start, "axis": cylinder["axis"], "diameter_mm": 2 * cylinder["radius"], "length_mm": length}
+            )
     holes.sort(key=lambda hole: (hole["origin_mm"], hole["axis"], hole["diameter_mm"]))
     return holes
 
@@ -131,7 +151,9 @@ def facts(work, request):
             if apart:
                 continue
             common = shapes[a] & shapes[b]
-            volume = float(getattr(common, "volume", 0.0) or 0.0)
+            # build123d gives None when nothing is shared. Every solid of the shared
+            # volume counts; any other result is an error, not "no overlap".
+            volume = 0.0 if common is None else float(sum(solid.volume for solid in common.solids()))
             if volume > OVERLAP_FLOOR_MM3 and math.isfinite(volume):
                 overlaps.append({"a": a, "b": b, "volume_mm3": volume})
     return {"parts": parts, "instances": instances, "overlaps": overlaps}
@@ -161,6 +183,10 @@ def read(work, request):
     scratch = work / "tmp"
     scratch.mkdir(exist_ok=True)
     groups, order = {}, []
+    # Solids already exported, with their key: a copy that shares one of
+    # these shapes (same shape and orientation, at the origin) exports to the
+    # same bytes, so it is not exported again.
+    exported = []
 
     def walk(node, name):
         children = list(getattr(node, "children", ()) or ())
@@ -171,10 +197,13 @@ def read(work, request):
             return
         for solid in node.solids():
             local = Solid(solid.wrapped.Located(TopLoc_Location()))
-            path = scratch / "candidate.step"
-            export_step(local, str(path))
-            text = _normalise(path.read_text(encoding="utf-8"))
-            key = hashlib.sha256(text.encode("utf-8")).hexdigest()
+            key = next((known for shape, known in exported if shape.IsEqual(local.wrapped)), None)
+            if key is None:
+                path = scratch / "candidate.step"
+                export_step(local, str(path))
+                text = _normalise(path.read_text(encoding="utf-8"))
+                key = hashlib.sha256(text.encode("utf-8")).hexdigest()
+                exported.append((local.wrapped, key))
             if key not in groups:
                 groups[key] = {"name": label or f"part-{len(order) + 1}", "text": text, "placements": []}
                 order.append(key)
