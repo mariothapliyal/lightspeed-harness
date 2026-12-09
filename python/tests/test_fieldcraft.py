@@ -5,9 +5,11 @@ import io
 import json
 import math
 import os
+import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from pathlib import Path
 
@@ -125,6 +127,10 @@ class Fake:
             log=str(self.log)))
         self.path.chmod(0o700)
         self.sha256 = file_digest(self.path)
+        # macOS checks a new executable file the first time it is launched (about 0.4 s, measured), and
+        # that is not the engine's answering time. Launch it once here, with no input, so that the
+        # timeouts in the tests measure only the stand-in. It reads nothing, so it logs nothing.
+        subprocess.run([str(self.path)], stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=60)
 
 
 class Contract(unittest.TestCase):
@@ -634,8 +640,11 @@ class DfmCheck(unittest.TestCase):
 
         spam = Fake(self.folder, mode="notify_spam")
         with Worker(spam.path, self.folder, sha256=spam.sha256, timeout_s=0.3) as worker:
+            started = time.monotonic()
             with self.assertRaises(TimedOut):
                 worker.execute("solve.static", {"step": "Load"})
+            # The stand-in sends progress for 5 s. A clock that restarted on each message would wait all of it.
+            self.assertLess(time.monotonic() - started, 2.5)
 
         crash = Fake(self.folder, mode="crash_stderr")
         with Worker(crash.path, self.folder, sha256=crash.sha256, timeout_s=2.0) as worker:
