@@ -1946,3 +1946,110 @@ fn cutter_length_and_measured_gauge_are_separate_from_nominal_geometry() {
         );
     }
 }
+
+#[test]
+fn minimum_move_time_matches_synchronized_shared_progress_curve() {
+    let mut profile = profile(&[]);
+    profile.linear[0].max_rate = Some(60.0); // 1 mm/s, no accel limit
+    profile.linear[0].max_accel = None;
+    profile.linear[1].max_rate = Some(600.0); // 10 mm/s, 1 mm/s^2
+    profile.linear[1].max_accel = Some(1.0);
+    let machine = Machine::new(profile).unwrap();
+    let delta = JointDelta {
+        linear_mm: [2.0, 2.0, 0.0],
+        rotary_deg: vec![],
+    };
+    // Shared progress: max_v = min(1/2, 10/2) = 0.5/s, max_a = 1/2 = 0.5/s^2.
+    // Trapezoidal profile: t_at_v = 2.0 s, ramp = 1.0 s -> total = 3.0 s.
+    let time = machine.minimum_move_time_s(&delta).unwrap();
+    assert!((time - 3.0).abs() < 1e-12, "expected 3.0 s, got {time}");
+}
+
+#[test]
+fn rotary_workpiece_check_enforces_centre_height_swing_radius() {
+    let mut profile = profile(&[Side::Table]);
+    profile.rotary[0].load = Some(RotaryLoad {
+        max_load_kg: 100.0,
+        max_torque_nm: 500.0,
+        centre_height_mm: Some(50.0),
+        envelopes: vec![RotaryEnvelope {
+            tailstock: false,
+            max_diameter_mm: 200.0,
+            max_length_mm: 200.0,
+        }],
+    });
+    let machine = Machine::new(profile).unwrap();
+    let fits = Workpiece {
+        mass_kg: 10.0,
+        diameter_mm: 100.0,
+        length_mm: 80.0,
+        com_offset_mm: 10.0,
+        tailstock: false,
+    };
+    assert_eq!(machine.check_workpiece(0, &fits), Ok(vec![]));
+    let hits_bed = Workpiece {
+        diameter_mm: 120.0,
+        ..fits
+    };
+    assert_eq!(
+        machine.check_workpiece(0, &hits_bed),
+        Ok(vec![WorkpieceViolation::CentreHeight {
+            radius_mm: 60.0,
+            centre_height_mm: 50.0,
+        }])
+    );
+}
+
+#[test]
+fn five_axis_inner_rotary_parallel_to_tool_axis_solves_as_singular() {
+    let mut head_head = profile(&[Side::Head, Side::Head]);
+    head_head.rotary[0].direction = X;
+    head_head.rotary[1].direction = Z;
+    head_head.tool_axis = Z;
+    let machine = Machine::new(head_head).unwrap();
+    let tool = tool();
+    let pose = JointPose {
+        linear_mm: [0.0; 3],
+        rotary_deg: vec![30.0, 0.0],
+    };
+    let target = machine.forward(&pose, &tool, &IDENTITY).unwrap();
+    let inverse = machine
+        .inverse(target, &tool, &IDENTITY, InverseOptions::default())
+        .unwrap();
+    assert!(inverse.singular);
+    assert!(!inverse.solutions.is_empty());
+    let unreachable = machine.inverse(
+        ToolPose { axis: X, ..target },
+        &tool,
+        &IDENTITY,
+        InverseOptions::default(),
+    );
+    assert!(matches!(
+        unreachable,
+        Err(SolveError::UnreachableOrientation { .. })
+    ));
+}
+
+#[test]
+fn zero_radius_cutter_and_negative_holder_shift_are_rejected() {
+    let [_, shank, holder, nose] = segments();
+    let zero_cutter = Cutter {
+        segment: segment(0.0, 12.0, 0.0),
+        cutting_length_mm: 8.0,
+    };
+    assert_eq!(
+        ToolAssembly::new(65.0, zero_cutter, shank, holder, nose),
+        Err(ToolError::Profile("cutter"))
+    );
+
+    // Holder starts at z = 31 mm on gauge 65 mm; shortening gauge by 35 mm would push
+    // holder start to -4 mm (past the tool tip).
+    assert_eq!(
+        tool().with_settings(ToolSettings {
+            measured_gauge_mm: Some(30.0),
+            measured_tolerance_mm: Some(40.0),
+            ..ToolSettings::default()
+        }),
+        Err(ToolError::MeasuredGauge)
+    );
+}
