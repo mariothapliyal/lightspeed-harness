@@ -45,6 +45,14 @@ class ToolResult:
             raise HubError("the hub's answer is not in the standard result shape")
         if not isinstance(value["ok"], bool) or not isinstance(value["summary"], str):
             raise HubError("the hub's answer is not in the standard result shape")
+        for key in ("artifacts", "findings", "next_actions"):
+            items = value[key]
+            if not isinstance(items, list) or not all(isinstance(item, str) for item in items):
+                raise HubError(f"the hub's answer has a malformed {key} field")
+        if value["recovery_hint"] is not None and not isinstance(value["recovery_hint"], str):
+            raise HubError("the hub's answer has a malformed recovery_hint field")
+        if not isinstance(value["metadata"], dict):
+            raise HubError("the hub's answer has a malformed metadata field")
         return cls(
             ok=value["ok"],
             summary=value["summary"],
@@ -115,13 +123,13 @@ class Hub:
         linked._link = f"{run}/{step}/{attempt}"
         return linked
 
-    def _ask(self, args: Sequence[str]) -> Any:
+    def _ask(self, args: Sequence[str], *, linked: bool = True) -> Any:
         argv = [
             self.lsh,
             f"--root={self.root}",
             f"--tenant={self.tenant}",
             f"--actor={self.actor}",
-            *([f"--link={self._link}"] if self._link is not None else []),
+            *([f"--link={self._link}"] if linked and self._link is not None else []),
             *args,
         ]
         try:
@@ -170,7 +178,7 @@ class Hub:
         raise HubError("no usable temporary folder; set TMPDIR to one outside the data directory")
 
     def _query(self, args: Sequence[str]) -> Any:
-        answer = self._ask(args)
+        answer = self._ask(args, linked=False)
         # A refused read comes back in the result shape; a served one does not.
         if isinstance(answer, dict) and answer.get("ok") is False and set(answer) == RESULT_KEYS:
             raise Refused(ToolResult.from_json(answer))
@@ -181,6 +189,38 @@ class Hub:
     def command(self, args: Sequence[str]) -> ToolResult:
         """Any `lsh` command, given as its arguments, answered in the result shape."""
         return self._command(list(args))
+
+    def create_part(self, part: str, name: str) -> ToolResult:
+        return self._command(["create-part", "--", part, name])
+
+    def create_revision(
+        self,
+        part: str,
+        *,
+        artifacts: Mapping[str, str],
+        parent: str | None = None,
+        units: Mapping[str, str] | None = None,
+        material: str | None = None,
+        quantity: int | None = None,
+    ) -> ToolResult:
+        args = ["create-revision"]
+        if parent is not None:
+            args.append(f"--parent={parent}")
+        for role, digest in sorted(artifacts.items()):
+            args.append(f"--artifact={role}={digest}")
+        for role, unit in sorted((units or {}).items()):
+            args.append(f"--unit={role}={unit}")
+        if material is not None:
+            args.append(f"--material={material}")
+        if quantity is not None:
+            args.append(f"--quantity={quantity}")
+        return self._command([*args, "--", part])
+
+    def inspect_geometry(self, revision: str, *, cross_check: str | None = None) -> ToolResult:
+        args = ["inspect-geometry"]
+        if cross_check is not None:
+            args.append(f"--cross-check={cross_check}")
+        return self._command([*args, "--", revision])
 
     def register_procedure(self, content: Mapping[str, Any]) -> ToolResult:
         with tempfile.TemporaryDirectory(prefix="lsh-procedure-", dir=self.scratch()) as folder:

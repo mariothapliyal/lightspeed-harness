@@ -434,7 +434,7 @@ fn every_unit_symbol_reads_back_and_round_trips_through_the_base_unit() {
             assert!(close(other.convert(there, unit).unwrap(), 3.5));
         }
     }
-    assert_eq!(count, 33);
+    assert_eq!(count, 54);
     assert_eq!(Unit::parse(" µm "), Ok(Unit::Micrometre));
     assert_eq!(Unit::parse("ipm"), Ok(Unit::InchPerMinute));
     assert_eq!(Unit::parse(""), Err(UnitError::Missing));
@@ -540,6 +540,7 @@ fn csv_line_starting_with_hash_after_the_header_is_refused() {
 
     let quoted = csv("# a note\n# kind: measured\nname,value,unit\n\"#b\",2,mm\n").unwrap();
     assert_eq!(quoted.names(), ["#b"]);
+    assert_eq!(quoted.notes, ["a note"]);
 }
 
 #[test]
@@ -578,4 +579,186 @@ fn json_numeric_samples_that_are_equal_are_the_same_sample() {
         .map(|m| m.sample.as_deref())
         .collect();
     assert_eq!(labels, [Some("2"), Some("2.5")]);
+}
+
+#[test]
+fn added_machining_units_affine_temperature_and_conversion_guards() {
+    // Affine temperature conversions: 0 degC == 32 degF == 273.15 K, 100 degC == 212 degF.
+    assert!(close(
+        Unit::DegreeCelsius
+            .convert(0.0, Unit::DegreeFahrenheit)
+            .unwrap(),
+        32.0
+    ));
+    assert!(close(
+        Unit::DegreeCelsius
+            .convert(100.0, Unit::DegreeFahrenheit)
+            .unwrap(),
+        212.0
+    ));
+    assert!(close(
+        Unit::DegreeFahrenheit.convert(32.0, Unit::Kelvin).unwrap(),
+        273.15
+    ));
+    assert!(close(
+        Unit::Kelvin.convert(273.15, Unit::DegreeCelsius).unwrap(),
+        0.0
+    ));
+
+    // Stress, frequency, angle, area, stiffness, speed, roughness, force, power, electrical.
+    assert!(close(
+        Unit::Gigapascal.convert(0.25, Unit::Megapascal).unwrap(),
+        250.0
+    ));
+    assert!(close(
+        Unit::NewtonPerSquareMillimetre
+            .convert(310.0, Unit::Megapascal)
+            .unwrap(),
+        310.0
+    ));
+    assert!(close(
+        Unit::Kilohertz.convert(1.5, Unit::Hertz).unwrap(),
+        1500.0
+    ));
+    assert!(close(
+        Unit::Radian
+            .convert(std::f64::consts::PI, Unit::Degree)
+            .unwrap(),
+        180.0
+    ));
+    assert!(close(
+        Unit::Milliradian.convert(1000.0, Unit::Radian).unwrap(),
+        1.0
+    ));
+    assert!(close(
+        Unit::SquareMetre
+            .convert(1.0, Unit::SquareCentimetre)
+            .unwrap(),
+        10_000.0
+    ));
+    assert!(close(
+        Unit::SurfaceFeetPerMinute
+            .convert(100.0, Unit::MetrePerMinute)
+            .unwrap(),
+        30.48
+    ));
+    assert!(close(
+        Unit::Microinch.convert(63.0, Unit::Micrometre).unwrap(),
+        1.6002
+    ));
+    assert!(close(
+        Unit::PoundForce.convert(100.0, Unit::Newton).unwrap(),
+        444.822_161_526_05
+    ));
+    assert!(close(
+        Unit::Horsepower.convert(2.0, Unit::Kilowatt).unwrap(),
+        1.491_399_743_164_540_4
+    ));
+    assert_eq!(Unit::parse("N/mm"), Ok(Unit::NewtonPerMillimetre));
+    assert_eq!(Unit::parse("A"), Ok(Unit::Ampere));
+    assert_eq!(Unit::parse("V"), Ok(Unit::Volt));
+
+    // Non-finite and overflow guards.
+    assert_eq!(
+        Unit::Millimetre.convert(f64::NAN, Unit::Millimetre),
+        Err(UnitError::NonFinite)
+    );
+    assert_eq!(
+        Unit::Millimetre.convert(f64::INFINITY, Unit::Inch),
+        Err(UnitError::NonFinite)
+    );
+    assert_eq!(
+        Unit::Metre.convert(f64::MAX, Unit::Microinch),
+        Err(UnitError::Overflow {
+            from: Unit::Metre,
+            to: Unit::Microinch
+        })
+    );
+}
+
+#[test]
+fn csv_bare_cr_in_comment_quoted_whitespace_and_huge_json_sample_label() {
+    // Bare CR in a comment must be refused rather than silently swallowing the header row.
+    assert!(matches!(
+        csv("# comment\rname,value,unit\na,1,mm\n"),
+        Err(ReadError::Csv { line: 1, .. })
+    ));
+    // CRLF comments are accepted and preserved as notes.
+    let crlf = csv("# first note\r\n# kind: measured\r\nname,value,unit\r\na,1,mm\r\n").unwrap();
+    assert_eq!(crlf.notes, ["first note"]);
+
+    // Leading and trailing spaces/tabs around quoted CSV fields are accepted.
+    let spaced = csv("name, value, unit\n \"bore, top\" , 12.0 , \"mm\" \n").unwrap();
+    assert_eq!(spaced.get("bore, top").unwrap().value, 12.0);
+    assert_eq!(spaced.get("bore, top").unwrap().unit, Unit::Millimetre);
+
+    // Huge float sample labels stay compact instead of expanding 301 digits.
+    let huge = json(
+        r#"{"kind":"measured","metrics":[{"name":"x","value":1,"unit":"mm","sample":1e300}]}"#,
+    )
+    .unwrap();
+    let label = huge.get("x").unwrap().sample.as_deref().unwrap();
+    assert!(label.len() <= 16, "unexpectedly long sample label: {label}");
+}
+
+#[test]
+fn metrology_fields_notes_and_get_sample_round_trip() {
+    let csv_report = csv("# CMM Zeiss Contura\n\
+         name,value,unit,sample,uncertainty,nominal,upper_tol,lower_tol,feature,datum\n\
+         bore_dia,12.007,mm,p1,0.002,12.0,0.018,0.0,hole-01,A|B|C\n\
+         bore_dia,12.011,mm,p2,0.002,12.0,0.018,0.0,hole-01,A|B|C\n")
+    .unwrap();
+    assert_eq!(csv_report.notes, ["CMM Zeiss Contura"]);
+    let p2 = csv_report.get_sample("bore_dia", "p2").unwrap();
+    assert_eq!(p2.value, 12.011);
+    assert_eq!(p2.uncertainty, Some(0.002));
+    assert_eq!(p2.nominal, Some(12.0));
+    assert_eq!(p2.upper_tol, Some(0.018));
+    assert_eq!(p2.lower_tol, Some(0.0));
+    assert_eq!(p2.feature.as_deref(), Some("hole-01"));
+    assert_eq!(p2.datum.as_deref(), Some("A|B|C"));
+    assert_eq!(
+        csv_report.get_sample("bore_dia", "p9"),
+        Err(LookupError::MissingSample {
+            name: "bore_dia".into(),
+            sample: "p9".into()
+        })
+    );
+    assert_eq!(
+        csv_report.get_sample("missing", "p1"),
+        Err(LookupError::Missing("missing".into()))
+    );
+
+    // JSON round-trip with notes and metrology metadata.
+    let json_text = serde_json::to_string(&csv_report).unwrap();
+    let back: Report = serde_json::from_str(&json_text).unwrap();
+    assert_eq!(back, csv_report);
+
+    let from_json = json(
+        r#"{"kind":"measured","notes":["Fixture A","20 C"],"metrics":[
+            {"name":"flatness","value":0.008,"unit":"mm","uncertainty":0.001,
+             "nominal":0.0,"upper_tol":0.02,"lower_tol":0.0,"feature":"top-face","datum":"A"}
+        ]}"#,
+    )
+    .unwrap();
+    assert_eq!(from_json.notes, ["Fixture A", "20 C"]);
+    let flat = from_json.get("flatness").unwrap();
+    assert_eq!(flat.uncertainty, Some(0.001));
+    assert_eq!(flat.datum.as_deref(), Some("A"));
+
+    // Negative uncertainty or inverted tolerances are refused.
+    assert!(matches!(
+        csv("name,value,unit,uncertainty\na,1,mm,-0.1\n"),
+        Err(ReadError::BadValue { .. })
+    ));
+    assert!(matches!(
+        csv("name,value,unit,lower_tol,upper_tol\na,1,mm,0.05,0.01\n"),
+        Err(ReadError::BadValue { .. })
+    ));
+    assert!(matches!(
+        json(
+            r#"{"kind":"measured","metrics":[{"name":"a","value":1,"unit":"mm","uncertainty":-0.1}]}"#
+        ),
+        Err(ReadError::BadValue { .. })
+    ));
 }

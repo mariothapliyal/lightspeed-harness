@@ -551,12 +551,39 @@ impl Cutter {
 
     fn covers(&self, cell: Vector, at: Placement) -> bool {
         let (z, r) = at.cutter_coordinates(cell);
-        self.frusta.iter().any(|f| {
-            f.z0 < f.z1
-                && z.lo >= f.z0
-                && z.hi <= f.z1.min(self.cutting_length)
-                && r.hi <= (f.radius_over(z) - self.inward).lo.max(0.0)
-        })
+        let Some(first) = self.frusta.first() else {
+            return false;
+        };
+        let min_z = first.z0;
+        let max_z = self
+            .frusta
+            .last()
+            .map_or(min_z, |f| f.z1)
+            .min(self.cutting_length);
+        if z.lo < min_z || z.hi > max_z || z.lo > z.hi {
+            return false;
+        }
+        let mut covered_to = z.lo;
+        let mut matched_any = false;
+        for f in &self.frusta {
+            let f_hi = f.z1.min(self.cutting_length);
+            if f.z0 >= f_hi || f_hi < z.lo {
+                continue;
+            }
+            if f.z0 > z.hi {
+                break;
+            }
+            if f.z0 > covered_to {
+                return false;
+            }
+            let overlap = z.clamp(f.z0, f_hi);
+            if r.hi > (f.radius_over(overlap) - self.inward).lo.max(0.0) {
+                return false;
+            }
+            covered_to = covered_to.max(f_hi);
+            matched_any = true;
+        }
+        matched_any && covered_to >= z.hi
     }
 
     fn may_touch(&self, cell: Vector, span: Placement) -> bool {

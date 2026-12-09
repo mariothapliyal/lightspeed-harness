@@ -166,6 +166,10 @@ pub enum WorkpieceViolation {
         diameter_mm: f64,
         length_mm: f64,
     },
+    CentreHeight {
+        radius_mm: f64,
+        centre_height_mm: f64,
+    },
     StaticTorque {
         torque_nm: f64,
         max_torque_nm: f64,
@@ -231,6 +235,15 @@ impl RotaryLoad {
                 diameter_mm,
                 length_mm,
             });
+        }
+        if let Some(centre_height_mm) = self.centre_height_mm {
+            let radius_mm = diameter_mm * 0.5;
+            if radius_mm > centre_height_mm {
+                violations.push(WorkpieceViolation::CentreHeight {
+                    radius_mm,
+                    centre_height_mm,
+                });
+            }
         }
         let torque_nm = mass_kg * (com_offset_mm / 1000.0) * 9.80665;
         if torque_nm > self.max_torque_nm {
