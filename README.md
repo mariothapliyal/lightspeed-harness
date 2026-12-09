@@ -6,6 +6,14 @@ The harness lets agents submit, inspect, check and quote parts, with results tie
 
 **Status: phases 0–2 of the [roadmap](docs/13-roadmap.md) and steps 1–3 of the [multi-axis engine](docs/15-multi-axis-engine.md) are built and tested.** Phase 2 adds design-for-manufacture (DFM) checks against declared shop capabilities, options with estimated cost effects, and revision-bound quotes over customer MCP and HTTP. No real machine, controller or live model was used in the phase 2 proof. The multi-axis verifier uses declared profiles and geometry; it has not been checked against a real machine, external simulator or controller.
 
+## How it fits together
+
+![The harness in layers: callers, gateway, hub, workers and stores](docs/assets/architecture-layers.svg)
+
+![One job from request to inspected part, in eleven steps](docs/assets/architecture-one-job.svg)
+
+Solid boxes are built and tested on `main`; dashed boxes are on the roadmap. The [architecture document](docs/02-architecture.md) explains each part.
+
 ## Why it exists
 
 Many products generate 3D geometry. Few prove a result is correct, and fewer connect that proof to a real machine and a measured part. The roadmap aims for one chain of evidence:

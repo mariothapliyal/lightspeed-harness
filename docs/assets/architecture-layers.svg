@@ -1,0 +1,143 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 980" width="1200" height="980" role="img" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+<title>Lightspeed Harness architecture in layers</title>
+<desc>Callers at the top send commands through the gateway and the hub; the hub calls workers and writes the stores. Dashed boxes are planned and not built.</desc>
+<defs><marker id="head" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M1 1L9 5L1 9z" fill="#52606d"/></marker></defs>
+<rect width="1200" height="980" rx="12" fill="#f7f8fa" stroke="#d5dae0"/>
+<text x="40" y="46" font-size="22" fill="#1f2933" font-weight="700" text-anchor="start">Lightspeed Harness: how the pieces fit</text>
+<text x="40" y="68" font-size="13" fill="#52606d" font-weight="400" text-anchor="start">Every request goes down through the hub. Nothing reaches a store, a worker or a machine any other way.</text>
+<rect x="750" y="35" width="26" height="14" rx="3" fill="#ffffff" stroke="#52606d" stroke-width="1.2"/>
+<text x="784" y="46" font-size="12" fill="#52606d" font-weight="400" text-anchor="start">Built and tested on main</text>
+<rect x="950" y="35" width="26" height="14" rx="3" fill="#fbfbfc" stroke="#52606d" stroke-width="1.2" stroke-dasharray="6 4"/>
+<text x="984" y="46" font-size="12" fill="#52606d" font-weight="400" text-anchor="start">On the roadmap, not built yet</text>
+<rect x="40" y="88" width="1120" height="112" rx="10" fill="#e8f0f8" stroke="#3d6a99" stroke-width="1"/>
+<text x="58" y="116" font-size="15" fill="#1f4466" font-weight="700" text-anchor="start">Callers</text>
+<text x="58" y="136" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">Who asks for work</text>
+<rect x="230.0" y="102" width="218.5" height="84" rx="6" fill="#ffffff" stroke="#3d6a99" stroke-width="1.2"/>
+<text x="242.0" y="124" font-size="13.5" fill="#1f4466" font-weight="600" text-anchor="start">Engineers</text>
+<text x="242.0" y="143" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">lsh command line</text>
+<rect x="462.5" y="102" width="218.5" height="84" rx="6" fill="#ffffff" stroke="#3d6a99" stroke-width="1.2"/>
+<text x="474.5" y="124" font-size="13.5" fill="#1f4466" font-weight="600" text-anchor="start">Mac app</text>
+<text x="474.5" y="143" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">Inspect a STEP or STL file</text>
+<rect x="695.0" y="102" width="218.5" height="84" rx="6" fill="#ffffff" stroke="#3d6a99" stroke-width="1.2"/>
+<text x="707.0" y="124" font-size="13.5" fill="#1f4466" font-weight="600" text-anchor="start">Python agent side</text>
+<text x="707.0" y="143" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">R&amp;D runner; has no authority,</text>
+<text x="707.0" y="159" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">can only ask the hub via lsh</text>
+<rect x="927.5" y="102" width="218.5" height="84" rx="6" fill="#ffffff" stroke="#3d6a99" stroke-width="1.2"/>
+<text x="939.5" y="124" font-size="13.5" fill="#1f4466" font-weight="600" text-anchor="start">Customer agents</text>
+<text x="939.5" y="143" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">Over MCP or HTTP,</text>
+<text x="939.5" y="159" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">narrower permissions</text>
+<line x1="1037" y1="200" x2="1037" y2="228" stroke="#52606d" stroke-width="1.6" marker-end="url(#head)"/>
+<rect x="40" y="230" width="1120" height="100" rx="10" fill="#efeaf4" stroke="#6f5a8c" stroke-width="1"/>
+<text x="58" y="258" font-size="15" fill="#43345a" font-weight="700" text-anchor="start">Gateway</text>
+<text x="58" y="278" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">Decides trust before</text>
+<text x="58" y="293" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">any command runs</text>
+<line x1="480" y1="200" x2="480" y2="342" stroke="#52606d" stroke-width="1.6" marker-end="url(#head)"/>
+<text x="492" y="284" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">Lightspeed's own callers</text>
+<text x="492" y="300" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">go straight to the hub</text>
+<rect x="700" y="244" width="446" height="72" rx="6" fill="#ffffff" stroke="#6f5a8c" stroke-width="1.2"/>
+<text x="712" y="266" font-size="13.5" fill="#43345a" font-weight="600" text-anchor="start">Customer gateway</text>
+<text x="712" y="285" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">Works out who is calling, for which tenant, with which permissions.</text>
+<text x="712" y="301" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">One customer-only tool list over MCP stdio and bearer-token HTTP.</text>
+<line x1="923" y1="316" x2="923" y2="342" stroke="#52606d" stroke-width="1.6" marker-end="url(#head)"/>
+<rect x="40" y="344" width="1120" height="210" rx="10" fill="#e3f1ee" stroke="#2f7d6d" stroke-width="1"/>
+<text x="58" y="372" font-size="15" fill="#1d4f45" font-weight="700" text-anchor="start">Hub</text>
+<text x="58" y="392" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">The only way to change</text>
+<text x="58" y="407" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">anything: checks a</text>
+<text x="58" y="422" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">command, logs it, then</text>
+<text x="58" y="437" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">applies it. A refused</text>
+<text x="58" y="452" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">command changes nothing.</text>
+<rect x="230.0" y="358" width="218.5" height="84" rx="6" fill="#ffffff" stroke="#2f7d6d" stroke-width="1.2"/>
+<text x="242.0" y="380" font-size="13.5" fill="#1d4f45" font-weight="600" text-anchor="start">Commands and policy</text>
+<text x="242.0" y="399" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">Typed commands, units on</text>
+<text x="242.0" y="415" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">every length, tenant rules</text>
+<rect x="462.5" y="358" width="218.5" height="84" rx="6" fill="#ffffff" stroke="#2f7d6d" stroke-width="1.2"/>
+<text x="474.5" y="380" font-size="13.5" fill="#1d4f45" font-weight="600" text-anchor="start">Requirements</text>
+<text x="474.5" y="399" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">Quoted from the request;</text>
+<text x="474.5" y="415" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">unknowns become questions</text>
+<rect x="695.0" y="358" width="218.5" height="84" rx="6" fill="#ffffff" stroke="#2f7d6d" stroke-width="1.2"/>
+<text x="707.0" y="380" font-size="13.5" fill="#1d4f45" font-weight="600" text-anchor="start">Evidence and checks</text>
+<text x="707.0" y="399" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">Inspections, requirement</text>
+<text x="707.0" y="415" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">checks, DFM findings</text>
+<rect x="927.5" y="358" width="218.5" height="84" rx="6" fill="#ffffff" stroke="#2f7d6d" stroke-width="1.2"/>
+<text x="939.5" y="380" font-size="13.5" fill="#1d4f45" font-weight="600" text-anchor="start">Shop data and quotes</text>
+<text x="939.5" y="399" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">Declared machines, price</text>
+<text x="939.5" y="415" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">book, revision-bound quotes</text>
+<rect x="230.0" y="456" width="218.5" height="84" rx="6" fill="#ffffff" stroke="#2f7d6d" stroke-width="1.2"/>
+<text x="242.0" y="478" font-size="13.5" fill="#1d4f45" font-weight="600" text-anchor="start">R&amp;D harness</text>
+<text x="242.0" y="497" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">Experiments with a pass rule</text>
+<text x="242.0" y="513" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">fixed up front; hub verdict</text>
+<rect x="462.5" y="456" width="218.5" height="84" rx="6" fill="#ffffff" stroke="#2f7d6d" stroke-width="1.2"/>
+<text x="474.5" y="478" font-size="13.5" fill="#1d4f45" font-weight="600" text-anchor="start">Run ledger</text>
+<text x="474.5" y="497" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">Procedures, run attempts,</text>
+<text x="474.5" y="513" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">approvals, receipts</text>
+<rect x="695.0" y="456" width="218.5" height="84" rx="6" fill="#fbfbfc" stroke="#2f7d6d" stroke-width="1.2" stroke-dasharray="6 4"/>
+<text x="707.0" y="478" font-size="13.5" fill="#1d4f45" font-weight="600" text-anchor="start">Agent runtime</text>
+<text x="707.0" y="497" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">Model loop with a live</text>
+<text x="707.0" y="513" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">model, context, skills</text>
+<rect x="927.5" y="456" width="218.5" height="84" rx="6" fill="#fbfbfc" stroke="#2f7d6d" stroke-width="1.2" stroke-dasharray="6 4"/>
+<text x="939.5" y="478" font-size="13.5" fill="#1d4f45" font-weight="600" text-anchor="start">Release gate</text>
+<text x="939.5" y="497" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">All evidence present for</text>
+<text x="939.5" y="513" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">these exact hashes</text>
+<line x1="480" y1="554" x2="480" y2="580" stroke="#52606d" stroke-width="1.6" marker-end="url(#head)"/>
+<line x1="923" y1="554" x2="923" y2="580" stroke="#52606d" stroke-width="1.6" marker-end="url(#head)"/>
+<rect x="40" y="582" width="1120" height="210" rx="10" fill="#f6efe0" stroke="#9a7b3c" stroke-width="1"/>
+<text x="58" y="610" font-size="15" fill="#5e4a1f" font-weight="700" text-anchor="start">Workers</text>
+<text x="58" y="630" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">Do the deterministic work.</text>
+<text x="58" y="645" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">Same inputs, same output.</text>
+<text x="58" y="660" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">The checker does not</text>
+<text x="58" y="675" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">trust what it checks.</text>
+<rect x="230.0" y="596" width="218.5" height="84" rx="6" fill="#ffffff" stroke="#9a7b3c" stroke-width="1.2"/>
+<text x="242.0" y="618" font-size="13.5" fill="#5e4a1f" font-weight="600" text-anchor="start">Geometry worker</text>
+<text x="242.0" y="637" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">Reads STEP and STL, measures,</text>
+<text x="242.0" y="653" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">finds holes and thin sections</text>
+<rect x="462.5" y="596" width="218.5" height="84" rx="6" fill="#ffffff" stroke="#9a7b3c" stroke-width="1.2"/>
+<text x="474.5" y="618" font-size="13.5" fill="#5e4a1f" font-weight="600" text-anchor="start">SolidCraft edit worker</text>
+<text x="474.5" y="637" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">Pinned solidcraft-cli makes</text>
+<text x="474.5" y="653" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">the design edit</text>
+<rect x="695.0" y="596" width="218.5" height="84" rx="6" fill="#ffffff" stroke="#9a7b3c" stroke-width="1.2"/>
+<text x="707.0" y="618" font-size="13.5" fill="#5e4a1f" font-weight="600" text-anchor="start">build123d / OCCT checker</text>
+<text x="707.0" y="637" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">Predicts the same edit on its</text>
+<text x="707.0" y="653" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">own and compares the solids</text>
+<rect x="927.5" y="596" width="218.5" height="84" rx="6" fill="#ffffff" stroke="#9a7b3c" stroke-width="1.2"/>
+<text x="939.5" y="618" font-size="13.5" fill="#5e4a1f" font-weight="600" text-anchor="start">FieldCraft and Specify PMI</text>
+<text x="939.5" y="637" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">Structural analysis;</text>
+<text x="939.5" y="653" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">tolerance notes on parts</text>
+<rect x="230.0" y="694" width="218.5" height="84" rx="6" fill="#ffffff" stroke="#9a7b3c" stroke-width="1.2"/>
+<text x="242.0" y="716" font-size="13.5" fill="#5e4a1f" font-weight="600" text-anchor="start">Multi-axis verifier</text>
+<text x="242.0" y="735" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">Axis limits, stock, collisions</text>
+<text x="242.0" y="751" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">for declared machines</text>
+<rect x="462.5" y="694" width="218.5" height="84" rx="6" fill="#ffffff" stroke="#9a7b3c" stroke-width="1.2"/>
+<text x="474.5" y="716" font-size="13.5" fill="#5e4a1f" font-weight="600" text-anchor="start">Cutting maths</text>
+<text x="474.5" y="735" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">Chip thickness, forces,</text>
+<text x="474.5" y="751" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">power, tool deflection</text>
+<rect x="695.0" y="694" width="218.5" height="84" rx="6" fill="#fbfbfc" stroke="#9a7b3c" stroke-width="1.2" stroke-dasharray="6 4"/>
+<text x="707.0" y="716" font-size="13.5" fill="#5e4a1f" font-weight="600" text-anchor="start">CAM, post and decoder</text>
+<text x="707.0" y="735" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">Plan operations, write the</text>
+<text x="707.0" y="751" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">program, check it back</text>
+<rect x="927.5" y="694" width="218.5" height="84" rx="6" fill="#fbfbfc" stroke="#9a7b3c" stroke-width="1.2" stroke-dasharray="6 4"/>
+<text x="939.5" y="716" font-size="13.5" fill="#5e4a1f" font-weight="600" text-anchor="start">Device layer (MHS)</text>
+<text x="939.5" y="735" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">The only part that may</text>
+<text x="939.5" y="751" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">talk to a machine</text>
+<line x1="480" y1="792" x2="480" y2="818" stroke="#52606d" stroke-width="1.6" marker-end="url(#head)"/>
+<line x1="923" y1="792" x2="923" y2="818" stroke="#52606d" stroke-width="1.6" marker-end="url(#head)"/>
+<rect x="40" y="820" width="1120" height="112" rx="10" fill="#eceef2" stroke="#5b6676" stroke-width="1"/>
+<text x="58" y="848" font-size="15" fill="#333c48" font-weight="700" text-anchor="start">Stores</text>
+<text x="58" y="868" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">Nothing is overwritten</text>
+<rect x="230.0" y="834" width="218.5" height="84" rx="6" fill="#ffffff" stroke="#5b6676" stroke-width="1.2"/>
+<text x="242.0" y="856" font-size="13.5" fill="#333c48" font-weight="600" text-anchor="start">Artifact store</text>
+<text x="242.0" y="875" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">Each file once, under the</text>
+<text x="242.0" y="891" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">SHA-256 of its bytes</text>
+<rect x="462.5" y="834" width="218.5" height="84" rx="6" fill="#ffffff" stroke="#5b6676" stroke-width="1.2"/>
+<text x="474.5" y="856" font-size="13.5" fill="#333c48" font-weight="600" text-anchor="start">Event log</text>
+<text x="474.5" y="875" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">Append-only per tenant;</text>
+<text x="474.5" y="891" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">each entry names the last</text>
+<rect x="695.0" y="834" width="218.5" height="84" rx="6" fill="#ffffff" stroke="#5b6676" stroke-width="1.2"/>
+<text x="707.0" y="856" font-size="13.5" fill="#333c48" font-weight="600" text-anchor="start">Revision graph</text>
+<text x="707.0" y="875" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">A revision's id is the hash</text>
+<text x="707.0" y="891" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">of its contents</text>
+<rect x="927.5" y="834" width="218.5" height="84" rx="6" fill="#ffffff" stroke="#5b6676" stroke-width="1.2"/>
+<text x="939.5" y="856" font-size="13.5" fill="#333c48" font-weight="600" text-anchor="start">Evidence ledger</text>
+<text x="939.5" y="875" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">Reports tied to the exact</text>
+<text x="939.5" y="891" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">inputs they depend on</text>
+<text x="40" y="958" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">Rust: hub, stores, gateway, geometry, verifier.  Python: agent side and the SolidCraft, build123d, FieldCraft and Specify PMI workers.  No real machine or live model has been used yet.</text>
+</svg>
