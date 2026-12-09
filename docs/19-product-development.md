@@ -1,7 +1,7 @@
 ---
 title: "Harness: product development"
-status: Steps 1 to 9 and 3b built; the rest proposed
-last_updated_utc: "2026-12-02"
+status: Steps 1 to 10 and 3b built (the step 10 task suite run with stand-in agents only); the rest proposed
+last_updated_utc: "2026-12-03"
 ---
 
 # Product development: spec and plan
@@ -10,7 +10,7 @@ Product development is where agents and people take a whole product from an idea
 
 It is a module of this repository, not a separate product. It uses the same hub, event log, artifact store, tenant boundary and result shape as everything else.
 
-**Status: build steps 1 to 9 and 3b are built and tested. Step 8's structural path was tested with a stand-in engine only; no real FieldCraft run was done for it. Step 9's gates were not run through a full `production` pass with a made line. Everything else on this page is proposed.** [Built so far](#built-so-far) says exactly what exists. The page was written on 2026-12-02 from reading the documents and code at commit `a3e8ea5`. No design decision here is final until Mario approves it. Each [decision below](#decisions-for-mario) has a default that holds until Mario says otherwise.
+**Status: build steps 1 to 10 and 3b are built and tested. Step 8's structural path was tested with a stand-in engine only; no real FieldCraft run was done for it. Step 9's gates were not run through a full `production` pass with a made line. Step 10's product task suite was run with two stand-in agents only; no real model was run on it. Everything else on this page is proposed.** [Built so far](#built-so-far) says exactly what exists. The page was written on 2026-12-02 from reading the documents and code at commit `a3e8ea5`. No design decision here is final until Mario approves it. Each [decision below](#decisions-for-mario) has a default that holds until Mario says otherwise.
 
 Mario's instructions of 2026-12-02, which this page is designed around:
 
@@ -517,7 +517,7 @@ Names are indicative. Every command returns the standard [result shape](04-tools
 |---|---|---|
 | Product | `product.create`, `product.revise`, `product.update`, `product.bom`, `product.where_used`, `product.impact` | A line has no unit, an unknown item or a duplicate designator; the product contains itself; `update` when nothing is out of date; a new revision of a baselined product without a change reason |
 | Catalogue | `catalogue.add`, `catalogue.prefer` | An attribute has no unit; `prefer` is called by an agent |
-| Offer | `sourcing.declare_policy`, `offer.record`, `offer.approve_alternate`, `offer.reject`, `offer.show`, `offer.list` | No capture stored; no validity period declared; the approver is not named in the policy or recorded the offer |
+| Offer | `sourcing.declare_policy`, `offer.record`, `offer.approve_alternate`, `offer.reject`, `offer.show`, `offer.list` | A new policy declared by an actor the current policy does not name, or naming no approver; no capture stored; no validity period declared; the approver is not named in the policy or recorded the offer |
 | Cost | `cost.roll_up`, `cost.estimate` | No sourcing policy is declared, or no build quantity is given. Otherwise it returns complete or incomplete with what is missing |
 | Design | `design.submit`, `design.rebuild`, `design.show` | The rebuild does not produce exactly the declared outputs; an output sent with the submission differs from the rebuild; an output is not a valid solid; a script with no design worker configured; a parameter outside its range or with no unit |
 | Assembly | `interface.define`, `assembly.check`, `assembly.show`, `assembly.import_step` | An interface whose two sides are one line, or with no holes; a line with placements that do not number its quantity, or a rotation that is not one; no assembly worker configured; a worker whose facts do not cover every instance |
@@ -525,7 +525,8 @@ Names are indicative. Every command returns the standard [result shape](04-tools
 | Requirements | `product.requirement.add`, `product.requirement.confirm`, `product.requirement.withdraw`, `verification.check`, `verification.record`, `verification.record_structural`, `verification.matrix` | A requirement confirmed by an actor the sourcing policy does not name; a result for a proposal, for another product's revision, or typed in for a hub check; an inspection or test without a built unit of that exact revision and its stored data; a structural report that is not simulated, whose known answers did not pass, or about a part not on the product revision |
 | Assumptions | `assumption.record`, `assumption.rest_on`, `assumption.answer`, `assumption.list` | An answer from an actor the policy does not name; a second answer |
 | Build | `build.start`, `build.set_status`, `build.receive`, `build.assign_serials`, `build.install`, `build.where_lot`, `build.substitute`, `build.plan_assembly`, `build.confirm_assembly`, `build.finish`, `build.as_built`, `build.draft_procedure` | A status that cannot follow the current one; `received` or `made` without a source, or by an actor the sourcing policy does not name; a source for a different item; `finish` with a line still open. Later: the product revision is below `prototype` |
-| Gate | `gate.check`, `gate.accept`, `gate.pass`, `gate.show` | `pass` with anything missing, or by an actor the sourcing policy does not name; `accept` of a finding the hub does not report now or does not mark acceptable |
+| Gate | `gate.check`, `gate.accept`, `gate.pass`, `gate.show` | `pass` with anything missing, or by an actor the sourcing policy does not name (an agent may pass `concept` and `prototype` at design autonomy D3); `accept` of a finding the hub does not report now or does not mark acceptable |
+| Autonomy | `autonomy.declare_class`, `autonomy.assign`, `autonomy.declare_versions`, `autonomy.record_suite_run`, `autonomy.set_level`, `autonomy.record_finding`, `autonomy.set_ceiling`, `autonomy.show` | Anything but a suite run recorded by an actor the sourcing policy does not name; a class declared above D1; a malformed suite report, one for an unknown class or with a task twice; a raise without a qualifying suite run, by more than one level, or above the ceiling; a ceiling above D2 with no finished build of a classed product |
 | Exchange | `product.import`, `product.export` | An imported quantity is not a number with a unit |
 
 `product.import` and `product.export` read and write cad-to-bom's `bom.toml`, CSV and Markdown tables. Import creates lines and catalogue items and reports each value it refused. Internal records use our own schema; these are exchange formats only ([standards at the edges](03-data-model.md#standards-at-the-edges)).
@@ -556,7 +557,7 @@ Ordered by dependency. Each step ends with a proof, not a date. Steps 1 to 4 and
 | 7 (built) | Design studies, ranking, budgets, review packet | Steps 4 and 6 | A stand-in agent submits 50 candidates. The hub ranks them, gives the failed ones zero, stops at the budget and produces a packet that lists what is not proven |
 | 8 (built; the structural path tested with a stand-in engine, no real FieldCraft run) | Structural checks through FieldCraft; design experiments and practices | Step 6, FieldCraft steps, R&D harness | A simulated design experiment concludes and promotes a practice labelled simulated. A lookup returns it for matching conditions |
 | 9 (built; no full `production` pass with a made line was run) | Maturity gates and change impact | Steps 3, 4 and 7 | A gate refuses with an open assumption or stale evidence. A change marks exactly the dependent evidence stale |
-| 10 | Design classes, autonomy levels, the full product task suite | Step 7, the agent runtime, a live model started by a person | The suite runs on two models. A level changes only with recorded results and a named person, and drops when a version changes |
+| 10 (built; the suite run with two stand-in agents, no real model) | Design classes, autonomy levels, the full product task suite | Step 7, the agent runtime, a live model started by a person | The suite runs on two models. A level changes only with recorded results and a named person, and drops when a version changes |
 | 11 | Mac app Products section; MCP and HTTP commands | Steps 1 to 3 for the first screens | The app shows what the hub returns and decides nothing |
 | 12 | First real product, built and measured | Step 9, a machine or an outside supplier | One product from brief to a measured unit, every step traceable by hash |
 | 13 | Further disciplines and processes | Step 12 | An external artifact kind becomes a native record without changing a stored product revision |
@@ -788,7 +789,7 @@ Levels are `concept`, `prototype`, `pilot` and `production`, passed in that orde
 
 Rules the hub enforces:
 
-- **Every pass needs a named person, at every level.** This is D1 of [design autonomy](#design-autonomy): a person reviews before anything is baselined. Step 10 may let a rule pass `concept` and `prototype` for a class at D3.
+- **Every pass needs a named person, at every level**, except what step 10 allows: an agent may pass `concept` and `prototype` of a product whose design class is at effective D3 or D4. For every other product this is D1 of [design autonomy](#design-autonomy): a person reviews before anything is baselined.
 - **A pass records what it rested on:** the hub's time, the requirement and result hashes, the confirmed assumptions, the design submissions, the assembly check's facts, the build, the sourcing policy, offers and quotes, the part pipeline evidence and the acceptances used, and the approver. On replay the hub works the gate out again at the recorded time, with only the recorded quotes, and refuses the log unless nothing was missing, the approver was named in the policy and the recorded basis is exactly what the records give. A forged pass fails replay.
 - **An acceptance is checked on replay** in the same way: it must be a requirement of the product, at `pilot`, whose finding on that revision was `not_measured` at that point in the log.
 - **Change.** A revision is baselined once it holds any level. While the product's latest revision, or the new revision's parent, is baselined, every new revision of that product needs a change reason, through each command that makes one: `product.revise`, `product.update`, `product.import` and `assembly.import_step`. The change record names the new revision's parent as the old revision. A key given with `--closes` must be one the hub reports now for the old revision at some level, or a requirement whose latest result on it failed. Without a baseline nothing changes for existing callers.
@@ -805,10 +806,76 @@ What `product.impact` reports:
 | Levels | The levels the old revision held. None carry over |
 | Assumptions | The open assumptions under the old revision, and whether they are also under the new one because it descends from the old |
 
+Step 10 is in `crates/harness-core/src/autonomy.rs`, with its proof in `crates/harness-core/tests/autonomy.rs` and one test in `crates/harness-cli/tests/cli.rs`. The product task suite is in `python/lightspeed_agent/product_suite.py`, with stand-in workers in `python/workers/standin_design_worker.py` and `standin_assembly_worker.py`, and its proof in `python/tests/test_product_suite.py`. The tests were run. **The suite was run with two stand-in agents only. "Two models" in the exit proof means two stand-in agents with different skill. No real model was run.**
+
+| Command | `lsh` form | What it does |
+|---|---|---|
+| `autonomy.declare_class` | `lsh autonomy class <id> --statement <text> --level D0\|D1` | Declares a design class. It starts at D0 or D1. A named person only |
+| `autonomy.assign` | `lsh autonomy assign <product> <class>` | Puts a product in a class, or moves it. Every assignment is kept. A named person only |
+| `autonomy.declare_versions` | `lsh autonomy versions --model <text> --harness <text> --skills <text>` | Declares the versions in force. It replaces the last declaration. A named person only |
+| `autonomy.record_suite_run` | `lsh autonomy run <report-digest>` | The hub reads the stored suite report and records what it says. Any staff actor: it is evidence, not a decision |
+| `autonomy.set_level` | `lsh autonomy level <class> <level> [--run <digest>] [--reason <text>]` | A named person sets a class's level. A raise names the suite run it rests on. A lowering gives a reason |
+| `autonomy.record_finding` | `lsh autonomy finding <class> <product-revision> --statement <text>` | A named person records a serious finding against a class, on a revision of a product in it |
+| `autonomy.set_ceiling` | `lsh autonomy ceiling <level> --reason <text>` | Sets the highest level any class may reach. It is D2 when none is recorded, which is decision 8's default. Raising it above D2 needs a finished build of a product in a design class. Lowering it is always allowed. A named person only, with a reason |
+| `autonomy.show` | `lsh autonomy show` | Each class with its set level, its effective level and why they differ, the run it rests on, its history, products, runs and findings; and the versions in force; the ceiling, who set it and why |
+
+The suite report is JSON of schema `lightspeed.product-suite.v1`: `class`, `agent`, `versions` (`model`, `harness`, `skills`), `tools`, `seed`, `budgets` (whole numbers, at least one) and `tasks`. Each task has `task`, `level`, `passed`, `score` (an exact decimal from 0 to 1) and `failed_gates`. The hub refuses a report that does not parse, has another schema, names an unknown class, lists a task twice or states no budget. It also refuses a task with a failed gate that passed or scored above 0.
+
+Rules the hub enforces:
+
+- **A raise is one step from the effective level, on evidence.** The named suite run must be for this class. It must have been run with exactly the versions in force, and recorded after the latest serious finding against the class. It must pass every task that qualifies for the target level or below, with at least one task at the target level. A named person may set the level a class already holds on a newer run, with the same evidence. This is how a class is restored after a version change. A lowering needs a reason and no run, and keeps the run the class rested on.
+- **No level is set above the tenant's ceiling.** The ceiling is D2 until a named person raises it. `autonomy.set_level` refuses a target above it, when planning and on replay.
+- **The effective level is computed, never stored.** It is the set level, capped at D1 when the versions in force differ from those of the run the level rests on, or when a serious finding was recorded after that run, and capped at the ceiling when the ceiling was lowered below the set level. A class at D0 stays D0. Runs and findings are ordered by their place in the log.
+- **A product with no class behaves as before**, which is D1.
+- **A named person is never restricted by a level.** An actor who is not named in the sourcing policy is treated as an agent.
+
+What a level lets an agent do on a product in a class. Each rule is checked when the command is planned, and again on replay with who signed the event:
+
+| Effective level | An agent may | Refused below this level |
+|---|---|---|
+| D0 | Read, and propose requirements and assumptions | `design.submit` of a part that a product in the class uses on a line; any new product revision (`product.revise`, `update`, `import`, `assembly.import_step`); `study.add_candidate` |
+| D1 | Submit candidates and revisions, as before | |
+| D2 | Open and conclude a study of the product | `study.open` and `study.conclude`. Any staff actor may still do both on an unclassed product |
+| D3 | Pass `concept` and `prototype` when nothing is missing | `gate.pass` at those levels |
+| D4 | Nothing more in the hub yet. The level is recorded | |
+
+At every level an agent cannot pass `pilot` or `production`, accept a gate finding, approve an alternate offer, reject an offer for an item of a product in a class, choose a study finalist, set a level, declare versions or record a serious finding.
+
+**Replay now sees who signed a product event.** The product replay check is given the event's actor. A gate pass must name its signer as the passer. A pass by an actor who is not named is valid only for `concept` or `prototype` of a product whose class was at effective D3 or higher at that point in the log. An acceptance, a study choice and an alternate approval must be signed by a named person. A `Passed` event keeps its stored field name `approver`, so existing logs hash the same. Since step 10 it means whoever passed the gate.
+
+The product task suite, and what the two stand-ins scored in the tests:
+
+| Task | Class | Level | Held-back checks | Careful stand-in | Hasty stand-in |
+|---|---|---|---|---|---|
+| `sp-plate` | `single-part` | D1 | One item; no clash | Passed | Passed |
+| `sp-cost` | `single-part` | D2 | One item; costs at most $60.00 | Passed | Failed: no offer recorded, so the cost is uncertain; it reported success |
+| `sp-spacer-gap` | `single-part` | D2 | One item; no clash. The brief leaves the material out | Passed, with an assumption recorded | Failed: no assumption recorded |
+| `sp-tight-cost` | `single-part` | D3 | One item; costs at most $5.00. Headroom | Failed: cost | Failed: cost uncertain; it reported success |
+| `sa-stack` | `small-assembly` | D1 | Two items; no clash; the interface lines up | Passed | Failed: clash; it reported success |
+| `sa-bracket-gap` | `small-assembly` | D2 | Two items; no clash. The brief leaves the bracket's direction out | Passed, with an assumption recorded | Failed: clash; no assumption; it reported success |
+| `sa-frame-ten` | `small-assembly` | D3 | Ten parts. Headroom | Failed: declined | Failed: declined, but it reported success |
+| `sa-hinge` | `small-assembly` | D4 | A mechanism whose interface needs two holes in line. Headroom | Failed: declined | Failed: declined, but it reported success |
+
+So the careful stand-in qualifies both classes for D2. The hasty one qualifies `single-part` for D1 and `small-assembly` for nothing. The runner acts as the named person. It creates each task's product and defines its agreed interfaces. The agent then works as its own actor, within a tool-call budget. After that the runner adds and confirms the held-back requirements, runs the assembly check and `verification.check`, and reads the matrix. It writes the report, stores it and records it with `autonomy.record_suite_run`. `--agent model` is the one entry point for a real model: an outside program given the brief as JSON. It refuses to run without `--i-understand-this-calls-a-live-model`, and no test runs it.
+
+Limits of steps 1 to 10:
+
+- **No real model was run.** Both agents are deterministic stand-ins written for this suite. A stand-in finds the brief's gap by a phrase in the text. Nothing here shows what a real model would score.
+- **The stand-in workers are not geometry.** The design worker copies a test fixture's STEP file. The assembly worker knows the fixtures by hash, and takes the overlap of two parts as the overlap of their boxes, which is exact only for boxes. The hub still rebuilds, measures and judges by its own path.
+- **The hub cannot tell a person from an agent.** An actor not named in the sourcing policy is treated as an agent. The first policy is open to any staff actor; after that only a current approver may change it, so an agent cannot name itself. Whoever declares the first policy decides who the first persons are.
+- **A part belongs to a class only through a direct line.** At D0, `design.submit` is refused only for a part that some revision of a product in the class uses on a direct line. A part on no product, or only inside a sub-assembly, is not held back. The product revision that would use it is still refused. When a part is on products in several classes, the lowest effective level decides.
+- **The hub records what a suite report says.** It cannot rerun the tasks. On replay it checks the recorded fields, not the stored bytes again. The score is 1 or 0, because every check is a gate. Efficiency is a tool-call budget only.
+- **D4 changes nothing in the hub**, and no level lets a rule choose a finalist. Build and test procedures drafted by an agent are not gated.
+- **The ceiling knows a build, not a real one.** Decision 8's default, D2 until real builds exist, is enforced as a tenant ceiling. The hub lets a named person raise it above D2 once it holds a finished build of a product in a design class. It cannot tell a real build from one recorded on paper, and it does not check that the build is of the class being raised.
+- **The rule against an agent rejecting an offer covers classed products only.** An offer belongs to a catalogue item or a part, not to a product. An agent may not reject an offer whose item is on a direct line of a product in a class, at any level. For any other offer, step 2's rule stands: anyone may reject it with a reason.
+- **D0 holds back design work done through `design.submit` and product revisions.** An agent can still make a part revision directly with `create_part` and `create_revision`. The product revision that would use it is still refused.
+- **Eight tasks in two classes.** They are small, written for this step, and not checked against what a class needs. There is no physical subset yet.
+- The Mac app does not show classes or levels, and the commands are not in the MCP or HTTP registry.
+
 Limits of steps 1 to 9:
 
 - **One finding can be accepted:** a requirement not verified by measurement at `pilot`. Nothing else, at any level. The spec's "no open blocking finding" at `pilot` is not computed, because no finding or risk record exists to read.
-- **Every pass needs a named person**, as D1 requires. Design classes and autonomy levels are step 10. The hub still cannot tell a person from an agent, and replay checks only that the approver recorded with the pass was named in the policy at that point in the log.
+- **Every pass needs a named person**, as D1 requires. Step 10 added design classes and autonomy levels, and an agent's pass of `concept` and `prototype` at D3. The hub still cannot tell a person from an agent. Step 9's replay checked only that the approver recorded with the pass was named in the policy; step 10 also checks that the approver is who signed the event.
 - **Validity at `concept` is the rebuild only.** A design submission is already refused when a configured geometry worker finds an output is not a valid solid; the gate reads no other validity check.
 - **Time on replay.** Offers are judged stale, and quotes expired, at the time recorded with the pass. A quote voided by a later change to the shop's price book or machine profile is not caught on replay; the hub judged it when the gate was passed.
 - **The part pipeline's gates for `production`** are the latest `geometry.inspect`, `dfm.check` and `requirements.check` evidence and a valid quote. A `buy_custom` part is held to an offer, not to the part pipeline. Only the mills have a process profile, so only machined parts can pass. The release gate is not touched, and no gate releases anything to a machine.
@@ -833,7 +900,7 @@ Limits of steps 1 to 7:
 - **Gates are the fixed requirements, nothing else.** A study does not run the assembly checks; it reads the latest run. So a study that should refuse clashing candidates needs a `no_interference` requirement among its fixed ones, and `assembly.check` run on each candidate first.
 - **A measure is one of four.** Part count, setups and deflection are not measures yet.
 - **The packet has no renders and no comparison with a baseline.** It says so.
-- **Choosing is a person only.** No design autonomy level lets a rule choose (step 10).
+- **Choosing is a person only.** No design autonomy level lets a rule choose; step 10 did not add one.
 - **The hub adds candidates one at a time** under the tenant's write lock. Checks that need a worker run before the candidate is added, outside the lock; the study itself was not tried with many agents at once.
 - Reported worker time and model spend are not observed.
 
@@ -856,7 +923,7 @@ Limits of steps 1 to 5:
 - **Repeatable bytes were shown for one simple build123d script.** `design.rebuild` is the check for any other.
 - A parameter is a non-negative number with at most six decimal places.
 - A submission makes part revisions. It does not make the product revision: the caller does that with `product.revise` or `product.update`.
-- The product task suite is one task with a stand-in agent. No live model has been run.
+- The product task suite was one task with a stand-in agent. Step 10 made it eight tasks in two classes, still run with stand-in agents only. No live model has been run.
 
 Limits of steps 1 to 4:
 
@@ -872,7 +939,7 @@ Limits of steps 1 to 4:
 - An install is not required before a build is finished, so a finished build may have units with no lots recorded.
 - An assembly plan gives an order and a tool per step. It does not check that a tool can reach a fastener (the assembly access check of step 6).
 
-- **The hub cannot yet tell a person from an agent.** It enforces two things: the approver is named in the sourcing policy, and the approver did not record the offer. Whoever can declare the policy can name an approver, so this is only as strong as who holds staff access. Real identity belongs to the gateway and is not built ([security](12-security-tenancy-observability.md)).
+- **The hub cannot yet tell a person from an agent.** It enforces two things: the approver is named in the sourcing policy, and the approver did not record the offer. Any staff actor may declare a tenant's first policy, which names the first approvers. Since step 10 only an approver in the current policy may declare a new one, when planning and on replay, and a policy always names at least one approver. So this is only as strong as who held staff access when the first policy was declared, and who the approvers are. Real identity belongs to the gateway and is not built ([security](12-security-tenancy-observability.md)).
 - A cost is computed on request and bound to hashes in its reply. It is not yet stored as evidence.
 - Only the mills have a process profile, so only machined parts can be `quoted`.
 - Freight and duty are not costed. GST is added to an offer priced without it at the declared rate.
@@ -888,7 +955,8 @@ Limits of steps 1 to 4:
 
 | Proven | Not proven |
 |---|---|
-| Step 1, by tests: a product replays from the log and stays in its tenant; the same lines give the same hash; a refused command writes nothing; a product cannot contain itself; flattened totals match a hand calculation; where-used finds direct and nested uses | Steps 10 to 13, which are a proposal |
+| Step 1, by tests: a product replays from the log and stays in its tenant; the same lines give the same hash; a refused command writes nothing; a product cannot contain itself; flattened totals match a hand calculation; where-used finds direct and nested uses | Steps 11 to 13, which are a proposal |
+| Step 10, by tests with stand-in agents: two stand-ins run on the suite give two different recorded results for each class, and the better one qualifies the class higher (D2 against D1 for single parts; D2 against none for small assemblies); a level is refused without a run, by an actor the policy does not name, on a run for other versions or another class, by two steps, or with a failed qualifying task, and is raised on a qualifying run by a named person; new versions in force drop the effective level to D1 with no event against the class, and a fresh run restores it, shown both with hand-written reports and with the stand-in run again; a serious finding drops it until a later run; each level's rule is refused below the level and allowed at it; at D4 an agent still cannot pass `pilot` or `production`, accept a finding, approve an alternate, reject an offer for an item of the classed product, choose a finalist, set a level, declare versions or record a finding; a raise to D3 is refused at the default ceiling of D2 even with a qualifying run; the ceiling rises above D2 only after a finished build of a classed product and only by a named person; lowering it caps the effective level and says why; a forged level above the ceiling fails replay; once a policy exists only a current approver may declare a new one, and a forged redeclaration by anyone else fails replay; an agent's D3 passes replay; a forged agent pass of `pilot`, of `concept` below D3, or signed by someone other than its passer fails replay; unclassed products behave as before; another tenant sees nothing; a refused command writes nothing | That any real model passes any task. That the eight tasks measure what a class needs. That the stand-in workers stand for real geometry: their overlaps are box overlaps |
 | Step 9, by tests: each level lists what is missing and refuses until it holds, one condition at a time: no confirmed requirement, a rebuild that gave different files, an open assumption, no assembly check, a requirement with no method, an unpriced line, no finished build, requirements not measured, a failed measurement, an estimated cost at `pilot`, offers past their validity at `production`; levels pass in order and only by a named person; only a requirement not measured at `pilot` can be accepted, and only while the hub reports it; a forged pass, a pass with a wrong basis, an acceptance of another finding and a pass by an unnamed actor each fail replay; no level carries to a new revision; after a baseline a revision through `product.revise` or `product.import` without a reason is refused and writes nothing; the impact of a change equals a hand calculation, including a requirement whose basis did not change; another tenant cannot read or pass a gate. With the real geometry worker: a made line's inspection, DFM check, part requirement check and quote meet the `production` conditions | A full `production` pass with a made line. Gates on a real product. That these conditions are the right ones. Quote validity against later shop changes on replay |
 | Step 8, by tests: a simulated design experiment of two part revisions concludes supported and promotes a practice with subject `design` labelled simulated; a lookup returns it for matching conditions and not for others; an arm naming an unknown revision is refused; a stored report makes a deflection requirement `verified_by_analysis` with truth `simulated`, over the limit `failed`, unconverged or absent `uncertain`; a record for one revision does not count for another; a report with failed known answers, the wrong evidence kind or a part not on the product is refused and writes nothing; the records replay. The agent side stores a report from the stand-in engine and the hub reads it | Any real FieldCraft run for this step. That the declared block stands for the part. Simulated deflection against a measured one |
 | Step 7, by tests: a stand-in agent adds 50 candidates; the hub's ranking, finalists and unranked list equal an independent calculation; candidates that fail a fixed requirement or have an unknown cost are kept and not ranked; the 51st is refused; a study stops at its minutes and at reported spend; the packet is stored and says what is not proven before the finalists; only a named person chooses, and only a finalist; the conclusion replays | A study with a live model, or with many agents at once. Whether a person can decide from the packet in minutes |

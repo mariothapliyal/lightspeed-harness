@@ -201,3 +201,8 @@ name_id!(
     "A design study, unique within its tenant."
 );
 name_id!(StepId, "step id", "A stable step within a procedure.");
+name_id!(
+    DesignClassId,
+    "design class id",
+    "A design class, declared as data, unique within its tenant."
+);

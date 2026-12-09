@@ -186,6 +186,10 @@ class Hub:
 
     # Commands. Each returns the hub's result; a refusal has ok == False.
 
+    def command(self, args: Sequence[str]) -> ToolResult:
+        """Any `lsh` command, given as its arguments, answered in the result shape."""
+        return self._command(list(args))
+
     def create_part(self, part: str, name: str) -> ToolResult:
         return self._command(["create-part", "--", part, name])
 

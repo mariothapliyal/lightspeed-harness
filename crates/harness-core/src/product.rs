@@ -12,6 +12,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{json, Value};
 
 use crate::assembly::{AssemblyCommand, AssemblyEvent, AssemblyState, Placement};
+use crate::autonomy::{AutonomyCommand, AutonomyEvent, AutonomyState};
 use crate::build::{BuildCommand, BuildEvent, BuildState};
 use crate::canonical;
 use crate::design::{DesignCommand, DesignEvent, DesignState};
@@ -311,6 +312,11 @@ pub enum ProductEvent {
     Gate {
         record: GateEvent,
     },
+    /// A design class, an assignment, the versions in force, a suite run, a
+    /// level or a serious finding.
+    Autonomy {
+        record: AutonomyEvent,
+    },
 }
 
 impl ProductEvent {
@@ -333,6 +339,7 @@ impl ProductEvent {
             Self::Assembly { record } => record.artifact().into_iter().collect(),
             Self::Study { record } => record.artifact().into_iter().collect(),
             Self::Gate { .. } => Vec::new(),
+            Self::Autonomy { record } => record.artifact().into_iter().collect(),
         }
     }
 }
@@ -397,6 +404,8 @@ pub enum ProductCommand {
     Study(StudyCommand),
     /// A maturity gate command.
     Gate(GateCommand),
+    /// A design class, autonomy level or suite run command.
+    Autonomy(AutonomyCommand),
     /// What a change from one revision to another makes stale. Reads only.
     Impact {
         from: Digest,
@@ -461,6 +470,9 @@ pub struct ProductState {
     /// Maturity gates passed, findings accepted and changes recorded.
     #[serde(default, skip_serializing_if = "GateState::is_empty")]
     pub gates: GateState,
+    /// Design classes, autonomy levels, versions in force and suite runs.
+    #[serde(default, skip_serializing_if = "AutonomyState::is_empty")]
+    pub autonomy: AutonomyState,
 }
 
 impl ProductState {
@@ -474,6 +486,7 @@ impl ProductState {
             && self.assembly.is_empty()
             && self.studies.is_empty()
             && self.gates.is_empty()
+            && self.autonomy.is_empty()
     }
 
     pub fn check_limits(record: &ProductEvent) -> Result<()> {
@@ -495,7 +508,8 @@ impl ProductState {
             | ProductEvent::Design { .. }
             | ProductEvent::Assembly { .. }
             | ProductEvent::Study { .. }
-            | ProductEvent::Gate { .. } => Ok(()),
+            | ProductEvent::Gate { .. }
+            | ProductEvent::Autonomy { .. } => Ok(()),
             ProductEvent::RevisionCreated { content, .. } => {
                 if content.lines.len() > MAX_LINES {
                     return Err(Error::invalid(
@@ -542,6 +556,7 @@ impl ProductState {
             }
             ProductEvent::Study { record } => self.studies.check(record, self, &tenant.artifacts),
             ProductEvent::Gate { record } => self.check_gate(record, tenant),
+            ProductEvent::Autonomy { record } => self.autonomy.check(record, self, tenant),
         }
     }
 
@@ -714,6 +729,7 @@ impl ProductState {
             ProductEvent::Assembly { record } => self.assembly.apply(record, actor, at_ms),
             ProductEvent::Study { record } => self.studies.apply(record, actor, at_ms),
             ProductEvent::Gate { record } => self.gates.apply(record, actor, at_ms),
+            ProductEvent::Autonomy { record } => self.autonomy.apply(record, actor, at_ms),
             ProductEvent::Created { product, name } => {
                 self.products.insert(
                     product.clone(),
@@ -929,6 +945,7 @@ impl ProductState {
             }
             ProductCommand::Verify(command) => self.plan_verification(command, tenant, env),
             ProductCommand::Gate(command) => self.plan_gate(command, tenant, env),
+            ProductCommand::Autonomy(command) => self.plan_autonomy(command),
             ProductCommand::Impact { from, to } => Ok((Vec::new(), self.impact(&from, &to, env)?)),
             ProductCommand::Export {
                 revision,
@@ -970,6 +987,7 @@ impl ProductState {
             | ProductCommand::Assembly(_)
             | ProductCommand::Study(_)
             | ProductCommand::Gate(_)
+            | ProductCommand::Autonomy(_)
             | ProductCommand::Impact { .. }
             | ProductCommand::Verify(_) => Err(Error::invalid(
                 "product command",

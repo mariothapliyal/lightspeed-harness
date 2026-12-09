@@ -197,7 +197,10 @@ pub enum GateEvent {
     Passed {
         product_revision: Digest,
         level: Level,
-        /// The named person who decided it.
+        /// Who passed the gate: a named person, or since step 10 an agent at
+        /// design autonomy D3 or above for `concept` and `prototype`. The
+        /// serialised name is kept so stored logs hash the same. It must be
+        /// the event's actor.
         approver: ActorId,
         basis: Box<Basis>,
     },
@@ -1255,7 +1258,11 @@ impl ProductState {
                         ),
                     ));
                 }
-                self.sourcing.require_approver(approver, "pass a gate")?;
+                // A named person, or an agent at design autonomy D3 or above
+                // for `concept` and `prototype`. `approver` keeps its stored
+                // name; it is whoever passed the gate, and must be the
+                // event's actor (checked with the actor in `check_actor`).
+                self.may_pass(approver, product_revision, *level)?;
                 let mut valid_quotes = Vec::new();
                 for quote in &basis.quotes {
                     let (digest, content) = tenant
@@ -1411,7 +1418,7 @@ impl ProductState {
                 ))
             }
             GateCommand::Pass { revision, level } => {
-                self.sourcing.require_approver(env.actor, "pass a gate")?;
+                self.may_pass(env.actor, &revision, level)?;
                 if self.gates.holds(&revision, level) {
                     return Err(Error::invalid(
                         "gate",

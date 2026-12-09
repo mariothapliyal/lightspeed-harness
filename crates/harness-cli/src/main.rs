@@ -12,6 +12,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use clap::{Args, Parser, Subcommand};
 use harness_core::artifact::MAX_ARTIFACT_BYTES;
 use harness_core::assembly::AssemblyCommand;
+use harness_core::autonomy::{AutonomyCommand, ClassContent, DesignLevel, Versions};
 use harness_core::build::{BuildCommand, LineRef, Source as BuildSource};
 use harness_core::design::{
     DesignCommand, FileBytes, Parameter, Prediction, SourceInput, SubmitInput,
@@ -27,8 +28,8 @@ use harness_core::sourcing::SourcingCommand;
 use harness_core::study::{Spend, StudyCommand};
 use harness_core::verification::VerificationCommand;
 use harness_core::{
-    ActorId, BuildId, CatalogueId, Command, Context, Digest, Error, ExperimentId, Hub, Length,
-    LengthUnit, PartId, PracticeId, ProductId, Role, StudyId, TenantId,
+    ActorId, BuildId, CatalogueId, Command, Context, DesignClassId, Digest, Error, ExperimentId,
+    Hub, Length, LengthUnit, PartId, PracticeId, ProductId, Role, StudyId, TenantId,
 };
 use harness_gateway::http::{Credentials, HttpServer, DEFAULT_MAX_BODY_BYTES};
 use harness_gateway::{mcp, Identity};
@@ -170,6 +171,9 @@ enum Action {
     /// Check, accept findings of and pass a product revision's maturity gates.
     #[command(subcommand)]
     Gate(Gate),
+    /// Design classes, autonomy levels, versions in force and suite runs.
+    #[command(subcommand)]
+    Autonomy(Autonomy),
     /// Hand in a design for the hub to rebuild and check.
     #[command(subcommand)]
     Design(Design),
@@ -722,6 +726,125 @@ fn gate(action: Gate) -> Result<Request, Error> {
     };
     Ok(Request::Command(Box::new(Command::Product(
         ProductCommand::Gate(command),
+    ))))
+}
+
+#[derive(Subcommand)]
+enum Autonomy {
+    /// Declare a design class. It starts at D0 or D1. Only a person named in the sourcing policy may.
+    Class {
+        class: String,
+        /// What the class covers, for example "bolted assembly of up to ten parts".
+        #[arg(long)]
+        statement: String,
+        /// D0 or D1.
+        #[arg(long)]
+        level: String,
+    },
+    /// Assign a product to a design class, or move it to another. Only a named person may.
+    Assign { product: String, class: String },
+    /// Declare the model, harness and skills versions in force. Only a named person may.
+    Versions {
+        #[arg(long)]
+        model: String,
+        #[arg(long)]
+        harness: String,
+        #[arg(long)]
+        skills: String,
+    },
+    /// Record a suite run: the hub reads the stored suite report. Any staff actor may.
+    Run {
+        /// The digest of the stored suite report.
+        report: String,
+    },
+    /// Set a class's level. A raise names the suite run it rests on; a lowering gives a reason. Only a named person may.
+    Level {
+        class: String,
+        /// D0, D1, D2, D3 or D4.
+        level: String,
+        #[arg(long)]
+        run: Option<String>,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Record a serious finding against a class, on a product revision. Only a named person may.
+    Finding {
+        class: String,
+        revision: String,
+        #[arg(long)]
+        statement: String,
+    },
+    /// Set the highest level any class may reach. Above D2 needs a finished build of a product in a class. Only a named person may.
+    Ceiling {
+        /// D0, D1, D2, D3 or D4.
+        level: String,
+        #[arg(long)]
+        reason: String,
+    },
+    /// Show each class with its set and effective level, the evidence, products, runs and findings.
+    Show,
+}
+
+fn autonomy(action: Autonomy) -> Result<Request, Error> {
+    let class_id = |text: &str| DesignClassId::parse(text);
+    let command = match action {
+        Autonomy::Class {
+            class,
+            statement,
+            level,
+        } => AutonomyCommand::DeclareClass {
+            class: class_id(&class)?,
+            content: ClassContent {
+                statement,
+                level: DesignLevel::parse(&level)?,
+            },
+        },
+        Autonomy::Assign { product, class } => AutonomyCommand::Assign {
+            product: ProductId::parse(&product)?,
+            class: class_id(&class)?,
+        },
+        Autonomy::Versions {
+            model,
+            harness,
+            skills,
+        } => AutonomyCommand::DeclareVersions {
+            versions: Versions {
+                model,
+                harness,
+                skills,
+            },
+        },
+        Autonomy::Run { report } => AutonomyCommand::RecordSuiteRun {
+            report: Digest::parse(&report)?,
+        },
+        Autonomy::Level {
+            class,
+            level,
+            run,
+            reason,
+        } => AutonomyCommand::SetLevel {
+            class: class_id(&class)?,
+            level: DesignLevel::parse(&level)?,
+            run: run.as_deref().map(Digest::parse).transpose()?,
+            reason,
+        },
+        Autonomy::Finding {
+            class,
+            revision,
+            statement,
+        } => AutonomyCommand::RecordFinding {
+            class: class_id(&class)?,
+            product_revision: Digest::parse(&revision)?,
+            statement,
+        },
+        Autonomy::Ceiling { level, reason } => AutonomyCommand::SetCeiling {
+            level: DesignLevel::parse(&level)?,
+            reason,
+        },
+        Autonomy::Show => AutonomyCommand::Show,
+    };
+    Ok(Request::Command(Box::new(Command::Product(
+        ProductCommand::Autonomy(command),
     ))))
 }
 
@@ -1696,6 +1819,7 @@ fn request(action: Action, actor: &ActorId) -> Result<Request, Error> {
         Action::Design(action) => return design(action),
         Action::Study(action) => return study(action),
         Action::Gate(action) => return gate(action),
+        Action::Autonomy(action) => return autonomy(action),
         Action::Assembly(action) => return assembly(action),
         Action::Requirement(action) => return requirement(action),
         Action::Assume(action) => return assume(action),

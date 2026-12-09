@@ -13,6 +13,7 @@ use serde_json::json;
 
 use crate::artifact::{ArtifactStore, FsArtifactStore};
 use crate::assembly::{AssemblyCommand, AssemblyWorker};
+use crate::autonomy::AutonomyCommand;
 use crate::build::BuildCommand;
 use crate::canonical;
 use crate::design::{DesignCommand, DesignWorker};
@@ -243,6 +244,14 @@ impl Command {
         Self::Product(ProductCommand::Gate(GateCommand::Accept { .. })) => "gate.accept",
         Self::Product(ProductCommand::Gate(GateCommand::Pass { .. })) => "gate.pass",
         Self::Product(ProductCommand::Gate(GateCommand::Show { .. })) => "gate.show",
+        Self::Product(ProductCommand::Autonomy(AutonomyCommand::DeclareClass { .. })) => "autonomy.declare_class",
+        Self::Product(ProductCommand::Autonomy(AutonomyCommand::Assign { .. })) => "autonomy.assign",
+        Self::Product(ProductCommand::Autonomy(AutonomyCommand::DeclareVersions { .. })) => "autonomy.declare_versions",
+        Self::Product(ProductCommand::Autonomy(AutonomyCommand::RecordSuiteRun { .. })) => "autonomy.record_suite_run",
+        Self::Product(ProductCommand::Autonomy(AutonomyCommand::SetLevel { .. })) => "autonomy.set_level",
+        Self::Product(ProductCommand::Autonomy(AutonomyCommand::RecordFinding { .. })) => "autonomy.record_finding",
+        Self::Product(ProductCommand::Autonomy(AutonomyCommand::SetCeiling { .. })) => "autonomy.set_ceiling",
+        Self::Product(ProductCommand::Autonomy(AutonomyCommand::Show)) => "autonomy.show",
         Self::Product(ProductCommand::Impact { .. }) => "product.impact",
         Self::Product(ProductCommand::Import { .. }) => "product.import",
         Self::Product(ProductCommand::Export { .. }) => "product.export",
@@ -983,7 +992,28 @@ impl Hub {
                 }
                 let command = match command {
                     ProductCommand::Design(design) => {
+                        if let DesignCommand::Submit(input) = &design {
+                            // Refused before the worker runs: design autonomy D0.
+                            state.products.agent_may_submit(
+                                &context.actor,
+                                input.outputs.values(),
+                                state,
+                            )?;
+                        }
                         return self.plan_design(context, state, design);
+                    }
+                    ProductCommand::Autonomy(AutonomyCommand::RecordSuiteRun { report }) => {
+                        // The hub reads the stored report itself; the caller states nothing.
+                        if !state.artifacts.contains_key(&report) {
+                            return Err(Error::not_found("artifact", &report));
+                        }
+                        let bytes = self.artifacts.get(&context.tenant, &report)?;
+                        let (records, result) = state.products.plan_suite_run(report, &bytes)?;
+                        let mut plan = Plan::new(result);
+                        for record in records {
+                            plan = plan.event(EventKind::Product { record });
+                        }
+                        return Ok(plan);
                     }
                     ProductCommand::Assembly(assembly) => {
                         return self.plan_assembly(context, state, shop, assembly);
