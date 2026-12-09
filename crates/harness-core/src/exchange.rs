@@ -606,6 +606,7 @@ impl ProductState {
                 quantity,
                 route,
                 note: row.note.clone().filter(|note| !note.trim().is_empty()),
+                placements: Vec::new(),
             });
         }
         if imported.is_empty() {

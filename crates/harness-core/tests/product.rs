@@ -108,6 +108,7 @@ fn line(designator: &str, item: Item, value: &str, unit: Unit, route: Route) -> 
         },
         route,
         note: None,
+        placements: Vec::new(),
     }
 }
 

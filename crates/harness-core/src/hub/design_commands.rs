@@ -101,6 +101,7 @@ impl Hub {
             source,
             parameters,
             outputs: declared,
+            materials,
             predictions,
             claimed,
         } = input;
@@ -121,11 +122,15 @@ impl Hub {
             ));
         }
         check_parameters(&parameters)?;
-        for name in predictions.keys().chain(claimed.keys()) {
+        for name in predictions
+            .keys()
+            .chain(claimed.keys())
+            .chain(materials.keys())
+        {
             if !declared.contains_key(name) {
                 return Err(Error::invalid(
                     "design submission",
-                    format!("{name} is predicted or claimed but is not a declared output"),
+                    format!("{name} is given a prediction, a claim or a material but is not a declared output"),
                 ));
             }
         }
@@ -287,7 +292,10 @@ impl Hub {
                 .and_then(|record| record.revisions.last());
             let unchanged = latest
                 .and_then(|revision| state.revisions.get(revision))
-                .is_some_and(|content| content.artifacts == artifacts);
+                .is_some_and(|content| {
+                    content.artifacts == artifacts
+                        && content.material.as_ref() == materials.get(&name)
+                });
             let revision = match (latest, unchanged) {
                 (Some(latest), true) => latest.clone(),
                 _ => {
@@ -301,7 +309,7 @@ impl Hub {
                         part: part.clone(),
                         parent: latest.cloned(),
                         artifacts,
-                        material: None,
+                        material: materials.get(&name).cloned(),
                         quantity: None,
                         units: BTreeMap::new(),
                     };

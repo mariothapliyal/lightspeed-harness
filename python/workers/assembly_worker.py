@@ -1,0 +1,211 @@
+"""Assembly worker: reports geometry facts about placed parts, and splits a
+STEP assembly into its distinct parts.
+
+Run by the hub's process runner as: assembly_worker.py <workdir>
+
+request.json is one of:
+  {"mode": "facts", "parts": [{"file": "parts/0.step", "placements": [[[r,r,r,t],[r,r,r,t],[r,r,r,t]], ...]}, ...]}
+  {"mode": "read", "file": "assembly.step"}
+
+It writes out/facts.json, or out/tree.json with out/part-NNN.step files.
+
+The worker decides nothing. It reports volumes, the volume two placed parts
+share, and the holes it found. The hub judges them.
+"""
+
+import json
+import math
+import pathlib
+import sys
+
+OVERLAP_FLOOR_MM3 = 1e-9
+
+
+def _trsf(matrix):
+    from OCP.gp import gp_Trsf
+
+    trsf = gp_Trsf()
+    (a, b, c, d), (e, f, g, h), (i, j, k, l) = matrix
+    trsf.SetValues(a, b, c, d, e, f, g, h, i, j, k, l)
+    return trsf
+
+
+def _apply(matrix, point):
+    return [sum(matrix[row][col] * point[col] for col in range(3)) + matrix[row][3] for row in range(3)]
+
+
+def _rotate(matrix, vector):
+    return [sum(matrix[row][col] * vector[col] for col in range(3)) for row in range(3)]
+
+
+def _holes(shape):
+    """Cylindrical faces whose material is outside them, in the shape's own coordinates.
+
+    Faces that share an axis and a radius are one hole, however the kernel split them.
+    """
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from OCP.BRepGProp import BRepGProp_Face
+    from OCP.GeomAbs import GeomAbs_Cylinder
+    from OCP.gp import gp_Pnt, gp_Vec
+
+    found = {}
+    for face in shape.faces():
+        surface = BRepAdaptor_Surface(face.wrapped)
+        if surface.GetType() != GeomAbs_Cylinder:
+            continue
+        cylinder = surface.Cylinder()
+        axis = cylinder.Axis()
+        origin, direction, radius = axis.Location(), axis.Direction(), cylinder.Radius()
+        u = (surface.FirstUParameter() + surface.LastUParameter()) / 2
+        v0, v1 = sorted((surface.FirstVParameter(), surface.LastVParameter()))
+        point, normal = gp_Pnt(), gp_Vec()
+        BRepGProp_Face(face.wrapped).Normal(u, (v0 + v1) / 2, point, normal)
+        d = [direction.X(), direction.Y(), direction.Z()]
+        o = [origin.X(), origin.Y(), origin.Z()]
+        p = [point.X(), point.Y(), point.Z()]
+        along = sum((p[i] - o[i]) * d[i] for i in range(3))
+        radial = [p[i] - o[i] - along * d[i] for i in range(3)]
+        outward = sum(radial[i] * [normal.X(), normal.Y(), normal.Z()][i] for i in range(3))
+        if outward >= 0:
+            continue  # material is inside the cylinder: a boss, not a hole
+        # One canonical axis direction, and the point on the axis nearest the origin.
+        sign = 1.0
+        for component in d:
+            if abs(component) > 1e-9:
+                sign = 1.0 if component > 0 else -1.0
+                break
+        d = [sign * component for component in d]
+        if sign < 0:
+            v0, v1 = -v1, -v0
+        base_along = sum(o[i] * d[i] for i in range(3))
+        base = [o[i] - base_along * d[i] for i in range(3)]
+        lo, hi = v0 + base_along, v1 + base_along
+        key = tuple(round(value, 4) for value in (*d, *base, radius))
+        if key in found:
+            found[key]["lo"] = min(found[key]["lo"], lo)
+            found[key]["hi"] = max(found[key]["hi"], hi)
+        else:
+            found[key] = {"axis": d, "base": base, "radius": radius, "lo": lo, "hi": hi}
+    holes = []
+    for hole in found.values():
+        start = [hole["base"][i] + hole["lo"] * hole["axis"][i] for i in range(3)]
+        holes.append(
+            {"origin_mm": start, "axis": hole["axis"], "diameter_mm": 2 * hole["radius"], "length_mm": hole["hi"] - hole["lo"]}
+        )
+    holes.sort(key=lambda hole: (hole["origin_mm"], hole["axis"], hole["diameter_mm"]))
+    return holes
+
+
+def _placed_hole(hole, matrix):
+    return {
+        "origin_mm": _apply(matrix, hole["origin_mm"]),
+        "axis": _rotate(matrix, hole["axis"]),
+        "diameter_mm": hole["diameter_mm"],
+        "length_mm": hole["length_mm"],
+    }
+
+
+def facts(work, request):
+    from build123d import Location, import_step
+
+    parts, instances, shapes = [], [], []
+    for index, part in enumerate(request["parts"]):
+        shape = import_step(str(work / part["file"]))
+        parts.append({"valid": bool(shape.is_valid), "volume_mm3": float(shape.volume)})
+        local_holes = _holes(shape)
+        for number, matrix in enumerate(part["placements"]):
+            placed = shape.moved(Location(_trsf(matrix)))
+            shapes.append(placed)
+            instances.append(
+                {"part": index, "placement": number, "holes": [_placed_hole(hole, matrix) for hole in local_holes]}
+            )
+    overlaps = []
+    boxes = [shape.bounding_box() for shape in shapes]
+    for a in range(len(shapes)):
+        for b in range(a + 1, len(shapes)):
+            apart = any(
+                getattr(boxes[a].min, axis) > getattr(boxes[b].max, axis)
+                or getattr(boxes[b].min, axis) > getattr(boxes[a].max, axis)
+                for axis in "XYZ"
+            )
+            if apart:
+                continue
+            common = shapes[a] & shapes[b]
+            volume = float(getattr(common, "volume", 0.0) or 0.0)
+            if volume > OVERLAP_FLOOR_MM3 and math.isfinite(volume):
+                overlaps.append({"a": a, "b": b, "volume_mm3": volume})
+    return {"parts": parts, "instances": instances, "overlaps": overlaps}
+
+
+def _matrix(location):
+    trsf = location.wrapped.Transformation()
+    return [[trsf.Value(row, col) for col in range(1, 5)] for row in range(1, 4)]
+
+
+def read(work, request):
+    """One entry per distinct solid, with the placement of each copy.
+
+    Solids are matched by geometry, not by name: each is exported at the
+    origin, and solids that export to the same bytes are one part.
+    """
+    import hashlib
+
+    from OCP.TopLoc import TopLoc_Location
+    from build123d import Solid, export_step, import_step
+
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+    from build123d_worker import _normalise
+
+    root = import_step(str(work / request["file"]))
+    out = work / "out"
+    scratch = work / "tmp"
+    scratch.mkdir(exist_ok=True)
+    groups, order = {}, []
+
+    def walk(node, name):
+        children = list(getattr(node, "children", ()) or ())
+        label = getattr(node, "label", "") or name
+        if children:
+            for child in children:
+                walk(child, label)
+            return
+        for solid in node.solids():
+            local = Solid(solid.wrapped.Located(TopLoc_Location()))
+            path = scratch / "candidate.step"
+            export_step(local, str(path))
+            text = _normalise(path.read_text(encoding="utf-8"))
+            key = hashlib.sha256(text.encode("utf-8")).hexdigest()
+            if key not in groups:
+                groups[key] = {"name": label or f"part-{len(order) + 1}", "text": text, "placements": []}
+                order.append(key)
+            groups[key]["placements"].append(_matrix(solid.location))
+
+    walk(root, "")
+    tree = []
+    for number, key in enumerate(order):
+        group = groups[key]
+        path = out / f"part-{number:03}.step"
+        path.write_text(group["text"], encoding="utf-8")
+        tree.append({"file": path.name, "name": group["name"], "placements": group["placements"]})
+    return {"parts": tree}
+
+
+def main(argv):
+    if len(argv) != 2:
+        print("usage: assembly_worker.py <workdir>", file=sys.stderr)
+        return 2
+    work = pathlib.Path(argv[1]).resolve()
+    request = json.loads((work / "request.json").read_text(encoding="utf-8"))
+    (work / "out").mkdir(exist_ok=True)
+    if request.get("mode") == "facts":
+        (work / "out" / "facts.json").write_text(json.dumps(facts(work, request)), encoding="utf-8")
+    elif request.get("mode") == "read":
+        (work / "out" / "tree.json").write_text(json.dumps(read(work, request)), encoding="utf-8")
+    else:
+        print("request.json must have mode facts or read", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

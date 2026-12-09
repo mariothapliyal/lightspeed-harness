@@ -47,6 +47,12 @@ pub enum Check {
     LeadTimeAtMost { build_quantity: u32, days: u32 },
     /// The number of different items, through all sub-assemblies.
     DistinctItemsAtMost { count: u32 },
+    /// The latest assembly check of the revision found no two items sharing volume.
+    NoInterference,
+    /// The latest assembly check found every interface and screwed joint sound.
+    InterfacesMatch,
+    /// The mass from the latest assembly check, when every line's mass is known.
+    MassAtMost { grams: crate::product::Decimal },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -749,6 +755,54 @@ impl ProductState {
                     }
                 }
             },
+            Check::NoInterference | Check::InterfacesMatch | Check::MassAtMost { .. } => {
+                let Some(record) = self.assembly.latest(revision) else {
+                    return Ok((
+                        Outcome::Uncertain,
+                        "No assembly check is recorded for this product revision; run assembly.check first.".to_owned(),
+                        Bound::default(),
+                    ));
+                };
+                let ran = &record.content.checks;
+                let (outcome, finding) = match check {
+                    Check::NoInterference => ran
+                        .iter()
+                        .find(|result| result.check == "interference")
+                        .map_or((Outcome::Uncertain, "The assembly check did not report on interference.".to_owned()), |result| {
+                            (result.outcome, result.finding.clone())
+                        }),
+                    Check::InterfacesMatch => {
+                        let joints: Vec<_> = ran
+                            .iter()
+                            .filter(|result| result.check.starts_with("interface:") || result.check.starts_with("fastener:"))
+                            .collect();
+                        match joints.iter().find(|result| result.outcome != Outcome::Passed) {
+                            Some(result) => (result.outcome, format!("{}: {}", result.check, result.finding)),
+                            None if joints.is_empty() => (
+                                Outcome::Uncertain,
+                                "The product has no interface that names lines of this revision.".to_owned(),
+                            ),
+                            None => (Outcome::Passed, format!("All {} interface and joint check(s) passed.", joints.len())),
+                        }
+                    }
+                    Check::MassAtMost { grams } => match record.content.mass_mg {
+                        Some(mg) => (
+                            decide(u128::from(mg) * 1000 <= u128::from(grams.micro())),
+                            format!("The assembly weighs {:.3} g; the limit is {grams} g.", mg as f64 / 1000.0),
+                        ),
+                        None => (
+                            Outcome::Uncertain,
+                            "The assembly's mass is not known for every line, so it cannot be compared with the limit.".to_owned(),
+                        ),
+                    },
+                    _ => (Outcome::Uncertain, String::new()),
+                };
+                (
+                    outcome,
+                    format!("{finding} (assembly facts {})", record.content.facts),
+                    Bound::default(),
+                )
+            }
             Check::DistinctItemsAtMost { count } => {
                 let items: BTreeSet<_> = self
                     .flatten(revision)?

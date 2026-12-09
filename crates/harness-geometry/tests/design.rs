@@ -143,6 +143,7 @@ fn script(entry: &str, outputs: &[(&str, &str)]) -> SubmitInput {
             .iter()
             .map(|(name, part)| ((*name).to_owned(), PartId::parse(part).unwrap()))
             .collect(),
+        materials: BTreeMap::new(),
         predictions: BTreeMap::new(),
         claimed: BTreeMap::new(),
     }
@@ -361,6 +362,7 @@ fn a_prediction_that_misses_is_a_finding_and_a_worker_that_drifts_is_caught() {
         },
         parameters,
         outputs: BTreeMap::from([("spacer".to_owned(), PartId::parse("spacer").unwrap())]),
+        materials: BTreeMap::new(),
         predictions: BTreeMap::new(),
         claimed: BTreeMap::new(),
     };

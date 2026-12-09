@@ -184,7 +184,7 @@ impl Hub {
             .collect()
     }
 
-    fn price_book(&self, tenant: &TenantId, digest: &Digest) -> Result<PriceBook> {
+    pub(super) fn price_book(&self, tenant: &TenantId, digest: &Digest) -> Result<PriceBook> {
         let book: PriceBook = self.read_record(tenant, digest)?;
         book.validate()?;
         Ok(book)
