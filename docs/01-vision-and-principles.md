@@ -10,7 +10,7 @@ last_updated_utc: "2026-12-02"
 
 One harness that takes a part from intent to an inspected, delivered component, used by three kinds of caller on equal terms:
 
-1. Lightspeed's own engineers and their agents, for in-house R&D. This has two sides: developing whole products of our own, from a written idea through text-to-CAD design, sourcing and cost to a built and tested unit ([product development](19-product-development.md), steps 1–8 built), and running machining experiments ([R&D harness](16-rnd-harness.md)).
+1. Lightspeed's own engineers and their agents, for in-house R&D. This has two sides: developing whole products of our own, from a written idea through text-to-CAD design, sourcing and cost to a built and tested unit ([product development](19-product-development.md), steps 1–9 built), and running machining experiments ([R&D harness](16-rnd-harness.md)).
 2. Customers' agents, for ordering and optimising CNC parts. The harness is customer-agnostic: the same contracts serve anyone from a hobbyist to an industry professional.
 3. Lightspeed OS itself. The harness runs first; job costing works from its output, and scheduling follows.
 

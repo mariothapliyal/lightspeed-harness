@@ -1,6 +1,6 @@
 ---
 title: "Harness: product development"
-status: Steps 1 to 8 and 3b built; the rest proposed
+status: Steps 1 to 9 and 3b built; the rest proposed
 last_updated_utc: "2026-12-02"
 ---
 
@@ -10,7 +10,7 @@ Product development is where agents and people take a whole product from an idea
 
 It is a module of this repository, not a separate product. It uses the same hub, event log, artifact store, tenant boundary and result shape as everything else.
 
-**Status: build steps 1 to 8 and 3b are built and tested. Step 8's structural path was tested with a stand-in engine only; no real FieldCraft run was done for it. Everything else on this page is proposed.** [Built so far](#built-so-far) says exactly what exists. The page was written on 2026-12-02 from reading the documents and code at commit `a3e8ea5`. No design decision here is final until Mario approves it. Each [decision below](#decisions-for-mario) has a default that holds until Mario says otherwise.
+**Status: build steps 1 to 9 and 3b are built and tested. Step 8's structural path was tested with a stand-in engine only; no real FieldCraft run was done for it. Step 9's gates were not run through a full `production` pass with a made line. Everything else on this page is proposed.** [Built so far](#built-so-far) says exactly what exists. The page was written on 2026-12-02 from reading the documents and code at commit `a3e8ea5`. No design decision here is final until Mario approves it. Each [decision below](#decisions-for-mario) has a default that holds until Mario says otherwise.
 
 Mario's instructions of 2026-12-02, which this page is designed around:
 
@@ -515,7 +515,7 @@ Names are indicative. Every command returns the standard [result shape](04-tools
 
 | Family | Commands | Refused when |
 |---|---|---|
-| Product | `product.create`, `product.revise`, `product.update`, `product.bom`, `product.where_used` | A line has no unit, an unknown item or a duplicate designator; the product contains itself; `update` when nothing is out of date |
+| Product | `product.create`, `product.revise`, `product.update`, `product.bom`, `product.where_used`, `product.impact` | A line has no unit, an unknown item or a duplicate designator; the product contains itself; `update` when nothing is out of date; a new revision of a baselined product without a change reason |
 | Catalogue | `catalogue.add`, `catalogue.prefer` | An attribute has no unit; `prefer` is called by an agent |
 | Offer | `sourcing.declare_policy`, `offer.record`, `offer.approve_alternate`, `offer.reject`, `offer.show`, `offer.list` | No capture stored; no validity period declared; the approver is not named in the policy or recorded the offer |
 | Cost | `cost.roll_up`, `cost.estimate` | No sourcing policy is declared, or no build quantity is given. Otherwise it returns complete or incomplete with what is missing |
@@ -525,7 +525,7 @@ Names are indicative. Every command returns the standard [result shape](04-tools
 | Requirements | `product.requirement.add`, `product.requirement.confirm`, `product.requirement.withdraw`, `verification.check`, `verification.record`, `verification.record_structural`, `verification.matrix` | A requirement confirmed by an actor the sourcing policy does not name; a result for a proposal, for another product's revision, or typed in for a hub check; an inspection or test without a built unit of that exact revision and its stored data; a structural report that is not simulated, whose known answers did not pass, or about a part not on the product revision |
 | Assumptions | `assumption.record`, `assumption.rest_on`, `assumption.answer`, `assumption.list` | An answer from an actor the policy does not name; a second answer |
 | Build | `build.start`, `build.set_status`, `build.receive`, `build.assign_serials`, `build.install`, `build.where_lot`, `build.substitute`, `build.plan_assembly`, `build.confirm_assembly`, `build.finish`, `build.as_built`, `build.draft_procedure` | A status that cannot follow the current one; `received` or `made` without a source, or by an actor the sourcing policy does not name; a source for a different item; `finish` with a line still open. Later: the product revision is below `prototype` |
-| Gate | `gate.check`, `gate.decide` | Evidence missing or stale; an open assumption; `decide` without a named person where one is required |
+| Gate | `gate.check`, `gate.accept`, `gate.pass`, `gate.show` | `pass` with anything missing, or by an actor the sourcing policy does not name; `accept` of a finding the hub does not report now or does not mark acceptable |
 | Exchange | `product.import`, `product.export` | An imported quantity is not a number with a unit |
 
 `product.import` and `product.export` read and write cad-to-bom's `bom.toml`, CSV and Markdown tables. Import creates lines and catalogue items and reports each value it refused. Internal records use our own schema; these are exchange formats only ([standards at the edges](03-data-model.md#standards-at-the-edges)).
@@ -555,7 +555,7 @@ Ordered by dependency. Each step ends with a proof, not a date. Steps 1 to 4 and
 | 6 (built: five checks; clearance, envelope, tolerance stack, motion and access are not) | Interfaces, assembly checks and STEP assembly import | Step 5, an exact-geometry worker | Fixture assemblies with a known clash, a wrong hole pattern, a short screw and a known mass each give the expected result, and each check fails on its planted fault. A STEP assembly imports with the right lines and quantities |
 | 7 (built) | Design studies, ranking, budgets, review packet | Steps 4 and 6 | A stand-in agent submits 50 candidates. The hub ranks them, gives the failed ones zero, stops at the budget and produces a packet that lists what is not proven |
 | 8 (built; the structural path tested with a stand-in engine, no real FieldCraft run) | Structural checks through FieldCraft; design experiments and practices | Step 6, FieldCraft steps, R&D harness | A simulated design experiment concludes and promotes a practice labelled simulated. A lookup returns it for matching conditions |
-| 9 | Maturity gates and change impact | Steps 3, 4 and 7 | A gate refuses with an open assumption or stale evidence. A change marks exactly the dependent evidence stale |
+| 9 (built; no full `production` pass with a made line was run) | Maturity gates and change impact | Steps 3, 4 and 7 | A gate refuses with an open assumption or stale evidence. A change marks exactly the dependent evidence stale |
 | 10 | Design classes, autonomy levels, the full product task suite | Step 7, the agent runtime, a live model started by a person | The suite runs on two models. A level changes only with recorded results and a named person, and drops when a version changes |
 | 11 | Mac app Products section; MCP and HTTP commands | Steps 1 to 3 for the first screens | The app shows what the hub returns and decides nothing |
 | 12 | First real product, built and measured | Step 9, a machine or an outside supplier | One product from brief to a measured unit, every step traceable by hash |
@@ -765,6 +765,59 @@ The hub refuses a report, and writes nothing, when it is not JSON of the report'
 
 Two hub checks read the latest structural record for the exact product revision and the named feature: `deflection_at_most` (the size of the deflection along the load, in mm) and `first_frequency_at_least` (in Hz). With no record they are uncertain and say to run the FieldCraft worker; with an unconverged record they are uncertain. Their results are labelled `simulated`, not `inferred`, and each finding names the engine and version and says the result is simulated and not yet qualified against a measured cut. Results from the other hub checks stay `inferred`.
 
+Step 9 is in `crates/harness-core/src/gate.rs`, with its proof in `crates/harness-core/tests/gate.rs`, one test in `crates/harness-geometry/tests/phase2.rs` (the `production` conditions of a made line, met by real part pipeline records) and one in `crates/harness-cli/tests/cli.rs`. The tests were run; nothing was tried on a real product.
+
+| Command | `lsh` form | What it does |
+|---|---|---|
+| `gate.check` | `lsh gate check <revision> <level>` | Reads only. Lists every condition of the gate for that exact revision: `met`, and `missing` with a stable key, the text of what to do next and whether a person may accept it. Exit code 3 when something is missing |
+| `gate.accept` | `lsh gate accept <revision> <level> --finding <key> --reason <text>` | A named person accepts one missing finding. Only a finding the hub reports now and marks acceptable |
+| `gate.pass` | `lsh gate pass <revision> <level>` | A named person records the gate as passed. Refused with anything missing. There is no force option |
+| `gate.show` | `lsh gate show <product or revision>` | The level each revision holds, who passed each level and when, the acceptances and the change that made the revision |
+| `product.impact` | `lsh product impact <from> <to>` | Reads only. What a change from one revision to another makes stale, computed from hashes |
+| (change reason) | `--reason <text>` and `--closes <key>` (repeatable) on `lsh product revise`, `product update`, `product import` and `assembly import` | Required once the product is baselined. Recorded as its own record that names the old and the new revision, so revision hashes do not change |
+
+Levels are `concept`, `prototype`, `pilot` and `production`, passed in that order. A level is held by one exact product revision and never carries to another. What the hub requires, from records for these exact hashes:
+
+| Level | Conditions, with the key of each when missing |
+|---|---|
+| every level | The level before it is held by this exact revision (`level:<level>:not_passed`). No assumption under the revision is open (`assumption:<digest>:open`) or was answered differently (`assumption:<digest>:answered_differently`) |
+| `concept` | At least one confirmed, not withdrawn requirement (`requirements:none_confirmed`). For each part revision on the revision, through sub-assemblies, that came from a script submission: the latest `design.rebuild` gave the same files (`submission:<digest>:rebuild_differs`). A script submission with no later rebuild is met, because the hub's worker rebuilt it when it was submitted. Exact geometry is met as "not rebuilt", and a part with no submission as "imported, not rebuilt". The revision has a line by construction |
+| `prototype` | The latest assembly check of this exact revision exists (`assembly:not_checked`) and none of its checks failed or is uncertain (`assembly:<check>:failed`, `assembly:<check>:uncertain`). The cost to buy one has no unpriced and no stale line (`cost:unpriced`, `cost:stale`); declared estimates are allowed. Every confirmed requirement names a method (`requirement:<digest>:no_method`). Every line has a route by construction |
+| `pilot` | A finished build of this exact revision (`build:none_finished`). Each confirmed requirement's latest result on this exact revision: a measured pass is met; a failure (`requirement:<digest>:failed`), an uncertain result (`:uncertain`) or a result resting on an assumption answered differently (`:stale`) blocks and cannot be accepted; anything else, including no result, a hub analysis or a demonstration, is `requirement:<digest>:not_measured`, the only finding a person may accept. The cost to buy one is complete: no unpriced, estimated or stale line |
+| `production` | Every line routed `buy` or `buy_custom` has an offer that is a full match or an approved alternate, with a price and a pack size in the line's unit, inside its validity period (`offer:<item>:none_usable`). Every line routed `make` is a part revision (`part:<item>:not_a_part`) whose latest `geometry.inspect`, `dfm.check` and `requirements.check` evidence passed (`part:<revision>:<check>:missing` or `:failed`) and which has a valid quote at any quantity (`part:<revision>:no_quote`) |
+
+Rules the hub enforces:
+
+- **Every pass needs a named person, at every level.** This is D1 of [design autonomy](#design-autonomy): a person reviews before anything is baselined. Step 10 may let a rule pass `concept` and `prototype` for a class at D3.
+- **A pass records what it rested on:** the hub's time, the requirement and result hashes, the confirmed assumptions, the design submissions, the assembly check's facts, the build, the sourcing policy, offers and quotes, the part pipeline evidence and the acceptances used, and the approver. On replay the hub works the gate out again at the recorded time, with only the recorded quotes, and refuses the log unless nothing was missing, the approver was named in the policy and the recorded basis is exactly what the records give. A forged pass fails replay.
+- **An acceptance is checked on replay** in the same way: it must be a requirement of the product, at `pilot`, whose finding on that revision was `not_measured` at that point in the log.
+- **Change.** A revision is baselined once it holds any level. While the product's latest revision, or the new revision's parent, is baselined, every new revision of that product needs a change reason, through each command that makes one: `product.revise`, `product.update`, `product.import` and `assembly.import_step`. The change record names the new revision's parent as the old revision. A key given with `--closes` must be one the hub reports now for the old revision at some level, or a requirement whose latest result on it failed. Without a baseline nothing changes for existing callers.
+
+What `product.impact` reports:
+
+| Part | Rule |
+|---|---|
+| Lines | Added, removed and changed, matched by designator; a change names the fields: item, quantity, route, placement, note |
+| Costs void | Lines whose item, quantity or route changed, or that were added or removed. A placement or a note alone voids no cost |
+| Requirements | A result counts only for the exact revision it was recorded on, so every one must be recorded again. Each is classed: `basis_changed` names what changed (lines, items, a structural record's part, or an offer, quote or policy the check used that is no longer current); `basis_unchanged` says it must be recorded again for the new revision and nothing it rests on changed; `basis_unknown` is a measured, witnessed or outside result, which the hub cannot trace to lines; `no_result` has nothing on the old revision |
+| What each hub check rests on | Cost and lead time: every line's item, quantity and route, and the offers, quotes and policy it used. Distinct items: the set of items. Interference, interfaces and mass: every line's item, quantity and placement. Deflection and frequency: whether the part revision of the structural record is still on the product |
+| Builds | The builds made from the old revision |
+| Levels | The levels the old revision held. None carry over |
+| Assumptions | The open assumptions under the old revision, and whether they are also under the new one because it descends from the old |
+
+Limits of steps 1 to 9:
+
+- **One finding can be accepted:** a requirement not verified by measurement at `pilot`. Nothing else, at any level. The spec's "no open blocking finding" at `pilot` is not computed, because no finding or risk record exists to read.
+- **Every pass needs a named person**, as D1 requires. Design classes and autonomy levels are step 10. The hub still cannot tell a person from an agent, and replay checks only that the approver recorded with the pass was named in the policy at that point in the log.
+- **Validity at `concept` is the rebuild only.** A design submission is already refused when a configured geometry worker finds an output is not a valid solid; the gate reads no other validity check.
+- **Time on replay.** Offers are judged stale, and quotes expired, at the time recorded with the pass. A quote voided by a later change to the shop's price book or machine profile is not caught on replay; the hub judged it when the gate was passed.
+- **The part pipeline's gates for `production`** are the latest `geometry.inspect`, `dfm.check` and `requirements.check` evidence and a valid quote. A `buy_custom` part is held to an offer, not to the part pipeline. Only the mills have a process profile, so only machined parts can pass. The release gate is not touched, and no gate releases anything to a machine.
+- **No full `production` pass with a made line was run.** `prototype` needs an assembly check, and the tests that have the real geometry worker have no assembly worker. The `production` conditions of a made line were shown met by real records, short of the pass. The full pass in the tests uses bought and `buy_custom` lines.
+- **Impact cannot trace a measured, witnessed or outside result to lines**, because requirements are not allocated to items. Lines are matched by designator, so a renamed line shows as one removed and one added. A changed interface definition is not part of what an assembly-based check rests on.
+- **A change's `--closes` is the caller's claim.** The hub checks that each key was reported for the old revision, not that the new revision closes it. On replay only the form of each key is checked.
+- A build does not check maturity, and the study packet does not compare with a baseline.
+- The Mac app does not show gates, and the commands are not in the MCP or HTTP registry.
+
 Limits of steps 1 to 8:
 
 - **No real FieldCraft run was done for step 8.** The structural path was tested with the stand-in engine, which returns made-up numbers; the Rust tests use hand-written reports. Whether a real report meets a real requirement is not shown.
@@ -810,9 +863,9 @@ Limits of steps 1 to 4:
 - Three hub checks exist. Mass, envelope, interference and the other assembly checks need geometry workers (step 6).
 - A hub check's result is recorded in the event log with the hashes it used. It is not also stored as a report artifact.
 - A requirement is not allocated to items, and a risk is not yet a record.
-- No gate reads the matrix yet (step 9), so "no gate passes with an open assumption" is reported, not enforced.
+- No gate read the matrix before step 9, so "no gate passes with an open assumption" was reported, not enforced. Step 9 enforces it at every level.
 
-- A build does not yet check the product revision's maturity, because gates are step 9.
+- A build does not check the product revision's maturity. Step 9 did not add that.
 - A substitution is a build record. It is not also written as a run ledger deviation.
 - Serial numbers, lots and installs are recorded by hand or by an agent. Nothing reads a label or a scanner.
 - A lot is a name. The same lot name on two different items is treated as one lot by the lookup, which lists each use with its item.
@@ -835,7 +888,8 @@ Limits of steps 1 to 4:
 
 | Proven | Not proven |
 |---|---|
-| Step 1, by tests: a product replays from the log and stays in its tenant; the same lines give the same hash; a refused command writes nothing; a product cannot contain itself; flattened totals match a hand calculation; where-used finds direct and nested uses | Steps 9 to 13, which are a proposal |
+| Step 1, by tests: a product replays from the log and stays in its tenant; the same lines give the same hash; a refused command writes nothing; a product cannot contain itself; flattened totals match a hand calculation; where-used finds direct and nested uses | Steps 10 to 13, which are a proposal |
+| Step 9, by tests: each level lists what is missing and refuses until it holds, one condition at a time: no confirmed requirement, a rebuild that gave different files, an open assumption, no assembly check, a requirement with no method, an unpriced line, no finished build, requirements not measured, a failed measurement, an estimated cost at `pilot`, offers past their validity at `production`; levels pass in order and only by a named person; only a requirement not measured at `pilot` can be accepted, and only while the hub reports it; a forged pass, a pass with a wrong basis, an acceptance of another finding and a pass by an unnamed actor each fail replay; no level carries to a new revision; after a baseline a revision through `product.revise` or `product.import` without a reason is refused and writes nothing; the impact of a change equals a hand calculation, including a requirement whose basis did not change; another tenant cannot read or pass a gate. With the real geometry worker: a made line's inspection, DFM check, part requirement check and quote meet the `production` conditions | A full `production` pass with a made line. Gates on a real product. That these conditions are the right ones. Quote validity against later shop changes on replay |
 | Step 8, by tests: a simulated design experiment of two part revisions concludes supported and promotes a practice with subject `design` labelled simulated; a lookup returns it for matching conditions and not for others; an arm naming an unknown revision is refused; a stored report makes a deflection requirement `verified_by_analysis` with truth `simulated`, over the limit `failed`, unconverged or absent `uncertain`; a record for one revision does not count for another; a report with failed known answers, the wrong evidence kind or a part not on the product is refused and writes nothing; the records replay. The agent side stores a report from the stand-in engine and the hub reads it | Any real FieldCraft run for this step. That the declared block stands for the part. Simulated deflection against a measured one |
 | Step 7, by tests: a stand-in agent adds 50 candidates; the hub's ranking, finalists and unranked list equal an independent calculation; candidates that fail a fixed requirement or have an unknown cost are kept and not ranked; the 51st is refused; a study stops at its minutes and at reported spend; the packet is stored and says what is not proven before the finalists; only a named person chooses, and only a finalist; the conclusion replays | A study with a live model, or with many agents at once. Whether a person can decide from the packet in minutes |
 | Step 6, by tests: a sound assembly passes; a clash, a wrong hole pattern and a short screw each fail the right check and only that check; a known mass comes out; an unplaced line, an unlisted thread and a revision nobody checked are uncertain, not passed; a STEP assembly imports as one line per distinct part with the right quantities and placements; a worker whose facts do not cover every instance is not believed. By hand: the same cases with real geometry (above) | The real worker on anything but boxes with round holes. The clearance table against the standard. Checks on a real product |

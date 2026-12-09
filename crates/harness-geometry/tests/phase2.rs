@@ -818,6 +818,7 @@ fn quote_refuses_new_requirements_questions_and_stale_inspections() {
 
 #[test]
 fn a_made_line_is_costed_from_a_valid_quote_for_exactly_the_quantity_needed() {
+    use harness_core::gate::{GateCommand, Level};
     use harness_core::product::ProductCommand;
     use harness_core::sourcing::SourcingCommand;
     use harness_core::ProductId;
@@ -851,6 +852,7 @@ fn a_made_line_is_costed_from_a_valid_quote_for_exactly_the_quantity_needed() {
         name: "Pair of plates".into(),
     }));
     let recorded = ok(product(ProductCommand::Revise {
+        change: None,
         product: ProductId::parse("pair").unwrap(),
         parent: None,
         lines: serde_json::from_value(json!([{
@@ -890,7 +892,41 @@ fn a_made_line_is_costed_from_a_valid_quote_for_exactly_the_quantity_needed() {
     assert_eq!(two["complete"], false);
     assert_eq!(costed.metadata["complete"], false);
 
-    // An expired quote prices nothing.
+    // The production gate holds a made line to the part pipeline's own gates:
+    // here each was passed by the real geometry worker, and the quote is valid.
+    // Only the earlier levels are missing.
+    let production = || {
+        ok(product(ProductCommand::Gate(GateCommand::Check {
+            revision: pair.clone(),
+            level: Level::Production,
+        })))
+    };
+    let keys = |result: &ToolResult, which: &str| -> BTreeSet<String> {
+        result.metadata[which]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|condition| condition["key"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let checked = production();
+    assert_eq!(
+        keys(&checked, "missing"),
+        BTreeSet::from(["level:pilot:not_passed".to_owned()])
+    );
+    let met = keys(&checked, "met");
+    for check in [
+        "geometry.inspect",
+        "dfm.check",
+        "requirements.check",
+        "quote",
+    ] {
+        assert!(met.contains(&format!("part:{plate}:{check}")), "{met:?}");
+    }
+    assert_eq!(checked.metadata["basis"]["quotes"], json!([quote]));
+
+    // An expired quote prices nothing, and the made part has no valid quote.
     clock.store(START + 2 * DAY_MS, Ordering::Relaxed);
     assert_eq!(cost().metadata["builds"][0]["lines"][0]["basis"], "none");
+    assert!(keys(&production(), "missing").contains(&format!("part:{plate}:no_quote")));
 }

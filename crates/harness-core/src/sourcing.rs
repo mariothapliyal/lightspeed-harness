@@ -378,6 +378,25 @@ pub struct SourcingState {
     pub estimates: Vec<EstimateRecord>,
 }
 
+/// Cents as a plain decimal number of dollars, such as `1500.00`, for files.
+pub(crate) fn dollars(cents: u64) -> String {
+    format!("{}.{:02}", cents / 100, cents % 100)
+}
+
+/// Cents as dollars for people to read, with thousands separators: `$1,500.00`.
+pub(crate) fn dollars_text(cents: u64) -> String {
+    let plain = dollars(cents);
+    let (whole, fraction) = plain.split_once('.').unwrap_or((plain.as_str(), "00"));
+    let mut grouped = String::new();
+    for (index, digit) in whole.chars().enumerate() {
+        if index > 0 && (whole.len() - index) % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    format!("${grouped}.{fraction}")
+}
+
 /// An amount in NZD cents: ex GST first, with GST and incl GST alongside.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Amount {
@@ -1284,6 +1303,15 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[test]
+    fn dollars_for_people_have_thousands_separators() {
+        assert_eq!(dollars_text(0), "$0.00");
+        assert_eq!(dollars_text(33752), "$337.52");
+        assert_eq!(dollars_text(150_000), "$1,500.00");
+        assert_eq!(dollars_text(123_456_789), "$1,234,567.89");
+        assert_eq!(dollars(150_000), "1500.00");
+    }
 
     #[test]
     fn gst_is_split_out_of_an_inclusive_price_and_added_to_an_exclusive_one() {

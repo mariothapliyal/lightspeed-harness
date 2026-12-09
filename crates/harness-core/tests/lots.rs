@@ -189,6 +189,7 @@ fn fixture(hub: &Hub) -> Fixture {
             hub,
             "mario",
             ProductCommand::Revise {
+                change: None,
                 product: ProductId::parse("stand").unwrap(),
                 parent: None,
                 lines: serde_json::from_value(json!([

@@ -33,6 +33,7 @@ pub mod error;
 pub mod event;
 pub mod evidence;
 pub mod exchange;
+pub mod gate;
 pub mod geometry;
 pub mod hub;
 pub mod ids;
