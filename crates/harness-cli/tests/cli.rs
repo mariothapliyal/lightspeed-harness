@@ -325,3 +325,154 @@ fn a_parts_list_is_imported_from_a_file_and_exported_to_one() {
     let (code, _) = lsh.run(&["product", "import", "blower", list.to_str().unwrap()]);
     assert_eq!(code, 1, "the same list again adds nothing");
 }
+
+#[test]
+fn global_flags_work_after_subcommand_and_link_is_refused_on_queries() {
+    let lsh = Lsh::new();
+    let out = Command::new(env!("CARGO_BIN_EXE_lsh"))
+        .args([
+            "create-part",
+            "bracket",
+            "Bracket",
+            "--root",
+            lsh.root.path().to_str().unwrap(),
+            "--tenant",
+            "acme",
+            "--actor",
+            "mario",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let created: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(created["ok"], true);
+
+    let (code, refusal) = lsh.run(&["--link", "run1/step1/1", "state"]);
+    assert_eq!(code, 1, "{refusal:#}");
+    assert_eq!(refusal["ok"], false);
+    assert!(refusal["summary"]
+        .as_str()
+        .unwrap()
+        .contains("read-only queries"));
+
+    let (code, dup) = lsh.run(&[
+        "research",
+        "practices",
+        "--condition",
+        "material=6061",
+        "--condition",
+        "material=7075",
+    ]);
+    assert_eq!(code, 1, "{dup:#}");
+    assert_eq!(dup["ok"], false);
+}
+
+#[test]
+fn cli_exposes_get_artifact_summarize_geometry_get_capabilities_and_compare_quotes() {
+    let lsh = Lsh::new();
+    let shop = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_lsh"))
+            .args([
+                "--root",
+                lsh.root.path().to_str().unwrap(),
+                "--tenant",
+                "shop",
+                "--actor",
+                "mario",
+                "--shop",
+                "shop",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+
+    let prof_path = lsh.root.path().join("mill.json");
+    std::fs::write(
+        &prof_path,
+        r#"{"name":"mill","travel_mm":[120,80,50],"materials":["6061-T6"],"tools":[{"diameter_mm":20,"reach_mm":15}]}"#,
+    )
+    .unwrap();
+    let book_path = lsh.root.path().join("prices.json");
+    std::fs::write(
+        &book_path,
+        r#"{"materials":{"6061-T6":{"density_kg_m3":2700,"price_per_kg_cents":1000,"removal_rate_mm3_min":5000}},"machine_rate_cents_per_hour":{"mill":6000},"setup_cents":250,"per_hole_minutes":0.25,"stock_allowance_mm_per_side":1,"gst_basis_points":1500,"validity_days":2}"#,
+    )
+    .unwrap();
+    shop(&["declare-machine-profile", prof_path.to_str().unwrap()]);
+    shop(&["declare-price-book", book_path.to_str().unwrap()]);
+
+    let caps = lsh.ok(&["--shop", "shop", "get-capabilities"]);
+    assert_eq!(caps["metadata"]["profiles"][0]["name"], "mill");
+
+    lsh.ok(&["create-part", "block", "Block"]);
+    let step = lsh.add("block.step", "model/step");
+    let inline = lsh.ok(&["get-artifact", &step]);
+    assert_eq!(inline["artifact"], step);
+    assert!(inline["bytes_base64"].as_str().unwrap().len() > 10);
+
+    let out_file = lsh.root.path().join("exported.step");
+    let written = lsh.ok(&["get-artifact", &step, "--out", out_file.to_str().unwrap()]);
+    assert_eq!(written["artifact"], step);
+    assert_eq!(
+        std::fs::read(&out_file).unwrap(),
+        std::fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../harness-geometry/tests/fixtures/block.step")
+        )
+        .unwrap()
+    );
+
+    let rev = lsh.ok(&[
+        "create-revision",
+        "block",
+        "--artifact",
+        &format!("geometry={step}"),
+        "--material",
+        "6061-T6",
+        "--quantity",
+        "2",
+    ])["metadata"]["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    lsh.ok(&["inspect-geometry", &rev]);
+    let summary = lsh.ok(&["summarize-geometry", &rev]);
+    assert_eq!(summary["ok"], true);
+    assert!(summary["metadata"]["evidence"].is_string());
+
+    let note_path = lsh.root.path().join("intake.txt");
+    std::fs::write(&note_path, "Material: 6061-T6\n").unwrap();
+    let note_art = lsh.ok(&[
+        "add-artifact",
+        note_path.to_str().unwrap(),
+        "--media-type",
+        "text/plain",
+    ])["artifacts"][0]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let intake = lsh.ok(&["read-intake", "block", &note_art]);
+    let req = intake["metadata"]["requirements"][0]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    lsh.ok(&["confirm-requirement", &req]);
+
+    lsh.ok(&["check-requirements", &rev]);
+    lsh.ok(&["--shop", "shop", "check-dfm", &rev]);
+    let q1 = lsh.ok(&["--shop", "shop", "request-quote", &rev])["metadata"]["quote"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let q2 = lsh.ok(&["--shop", "shop", "request-quote", &rev, "--quantity", "5"])["metadata"]
+        ["quote"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let cmp = lsh.ok(&["compare-quotes", &q1, &q2]);
+    assert_eq!(cmp["ok"], true);
+    assert!(cmp["metadata"]["deltas"]["total"]["ex_gst_cents"].is_number());
+}
