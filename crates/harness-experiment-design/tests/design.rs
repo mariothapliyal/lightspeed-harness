@@ -432,3 +432,99 @@ fn grid_and_plan_round_trip_through_json() {
     );
     assert_eq!(serde_json::from_str::<Plan>(&text).unwrap(), plan);
 }
+
+#[test]
+fn shuffled_replicates_lhs_filtered_huge_grids_and_trimmed_duplicates() {
+    // 1. Deterministic shuffling changes run order while keeping arm IDs and settings intact.
+    let base = stepover_feed().plan(Strategy::FullFactorial, 6).unwrap();
+    let s1 = base.shuffled(42);
+    let s2 = base.shuffled(42);
+    assert_eq!(s1, s2);
+    assert_ne!(pairs(&s1), pairs(&base));
+    assert_eq!(
+        s1.arms.iter().map(|a| a.index).collect::<Vec<_>>(),
+        vec![0, 1, 2, 3, 4, 5]
+    );
+    let ids: BTreeSet<&str> = s1.arms.iter().map(|a| a.id.as_str()).collect();
+    assert_eq!(ids.len(), 6);
+
+    // 2. Replicates repeat every arm and refuse 0.
+    assert_eq!(
+        base.with_replicates(0),
+        Err(DesignError::InvalidReplicates { replicates: 0 })
+    );
+    let reps = base.with_replicates(3).unwrap();
+    assert_eq!(reps.arms.len(), 18);
+    assert_eq!(reps.arms[0].id, "arm-0000-r1");
+    assert_eq!(reps.arms[6].id, "arm-0000-r2");
+    assert_eq!(reps.arms[12].id, "arm-0000-r3");
+
+    // 3. LatinHypercube covers every level of every factor evenly.
+    let grid = big_grid();
+    let lhs = grid
+        .plan(Strategy::LatinHypercube { seed: 99 }, 30)
+        .unwrap();
+    assert_eq!(lhs.arms.len(), 30);
+    assert!(lhs.partial);
+    for factor in &grid.factors {
+        let seen: BTreeSet<String> = lhs
+            .arms
+            .iter()
+            .map(|arm| serde_json::to_string(arm.level(&factor.name).unwrap()).unwrap())
+            .collect();
+        assert_eq!(
+            seen.len(),
+            factor.levels.len(),
+            "LHS missed a level for {}",
+            factor.name
+        );
+    }
+
+    // 4. plan_filtered removes infeasible settings and refuses empty feasible sets.
+    let filtered = stepover_feed()
+        .plan_filtered(Strategy::FullFactorial, 6, |settings| {
+            let stepover = match settings[0].level {
+                Level::Number(v) => v,
+                _ => 0.0,
+            };
+            let feed = match settings[1].level {
+                Level::Number(v) => v,
+                _ => 0.0,
+            };
+            stepover * feed <= 1600.0
+        })
+        .unwrap();
+    assert_eq!(filtered.arms.len(), 5);
+    assert!(filtered.partial);
+    assert_eq!(
+        stepover_feed().plan_filtered(Strategy::FullFactorial, 6, |_| false),
+        Err(DesignError::NoFeasibleArms)
+    );
+
+    // 5. Huge 25x10 grid (> u64::MAX combinations) succeeds for OFAT and LatinHypercube.
+    let huge =
+        Grid::new((0..25).map(|i| Factor::linspace(format!("f{i}"), 1.0, 10.0, 10).unwrap()));
+    assert_eq!(huge.combinations(), None);
+    let ofat = huge.plan(Strategy::OneFactorAtATime, 300).unwrap();
+    assert_eq!(ofat.arms.len(), 1 + 25 * 9);
+    assert!(ofat.partial);
+    let huge_lhs = huge.plan(Strategy::LatinHypercube { seed: 7 }, 20).unwrap();
+    assert_eq!(huge_lhs.arms.len(), 20);
+    assert!(huge_lhs.partial);
+
+    // 6. Trimmed duplicate levels and factor names are refused.
+    assert_eq!(
+        Grid::new([Factor::new("mat", ["6061", " 6061 "])]).plan(Strategy::FullFactorial, 10),
+        Err(DesignError::DuplicateLevel {
+            factor: "mat".into(),
+            index: 1
+        })
+    );
+    assert_eq!(
+        Grid::new([Factor::new("feed", [1.0]), Factor::new(" feed ", [2.0])])
+            .plan(Strategy::FullFactorial, 10),
+        Err(DesignError::DuplicateFactor {
+            factor: " feed ".into()
+        })
+    );
+}

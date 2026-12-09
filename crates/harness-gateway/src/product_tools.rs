@@ -23,7 +23,7 @@ use harness_core::{
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 
-use crate::registry::{decode, invalid, schema, Args, ArgsResult, Audience, Tool};
+use crate::registry::{decode, invalid, schema, Args, ArgsResult, Audience, Tool, ToolAction};
 
 /// The levels a gateway caller may ask the hub to pass. The hub still decides.
 pub(crate) const GATEWAY_LEVELS: [&str; 2] = ["concept", "prototype"];
@@ -271,7 +271,7 @@ pub(crate) fn tools() -> Vec<Tool> {
         description,
         audience: Audience::Staff,
         schema: schema(fields),
-        command,
+        action: ToolAction::Command(command),
     };
     let text = || json!({"type": "string"});
     let name = || json!({"type": "string", "pattern": "^[a-z0-9_-]{1,64}$"});

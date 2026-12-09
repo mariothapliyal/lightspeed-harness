@@ -271,7 +271,7 @@ fn material_requirement(hub: &Hub, part: &PartId, spec: &str) -> Digest {
 fn requirements(hub: &Hub, part: &PartId, revision: &Digest) {
     let requirement = material_requirement(hub, part, AL);
     ok(hub.execute(
-        &customer(),
+        &context("buyer", Role::Staff),
         Command::ConfirmRequirement {
             requirement,
             feature: None,

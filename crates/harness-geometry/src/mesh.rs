@@ -34,24 +34,25 @@ pub fn read(bytes: &[u8], declared: Option<LengthUnit>) -> Result<Mesh> {
     if corners.is_empty() {
         return Err(Error::invalid("STL file", "it has no triangles"));
     }
-    // Weld corners that are written with identical coordinates.
+    // Weld corners that are written with identical coordinates, canonicalizing -0.0 to +0.0.
     let mut index: HashMap<[u32; 3], usize> = HashMap::new();
     let mut vertices = Vec::new();
     let mut triangles = Vec::new();
     for triangle in corners.as_chunks::<3>().0 {
         let mut ids = [0; 3];
         for (slot, corner) in ids.iter_mut().zip(triangle) {
-            let key = [
-                corner[0].to_bits(),
-                corner[1].to_bits(),
-                corner[2].to_bits(),
+            let canon = [
+                if corner[0] == 0.0 { 0.0f32 } else { corner[0] },
+                if corner[1] == 0.0 { 0.0f32 } else { corner[1] },
+                if corner[2] == 0.0 { 0.0f32 } else { corner[2] },
             ];
+            let key = [canon[0].to_bits(), canon[1].to_bits(), canon[2].to_bits()];
             *slot = *index.entry(key).or_insert_with(|| {
                 vertices.push(scale(
                     [
-                        f64::from(corner[0]),
-                        f64::from(corner[1]),
-                        f64::from(corner[2]),
+                        f64::from(canon[0]),
+                        f64::from(canon[1]),
+                        f64::from(canon[2]),
                     ],
                     unit.mm_per_unit(),
                 ));
@@ -68,9 +69,22 @@ pub fn read(bytes: &[u8], declared: Option<LengthUnit>) -> Result<Mesh> {
 }
 
 fn looks_ascii(bytes: &[u8]) -> bool {
-    bytes.starts_with(b"solid")
-        && std::str::from_utf8(bytes)
-            .is_ok_and(|text| text.contains("facet") || text.contains("endsolid"))
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let trimmed = text.strip_prefix('\u{FEFF}').unwrap_or(text).trim_start();
+    let starts_solid = trimmed
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("solid"))
+        && trimmed
+            .as_bytes()
+            .get(5)
+            .is_none_or(|b| b.is_ascii_whitespace());
+    if !starts_solid {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.contains("facet") || lower.contains("endsolid")
 }
 
 fn binary(bytes: &[u8]) -> Result<Vec<[f32; 3]>> {
@@ -79,7 +93,11 @@ fn binary(bytes: &[u8]) -> Result<Vec<[f32; 3]>> {
         .and_then(|b| b.try_into().ok())
         .map(u32::from_le_bytes)
         .ok_or_else(|| Error::invalid("STL file", "it is too short"))? as usize;
-    if bytes.len() != 84 + count * 50 {
+    let expected = count
+        .checked_mul(50)
+        .and_then(|n| n.checked_add(84))
+        .ok_or_else(|| Error::invalid("STL file", format!("triangle count {count} overflows")))?;
+    if bytes.len() != expected {
         return Err(Error::invalid(
             "STL file",
             format!(
@@ -88,7 +106,10 @@ fn binary(bytes: &[u8]) -> Result<Vec<[f32; 3]>> {
             ),
         ));
     }
-    let mut corners = Vec::with_capacity(count * 3);
+    let capacity = count
+        .checked_mul(3)
+        .ok_or_else(|| Error::invalid("STL file", format!("triangle count {count} overflows")))?;
+    let mut corners = Vec::with_capacity(capacity);
     for record in bytes[84..].as_chunks::<50>().0 {
         for corner in 0..3 {
             let mut point = [0.0f32; 3];
@@ -111,10 +132,14 @@ fn binary(bytes: &[u8]) -> Result<Vec<[f32; 3]>> {
 fn ascii(bytes: &[u8]) -> Result<Vec<[f32; 3]>> {
     let text =
         std::str::from_utf8(bytes).map_err(|_| Error::invalid("STL file", "it is not text"))?;
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
     let mut corners = Vec::new();
     for line in text.lines() {
         let mut words = line.split_whitespace();
-        if words.next() != Some("vertex") {
+        if !words
+            .next()
+            .is_some_and(|word| word.eq_ignore_ascii_case("vertex"))
+        {
             continue;
         }
         let mut point = [0.0f32; 3];
@@ -150,6 +175,7 @@ pub fn inspect(mesh: &Mesh) -> Inspection {
     let mut degenerate = 0;
     let mut edges: HashMap<(usize, usize), i32> = HashMap::new();
     let mut uses: HashMap<(usize, usize), u32> = HashMap::new();
+    let origin = mesh.vertices.first().copied().unwrap_or([0.0; 3]);
     for &[a, b, c] in &mesh.triangles {
         let (pa, pb, pc) = (mesh.vertices[a], mesh.vertices[b], mesh.vertices[c]);
         let normal = cross(sub(pb, pa), sub(pc, pa));
@@ -158,11 +184,15 @@ pub fn inspect(mesh: &Mesh) -> Inspection {
             degenerate += 1;
         }
         area += twice_area / 2.0;
-        volume += dot(pa, cross(pb, pc)) / 6.0;
+        let (sa, sb, sc) = (sub(pa, origin), sub(pb, origin), sub(pc, origin));
+        volume += dot(sa, cross(sb, sc)) / 6.0;
         for p in [pa, pb, pc] {
             include(&mut min, &mut max, p);
         }
         for (from, to) in [(a, b), (b, c), (c, a)] {
+            if from == to {
+                continue;
+            }
             let key = (from.min(to), from.max(to));
             *edges.entry(key).or_default() += if from < to { 1 } else { -1 };
             *uses.entry(key).or_default() += 1;
