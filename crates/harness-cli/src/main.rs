@@ -10,6 +10,7 @@ use std::process::ExitCode;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use clap::{Parser, Subcommand};
 use harness_core::artifact::MAX_ARTIFACT_BYTES;
+use harness_core::exchange::{self, Format};
 use harness_core::product::{Item, Line, ProductCommand, Target};
 use harness_core::requirement::{Measure, RequirementContent, RequirementKind, Source};
 use harness_core::research::stock_model::{record_stock_trial, StockTrialSpec};
@@ -266,6 +267,27 @@ enum Product {
         #[arg(long)]
         flat: bool,
     },
+    /// Add the rows of a parts list (bom.toml, CSV or a Markdown table) to a product.
+    Import {
+        product: String,
+        file: PathBuf,
+        /// bom-toml, csv or markdown. Taken from the file name when left out.
+        #[arg(long)]
+        format: Option<String>,
+    },
+    /// Write a product revision's bill of materials, or its cost, as text.
+    Export {
+        revision: String,
+        /// csv, markdown or bom-toml.
+        #[arg(long)]
+        format: String,
+        /// Export the cost at this build quantity instead of the bill of materials.
+        #[arg(long)]
+        cost_quantity: Option<u32>,
+        /// Write the text to this file instead of putting it in the reply.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
     /// Record a provisional cost for an item from a JSON file, with its reasoning.
     Estimate { estimate: PathBuf },
     /// Cost a product revision in NZD, ex GST first, at each build quantity.
@@ -359,6 +381,8 @@ enum Query {
 
 enum Request {
     Command(Box<Command>),
+    /// A command whose reply text goes to a file.
+    Export(Box<Command>, PathBuf),
     Query(Query),
     SimulateStock {
         experiment: ExperimentId,
@@ -555,8 +579,58 @@ fn offer(action: Offer) -> Result<Request, Error> {
     })
 }
 
+fn format(name: &str) -> Result<Format, Error> {
+    match name.to_lowercase().as_str() {
+        "csv" => Ok(Format::Csv),
+        "markdown" | "md" => Ok(Format::Markdown),
+        "bom-toml" | "bom_toml" | "toml" => Ok(Format::BomToml),
+        other => Err(Error::invalid(
+            "format",
+            format!("{other} is not csv, markdown or bom-toml"),
+        )),
+    }
+}
+
 fn product(action: Product) -> Result<Request, Error> {
     let command = match action {
+        Product::Import {
+            product,
+            file,
+            format: stated,
+        } => {
+            let stated = match stated {
+                Some(stated) => stated,
+                None => file
+                    .extension()
+                    .map(|extension| extension.to_string_lossy().into_owned())
+                    .ok_or_else(|| {
+                        Error::invalid("format", "give --format; the file name has no extension")
+                    })?,
+            };
+            let bytes = read_bounded(&file, MAX_SPEC_BYTES, "import file")?;
+            let text = String::from_utf8(bytes)
+                .map_err(|_| Error::invalid("import file", "it is not UTF-8 text"))?;
+            ProductCommand::Import {
+                product: ProductId::parse(&product)?,
+                doc: exchange::parse(format(&stated)?, &text)?,
+            }
+        }
+        Product::Export {
+            revision,
+            format: stated,
+            cost_quantity,
+            out,
+        } => {
+            let command = Command::Product(ProductCommand::Export {
+                revision: Digest::parse(&revision)?,
+                format: format(&stated)?,
+                cost_at: cost_quantity,
+            });
+            return Ok(match out {
+                Some(out) => Request::Export(Box::new(command), out),
+                None => Request::Command(Box::new(command)),
+            });
+        }
         Product::Estimate { estimate } => {
             return sourcing(SourcingCommand::RecordEstimate {
                 content: spec_file(&estimate)?,
@@ -884,6 +958,17 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
             } else {
                 0
             };
+            Ok((serde_json::to_value(result)?, code))
+        }
+        Request::Export(command, out) => {
+            let mut result = hub.execute(&context, *command);
+            if result.ok {
+                if let Some(serde_json::Value::String(text)) = result.metadata.remove("text") {
+                    std::fs::write(&out, text)?;
+                    result = result.meta("written_to", out.to_string_lossy().into_owned());
+                }
+            }
+            let code = if result.ok { 0 } else { REFUSED };
             Ok((serde_json::to_value(result)?, code))
         }
         Request::SimulateStock {

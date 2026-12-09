@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 
 use crate::canonical;
 use crate::error::{Error, Result};
+use crate::exchange::{Format, ImportDoc};
 use crate::ids::{ActorId, CatalogueId, Digest, PartId, ProductId};
 use crate::result::ToolResult;
 use crate::sourcing::{Env, SourcingCommand, SourcingEvent, SourcingState};
@@ -339,6 +340,18 @@ pub enum ProductCommand {
     },
     /// A catalogue, offer, policy, estimate or cost command.
     Sourcing(SourcingCommand),
+    /// Adds the rows of a parts list to a product.
+    Import {
+        product: ProductId,
+        doc: ImportDoc,
+    },
+    /// Writes a product revision's bill of materials, or its cost at one
+    /// build quantity, as text.
+    Export {
+        revision: Digest,
+        format: Format,
+        cost_at: Option<u32>,
+    },
 }
 
 impl ProductCommand {
@@ -772,8 +785,35 @@ impl ProductState {
         command: ProductCommand,
         tenant: &TenantState,
         env: &Env<'_>,
+    ) -> Result<(Vec<ProductEvent>, ToolResult)> {
+        match command {
+            ProductCommand::Import { product, doc } => self.plan_import(product, doc, tenant),
+            ProductCommand::Export {
+                revision,
+                format,
+                cost_at,
+            } => Ok((
+                Vec::new(),
+                self.plan_export(&revision, format, cost_at, tenant, env)?,
+            )),
+            other => {
+                let (record, result) = self.plan_one(other, tenant, env)?;
+                Ok((record.into_iter().collect(), result))
+            }
+        }
+    }
+
+    fn plan_one(
+        &self,
+        command: ProductCommand,
+        tenant: &TenantState,
+        env: &Env<'_>,
     ) -> Result<(Option<ProductEvent>, ToolResult)> {
         match command {
+            ProductCommand::Import { .. } | ProductCommand::Export { .. } => Err(Error::invalid(
+                "product command",
+                "import and export are planned separately",
+            )),
             ProductCommand::Sourcing(command) => {
                 let (record, result) = self.sourcing.plan(command, self, tenant, env)?;
                 Ok((

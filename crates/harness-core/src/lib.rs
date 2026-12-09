@@ -8,6 +8,7 @@
 //! - [`ledger`]: versioned workflow procedures.
 //! - [`product`]: products, their revisions and bills of materials.
 //! - [`sourcing`]: catalogue items, supplier offers and product cost.
+//! - [`exchange`]: bill of materials import and export as `bom.toml`, CSV and Markdown.
 //! - [`hub`]: the only way to change anything, through typed commands.
 //! - [`units`]: lengths that always carry their unit.
 //! - [`requirement`]: requirements and open questions, each with its source.
@@ -22,6 +23,7 @@ pub mod canonical;
 pub mod error;
 pub mod event;
 pub mod evidence;
+pub mod exchange;
 pub mod geometry;
 pub mod hub;
 pub mod ids;

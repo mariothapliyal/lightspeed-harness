@@ -529,12 +529,6 @@ impl SourcingState {
                 if let Some(standard) = &content.standard {
                     check_text("standard", standard)?;
                 }
-                if content.attributes.is_empty() {
-                    return Err(Error::invalid(
-                        "catalogue item",
-                        "it has no attributes, so no offer could be compared with it",
-                    ));
-                }
                 check_attributes(&content.attributes)
             }
             SourcingEvent::CataloguePreferenceSet { item, preferred } => {
@@ -718,8 +712,14 @@ impl SourcingState {
             .collect()
     }
 
+    /// Whether every wanted attribute is stated and agrees. A catalogue item
+    /// with no attributes gives code nothing to compare, so a person decides.
     fn full_match(&self, spec: &OfferSpec) -> bool {
-        self.compare(spec)
+        let comparison = self.compare(spec);
+        if comparison.is_empty() && matches!(spec.item, Item::Catalogue(_)) {
+            return false;
+        }
+        comparison
             .values()
             .all(|verdict| *verdict == Verdict::Match)
     }
@@ -729,14 +729,14 @@ impl SourcingState {
         record.recorded_at_ms.checked_add(days.checked_mul(DAY_MS)?)
     }
 
-    fn is_stale(&self, record: &OfferRecord, now_ms: u64) -> bool {
+    pub(crate) fn is_stale(&self, record: &OfferRecord, now_ms: u64) -> bool {
         self.expires_at_ms(record)
             .is_none_or(|expires| now_ms >= expires)
     }
 
     /// An offer's standing: rejected, usable as a match, usable as an approved
     /// alternate, or waiting for a named approver.
-    fn standing(&self, record: &OfferRecord) -> &'static str {
+    pub(crate) fn standing(&self, record: &OfferRecord) -> &'static str {
         if record.rejected.is_some() {
             "rejected"
         } else if self.full_match(&record.content.spec) {
@@ -815,9 +815,7 @@ impl SourcingState {
                 };
                 let offer = content.id()?;
                 let comparison = self.compare(&content.spec);
-                let full = comparison
-                    .values()
-                    .all(|verdict| *verdict == Verdict::Match);
+                let full = self.full_match(&content.spec);
                 let mut result = ToolResult::success(format!(
                     "Recorded offer {offer} from {}: {}.",
                     content.spec.supplier,
@@ -1123,7 +1121,7 @@ impl SourcingState {
         }
     }
 
-    fn roll_up(
+    pub(crate) fn roll_up(
         &self,
         revision: &Digest,
         quantities: &[u32],
