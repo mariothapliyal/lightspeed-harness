@@ -1,12 +1,16 @@
 ---
 title: "Harness: architecture"
 status: Current
-last_updated_utc: "2026-12-08"
+last_updated_utc: "2026-12-09"
 ---
 
 # Architecture
 
 ## Overview
+
+![The harness in layers: callers, gateway, hub, workers and stores](assets/architecture-layers.svg)
+
+Solid boxes are built and tested on `main`; dashed boxes are on the roadmap. The same structure as text:
 
 ```
  Callers        Lightspeed engineers | customer agents | Lightspeed OS | UI
@@ -52,6 +56,8 @@ last_updated_utc: "2026-12-08"
 7. **Clients decide nothing.** The UI displays what the hub says.
 
 ## One job, end to end
+
+![One job from request to inspected part, in eleven steps](assets/architecture-one-job.svg)
 
 1. A caller sends a request with files and requirements.
 2. Intake stores the files as artifacts and creates revision 1 of a part.
