@@ -1,7 +1,7 @@
 ---
 title: "Harness: roadmap"
 status: Current
-last_updated_utc: "2026-12-02"
+last_updated_utc: "2026-12-08"
 ---
 
 # Roadmap
@@ -23,7 +23,7 @@ The workspace tests were run on the rebased phase 2 implementation at `9245a07`.
 | **0. Foundations** | Artifact store, revision graph, event log, command router with the standard result shape, tenant field on every record | A file goes in, gets a hash and revision, and every action on it is replayable from the log |
 | **1. Understand a part** | Geometry worker (validity, measure, features), render tool, requirement records, intake reader, stand-in model tests | Fixed set of parts measured correctly against hand maths and a second method |
 | **2. Advise and quote** | DFM against declared machine profiles, options with estimated cost effects, quotes bound to revision hashes, customer MCP and HTTP | A scripted outside agent submits a part, gets findings, tries a change and receives a quote that changes correctly |
-| **3. Edit** | Typed edit commands, scripted CAD in a sandbox, predict-then-measure, checkpoints, subagents | Agent task suite passing on two different models |
+| **3. Edit** | Typed edit commands and scripted CAD on SolidCraft in a sandbox, predict-then-measure, checkpoints, subagents | Agent task suite passing on two different models |
 | **4. Plan and verify** | Job manifest, our machining engine with five-axis foundations from the start (kinematics, stock model, verifier) and 3-axis strategies, post and independent decode, export gate | Frozen jobs produce the expected findings; a bad job is refused; no program exports without evidence |
 | **5. First machine** | Machine profile and post for one mill, adapter (file drop first), qualification steps, setup confirmation, run records | A standard test part cut, measured and linked to its manifest |
 | **6. Multi-axis** | Access analysis, 4-axis indexed, 3+2, 4-axis continuous, simultaneous 5-axis, in the order set out in [Multi-axis machining engine](15-multi-axis-engine.md) | Test parts cut and measured in each mode |
@@ -50,13 +50,15 @@ The [R&D harness](16-rnd-harness.md) runs alongside the phases. Its records and 
 | DFM rules and machine profiles | **Build** | Our shop knowledge |
 | Skills | **Build**, hand-written | Our shop practice |
 | Evaluation suite | **Build**, plus CADGenBench as an outside check | No public benchmark covers machining |
-| Geometry kernel | **Adopt** OCCT through CadQuery or build123d, behind a worker | Mature; replaceable boundary |
+| CAD engine | **Adopt** SolidCraft as the default, behind a pinned worker (Mario, 2026-12-07); OCCT through build123d kept as the independent check | Built for agents with one command set, permissive licence; the checker does not trust what it checks |
 | Machining engine: 3-axis, 4-axis, 3+2 and 5-axis | **Build** | Mario's decision; no reviewed open code covers 4 or 5-axis |
 | camlib | **Learn**, and use as a 3-axis comparator | Best verification design found; MIT |
 | Model runtime | **Adopt** providers and local runtimes behind slots | Swappable by rule |
 | Protocols | **Adopt** MCP, STEP AP242, MTConnect, OPC UA | Open standards at the edges |
-| Backplane, SolidCraft, Draftwright, FreeCAD CAM | **Learn** | Patterns, comparators; licence or maturity limits |
+| Backplane, Draftwright, FreeCAD CAM | **Learn** | Patterns, comparators; licence or maturity limits |
 | FieldCraft (FEA) | **Adopt** for part and fixture analysis, agent side, planned as mature by March 2027 | Pure Rust, MIT or Apache-2.0, verified against closed forms and benchmarks; simulated evidence first, gates once X1 cuts qualify it |
+| runout (geometry verification) | **Adopt** as an independent, advisory check beside the Rust STEP reader and the machining verifier (Mario, 2026-12-07) | Apache-2.0, Python, runs on CPU without a GPU; checks clearance, swept removal and wall thickness on a triangle mesh, so its accuracy follows the tessellation; v0.1.0, so pinned and never the only check |
+| Specify PMI (manufacturing intent) | **Adopt** as the AP242 PMI worker, built to production grade (Mario, 2026-12-07) | Apache-2.0, pure Rust, deterministic; reads and writes AP242 semantic PMI, with a CLI, a JSON-lines host and an MCP server. v0.4.0 with one maintainer, so pinned, read back after every write and cross-checked against the hub's reader |
 | Closed products in the landscape | **Watch** | No verifiable detail |
 
 ## Engineering practice
@@ -77,7 +79,7 @@ Taken from the reviewed projects:
 |---|---|
 | Building a multi-axis engine is a large, hard piece of work | Fixed build order where each step ends in a proof; five-axis foundations first; comparators at every step |
 | Multi-axis errors are costly on a real machine | Hazard checks that block export; qualification by cutting and measuring; people at the machine |
-| OCCT feature identity is weak | Our own identifiers and "reference changed" findings; consider a second kernel |
+| SolidCraft's kernel is young, and imported STEP has no feature history | Pinned versions; every edit checked against a prediction by OCCT and the STEP reader before it is recorded (today the edit worker has two edit kinds on native parts, and the reader measures planes and cylinders only, so other faces rest on OCCT); our own identifiers and "reference changed" findings |
 | Scope is large for a small team | Each phase ends in a demonstrable proof and is useful on its own |
 | Models change quickly | Slots, evaluation sets and a second model kept passing |
 | Safety incident | Gates in code, people at the machine, autonomy earned by evidence |

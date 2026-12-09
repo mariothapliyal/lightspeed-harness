@@ -56,6 +56,10 @@ fn write_then_rename(temp: &Path, dest: &Path, bytes: &[u8]) -> Result<()> {
     file.write_all(bytes)?;
     file.sync_all()?;
     fs::rename(temp, dest)?;
+    #[cfg(unix)]
+    if let Some(parent) = dest.parent() {
+        fs::File::open(parent)?.sync_all()?;
+    }
     Ok(())
 }
 
