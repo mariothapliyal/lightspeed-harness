@@ -316,6 +316,11 @@ class Hub:
             ]
         )
 
+    def record_structural(self, product_revision: str, report: str) -> ToolResult:
+        """Has the hub read a stored FieldCraft report about a part of a product revision.
+        The hub decides what the report says; nothing about the result is stated here."""
+        return self._command(["requirement", "structural", "--", product_revision, report])
+
     def retire_practice(self, practice: str, *, reason: str) -> ToolResult:
         return self._command(["research", "retire", f"--reason={reason}", "--", practice])
 

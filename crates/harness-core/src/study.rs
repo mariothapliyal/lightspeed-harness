@@ -19,7 +19,7 @@ use crate::product::{ProductEvent, ProductState};
 use crate::result::ToolResult;
 use crate::sourcing::Env;
 use crate::state::{TenantState, MAX_FIELD_LEN};
-use crate::verification::{Method, Outcome, ResultContent, Signed, Truth, VerificationEvent};
+use crate::verification::{Method, Outcome, ResultContent, Signed, VerificationEvent};
 
 /// Maximum number of measures a study ranks by.
 pub const MAX_MEASURES: usize = 8;
@@ -695,7 +695,7 @@ impl ProductState {
                     product_revision: revision.clone(),
                     method: Method::Analysis,
                     outcome,
-                    truth: Truth::Inferred,
+                    truth: check.truth(),
                     by_hub: true,
                     finding,
                     bound,

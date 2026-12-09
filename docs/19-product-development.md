@@ -1,6 +1,6 @@
 ---
 title: "Harness: product development"
-status: Steps 1 to 7 and 3b built; the rest proposed
+status: Steps 1 to 8 and 3b built; the rest proposed
 last_updated_utc: "2026-12-02"
 ---
 
@@ -10,7 +10,7 @@ Product development is where agents and people take a whole product from an idea
 
 It is a module of this repository, not a separate product. It uses the same hub, event log, artifact store, tenant boundary and result shape as everything else.
 
-**Status: build steps 1 to 7 and 3b are built and tested. Everything else on this page is proposed.** [Built so far](#built-so-far) says exactly what exists. The page was written on 2026-12-02 from reading the documents and code at commit `a3e8ea5`. No design decision here is final until Mario approves it. Each [decision below](#decisions-for-mario) has a default that holds until Mario says otherwise.
+**Status: build steps 1 to 8 and 3b are built and tested. Step 8's structural path was tested with a stand-in engine only; no real FieldCraft run was done for it. Everything else on this page is proposed.** [Built so far](#built-so-far) says exactly what exists. The page was written on 2026-12-02 from reading the documents and code at commit `a3e8ea5`. No design decision here is final until Mario approves it. Each [decision below](#decisions-for-mario) has a default that holds until Mario says otherwise.
 
 Mario's instructions of 2026-12-02, which this page is designed around:
 
@@ -522,7 +522,7 @@ Names are indicative. Every command returns the standard [result shape](04-tools
 | Design | `design.submit`, `design.rebuild`, `design.show` | The rebuild does not produce exactly the declared outputs; an output sent with the submission differs from the rebuild; an output is not a valid solid; a script with no design worker configured; a parameter outside its range or with no unit |
 | Assembly | `interface.define`, `assembly.check`, `assembly.show`, `assembly.import_step` | An interface whose two sides are one line, or with no holes; a line with placements that do not number its quantity, or a rotation that is not one; no assembly worker configured; a worker whose facts do not cover every instance |
 | Study | `study.open`, `study.add_candidate`, `study.conclude`, `study.choose`, `study.show` | No budget; budget spent; `choose` by an agent below the level that allows it |
-| Requirements | `product.requirement.add`, `product.requirement.confirm`, `product.requirement.withdraw`, `verification.check`, `verification.record`, `verification.matrix` | A requirement confirmed by an actor the sourcing policy does not name; a result for a proposal, for another product's revision, or typed in for a hub check; an inspection or test without a built unit of that exact revision and its stored data |
+| Requirements | `product.requirement.add`, `product.requirement.confirm`, `product.requirement.withdraw`, `verification.check`, `verification.record`, `verification.record_structural`, `verification.matrix` | A requirement confirmed by an actor the sourcing policy does not name; a result for a proposal, for another product's revision, or typed in for a hub check; an inspection or test without a built unit of that exact revision and its stored data; a structural report that is not simulated, whose known answers did not pass, or about a part not on the product revision |
 | Assumptions | `assumption.record`, `assumption.rest_on`, `assumption.answer`, `assumption.list` | An answer from an actor the policy does not name; a second answer |
 | Build | `build.start`, `build.set_status`, `build.receive`, `build.assign_serials`, `build.install`, `build.where_lot`, `build.substitute`, `build.plan_assembly`, `build.confirm_assembly`, `build.finish`, `build.as_built`, `build.draft_procedure` | A status that cannot follow the current one; `received` or `made` without a source, or by an actor the sourcing policy does not name; a source for a different item; `finish` with a line still open. Later: the product revision is below `prototype` |
 | Gate | `gate.check`, `gate.decide` | Evidence missing or stale; an open assumption; `decide` without a named person where one is required |
@@ -554,7 +554,7 @@ Ordered by dependency. Each step ends with a proof, not a date. Steps 1 to 4 and
 | 5 (built; the product task suite is one stand-in task) | Design submissions: sandboxed rebuild, parameters, predictions, source kinds. First product tasks in the suite | Roadmap phase 3 worker | The same source and versions give the same digests. A submission whose outputs differ from the rebuild is refused. A stand-in agent takes a brief to a checked candidate |
 | 6 (built: five checks; clearance, envelope, tolerance stack, motion and access are not) | Interfaces, assembly checks and STEP assembly import | Step 5, an exact-geometry worker | Fixture assemblies with a known clash, a wrong hole pattern, a short screw and a known mass each give the expected result, and each check fails on its planted fault. A STEP assembly imports with the right lines and quantities |
 | 7 (built) | Design studies, ranking, budgets, review packet | Steps 4 and 6 | A stand-in agent submits 50 candidates. The hub ranks them, gives the failed ones zero, stops at the budget and produces a packet that lists what is not proven |
-| 8 | Structural checks through FieldCraft; design experiments and practices | Step 6, FieldCraft steps, R&D harness | A simulated design experiment concludes and promotes a practice labelled simulated. A lookup returns it for matching conditions |
+| 8 (built; the structural path tested with a stand-in engine, no real FieldCraft run) | Structural checks through FieldCraft; design experiments and practices | Step 6, FieldCraft steps, R&D harness | A simulated design experiment concludes and promotes a practice labelled simulated. A lookup returns it for matching conditions |
 | 9 | Maturity gates and change impact | Steps 3, 4 and 7 | A gate refuses with an open assumption or stale evidence. A change marks exactly the dependent evidence stale |
 | 10 | Design classes, autonomy levels, the full product task suite | Step 7, the agent runtime, a live model started by a person | The suite runs on two models. A level changes only with recorded results and a named person, and drops when a version changes |
 | 11 | Mac app Products section; MCP and HTTP commands | Steps 1 to 3 for the first screens | The app shows what the hub returns and decides nothing |
@@ -751,6 +751,30 @@ The budget has no default. A study states the most candidates it takes and how m
 
 The review packet is Markdown generated by the hub from records, stored as an artifact. Its sections, in order: what is not proven; the finalists side by side with their measures; each finalist's verification matrix; open questions and assumptions; the candidates not ranked, with why; the full ranking. "What is not proven" always says that costs are from offers and quotes, not money paid, and for each finalist names every requirement not verified by measurement, each open assumption, whether a unit was built, and whether an assembly check ran and what it left uncertain.
 
+Step 8 is in `crates/harness-core/src/verification.rs` (structural records and checks), `crates/harness-core/src/research.rs` and `state.rs` (the `design` subject), the hub in `crates/harness-core/src/hub.rs`, and the agent side in `python/lightspeed_agent/fieldcraft.py`. Its proof is in `crates/harness-core/tests/structure.rs`, one test in `crates/harness-cli/tests/cli.rs` and `python/tests/test_fieldcraft.py`. The Python tests use the stand-in FieldCraft engine those tests already had. No real FieldCraft run was done for this step.
+
+| Command | `lsh` form | What it does |
+|---|---|---|
+| `research.open_experiment` with subject `design` | `lsh research open <id> <spec.json>` | Opens an R&D experiment whose arms are design variants. An arm may name `part_revision` or `product_revision`; each must be a revision this tenant holds, or the experiment is refused. The verdict rule is unchanged |
+| `research.promote_practice` | `lsh research promote <id> --arm <arm> --practice <id> --statement <text>` | Promotes a supported design arm to a practice with subject `design`, labelled measured or simulated by its trials |
+| (read) | `lsh research practices --subject design --condition <key=value>` | The design practices in force for those conditions |
+| (agent side) | `python -m lightspeed_agent.fieldcraft --fieldcraft <cli> structure --root <dir> --tenant <t> --actor <a> <product-revision> <block.json>` | Runs the known-answer checks, simulates the declared block, stores the report and asks the hub to read it. The block's `revision` is the part revision digest. Nothing is stored when the known answers fail |
+| `verification.record_structural` | `lsh requirement structural <product-revision> <report-digest>` | The hub reads the stored FieldCraft report and records the part revision, feature, engine name, version and hash, whether the mesh converged, and the measurements as exact decimals |
+
+The hub refuses a report, and writes nothing, when it is not JSON of the report's shape, its evidence is not `simulated`, its known-answer checks did not pass, or its `spec.revision` is not a part revision on the product revision (through all sub-assemblies). A report whose mesh did not converge is recorded, marked not converged.
+
+Two hub checks read the latest structural record for the exact product revision and the named feature: `deflection_at_most` (the size of the deflection along the load, in mm) and `first_frequency_at_least` (in Hz). With no record they are uncertain and say to run the FieldCraft worker; with an unconverged record they are uncertain. Their results are labelled `simulated`, not `inferred`, and each finding names the engine and version and says the result is simulated and not yet qualified against a measured cut. Results from the other hub checks stay `inferred`.
+
+Limits of steps 1 to 8:
+
+- **No real FieldCraft run was done for step 8.** The structural path was tested with the stand-in engine, which returns made-up numbers; the Rust tests use hand-written reports. Whether a real report meets a real requirement is not shown.
+- **A block, not the part.** FieldCraft simulates the declared box that stands for a wall, floor or fixture member. Nothing checks that the box matches the part revision's geometry; the report only names the revision.
+- **The hub cannot rerun the analysis.** It reads the report the agent stored. It checks the shape, the evidence kind, the known-answer flag and the part, not the numbers inside.
+- **A newer structural record does not mark an earlier result stale.** Only running `verification.check` again replaces the result in the matrix.
+- **A check names a feature by its text.** Two parts on one product revision with the same feature text share one latest record.
+- **Peak stress is stored, not checked.** It is not held to the mesh check, so no requirement reads it.
+- Design experiments use the existing R&D commands. Nothing yet makes a design experiment from a study or a requirement.
+
 Limits of steps 1 to 7:
 
 - **Gates are the fixed requirements, nothing else.** A study does not run the assembly checks; it reads the latest run. So a study that should refuse clashing candidates needs a `no_interference` requirement among its fixed ones, and `assembly.check` run on each candidate first.
@@ -811,7 +835,8 @@ Limits of steps 1 to 4:
 
 | Proven | Not proven |
 |---|---|
-| Step 1, by tests: a product replays from the log and stays in its tenant; the same lines give the same hash; a refused command writes nothing; a product cannot contain itself; flattened totals match a hand calculation; where-used finds direct and nested uses | Steps 8 to 13, which are a proposal |
+| Step 1, by tests: a product replays from the log and stays in its tenant; the same lines give the same hash; a refused command writes nothing; a product cannot contain itself; flattened totals match a hand calculation; where-used finds direct and nested uses | Steps 9 to 13, which are a proposal |
+| Step 8, by tests: a simulated design experiment of two part revisions concludes supported and promotes a practice with subject `design` labelled simulated; a lookup returns it for matching conditions and not for others; an arm naming an unknown revision is refused; a stored report makes a deflection requirement `verified_by_analysis` with truth `simulated`, over the limit `failed`, unconverged or absent `uncertain`; a record for one revision does not count for another; a report with failed known answers, the wrong evidence kind or a part not on the product is refused and writes nothing; the records replay. The agent side stores a report from the stand-in engine and the hub reads it | Any real FieldCraft run for this step. That the declared block stands for the part. Simulated deflection against a measured one |
 | Step 7, by tests: a stand-in agent adds 50 candidates; the hub's ranking, finalists and unranked list equal an independent calculation; candidates that fail a fixed requirement or have an unknown cost are kept and not ranked; the 51st is refused; a study stops at its minutes and at reported spend; the packet is stored and says what is not proven before the finalists; only a named person chooses, and only a finalist; the conclusion replays | A study with a live model, or with many agents at once. Whether a person can decide from the packet in minutes |
 | Step 6, by tests: a sound assembly passes; a clash, a wrong hole pattern and a short screw each fail the right check and only that check; a known mass comes out; an unplaced line, an unlisted thread and a revision nobody checked are uncertain, not passed; a STEP assembly imports as one line per distinct part with the right quantities and placements; a worker whose facts do not cover every instance is not believed. By hand: the same cases with real geometry (above) | The real worker on anything but boxes with round holes. The clearance table against the standard. Checks on a real product |
 | Step 5, by tests: the same source and worker give the same files, and the same submission; a changed parameter gives a new candidate whose revision names the old one; an output sent with a submission that differs from the rebuild is refused; what is declared must be exactly what is produced; a prediction that misses is a finding; a worker whose output drifts is caught by a rebuild; a failing, slow or misdeclared worker is refused with its reason; on macOS the sandbox keeps a worker inside its work area | That any live model can write source this contract accepts. Repeatable bytes for real designs. The sandbox against a determined attacker: it was tried with one script, not audited |

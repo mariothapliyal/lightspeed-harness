@@ -12,10 +12,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::assembly::SignedDecimal;
 use crate::canonical;
 use crate::error::{Error, Result};
 use crate::ids::{ActorId, BuildId, Digest, ProductId};
-use crate::product::{ProductEvent, ProductState};
+use crate::product::{Decimal, Item, ProductEvent, ProductState};
 use crate::result::ToolResult;
 use crate::sourcing::Env;
 use crate::state::{TenantState, MAX_FIELD_LEN};
@@ -52,7 +53,118 @@ pub enum Check {
     /// The latest assembly check found every interface and screwed joint sound.
     InterfacesMatch,
     /// The mass from the latest assembly check, when every line's mass is known.
-    MassAtMost { grams: crate::product::Decimal },
+    MassAtMost { grams: Decimal },
+    /// The size of the deflection of a feature in the latest structural record
+    /// for the revision, read from a stored FieldCraft report.
+    DeflectionAtMost { feature: String, mm: Decimal },
+    /// The first natural frequency of a feature in the latest structural record
+    /// for the revision, read from a stored FieldCraft report.
+    FirstFrequencyAtLeast { feature: String, hz: Decimal },
+}
+
+impl Check {
+    /// The kind of truth a result of this check is.
+    pub fn truth(&self) -> Truth {
+        match self {
+            Self::DeflectionAtMost { .. } | Self::FirstFrequencyAtLeast { .. } => Truth::Simulated,
+            Self::CostAtMost { .. }
+            | Self::LeadTimeAtMost { .. }
+            | Self::DistinctItemsAtMost { .. }
+            | Self::NoInterference
+            | Self::InterfacesMatch
+            | Self::MassAtMost { .. } => Truth::Inferred,
+        }
+    }
+}
+
+/// The engine that produced a structural report.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Engine {
+    pub name: String,
+    pub version: String,
+    pub sha256: String,
+}
+
+/// The numbers of a structural report, held exactly to six decimal places.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StructuralMeasurements {
+    /// Along the total load; its sign says which way.
+    pub deflection_mm: SignedDecimal,
+    pub max_displacement_mm: Decimal,
+    /// Reported for reference only: it is not held to the mesh check.
+    pub peak_von_mises_mpa: Decimal,
+    pub mesh_change_percent: Decimal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_frequency_hz: Option<Decimal>,
+}
+
+/// What the hub read from a stored FieldCraft report about one part of one
+/// product revision. The results are simulated.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StructuralContent {
+    pub product_revision: Digest,
+    pub part_revision: Digest,
+    pub feature: String,
+    /// The stored report the record was read from.
+    pub report: Digest,
+    pub engine: Engine,
+    /// False when the mesh did not converge; then no check decides from it.
+    pub converged: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
+    pub measurements: StructuralMeasurements,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StructuralRecord {
+    pub content: StructuralContent,
+    pub recorded: Signed,
+}
+
+/// The parts of a FieldCraft report the hub reads. Other fields are kept in
+/// the stored file and ignored here.
+#[derive(Deserialize)]
+struct Report {
+    evidence: String,
+    engine: Engine,
+    spec: ReportSpec,
+    measurements: ReportMeasurements,
+    failed: Option<String>,
+    known_answers: KnownAnswers,
+}
+
+#[derive(Deserialize)]
+struct ReportSpec {
+    revision: String,
+    feature: String,
+}
+
+#[derive(Deserialize)]
+struct ReportMeasurements {
+    deflection_mm: f64,
+    max_displacement_mm: f64,
+    peak_von_mises_mpa: f64,
+    mesh_change_percent: f64,
+    #[serde(default)]
+    first_frequency_hz: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct KnownAnswers {
+    passed: Value,
+}
+
+fn exact(what: &str, value: f64) -> Result<Decimal> {
+    let refuse = || {
+        Error::invalid(
+            "structural report",
+            format!("{what} is not a finite number of zero or more"),
+        )
+    };
+    if !value.is_finite() || value < 0.0 {
+        return Err(refuse());
+    }
+    Decimal::parse(&format!("{:.6}", value.abs())).map_err(|_| refuse())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -237,12 +349,17 @@ pub enum VerificationEvent {
         confirmed: bool,
         answer: Option<String>,
     },
+    /// What the hub read from a stored FieldCraft report.
+    StructuralRecorded {
+        content: StructuralContent,
+    },
 }
 
 impl VerificationEvent {
     pub fn artifact(&self) -> Option<&Digest> {
         match self {
             Self::ResultRecorded { content } => content.artifact.as_ref(),
+            Self::StructuralRecorded { content } => Some(&content.report),
             _ => None,
         }
     }
@@ -292,6 +409,13 @@ pub enum VerificationCommand {
         product: ProductId,
         open_only: bool,
     },
+    /// The hub reads a stored FieldCraft report about a part of a product
+    /// revision and records what it found. The hub reads the file; the caller
+    /// states nothing about the result.
+    RecordStructural {
+        product_revision: Digest,
+        report: Digest,
+    },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -300,6 +424,9 @@ pub struct VerificationState {
     /// Results in the order they were recorded.
     pub results: Vec<ResultRecord>,
     pub assumptions: BTreeMap<Digest, AssumptionRecord>,
+    /// Structural records in the order they were recorded.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub structural: Vec<StructuralRecord>,
 }
 
 fn nonblank(what: &'static str, value: &str) -> Result<()> {
@@ -317,7 +444,17 @@ fn nonblank(what: &'static str, value: &str) -> Result<()> {
 
 impl VerificationState {
     pub fn is_empty(&self) -> bool {
-        self.requirements.is_empty() && self.results.is_empty() && self.assumptions.is_empty()
+        self.requirements.is_empty()
+            && self.results.is_empty()
+            && self.assumptions.is_empty()
+            && self.structural.is_empty()
+    }
+
+    /// The latest structural record for a product revision and a feature.
+    fn latest_structural(&self, revision: &Digest, feature: &str) -> Option<&StructuralRecord> {
+        self.structural.iter().rev().find(|record| {
+            &record.content.product_revision == revision && record.content.feature == feature
+        })
     }
 
     fn requirement(&self, requirement: &Digest) -> Result<&RequirementRecord> {
@@ -409,8 +546,50 @@ impl VerificationState {
                     ) if *build_quantity == 0 => {
                         Err(Error::invalid("check", "its build quantity is zero"))
                     }
+                    Some(
+                        Check::DeflectionAtMost { feature, .. }
+                        | Check::FirstFrequencyAtLeast { feature, .. },
+                    ) => nonblank("check feature", feature),
                     _ => Ok(()),
                 }
+            }
+            VerificationEvent::StructuralRecorded { content } => {
+                if !products.revisions.contains_key(&content.product_revision) {
+                    return Err(Error::not_found(
+                        "product revision",
+                        &content.product_revision,
+                    ));
+                }
+                let on_product = products
+                    .flatten(&content.product_revision)?
+                    .iter()
+                    .any(|(item, _, _)| item == &Item::PartRevision(content.part_revision.clone()));
+                if !on_product {
+                    return Err(Error::invalid(
+                        "structural report",
+                        format!(
+                            "part revision {} is not an item of product revision {}",
+                            content.part_revision, content.product_revision
+                        ),
+                    ));
+                }
+                if !tenant.artifacts.contains_key(&content.report) {
+                    return Err(Error::not_found("artifact", &content.report));
+                }
+                nonblank("feature", &content.feature)?;
+                nonblank("engine name", &content.engine.name)?;
+                nonblank("engine version", &content.engine.version)?;
+                nonblank("engine sha256", &content.engine.sha256)?;
+                if content.converged != content.failure.is_none() {
+                    return Err(Error::invalid(
+                        "structural report",
+                        "a record is converged exactly when it names no failure",
+                    ));
+                }
+                if let Some(failure) = &content.failure {
+                    nonblank("failure", failure)?;
+                }
+                Ok(())
             }
             VerificationEvent::RequirementConfirmed { requirement } => {
                 let record = self.requirement(requirement)?;
@@ -632,6 +811,12 @@ impl VerificationState {
                     });
                 }
             }
+            VerificationEvent::StructuralRecorded { content } => {
+                self.structural.push(StructuralRecord {
+                    content: content.clone(),
+                    recorded: signed(),
+                });
+            }
         }
     }
 }
@@ -803,6 +988,53 @@ impl ProductState {
                     Bound::default(),
                 )
             }
+            Check::DeflectionAtMost { feature, .. }
+            | Check::FirstFrequencyAtLeast { feature, .. } => {
+                let Some(record) = self.verification.latest_structural(revision, feature) else {
+                    return Ok((
+                        Outcome::Uncertain,
+                        format!("No structural record names feature \"{feature}\" on this product revision; run the FieldCraft worker (python -m lightspeed_agent.fieldcraft structure) first."),
+                        Bound::default(),
+                    ));
+                };
+                let content = &record.content;
+                let label = format!(
+                    "{} {} result for \"{feature}\" on part revision {}, simulated and not yet qualified against a measured cut (report {})",
+                    content.engine.name, content.engine.version, content.part_revision, content.report
+                );
+                if !content.converged {
+                    return Ok((
+                        Outcome::Uncertain,
+                        format!(
+                            "{label}: the mesh did not converge ({}), so it cannot decide.",
+                            content.failure.as_deref().unwrap_or("no reason given")
+                        ),
+                        Bound::default(),
+                    ));
+                }
+                let measured = &content.measurements;
+                let (outcome, finding) = match check {
+                    Check::DeflectionAtMost { mm, .. } => (
+                        decide(measured.deflection_mm.unsigned_abs_micro() <= mm.micro()),
+                        format!(
+                            "{label}: deflection {} mm; the limit is {mm} mm either way.",
+                            measured.deflection_mm
+                        ),
+                    ),
+                    Check::FirstFrequencyAtLeast { hz, .. } => match measured.first_frequency_hz {
+                        Some(found) => (
+                            decide(found.micro() >= hz.micro()),
+                            format!("{label}: first natural frequency {found} Hz; the least allowed is {hz} Hz."),
+                        ),
+                        None => (
+                            Outcome::Uncertain,
+                            format!("{label}: the report has no natural frequency; run the worker with modes of 1 or more."),
+                        ),
+                    },
+                    _ => (Outcome::Uncertain, label),
+                };
+                (outcome, finding, Bound::default())
+            }
             Check::DistinctItemsAtMost { count } => {
                 let items: BTreeSet<_> = self
                     .flatten(revision)?
@@ -937,7 +1169,7 @@ impl ProductState {
                             product_revision: revision.clone(),
                             method: Method::Analysis,
                             outcome,
-                            truth: Truth::Inferred,
+                            truth: check.truth(),
                             by_hub: true,
                             finding,
                             bound,
@@ -1015,6 +1247,10 @@ impl ProductState {
             VerificationCommand::Matrix { revision } => {
                 Ok((Vec::new(), self.matrix(&revision, env)?))
             }
+            VerificationCommand::RecordStructural { .. } => Err(Error::invalid(
+                "product command",
+                "a structural report is read by the hub, which plans it separately",
+            )),
             VerificationCommand::RecordAssumption { content, revisions } => {
                 let assumption = content.id()?;
                 let mut events = vec![event(VerificationEvent::AssumptionRecorded {
@@ -1105,6 +1341,116 @@ impl ProductState {
                 ))
             }
         }
+    }
+
+    /// Reads a stored FieldCraft report about a part of a product revision and
+    /// works out the structural record. The hub decides what the file says;
+    /// a refusal records nothing.
+    pub(crate) fn plan_structural(
+        &self,
+        product_revision: Digest,
+        report: Digest,
+        bytes: &[u8],
+    ) -> Result<(Vec<ProductEvent>, ToolResult)> {
+        if !self.revisions.contains_key(&product_revision) {
+            return Err(Error::not_found("product revision", &product_revision));
+        }
+        let parsed: Report = serde_json::from_slice(bytes).map_err(|error| {
+            Error::invalid(
+                "structural report",
+                format!("{report} is not a FieldCraft report: {error}"),
+            )
+        })?;
+        if parsed.evidence != "simulated" {
+            return Err(Error::invalid(
+                "structural report",
+                format!(
+                    "its evidence is {:?}; only a simulated FieldCraft report is read here",
+                    parsed.evidence
+                ),
+            ));
+        }
+        if parsed.known_answers.passed != Value::Bool(true) {
+            return Err(Error::invalid(
+                "structural report",
+                "the known-answer checks did not pass; nothing is recorded",
+            ));
+        }
+        let part_revision = Digest::parse(&parsed.spec.revision).map_err(|_| {
+            Error::invalid(
+                "structural report",
+                format!(
+                    "its spec.revision {:?} is not a part revision digest",
+                    parsed.spec.revision
+                ),
+            )
+        })?;
+        let on_product = self
+            .flatten(&product_revision)?
+            .iter()
+            .any(|(item, _, _)| item == &Item::PartRevision(part_revision.clone()));
+        if !on_product {
+            return Err(Error::invalid(
+                "structural report",
+                format!(
+                    "part revision {part_revision} is not an item of product revision {product_revision}"
+                ),
+            ));
+        }
+        let measured = &parsed.measurements;
+        let deflection_mm = if measured.deflection_mm.is_finite() {
+            SignedDecimal::from_f64(measured.deflection_mm)
+        } else {
+            None
+        }
+        .ok_or_else(|| {
+            Error::invalid("structural report", "deflection_mm is not a finite number")
+        })?;
+        let measurements = StructuralMeasurements {
+            deflection_mm,
+            max_displacement_mm: exact("max_displacement_mm", measured.max_displacement_mm)?,
+            peak_von_mises_mpa: exact("peak_von_mises_mpa", measured.peak_von_mises_mpa)?,
+            mesh_change_percent: exact("mesh_change_percent", measured.mesh_change_percent)?,
+            first_frequency_hz: measured
+                .first_frequency_hz
+                .map(|value| exact("first_frequency_hz", value))
+                .transpose()?,
+        };
+        let converged = parsed.failed.is_none();
+        let content = StructuralContent {
+            product_revision: product_revision.clone(),
+            part_revision: part_revision.clone(),
+            feature: parsed.spec.feature,
+            report: report.clone(),
+            engine: parsed.engine,
+            converged,
+            failure: parsed.failed,
+            measurements,
+        };
+        let mut result = ToolResult::success(format!(
+            "Recorded a simulated {} {} result for \"{}\" on part revision {part_revision} of product revision {product_revision}{}.",
+            content.engine.name,
+            content.engine.version,
+            content.feature,
+            if converged { "" } else { "; the mesh did not converge, so no check decides from it" }
+        ))
+        .artifact(report.clone())
+        .meta("product_revision", product_revision.as_str())
+        .meta("part_revision", part_revision.as_str())
+        .meta("feature", content.feature.as_str())
+        .meta("converged", converged)
+        .meta("evidence", "simulated")
+        .meta("measurements", serde_json::to_value(&content.measurements)?)
+        .next("Run the product's hub checks with verification.check.");
+        result.findings.push(
+            "The result is simulated and not yet qualified against a measured cut.".to_owned(),
+        );
+        Ok((
+            vec![ProductEvent::Verification {
+                record: VerificationEvent::StructuralRecorded { content },
+            }],
+            result,
+        ))
     }
 
     /// Each confirmed requirement's state for one exact product revision.

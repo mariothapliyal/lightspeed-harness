@@ -14,10 +14,10 @@ from pathlib import Path
 from lightspeed_agent.fieldcraft import (
     ANALYSIS_COMMANDS, ALUMINIUM, DFM_CELLS, MAX_CONVERGENCE_CHANGE, DFM_COMMANDS, BlockSpec, FieldCraftError, Worker, bar_peak_stress,
     cantilever_frequency, clamped_floor, cantilever_stress, cantilever_tip, check, dfm, file_digest, flat_faces,
-    held_faces, loaded_face, main, material_from, patch_planes, plate_spans, record_simulation, round_faces, thin_sections, unplaced_faces,
+    held_faces, loaded_face, main, material_from, patch_planes, plate_spans, record_simulation, record_structure, round_faces, thin_sections, unplaced_faces,
     section_size, wall_top,
 )
-from lightspeed_agent.hub import HubError
+from lightspeed_agent.hub import HubError, Refused
 from lightspeed_agent.research import RunnerError
 
 from .support import HubCase
@@ -255,6 +255,17 @@ class Specification(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(json.loads(out.getvalue())["status"], "refused")
 
+    def test_the_structure_command_reports_a_malformed_spec_as_refused(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "fea.json"
+            path.write_text(json.dumps({**WALL, "modes": 11}))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = main(["--fieldcraft", "/nonexistent", "structure", "--root", folder, "--tenant", "acme",
+                             "--actor", "agent-1", "sha256:" + "0" * 64, str(path)])
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(out.getvalue())["status"], "refused")
+
     def test_script_doubles_the_divisions_and_names_the_symmetry_plane(self):
         spec = BlockSpec.parse(WALL)
         coarse, fine = spec.script(1), spec.script(2)
@@ -358,6 +369,94 @@ class Recording(HubCase):
         with self.assertRaisesRegex(RunnerError, "not open"):
             record_simulation(self.hub, fake.path, "wall-2", "wall_2mm", BlockSpec.parse(WALL),
                               sha256=fake.sha256, known_answers=lambda: PASSED)
+
+
+class Structure(HubCase):
+    """A part of a product revision, so the hub can read a stored report about it."""
+
+    def setUp(self):
+        super().setUp()
+        self.part = self.part_revision("bracket")
+        self.other = self.part_revision("cover")
+        self.assertTrue(self.hub._command(["product", "create", "stand", "Stand"]).ok)
+        lines = self.folder / "lines.json"
+        lines.write_text(json.dumps([{"designator": "A1", "item": {"part_revision": self.part},
+                                      "quantity": {"value": 1, "unit": "each"}, "route": "make"}]))
+        result = self.hub._command(["product", "revise", "stand", str(lines)])
+        self.assertTrue(result.ok, result)
+        self.product = result.metadata["product_revision"]
+
+    def part_revision(self, part: str) -> str:
+        self.assertTrue(self.hub._command(["create-part", part, part]).ok)
+        model = self.folder / f"{part}.step"
+        model.write_text(f"made-up {part} model\n")
+        stored = self.hub.add_artifact(model, "model/step").require()
+        result = self.hub._command(["create-revision", part, f"--artifact=geometry={stored.artifacts[0]}"])
+        self.assertTrue(result.ok, result)
+        return result.metadata["revision"]
+
+    def spec(self, revision=None) -> BlockSpec:
+        return BlockSpec.parse({**WALL, "revision": revision or self.part})
+
+    def structural(self):
+        return self.hub.state().get("products", {}).get("verification", {}).get("structural", [])
+
+    def test_a_converged_report_is_stored_and_read_by_the_hub(self):
+        fake = Fake(self.folder, reference=0.41, k=0.01, p=2)
+        report = record_structure(self.hub, fake.path, self.product, self.spec(),
+                                  sha256=fake.sha256, known_answers=lambda: PASSED)
+        self.assertEqual(report["evidence"], "simulated")
+        self.assertTrue(report["converged"])
+        [record] = self.structural()
+        content = record["content"]
+        self.assertEqual(content["part_revision"], self.part)
+        self.assertEqual(content["feature"], "side wall")
+        self.assertEqual(content["report"], report["report"])
+        self.assertEqual(content["engine"]["sha256"], fake.sha256)
+        self.assertTrue(content["converged"])
+        self.assertIn("first_frequency_hz", content["measurements"])
+        self.assertEqual(self.hub.verify()["products"]["verification"]["structural"], self.structural())
+
+    def test_an_unconverged_mesh_is_recorded_as_not_converged(self):
+        fake = Fake(self.folder, reference=0.41, k=0.5, p=1)
+        report = record_structure(self.hub, fake.path, self.product, self.spec(),
+                                  sha256=fake.sha256, known_answers=lambda: PASSED)
+        self.assertIn("did not converge", report["failed"])
+        self.assertFalse(report["converged"])
+        [record] = self.structural()
+        self.assertFalse(record["content"]["converged"])
+        self.assertIn("did not converge", record["content"]["failure"])
+
+    def test_nothing_is_stored_when_the_known_answers_fail(self):
+        fake = Fake(self.folder, reference=0.41)
+        before = self.hub.state()["artifacts"]
+        failing = {"passed": False, "cases": [{"case": "wall_top_deflection_tet10", "passed": False}]}
+        with self.assertRaisesRegex(FieldCraftError, "wall_top_deflection_tet10"):
+            record_structure(self.hub, fake.path, self.product, self.spec(),
+                             sha256=fake.sha256, known_answers=lambda: failing)
+        self.assertEqual(self.hub.state()["artifacts"], before)
+        self.assertEqual(self.structural(), [])
+
+    def test_the_hub_refuses_a_part_that_is_not_on_the_product(self):
+        fake = Fake(self.folder, reference=0.41, k=0.01, p=2)
+        with self.assertRaisesRegex(Refused, "is not an item of product revision"):
+            record_structure(self.hub, fake.path, self.product, self.spec(self.other),
+                             sha256=fake.sha256, known_answers=lambda: PASSED)
+        self.assertEqual(self.structural(), [])
+
+    def test_the_hub_itself_refuses_a_report_whose_known_answers_failed(self):
+        report = {"evidence": "simulated", "engine": {"name": "FieldCraft", "version": "0.9.0", "sha256": "x"},
+                  "spec": {"revision": self.part, "feature": "side wall"},
+                  "measurements": {"deflection_mm": 0.41, "max_displacement_mm": 0.45,
+                                   "peak_von_mises_mpa": 40.0, "mesh_change_percent": 0.2},
+                  "failed": None, "known_answers": {"passed": False, "cases": []}}
+        path = self.folder / "made-up-report.json"
+        path.write_text(json.dumps(report))
+        digest = self.hub.add_artifact(path, "application/json").require().artifacts[0]
+        refused = self.hub.record_structural(self.product, digest)
+        self.assertFalse(refused.ok)
+        self.assertIn("known-answer checks did not pass", refused.summary)
+        self.assertEqual(self.structural(), [])
 
 
 class DfmCheck(unittest.TestCase):

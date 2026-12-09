@@ -66,7 +66,7 @@ Only trials of the kind the experiment declared (measured or simulated) are coun
 
 ## How results feed the main harness
 
-A practice carries its subject (strategy, tool, material or setting), the conditions it was proven under, its parameters, whether its evidence was measured or simulated, the verdict rule that supported it, and the baseline and candidate numbers. `ResearchState::active_practices` returns the practices in force for a subject and a set of conditions; `lsh research practices` prints them.
+A practice carries its subject (strategy, tool, material, setting or design; a `design` experiment's arm that names `part_revision` or `product_revision` must name a revision the tenant holds, see [product development step 8](19-product-development.md#built-so-far)), the conditions it was proven under, its parameters, whether its evidence was measured or simulated, the verdict rule that supported it, and the baseline and candidate numbers. `ResearchState::active_practices` returns the practices in force for a subject and a set of conditions; `lsh research practices` prints them.
 
 Rules for anything that reads a practice:
 

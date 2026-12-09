@@ -733,6 +733,32 @@ def record_simulation(hub: Hub, binary: Path, experiment: str, arm: str, spec: B
             "evidence": "simulated"}
 
 
+def record_structure(hub: Hub, binary: Path, product_revision: str, spec: BlockSpec, *,
+                     sha256: str = FIELDCRAFT_SHA256, timeout_s: float = DEFAULT_TIMEOUT_S,
+                     known_answers: Callable[[], dict] | None = None) -> dict:
+    """Runs the known-answer checks, simulates the block and has the hub read the report.
+
+    `spec.revision` names the part revision, which must be an item of `product_revision`.
+    The hub decides from the stored report; an unconverged mesh is recorded and decides nothing.
+    """
+    scratch = hub.scratch()
+    checked = (known_answers or (lambda: oracle(binary, sha256=sha256, scratch=scratch)))()
+    if checked.get("passed") is not True:
+        failing = [case["case"] for case in checked.get("cases", ()) if not case.get("passed")]
+        raise FieldCraftError(f"the known-answer checks failed ({', '.join(failing)}); nothing was recorded")
+    report = simulate(binary, spec, sha256=sha256, timeout_s=timeout_s, scratch=scratch)
+    report["known_answers"] = checked
+    with tempfile.TemporaryDirectory(prefix="lsh-fea-structure-", dir=scratch) as folder:
+        path = Path(folder) / "fieldcraft-structure.json"
+        path.write_text(json.dumps(report, indent=2, allow_nan=False), encoding="utf-8")
+        stored = hub.add_artifact(path, "application/json").require()
+    [digest] = stored.artifacts
+    recorded = hub.record_structural(product_revision, digest).require()
+    return {"status": "recorded", "product_revision": product_revision, "part_revision": spec.revision,
+            "feature": spec.feature, "report": digest, "converged": recorded.metadata.get("converged"),
+            "measurements": report["measurements"], "failed": report["failed"], "evidence": "simulated"}
+
+
 # Advisory DFM: the whole uploaded part under the cut, at each thin section the STEP reader found.
 # tet10 edges across each section, coarse then fine; a part too big for the solver steps down.
 DFM_CELLS = (12, 9, 6, 4, 3, 2)
@@ -1335,6 +1361,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     check.add_argument("--tolerance-mm", type=float, help="flag sections that move more than this")
     check.add_argument("--contact-mm", type=float, default=CONTACT_MM,
                        help="side of the square patch the force acts on, about the tool's diameter (mm)")
+    structure = actions.add_parser(
+        "structure", help="store a simulated report on a part of a product revision for the hub's structural checks")
+    structure.add_argument("--root", required=True)
+    structure.add_argument("--tenant", required=True)
+    structure.add_argument("--actor", required=True)
+    structure.add_argument("--lsh", help="the lsh program (default LSH_BIN or lsh on the PATH)")
+    structure.add_argument("product_revision")
+    structure.add_argument("spec", type=Path, help="the block; its revision is the part revision digest")
     args = parser.parse_args(argv)
     try:
         if args.action == "oracle":
@@ -1348,6 +1382,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             tolerance = None if args.tolerance_mm is None else _finite("--tolerance-mm", args.tolerance_mm, positive=True)
             report = dfm(args.fieldcraft, args.step, read_json(args.report, MAX_REPORT_BYTES), material, force, tolerance,
                          contact_mm=_finite("--contact-mm", args.contact_mm, positive=True))
+        elif args.action == "structure":
+            spec = read_spec(args.spec)
+            hub = Hub(args.root, args.tenant, args.actor, lsh=args.lsh)
+            report = record_structure(hub, args.fieldcraft, args.product_revision, spec)
         else:
             spec = read_spec(args.spec)
             hub = Hub(args.root, args.tenant, args.actor, lsh=args.lsh)
