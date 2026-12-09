@@ -3,11 +3,15 @@ on:
   pull_request:
   push:
     branches: [main]
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       matrix:
         python-version: ["3.10", "3.12"]
@@ -21,4 +25,91 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - run: python -m unittest discover -t . -s tests -v
+        working-directory: python
+  solidcraft:
+    # The edit worker against the pinned SolidCraft release and the pinned build123d checker.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      SOLIDCRAFT_TARBALL: solidcraft-cli-0.57.0-linux-x86_64.tar.gz
+      SOLIDCRAFT_TARBALL_SHA256: 4550745e78cf9b00a900ab34af0cf15d080a86d4bec911172d19a7765cb6887d
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build -p harness-cli --locked
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install build123d==0.11.1 cadquery-ocp-novtk==7.9.3.1.1
+      - name: Fetch the pinned SolidCraft CLI
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/$SOLIDCRAFT_TARBALL" \
+            "https://github.com/tangency-labs/solidcraft/releases/download/v0.57.0/$SOLIDCRAFT_TARBALL"
+          echo "$SOLIDCRAFT_TARBALL_SHA256  $RUNNER_TEMP/$SOLIDCRAFT_TARBALL" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$SOLIDCRAFT_TARBALL" -C "$RUNNER_TEMP"
+          echo "LSH_SOLIDCRAFT_TEST_BIN=$RUNNER_TEMP/solidcraft-cli-0.57.0-linux-x86_64/solidcraft-cli" >> "$GITHUB_ENV"
+      # A skipped real-engine test would pass unseen, so any skip fails the job.
+      - run: |
+          set -o pipefail
+          python -m unittest discover -t . -s tests -p "test_solidcraft*.py" -v 2>&1 | tee "$RUNNER_TEMP/solidcraft.log"
+          ! grep -qE "\.\.\. skipped|skipped=" "$RUNNER_TEMP/solidcraft.log"
+        working-directory: python
+
+  fieldcraft:
+    # The FieldCraft worker's real-engine tests (known answers and whole-part DFM solves) against the pinned release.
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      FIELDCRAFT_TARBALL: fieldcraft-0.9.0-linux-x86_64.tar.gz
+      FIELDCRAFT_TARBALL_SHA256: f8b3b43436100e7c153410b88fbf70abb5e91f4b1881bb86f5755c64e0693dd7
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build -p harness-cli --locked
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Fetch the pinned FieldCraft CLI
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/$FIELDCRAFT_TARBALL" \
+            "https://github.com/tangency-labs/fieldcraft/releases/download/v0.9.0/$FIELDCRAFT_TARBALL"
+          echo "$FIELDCRAFT_TARBALL_SHA256  $RUNNER_TEMP/$FIELDCRAFT_TARBALL" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$FIELDCRAFT_TARBALL" -C "$RUNNER_TEMP"
+          echo "LSH_FIELDCRAFT_TEST_BIN=$RUNNER_TEMP/fieldcraft-0.9.0-linux-x86_64/bin/fieldcraft-cli" >> "$GITHUB_ENV"
+      # A skipped real-engine test would pass unseen, so any skip fails the job.
+      - run: |
+          set -o pipefail
+          python -m unittest tests.test_fieldcraft -v 2>&1 | tee "$RUNNER_TEMP/fieldcraft.log"
+          ! grep -qE "\.\.\. skipped|skipped=" "$RUNNER_TEMP/fieldcraft.log"
+        working-directory: python
+
+  specify-pmi:
+    # The PMI worker against the pinned Specify PMI release, checked against the hub's reader.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      SPECIFY_PMI_TARBALL: specify-pmi-v0.4.0-x86_64-unknown-linux-gnu.tar.gz
+      SPECIFY_PMI_TARBALL_SHA256: feee4ea0cd264b662eb273912b1eafd3d995b672c3095152b729c753624ba1e7
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build -p harness-cli --locked
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Fetch the pinned Specify PMI release
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/$SPECIFY_PMI_TARBALL" \
+            "https://github.com/pzfreo/specify-pmi/releases/download/v0.4.0/$SPECIFY_PMI_TARBALL"
+          echo "$SPECIFY_PMI_TARBALL_SHA256  $RUNNER_TEMP/$SPECIFY_PMI_TARBALL" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$SPECIFY_PMI_TARBALL" -C "$RUNNER_TEMP"
+          echo "LSH_SPECIFY_PMI_TEST_BIN=$RUNNER_TEMP/specify-pmi-v0.4.0-x86_64-unknown-linux-gnu/specify-pmi" >> "$GITHUB_ENV"
+      # A skipped real-engine test would pass unseen, so any skip fails the job.
+      - run: |
+          set -o pipefail
+          python -m unittest discover -t . -s tests -p "test_specify_pmi*.py" -v 2>&1 | tee "$RUNNER_TEMP/specify-pmi.log"
+          ! grep -qE "\.\.\. skipped|skipped=" "$RUNNER_TEMP/specify-pmi.log"
         working-directory: python
