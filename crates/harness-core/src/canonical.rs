@@ -4,12 +4,41 @@
 //! through it gives the same bytes for the same content.
 
 use serde::Serialize;
+use serde_json::{Number, Value};
 
 use crate::error::Result;
 use crate::ids::Digest;
 
+fn normalize(value: &mut Value) {
+    match value {
+        Value::Number(number) => {
+            if number.is_f64()
+                && number
+                    .as_f64()
+                    .is_some_and(|v| v == 0.0 && v.is_sign_negative())
+            {
+                if let Some(zero) = Number::from_f64(0.0) {
+                    *number = zero;
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                normalize(item);
+            }
+        }
+        Value::Object(map) => {
+            for item in map.values_mut() {
+                normalize(item);
+            }
+        }
+        _ => {}
+    }
+}
+
 pub fn to_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>> {
-    let tree = serde_json::to_value(value)?;
+    let mut tree = serde_json::to_value(value)?;
+    normalize(&mut tree);
     Ok(serde_json::to_vec(&tree)?)
 }
 
@@ -34,5 +63,14 @@ mod tests {
         let b: serde_json::Value = serde_json::from_str(r#"{"a":{"x":3,"y":2},"b":1}"#).unwrap();
         assert_eq!(digest(&a).unwrap(), digest(&b).unwrap());
         assert_eq!(to_bytes(&a).unwrap(), br#"{"a":{"x":3,"y":2},"b":1}"#);
+    }
+
+    #[test]
+    fn negative_zero_hashes_identically_to_positive_zero() {
+        let neg = serde_json::json!({"v": -0.0_f64, "nested": [-0.0_f64, 0u64]});
+        let pos = serde_json::json!({"v": 0.0_f64, "nested": [0.0_f64, 0u64]});
+        assert_eq!(to_bytes(&neg).unwrap(), to_bytes(&pos).unwrap());
+        assert_eq!(digest(&neg).unwrap(), digest(&pos).unwrap());
+        assert_eq!(to_bytes(&neg).unwrap(), br#"{"nested":[0.0,0],"v":0.0}"#);
     }
 }

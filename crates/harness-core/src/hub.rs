@@ -518,6 +518,27 @@ impl Hub {
         self
     }
 
+    /// The configured shop tenant, if any.
+    pub fn shop(&self) -> Option<&TenantId> {
+        self.shop.as_ref()
+    }
+
+    /// Runs one command, returning underlying storage/corruption errors to
+    /// callers (such as gateways) that need to map them to server errors.
+    pub fn try_execute(&self, context: &Context, command: Command) -> Result<ToolResult> {
+        self.run(context, command, false)
+    }
+
+    /// As `execute_via_gateway`, but returns storage and corruption errors
+    /// so the gateway can answer them as server errors.
+    pub fn try_execute_via_gateway(
+        &self,
+        context: &Context,
+        command: Command,
+    ) -> Result<ToolResult> {
+        self.run(context, command, true)
+    }
+
     /// Runs one command. Never panics; a failure comes back as a refusal
     /// that says what went wrong and what to do about it.
     pub fn execute(&self, context: &Context, command: Command) -> ToolResult {
@@ -616,7 +637,7 @@ impl Hub {
         tenant: &TenantId,
     ) -> Result<&'a mut TenantState> {
         // Another process may have committed since this state was read.
-        let committed = self.log.committed_seq(tenant).unwrap_or(0);
+        let committed = self.log.committed_seq(tenant)?.unwrap_or(0);
         if cached.as_ref().is_none_or(|state| state.seq != committed) {
             *cached = Some(TenantState::replay(&self.log.read(tenant)?)?);
         }
@@ -863,6 +884,17 @@ impl Hub {
             return Ok(Plan::new(Self::gateway_approver_refusal(
                 &context.tenant,
                 &context.actor,
+            )));
+        }
+        if context.role == Role::Customer
+            && matches!(
+                command,
+                Command::ConfirmRequirement { .. } | Command::Research(_) | Command::Ledger(_)
+            )
+        {
+            return Ok(Plan::new(ToolResult::refusal(
+                "This command is staff-only.",
+                "Ask an authorised staff member to run it.",
             )));
         }
         if let Some(link) = &context.run {

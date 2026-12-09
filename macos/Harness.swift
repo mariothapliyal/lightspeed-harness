@@ -1,3 +1,4 @@
+import Dispatch
 import Foundation
 
 enum STLUnit: String, CaseIterable, Identifiable, Sendable {
@@ -11,22 +12,50 @@ struct Inspection: Decodable, Sendable {
     struct Measurements: Decodable, Sendable {
         let volume_mm3: Double
         let area_mm2: Double
+        let bbox_min_mm: [Double]?
+        let bbox_max_mm: [Double]?
+
+        var bboxDimensionsMM: [Double]? {
+            guard let min = bbox_min_mm, let max = bbox_max_mm,
+                  min.count == 3, max.count == 3 else {
+                return nil
+            }
+            return [max[0] - min[0], max[1] - min[1], max[2] - min[2]]
+        }
     }
 
     struct Feature: Decodable, Identifiable, Sendable {
         let id: String
         let kind: String
         let diameter_mm: Double
+        let length_mm: Double?
         let through: Bool?
+    }
+
+    struct ThinSection: Decodable, Identifiable, Sendable {
+        let id: String
+        let kind: String
+        let thickness_mm: Double
+        let span_mm: [Double]
     }
 
     let passed: Bool
     let measurements: Measurements?
     let features: [Feature]
+    let thin_sections: [ThinSection]
     var findings: [String] = []
 
     private enum CodingKeys: String, CodingKey {
-        case passed, measurements, features
+        case passed, measurements, features, thin_sections
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        passed = try container.decode(Bool.self, forKey: .passed)
+        measurements = try container.decodeIfPresent(Measurements.self, forKey: .measurements)
+        features = try container.decodeIfPresent([Feature].self, forKey: .features) ?? []
+        thin_sections = try container.decodeIfPresent([ThinSection].self, forKey: .thin_sections) ?? []
+        findings = []
     }
 
     static func formatMeasurement(_ value: Double) -> String {
@@ -37,14 +66,16 @@ struct Inspection: Decodable, Sendable {
     }
 }
 
-enum HarnessError: LocalizedError {
+enum HarnessError: LocalizedError, Sendable {
     case message(String)
     case refused(summary: String, hint: String?)
+    case cancelled
 
     var errorDescription: String? {
         switch self {
         case .message(let text): text
         case .refused(let summary, _): summary
+        case .cancelled: "Inspection cancelled."
         }
     }
 
@@ -55,13 +86,86 @@ enum HarnessError: LocalizedError {
     }
 }
 
+/// Stops the `lsh` process a caller is waiting on. Cancelling before the
+/// process starts makes the call throw `HarnessError.cancelled` instead.
+final class ProcessCancelToken: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+    private var activeProcess: Process?
+
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+
+    fileprivate func attach(_ process: Process) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if cancelled {
+            return false
+        }
+        activeProcess = process
+        return true
+    }
+
+    fileprivate func detach(_ process: Process) {
+        lock.lock()
+        defer { lock.unlock() }
+        if activeProcess === process {
+            activeProcess = nil
+        }
+    }
+
+    func cancel() {
+        let processToStop: Process?
+        lock.lock()
+        cancelled = true
+        processToStop = activeProcess
+        lock.unlock()
+        if let processToStop, processToStop.isRunning {
+            processToStop.terminate()
+        }
+    }
+}
+
+private final class SendableBox<Value>: @unchecked Sendable {
+    let value: Value
+    init(_ value: Value) { self.value = value }
+}
+
+private final class LockedFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var flag = false
+
+    func set() {
+        lock.lock()
+        flag = true
+        lock.unlock()
+    }
+
+    func get() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return flag
+    }
+}
+
 /// The one-shot inspection the packaged smoke test exercises. It keeps each
 /// file in its own throwaway part so a quick check never touches a workspace.
 struct Harness: Sendable {
     let executable: URL
     let storage: URL
 
-    func inspect(_ file: URL, stlUnit: STLUnit?) throws -> Inspection {
+    func inspect(
+        _ file: URL,
+        stlUnit: STLUnit?,
+        timeoutSeconds: Double = 60.0,
+        cancelToken: ProcessCancelToken? = nil
+    ) throws -> Inspection {
+        if cancelToken?.isCancelled == true {
+            throw HarnessError.cancelled
+        }
         let kind = try GeometryKind(file: file)
         let tenant = kind == .step ? "desktop-step" : "desktop-stl"
         var units: [String: String] = [:]
@@ -73,7 +177,10 @@ struct Harness: Sendable {
         }
 
         try FileManager.default.createDirectory(at: storage, withIntermediateDirectories: true)
-        let client = HarnessClient(executable: executable, root: storage, tenant: tenant, actor: "local", shop: nil)
+        let client = HarnessClient(
+            executable: executable, root: storage, tenant: tenant, actor: "local", shop: nil,
+            timeoutSeconds: timeoutSeconds, cancelToken: cancelToken
+        )
         let part = "part-\(UUID().uuidString.lowercased())"
         let artifact = try client.addArtifact(file, mediaType: kind.mediaType)
         try client.createPart(part, name: file.lastPathComponent)
@@ -178,8 +285,13 @@ enum Lsh {
     }
 
     /// Runs a program with an empty environment. Standard error goes to its own
-    /// file so it cannot fill a pipe while standard output is read.
-    static func run(_ executable: URL, _ arguments: [String], in directory: URL? = nil) throws -> Output {
+    /// file so it cannot fill a pipe while standard output is read. A timeout
+    /// stops the program and throws; a cancelled token stops it and throws
+    /// `HarnessError.cancelled`.
+    static func run(
+        _ executable: URL, _ arguments: [String], in directory: URL? = nil,
+        timeoutSeconds: Double? = nil, cancelToken: ProcessCancelToken? = nil
+    ) throws -> Output {
         let process = Process()
         let output = Pipe()
         let errorFile = FileManager.default.temporaryDirectory
@@ -199,9 +311,44 @@ enum Lsh {
         process.arguments = arguments
         process.standardOutput = output
         process.standardError = errors
+
+        if let cancelToken, !cancelToken.attach(process) {
+            throw HarnessError.cancelled
+        }
+        defer { cancelToken?.detach(process) }
+
         try process.run()
+
+        let timedOut = LockedFlag()
+        let processBox = SendableBox(process)
+        var timer: DispatchSourceTimer?
+        if let timeoutSeconds {
+            let source = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+            source.schedule(deadline: .now() + max(timeoutSeconds, 0.1))
+            source.setEventHandler {
+                timedOut.set()
+                let proc = processBox.value
+                if proc.isRunning {
+                    proc.terminate()
+                }
+            }
+            source.resume()
+            timer = source
+        }
+        defer { timer?.cancel() }
+
         let data = output.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
+        timer?.cancel()
+
+        if cancelToken?.isCancelled == true {
+            throw HarnessError.cancelled
+        }
+        if timedOut.get(), let timeoutSeconds {
+            throw HarnessError.message(
+                "The harness timed out after \(Int(timeoutSeconds.rounded())) seconds."
+            )
+        }
         let stderr = errorText((try? Data(contentsOf: errorFile)) ?? Data())
         return Output(stdout: data, stderr: stderr, exited: process.terminationReason == .exit, status: process.terminationStatus)
     }
@@ -221,6 +368,11 @@ struct HarnessClient: Sendable {
     let tenant: String
     let actor: String
     let shop: String?
+    /// How long one `lsh` call may run before it is stopped. Workspace calls
+    /// have no limit, since a worker may be given minutes; the one-shot
+    /// inspection sets one.
+    var timeoutSeconds: Double? = nil
+    var cancelToken: ProcessCancelToken? = nil
 
     /// Where the hub keeps a stored file: `<root>/<tenant>/artifacts/<first two characters>/<digest>`.
     nonisolated static func artifactURL(root: URL, tenant: String, digest: String) -> URL {
@@ -229,7 +381,10 @@ struct HarnessClient: Sendable {
     }
 
     func with(tenant: String, actor: String? = nil) -> HarnessClient {
-        HarnessClient(executable: executable, root: root, tenant: tenant, actor: actor ?? self.actor, shop: shop)
+        HarnessClient(
+            executable: executable, root: root, tenant: tenant, actor: actor ?? self.actor, shop: shop,
+            timeoutSeconds: timeoutSeconds, cancelToken: cancelToken
+        )
     }
 
     // MARK: Parts, files and revisions
@@ -393,7 +548,10 @@ struct HarnessClient: Sendable {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         var identity: [LshOption] = [.value("root", root.path), .value("tenant", tenant), .value("actor", actor)]
         if let shop { identity.append(.value("shop", shop)) }
-        let output = try Lsh.run(executable, Lsh.arguments(identity: identity, []) + arguments, in: root)
+        let output = try Lsh.run(
+            executable, Lsh.arguments(identity: identity, []) + arguments, in: root,
+            timeoutSeconds: timeoutSeconds, cancelToken: cancelToken
+        )
         guard output.exited, let json = try? JSON.parse(output.stdout) else {
             throw HarnessError.message(Lsh.stoppedMessage(output.stderr))
         }

@@ -2,9 +2,15 @@ use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
+use harness_core::hub::refusal as hub_refusal;
 use harness_core::requirement::{RequirementContent, Source};
-use harness_core::{ActorId, Command, Context, Digest, Hub, PartId, Role, TenantId, ToolResult};
+use harness_core::{
+    ActorId, Command, Context, Digest, Error, Hub, PartId, Role, TenantId, ToolResult,
+};
 use serde_json::{json, Map, Value};
+
+/// Maximum raw artifact size returned inline by `artifact.get` (4 MiB).
+const MAX_INLINE_ARTIFACT_BYTES: usize = 4 * 1024 * 1024;
 
 /// Who a call runs as. It comes only from a credential or from the server's
 /// start-up flags, never from a request.
@@ -34,17 +40,30 @@ impl Identity {
         }
     }
 
+    pub fn tenant(&self) -> &TenantId {
+        &self.tenant
+    }
+
     pub fn role(&self) -> Role {
         self.role
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub enum CallError {
     UnknownTool,
     InvalidArguments(String),
+    /// A storage or corruption fault in the hub, answered as a server error
+    /// with the hub's refusal.
+    Internal(Box<ToolResult>),
     /// A fault in the gateway itself, not in the caller's request.
-    Internal(String),
+    Fault(String),
+}
+
+/// Whether a role may call a tool of this name. A tool the role may not use
+/// is answered exactly as one that does not exist.
+pub fn has_tool(role: Role, name: &str) -> bool {
+    visible(role).any(|tool| tool.name == name)
 }
 
 /// The tools a customer may use, in registry order.
@@ -68,6 +87,7 @@ pub fn tools_for(role: Role) -> Value {
 }
 
 /// Every tool in the registry as (tool name, hub command name, staff only).
+/// A read-only tool runs no hub command; its hub name is empty.
 pub fn registered() -> Vec<(&'static str, &'static str, bool)> {
     registry()
         .iter()
@@ -79,6 +99,23 @@ fn visible(role: Role) -> impl Iterator<Item = &'static Tool> {
     registry()
         .iter()
         .filter(move |tool| tool.audience.allows(role))
+}
+
+fn is_storage_error(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::DamagedLog { .. } | Error::DamagedArtifact { .. } | Error::Io(_)
+    )
+}
+
+fn map_hub_result(result: harness_core::Result<ToolResult>) -> Result<ToolResult, CallError> {
+    match result {
+        Ok(result) => Ok(result),
+        Err(error) if is_storage_error(&error) => {
+            Err(CallError::Internal(Box::new(hub_refusal(&error))))
+        }
+        Err(error) => Ok(hub_refusal(&error)),
+    }
 }
 
 pub fn call(
@@ -114,25 +151,36 @@ pub fn call(
         }
     }
     let args = Args::new(arguments, &tool.schema)?;
-    let command = (tool.command)(&args, &identity.actor)?;
-    runs_its_command(tool, &command)?;
-    let mut result = hub.execute_via_gateway(
-        &Context {
-            tenant: identity.tenant.clone(),
-            actor: identity.actor.clone(),
-            role: identity.role,
-            run: None,
-        },
-        command,
-    );
+    let mut result = match tool.action {
+        ToolAction::Command(build) => {
+            let command = build(&args, &identity.actor)?;
+            runs_its_command(tool, &command)?;
+            map_hub_result(hub.try_execute_via_gateway(
+                &Context {
+                    tenant: identity.tenant.clone(),
+                    actor: identity.actor.clone(),
+                    role: identity.role,
+                    run: None,
+                },
+                command,
+            ))?
+        }
+        ToolAction::Read(read) => map_hub_result(read(hub, identity, &args)?)?,
+    };
+    rewrite_guidance(&mut result, identity.role);
+    Ok(result)
+}
+
+fn rewrite_guidance(result: &mut ToolResult, role: Role) {
+    result.summary = guidance(&result.summary, role);
     for text in result
-        .recovery_hint
+        .findings
         .iter_mut()
+        .chain(result.recovery_hint.iter_mut())
         .chain(&mut result.next_actions)
     {
-        *text = guidance(text, identity.role);
+        *text = guidance(text, role);
     }
-    Ok(result)
 }
 
 /// The registry's hub names are the boundary the docs and tests state; a
@@ -142,7 +190,7 @@ fn runs_its_command(tool: &Tool, command: &Command) -> Result<(), CallError> {
     if command.kind() == tool.hub_name {
         Ok(())
     } else {
-        Err(CallError::Internal(format!(
+        Err(CallError::Fault(format!(
             "Tool {} does not run {}",
             tool.name, tool.hub_name
         )))
@@ -169,7 +217,9 @@ fn guidance(text: &str, role: Role) -> String {
             let word = segment
                 .trim_end_matches(|c| !tool_char(c))
                 .trim_end_matches('.');
-            let name = match visible(role).find(|tool| tool.hub_name == word) {
+            let name = match visible(role)
+                .find(|tool| !tool.hub_name.is_empty() && tool.hub_name == word)
+            {
                 Some(tool) => tool.name,
                 None if role == Role::Staff && Command::is_known_kind(word) => NOT_A_TOOL,
                 None => word,
@@ -197,6 +247,12 @@ fn customer_wording(text: &str) -> String {
 
 pub(crate) type ArgsResult<T> = Result<T, CallError>;
 type BuildCommand = fn(&Args<'_>, &ActorId) -> ArgsResult<Command>;
+type ReadHandler = fn(&Hub, &Identity, &Args<'_>) -> ArgsResult<harness_core::Result<ToolResult>>;
+
+pub(crate) enum ToolAction {
+    Command(BuildCommand),
+    Read(ReadHandler),
+}
 
 /// Who may see and call a tool.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -217,7 +273,7 @@ pub(crate) struct Tool {
     pub(crate) description: &'static str,
     pub(crate) audience: Audience,
     pub(crate) schema: Value,
-    pub(crate) command: BuildCommand,
+    pub(crate) action: ToolAction,
 }
 
 pub(crate) struct Args<'a>(pub(crate) &'a Map<String, Value>);
@@ -257,6 +313,17 @@ impl<'a> Args<'a> {
             .transpose()
     }
 
+    fn maybe_bool(&self, key: &str) -> ArgsResult<Option<bool>> {
+        self.0
+            .get(key)
+            .map(|value| {
+                value
+                    .as_bool()
+                    .ok_or_else(|| invalid(format!("Argument {key:?} must be a boolean")))
+            })
+            .transpose()
+    }
+
     pub(crate) fn text(&self, key: &str) -> ArgsResult<&'a str> {
         self.maybe_text(key)?
             .ok_or_else(|| invalid(format!("Missing argument {key:?}")))
@@ -264,6 +331,12 @@ impl<'a> Args<'a> {
 
     fn part(&self) -> ArgsResult<PartId> {
         PartId::parse(self.text("part")?).map_err(invalid)
+    }
+
+    fn maybe_part(&self) -> ArgsResult<Option<PartId>> {
+        self.maybe_text("part")?
+            .map(|text| PartId::parse(text).map_err(invalid))
+            .transpose()
     }
 
     pub(crate) fn digest(&self, key: &str) -> ArgsResult<Digest> {
@@ -315,27 +388,32 @@ fn requirement_schema() -> Value {
     let length = || {
         json!({
             "type": "object",
-            "properties": {"value": {"type": "number"}, "unit": {"type": "string"}},
+            "properties": {
+                "value": {"type": "number"},
+                "unit": {"type": "string", "enum": ["um", "mm", "cm", "m", "in", "ft"]},
+            },
             "required": ["value", "unit"],
+            "additionalProperties": false,
         })
     };
-    let variant = |kind, fields: &[(&str, Value)]| {
-        let mut properties = Map::from_iter(
-            fields
-                .iter()
-                .map(|(name, kind)| ((*name).to_owned(), kind.clone())),
-        );
-        properties.insert("kind".to_owned(), json!({"const": kind}));
-        let required: Vec<_> = properties.keys().collect();
-        json!({"type": "object", "properties": properties, "required": required})
+    let variant = |kind, fields: &[(&str, Value, bool)]| {
+        let mut all = Vec::with_capacity(fields.len() + 1);
+        all.push(("kind", json!({"const": kind}), true));
+        all.extend_from_slice(fields);
+        schema(&all)
     };
     json!({"oneOf": [
-        variant("dimension", &[("nominal", length()), ("upper", length()), ("lower", length())]),
-        variant("surface_finish", &[("ra_max", length())]),
-        variant("thread", &[("designation", json!({"type": "string"}))]),
-        variant("material", &[("spec", json!({"type": "string"}))]),
-        variant("quantity", &[("count", json!({"type": "integer", "minimum": 1, "maximum": u32::MAX}))]),
-        variant("note", &[("text", json!({"type": "string"}))]),
+        variant("dimension", &[
+            ("nominal", length(), true),
+            ("upper", length(), true),
+            ("lower", length(), true),
+            ("measure", json!({"type": "string", "enum": ["diameter", "length"]}), false),
+        ]),
+        variant("surface_finish", &[("ra_max", length(), true)]),
+        variant("thread", &[("designation", json!({"type": "string"}), true)]),
+        variant("material", &[("spec", json!({"type": "string"}), true)]),
+        variant("quantity", &[("count", json!({"type": "integer", "minimum": 1, "maximum": u32::MAX}), true)]),
+        variant("note", &[("text", json!({"type": "string"}), true)]),
     ]})
 }
 
@@ -380,6 +458,202 @@ fn add_requirement(args: &Args<'_>, actor: &ActorId) -> ArgsResult<Command> {
     })
 }
 
+fn part_list(
+    hub: &Hub,
+    identity: &Identity,
+    _args: &Args<'_>,
+) -> ArgsResult<harness_core::Result<ToolResult>> {
+    Ok((|| {
+        let state = hub.state(&identity.tenant)?;
+        let parts: Vec<Value> = state
+            .parts
+            .iter()
+            .map(|(id, part)| {
+                json!({
+                    "part": id,
+                    "name": part.name,
+                    "revisions": part.revisions,
+                })
+            })
+            .collect();
+        Ok(ToolResult::success(format!("Found {} parts.", parts.len())).meta("parts", parts))
+    })())
+}
+
+fn part_get(
+    hub: &Hub,
+    identity: &Identity,
+    args: &Args<'_>,
+) -> ArgsResult<harness_core::Result<ToolResult>> {
+    let part_id = args.part()?;
+    Ok((|| {
+        let state = hub.state(&identity.tenant)?;
+        let part = state
+            .parts
+            .get(&part_id)
+            .ok_or_else(|| Error::not_found("part", &part_id))?;
+        let revisions: Vec<Value> = part
+            .revisions
+            .iter()
+            .filter_map(|digest| {
+                state.revisions.get(digest).map(|rev| {
+                    json!({
+                        "revision": digest,
+                        "content": rev,
+                    })
+                })
+            })
+            .collect();
+        Ok(
+            ToolResult::success(format!("Part {part_id} ({}).", part.name))
+                .meta("part", part_id.as_str())
+                .meta("name", part.name.as_str())
+                .meta("revisions", revisions),
+        )
+    })())
+}
+
+fn question_list(
+    hub: &Hub,
+    identity: &Identity,
+    args: &Args<'_>,
+) -> ArgsResult<harness_core::Result<ToolResult>> {
+    let part_filter = args.maybe_part()?;
+    let open_only = args.maybe_bool("open_only")?.unwrap_or(false);
+    Ok((|| {
+        let state = hub.state(&identity.tenant)?;
+        let questions: Vec<Value> = state
+            .questions
+            .iter()
+            .filter(|(_, record)| {
+                part_filter
+                    .as_ref()
+                    .is_none_or(|part| &record.content.part == part)
+                    && (!open_only || record.answer.is_none())
+            })
+            .map(|(digest, record)| {
+                json!({
+                    "question": digest,
+                    "part": record.content.part,
+                    "text": record.content.text,
+                    "source": record.content.source,
+                    "answer": record.answer,
+                })
+            })
+            .collect();
+        Ok(
+            ToolResult::success(format!("Found {} questions.", questions.len()))
+                .meta("questions", questions),
+        )
+    })())
+}
+
+fn requirement_list(
+    hub: &Hub,
+    identity: &Identity,
+    args: &Args<'_>,
+) -> ArgsResult<harness_core::Result<ToolResult>> {
+    let part_filter = args.maybe_part()?;
+    Ok((|| {
+        let state = hub.state(&identity.tenant)?;
+        let requirements: Vec<Value> = state
+            .requirements
+            .iter()
+            .filter(|(_, record)| {
+                part_filter
+                    .as_ref()
+                    .is_none_or(|part| &record.content.part == part)
+            })
+            .map(|(digest, record)| {
+                json!({
+                    "requirement": digest,
+                    "part": record.content.part,
+                    "feature": record.feature,
+                    "confirmed_by": record.confirmed_by,
+                    "requirement_kind": record.content.requirement,
+                    "source": record.content.source,
+                })
+            })
+            .collect();
+        Ok(
+            ToolResult::success(format!("Found {} requirements.", requirements.len()))
+                .meta("requirements", requirements),
+        )
+    })())
+}
+
+fn quote_list(
+    hub: &Hub,
+    identity: &Identity,
+    args: &Args<'_>,
+) -> ArgsResult<harness_core::Result<ToolResult>> {
+    let part_filter = args.maybe_part()?;
+    Ok((|| {
+        let state = hub.state(&identity.tenant)?;
+        let quotes: Vec<Value> = state
+            .quotes
+            .iter()
+            .filter_map(|(digest, content)| {
+                let part = state
+                    .revisions
+                    .get(&content.revision)
+                    .map(|rev| rev.part.clone());
+                if let Some(wanted) = &part_filter {
+                    if part.as_ref() != Some(wanted) {
+                        return None;
+                    }
+                }
+                Some(json!({
+                    "quote": digest,
+                    "part": part,
+                    "revision": content.revision,
+                    "quantity": content.price.quantity,
+                    "profile_name": content.profile_name,
+                    "currency": content.price.currency,
+                    "total_ex_gst_cents": content.price.total.ex_gst_cents,
+                    "total_incl_gst_cents": content.price.total.incl_gst_cents,
+                    "expires_at_ms": content.expires_at_ms,
+                }))
+            })
+            .collect();
+        Ok(ToolResult::success(format!("Found {} quotes.", quotes.len())).meta("quotes", quotes))
+    })())
+}
+
+fn artifact_get(
+    hub: &Hub,
+    identity: &Identity,
+    args: &Args<'_>,
+) -> ArgsResult<harness_core::Result<ToolResult>> {
+    let digest = args.digest("artifact")?;
+    Ok((|| {
+        let state = hub.state(&identity.tenant)?;
+        let info = state
+            .artifacts
+            .get(&digest)
+            .ok_or_else(|| Error::not_found("artifact", &digest))?;
+        if info.size as usize > MAX_INLINE_ARTIFACT_BYTES {
+            return Ok(ToolResult::refusal(
+                format!(
+                    "Artifact {digest} is {} bytes, above the {} byte inline limit.",
+                    info.size, MAX_INLINE_ARTIFACT_BYTES
+                ),
+                "Inspect the artifact through a tool or fetch it directly via the staff CLI.",
+            ));
+        }
+        let bytes = hub.artifact(&identity.tenant, &digest)?;
+        Ok(
+            ToolResult::success(format!("Read artifact {digest} ({} bytes).", bytes.len()))
+                .artifact(digest.clone())
+                .meta("artifact", digest.as_str())
+                .meta("media_type", info.media_type.as_str())
+                .meta("name", info.name.as_deref())
+                .meta("size", info.size)
+                .meta("bytes_base64", STANDARD.encode(&bytes)),
+        )
+    })())
+}
+
 fn registry() -> &'static [Tool] {
     static TOOLS: OnceLock<Vec<Tool>> = OnceLock::new();
     TOOLS.get_or_init(|| {
@@ -389,7 +663,15 @@ fn registry() -> &'static [Tool] {
             description,
             audience: Audience::Everyone,
             schema: schema(fields),
-            command,
+            action: ToolAction::Command(command),
+        };
+        let reader = |name, description, fields: &[(&str, Value, bool)], read| Tool {
+            name,
+            hub_name: "",
+            description,
+            audience: Audience::Everyone,
+            schema: schema(fields),
+            action: ToolAction::Read(read),
         };
         use field::{count, digest, name, rev, text};
         let mut tools = vec![
@@ -412,6 +694,18 @@ fn registry() -> &'static [Tool] {
                     })
                 },
             ),
+            reader(
+                "part.list",
+                "List parts recorded in the caller's tenant.",
+                &[],
+                part_list,
+            ),
+            reader(
+                "part.get",
+                "Read one part and its revisions in the caller's tenant.",
+                &[("part", name(), true)],
+                part_get,
+            ),
             tool(
                 "file.attach",
                 "add_artifact",
@@ -432,6 +726,12 @@ fn registry() -> &'static [Tool] {
                         name: a.maybe_text("name")?.map(str::to_owned),
                     })
                 },
+            ),
+            reader(
+                "artifact.get",
+                "Read a stored artifact's metadata and base64 bytes (up to 4 MiB).",
+                &[("artifact", digest(), true)],
+                artifact_get,
             ),
             tool(
                 "revision.create",
@@ -486,6 +786,21 @@ fn registry() -> &'static [Tool] {
                     ("source", source_schema(), true),
                 ],
                 add_requirement,
+            ),
+            reader(
+                "requirement.list",
+                "List requirements recorded in the caller's tenant, optionally filtered by part.",
+                &[("part", name(), false)],
+                requirement_list,
+            ),
+            reader(
+                "question.list",
+                "List questions recorded in the caller's tenant, optionally filtered by part or open status.",
+                &[
+                    ("part", name(), false),
+                    ("open_only", json!({"type": "boolean"}), false),
+                ],
+                question_list,
             ),
             tool(
                 "question.answer",
@@ -572,6 +887,12 @@ fn registry() -> &'static [Tool] {
                     })
                 },
             ),
+            reader(
+                "quote.list",
+                "List quotes recorded in the caller's tenant, optionally filtered by part.",
+                &[("part", name(), false)],
+                quote_list,
+            ),
             tool(
                 "quote.get",
                 "get_quote",
@@ -641,11 +962,11 @@ mod tests {
             description: "",
             audience: Audience::Staff,
             schema: schema(&[]),
-            command: |_, _| Ok(Command::GetCapabilities),
+            action: ToolAction::Command(|_, _| Ok(Command::GetCapabilities)),
         };
         let command = Command::GetCapabilities;
         match runs_its_command(&wrong, &command) {
-            Err(CallError::Internal(message)) => {
+            Err(CallError::Fault(message)) => {
                 assert!(message.contains("does not run product.create"), "{message}");
             }
             other => panic!("{other:?}"),
@@ -655,5 +976,37 @@ mod tests {
             .find(|tool| tool.hub_name == "get_capabilities")
             .unwrap();
         assert_eq!(runs_its_command(right, &command), Ok(()));
+    }
+
+    #[test]
+    fn requirement_schema_exposes_dimension_measure_and_unit_enum() {
+        let all = tools();
+        let req_tool = all
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "requirement.add")
+            .unwrap();
+        let dim = &req_tool["inputSchema"]["properties"]["requirement"]["oneOf"][0];
+        assert_eq!(dim["additionalProperties"], false);
+        assert_eq!(
+            dim["properties"]["measure"]["enum"],
+            json!(["diameter", "length"])
+        );
+        assert_eq!(
+            dim["properties"]["nominal"]["properties"]["unit"]["enum"],
+            json!(["um", "mm", "cm", "m", "in", "ft"])
+        );
+    }
+
+    #[test]
+    fn customer_guidance_rewrites_summary_and_findings_too() {
+        let mut res = ToolResult::refusal("Run inspect_geometry first.", "Use check_dfm next.");
+        res.findings
+            .push("Missing inspect_geometry evidence.".into());
+        rewrite_guidance(&mut res, Role::Customer);
+        assert_eq!(res.summary, "Run geometry.inspect first.");
+        assert_eq!(res.findings, ["Missing geometry.inspect evidence."]);
+        assert_eq!(res.recovery_hint.as_deref(), Some("Use dfm.check next."));
     }
 }

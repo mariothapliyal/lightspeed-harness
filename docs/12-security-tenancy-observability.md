@@ -1,7 +1,7 @@
 ---
 title: "Harness: security, tenancy and observability"
 status: Current
-last_updated_utc: "2026-12-07"
+last_updated_utc: "2026-12-09"
 ---
 
 # Security, tenancy and observability
@@ -31,14 +31,14 @@ The gateway (`crates/harness-gateway`) runs each call with the tenant, actor and
 
 | Role | How it is given | What it can do |
 |---|---|---|
-| Customer | An HTTP token mapped to `{"tenant", "actor"}`, or `lsh serve-mcp` | The 14 customer tools ([customer agents](08-customer-agents.md#what-a-customer-agent-can-do)). Product commands are refused by the hub |
+| Customer | An HTTP token mapped to `{"tenant", "actor"}`, or `lsh serve-mcp` | The 20 customer tools, 6 of them read-only ([customer agents](08-customer-agents.md#what-a-customer-agent-can-do)). Product commands are refused by the hub |
 | Staff | An HTTP token mapped to `{"tenant", "actor", "role": "staff"}`, or `lsh serve-mcp --staff` | The customer tools and the product development tools an agent may use ([step 11's gateway tools](19-product-development.md#built-so-far)) |
 
 A credentials file with any other role, or any other set of keys, is refused at start-up. A customer token does not see the staff tools; calling one gets the answer an unknown tool gets.
 
 What a staff token cannot do is listed in the [left-out table](19-product-development.md#built-so-far) under step 11's gateway tools: declaring the sourcing policy, every decision the hub keeps for a named approver, and every change to design autonomy. It can read the levels with `autonomy.show`. It also cannot declare shop machine profiles or price books, or confirm part requirements.
 
-The gateway refuses every call by a staff token whose actor is a declared approver ("named-person identities do not act through the gateway with a staff credential"), and the hub refuses it again under the tenant lock, so such a token cannot make those decisions. The refusal covers a staff credential only: a customer credential with an approver's actor name still calls the 14 customer tools, and no product command is reachable that way. What the hub cannot tell, a person from an agent, is stated once, in [limits of the gateway](19-product-development.md#limits-of-the-gateway). Tokens do not expire. These were tested in `crates/harness-gateway/tests/product.rs`; nothing was run against a deployed server.
+The gateway refuses every call by a staff token whose actor is a declared approver ("named-person identities do not act through the gateway with a staff credential"), and the hub refuses it again under the tenant lock, so such a token cannot make those decisions. The refusal covers a staff credential only: a customer credential with an approver's actor name still calls the 20 customer tools, and no product command is reachable that way. What the hub cannot tell, a person from an agent, is stated once, in [limits of the gateway](19-product-development.md#limits-of-the-gateway). Tokens do not expire. These were tested in `crates/harness-gateway/tests/product.rs`; nothing was run against a deployed server.
 
 ## Threats and controls
 

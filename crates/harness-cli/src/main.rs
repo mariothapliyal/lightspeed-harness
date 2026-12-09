@@ -8,6 +8,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use base64::{engine::general_purpose::STANDARD, Engine};
 use clap::{Args, Parser, Subcommand};
 use harness_core::artifact::MAX_ARTIFACT_BYTES;
 use harness_core::assembly::AssemblyCommand;
@@ -39,13 +40,13 @@ use harness_geometry::LocalGeometryWorker;
 #[command(name = "lsh", version, about = "Lightspeed harness command line")]
 struct Cli {
     /// Directory that holds the harness data.
-    #[arg(long, env = "LSH_ROOT")]
-    root: PathBuf,
+    #[arg(long, env = "LSH_ROOT", global = true)]
+    root: Option<PathBuf>,
     /// Tenant the command runs for.
-    #[arg(long, env = "LSH_TENANT")]
+    #[arg(long, env = "LSH_TENANT", global = true)]
     tenant: Option<String>,
     /// Person or agent issuing the command.
-    #[arg(long, env = "LSH_ACTOR")]
+    #[arg(long, env = "LSH_ACTOR", global = true)]
     actor: Option<String>,
     /// Tenant holding the shop's declared machine profiles and price book.
     #[arg(long, env = "LSH_SHOP", global = true)]
@@ -72,6 +73,13 @@ enum Action {
         file: PathBuf,
         #[arg(long)]
         media_type: String,
+    },
+    /// Read a stored artifact's metadata and bytes (base64 JSON, or written to --out).
+    GetArtifact {
+        artifact: String,
+        /// Write raw artifact bytes to this file instead of returning bytes_base64 in JSON.
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
     /// Create a revision of a part.
     CreateRevision {
@@ -127,6 +135,8 @@ enum Action {
         #[arg(long)]
         cross_check: Option<String>,
     },
+    /// Read a revision's latest recorded geometry inspection.
+    SummarizeGeometry { revision: String },
     /// Draw a revision's file as SVG, for display only.
     RenderGeometry {
         revision: String,
@@ -178,6 +188,8 @@ enum Action {
     DeclareMachineProfile { file: PathBuf },
     /// Declare the shop price book from its JSON file.
     DeclarePriceBook { file: PathBuf },
+    /// List declared shop machine profiles and materials.
+    GetCapabilities,
     /// Check a revision against the declared shop machines.
     CheckDfm { revision: String },
     /// Propose changes addressing DFM findings and estimate their cost effects.
@@ -190,6 +202,8 @@ enum Action {
     },
     /// Read a quote, including whether it is valid, expired, or void.
     GetQuote { quote: String },
+    /// Compare two recorded quotes and show price and quantity deltas.
+    CompareQuotes { a: String, b: String },
     /// Serve MCP tools over stdio for the configured tenant and actor, as a customer.
     ServeMcp {
         /// Serve as Lightspeed staff, which adds the product development tools.
@@ -1070,6 +1084,10 @@ enum Offer {
 enum Query {
     State,
     Verify,
+    GetArtifact {
+        artifact: Digest,
+        out: Option<PathBuf>,
+    },
     Run(run_ledger::Query),
     Practices {
         subject: Option<Subject>,
@@ -1185,7 +1203,9 @@ fn research(action: Research) -> Result<Request, Error> {
             let mut wanted = BTreeMap::new();
             for entry in &conditions {
                 let (key, value) = key_value("condition", entry)?;
-                wanted.insert(key.to_owned(), value.to_owned());
+                if wanted.insert(key.to_owned(), value.to_owned()).is_some() {
+                    return Err(Error::invalid("condition", format!("{key} is given twice")));
+                }
             }
             return Ok(Request::Query(Query::Practices {
                 subject: subject
@@ -1668,6 +1688,8 @@ fn product(action: Product) -> Result<Request, Error> {
 
 /// Largest JSON specification file accepted.
 const MAX_SPEC_BYTES: u64 = 128 * 1024;
+/// Largest JSON configuration file accepted (machine profile, price book, credentials).
+const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 
 /// Reads a file of at most `max_bytes`; a larger one is refused as `what`.
 fn read_bounded(what: &'static str, path: &Path, max_bytes: u64) -> Result<Vec<u8>, Error> {
@@ -1700,6 +1722,12 @@ fn request(action: Action, actor: &ActorId) -> Result<Request, Error> {
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned()),
         },
+        Action::GetArtifact { artifact, out } => {
+            return Ok(Request::Query(Query::GetArtifact {
+                artifact: Digest::parse(&artifact)?,
+                out,
+            }));
+        }
         Action::CreateRevision {
             part,
             parent,
@@ -1795,6 +1823,9 @@ fn request(action: Action, actor: &ActorId) -> Result<Request, Error> {
             role,
             cross_check,
         },
+        Action::SummarizeGeometry { revision } => Command::SummarizeGeometry {
+            revision: Digest::parse(&revision)?,
+        },
         Action::RenderGeometry { revision, role } => Command::RenderGeometry {
             revision: Digest::parse(&revision)?,
             role,
@@ -1803,11 +1834,16 @@ fn request(action: Action, actor: &ActorId) -> Result<Request, Error> {
             revision: Digest::parse(&revision)?,
         },
         Action::DeclareMachineProfile { file } => Command::DeclareMachineProfile {
-            content: serde_json::from_slice(&std::fs::read(file)?)?,
+            content: serde_json::from_slice(&read_bounded(
+                "machine profile",
+                &file,
+                MAX_CONFIG_BYTES,
+            )?)?,
         },
         Action::DeclarePriceBook { file } => Command::DeclarePriceBook {
-            content: serde_json::from_slice(&std::fs::read(file)?)?,
+            content: serde_json::from_slice(&read_bounded("price book", &file, MAX_CONFIG_BYTES)?)?,
         },
+        Action::GetCapabilities => Command::GetCapabilities,
         Action::CheckDfm { revision } => Command::CheckDfm {
             revision: Digest::parse(&revision)?,
         },
@@ -1820,6 +1856,10 @@ fn request(action: Action, actor: &ActorId) -> Result<Request, Error> {
         },
         Action::GetQuote { quote } => Command::GetQuote {
             quote: Digest::parse(&quote)?,
+        },
+        Action::CompareQuotes { a, b } => Command::CompareQuotes {
+            a: Digest::parse(&a)?,
+            b: Digest::parse(&b)?,
         },
         Action::ServeMcp { .. } | Action::ServeHttp { .. } => {
             return Err(Error::invalid(
@@ -1864,7 +1904,11 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
     {
         return Err(Error::invalid("run link", "cannot be set for a server"));
     }
-    let hub = Hub::open(&cli.root).with_geometry(Box::new(LocalGeometryWorker));
+    let root = cli
+        .root
+        .as_deref()
+        .ok_or_else(|| Error::invalid("root", "set --root or LSH_ROOT"))?;
+    let hub = Hub::open(root).with_geometry(Box::new(LocalGeometryWorker));
     let hub = match cli.shop {
         Some(shop) => hub.with_shop(TenantId::parse(&shop)?),
         None => hub,
@@ -1914,8 +1958,12 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
         max_body_bytes,
     } = &cli.action
     {
-        let credentials = Credentials::from_json(&std::fs::read(credentials)?)?;
-        HttpServer::bind_with_body_limit(bind, &hub, credentials, *max_body_bytes)?.serve()?;
+        let raw = read_bounded("credentials", credentials, MAX_CONFIG_BYTES)?;
+        let credentials = Credentials::from_json(&raw)?;
+        let server = HttpServer::bind_with_body_limit(bind, &hub, credentials, *max_body_bytes)?;
+        let address = server.local_addr()?;
+        let _ = writeln!(io::stderr().lock(), "Listening on http://{address}");
+        server.serve()?;
         return Ok(None);
     }
     let tenant = TenantId::parse(
@@ -2007,10 +2055,43 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
             let code = if result.ok { 0 } else { REFUSED };
             Ok((serde_json::to_value(result)?, code))
         }
+        Request::Query(_) if context.run.is_some() => {
+            return Err(Error::invalid(
+                "run link",
+                "cannot be set on read-only queries",
+            ));
+        }
         Request::Query(Query::Verify) => {
             Ok((serde_json::to_value(hub.verify(&context.tenant)?)?, 0))
         }
         Request::Query(Query::State) => Ok((serde_json::to_value(hub.state(&context.tenant)?)?, 0)),
+        Request::Query(Query::GetArtifact { artifact, out }) => {
+            let state = hub.state(&context.tenant)?;
+            let info = state
+                .artifacts
+                .get(&artifact)
+                .ok_or_else(|| Error::not_found("artifact", &artifact))?;
+            let bytes = hub.artifact(&context.tenant, &artifact)?;
+            let value = if let Some(path) = out {
+                std::fs::write(&path, &bytes)?;
+                serde_json::json!({
+                    "artifact": artifact.as_str(),
+                    "media_type": info.media_type.as_str(),
+                    "name": info.name.as_deref(),
+                    "size": info.size,
+                    "out": path.display().to_string(),
+                })
+            } else {
+                serde_json::json!({
+                    "artifact": artifact.as_str(),
+                    "media_type": info.media_type.as_str(),
+                    "name": info.name.as_deref(),
+                    "size": info.size,
+                    "bytes_base64": STANDARD.encode(&bytes),
+                })
+            };
+            Ok((value, 0))
+        }
         Request::Query(Query::Run(query)) => Ok((query.execute(&hub, &context)?, 0)),
         Request::Query(Query::Practices {
             subject,
@@ -2083,6 +2164,13 @@ mod tests {
         assert!(matches!(
             read_bounded("artifact", &path, 9),
             Err(Error::Invalid { .. })
+        ));
+        assert!(matches!(
+            read_bounded("credentials", &path, 9),
+            Err(Error::Invalid {
+                what: "credentials",
+                ..
+            })
         ));
     }
 

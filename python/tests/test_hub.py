@@ -40,6 +40,25 @@ class ResultShape(unittest.TestCase):
             ToolResult.from_json({"ok": True, "summary": "fine"})
         with self.assertRaises(HubError):
             ToolResult.from_json(["ok"])
+        base = {
+            "ok": True,
+            "summary": "fine",
+            "artifacts": [],
+            "findings": [],
+            "next_actions": [],
+            "recovery_hint": None,
+            "metadata": {},
+        }
+        for bad in (
+            {"artifacts": "not-a-list"},
+            {"artifacts": [123]},
+            {"findings": {"a": 1}},
+            {"next_actions": [None]},
+            {"recovery_hint": 42},
+            {"metadata": []},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(HubError):
+                ToolResult.from_json({**base, **bad})
 
 
 class HubCommands(HubCase):

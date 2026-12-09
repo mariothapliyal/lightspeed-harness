@@ -271,7 +271,7 @@ fn material_requirement(hub: &Hub, part: &PartId, spec: &str) -> Digest {
 fn requirements(hub: &Hub, part: &PartId, revision: &Digest) {
     let requirement = material_requirement(hub, part, AL);
     ok(hub.execute(
-        &customer(),
+        &context("buyer", Role::Staff),
         Command::ConfirmRequirement {
             requirement,
             feature: None,
@@ -994,8 +994,9 @@ fn production_lets_a_named_person_accept_part_requirements_the_hub_cannot_check(
         )),
         "requirement",
     );
+    // Only staff may confirm a requirement (main's hub refuses a customer).
     ok(h.execute(
-        &customer(),
+        &context("buyer", Role::Staff),
         Command::ConfirmRequirement {
             requirement: thread,
             feature: None,
