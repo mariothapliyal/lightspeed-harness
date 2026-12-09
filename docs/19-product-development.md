@@ -1,7 +1,7 @@
 ---
 title: "Harness: product development"
 status: Steps 1 to 10 and 3b built (the step 10 task suite run with stand-in agents only); the rest proposed
-last_updated_utc: "2026-12-03"
+last_updated_utc: "2026-12-09"
 ---
 
 # Product development: spec and plan
@@ -858,7 +858,7 @@ The product task suite, and what the two stand-ins scored in the tests:
 
 So the careful stand-in qualifies both classes for D2. The hasty one qualifies `single-part` for D1 and `small-assembly` for nothing. The runner acts as the named person. It creates each task's product and defines its agreed interfaces. The agent then works as its own actor, within a tool-call budget. After that the runner adds and confirms the held-back requirements, runs the assembly check and `verification.check`, and reads the matrix. It writes the report, stores it and records it with `autonomy.record_suite_run`. `--agent model` is the one entry point for a real model: an outside program given the brief as JSON. It refuses to run without `--i-understand-this-calls-a-live-model`, and no test runs it.
 
-Step 11's gateway tools are in `crates/harness-gateway/src/product_tools.rs`, and the staff role on a credential is in `registry.rs` and `http.rs` of the same crate. A credential that names `"role": "staff"` runs as staff; any other credential runs as a customer, as before. `lsh serve-mcp --staff` does the same for MCP. A staff token lists and calls the 14 customer tools and the 46 tools below. A customer token lists only the 14, and a staff tool name gets exactly the answer an unknown tool gets. Each tool is named after the hub command it runs, so the hub's guidance names real tools. A file (an offer's capture, a parts list, a STEP assembly, design source) is sent as base64 in an argument. The only size limit is the request limit each transport already has (16 MiB by default). Tested in `crates/harness-gateway/tests/product.rs`: a product driven over HTTP from creation to a verification matrix, with the policy and the requirement confirmation made on the hub, MCP calls for staff, the customer listing and refusals on both transports, another tenant's staff token, bad credentials files, and every tool with a missing and an unknown argument.
+Step 11's gateway tools are in `crates/harness-gateway/src/product_tools.rs`, and the staff role on a credential is in `registry.rs` and `http.rs` of the same crate. A credential that names `"role": "staff"` runs as staff; any other credential runs as a customer, as before. `lsh serve-mcp --staff` does the same for MCP. A staff token lists and calls the 20 customer tools (14 that run hub commands and 6 read-only ones) and the 46 tools below. A customer token lists only the 20, and a staff tool name gets exactly the answer an unknown tool gets. Each tool is named after the hub command it runs, so the hub's guidance names real tools. A file (an offer's capture, a parts list, a STEP assembly, design source) is sent as base64 in an argument. The only size limit is the request limit each transport already has (16 MiB by default). Tested in `crates/harness-gateway/tests/product.rs`: a product driven over HTTP from creation to a verification matrix, with the policy and the requirement confirmation made on the hub, MCP calls for staff, the customer listing and refusals on both transports, another tenant's staff token, bad credentials files, and every tool with a missing and an unknown argument.
 
 | Family | Tools |
 |---|---|

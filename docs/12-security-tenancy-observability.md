@@ -1,7 +1,7 @@
 ---
 title: "Harness: security, tenancy and observability"
 status: Current
-last_updated_utc: "2026-12-02"
+last_updated_utc: "2026-12-09"
 ---
 
 # Security, tenancy and observability
@@ -31,7 +31,7 @@ The gateway (`crates/harness-gateway`) runs each call with the tenant, actor and
 
 | Role | How it is given | What it can do |
 |---|---|---|
-| Customer | An HTTP token mapped to `{"tenant", "actor"}`, or `lsh serve-mcp` | The 14 customer tools ([customer agents](08-customer-agents.md#what-a-customer-agent-can-do)). Product commands are refused by the hub |
+| Customer | An HTTP token mapped to `{"tenant", "actor"}`, or `lsh serve-mcp` | The 20 customer tools, 6 of them read-only ([customer agents](08-customer-agents.md#what-a-customer-agent-can-do)). Product commands are refused by the hub |
 | Staff | An HTTP token mapped to `{"tenant", "actor", "role": "staff"}`, or `lsh serve-mcp --staff` | The customer tools and the product development tools an agent may use ([step 11's gateway tools](19-product-development.md#built-so-far)) |
 
 A credentials file with any other role, or any other set of keys, is refused at start-up. A customer token does not see the staff tools; calling one gets the answer an unknown tool gets.

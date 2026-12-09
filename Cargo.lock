@@ -207,6 +207,7 @@ dependencies = [
 name = "harness-cli"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "clap",
  "harness-core",
  "harness-gateway",

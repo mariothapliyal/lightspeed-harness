@@ -6,6 +6,14 @@ The harness lets agents submit, inspect, check and quote parts, with results tie
 
 **Status: phases 0–2 of the [roadmap](docs/13-roadmap.md) and steps 1–3 of the [multi-axis engine](docs/15-multi-axis-engine.md) are built and tested.** Phase 2 adds design-for-manufacture (DFM) checks against declared shop capabilities, options with estimated cost effects, and revision-bound quotes over customer MCP and HTTP. No real machine, controller or live model was used in the phase 2 proof. The multi-axis verifier uses declared profiles and geometry; it has not been checked against a real machine, external simulator or controller.
 
+## How it fits together
+
+![The harness in layers: callers, gateway, hub, workers and stores](docs/assets/architecture-layers.svg)
+
+![One job from request to inspected part, in eleven steps](docs/assets/architecture-one-job.svg)
+
+Solid boxes are built and tested on `main`; dashed boxes are on the roadmap. The [architecture document](docs/02-architecture.md) explains each part.
+
 ## Why it exists
 
 Many products generate 3D geometry. Few prove a result is correct, and fewer connect that proof to a real machine and a measured part. The roadmap aims for one chain of evidence:
@@ -49,7 +57,8 @@ To run it on your laptop, start with [Getting started](docs/getting-started.md).
 | Open questions | [docs/14-open-questions.md](docs/14-open-questions.md) |
 | Multi-axis machining engine | [docs/15-multi-axis-engine.md](docs/15-multi-axis-engine.md) |
 | R&D harness | [docs/16-rnd-harness.md](docs/16-rnd-harness.md) |
-| Run ledger (proposed) | [docs/17-run-ledger.md](docs/17-run-ledger.md) |
+| Run ledger | [docs/17-run-ledger.md](docs/17-run-ledger.md) |
+| FieldCraft analysis | [docs/18-fieldcraft.md](docs/18-fieldcraft.md) |
 
 ## Research
 
@@ -84,20 +93,22 @@ The design rests on a review of 18 public code bases read at pinned commits, the
 | Units | Every length carries its unit (um, mm, cm, m, in, ft); a bare number is refused |
 | Requirements and questions | Each requirement quotes its source and stays a claim until a person confirms it; what cannot be read for certain becomes an open question |
 | Intake reader | Reads a plain-text request into requirements and questions, quoting each line exactly |
-| Geometry worker | `crates/harness-geometry`: reads STEP and STL, checks the solid is closed, measures volume, area and box, finds holes and bosses with stable identifiers, draws SVG views |
+| Geometry worker | `crates/harness-geometry`: reads STEP and STL, checks the solid is closed, measures volume, area and box, finds holes, bosses and thin sections with stable identifiers, draws SVG views |
 | R&D harness | Experiments with a pass rule fixed up front, trials with evidence, a verdict computed by the hub, and practices promoted from supported results. See [R&D harness](docs/16-rnd-harness.md) |
-| R&D runner (Python) | The agent-side piece that drives an experiment from open to a promoted practice, through `lsh` only. See [`python/`](python/README.md) |
+| Run ledger | Versioned procedures, run attempts, deviations, stale-checked approvals, linked events, receipts and reverse lookups (`lsh run`). Steps 1–7 and step 8 tooling are built; the human ledger-value experiment is pending. See [Run ledger](docs/17-run-ledger.md) |
+| R&D runner & workers (Python) | The agent-side piece that drives an experiment from open to a promoted practice through `lsh`, plus SolidCraft, FieldCraft and Specify PMI workers. See [`python/`](python/README.md) |
+| Cutting maths | `crates/harness-cutting`: closed-form milling chip thickness, Kienzle cutting forces, spindle power/torque, tooth-passing frequency and stepped-tool bending/shear deflection |
 | Measurement readers | Read a measurement or simulation report (CSV or JSON) into named values with units; refuse a missing unit, a non-number or an undeclared kind. Not yet called by the hub |
 | Multi-axis stock model | Tracks definite and possible material in box and round blanks, including undercuts and joint-linear rotary sweeps |
 | Multi-axis verifier | Checks joint-linear moves against declared axis limits, stock, protected target material, tool assembly and attached body envelopes |
-| Experiment design | Expands a parameter grid (for example stepover x feed) into a bounded, repeatable list of experiment arms. Not yet called by the hub |
+| Experiment design | Expands a parameter grid (for example stepover x feed) into a bounded, repeatable list of experiment arms (full factorial, OFAT, sampled, Latin hypercube, shuffled, replicated, filtered). Not yet called by the hub |
 | Evidence | Inspections, requirement checks and DFM checks are recorded with reports and the inputs they depend on |
 | Shop declarations and advice | Staff declare versioned machine profiles and a price book; customers can discover machine limits, run DFM and ask for estimated effects of changes |
 | Quotes | Price the latest checked revision from declared rates, store the quote against evidence and shop declarations, and report its status or compare it with another quote |
 | Customer gateway | One tool list over MCP stdio and bearer-authenticated HTTP: customer tools for everyone, plus product development tools for a staff credential |
-| `lsh` | Command-line client for the hub, including `lsh research`, and launcher for both customer transports |
+| `lsh` | Command-line client for the hub, including `lsh research` and `lsh run`, and launcher for both customer transports |
 
-The code is Rust, in `crates/harness-core`, `crates/harness-geometry`, `crates/harness-gateway`, `crates/harness-cli`, `crates/harness-kinematics`, [`crates/harness-measurements`](crates/harness-measurements/README.md) and `crates/harness-experiment-design`. The agent side is Python, in [`python/`](python/README.md).
+The code is Rust, in `crates/harness-core`, `crates/harness-geometry`, `crates/harness-gateway`, `crates/harness-cli`, `crates/harness-kinematics`, `crates/harness-cutting`, [`crates/harness-measurements`](crates/harness-measurements/README.md) and `crates/harness-experiment-design`. The agent side is Python, in [`python/`](python/README.md).
 
 ```sh
 cargo build
