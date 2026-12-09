@@ -35,21 +35,22 @@ pub fn read(part: &PartId, artifact: &Digest, bytes: &[u8]) -> Result<Vec<Propos
             end: (start + line.len()) as u64,
             excerpt: line.to_owned(),
         };
-        let proposal = match read_line(line) {
-            Reading::Requirement(requirement) => Proposal::Requirement(RequirementContent {
-                part: part.clone(),
-                feature: None,
-                requirement,
-                source,
-            }),
-            Reading::Question(text) => Proposal::Question(QuestionContent {
-                part: part.clone(),
-                text,
-                source,
-            }),
-            Reading::Nothing => continue,
-        };
-        proposals.push(proposal);
+        for reading in read_line(line) {
+            let proposal = match reading {
+                Reading::Requirement(requirement) => Proposal::Requirement(RequirementContent {
+                    part: part.clone(),
+                    feature: None,
+                    requirement,
+                    source: source.clone(),
+                }),
+                Reading::Question(text) => Proposal::Question(QuestionContent {
+                    part: part.clone(),
+                    text,
+                    source: source.clone(),
+                }),
+            };
+            proposals.push(proposal);
+        }
     }
     Ok(proposals)
 }
@@ -57,15 +58,14 @@ pub fn read(part: &PartId, artifact: &Digest, bytes: &[u8]) -> Result<Vec<Propos
 enum Reading {
     Requirement(RequirementKind),
     Question(String),
-    Nothing,
 }
 
-fn read_line(line: &str) -> Reading {
+fn read_line(line: &str) -> Vec<Reading> {
     let bare = line.trim_start_matches(['-', '*', '•']).trim();
     // ASCII lowercasing keeps byte offsets the same as in `bare`.
     let lower = bare.to_ascii_lowercase();
     if let Some(spec) = after_keyword(bare, &lower, &["material"]) {
-        return if spec.is_empty() {
+        return vec![if spec.is_empty() {
             Reading::Question(format!(
                 "The material is named but not given: {line:?}. Which material?"
             ))
@@ -73,10 +73,10 @@ fn read_line(line: &str) -> Reading {
             Reading::Requirement(RequirementKind::Material {
                 spec: spec.to_owned(),
             })
-        };
+        }];
     }
     if let Some(rest) = after_keyword(bare, &lower, &["quantity", "qty"]) {
-        return match rest
+        return vec![match rest
             .trim_end_matches(|c: char| !c.is_ascii_digit())
             .parse::<u32>()
         {
@@ -84,38 +84,70 @@ fn read_line(line: &str) -> Reading {
             _ => Reading::Question(format!(
                 "Could not read a quantity from {line:?}. How many?"
             )),
-        };
+        }];
     }
     if let Some(rest) = after_keyword(bare, &lower, &["note"]) {
         if !rest.is_empty() {
-            return Reading::Requirement(RequirementKind::Note {
+            return vec![Reading::Requirement(RequirementKind::Note {
                 text: rest.to_owned(),
-            });
+            })];
         }
     }
-    if let Some(designation) = thread(bare) {
-        return Reading::Requirement(RequirementKind::Thread { designation });
+    if let Some((designation, remainder)) = thread(bare) {
+        let mut out = vec![Reading::Requirement(RequirementKind::Thread {
+            designation: designation.clone(),
+        })];
+        if has_unread_dimension(&remainder) {
+            out.push(Reading::Question(format!(
+                "{line:?} names thread {designation} alongside another size or tolerance. Confirm the additional requirement."
+            )));
+        }
+        return out;
     }
     if let Some(index) = find_word(&lower, "ra") {
         let rest = bare[index + 2..].trim_start();
         let (number, after) = number_prefix(rest);
         return match (number, unit_prefix(after)) {
             (Some(value), Some(unit)) => match Length::new(value, unit) {
-                Ok(ra_max) => Reading::Requirement(RequirementKind::SurfaceFinish { ra_max }),
-                Err(_) => Reading::Question(format!("Could not read the finish in {line:?}.")),
+                Ok(ra_max) => {
+                    let mut out = vec![Reading::Requirement(RequirementKind::SurfaceFinish {
+                        ra_max,
+                    })];
+                    let trailing = skip_unit(after);
+                    let leading = &bare[..index];
+                    let extra = format!("{leading} {trailing}");
+                    if has_unread_dimension(&extra) {
+                        out.push(Reading::Question(format!(
+                            "{line:?} names a surface finish alongside another size or tolerance. Confirm the additional requirement."
+                        )));
+                    }
+                    out
+                }
+                Err(_) => vec![Reading::Question(format!(
+                    "Could not read the finish in {line:?}."
+                ))],
             },
-            (Some(_), None) => Reading::Question(format!(
+            (Some(_), None) => vec![Reading::Question(format!(
                 "The surface finish in {line:?} has no unit. Is it um or another unit?"
-            )),
-            (None, _) => Reading::Question(format!(
+            ))],
+            (None, _) => vec![Reading::Question(format!(
                 "Could not read the finish in {line:?}. What Ra is required?"
-            )),
+            ))],
         };
     }
     if bare.chars().any(|c| c.is_ascii_digit()) {
-        return dimension(line, bare);
+        return match dimension(line, bare) {
+            Some(reading) => vec![reading],
+            None => Vec::new(),
+        };
     }
-    Reading::Nothing
+    Vec::new()
+}
+
+fn has_unread_dimension(text: &str) -> bool {
+    let normalized = text.replace("+/-", "±");
+    has_another_size(&normalized)
+        || (normalized.contains('±') && normalized.chars().any(|c| c.is_ascii_digit()))
 }
 
 /// `material: 6061-T6` or `Material 6061-T6` gives `6061-T6`.
@@ -141,34 +173,61 @@ fn find_word(lower: &str, word: &str) -> Option<usize> {
         })
 }
 
-/// An ISO metric thread such as `M6` or `M8x1.25`.
-fn thread(bare: &str) -> Option<String> {
-    bare.split(|c: char| c.is_whitespace() || c == ',' || c == ';')
-        .find_map(|token| {
-            let rest = token.strip_prefix('M')?;
-            let (size, pitch) = match rest.split_once(['x', 'X', '×']) {
-                Some((size, pitch)) => (size, Some(pitch)),
-                None => (rest, None),
-            };
-            let numeric =
-                |text: &str| !text.is_empty() && text.parse::<f64>().is_ok_and(|v| v > 0.0);
-            (numeric(size) && pitch.is_none_or(numeric)).then(|| token.to_owned())
-        })
+/// An ISO metric thread such as `M6` or `M8x1.25`, returning the designation
+/// and the rest of the line with that token removed. Avoids matching alloy
+/// designations such as `M2 tool steel` or `grade M42`.
+fn thread(bare: &str) -> Option<(String, String)> {
+    let tokens: Vec<&str> = bare
+        .split(|c: char| c.is_whitespace() || c == ',' || c == ';')
+        .filter(|token| !token.is_empty())
+        .collect();
+    for (index, &token) in tokens.iter().enumerate() {
+        let Some(rest) = token.strip_prefix('M') else {
+            continue;
+        };
+        let (size, pitch) = match rest.split_once(['x', 'X', '×']) {
+            Some((size, pitch)) => (size, Some(pitch)),
+            None => (rest, None),
+        };
+        let numeric = |text: &str| !text.is_empty() && text.parse::<f64>().is_ok_and(|v| v > 0.0);
+        if !(numeric(size) && pitch.is_none_or(numeric)) {
+            continue;
+        }
+        if pitch.is_none() {
+            let prev = index
+                .checked_sub(1)
+                .and_then(|i| tokens.get(i))
+                .map(|w| w.to_ascii_lowercase());
+            let next = tokens.get(index + 1).map(|w| w.to_ascii_lowercase());
+            let alloy_context =
+                matches!(prev.as_deref(), Some("grade" | "steel" | "alloy" | "hss"))
+                    || matches!(next.as_deref(), Some("steel" | "tool" | "hss" | "alloy"));
+            if alloy_context {
+                continue;
+            }
+        }
+        let remainder = tokens
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i != index)
+            .map(|(_, &t)| t)
+            .collect::<Vec<_>>()
+            .join(" ");
+        return Some((token.to_owned(), remainder));
+    }
+    None
 }
 
-fn dimension(line: &str, bare: &str) -> Reading {
+fn dimension(line: &str, bare: &str) -> Option<Reading> {
     let text = bare.replace("+/-", "±");
-    let start = text.find(|c: char| c.is_ascii_digit() || c == '.');
-    let Some(start) = start else {
-        return Reading::Nothing;
-    };
+    let start = text.find(|c: char| c.is_ascii_digit() || c == '.')?;
     let before = text[..start].trim_end();
     let before = before
         .strip_suffix(['Ø', '⌀'])
         .or_else(|| before.strip_suffix("dia"))
         .unwrap_or(before);
     if before.ends_with(['+', '-']) {
-        return question_unread(line);
+        return Some(question_unread(line));
     }
     let label = text.to_ascii_lowercase();
     let words: Vec<&str> = label
@@ -187,7 +246,7 @@ fn dimension(line: &str, bare: &str) -> Reading {
     };
     let (nominal, rest) = number_prefix(&text[start..]);
     let Some(nominal) = nominal else {
-        return question_unread(line);
+        return Some(question_unread(line));
     };
     let (nominal_unit, rest) = match unit_prefix(rest) {
         Some(unit) => (Some(unit), skip_unit(rest)),
@@ -198,67 +257,75 @@ fn dimension(line: &str, bare: &str) -> Reading {
         let (value, after) = number_prefix(after.trim_start());
         match value {
             Some(value) if value >= 0.0 => (value, -value, after),
-            _ => return question_unread(line),
+            _ => return Some(question_unread(line)),
         }
     } else if rest.starts_with('+') || rest.starts_with('-') {
         let (first, after) = number_prefix(rest);
         let after = after.trim_start();
         let Some(after) = after.strip_prefix('/') else {
-            return question_unread(line);
+            return Some(question_unread(line));
         };
         let (second, after) = number_prefix(after.trim_start());
         match (first, second) {
             (Some(a), Some(b)) => (a.max(b), a.min(b), after),
-            _ => return question_unread(line),
+            _ => return Some(question_unread(line)),
         }
     } else {
         if has_another_size(rest) {
-            return Reading::Question(format!(
+            return Some(Reading::Question(format!(
                 "{line:?} gives more than one size and no tolerance. Which size applies, and what tolerance?"
-            ));
+            )));
         }
         let unit = nominal_unit.or_else(|| unit_prefix(rest));
-        return Reading::Question(match unit {
+        return Some(Reading::Question(match unit {
             Some(_) => format!("{line:?} gives a size but no tolerance. What tolerance applies?"),
             None => {
                 format!("{line:?} gives a number with no unit or tolerance. What does it require?")
             }
-        });
+        }));
     };
     if has_another_size(rest) {
-        return Reading::Question(format!(
+        return Some(Reading::Question(format!(
             "{line:?} gives more than one size. Which one applies?"
-        ));
+        )));
     }
     let tolerance_unit = unit_prefix(rest.trim_start());
     if tolerance_unit.is_none() && !unit_word(rest).is_empty() {
-        return Reading::Question(format!(
+        return Some(Reading::Question(format!(
             "{line:?} gives its tolerance in {:?}, which is not um, mm, cm, m, in or ft. Which unit is meant?",
             unit_word(rest)
-        ));
+        )));
     }
     let unit = match (nominal_unit, tolerance_unit) {
         (Some(a), Some(b)) if a != b => {
-            return Reading::Question(format!("{line:?} mixes units {a} and {b}. Which is meant?"))
+            return Some(Reading::Question(format!(
+                "{line:?} mixes units {a} and {b}. Which is meant?"
+            )))
         }
         (Some(unit), _) | (None, Some(unit)) => unit,
         (None, None) => {
-            return Reading::Question(format!("{line:?} gives a size with no unit. Which unit?"))
+            return Some(Reading::Question(format!(
+                "{line:?} gives a size with no unit. Which unit?"
+            )))
         }
     };
-    match (
-        Length::new(nominal, unit),
-        Length::new(upper, unit),
-        Length::new(lower, unit),
-    ) {
-        (Ok(nominal), Ok(upper), Ok(lower)) => Reading::Requirement(RequirementKind::Dimension {
-            nominal,
-            upper,
-            lower,
-            measure,
-        }),
-        _ => question_unread(line),
-    }
+    Some(
+        match (
+            Length::new(nominal, unit),
+            Length::new(upper, unit),
+            Length::new(lower, unit),
+        ) {
+            (Ok(nominal), Ok(upper), Ok(lower)) => {
+                Reading::Requirement(RequirementKind::Dimension {
+                    nominal,
+                    upper,
+                    lower,
+                    measure,
+                })
+            }
+            _ => question_unread(line),
+        },
+    )
 }
 
 fn question_unread(line: &str) -> Reading {
@@ -470,6 +537,37 @@ mod tests {
             vec![Ok(RequirementKind::SurfaceFinish {
                 ra_max: mm("1.6 um")
             })]
+        );
+    }
+
+    #[test]
+    fn thread_and_ra_lines_with_extra_dimensions_raise_questions_and_tool_steel_is_not_a_thread() {
+        let got = kinds("M6x1.0 tapped hole, 12 ±0.2 mm deep\n");
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(
+            got[0],
+            Ok(RequirementKind::Thread {
+                designation: "M6x1.0".to_owned()
+            })
+        );
+        assert!(got[1].is_err(), "{got:?}");
+
+        let got = kinds("Bore 20 ±0.05 mm, Ra 1.6 um\n");
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(
+            got[0],
+            Ok(RequirementKind::SurfaceFinish {
+                ra_max: mm("1.6 um")
+            })
+        );
+        assert!(got[1].is_err(), "{got:?}");
+
+        let steel = kinds("Use M2 tool steel\n");
+        assert!(
+            !steel
+                .iter()
+                .any(|item| matches!(item, Ok(RequirementKind::Thread { .. }))),
+            "{steel:?}"
         );
     }
 }
