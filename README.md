@@ -105,7 +105,7 @@ The design rests on a review of 18 public code bases read at pinned commits, the
 | Evidence | Inspections, requirement checks and DFM checks are recorded with reports and the inputs they depend on |
 | Shop declarations and advice | Staff declare versioned machine profiles and a price book; customers can discover machine limits, run DFM and ask for estimated effects of changes |
 | Quotes | Price the latest checked revision from declared rates, store the quote against evidence and shop declarations, and report its status or compare it with another quote |
-| Customer gateway | One customer-only tool list over MCP stdio and bearer-authenticated HTTP |
+| Customer gateway | One tool list over MCP stdio and bearer-authenticated HTTP: customer tools for everyone, plus product development tools for a staff credential |
 | `lsh` | Command-line client for the hub, including `lsh research` and `lsh run`, and launcher for both customer transports |
 
 The code is Rust, in `crates/harness-core`, `crates/harness-geometry`, `crates/harness-gateway`, `crates/harness-cli`, `crates/harness-kinematics`, `crates/harness-cutting`, [`crates/harness-measurements`](crates/harness-measurements/README.md) and `crates/harness-experiment-design`. The agent side is Python, in [`python/`](python/README.md).

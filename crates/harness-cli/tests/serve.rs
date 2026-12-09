@@ -77,6 +77,50 @@ fn staff_cli_declares_a_profile_that_serve_mcp_reads() {
     assert_eq!(result["metadata"]["profiles"][0]["name"], "mill");
 }
 
+/// The tool names `lsh serve-mcp` lists, with and without `--staff`.
+fn listed_tools(root: &Path, staff: bool) -> Vec<String> {
+    let mut command = lsh(root, "lightspeed");
+    command.arg("serve-mcp");
+    if staff {
+        command.arg("--staff");
+    }
+    let mut mcp = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut input = mcp.stdin.take().unwrap();
+        writeln!(
+            input,
+            "{}",
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        )
+        .unwrap();
+    }
+    let output = mcp.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    response["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn serve_mcp_lists_product_tools_only_with_staff() {
+    let dir = tempfile::tempdir().unwrap();
+    let customer = listed_tools(dir.path(), false);
+    let staff = listed_tools(dir.path(), true);
+    assert!(customer.contains(&"part.create".to_owned()));
+    assert!(!customer.contains(&"product.create".to_owned()));
+    assert!(staff.contains(&"product.create".to_owned()));
+    assert_eq!(&staff[..customer.len()], &customer[..]);
+}
+
 #[test]
 fn serve_http_logs_bound_address_serves_tools_and_refuses_shop_tokens() {
     use std::io::{BufRead, BufReader, Read};

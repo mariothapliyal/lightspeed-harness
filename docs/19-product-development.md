@@ -1,7 +1,7 @@
 ---
 title: "Harness: product development"
 status: Steps 1 to 10 and 3b built (the step 10 task suite run with stand-in agents only); the rest proposed
-last_updated_utc: "2026-12-03"
+last_updated_utc: "2026-12-09"
 ---
 
 # Product development: spec and plan
@@ -538,7 +538,7 @@ Names are indicative. Every command returns the standard [result shape](04-tools
 | Surface | Use | When |
 |---|---|---|
 | `lsh` | Staff and scripts | With each build step |
-| MCP and HTTP | Our own agents, then customers' agents with narrower permissions | After the internal commands are proven. A customer could develop an assembly with the same commands (principle 9); see [decision 2](#decisions-for-mario) |
+| MCP and HTTP | Our own agents, then customers' agents with narrower permissions | Built for staff credentials: the product tools of steps 1 to 10 that an agent may use, with no named-person decision. A customer credential sees none of them. A customer could develop an assembly with the same commands (principle 9); see [decision 2](#decisions-for-mario) |
 | Mac app | A Products section: structure, costed BOM, verification matrix, build checklist, review packets | After build steps 1 to 3 |
 
 ## Build order
@@ -558,7 +558,7 @@ Ordered by dependency. Each step ends with a proof, not a date. Steps 1 to 4 and
 | 8 (built; the structural path tested with a stand-in engine, no real FieldCraft run) | Structural checks through FieldCraft; design experiments and practices | Step 6, FieldCraft steps, R&D harness | A simulated design experiment concludes and promotes a practice labelled simulated. A lookup returns it for matching conditions |
 | 9 (built; no full `production` pass with a made line was run) | Maturity gates and change impact | Steps 3, 4 and 7 | A gate refuses with an open assumption or stale evidence. A change marks exactly the dependent evidence stale |
 | 10 (built; the suite run with two stand-in agents, no real model) | Design classes, autonomy levels, the full product task suite | Step 7, the agent runtime, a live model started by a person | The suite runs on two models. A level changes only with recorded results and a named person, and drops when a version changes |
-| 11 | Mac app Products section; MCP and HTTP commands | Steps 1 to 3 for the first screens | The app shows what the hub returns and decides nothing |
+| 11 (Mac app screens built for steps 1 to 4 on another branch; MCP and HTTP commands for steps 1 to 10 built, for staff credentials only; no named-person decision is a tool) | Mac app Products section; MCP and HTTP commands | Steps 1 to 3 for the first screens | The app shows what the hub returns and decides nothing |
 | 12 | First real product, built and measured | Step 9, a machine or an outside supplier | One product from brief to a measured unit, every step traceable by hash |
 | 13 | Further disciplines and processes | Step 12 | An external artifact kind becomes a native record without changing a stored product revision |
 
@@ -858,6 +858,48 @@ The product task suite, and what the two stand-ins scored in the tests:
 
 So the careful stand-in qualifies both classes for D2. The hasty one qualifies `single-part` for D1 and `small-assembly` for nothing. The runner acts as the named person. It creates each task's product and defines its agreed interfaces. The agent then works as its own actor, within a tool-call budget. After that the runner adds and confirms the held-back requirements, runs the assembly check and `verification.check`, and reads the matrix. It writes the report, stores it and records it with `autonomy.record_suite_run`. `--agent model` is the one entry point for a real model: an outside program given the brief as JSON. It refuses to run without `--i-understand-this-calls-a-live-model`, and no test runs it.
 
+Step 11's gateway tools are in `crates/harness-gateway/src/product_tools.rs`, and the staff role on a credential is in `registry.rs` and `http.rs` of the same crate. A credential that names `"role": "staff"` runs as staff; any other credential runs as a customer, as before. `lsh serve-mcp --staff` does the same for MCP. A staff token lists and calls the 20 customer tools (14 that run hub commands and 6 read-only ones) and the 46 tools below. A customer token lists only the 20, and a staff tool name gets exactly the answer an unknown tool gets. Each tool is named after the hub command it runs, so the hub's guidance names real tools. A file (an offer's capture, a parts list, a STEP assembly, design source) is sent as base64 in an argument. The only size limit is the request limit each transport already has (16 MiB by default). Tested in `crates/harness-gateway/tests/product.rs`: a product driven over HTTP from creation to a verification matrix, with the policy and the requirement confirmation made on the hub, MCP calls for staff, the customer listing and refusals on both transports, another tenant's staff token, bad credentials files, and every tool with a missing and an unknown argument.
+
+| Family | Tools |
+|---|---|
+| Product | `product.create`, `product.revise`, `product.update`, `product.bom`, `product.where_used`, `product.import`, `product.export`, `product.impact` |
+| Cost | `cost.estimate`, `cost.roll_up` |
+| Catalogue and offers | `catalogue.add`, `offer.record`, `offer.show`, `offer.list` |
+| Build | `build.start`, `build.set_status` (not `received` or `made`), `build.substitute`, `build.as_built`, `build.draft_procedure`, `build.assign_serials`, `build.install`, `build.where_lot`, `build.plan_assembly` |
+| Requirements | `product.requirement.add` (a proposal), `verification.check`, `verification.record`, `verification.matrix`, `verification.record_structural` |
+| Assumptions | `assumption.record`, `assumption.rest_on`, `assumption.list` |
+| Design and assembly | `design.submit`, `design.rebuild`, `design.show`, `interface.define`, `assembly.check`, `assembly.show`, `assembly.import_step` |
+| Study | `study.open`, `study.add_candidate`, `study.conclude`, `study.show` |
+| Gate | `gate.check`, `gate.show`, `gate.pass` (`concept` and `prototype` only; the hub decides who may) |
+| Autonomy | `autonomy.show` (reading only) |
+
+Left out on purpose, so that a network token can never make the decision. Each is still open to `lsh`:
+
+| Hub command | Why |
+|---|---|
+| `sourcing.declare_policy` | The policy names the approvers. The first declaration in a tenant is open to any staff actor, so a token that could make it could name itself and open every check below. After that the hub requires a current approver |
+| `catalogue.prefer` | The hub requires a named approver |
+| `offer.approve_alternate` | The hub requires a named approver who did not record the offer |
+| `offer.reject` | The hub lets anyone reject with a reason. Left out because the brief for step 11 names it a person's decision; it is a gateway choice Mario can change |
+| `product.requirement.confirm`, `product.requirement.withdraw` | The hub requires a named approver |
+| `assumption.answer` | The hub requires a named approver |
+| `build.receive` | The hub requires a named approver to record that items arrived |
+| `build.set_status` to `received` or `made` | The hub requires a named approver; the gateway refuses the two statuses before the hub |
+| `build.finish` | The hub requires a named approver |
+| `build.confirm_assembly` | The hub requires a named approver |
+| `study.choose` | The hub requires a named approver |
+| `gate.accept` | The hub requires a named approver |
+| `gate.pass` at `pilot` or `production` | The hub requires a named approver; the gateway refuses the two levels before the hub. At `concept` and `prototype` the hub decides: a named approver, or an agent when the product's design class is at effective D3 or higher |
+| `autonomy.declare_class`, `autonomy.assign`, `autonomy.declare_versions`, `autonomy.set_level`, `autonomy.record_finding`, `autonomy.set_ceiling` | The hub requires a named approver |
+| `autonomy.record_suite_run` | The hub lets any staff actor record a run. Left out because a level rests on it, and the agent a suite measures should not be the one to record its own result over the network; it is a gateway choice Mario can change |
+
+Limits of step 11's gateway tools:
+
+- **A staff token whose actor is named in the policy's approvers can make the conditional decisions over the network:** pass `concept` and `prototype`, and record a witnessed demonstration with `verification.record`. The hub cannot tell a person from an agent. Never give a gateway credential an approver's actor name.
+- Nested arguments (lines, offers, requirements and other contents) are checked by the hub's own types, not against the listed schema. Only unknown top-level arguments are refused by the gateway.
+- Credentials are static tokens in a file. They do not expire and are not scoped further than tenant and role.
+- The Mac app and `lsh` are not changed by this step, apart from `lsh serve-mcp --staff`.
+
 Limits of steps 1 to 10:
 
 - **No real model was run.** Both agents are deterministic stand-ins written for this suite. A stand-in finds the brief's gap by a phrase in the text. Nothing here shows what a real model would score.
@@ -870,7 +912,7 @@ Limits of steps 1 to 10:
 - **The rule against an agent rejecting an offer covers classed products only.** An offer belongs to a catalogue item or a part, not to a product. An agent may not reject an offer whose item is on a direct line of a product in a class, at any level. For any other offer, step 2's rule stands: anyone may reject it with a reason.
 - **D0 holds back design work done through `design.submit` and product revisions.** An agent can still make a part revision directly with `create_part` and `create_revision`. The product revision that would use it is still refused.
 - **Eight tasks in two classes.** They are small, written for this step, and not checked against what a class needs. There is no physical subset yet.
-- The Mac app does not show classes or levels, and the commands are not in the MCP or HTTP registry.
+- The Mac app does not show classes or levels. Over MCP and HTTP a staff credential can read them with `autonomy.show` and change nothing.
 
 Limits of steps 1 to 9:
 
@@ -883,7 +925,7 @@ Limits of steps 1 to 9:
 - **Impact cannot trace a measured, witnessed or outside result to lines**, because requirements are not allocated to items. Lines are matched by designator, so a renamed line shows as one removed and one added. A changed interface definition is not part of what an assembly-based check rests on.
 - **A change's `--closes` is the caller's claim.** The hub checks that each key was reported for the old revision, not that the new revision closes it. On replay only the form of each key is checked.
 - A build does not check maturity, and the study packet does not compare with a baseline.
-- The Mac app does not show gates, and the commands are not in the MCP or HTTP registry.
+- The Mac app does not show gates. Over MCP and HTTP a staff credential has `gate.check`, `gate.show` and `gate.pass` at `concept` and `prototype`.
 
 Limits of steps 1 to 8:
 
@@ -948,7 +990,7 @@ Limits of steps 1 to 4:
 - Lines have no placement, and a product revision has no interfaces or design source.
 - Units are `each`, `mm`, `g` and `ml`. A sub-assembly is counted in `each`.
 - A product revision holds at most 1,024 lines.
-- Product commands are refused for a customer role and are not in the MCP or HTTP tool registry ([decision 2](#decisions-for-mario)).
+- Product commands are refused for a customer role. Over MCP and HTTP only a staff credential sees them, and only the tools listed under step 11's gateway tools; no named-person decision is a tool ([decision 2](#decisions-for-mario)).
 - The Mac app does not show products.
 
 ## What is and is not proven

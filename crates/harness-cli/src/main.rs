@@ -203,13 +203,17 @@ enum Action {
     GetQuote { quote: String },
     /// Compare two recorded quotes and show price and quantity deltas.
     CompareQuotes { a: String, b: String },
-    /// Serve customer MCP tools over stdio for the configured tenant and actor.
-    ServeMcp,
-    /// Serve customer tools over HTTP; keep it on loopback or behind a TLS proxy.
+    /// Serve MCP tools over stdio for the configured tenant and actor, as a customer.
+    ServeMcp {
+        /// Serve as Lightspeed staff, which adds the product development tools.
+        #[arg(long)]
+        staff: bool,
+    },
+    /// Serve tools over HTTP; keep it on loopback or behind a TLS proxy.
     ServeHttp {
         #[arg(long, default_value = "127.0.0.1:8080")]
         bind: String,
-        /// JSON mapping of bearer tokens to tenant and actor.
+        /// JSON mapping of bearer tokens to tenant, actor and, for staff, "role": "staff".
         #[arg(long)]
         credentials: PathBuf,
         /// Maximum HTTP request body size, in bytes.
@@ -1806,7 +1810,7 @@ fn request(action: Action, actor: &ActorId) -> Result<Request, Error> {
             a: Digest::parse(&a)?,
             b: Digest::parse(&b)?,
         },
-        Action::ServeMcp | Action::ServeHttp { .. } => {
+        Action::ServeMcp { .. } | Action::ServeHttp { .. } => {
             return Err(Error::invalid(
                 "command",
                 "server actions are handled at startup",
@@ -1841,7 +1845,12 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
         .as_deref()
         .map(run_ledger::parse_link)
         .transpose()?;
-    if link.is_some() && matches!(cli.action, Action::ServeMcp | Action::ServeHttp { .. }) {
+    if link.is_some()
+        && matches!(
+            cli.action,
+            Action::ServeMcp { .. } | Action::ServeHttp { .. }
+        )
+    {
         return Err(Error::invalid("run link", "cannot be set for a server"));
     }
     let root = cli
@@ -1891,13 +1900,13 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
             .as_deref()
             .ok_or_else(|| Error::invalid("actor", "set --actor or LSH_ACTOR"))?,
     )?;
-    if matches!(cli.action, Action::ServeMcp) {
-        mcp::serve(
-            &hub,
-            &Identity::new(tenant, actor),
-            io::stdin().lock(),
-            io::stdout().lock(),
-        )?;
+    if let Action::ServeMcp { staff } = cli.action {
+        let identity = if staff {
+            Identity::staff(tenant, actor)
+        } else {
+            Identity::new(tenant, actor)
+        };
+        mcp::serve(&hub, &identity, io::stdin().lock(), io::stdout().lock())?;
         return Ok(None);
     }
     let context = Context {
@@ -2010,7 +2019,10 @@ fn refused(error: &Error) -> serde_json::Value {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let serving = matches!(cli.action, Action::ServeMcp | Action::ServeHttp { .. });
+    let serving = matches!(
+        cli.action,
+        Action::ServeMcp { .. } | Action::ServeHttp { .. }
+    );
     let (value, code) = match run(cli) {
         Ok(Some(output)) => output,
         Ok(None) => return ExitCode::SUCCESS,

@@ -5,7 +5,7 @@ use std::io::{self, BufRead, Read, Write};
 use harness_core::Hub;
 use serde_json::{json, Map, Value};
 
-use crate::{call, tools, CallError, Identity, MAX_REQUEST_BYTES};
+use crate::{call, tools_for, CallError, Identity, MAX_REQUEST_BYTES};
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
 
@@ -125,7 +125,7 @@ fn handle(hub: &Hub, identity: &Identity, request: &Value) -> io::Result<Option<
                 "serverInfo": {"name": "lightspeed-harness", "version": env!("CARGO_PKG_VERSION")}})
         }
         "ping" => json!({}),
-        "tools/list" => json!({"tools": tools()}),
+        "tools/list" => json!({"tools": tools_for(identity.role())}),
         "tools/call" => {
             let Some(name) = params.get("name").and_then(Value::as_str) else {
                 return Ok(Some(error(id, -32602, "Tool name must be a string")));
