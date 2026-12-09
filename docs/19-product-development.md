@@ -1,6 +1,6 @@
 ---
-title: "Harness: product development (proposed)"
-status: Proposed
+title: "Harness: product development"
+status: Step 1 built; the rest proposed
 last_updated_utc: "2026-12-02"
 ---
 
@@ -10,7 +10,7 @@ Product development is where agents and people take a whole product from an idea
 
 It is a module of this repository, not a separate product. It uses the same hub, event log, artifact store, tenant boundary and result shape as everything else.
 
-**Status: proposed. Nothing on this page is built.** It was written on 2026-12-02 from reading the documents and code at commit `a3e8ea5`. No design decision here is final until Mario approves it. Each [decision below](#decisions-for-mario) has a default that holds until Mario says otherwise.
+**Status: build step 1 is built and tested. Everything else on this page is proposed.** [Built so far](#built-so-far) says exactly what exists. The page was written on 2026-12-02 from reading the documents and code at commit `a3e8ea5`. No design decision here is final until Mario approves it. Each [decision below](#decisions-for-mario) has a default that holds until Mario says otherwise.
 
 Mario's instructions of 2026-12-02, which this page is designed around:
 
@@ -215,7 +215,7 @@ One product revision gives four views. Each is computed by the hub from the log.
 
 **Where-used** works in the other direction: from a part revision, catalogue item, offer or supplier to every product revision and build that uses it.
 
-A product revision example:
+A product revision example, as designed. Step 1 stores `product`, `parent` and `lines`, with part revisions, product revisions and external artifacts as items; catalogue items, interfaces and source come with later steps. A quantity value may be written as a number or a string; it is stored as an exact decimal string with at most six decimal places, so it hashes the same everywhere.
 
 ```json
 {
@@ -515,7 +515,7 @@ Names are indicative. Every command returns the standard [result shape](04-tools
 
 | Family | Commands | Refused when |
 |---|---|---|
-| Product | `product.create`, `product.revise`, `product.bom`, `product.where_used` | A line has no unit, an unknown item or a duplicate designator; the product contains itself |
+| Product | `product.create`, `product.revise`, `product.update`, `product.bom`, `product.where_used` | A line has no unit, an unknown item or a duplicate designator; the product contains itself; `update` when nothing is out of date |
 | Catalogue | `catalogue.add`, `catalogue.prefer` | An attribute has no unit; `prefer` is called by an agent |
 | Offer | `offer.record`, `offer.approve_alternate`, `offer.compare` | No capture stored; no validity period declared; an agent approves |
 | Cost | `cost.roll_up` | Never refused; returns complete or incomplete with what is missing |
@@ -545,7 +545,7 @@ Ordered by dependency. Each step ends with a proof, not a date. Steps 1 to 4 nee
 
 | Step | Build | Depends on | Exit proof |
 |---|---|---|---|
-| 1 | Products, product revisions, lines, nesting, where-used, engineering BOM | Phase 0 | A product of imported parts replays from the log. A new part revision gives a new product revision. Where-used finds every product that uses a part |
+| 1 (built) | Products, product revisions, lines, nesting, where-used, engineering BOM | Phase 0 | A product of imported parts replays from the log. A new part revision shows the product as out of date, and `product.update` records a new product revision. Where-used finds every product that uses a part |
 | 2 | Catalogue items, offers with captures, attribute comparison, alternates, costed and sourcing BOM, import and export | Step 1, phase 2 quotes | A roll-up matches a hand calculation, ex GST and incl GST. A line with no price makes the total incomplete. An expired offer is flagged. An agent's attempt to approve an alternate is refused |
 | 3 | Builds, line status, as-built BOM, assembly procedure through the run ledger | Step 2, run ledger | One unit is built on paper from fixtures: every line has a recorded source, a substitution appears as a deviation, and the hub computes the difference from the engineering BOM |
 | 4 | Product requirements, verification matrix, assumptions and batched questions | Step 1 | A requirement shows verified only with evidence for the exact hashes, and goes stale on a change. A different answer to an assumption marks its dependents stale |
@@ -561,11 +561,32 @@ Ordered by dependency. Each step ends with a proof, not a date. Steps 1 to 4 nee
 
 The [aids held in reserve](#aids-held-in-reserve) are not steps. Each is built only when its trigger is met.
 
+## Built so far
+
+Step 1 is in `crates/harness-core/src/product.rs`, with its proof in `crates/harness-core/tests/product.rs` and `crates/harness-cli/tests/cli.rs`. The tests were run; nothing was tried on real product data.
+
+| Command | `lsh` form | What it does |
+|---|---|---|
+| `product.create` | `lsh product create <id> <name>` | Creates a product |
+| `product.revise` | `lsh product revise <id> <lines.json> [--parent <digest>]` | Records a product revision from a JSON list of lines. The hub sorts lines by designator before hashing, so the same lines in any order are the same revision |
+| `product.update` | `lsh product update <id>` | Records a new revision in which each part and sub-assembly line names the latest revision of its part or product. Nothing moves on its own: a new part revision only shows the product as out of date until this is run |
+| `product.bom` | `lsh product bom <revision> [--flat]` | Reads the engineering BOM. `--flat` totals every item through all sub-assemblies, exactly |
+| `product.where_used` | `lsh product where-used --part <id>` (or `--product`, `--part-revision`, `--product-revision`, `--artifact`) | Lists direct uses, and the product revisions that hold one through a sub-assembly |
+
+Limits of step 1:
+
+- Items are part revisions, product revisions and external artifacts. There are no catalogue items yet, so an off-the-shelf item cannot be a line until step 2.
+- Lines have no placement, and a product revision has no interfaces or design source.
+- Units are `each`, `mm`, `g` and `ml`. A sub-assembly is counted in `each`.
+- A product revision holds at most 1,024 lines.
+- Product commands are refused for a customer role and are not in the MCP or HTTP tool registry ([decision 2](#decisions-for-mario)).
+- The Mac app does not show products.
+
 ## What is and is not proven
 
 | Proven | Not proven |
 |---|---|
-| Nothing on this page. It is a proposal | Everything on this page |
+| Step 1, by tests: a product replays from the log and stays in its tenant; the same lines give the same hash; a refused command writes nothing; a product cannot contain itself; flattened totals match a hand calculation; where-used finds direct and nested uses | Steps 2 to 13, which are a proposal |
 | The records it reuses are built and tested: parts, revisions, artifacts, requirements, evidence, quotes, experiments, practices, procedures and runs | That those records carry product work without change |
 | | That any current model can do the design work this page plans for |
 | | That assembly checks on vendor models predict what real bought parts do |

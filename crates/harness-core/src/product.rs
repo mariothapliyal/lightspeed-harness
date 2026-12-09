@@ -1,0 +1,1011 @@
+//! Products: things made of more than one item.
+//!
+//! A product revision is the engineering bill of materials: a list of lines,
+//! each naming one exact item by hash, a quantity with a unit and a supply
+//! route. Its identifier is the hash of its contents, so a change to any line
+//! is a new product revision. See `docs/19-product-development.md`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::{json, Value};
+
+use crate::canonical;
+use crate::error::{Error, Result};
+use crate::ids::{Digest, PartId, ProductId};
+use crate::result::ToolResult;
+use crate::state::{TenantState, MAX_FIELD_LEN};
+
+/// Maximum number of lines in one product revision.
+pub const MAX_LINES: usize = 1024;
+
+const MICRO: u64 = 1_000_000;
+
+/// A non-negative decimal with at most six decimal places, held exactly.
+///
+/// It is written as a string so a quantity hashes the same on every machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Decimal(u64);
+
+impl Decimal {
+    pub fn parse(text: &str) -> Result<Self> {
+        let refuse = || {
+            Error::invalid(
+                "quantity",
+                format!("{text} is not a plain number with at most six decimal places, such as 4 or 0.25"),
+            )
+        };
+        let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+        let digits = |part: &str| part.bytes().all(|b| b.is_ascii_digit());
+        if whole.is_empty() || !digits(whole) || !digits(fraction) || fraction.len() > 6 {
+            return Err(refuse());
+        }
+        if text.contains('.') && fraction.is_empty() {
+            return Err(refuse());
+        }
+        let whole: u64 = whole.parse().map_err(|_| refuse())?;
+        let mut micro: u64 = 0;
+        if !fraction.is_empty() {
+            let parsed: u64 = fraction.parse().map_err(|_| refuse())?;
+            micro = parsed * 10u64.pow(6 - fraction.len() as u32);
+        }
+        whole
+            .checked_mul(MICRO)
+            .and_then(|value| value.checked_add(micro))
+            .map(Self)
+            .ok_or_else(refuse)
+    }
+
+    pub fn from_whole(value: u64) -> Option<Self> {
+        value.checked_mul(MICRO).map(Self)
+    }
+
+    /// The value in millionths.
+    pub fn micro(self) -> u64 {
+        self.0
+    }
+
+    /// The value as a whole number, if it is one.
+    pub fn whole(self) -> Option<u64> {
+        self.0.is_multiple_of(MICRO).then_some(self.0 / MICRO)
+    }
+}
+
+/// Writes millionths as a decimal with no trailing zeros.
+fn micro_text(micro: u128) -> String {
+    let unit = u128::from(MICRO);
+    let whole = micro / unit;
+    let fraction = micro % unit;
+    if fraction == 0 {
+        whole.to_string()
+    } else {
+        let digits = format!("{fraction:06}");
+        format!("{whole}.{}", digits.trim_end_matches('0'))
+    }
+}
+
+impl fmt::Display for Decimal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&micro_text(u128::from(self.0)))
+    }
+}
+
+impl Serialize for Decimal {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for Decimal {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let text = match Value::deserialize(deserializer)? {
+            Value::String(text) => text,
+            Value::Number(number) => number.to_string(),
+            _ => {
+                return Err(serde::de::Error::custom(
+                    "a quantity value is a number or a string holding one",
+                ))
+            }
+        };
+        Self::parse(&text).map_err(serde::de::Error::custom)
+    }
+}
+
+/// What a quantity counts or measures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Unit {
+    Each,
+    Mm,
+    G,
+    Ml,
+}
+
+impl Unit {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Each => "each",
+            Self::Mm => "mm",
+            Self::G => "g",
+            Self::Ml => "ml",
+        }
+    }
+}
+
+/// A number and its unit. A quantity without a unit cannot be written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Quantity {
+    pub value: Decimal,
+    pub unit: Unit,
+}
+
+/// A stable name for a position in a product, such as `A3` or `F1`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Designator(String);
+
+impl Designator {
+    pub fn parse(text: &str) -> Result<Self> {
+        let valid = !text.is_empty()
+            && text.len() <= 32
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.');
+        if valid {
+            Ok(Self(text.to_owned()))
+        } else {
+            Err(Error::invalid(
+                "designator",
+                "use 1 to 32 characters from A-Z, a-z, 0-9, '-', '_' and '.'",
+            ))
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for Designator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl TryFrom<String> for Designator {
+    type Error = Error;
+    fn try_from(value: String) -> Result<Self> {
+        Self::parse(&value)
+    }
+}
+
+impl From<Designator> for String {
+    fn from(value: Designator) -> Self {
+        value.0
+    }
+}
+
+/// The one thing a line names, always by hash.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Item {
+    /// A made part, as one exact revision.
+    PartRevision(Digest),
+    /// A sub-assembly, as one exact product revision.
+    ProductRevision(Digest),
+    /// A stored file the harness does not yet understand, such as a circuit
+    /// board package or a firmware image.
+    External(Digest),
+}
+
+impl Item {
+    fn digest(&self) -> &Digest {
+        match self {
+            Self::PartRevision(digest) | Self::ProductRevision(digest) | Self::External(digest) => {
+                digest
+            }
+        }
+    }
+}
+
+/// How a line is supplied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Route {
+    /// Made in house on a declared process.
+    Make,
+    /// Bought off the shelf.
+    Buy,
+    /// Our design, made by an outside supplier.
+    BuyCustom,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Line {
+    pub designator: Designator,
+    pub item: Item,
+    pub quantity: Quantity,
+    pub route: Route,
+    /// Free text. Data, never an instruction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// One exact state of a product.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProductRevisionContent {
+    pub product: ProductId,
+    /// The product revision this one replaces. `None` only for the first.
+    pub parent: Option<Digest>,
+    /// Lines in designator order, so the same lines always hash the same.
+    pub lines: Vec<Line>,
+}
+
+impl ProductRevisionContent {
+    pub fn id(&self) -> Result<Digest> {
+        canonical::digest(self)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Product {
+    pub name: String,
+    /// Product revision identifiers, oldest first.
+    pub revisions: Vec<Digest>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ProductEvent {
+    Created {
+        product: ProductId,
+        name: String,
+    },
+    RevisionCreated {
+        revision: Digest,
+        content: ProductRevisionContent,
+    },
+}
+
+impl ProductEvent {
+    /// Stored files this record relies on.
+    pub fn artifacts(&self) -> impl Iterator<Item = &Digest> {
+        let lines: &[Line] = match self {
+            Self::Created { .. } => &[],
+            Self::RevisionCreated { content, .. } => &content.lines,
+        };
+        lines.iter().filter_map(|line| match &line.item {
+            Item::External(artifact) => Some(artifact),
+            Item::PartRevision(_) | Item::ProductRevision(_) => None,
+        })
+    }
+}
+
+/// What a where-used lookup starts from.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Target {
+    /// One exact item.
+    Item(Item),
+    /// Any revision of a part.
+    Part(PartId),
+    /// Any revision of a product.
+    Product(ProductId),
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "kind", content = "arguments", rename_all = "snake_case")]
+pub enum ProductCommand {
+    Create {
+        product: ProductId,
+        name: String,
+    },
+    /// Records a new product revision from a full list of lines.
+    Revise {
+        product: ProductId,
+        parent: Option<Digest>,
+        lines: Vec<Line>,
+    },
+    /// Records a new product revision in which every part and sub-assembly
+    /// line names the latest revision of its part or product.
+    Update {
+        product: ProductId,
+    },
+    /// Reads the engineering bill of materials of a product revision.
+    Bom {
+        revision: Digest,
+        /// Also total every item through all sub-assemblies.
+        flatten: bool,
+    },
+    /// Finds every product revision that uses an item.
+    WhereUsed {
+        target: Target,
+    },
+}
+
+/// A line's total in one flattened bill of materials.
+type Flat = BTreeMap<(Item, Unit), u128>;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProductState {
+    pub products: BTreeMap<ProductId, Product>,
+    pub revisions: BTreeMap<Digest, ProductRevisionContent>,
+}
+
+impl ProductState {
+    pub fn is_empty(&self) -> bool {
+        self.products.is_empty() && self.revisions.is_empty()
+    }
+
+    pub fn check_limits(record: &ProductEvent) -> Result<()> {
+        let too_long = |what: &'static str, value: &str| {
+            if value.len() > MAX_FIELD_LEN {
+                Err(Error::invalid(
+                    what,
+                    format!("exceeds maximum length of {MAX_FIELD_LEN} bytes"),
+                ))
+            } else {
+                Ok(())
+            }
+        };
+        match record {
+            ProductEvent::Created { name, .. } => too_long("product name", name),
+            ProductEvent::RevisionCreated { content, .. } => {
+                if content.lines.len() > MAX_LINES {
+                    return Err(Error::invalid(
+                        "product revision",
+                        format!("has more than {MAX_LINES} lines; split it into sub-assemblies"),
+                    ));
+                }
+                content
+                    .lines
+                    .iter()
+                    .filter_map(|line| line.note.as_deref())
+                    .try_for_each(|note| too_long("line note", note))
+            }
+        }
+    }
+
+    /// Checks that `record` is allowed, before it is written and on replay.
+    pub fn check(&self, record: &ProductEvent, tenant: &TenantState) -> Result<()> {
+        match record {
+            ProductEvent::Created { product, name } => {
+                if name.trim().is_empty() {
+                    return Err(Error::invalid("product name", "it is empty"));
+                }
+                if self.products.contains_key(product) {
+                    return Err(Error::invalid(
+                        "product id",
+                        format!("product {product} already exists"),
+                    ));
+                }
+                Ok(())
+            }
+            ProductEvent::RevisionCreated { revision, content } => {
+                self.check_revision(revision, content, tenant)
+            }
+        }
+    }
+
+    fn check_revision(
+        &self,
+        revision: &Digest,
+        content: &ProductRevisionContent,
+        tenant: &TenantState,
+    ) -> Result<()> {
+        if &content.id()? != revision {
+            return Err(Error::invalid(
+                "product revision",
+                "its identifier is not the hash of its contents",
+            ));
+        }
+        let product = self
+            .products
+            .get(&content.product)
+            .ok_or_else(|| Error::not_found("product", &content.product))?;
+        if self.revisions.contains_key(revision) {
+            return Err(Error::invalid(
+                "product revision",
+                format!("an identical product revision {revision} already exists"),
+            ));
+        }
+        if content.lines.is_empty() {
+            return Err(Error::invalid("product revision", "it has no lines"));
+        }
+        for pair in content.lines.windows(2) {
+            if let [before, after] = pair {
+                if before.designator == after.designator {
+                    return Err(Error::invalid(
+                        "designator",
+                        format!("{} is used by more than one line", after.designator),
+                    ));
+                }
+                if before.designator > after.designator {
+                    return Err(Error::invalid(
+                        "product revision",
+                        "its lines are not in designator order",
+                    ));
+                }
+            }
+        }
+        for line in &content.lines {
+            self.check_line(line, &content.product, tenant)?;
+        }
+        match (&content.parent, product.revisions.is_empty()) {
+            (None, true) => Ok(()),
+            (None, false) => Err(Error::invalid(
+                "product revision",
+                "the product already has revisions, so a parent revision must be named",
+            )),
+            (Some(parent), _) if product.revisions.contains(parent) => Ok(()),
+            (Some(parent), _) => Err(Error::invalid(
+                "parent revision",
+                format!("{parent} is not a revision of product {}", content.product),
+            )),
+        }
+    }
+
+    fn check_line(&self, line: &Line, product: &ProductId, tenant: &TenantState) -> Result<()> {
+        let at = &line.designator;
+        if line.quantity.value.micro() == 0 {
+            return Err(Error::invalid(
+                "quantity",
+                format!("line {at} has a quantity of zero"),
+            ));
+        }
+        if line.quantity.unit == Unit::Each && line.quantity.value.whole().is_none() {
+            return Err(Error::invalid(
+                "quantity",
+                format!(
+                    "line {at} counts a fraction of an item; use a whole number with unit each"
+                ),
+            ));
+        }
+        if line
+            .note
+            .as_deref()
+            .is_some_and(|note| note.trim().is_empty())
+        {
+            return Err(Error::invalid(
+                "line note",
+                format!("line {at} has an empty note; leave it out"),
+            ));
+        }
+        match &line.item {
+            Item::PartRevision(revision) => {
+                if !tenant.revisions.contains_key(revision) {
+                    return Err(Error::not_found("part revision", revision));
+                }
+            }
+            Item::External(artifact) => {
+                if !tenant.artifacts.contains_key(artifact) {
+                    return Err(Error::not_found("artifact", artifact));
+                }
+            }
+            Item::ProductRevision(child) => {
+                if !self.revisions.contains_key(child) {
+                    return Err(Error::not_found("product revision", child));
+                }
+                if line.quantity.unit != Unit::Each {
+                    return Err(Error::invalid(
+                        "quantity",
+                        format!("line {at} is a sub-assembly, which is counted with unit each"),
+                    ));
+                }
+                if self.contains_product(child, product) {
+                    return Err(Error::invalid(
+                        "product revision",
+                        format!("line {at} would make product {product} contain itself"),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether `revision`, or anything nested inside it, is a revision of `product`.
+    fn contains_product(&self, revision: &Digest, product: &ProductId) -> bool {
+        let mut seen = BTreeSet::new();
+        let mut stack = vec![revision];
+        while let Some(current) = stack.pop() {
+            if !seen.insert(current) {
+                continue;
+            }
+            let Some(content) = self.revisions.get(current) else {
+                continue;
+            };
+            if &content.product == product {
+                return true;
+            }
+            stack.extend(content.lines.iter().filter_map(|line| match &line.item {
+                Item::ProductRevision(child) => Some(child),
+                Item::PartRevision(_) | Item::External(_) => None,
+            }));
+        }
+        false
+    }
+
+    pub fn apply(&mut self, record: &ProductEvent) {
+        match record {
+            ProductEvent::Created { product, name } => {
+                self.products.insert(
+                    product.clone(),
+                    Product {
+                        name: name.clone(),
+                        revisions: Vec::new(),
+                    },
+                );
+            }
+            ProductEvent::RevisionCreated { revision, content } => {
+                if let Some(product) = self.products.get_mut(&content.product) {
+                    product.revisions.push(revision.clone());
+                }
+                self.revisions.insert(revision.clone(), content.clone());
+            }
+        }
+    }
+
+    fn revision(&self, revision: &Digest) -> Result<&ProductRevisionContent> {
+        self.revisions
+            .get(revision)
+            .ok_or_else(|| Error::not_found("product revision", revision))
+    }
+
+    fn latest(&self, product: &ProductId) -> Option<&Digest> {
+        self.products.get(product)?.revisions.last()
+    }
+
+    fn is_latest(&self, revision: &Digest) -> bool {
+        self.revisions
+            .get(revision)
+            .is_some_and(|content| self.latest(&content.product) == Some(revision))
+    }
+
+    /// The newest revision of the part or product an item belongs to, when a
+    /// newer one than the item exists.
+    fn newer(&self, item: &Item, tenant: &TenantState) -> Option<Item> {
+        let newest = match item {
+            Item::PartRevision(revision) => {
+                let part = &tenant.revisions.get(revision)?.part;
+                Item::PartRevision(tenant.parts.get(part)?.revisions.last()?.clone())
+            }
+            Item::ProductRevision(revision) => {
+                let product = &self.revisions.get(revision)?.product;
+                Item::ProductRevision(self.latest(product)?.clone())
+            }
+            Item::External(_) => return None,
+        };
+        (&newest != item).then_some(newest)
+    }
+
+    /// Visits `root` and every product revision nested in it, children first,
+    /// and gives each one's result to `fold` together with its children's.
+    fn fold_nested<T: Clone>(
+        &self,
+        root: &Digest,
+        mut fold: impl FnMut(&ProductRevisionContent, &BTreeMap<Digest, T>) -> Result<T>,
+    ) -> Result<T> {
+        let mut done: BTreeMap<Digest, T> = BTreeMap::new();
+        let mut stack = vec![root.clone()];
+        while let Some(current) = stack.last().cloned() {
+            if done.contains_key(&current) {
+                stack.pop();
+                continue;
+            }
+            let content = self.revision(&current)?;
+            let waiting: Vec<Digest> = content
+                .lines
+                .iter()
+                .filter_map(|line| match &line.item {
+                    Item::ProductRevision(child) if !done.contains_key(child) => {
+                        Some(child.clone())
+                    }
+                    _ => None,
+                })
+                .collect();
+            if waiting.is_empty() {
+                let value = fold(content, &done)?;
+                done.insert(current, value);
+                stack.pop();
+            } else {
+                stack.extend(waiting);
+            }
+        }
+        done.remove(root)
+            .ok_or_else(|| Error::not_found("product revision", root))
+    }
+
+    /// Every item that is not a sub-assembly, totalled through all levels.
+    pub fn flatten(&self, root: &Digest) -> Result<Vec<(Item, Quantity)>> {
+        let too_large = || Error::invalid("quantity", "a flattened total is too large to hold");
+        let flat: Flat = self.fold_nested(root, |content, done: &BTreeMap<Digest, Flat>| {
+            let mut total = Flat::new();
+            for line in &content.lines {
+                match &line.item {
+                    Item::ProductRevision(child) => {
+                        let count = u128::from(line.quantity.value.whole().unwrap_or(0));
+                        for (key, micro) in done.get(child).into_iter().flatten() {
+                            let add = micro.checked_mul(count).ok_or_else(too_large)?;
+                            let slot = total.entry(key.clone()).or_default();
+                            *slot = slot.checked_add(add).ok_or_else(too_large)?;
+                        }
+                    }
+                    item => {
+                        let slot = total.entry((item.clone(), line.quantity.unit)).or_default();
+                        *slot = slot
+                            .checked_add(u128::from(line.quantity.value.micro()))
+                            .ok_or_else(too_large)?;
+                    }
+                }
+            }
+            Ok(total)
+        })?;
+        flat.into_iter()
+            .map(|((item, unit), micro)| {
+                let value = u64::try_from(micro).map_err(|_| too_large())?;
+                Ok((
+                    item,
+                    Quantity {
+                        value: Decimal(value),
+                        unit,
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    /// Whether a product revision, at any depth, names an item that has a newer revision.
+    fn out_of_date_within(&self, root: &Digest, tenant: &TenantState) -> Result<bool> {
+        self.fold_nested(root, |content, done: &BTreeMap<Digest, bool>| {
+            Ok(content.lines.iter().any(|line| {
+                self.newer(&line.item, tenant).is_some()
+                    || matches!(&line.item, Item::ProductRevision(child) if done.get(child) == Some(&true))
+            }))
+        })
+    }
+
+    /// Product revisions that hold `start` at any depth, nearest first.
+    fn holders(&self, start: &BTreeSet<Digest>) -> Vec<&Digest> {
+        let mut found: Vec<&Digest> = Vec::new();
+        let mut seen: BTreeSet<&Digest> = start.iter().collect();
+        let mut frontier: BTreeSet<&Digest> = start.iter().collect();
+        while !frontier.is_empty() {
+            let mut next = BTreeSet::new();
+            for (revision, content) in &self.revisions {
+                let holds = content.lines.iter().any(|line| {
+                    matches!(&line.item, Item::ProductRevision(child) if frontier.contains(child))
+                });
+                if holds && seen.insert(revision) {
+                    next.insert(revision);
+                    found.push(revision);
+                }
+            }
+            frontier = next;
+        }
+        found
+    }
+
+    fn describe(&self, item: &Item, tenant: &TenantState) -> Value {
+        let mut value = json!({ "item": item });
+        match item {
+            Item::PartRevision(revision) => {
+                if let Some(content) = tenant.revisions.get(revision) {
+                    value["part"] = json!(content.part);
+                    value["name"] = json!(tenant.parts.get(&content.part).map(|part| &part.name));
+                }
+            }
+            Item::ProductRevision(revision) => {
+                if let Some(content) = self.revisions.get(revision) {
+                    value["product"] = json!(content.product);
+                    value["name"] = json!(self
+                        .products
+                        .get(&content.product)
+                        .map(|product| &product.name));
+                }
+            }
+            Item::External(artifact) => {
+                value["name"] = json!(tenant
+                    .artifacts
+                    .get(artifact)
+                    .and_then(|info| info.name.as_ref()));
+            }
+        }
+        value
+    }
+
+    /// Works out what a command will record and what it replies. Reads record nothing.
+    pub fn plan(
+        &self,
+        command: ProductCommand,
+        tenant: &TenantState,
+    ) -> Result<(Option<ProductEvent>, ToolResult)> {
+        match command {
+            ProductCommand::Create { product, name } => {
+                let result = ToolResult::success(format!("Created product {product}."))
+                    .meta("product", product.as_str())
+                    .next("Record its lines with product.revise.");
+                Ok((Some(ProductEvent::Created { product, name }), result))
+            }
+            ProductCommand::Revise {
+                product,
+                parent,
+                mut lines,
+            } => {
+                lines.sort_by(|a, b| a.designator.cmp(&b.designator));
+                self.plan_revision(ProductRevisionContent {
+                    product,
+                    parent,
+                    lines,
+                })
+            }
+            ProductCommand::Update { product } => {
+                let latest = self.latest(&product).ok_or_else(|| {
+                    Error::invalid(
+                        "product",
+                        format!(
+                            "{product} has no revision to update; record one with product.revise"
+                        ),
+                    )
+                })?;
+                let mut lines = self.revision(latest)?.lines.clone();
+                let mut moved = Vec::new();
+                for line in &mut lines {
+                    if let Some(newer) = self.newer(&line.item, tenant) {
+                        line.item = newer;
+                        moved.push(line.designator.to_string());
+                    }
+                }
+                if moved.is_empty() {
+                    return Err(Error::invalid(
+                        "product",
+                        format!(
+                            "every line of {product} already names the latest revision of its item"
+                        ),
+                    ));
+                }
+                let (record, result) = self.plan_revision(ProductRevisionContent {
+                    product,
+                    parent: Some(latest.clone()),
+                    lines,
+                })?;
+                Ok((record, result.meta("updated_lines", json!(moved))))
+            }
+            ProductCommand::Bom { revision, flatten } => {
+                Ok((None, self.bom(&revision, flatten, tenant)?))
+            }
+            ProductCommand::WhereUsed { target } => Ok((None, self.where_used(&target, tenant)?)),
+        }
+    }
+
+    fn plan_revision(
+        &self,
+        content: ProductRevisionContent,
+    ) -> Result<(Option<ProductEvent>, ToolResult)> {
+        let revision = content.id()?;
+        let result = ToolResult::success(format!(
+            "Recorded revision {revision} of product {} with {} line(s).",
+            content.product,
+            content.lines.len()
+        ))
+        .meta("product", content.product.as_str())
+        .meta("product_revision", revision.as_str())
+        .next("Read it back with product.bom.");
+        Ok((
+            Some(ProductEvent::RevisionCreated { revision, content }),
+            result,
+        ))
+    }
+
+    fn bom(&self, revision: &Digest, flatten: bool, tenant: &TenantState) -> Result<ToolResult> {
+        let content = self.revision(revision)?;
+        let mut out_of_date = Vec::new();
+        let mut lines = Vec::new();
+        for line in &content.lines {
+            let mut entry = self.describe(&line.item, tenant);
+            entry["designator"] = json!(line.designator);
+            entry["quantity"] = json!(line.quantity);
+            entry["route"] = json!(line.route);
+            if let Some(note) = &line.note {
+                entry["note"] = json!(note);
+            }
+            let newer = self.newer(&line.item, tenant);
+            entry["current"] = json!(newer.is_none());
+            if let Some(newer) = &newer {
+                entry["latest"] = json!(newer.digest());
+                out_of_date.push(line.designator.to_string());
+            }
+            if let Item::ProductRevision(child) = &line.item {
+                entry["out_of_date_within"] = json!(self.out_of_date_within(child, tenant)?);
+            }
+            lines.push(entry);
+        }
+        let is_latest = self.is_latest(revision);
+        let mut result = ToolResult::success(format!(
+            "Product {} revision {revision} has {} line(s).",
+            content.product,
+            content.lines.len()
+        ))
+        .meta("product", content.product.as_str())
+        .meta("product_revision", revision.as_str())
+        .meta(
+            "name",
+            json!(self
+                .products
+                .get(&content.product)
+                .map(|product| &product.name)),
+        )
+        .meta("parent", json!(content.parent))
+        .meta("is_latest", is_latest)
+        .meta("lines", lines)
+        .meta("out_of_date", json!(out_of_date));
+        if flatten {
+            let flat: Vec<Value> = self
+                .flatten(revision)?
+                .into_iter()
+                .map(|(item, quantity)| {
+                    let mut entry = self.describe(&item, tenant);
+                    entry["quantity"] = json!(quantity);
+                    entry
+                })
+                .collect();
+            result = result.meta("flat", flat);
+        }
+        if !is_latest {
+            result
+                .findings
+                .push("This is not the latest revision of the product.".to_owned());
+        }
+        if !out_of_date.is_empty() {
+            result.findings.push(format!(
+                "Line(s) {} name a revision that is not the latest of its part or product.",
+                out_of_date.join(", ")
+            ));
+            if is_latest {
+                result = result.next(
+                    "Run product.update to record a product revision that names the latest revisions.",
+                );
+            }
+        }
+        Ok(result)
+    }
+
+    fn where_used(&self, target: &Target, tenant: &TenantState) -> Result<ToolResult> {
+        let items: Vec<Item> = match target {
+            Target::Item(item) => {
+                let known = match item {
+                    Item::PartRevision(revision) => tenant.revisions.contains_key(revision),
+                    Item::ProductRevision(revision) => self.revisions.contains_key(revision),
+                    Item::External(artifact) => tenant.artifacts.contains_key(artifact),
+                };
+                if !known {
+                    return Err(Error::not_found("item", item.digest()));
+                }
+                vec![item.clone()]
+            }
+            Target::Part(part) => tenant
+                .parts
+                .get(part)
+                .ok_or_else(|| Error::not_found("part", part))?
+                .revisions
+                .iter()
+                .cloned()
+                .map(Item::PartRevision)
+                .collect(),
+            Target::Product(product) => self
+                .products
+                .get(product)
+                .ok_or_else(|| Error::not_found("product", product))?
+                .revisions
+                .iter()
+                .cloned()
+                .map(Item::ProductRevision)
+                .collect(),
+        };
+        let mut direct = Vec::new();
+        let mut holding = BTreeSet::new();
+        for (revision, content) in &self.revisions {
+            for line in &content.lines {
+                if items.contains(&line.item) {
+                    holding.insert(revision.clone());
+                    direct.push(json!({
+                        "product": content.product,
+                        "product_revision": revision,
+                        "is_latest": self.is_latest(revision),
+                        "designator": line.designator,
+                        "quantity": line.quantity,
+                        "item": line.item,
+                        "item_is_current": self.newer(&line.item, tenant).is_none(),
+                    }));
+                }
+            }
+        }
+        let indirect: Vec<Value> = self
+            .holders(&holding)
+            .into_iter()
+            .filter_map(|revision| {
+                let content = self.revisions.get(revision)?;
+                Some(json!({
+                    "product": content.product,
+                    "product_revision": revision,
+                    "is_latest": self.is_latest(revision),
+                }))
+            })
+            .collect();
+        Ok(ToolResult::success(format!(
+            "Found {} direct use(s) and {} product revision(s) that hold one through a sub-assembly.",
+            direct.len(),
+            indirect.len()
+        ))
+        .meta("target", json!(target))
+        .meta("direct", direct)
+        .meta("indirect", indirect))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn decimals_are_exact_and_canonical() {
+        for (text, micro, canonical) in [
+            ("4", 4_000_000, "4"),
+            ("0.25", 250_000, "0.25"),
+            ("1.0", 1_000_000, "1"),
+            ("12.500000", 12_500_000, "12.5"),
+            ("0.000001", 1, "0.000001"),
+        ] {
+            let value = Decimal::parse(text).unwrap();
+            assert_eq!(value.micro(), micro);
+            assert_eq!(value.to_string(), canonical);
+        }
+    }
+
+    #[test]
+    fn text_that_is_not_a_plain_number_is_refused() {
+        for text in [
+            "",
+            "~60",
+            "4 + 2",
+            "1 m",
+            "-1",
+            "1e3",
+            ".5",
+            "5.",
+            "0.0000001",
+            "1,5",
+        ] {
+            assert!(Decimal::parse(text).is_err(), "{text:?} was accepted");
+        }
+        assert!(Decimal::parse("99999999999999999999").is_err());
+    }
+
+    #[test]
+    fn a_quantity_reads_from_a_number_or_a_string_and_needs_a_unit() {
+        let from_number: Quantity = serde_json::from_str(r#"{"value":4,"unit":"each"}"#).unwrap();
+        let from_text: Quantity = serde_json::from_str(r#"{"value":"4","unit":"each"}"#).unwrap();
+        assert_eq!(from_number, from_text);
+        assert_eq!(
+            serde_json::to_string(&from_number).unwrap(),
+            r#"{"value":"4","unit":"each"}"#
+        );
+        assert!(serde_json::from_str::<Quantity>(r#"{"value":4}"#).is_err());
+        assert!(serde_json::from_str::<Quantity>(r#"{"value":"about 60","unit":"each"}"#).is_err());
+        assert!(serde_json::from_str::<Quantity>(r#"{"value":4,"unit":"metres"}"#).is_err());
+    }
+
+    #[test]
+    fn an_item_is_written_as_its_kind_and_hash() {
+        let digest = Digest::of(b"x");
+        let item = Item::PartRevision(digest.clone());
+        assert_eq!(
+            serde_json::to_value(&item).unwrap(),
+            json!({ "part_revision": digest })
+        );
+    }
+}

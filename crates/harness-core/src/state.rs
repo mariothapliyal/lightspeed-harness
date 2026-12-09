@@ -9,6 +9,7 @@ use crate::event::{Event, EventKind, RunLink};
 use crate::evidence::EvidenceContent;
 use crate::ids::{ActorId, Digest, PartId};
 use crate::ledger::{LedgerEvent, LedgerState};
+use crate::product::ProductState;
 use crate::requirement::{QuestionContent, RequirementContent};
 use crate::research::ResearchState;
 use crate::revision::RevisionContent;
@@ -85,6 +86,9 @@ pub struct TenantState {
     pub price_book: Option<Digest>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub quotes: BTreeMap<Digest, QuoteContent>,
+    /// Products and their revisions.
+    #[serde(default, skip_serializing_if = "ProductState::is_empty")]
+    pub products: ProductState,
     /// Number of events applied.
     pub seq: u64,
 }
@@ -142,6 +146,7 @@ impl TenantState {
             | EventKind::Ledger { .. }
             | EventKind::PriceBookDeclared { .. } => {}
             EventKind::Research { record } => ResearchState::check_limits(record)?,
+            EventKind::Product { record } => ProductState::check_limits(record)?,
         }
         Ok(())
     }
@@ -327,6 +332,7 @@ impl TenantState {
                     ));
                 }
             }
+            EventKind::Product { record } => self.products.check(record, self)?,
         }
         Ok(())
     }
@@ -591,6 +597,7 @@ impl TenantState {
             EventKind::QuoteRecorded { quote, content } => {
                 self.quotes.insert(quote.clone(), content.as_ref().clone());
             }
+            EventKind::Product { record } => self.products.apply(record),
         }
         Ok(())
     }

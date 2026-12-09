@@ -20,6 +20,7 @@ use crate::geometry::{GeometryInput, GeometryReport, GeometryWorker};
 use crate::ids::{ActorId, Digest, PartId, TenantId};
 use crate::intake::{self, Proposal};
 use crate::ledger::{LedgerCommand, LedgerEvent, RunMeasureEvents};
+use crate::product::ProductCommand;
 use crate::requirement::{Measure, QuestionContent, RequirementContent, RequirementKind, Source};
 use crate::research::ResearchCommand;
 use crate::result::ToolResult;
@@ -112,6 +113,8 @@ pub enum Command {
     /// A command of the R&D harness.
     Research(ResearchCommand),
     Ledger(LedgerCommand),
+    /// A command of product development.
+    Product(ProductCommand),
     DeclareMachineProfile {
         content: MachineProfile,
     },
@@ -186,6 +189,11 @@ impl Command {
         Self::Ledger(LedgerCommand::RecordDeviation { .. }) => "record_deviation",
         Self::Ledger(LedgerCommand::DecideApproval { .. }) => "decide_approval",
         Self::Ledger(LedgerCommand::FinishRun { .. }) => "finish_run",
+        Self::Product(ProductCommand::Create { .. }) => "product.create",
+        Self::Product(ProductCommand::Revise { .. }) => "product.revise",
+        Self::Product(ProductCommand::Update { .. }) => "product.update",
+        Self::Product(ProductCommand::Bom { .. }) => "product.bom",
+        Self::Product(ProductCommand::WhereUsed { .. }) => "product.where_used",
         Self::DeclareMachineProfile { .. } => "declare_machine_profile",
         Self::DeclarePriceBook { .. } => "declare_price_book",
         Self::CheckDfm { .. } => "check_dfm",
@@ -573,6 +581,12 @@ impl Hub {
                     self.artifacts.verify(&context.tenant, artifact)?;
                 }
             }
+            if let EventKind::Product { record } = kind {
+                // A line may only name a file that can still be read intact.
+                for artifact in record.artifacts() {
+                    self.artifacts.verify(&context.tenant, artifact)?;
+                }
+            }
             if let EventKind::Ledger {
                 record: LedgerEvent::RunStarted { environment, .. },
             } = kind
@@ -843,6 +857,21 @@ impl Hub {
                 plan.event(EventKind::Ledger {
                     record: ledger.record,
                 })
+            }
+            Command::Product(command) => {
+                // Internal first: docs/19-product-development.md, decision 2.
+                if context.role != Role::Staff {
+                    return Err(Error::invalid(
+                        "product command",
+                        "product development is open to staff only",
+                    ));
+                }
+                let (record, result) = state.products.plan(command, state)?;
+                let plan = Plan::new(result);
+                match record {
+                    Some(record) => plan.event(EventKind::Product { record }),
+                    None => plan,
+                }
             }
             Command::DeclareMachineProfile { content } => {
                 self.plan_declare_profile(context, state, content)?
