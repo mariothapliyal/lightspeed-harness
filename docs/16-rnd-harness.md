@@ -8,6 +8,8 @@ last_updated_utc: "2026-12-07"
 
 The R&D harness is where agents and people run machining experiments on new strategies, tools, materials and settings, and record what worked. A result that passes becomes a **practice** the main harness can look up.
 
+This page covers machining experiments only. Developing whole products, with text-to-CAD design, bills of materials, sourcing, builds and tests, is specified in [product development](19-product-development.md) (proposed), which reuses these records for design experiments.
+
 It is a module of this repository, not a separate product: `crates/harness-core/src/research.rs`. It uses the same hub, event log, artifact store and tenant boundary as everything else, so an experiment is traced by the same hashes as a production job.
 
 **Status: the records, verdict rule, research commands, built-in stock-model trials and the Python agent-side runner are tested. No experiment has been run on a real machine, external simulator or live model.** The design below is proposed and is not final until Mario approves it.

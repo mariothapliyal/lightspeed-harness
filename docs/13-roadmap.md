@@ -37,6 +37,8 @@ The [first three multi-axis engine steps](15-multi-axis-engine.md#build-order) a
 
 The [R&D harness](16-rnd-harness.md) runs alongside the phases. Its records and verdict rule are built on phase 0. It gains simulated trials with the machining engine and part and fixture deflection from [FieldCraft](18-fieldcraft.md), measured trials from phase 5, and planners that read its practices from phase 4.
 
+[Product development](19-product-development.md) (proposed) also runs alongside the phases. Its first four steps (products and bills of materials, sourcing and cost, builds, product requirements) need only phases 0 to 2 and the run ledger. Design submissions need the phase 3 sandboxed CAD worker, assembly checks need an exact-geometry worker, and a first real product needs a machine or an outside supplier.
+
 ## Build, adopt or learn
 
 | Area | Decision | Reason |

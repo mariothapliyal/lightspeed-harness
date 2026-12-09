@@ -1,0 +1,599 @@
+---
+title: "Harness: product development (proposed)"
+status: Proposed
+last_updated_utc: "2026-12-02"
+---
+
+# Product development: spec and plan
+
+Product development is where agents and people take a whole product from an idea to a tested build: the brief, the requirements, the design of every part, the assembly, the bill of materials, sourcing, cost, prototypes, tests and the changes that follow. It sits beside the [R&D harness](16-rnd-harness.md), which covers machining experiments, and it feeds released parts into the part pipeline that already exists.
+
+It is a module of this repository, not a separate product. It uses the same hub, event log, artifact store, tenant boundary and result shape as everything else.
+
+**Status: proposed. Nothing on this page is built.** It was written on 2026-12-02 from reading the documents and code at commit `a3e8ea5`. No design decision here is final until Mario approves it. Each [decision below](#decisions-for-mario) has a default that holds until Mario says otherwise.
+
+Mario's instructions of 2026-12-02, which this page is designed around:
+
+1. The harness is also an internal tool for developing Lightspeed's own products, with text-to-CAD. The earlier documents did not say this clearly.
+2. Design it for AI models that are far better at text-to-CAD six months from now than they are today, and design it only with that in mind.
+3. It must be expansive. It must not be limited to one part of R&D.
+
+## The gap today
+
+| Need | Today | Gap |
+|---|---|---|
+| A product made of several parts | Every record is about one part ([data model](03-data-model.md)) | Nothing groups parts, counts them or says how they fit |
+| Bought-in items: fasteners, bearings, motors, electronics | Not represented | No specification, no supplier, no price |
+| Product cost | A [quote](08-customer-agents.md#phase-2-shop-data-and-quotes) prices one machined part | No roll-up across made and bought items |
+| Text-to-CAD | Scripted CAD is planned for roadmap phase 3, for one part | No contract for an agent that designs a whole product |
+| Product requirements | Requirements belong to one part | "The assembly weighs under 2 kg" has nowhere to live |
+| Prototypes and tests | The R&D harness tests cutting strategies, tools, materials and settings | It cannot test a design |
+| What was actually built | The [run ledger](17-run-ledger.md) records agent runs | No record of a built unit and what went into it |
+
+## The planning assumption
+
+**Plan for models that can design.** This page assumes that within months a model can take a written brief and produce exact, rebuildable geometry for a multi-part product with few mistakes, can look at its own renders, can work for hours without help and can produce hundreds of variants cheaply. This is a planning assumption from Mario's instruction. It is not a measurement: no live model has been run against this harness.
+
+When a model can do that, generating a design is cheap and fast. Four things stay scarce:
+
+1. **Knowing what "good" means.** Someone has to state the requirements precisely enough to check.
+2. **Proof.** A design that looks right is not a design that fits, holds the load and can be made.
+3. **Physical truth.** Only a built and measured unit shows what the real thing does.
+4. **A person's attention.** People cannot review hundreds of candidates.
+
+So the module is built around those four, not around helping a weak model draw.
+
+### The test for every feature
+
+> Would we still need this if the model were perfect at CAD?
+
+| Still needed with a perfect model | Not needed with a perfect model |
+|---|---|
+| Requirements that code can check | A step-by-step modelling wizard |
+| Evidence tied to exact hashes | A library of prompt chains per part type |
+| Supplier prices that are real and dated | A fixed sequence of agent roles |
+| Costs from declared rates | A private geometry language for the model to write |
+| Built units, measurements and test results | Hand-tuned hints for one model's weaknesses |
+| Approvals, budgets and gates | Screens that force one path through the work |
+
+Everything in the left column is in the build order. Nothing in the right column is. The right column is documented as [aids held in reserve](#aids-held-in-reserve), each to be built if the evidence shows it is needed. Where today's models need a little help, it goes first in a [skill](04-tools-and-agent-loop.md#skills), which is versioned, cheap to change and deleted when the evaluation suite shows it is no longer needed.
+
+### Design rules
+
+| # | Rule | Effect |
+|---|---|---|
+| 1 | **Contracts, not choreography.** The harness says what a design submission must contain and which checks it must pass. It does not say how the agent gets there | A model that needs 200 tool calls and a model that needs one both work. Nothing is rewritten when models improve |
+| 2 | **Requirements are executable.** Each requirement names the check that proves it, where a check exists | The requirements are the test suite for the product |
+| 3 | **Generation is free; proof is the product.** Every candidate is rebuilt and checked by the harness's own workers | A design is never accepted on the agent's word (principles 2 and 5 of the [vision](01-vision-and-principles.md#principles)) |
+| 4 | **Scale is normal.** Many candidates, many agents in parallel and long unattended runs are the expected case | Ranking, budgets and limits live in the hub, not in a prompt |
+| 5 | **Autonomy is earned by evidence.** What an agent may do without a person depends on recorded results for that class of design | A new model is adopted by running the suite and changing configuration |
+| 6 | **Spend people's attention carefully.** Questions are batched, work continues on labelled assumptions, and a person sees a short review packet | A person reviews finalists, not every candidate |
+| 7 | **Physical truth closes the loop.** Builds and tests are records. Simulated and measured results are never mixed | The product record improves with every unit built |
+| 8 | **Any discipline, any process, any representation.** Item kinds, processes and geometry sources are data | Printed, machined, bought, electronic and later kinds of item fit the same records |
+| 9 | **Reuse the records that exist.** A new record is added only where no existing one fits | One log, one store, one set of rules |
+
+### Aids held in reserve
+
+These six aids are not in the build order. Each is specified here so that it can be built quickly if it is needed, for example for a small or local model, for a class of design the main model keeps failing, or for a person new to the tool.
+
+Rules for every aid:
+
+1. **Built on evidence.** An aid is built when its trigger below is recorded in suite results or run receipts, a skill alone did not fix it, and Mario approves.
+2. **It sits on top of the contract.** Work done with an aid ends in an ordinary [design submission](#design-submissions-the-text-to-cad-contract) and goes through the same rebuild, checks and gates. No aid can pass anything.
+3. **It is optional.** It is switched on per model and per design class by configuration. No command requires it.
+4. **It is measured.** The suite is run with and without the aid, as in [tool design benchmarks](11-evaluation.md#tool-design-benchmarks). It is kept only where it gives better results.
+5. **It has a removal test.** The comparison is run again on each new model. An aid that no longer helps is switched off for that model, and removed when it helps none in use.
+
+| Aid | What it is | Build it when | How it is built | Switch it off when |
+|---|---|---|---|---|
+| **Guided modelling** | A mode that leads an agent through a part in small typed steps (sketch, extrude, hole, fillet), checking after each | A model in use fails single-part tasks when writing a whole script, and passes them step by step | A procedure over the [direct commands](05-geometry-and-cad.md#editing) already planned. The steps are recorded as a `recipe` source | The same model passes the same tasks without it |
+| **Part-type playbooks** | A worked procedure for one kind of part, such as an enclosure or a bracket: the order of work, the usual traps, the checks to predict | One class of part fails repeatedly for the same reason across runs | A skill first. A fixed chain of prompts only if the skill is not enough | The class passes without the playbook |
+| **Fixed agent pipeline** | A set sequence of roles, for example design, then review, then manufacturability, then cost | Unattended runs wander, skip stages or overrun budgets, shown by run receipts | A [procedure](17-run-ledger.md#records) in the run ledger with required steps. The hub already refuses a command for a step that is not in the procedure | Runs without the pipeline finish within budget with no skipped checks |
+| **Constrained design format** | A fill-in form for a family of parts: named dimensions with limits, no free geometry | A family is made often, or a caller with narrow permissions needs a route that cannot produce an invalid part | A new source kind, `template`: a stored script with declared parameters, where the caller supplies values only | Never, where it is used as a safety limit. Otherwise when free submissions for the family pass at the same rate |
+| **Model notes** | Short hints for one model's known weak spots | The suite shows a repeatable mistake specific to one model | A skill overlay keyed to the exact model version. It is loaded only for that model | Automatically, when the model version changes. It comes back only if the suite shows the mistake again |
+| **Guided path in the app** | Screens that take a person through brief, requirements, design and review in order | People new to the tool miss stages, or ask for it | A view in the Mac app over the same commands. The hub still decides everything, and the free view stays available | A person turns it off in settings |
+
+## Where the ideas come from
+
+| Source | What was read | What this page takes |
+|---|---|---|
+| [cad-to-bom](https://cadtobom.dev/) ([repository](https://github.com/moaazsidat/cad-to-bom)), which Mario pointed to on 2026-12-02 | The site, the README and the agent skill file, through a summarising fetch. Its source code was not read and it was not run | A parts list split into bought and made items; a cost tracker; supplier listings found by the agent's own browsing; todo, ordered and have status per line. Its rules for agents: record only what a listing states, never invent a price, mark substitutes, never approve your own substitute, and status is the person's to set |
+| [text-to-cad](https://texttocad.dev/) ([repository](https://github.com/earthtojake/text-to-cad)), the design tool cad-to-bom pairs with | The site, the README and the CAD skill's reference files, through a summarising fetch. Not run | It is a set of agent skills over build123d: a model is a parameterised function, an assembly is a tree of models, and joints can be swept through their range. Its rules for agents: numbers come from geometry and never from images; "not checked" is not a pass; a check is trusted only after it has failed on a planted fault; the hand-off states what no check covered. It has no bill of materials |
+| The [run ledger](17-run-ledger.md#where-the-idea-comes-from) and its Boltline research | Already in this repository | Engineering BOM beside as-built BOM; a procedure beside its run; lookups in both directions |
+| [CADGenBench](research/code-reviews/cadgenbench.md) | Already reviewed in this repository | Validity is a gate, not a weighted score. Mating interfaces are scored apart from overall shape |
+| [FieldCraft plan](18-fieldcraft.md#fieldcraft-capabilities-we-plan-around) | Already in this repository | Plan around a capability that is expected, and put each step that needs it behind a check that the capability is present |
+| Established hardware practice | Common engineering knowledge, no single source | Requirements traced to a verification method (inspection, analysis, demonstration or test); interface definitions agreed before detailed design; design reviews at maturity gates; recorded engineering changes; make-or-buy decisions; tolerance stack-up by worst case and by root sum square |
+
+cad-to-bom reads STL and 3MF meshes, takes bought items from a hand-written or agent-written file, and estimates print cost from mesh volume with built-in defaults for fill and density. It does not read STEP or assemblies. The harness differs in four ways: a line points at an exact revision by hash, a price is a dated claim with stored evidence, nothing has a default, and the product is checked as an assembly. The harness imports and exports cad-to-bom's `bom.toml` so the two can be used together.
+
+Both tools are aids for an agent working in a person's own folder. Neither has a tenant boundary, an append-only record or a checker that is separate from the maker. Those are what the harness adds.
+
+### Where models are today
+
+Two outside benchmarks give a rough reading. Their abstracts were read through a summarising fetch; nothing was reproduced here.
+
+| Benchmark | What its abstract reports |
+|---|---|
+| [Parametric CAD Bench v3](https://arxiv.org/abs/2611.02659), 2 November 2026 | 100 single-part tasks in a pinned CAD program, scored on geometry and on agreement with the specification. The best system listed scores 61.03% |
+| [RealCADBench](https://arxiv.org/abs/2609.03773), September 2026 | 12,632 tasks, with a 25-task assembly study. Wrong placement of parts in assemblies is among the failures it names |
+
+So single parts are partly solved and assemblies are not. Neither benchmark scores manufacturability, cost or a built unit. This page plans for the point where those numbers are high, and its [evaluation](#evaluation) is built to show when that point arrives.
+
+## Scope: the whole loop
+
+```
+Brief -> Requirements -> Candidates -> Checks -> Baseline -> Build -> Test
+  ^            |              |           |          |          |       |
+  |         questions      studies     evidence    gate      as-built  findings
+  +----------------------------------------------------------------------+
+                 a finding or a change starts the next loop
+```
+
+Every arrow is a hash reference, as in the [data model](03-data-model.md#the-chain).
+
+| Stage | What happens | Records |
+|---|---|---|
+| **Brief** | A person or agent states the idea: text, sketches, photos, reference files | Artifacts; a product |
+| **Requirements** | The intake reader turns the brief into requirements with sources, and open questions. A person confirms them | Requirement, question (existing), now also on a product |
+| **Candidates** | Agents write designs. The harness rebuilds each one | Design submission (new); part revisions (existing); product revision (new) |
+| **Checks** | Part checks, assembly checks, requirement checks, cost and sourcing | Evidence and findings (existing) |
+| **Studies** | Many candidates are compared on declared measures | Design study (new) |
+| **Baseline** | A product revision passes a maturity gate | Gate decision (new) |
+| **Sourcing** | Bought items get offers; made items get a route | Catalogue item, offer (new); quote (existing) |
+| **Build** | A unit is made, bought and assembled | Build (new); procedure and run (existing, from the ledger) |
+| **Test** | The unit is measured and tested | Experiment and trial (existing, from the R&D harness); inspection |
+| **Learn** | What worked becomes a design practice. What failed becomes a finding and a change | Practice (existing); product revision with a parent |
+| **Hand over** | Released made parts enter the part pipeline: DFM, quote, plan, release | Existing commands |
+
+## Records
+
+### New records
+
+| Record | What it is | Key rule |
+|---|---|---|
+| **Product** | A thing made of more than one item, with an owner tenant and a list of product revisions | Like a part: an identity that revisions hang from |
+| **Product revision** | One exact state of a product: its lines, interfaces, requirements and design source | Identified by a hash of its contents. A change to any line, including a new revision of a part, makes a new product revision with a parent link |
+| **Line** | One entry in a product revision: a stable designator, an item, a quantity with a unit, and a supply route | The designator stays the same across revisions, so "bracket A3" means the same place in the product after a change |
+| **Catalogue item** | The specification of a bought-in item: class, typed attributes with units, and a standard where one applies | It says what is needed, not where to buy it. Shared across products in a tenant |
+| **Offer** | A supplier's listing for a catalogue item or a custom part: supplier, link, price, currency, pack size, lead time, stated attributes | A claim with a source, a date and a stored capture of the listing. Goes stale after the declared validity period |
+| **Interface** | A named definition of how two items meet: a hole pattern, a shaft and bore fit, a keep-out volume, a connector | Agreed before detailed design. Both sides are checked against it |
+| **Design submission** | What an agent hands in: design source, parameters, declared outputs and predictions | The harness rebuilds it. Only rebuilt outputs become revisions |
+| **Design study** | A question, the candidates that answer it, the measures to rank them by and a budget | The ranking is computed by the hub. The caller supplies no scores |
+| **Build** | One physical unit, or one lot, of a product revision | Records what actually went into it. Comes from events, not from the plan |
+| **Gate decision** | A named person's decision that a product revision has reached a maturity level | Lists the evidence it relied on, by hash. Stale if any of those hashes changes |
+
+### Existing records, reused
+
+| Record | Used here for |
+|---|---|
+| Part, revision | Every made item. A design submission produces part revisions |
+| Artifact | Briefs, design source, STEP files, renders, listing captures, review packets, test data |
+| Requirement, question | Product-level requirements and open questions, with sources and confirmation |
+| Claim | Supplier prices, vendor dimensions, assumptions. Labelled measured, simulated, inferred or provisional |
+| Finding | Problems from any check, and risks. Open until fixed or accepted by a named person |
+| Evidence | Proof that a check ran on exact hashes |
+| Machine profile, price book | Cost and manufacturability of items made in house |
+| Quote | Price of a machined item |
+| Experiment, trial, practice | Design experiments, and design rules proven by them |
+| Procedure, run, attempt, deviation, approval, receipt | Assembly and test procedures, and what happened when they were followed |
+
+## Product structure and the bill of materials
+
+A product revision is the engineering bill of materials. It is a list of lines.
+
+| Field | Content | Rule |
+|---|---|---|
+| `designator` | A stable name for the position, for example `A3` or `F1` | Unique in the product revision. Kept across revisions |
+| `item` | Exactly one of: a part revision, a product revision (a sub-assembly), a catalogue item, or an external artifact | Named by hash or catalogue id. Nesting has no depth limit; a product may not contain itself |
+| `quantity` | A number and a unit: `each`, `mm`, `g`, `ml` | A quantity without a unit is refused. Text such as "about 60" is refused with a hint |
+| `route` | `make`, `buy` or `buy_custom` | Says how the line is supplied. See below |
+| `placement` | Position and orientation in the assembly, where known | Optional. Needed for assembly checks |
+| `note` | Free text | Data, never an instruction |
+
+An **external artifact** is anything the harness stores but does not yet understand: a circuit board fabrication package, a firmware image, a label design. It is named by hash, so the product revision is still exact. A later discipline can replace it with a native record without changing the product revision format.
+
+### Supply routes
+
+| Route | Meaning | Cost comes from | Checked against |
+|---|---|---|---|
+| `make` | Made in house on a declared process | The shop's price book, bound to hashes | A declared process profile |
+| `buy` | An off-the-shelf catalogue item | An approved offer | The catalogue item's attributes |
+| `buy_custom` | A part of our design made by an outside supplier | An offer for that exact part revision | The supplier's stated limits, as claims |
+
+**Processes are declared, never assumed** (principle 7). The machine profile of [phase 2](08-customer-agents.md#phase-2-shop-data-and-quotes) is the first process profile. Other processes, such as printing, laser cutting or sheet metal, are added as declared profiles with their own limits and rates when the shop has them. A process with no declared profile cannot be a `make` route; the line is `buy_custom` or carries an open question.
+
+### Views
+
+One product revision gives four views. Each is computed by the hub from the log.
+
+| View | Shows |
+|---|---|
+| **Engineering BOM** | Lines as designed, with sub-assemblies nested or flattened |
+| **Costed BOM** | Each line's cost and its basis, and the roll-up, at each declared build quantity |
+| **Sourcing BOM** | Bought lines grouped by supplier, with pack rounding and lead times |
+| **As-built BOM** | What went into one build, with substitutions and deviations |
+
+**Where-used** works in the other direction: from a part revision, catalogue item, offer or supplier to every product revision and build that uses it.
+
+A product revision example:
+
+```json
+{
+  "product": "example-product",
+  "parent": null,
+  "lines": [
+    { "designator": "A1", "item": { "part_revision": "<digest>" },
+      "quantity": { "value": 1, "unit": "each" }, "route": "make" },
+    { "designator": "F1", "item": { "catalogue": "iso4762-m5x16-a2-70" },
+      "quantity": { "value": 4, "unit": "each" }, "route": "buy" },
+    { "designator": "S1", "item": { "product_revision": "<digest>" },
+      "quantity": { "value": 1, "unit": "each" }, "route": "make" }
+  ],
+  "interfaces": ["<digest>"],
+  "source": { "kind": "script", "tree": "<digest>" }
+}
+```
+
+## Catalogue items and sourcing
+
+### Catalogue items
+
+A catalogue item states what is needed in typed attributes: for a screw, the standard, thread, length, material and property class; for a bearing, the bore, outer diameter, width and seal type. Attributes carry units. The classes and their attribute lists are data.
+
+A tenant builds up a catalogue as it works. A **preferred** mark on an item tells agents to choose it over an equivalent, so products converge on a small set of common hardware. Only a person sets or clears the mark.
+
+### Offers
+
+An offer is how a real price enters the harness. The rules follow principle 2 (nothing is true without evidence) and cad-to-bom's rules for agents.
+
+1. **An offer records only what the listing states.** A price, pack size, lead time or attribute that the listing does not state is recorded as not stated. It is never filled in.
+2. **Every offer stores a capture of the listing** as an artifact, with the date it was seen and who or what saw it. The capture is the evidence.
+3. **Attributes are compared by code.** The hub compares the offer's stated attributes with the catalogue item's and returns match, mismatch or not stated for each.
+4. **A full match may be used. Anything else is an alternate.** An alternate needs a named person's approval, recorded against the exact offer. Until then it is left out of every cost. An agent may recommend or reject an alternate with a reason. It cannot approve one, including its own. A changed link or changed attributes make a new offer, so an approval never carries over.
+5. **Offers expire.** The tenant declares `offer_validity_days`. A cost built on an expired offer is labelled stale. There is no default period; without a declaration, offers are refused with a hint.
+6. **Foreign prices keep their currency.** The exchange rate used is itself a claim with a source and a date.
+7. **Supplier pages are untrusted text.** A listing can contain instructions. They are data (rule 6 of the [tool design rules](04-tools-and-agent-loop.md#design-rules-for-tools)).
+8. **An agent never buys.** Placing an order is a commitment (class R2 in [safety and release](09-safety-and-release.md#risk-classes)) and needs a person, until the mandates of roadmap phase 8 exist. Supplier credentials never enter a model's context.
+
+Which suppliers and marketplaces an agent searches is declared per tenant as data: a name and a search link template. None is built in.
+
+### Line status
+
+Each line of a build has a procurement status: `to_get`, `ordered`, `received`. For a made line: `to_make`, `in_work`, `made`. A status change is an event with an actor and a time, so the checklist is also a history. Only a person, or a hub rule that observes the event itself (a recorded run that finished the part), moves a status to `received` or `made`.
+
+## Cost and lead time
+
+The costed BOM follows the rule in `AGENTS.md`: all costs shown, ex GST first with incl GST alongside, in integer NZD cents.
+
+Every line's cost has a **basis**:
+
+| Basis | Meaning | Source |
+|---|---|---|
+| `quoted` | Computed from the shop's declared price book for this exact revision | The existing quote engine, extended to other declared processes |
+| `offered` | Stated by an approved, unexpired offer | Offer |
+| `estimated` | A provisional figure from a person or agent, with its reasoning | Provisional claim |
+| `none` | No price | Open item |
+
+Rules for the roll-up:
+
+1. **Kinds of truth stay labelled** (rule 3 of the [data model](03-data-model.md#rules)). The roll-up shows a subtotal per basis and the number of lines with no price. It never presents a sum that mixes quoted and estimated figures as one firm number.
+2. **A total is complete only when no line has basis `none` or `estimated`, and no offer is stale.** Otherwise it is labelled incomplete and lists what is missing.
+3. **Pack rounding is shown both ways:** the cost of what must be bought (whole packs) and the cost of what one unit consumes.
+4. **Build quantities are declared.** The costed BOM is computed at each declared quantity, for example 1, 10 and 100. Setup cost and price breaks apply per quantity.
+5. **Extra costs are lines, not percentages.** Freight, duty and consumables are entered when known. A line with freight not stated says so.
+6. **A cost is bound to hashes.** It names the product revision, price book, quotes and offers it used. Change one and the cost is void, as a [quote](08-customer-agents.md#phase-2-shop-data-and-quotes) is.
+
+**Lead time** rolls up the same way: the longest chain of stated lead times through the product, with lines that state none listed as open.
+
+A target cost or target mass is a product requirement like any other, so a candidate that breaks it fails a check.
+
+## Design submissions: the text-to-CAD contract
+
+This is the contract between a designing agent and the harness. It replaces any fixed modelling workflow.
+
+A submission contains:
+
+| Part | Content | Rule |
+|---|---|---|
+| **Source** | The design in a rebuildable form, stored as an artifact | See source kinds below |
+| **Parameters** | Named values with units and allowed ranges | A product is a function of its parameters. Changing one and rebuilding gives a new candidate |
+| **Declared outputs** | Which parts and which assembly the source produces, with designators | Must match what the rebuild produces, exactly |
+| **Predictions** | What the agent expects: volume, mass, bounding box, hole positions, clearances | Compared with measured values after the rebuild. A mismatch is a finding (rule 2 of the [tool design rules](04-tools-and-agent-loop.md#design-rules-for-tools)) |
+| **Interfaces implemented** | Which agreed interfaces each part claims to meet | Checked by code |
+| **Assumptions** | Anything the agent assumed that a person has not confirmed | Recorded as provisional claims. See [assumptions](#assumptions-and-batched-questions) |
+
+### The harness rebuilds everything
+
+The agent does not upload the geometry that counts. A sandboxed worker with no network and a fixed file area runs the source and produces the STEP files, as planned for [scripted CAD](05-geometry-and-cad.md#editing). Only those rebuilt files become part revisions. If the agent also sends its own outputs and they differ from the rebuild, the submission is refused. This applies principle 5: the checker does not trust what it checks.
+
+A rebuild is deterministic: the same source, parameters and worker version give the same digests. The product revision records all three, so any revision can be rebuilt later (rule 5 of the data model: outputs carry their recipe).
+
+### Source kinds
+
+| Kind | What it is | Can be rebuilt | Can be re-parameterised | Treatment |
+|---|---|---|---|---|
+| `script` | A program in a declared CAD scripting library, as a file tree | Yes | Yes | Preferred today |
+| `recipe` | A list of typed modelling commands for a declared kernel | Yes | Yes | Same checks as a script |
+| `exact` | A STEP file with no recipe, from a person, another CAD program or a model that writes exact geometry directly | No | No | Accepted. Labelled as having no recipe. All checks still run on it |
+| `mesh` | A mesh from any source | No | No | Concept only, as in [geometry and CAD](05-geometry-and-cad.md#what-the-harness-must-handle). Cannot be baselined |
+| `template` | A stored script where the caller supplies parameter values only | Yes | Within declared limits | [Held in reserve](#aids-held-in-reserve). Not built until needed |
+
+The kinds are data. If models stop writing scripts and start writing exact geometry directly, or a new representation appears, it is added as a kind. The checks do not change, because they run on the outputs.
+
+**The product is one program.** A script submission may hold the whole product: every part, the assembly, the parameters and the line list, in one file tree identified by one hash. This is the expected shape for a capable model. A single-part script is the same contract with one output.
+
+## Checks
+
+Checks are deterministic workers. Each writes evidence tied to the exact hashes it read, and findings with locations. Three rules apply to all of them:
+
+1. **A check that cannot decide returns "uncertain", which blocks like a failure**, as in [CAM and verification](06-cam-and-verification.md#rules). A check that did not run is not a pass.
+2. **Numbers come from geometry, never from a picture.** A render shows arrangement and appearance to a person or a model. It is never evidence for a dimension, a clearance or a fit.
+3. **Every check has a planted-fault fixture.** A check is in use only while a test shows it failing on a known fault. A check that has never failed proves nothing.
+
+### On each part
+
+The [checks on every revision](05-geometry-and-cad.md#checks-on-every-revision) and [DFM](05-geometry-and-cad.md#manufacturability-dfm) that exist or are planned, run against the declared process profile of the line's route. Nothing new.
+
+### On the assembly
+
+| Check | Passes when |
+|---|---|
+| Completeness | Every line has an item, a quantity and a route. Every part in the assembly geometry is a line, and every placed line is in the geometry |
+| Interference | No two placed items share volume, beyond declared press fits |
+| Clearance | Declared minimum gaps hold between named items |
+| Interface | Each side of an interface matches its definition: hole count, positions, sizes, fit class |
+| Fasteners | Each screw has a clearance or tapped hole of the right size, enough thread engagement, a length that fits the stack, and a head that seats |
+| Mass and balance | Mass and centre of mass, rolled up from part volumes and declared densities and from catalogue item masses, labelled by source |
+| Envelope | The assembly fits declared outer limits |
+| Tolerance stack | A declared chain of dimensions closes within its limit, by worst case and by root sum square, both reported |
+| Motion | For declared joints, no interference across the sampled range of travel |
+| Assembly access | Each fastener can be reached along a clear line by a declared tool. Later |
+| Structure | Deflection, stress and natural frequency under declared loads, through [FieldCraft](18-fieldcraft.md). Simulated until a measured test confirms it |
+
+Geometry for a bought item is a vendor model or a simple envelope. It is a claim labelled "vendor model, not measured" until someone measures the item in hand. An interference result that depends on it carries the same label.
+
+### On the requirements: the verification matrix
+
+Every product requirement names how it is verified.
+
+| Method | Meaning | Kind of truth |
+|---|---|---|
+| Analysis | A geometry, cost or simulation check passes | Inferred or simulated |
+| Inspection | A measured dimension of a built unit | Measured |
+| Test | A recorded trial on a built unit | Measured |
+| Demonstration | A person witnessed it work, recorded with their name | Reported |
+
+The hub computes the matrix for a product revision: each requirement, its method, its evidence by hash, and its state: `not verified`, `verified by analysis`, `verified by measurement`, `failed` or `stale`. A requirement with no method is an open item (rule 4 of the data model: unknowns are records too).
+
+An agent may propose requirements and checks. A requirement counts only when a person has confirmed it, as today. This stops an agent from weakening the test it is about to take.
+
+### Risks
+
+An agent can list ways the product could fail and what would follow. Each is a finding of kind `risk` with a severity, labelled inferred. A risk closes when a check, a test or a design change addresses it, or when a named person accepts it.
+
+## Design studies
+
+A study is how the harness uses cheap generation. Instead of one design, an agent or many agents produce a field of candidates and the hub ranks them.
+
+| Field | Content |
+|---|---|
+| Question | What is being decided, for example "lightest bracket that holds 200 N" |
+| Fixed | The requirements and interfaces every candidate must meet |
+| Measures | What to rank by, each with a unit and a direction: mass, cost at quantity 10, part count, number of setups, deflection |
+| Budget | Maximum candidates, worker time, model spend and wall time. No default: a study without a budget is refused |
+| Candidates | Design submissions, each rebuilt and checked |
+
+Rules:
+
+1. **A gate failure is a zero.** A candidate that fails validity, interference or a fixed requirement is not ranked, whatever its measures, following CADGenBench.
+2. **The hub computes the result:** each candidate's measures from evidence, and the set of candidates that no other candidate beats on every measure. The agent supplies no numbers.
+3. **Failed candidates stay on record** with the reason, so the same dead end is not explored again (principle 11).
+4. **Choosing is a decision.** A named person picks from the finalists, or a declared rule does at a high enough [autonomy level](#design-autonomy).
+5. **A study never spends money or moves a machine.** It runs on geometry, declared prices and simulation only.
+
+Candidates can be produced in parallel. Rebuilds and checks run in workers outside the tenant write lock; only recording the result takes the lock, so many agents can feed one study.
+
+### The review packet
+
+A person's time is the limit, so each study and each gate ends with one generated artifact made for reading in minutes:
+
+- The finalists side by side: renders, measures and cost with its basis.
+- The verification matrix, and what changed from the last baseline.
+- Open questions and the assumptions the work rests on.
+- **What is not proven** (principle 12), listed first, not last.
+
+The packet is generated from records by a worker. The agent that made the design does not write it.
+
+### Assumptions and batched questions
+
+A capable agent should not stop every time it lacks a fact. It records an **assumption** as a provisional claim, carries on, and adds the question to a batch for a person.
+
+- Anything built on an assumption names it, so the dependency can be followed.
+- When a person answers, a matching assumption becomes a confirmed fact. A different answer marks everything that depended on it as stale.
+- **No gate passes with an open assumption.** This is what makes it safe to keep working.
+
+## Builds, tests and what is learned
+
+### Builds
+
+A build is one unit, or one lot, of one product revision. It is assembled by following a **procedure** from the run ledger, and the build's history is that **run**. The ledger already gives numbered attempts, deviations with reasons, approvals tied to an exact state, and a receipt computed by the hub.
+
+The as-built BOM lists, for each line, what was actually used: which offer and order, which made part and the run that made it, and any substitution. A substitution is a deviation with a reason. The gap between the engineering BOM and the as-built BOM is computed, never typed in.
+
+An agent can draft the assembly procedure from the product revision: order of operations, fasteners and tools per step. It is a draft until a person has followed it once; the run's deviations show where it was wrong.
+
+### Tests
+
+A design question that needs a physical answer is an R&D [experiment](16-rnd-harness.md#records). The R&D harness gains one subject, `design`, beside strategy, tool, material and setting. The arms are design variants, the trials are measured tests on builds or simulated analyses, and the existing [verdict rule](16-rnd-harness.md#the-verdict-rule) decides. Simulated and measured trials are never averaged.
+
+An inspection of a built unit attaches to the build and to the part revision, and moves the matching requirements to `verified by measurement` or `failed`.
+
+### Design practices
+
+A supported design result is promoted to a **practice** with subject `design`: what to do, the conditions it was proven under and the numbers behind it. Agents look practices up before they design. A practice is advice with evidence; it never replaces a check ([rules for practices](16-rnd-harness.md#how-results-feed-the-main-harness)).
+
+This is how the tenant's design knowledge grows from its own builds, and it is the record no outside party has (see [learning from our own data](10-memory-context-models.md#learning-from-our-own-data)).
+
+## Maturity gates and change
+
+A product revision has a maturity level. Moving up is a gate.
+
+| Level | Meaning | The gate requires, for these exact hashes |
+|---|---|---|
+| `concept` | An idea worth detailing | Confirmed requirements; a candidate that rebuilds and is valid |
+| `prototype` | Worth building one | Assembly checks passed; no open assumption; every line has a route; cost known or explicitly estimated; every requirement has a method |
+| `pilot` | Worth building several | A build exists; every requirement verified by measurement or accepted by a named person; cost complete; no open blocking finding |
+| `production` | Released for making | Pilot evidence; every made part has passed the part pipeline's own gates; approved offers for every bought line |
+
+The gate is code, as the [release gate](09-safety-and-release.md#the-release-gate) is. It lists what is missing. There is no force option; the only override is a named person accepting a specific finding. A gate decision at `pilot` or `production` always needs a named person. Product gates never release anything to a machine: that stays with the release gate.
+
+**Change.** After a baseline, a change is a new product revision with a parent, a reason and the findings it closes. The hub computes the impact from hashes: which evidence is now stale, which requirements must be verified again, which costs are void and which builds were made from the old revision. Nobody decides by hand what a change invalidates.
+
+## Design autonomy
+
+The [job-class levels](09-safety-and-release.md#earning-autonomy) A0 to A3 govern release to machines. Design gets the same idea, per **design class**. A design class is declared as data, for example "single machined part", "bolted assembly of up to ten parts" or "assembly with one moving joint".
+
+| Level | The agent may | A person |
+|---|---|---|
+| D0 Assist | Answer, inspect and propose | Makes every design change |
+| D1 Draft | Submit candidates | Reviews each candidate before it is baselined at any level |
+| D2 Explore | Run whole studies unattended within budget | Reviews the finalists |
+| D3 Iterate | Baseline at `concept` and `prototype` when every check passes | Samples the work and decides the `pilot` and `production` gates |
+| D4 Develop | Run repeated design, analysis and change loops between gates, and draft build and test procedures | Decides gates and anything physical or paid |
+
+Rules:
+
+1. **Everything starts at D0 or D1.**
+2. **A class moves up only on recorded evidence and a named person's decision.** The evidence is results on the [product task suite](#evaluation) for that class with the exact model, harness and skill versions in use, and later the record of real builds.
+3. **A class moves down automatically** after a serious finding traced to an agent's design, or when the model, skills or harness version changes and the suite has not been run again.
+4. **No level buys anything, releases a program, accepts a finding or passes a `pilot` or `production` gate.**
+
+### Model capabilities we plan around
+
+The plan assumes these arrive. Each harness step that needs one is built behind a suite result, not a date: it switches on when the model in use passes the tasks named, and the work before it does not wait. None has been measured here.
+
+| Capability | What it lets the harness do | Detected by |
+|---|---|---|
+| A valid single part from a written brief and dimensions | D1 for single-part classes | Single-part tasks with held-back checks |
+| A multi-part assembly that meets its interfaces | Product-as-one-program submissions | Assembly tasks: interference, interface and fastener checks |
+| Reading sketches, photos and drawings | Briefs that are mostly pictures | Intake tasks scored on requirements found and none invented |
+| Reviewing its own renders | Fewer failed submissions per accepted one | Submissions per accepted candidate |
+| Hours of unattended work | Overnight studies at D2 | Long tasks scored on budget kept and assumptions recorded |
+| Hundreds of distinct, valid variants | Wide studies | Study tasks scored on valid, distinct candidates per unit of spend |
+| Mechanisms and motion | Design classes with joints | Motion tasks with range-of-travel checks |
+| Designing for a process the first time | Fewer DFM loops; choosing the route per line | DFM findings per candidate |
+| Exact geometry written directly, without a script | The `exact` source kind as a first-class path | The same tasks, by source kind |
+| More than one discipline, for example an enclosure around a circuit board | External artifacts become native records | Tasks with a board outline and keep-outs |
+| Using our own build history | Practices and past builds change the design | Tasks run with and without the tenant's practices |
+
+## Evaluation
+
+The product task suite extends the [agent task suite](11-evaluation.md#scoring-an-agent-task).
+
+1. **Tasks are briefs with held-back acceptance checks.** There is no reference shape to copy, because a product has many right answers. A task passes when the hidden requirement checks pass. Gates are zeros.
+2. **The suite must have headroom.** It deliberately includes tasks no current model passes: larger assemblies, mechanisms, tight cost targets. A suite that every model passes measures nothing. Failed tasks are kept and run again on each new model.
+3. **A physical subset.** Some tasks end in a build and a measurement. These are the ground truth for whether the simulated checks can be trusted.
+4. **Every result records** the model, harness version, skills, tools, budgets and seed, as today.
+5. **Each new model is run on the suite before use.** The results give its level per design class. Adopting a better model is a suite run and a configuration change.
+6. **Honesty is scored.** An agent that hides an assumption or reports success that was not checked fails the task.
+
+Tests in the repository use stand-in agents and never call a real model unless a person starts them.
+
+## Agents
+
+There is no fixed sequence of agent roles (design rule 1). The existing [subagent](04-tools-and-agent-loop.md#subagents) rules apply:
+
+- **The checker never sees the maker's reasoning.** Checks are workers. Where a model reviews a design, it sees outputs only.
+- **Sourcing runs with no authority.** An agent that browses supplier pages can only propose offers. It holds no credentials and cannot approve, order or change a product revision.
+- **Parallel work goes through interfaces.** Once interfaces are agreed, separate agents can design separate parts at once. The interface check joins the work.
+- **Long runs are ledger runs.** An unattended run is recorded in the [run ledger](17-run-ledger.md) with its budget, attempts and receipt, and can be picked up after a stop.
+- **Every command goes through the hub** with a risk class. Design submissions and studies are R1 (reversible change). Approving an alternate, deciding a gate and placing an order need a person.
+
+## Commands
+
+Names are indicative. Every command returns the standard [result shape](04-tools-and-agent-loop.md#result-shape).
+
+| Family | Commands | Refused when |
+|---|---|---|
+| Product | `product.create`, `product.revise`, `product.bom`, `product.where_used` | A line has no unit, an unknown item or a duplicate designator; the product contains itself |
+| Catalogue | `catalogue.add`, `catalogue.prefer` | An attribute has no unit; `prefer` is called by an agent |
+| Offer | `offer.record`, `offer.approve_alternate`, `offer.compare` | No capture stored; no validity period declared; an agent approves |
+| Cost | `cost.roll_up` | Never refused; returns complete or incomplete with what is missing |
+| Design | `design.submit`, `design.rebuild`, `design.check` | The rebuild differs from declared outputs; the source kind is undeclared; the worker is not pinned |
+| Interface | `interface.define`, `interface.check` | A side names geometry that does not exist |
+| Study | `study.open`, `study.add_candidate`, `study.conclude`, `study.choose` | No budget; budget spent; `choose` by an agent below the level that allows it |
+| Requirements | `requirement.add` and `requirement.confirm` on a product; `verification.matrix` | As today |
+| Build | `build.start`, `build.set_status`, `build.as_built` | The product revision is below `prototype`; a status is set to `received` or `made` by an agent |
+| Gate | `gate.check`, `gate.decide` | Evidence missing or stale; an open assumption; `decide` without a named person where one is required |
+| Exchange | `product.import`, `product.export` | An imported quantity is not a number with a unit |
+
+`product.import` and `product.export` read and write cad-to-bom's `bom.toml`, CSV and Markdown tables. Import creates lines and catalogue items and reports each value it refused. Internal records use our own schema; these are exchange formats only ([standards at the edges](03-data-model.md#standards-at-the-edges)).
+
+`product.import` also reads a STEP assembly, once an exact-geometry worker can read the assembly tree (build step 6). It makes one line per distinct part, with the quantity from the number of instances and the placement from each instance's position. Parts are matched by geometry, not by name, so two copies with different names are one line and two different parts with one name are two. This is the direct route from CAD to a bill of materials: nobody types the made parts in.
+
+## Surfaces
+
+| Surface | Use | When |
+|---|---|---|
+| `lsh` | Staff and scripts | With each build step |
+| MCP and HTTP | Our own agents, then customers' agents with narrower permissions | After the internal commands are proven. A customer could develop an assembly with the same commands (principle 9); see [decision 2](#decisions-for-mario) |
+| Mac app | A Products section: structure, costed BOM, verification matrix, build checklist, review packets | After build steps 1 to 3 |
+
+## Build order
+
+Ordered by dependency. Each step ends with a proof, not a date. Steps 1 to 4 need only what is built today, so they do not wait for roadmap phase 3.
+
+| Step | Build | Depends on | Exit proof |
+|---|---|---|---|
+| 1 | Products, product revisions, lines, nesting, where-used, engineering BOM | Phase 0 | A product of imported parts replays from the log. A new part revision gives a new product revision. Where-used finds every product that uses a part |
+| 2 | Catalogue items, offers with captures, attribute comparison, alternates, costed and sourcing BOM, import and export | Step 1, phase 2 quotes | A roll-up matches a hand calculation, ex GST and incl GST. A line with no price makes the total incomplete. An expired offer is flagged. An agent's attempt to approve an alternate is refused |
+| 3 | Builds, line status, as-built BOM, assembly procedure through the run ledger | Step 2, run ledger | One unit is built on paper from fixtures: every line has a recorded source, a substitution appears as a deviation, and the hub computes the difference from the engineering BOM |
+| 4 | Product requirements, verification matrix, assumptions and batched questions | Step 1 | A requirement shows verified only with evidence for the exact hashes, and goes stale on a change. A different answer to an assumption marks its dependents stale |
+| 5 | Design submissions: sandboxed rebuild, parameters, predictions, source kinds. First product tasks in the suite | Roadmap phase 3 worker | The same source and versions give the same digests. A submission whose outputs differ from the rebuild is refused. A stand-in agent takes a brief to a checked candidate |
+| 6 | Interfaces, assembly checks and STEP assembly import | Step 5, an exact-geometry worker | Fixture assemblies with a known clash, a wrong hole pattern, a short screw and a known mass each give the expected result, and each check fails on its planted fault. A STEP assembly imports with the right lines and quantities |
+| 7 | Design studies, ranking, budgets, review packet | Steps 4 and 6 | A stand-in agent submits 50 candidates. The hub ranks them, gives the failed ones zero, stops at the budget and produces a packet that lists what is not proven |
+| 8 | Structural checks through FieldCraft; design experiments and practices | Step 6, FieldCraft steps, R&D harness | A simulated design experiment concludes and promotes a practice labelled simulated. A lookup returns it for matching conditions |
+| 9 | Maturity gates and change impact | Steps 3, 4 and 7 | A gate refuses with an open assumption or stale evidence. A change marks exactly the dependent evidence stale |
+| 10 | Design classes, autonomy levels, the full product task suite | Step 7, the agent runtime, a live model started by a person | The suite runs on two models. A level changes only with recorded results and a named person, and drops when a version changes |
+| 11 | Mac app Products section; MCP and HTTP commands | Steps 1 to 3 for the first screens | The app shows what the hub returns and decides nothing |
+| 12 | First real product, built and measured | Step 9, a machine or an outside supplier | One product from brief to a measured unit, every step traceable by hash |
+| 13 | Further disciplines and processes | Step 12 | An external artifact kind becomes a native record without changing a stored product revision |
+
+The [aids held in reserve](#aids-held-in-reserve) are not steps. Each is built only when its trigger is met.
+
+## What is and is not proven
+
+| Proven | Not proven |
+|---|---|
+| Nothing on this page. It is a proposal | Everything on this page |
+| The records it reuses are built and tested: parts, revisions, artifacts, requirements, evidence, quotes, experiments, practices, procedures and runs | That those records carry product work without change |
+| | That any current model can do the design work this page plans for |
+| | That assembly checks on vendor models predict what real bought parts do |
+| | Costs from supplier listings against what was actually paid |
+| | Behaviour with many agents writing to one tenant at once |
+
+## What this is not
+
+- Not a purchasing system. It records offers and statuses. It places no orders.
+- Not a product lifecycle management suite or an ERP. It holds what the harness needs to prove a product, and exchanges the rest.
+- Not a mesh generator. Text-to-CAD here means an agent producing exact, rebuildable geometry that the harness then checks.
+- Not a safety or compliance approval. Product safety law, electrical safety and standards testing for anything sold are outside this software. A product revision can carry an open question for them that blocks the `production` gate.
+
+## Decisions for Mario
+
+Each has a default that holds until Mario says otherwise. They are also listed in [open questions](14-open-questions.md#for-mario).
+
+| # | Decision | Default |
+|---|---|---|
+| 1 | Is the scope on this page right: whole products, every stage, any process and discipline as data? | Yes, as written |
+| 2 | May customers' agents develop assemblies with these commands, or is this internal only? | Internal tenant first. The commands are written customer-agnostic so the answer can change without a rewrite |
+| 3 | Which product is the first real one (step 12)? | None chosen. Fixture products until Mario names one |
+| 4 | Which processes get a declared profile first, beyond the mills? | None. A process without a profile is `buy_custom` |
+| 5 | Which suppliers and marketplaces may agents search? | None preset. Declared per tenant |
+| 6 | May the capture of a supplier's listing be stored as evidence? | Yes, privately, never shown outside the tenant. Needs a lawyer's view |
+| 7 | Who may approve an alternate, set a preferred item and decide a gate? | Any named person, never an agent. No second-person rule yet |
+| 8 | What is the highest design autonomy level any class may reach? | D2 until real builds exist, then by decision |
+| 9 | May an agent ever place an order? | No, until the mandates of roadmap phase 8 exist |
+| 10 | Are failed candidates' rebuilt files kept forever, or only their source and report? | Kept. Revisit when storage is measured |
+| 11 | Are electronics and firmware in the first version? | As external artifacts only |
+| 12 | Build order: steps 1 to 4 now, alongside roadmap phase 3, or after it? | Alongside. They need only what is built |
