@@ -30,6 +30,7 @@ use crate::shop::{MachineProfile, PriceBook};
 use crate::sourcing::{Env, SourcingCommand};
 use crate::state::TenantState;
 use crate::units::LengthUnit;
+use crate::verification::VerificationCommand;
 
 mod shop_commands;
 
@@ -202,6 +203,16 @@ impl Command {
         Self::Product(ProductCommand::Build(BuildCommand::Finish { .. })) => "build.finish",
         Self::Product(ProductCommand::Build(BuildCommand::AsBuilt { .. })) => "build.as_built",
         Self::Product(ProductCommand::Build(BuildCommand::DraftProcedure { .. })) => "build.draft_procedure",
+        Self::Product(ProductCommand::Verify(VerificationCommand::AddRequirement { .. })) => "product.requirement.add",
+        Self::Product(ProductCommand::Verify(VerificationCommand::ConfirmRequirement { .. })) => "product.requirement.confirm",
+        Self::Product(ProductCommand::Verify(VerificationCommand::WithdrawRequirement { .. })) => "product.requirement.withdraw",
+        Self::Product(ProductCommand::Verify(VerificationCommand::RunChecks { .. })) => "verification.check",
+        Self::Product(ProductCommand::Verify(VerificationCommand::RecordResult { .. })) => "verification.record",
+        Self::Product(ProductCommand::Verify(VerificationCommand::Matrix { .. })) => "verification.matrix",
+        Self::Product(ProductCommand::Verify(VerificationCommand::RecordAssumption { .. })) => "assumption.record",
+        Self::Product(ProductCommand::Verify(VerificationCommand::RestOn { .. })) => "assumption.rest_on",
+        Self::Product(ProductCommand::Verify(VerificationCommand::AnswerAssumption { .. })) => "assumption.answer",
+        Self::Product(ProductCommand::Verify(VerificationCommand::ListAssumptions { .. })) => "assumption.list",
         Self::Product(ProductCommand::Import { .. }) => "product.import",
         Self::Product(ProductCommand::Export { .. }) => "product.export",
         Self::Product(ProductCommand::Sourcing(SourcingCommand::AddCatalogueItem { .. })) => "catalogue.add",
@@ -243,6 +254,7 @@ impl Command {
                     | Self::GetCapabilities
                     | Self::Product(ProductCommand::Sourcing(SourcingCommand::RollUp { .. }))
                     | Self::Product(ProductCommand::Export { .. })
+                    | Self::Product(ProductCommand::Verify(_))
             )
     }
 }
@@ -894,6 +906,7 @@ impl Hub {
                     command,
                     ProductCommand::Sourcing(SourcingCommand::RollUp { .. })
                         | ProductCommand::Export { .. }
+                        | ProductCommand::Verify(_)
                 ) {
                     for (digest, quote) in &state.quotes {
                         if shop_commands::quote_status(state, shop, quote, now_ms)? == "valid" {
