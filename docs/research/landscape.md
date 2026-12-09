@@ -1,12 +1,14 @@
 ---
 title: "3D engineering harness landscape"
 status: Current
-last_updated_utc: "2026-11-27"
+last_updated_utc: "2026-12-10"
 ---
 
 # 3D engineering harness landscape
 
 Research for the proprietary Lightspeed OS engineering harness, not a procurement or implementation decision. **Adopt** means carry the pattern or interface forward, not vendor the implementation; **learn** means examine or spike; **ignore** means outside the initial harness boundary. An opened official page or archive confirms identity, not performance, source availability, or shop readiness. Attachment claims are not independent measurements. See the [code-review index](code-reviews/README.md) for implementation evidence.
+
+**Note, 2026-12-10:** Mario archived the in-house machining engine. A person now makes machine programs in the machine maker's CAM software ([Vendor CAM and handoff](../20-vendor-cam-and-handoff.md)). The rows below are kept as written. Where a row treats camlib, FreeCAD CAM, OpenCAMLib or post profiles as a model, comparator or input for our own CAM, post or verification, that role has lapsed.
 
 ## Design, machining, and operations
 

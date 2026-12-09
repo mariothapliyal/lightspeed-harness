@@ -1,7 +1,7 @@
 ---
 title: "Harness: evaluation"
 status: Current
-last_updated_utc: "2026-12-04"
+last_updated_utc: "2026-12-10"
 ---
 
 # Evaluation
@@ -16,13 +16,14 @@ Without measurement, a harness change is a guess. The evaluation suite is built 
 |---|---|---|
 | Unit and property tests | Each command and worker; hostile input never crashes | Every change |
 | Geometry fixtures | Known parts with expected volume, area, centre of mass, from hand maths and a second kernel | Every change |
-| CAM fixtures | Frozen jobs with expected findings and decoded programs | Every change |
+| Frozen engine code | Workspace tests of `crates/harness-kinematics` and `crates/harness-cutting`. CAM fixtures with decoded programs were archived with the machining engine on 2026-12-10 | Every change |
 | Tool contract tests | Every tool returns the standard result shape and useful errors on bad input | Every change |
 | Harness tests with stand-in models | The loop, recovery, stall, crash and gates, with scripted fake agents | Every change |
 | Agent task suite | Real model turns on fixed tasks, scored | On model, prompt, skill or tool changes |
+| CAM seat reference cases (planned, not built) | An agent programs a part in the vendor CAM software from the same handoff package a person used; the result is compared with the person's program ([the test](20-vendor-cam-and-handoff.md#the-test)) | On a model change, per class of part |
 | Red-team suite | Injection in files, cross-tenant requests, unsafe release attempts | On every release |
 | Simulator runs | Full pipeline to simulated devices | Nightly |
-| Machine qualification | Dry run, test cut, measurement | Per machine profile or post change |
+| Machine qualification | Dry run, test cut, measurement ([qualifying a machine and its CAM](20-vendor-cam-and-handoff.md#qualifying-a-machine-and-its-cam)) | Per machine profile, and on any change of CAM software version, post or machine configuration |
 | Production evidence | Real jobs: yield, quote accuracy, findings | Continuous |
 
 Tests never call a real model unless a person starts them, following Backplane's rule. Stand-ins keep the suite fast, free and repeatable.

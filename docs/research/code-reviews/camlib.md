@@ -1,7 +1,7 @@
 ---
 title: "Code review: camlib"
 status: Current
-last_updated_utc: "2026-11-27"
+last_updated_utc: "2026-12-10"
 ---
 
 # camlib
@@ -13,7 +13,7 @@ last_updated_utc: "2026-11-27"
 | Licence | MIT |
 | Language | Rust engine (about 74,000 lines in `src/`), Python API, PyO3 bindings |
 | What we ran | The Rust test suite: 513 passed, 5 ignored, in about 4 minutes. Python tests and examples were not run. |
-| Decision | **Adopt the design. Evaluate the code as the CAM core behind an isolation boundary.** |
+| Decision | **Adopt the design. Evaluate the code as the CAM core behind an isolation boundary.** Superseded on 2026-12-10: Mario archived the in-house machining engine ([Vendor CAM and handoff](../../20-vendor-cam-and-handoff.md)), so this role has lapsed. |
 
 ## What it is
 
@@ -62,7 +62,7 @@ It is the single most relevant code base in the archive for the manufacturing ha
 ## What does not work, or is not proven
 
 - **No real machine has run its output.** This is the README's own warning.
-- **No 4-axis or 5-axis.** Our ToolDance #1 has a 5-axis kit, so camlib cannot cover it today.
+- **No 4-axis or 5-axis.** Our ToolDance X1 has a 5-axis kit, so camlib cannot cover it today.
 - **No machine connection.** It writes files only. Sending a program is our job.
 - **No CAD kernel and no STEP parsing.** Geometry comes from the caller, optionally through a CadQuery adapter.
 - **It cannot know the physical setup.** Work offsets, tool lengths and clamp positions are premises. A probing cycle records a premise; it does not feed the measured value back.

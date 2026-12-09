@@ -1,7 +1,7 @@
 ---
 title: "Existing Lightspeed OS and Panacea assets"
 status: Current
-last_updated_utc: "2026-11-27"
+last_updated_utc: "2026-12-10"
 ---
 
 # Existing Lightspeed OS and Panacea assets
@@ -39,4 +39,4 @@ Reference implementation: `Quoting-engine` at `e5e0292`. Paths below are relativ
 
 ## Build above, not inside, the quoting core
 
-Missing today: versioned design/constraint/artifact graph, model-neutral agent loop and sandbox, dimensional/GD&T checks, feature identity and change tracking, offline CAM/post/independent verification, calibrated device capability, formal approval/release, project tenancy/access, export and retention, and engineering task evaluation. Start by proving a revision can move from intake through checked design and quote with links back to evidence. Then exercise R&D and customer-agent routes over the same contracts, before considering any machine release. Every customer quote should show all applicable costs in its price calculation, ex GST first with incl GST alongside; do not expose the internal cost breakdown to customers unless the product policy changes.
+Missing today: versioned design/constraint/artifact graph, model-neutral agent loop and sandbox, dimensional/GD&T checks, feature identity and change tracking, a handoff package for vendor CAM and records of the programs made there, calibrated device capability, formal approval/release, project tenancy/access, export and retention, and engineering task evaluation. This list first named offline CAM, post and independent verification; those were archived with the in-house machining engine on 2026-12-10 ([Vendor CAM and handoff](../20-vendor-cam-and-handoff.md)). Start by proving a revision can move from intake through checked design and quote with links back to evidence. Then exercise R&D and customer-agent routes over the same contracts, before considering any machine release. Every customer quote should show all applicable costs in its price calculation, ex GST first with incl GST alongside; do not expose the internal cost breakdown to customers unless the product policy changes.

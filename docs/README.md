@@ -1,16 +1,16 @@
 ---
 title: "Lightspeed engineering harness"
 status: Current
-last_updated_utc: "2026-12-07"
+last_updated_utc: "2026-12-10"
 ---
 
 # Design documentation
 
 Want to run the harness? Start with [Getting started](getting-started.md).
 
-These documents plan the engineering-agent harness for Lightspeed OS: the software that lets AI agents design, check, quote, plan and release machined parts, and develop whole products, for our own R&D and for customers' agents.
+These documents plan the engineering-agent harness for Lightspeed OS: the software that lets AI agents design, check and quote machined parts, hand each finished part to a person who makes the machine program in the machine maker's CAM software, and develop whole products, for our own R&D and for customers' agents.
 
-**Status: phases 0–2, multi-axis engine steps 1–3, cutting maths, the R&D harness records, run ledger steps 1–7 (plus step 8 tooling), FieldCraft steps 1–3, the Python runner and workers, and product development steps 1–10, 3b and 11 (the gateway tools and the Mac app Products screens) are built. Product development steps 12 and 13 are not started. No real model and no real FieldCraft run has been used ([limits of proof](19-product-development.md#limits-of-proof)).** No design decision here is final until Mario approves it.
+**Status: phases 0–2, multi-axis engine steps 1–3 and cutting maths (built, now frozen; the engine they belonged to was archived on 2026-12-10), the R&D harness records, run ledger steps 1–7 (plus step 8 tooling), FieldCraft steps 1–3, the Python runner and workers, and product development steps 1–10, 3b and 11 (the gateway tools and the Mac app Products screens) are built. Product development steps 12 and 13 are not started. No real model and no real FieldCraft run has been used ([limits of proof](19-product-development.md#limits-of-proof)).** No design decision here is final until Mario approves it.
 
 ## What a harness is
 
@@ -25,7 +25,7 @@ A model on its own only produces text. A harness is everything around it that tu
 | 3 | [Data model](03-data-model.md) | What is stored, and how is every result traced? |
 | 4 | [Tools and agent loop](04-tools-and-agent-loop.md) | What can an agent call, and how is each call wrapped? |
 | 5 | [Geometry and CAD](05-geometry-and-cad.md) | How are parts represented, edited and checked? |
-| 6 | [CAM and verification](06-cam-and-verification.md) | How does a part become a checked machine program? |
+| 6 | [CAM and verification](06-cam-and-verification.md) | Archived on 2026-12-10. How the in-house machining engine would have made a checked machine program. |
 | 7 | [Devices and MHS](07-devices-and-mhs.md) | How do we stay independent of any machine? |
 | 8 | [Customer agents](08-customer-agents.md) | How do outside agents order and optimise parts? |
 | 9 | [Safety and release](09-safety-and-release.md) | What stops a bad program reaching a machine? |
@@ -34,11 +34,12 @@ A model on its own only produces text. A harness is everything around it that tu
 | 12 | [Security, tenancy and observability](12-security-tenancy-observability.md) | How is customer IP protected and every action recorded? |
 | 13 | [Roadmap](13-roadmap.md) | What do we build first, and what do we adopt? |
 | 14 | [Open questions](14-open-questions.md) | What needs Mario's decision or more evidence? |
-| 15 | [Multi-axis machining engine](15-multi-axis-engine.md) | How are 4-axis, 3+2 and 5-axis planned and verified? |
+| 15 | [Multi-axis machining engine](15-multi-axis-engine.md) | Archived on 2026-12-10. How the in-house engine would have planned and verified 4-axis, 3+2 and 5-axis work. |
 | 16 | [R&D harness](16-rnd-harness.md) | How are machining experiments run, judged and turned into practices? |
 | 17 | [Run ledger](17-run-ledger.md) | How is what a run actually did recorded beside what it planned to do? |
-| 18 | [FieldCraft analysis](18-fieldcraft.md) | How does part and fixture analysis feed R&D, DFM, workholding and planning? |
+| 18 | [FieldCraft analysis](18-fieldcraft.md) | How does part and fixture analysis feed R&D, DFM, workholding and the handoff package? |
 | 19 | [Product development](19-product-development.md) | How does a whole product go from an idea, through text-to-CAD, sourcing and cost, to a built and tested unit? |
+| 20 | [Vendor CAM and handoff](20-vendor-cam-and-handoff.md) | How does a finished part get to the machine when a person does CAM in the maker's software? |
 
 ## Research behind the design
 

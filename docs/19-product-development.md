@@ -1,7 +1,7 @@
 ---
 title: "Harness: product development"
 status: Steps 1 to 10, 3b and step 11 (gateway tools and Mac app Products screens) built and tested; steps 12 and 13 not started
-last_updated_utc: "2026-12-09"
+last_updated_utc: "2026-12-10"
 ---
 
 # Product development: spec and plan
@@ -326,7 +326,7 @@ The kinds are data. If models stop writing scripts and start writing exact geome
 
 Checks are deterministic workers. Each writes evidence tied to the exact hashes it read, and findings with locations. Three rules apply to all of them:
 
-1. **A check that cannot decide returns "uncertain", which blocks like a failure**, as in [CAM and verification](06-cam-and-verification.md#rules). A check that did not run is not a pass.
+1. **A check that cannot decide returns "uncertain", which blocks like a failure.** A check that did not run is not a pass.
 2. **Numbers come from geometry, never from a picture.** A render shows arrangement and appearance to a person or a model. It is never evidence for a dimension, a clearance or a fit.
 3. **Every check has a planted-fault fixture.** A check is in use only while a test shows it failing on a known fault. A check that has never failed proves nothing.
 

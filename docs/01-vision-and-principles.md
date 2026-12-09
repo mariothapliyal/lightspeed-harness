@@ -1,7 +1,7 @@
 ---
 title: "Harness: vision and principles"
 status: Current
-last_updated_utc: "2026-12-04"
+last_updated_utc: "2026-12-10"
 ---
 
 # Vision and principles
@@ -20,7 +20,7 @@ It must not depend on any one AI model, CAD program, CAM engine or machine.
 
 The landscape review found many products that generate geometry and few that prove a result is correct. The open code confirms it: Backplane and SolidCraft give agents good CAD tools but check with digests and pictures; CADGenBench scores shape but not tolerances or machining; camlib checks toolpaths rigorously but has never run on a real machine.
 
-The gap is a single chain of evidence from the customer's requirement to the measured part. A shop that owns machines can close that chain; a software-only company cannot. Every job we run adds to a record of what was planned, what was cut and what was measured, tied to exact revisions. That record is the long-term asset.
+The gap is a single chain of evidence from the customer's requirement to the measured part. A shop that owns machines can close that chain; a software-only company cannot. Every job we run adds to a record of what was designed, which program a person made for it, what was cut and what was measured, tied to exact revisions. That record is the long-term asset.
 
 ## Principles
 
@@ -41,11 +41,14 @@ Each principle names the evidence it came from.
 | 11 | **Every failure becomes a permanent test, rule or tool fix.** | Addy Osmani's ratchet |
 | 12 | **Say what is not proven.** Each release states its limits. | camlib "what is proven and what is not", Draftwright findings |
 
+**One stated exception, since 2026-12-10.** Principles 1, 3 and 5 do not reach inside a machine program. A person makes each program in the machine maker's CAM software, and the harness does not check it. The release gate checks that the required records exist, and a named person signs. Principle 12 applies instead: the docs and each release say that the program was not independently verified. See [Vendor CAM and handoff](20-vendor-cam-and-handoff.md#release-rule).
+
 ## What the harness is not
 
 - Not a chat window on top of a CAD program.
 - Not a mesh generator. Generated meshes are concept input only. Text-to-CAD in the harness means an agent producing exact, rebuildable geometry that the harness's own workers rebuild and check.
-- Not a machine controller. It hands verified programs to a controller through an adapter and a gate.
+- Not a machine controller. It hands a controller programs that a person made in the machine maker's CAM software, through an adapter and a release gate that checks the program's records ([Vendor CAM and handoff](20-vendor-cam-and-handoff.md#release-rule)).
+- Not a CAM system. It does not plan toolpaths, post programs or verify them. The in-house machining engine was archived on 2026-12-10.
 - Not a replacement for an engineer's sign-off on release, until evidence says a class of job can be released without one.
 
 ## Measures of success

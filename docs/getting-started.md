@@ -1,7 +1,7 @@
 ---
 title: "Getting started with the Lightspeed Harness"
 status: Current
-last_updated_utc: "2026-12-04"
+last_updated_utc: "2026-12-10"
 ---
 
 # Run the Lightspeed Harness on your laptop
@@ -82,6 +82,6 @@ You should see a text report with `"passed": true` and a hole with a `"diameter_
 
 ## What can’t run yet
 
-The ToolDance X1 isn’t due until March 2027. Until it arrives, you can check files and run software-only trials, but you can’t confirm the X1’s real limits, verify machine instructions (G-code) on its controller, or cut and measure a test part. This demo does not connect to a machine.
+The ToolDance X1 isn’t due until March 2027. Until it arrives, you can check files and run software-only trials, but you can’t confirm the X1’s real limits, run a program made in ToolDance Studio, or cut and measure a test part. The harness does not make or check machine programs; a person makes them in ToolDance Studio ([Vendor CAM and handoff](20-vendor-cam-and-handoff.md)). This demo does not connect to a machine.
 
 Connecting another program instead? See [customer server options](08-customer-agents.md#surfaces).

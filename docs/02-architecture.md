@@ -1,7 +1,7 @@
 ---
 title: "Harness: architecture"
 status: Current
-last_updated_utc: "2026-12-09"
+last_updated_utc: "2026-12-10"
 ---
 
 # Architecture
@@ -25,8 +25,8 @@ Solid boxes are built and tested on `main`; dashed boxes are on the roadmap. The
  Agent runtime     Engineering       Operations         Device layer
  (model loop,      workers           (quote, schedule,  (MHS adapters,
   context, skills,  (geometry, DFM,   cost, inventory)   release queue)
-  subagents)        CAM, verify,
-                    post, drawing)
+  subagents)        handoff,
+                    drawing)
         |                |                |                 |
  ------------------------+---------------------------------------------
  Stores          artifact store (content-addressed) | revision graph |
@@ -40,8 +40,8 @@ Solid boxes are built and tested on `main`; dashed boxes are on the roadmap. The
 | **Gateway** | Works out who is calling, for which tenant, with which permissions. | Customer agents are untrusted. Trust is decided before any command runs. |
 | **Hub** | Routes every command, applies policy, owns sessions and writes the event log. | One place for rules. Follows Backplane's hub. |
 | **Agent runtime** | Runs the model loop: builds context, calls the model, sends tool calls to the hub. | The model is swappable. The runtime never touches a store or a device directly. |
-| **Engineering workers** | Do the deterministic work: geometry, DFM, CAM, verification, posting, drawings. | Each is a pinned, sandboxed process, so a crash or licence boundary stays contained. |
-| **Operations** | Quoting, job costing, scheduling, inventory. | These are separate Lightspeed OS systems. The harness runs first: the job is costed from its verified plan, then scheduled. They connect through versioned contracts and never share code or a database. |
+| **Engineering workers** | Do the deterministic work: geometry, DFM, handoff packages, drawings. They do not make or check machine programs; a person makes those in vendor CAM ([Vendor CAM and handoff](20-vendor-cam-and-handoff.md)). | Each is a pinned, sandboxed process, so a crash or licence boundary stays contained. |
+| **Operations** | Quoting, job costing, scheduling, inventory. | These are separate Lightspeed OS systems. The harness runs first: the job is costed from the quote estimate, and from the recorded program's cycle time once a person has made the program, then scheduled. They connect through versioned contracts and never share code or a database. |
 | **Device layer** | Reads machines and sensors and delivers released programs. | Built on MHS. No other part can reach a device. |
 | **Stores** | Keep artifacts, revisions, evidence, events and memory. | Nothing is overwritten. |
 
@@ -65,13 +65,13 @@ Solid boxes are built and tested on `main`; dashed boxes are on the roadmap. The
 4. DFM workers check the part against declared machine capabilities and return findings.
 5. The agent proposes changes or options. Each accepted change creates a new revision.
 6. Operations quotes the chosen revision. The quote names the revision hash.
-7. On acceptance, CAM workers plan operations for a declared machine, simulate stock and verify.
-8. The post worker writes the program; an independent decoder checks it against the plan.
-9. The release gate checks that every required piece of evidence exists for these exact hashes, then asks for the approvals policy requires.
+7. On acceptance, agents prepare the [handoff package](20-vendor-cam-and-handoff.md#handoff-package) for the revision.
+8. A person makes the program in vendor CAM, attaches the vendor software's simulation result and records the program in the harness.
+9. The [release gate](09-safety-and-release.md#the-release-gate) checks that every required record exists for these exact hashes, then asks a named person to sign the release.
 10. The device layer delivers the program. Machine events flow back through MHS.
-11. Inspection results are attached to the same revision. Planned, cut and measured are now linked.
+11. Inspection results are attached to the same revision and program. Designed, programmed, cut and measured are now linked.
 
-Steps 1 to 6 are open to customer agents. Steps 7 to 11 are Lightspeed-side.
+Steps 1 to 6 are open to customer agents. Steps 7 to 11 are Lightspeed-side. Step 8 happens outside the harness, except for the program record. None of steps 7 to 11 is built.
 
 ## A standalone product
 
@@ -94,16 +94,16 @@ Decided by Mario: a Rust core with a Python agent side.
 | Part | Language | Reason |
 |---|---|---|
 | Hub, policy engine, stores, release gate | Rust | These are the safety boundary. Strong types, no garbage-collection pauses, one static binary. Backplane's hub and camlib's engine are both Rust. |
-| Machining engine | Rust | Geometry-heavy, safety-critical and performance-bound |
+| Archived machining engine code (`crates/harness-kinematics`, `crates/harness-cutting`) | Rust | Archived on 2026-12-10. The built code stays in the repository, frozen ([What stays in the repository](20-vendor-cam-and-handoff.md#what-stays-in-the-repository)) |
 | Other engineering workers | Whatever each engine needs, for example `solidcraft-cli` for CAD, and Python on OCCT for the build123d check | Workers are separate processes behind one contract |
 | Agent runtime, skills, evaluation | Python | Fast to change; where model tooling lives |
 | Contracts | One schema source that generates types for every language | No drift between hub, workers and clients |
 | Storage | An embedded database first, behind a store interface that a server database can replace | One site first, many later |
 
-Python throughout was the alternative. It is faster to start, but the machining engine's stock simulation and collision checks need native speed, and the safety boundary benefits most from compile-time checks.
+Python throughout was the alternative. It is faster to start, but the safety boundary benefits most from compile-time checks. The other reason given then, native speed for the machining engine's stock simulation and collision checks, lapsed when the engine was archived on 2026-12-10.
 
 ## Prior art inside Lightspeed
 
 The quoting engine already proves several ideas in working code: a customer agent surface over MCP and HTTP, records that carry source and uncertainty, a device layer with a permission ladder, swappable model slots and an append-only log. See [existing Lightspeed assets](research/existing-lightspeed-assets.md).
 
-The harness takes those ideas as proven patterns and builds them fresh to its own contracts. The hub, artifact store, revision graph, geometry and CAM workers, release gate and tenant boundary are new.
+The harness takes those ideas as proven patterns and builds them fresh to its own contracts. The hub, artifact store, revision graph, geometry workers, release gate and tenant boundary are new.

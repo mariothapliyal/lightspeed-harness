@@ -1,7 +1,7 @@
 ---
 title: "Harness: memory, context and models"
 status: Current
-last_updated_utc: "2026-11-27"
+last_updated_utc: "2026-12-10"
 ---
 
 # Memory, context and models
@@ -27,7 +27,7 @@ Different work needs different models:
 | Work | Needs | Likely route |
 |---|---|---|
 | Reading an email or drawing note | Cheap, fast, structured output | Small or local model |
-| Planning a part or a job | Strong reasoning, long context | Large model |
+| Planning a part or a handoff package | Strong reasoning, long context | Large model |
 | Looking at renders | Vision | Vision-capable model |
 | Checking | Independence from the maker | A different model or prompt, plus deterministic checks |
 | Private customer data | Confidentiality | Local model, or a provider under a no-training agreement |
@@ -70,7 +70,7 @@ Rules for memory:
 
 ## Learning from our own data
 
-Every job produces linked records: request, revisions, findings, plan, run, inspection. That is training and evaluation data no outside party has. Order of use:
+Every job produces linked records: request, revisions, findings, handoff package, program record, run, inspection. That is training and evaluation data no outside party has. Order of use:
 
 1. Better rules, skills and limits (cheap, reviewable).
 2. Better retrieval of similar past jobs.

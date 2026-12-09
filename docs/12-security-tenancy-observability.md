@@ -1,7 +1,7 @@
 ---
 title: "Harness: security, tenancy and observability"
 status: Current
-last_updated_utc: "2026-12-09"
+last_updated_utc: "2026-12-10"
 ---
 
 # Security, tenancy and observability
@@ -67,7 +67,7 @@ Every command writes an event with: caller, tenant, command, input hashes, outpu
 |---|---|
 | Trace of a session | See each model call, tool call and result |
 | History of a part | Every revision, finding, approval and run |
-| Replay | Re-run a job from its manifest and compare |
+| Replay | Re-run a part's commands from the event log and compare. Re-running a job from a job manifest was archived with the machining engine on 2026-12-10 |
 | Cost | Model and compute spend per part and per verified result |
 | Health | Stalls, crashes, stuck loops, gate refusals by cause |
 | Quality | Yield, quote accuracy, findings per job class |
@@ -76,4 +76,4 @@ Logs keep hashes and identifiers; large or sensitive content stays in the artifa
 
 ## Audit
 
-Any released program can be traced to its evidence and approvals. Any approval names a person. Any change to a policy, price rule, machine profile or device ladder rung is logged with who and why, which the MHS layer already does for ladder changes.
+Any released program can be traced to its program record, the vendor's simulation result, the other records its release relied on, and the named person who signed it. Any approval names a person. Any change to a policy, price rule, machine profile or device ladder rung is logged with who and why, which the MHS layer already does for ladder changes.

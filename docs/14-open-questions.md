@@ -1,7 +1,7 @@
 ---
 title: "Harness: open questions"
 status: Current
-last_updated_utc: "2026-12-08"
+last_updated_utc: "2026-12-10"
 ---
 
 # Open questions
@@ -14,10 +14,13 @@ Items that need Mario's decision, outside advice or more evidence. Nothing here 
 |---|---|
 | The harness is a standalone product in its own repository. | [Architecture](02-architecture.md) |
 | It is customer-agnostic, from hobbyists to industry professionals. | [Customer agents](08-customer-agents.md) |
-| It includes its own engine for 3-axis, 4-axis, 3+2 and simultaneous 5-axis. | [Multi-axis machining engine](15-multi-axis-engine.md) |
+| It included its own engine for 3-axis, 4-axis, 3+2 and simultaneous 5-axis. **Reversed on 2026-12-10:** the engine is archived, and its built code stays in the repository, frozen. | [Vendor CAM and handoff](20-vendor-cam-and-handoff.md) |
+| The harness does everything on the CAD side. The finished part goes to ToolDance Studio for CAM, which a person operates (2026-12-10). | [Vendor CAM and handoff](20-vendor-cam-and-handoff.md) |
+| An agent that controls the screen may later do CAM in ToolDance Studio in a person's place. It earns that seat one class of part at a time, by programming the same jobs a person already did and being compared with them. Planned, not built (2026-12-10). | [Vendor CAM and handoff](20-vendor-cam-and-handoff.md#an-agent-in-the-cam-seat) |
+| Release of a program rests on the vendor's check plus people: a program record with its hash, the vendor's simulation result, a dry run in air and a named person's sign-off. The harness does not independently verify a program (2026-12-10). | [Safety and release](09-safety-and-release.md#the-release-gate) |
 | The harness runs first, the job is costed from its output, then everything is scheduled. | [Roadmap](13-roadmap.md) |
 | It is proprietary for now. Open sourcing will be considered later. | This page |
-| Rust for the hub, gates and machining engine; Python for the agent side. | [Architecture](02-architecture.md) |
+| Rust for the hub and gates; Python for the agent side. The machining engine named here before is archived. | [Architecture](02-architecture.md) |
 | The harness is also an internal tool for developing Lightspeed's own products, with text-to-CAD. It is designed for models far better at text-to-CAD than today's, and it covers every stage of product R&D (2026-12-02). | [Product development](19-product-development.md) |
 
 ## For Mario
@@ -73,10 +76,13 @@ Items that need Mario's decision, outside advice or more evidence. Nothing here 
 
 | # | Unknown | How to find out |
 |---|---|---|
-| 4 | The ToolDance X1's G-code dialect, tool-centre-point behaviour in G-code, tilted-work-plane support, network access, probing and status output. See [public controller claims](15-multi-axis-engine.md#tooldance-x1-public-claims-development-preview-not-verified). | Maker's documentation, then the machine itself |
-| 5 | The X1's 5-axis kit axis names, trunnion design, pivot values and rotary limits. The [updated 4-axis kit](15-multi-axis-engine.md#tooldance-x1-4-axis-kit) has stated torque, work sizes and maximum load. | Maker's documentation, then measurement on the machine |
-| 5a | The X1's rotary sign convention, linear and rotary rates and accelerations, pole warning cone, travel margins and rotary centre height; whether the updated 4-axis kit's 6 N·m is holding or drive torque. | Maker's documentation, then qualification on the machine |
-| 6 | Which stock representation is accurate and fast enough for tilted tools | A measured comparison on fixed jobs |
+| 4 | The ToolDance X1's network access, probing and status output, and how it identifies the program it ran. See [ToolDance X1](07-devices-and-mhs.md#tooldance-x1). Its G-code dialect is no longer needed, because the harness writes and decodes no programs. | Maker's documentation, then the machine itself |
+| 5 | The X1's 5-axis kit axis names, trunnion design and rotary limits, for the machine profile that DFM reads. The [updated 4-axis kit](07-devices-and-mhs.md#4-axis-kit) has stated torque, work sizes and maximum load. | Maker's documentation, then measurement on the machine |
+| 5a | Whether the updated 4-axis kit's 6 N·m is holding or drive torque. | Maker's documentation |
+| 6 | What ToolDance Studio's simulation covers (holder, fixtures, machine bodies), and whether its result can be exported as a file to attach to a program record. See [Vendor CAM and handoff](20-vendor-cam-and-handoff.md#not-known). | The software itself, once it is available |
+| 6a | Whether simultaneous 5-axis work on precision mechanical parts is possible on the X1. ToolDance's statement offers it only for reliefs and sculptures. | Maker's documentation; third-party CAM with a ToolDance post |
+| 6b | Whether ToolDance Studio has an API or command line an agent could drive. None was found in public sources on 2026-12-10. The plan does not depend on one: an agent would use Studio's screens. | Maker's documentation |
+| 6c | Whether a screen-control agent can program parts in ToolDance Studio as well as a person, for which classes of part, and whether Studio's licence allows it. See [the test](20-vendor-cam-and-handoff.md#the-test). | Reference cases from a person's work, once Studio and the X1 are available |
 | 7 | How AP242 PMI is read across real STEP models: the Specify PMI worker is built and tested against v0.4.0, while SolidCraft had no PMI support at the reviewed commit and PMI coverage through OCCT with build123d has not been benchmarked | Run Specify PMI and OCCT through build123d against NIST AP242 test files |
 | 8 | How stable SolidCraft's face and feature references are across edits, on parts it built and on imported STEP | A fixture set of edits |
 | 9 | Which models are good enough for each slot | The agent task suite |
