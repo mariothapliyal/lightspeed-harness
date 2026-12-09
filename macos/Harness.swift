@@ -269,8 +269,10 @@ struct HarnessClient: Sendable {
     let tenant: String
     let actor: String
     let shop: String?
-    /// How long one `lsh` call may run before it is stopped.
-    var timeoutSeconds: Double = 60.0
+    /// How long one `lsh` call may run before it is stopped. Workspace calls
+    /// have no limit, since a worker may be given minutes; the one-shot
+    /// inspection sets one.
+    var timeoutSeconds: Double? = nil
     var cancelToken: ProcessCancelToken? = nil
 
     func with(tenant: String, actor: String? = nil) -> HarnessClient {
@@ -455,17 +457,21 @@ struct HarnessClient: Sendable {
 
         let timedOut = LockedFlag()
         let processBox = SendableBox(process)
-        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
-        timer.schedule(deadline: .now() + max(timeoutSeconds, 0.1))
-        timer.setEventHandler {
-            timedOut.set()
-            let proc = processBox.value
-            if proc.isRunning {
-                proc.terminate()
+        var timer: DispatchSourceTimer?
+        if let timeoutSeconds {
+            let source = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+            source.schedule(deadline: .now() + max(timeoutSeconds, 0.1))
+            source.setEventHandler {
+                timedOut.set()
+                let proc = processBox.value
+                if proc.isRunning {
+                    proc.terminate()
+                }
             }
+            source.resume()
+            timer = source
         }
-        timer.resume()
-        defer { timer.cancel() }
+        defer { timer?.cancel() }
 
         let stderrBox = LockedDataBox()
         let stderrHandleBox = SendableBox(stderrPipe.fileHandleForReading)
@@ -478,12 +484,12 @@ struct HarnessClient: Sendable {
         let data = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
         group.wait()
         process.waitUntilExit()
-        timer.cancel()
+        timer?.cancel()
 
         if cancelToken?.isCancelled == true {
             throw HarnessError.cancelled
         }
-        if timedOut.get() {
+        if timedOut.get(), let timeoutSeconds {
             throw HarnessError.message(
                 "The harness timed out after \(Int(timeoutSeconds.rounded())) seconds."
             )
