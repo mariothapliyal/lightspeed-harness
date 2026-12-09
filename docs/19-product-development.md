@@ -1,6 +1,6 @@
 ---
 title: "Harness: product development"
-status: Steps 1 to 6 and 3b built; the rest proposed
+status: Steps 1 to 7 and 3b built; the rest proposed
 last_updated_utc: "2026-12-02"
 ---
 
@@ -10,7 +10,7 @@ Product development is where agents and people take a whole product from an idea
 
 It is a module of this repository, not a separate product. It uses the same hub, event log, artifact store, tenant boundary and result shape as everything else.
 
-**Status: build steps 1 to 6 and 3b are built and tested. Everything else on this page is proposed.** [Built so far](#built-so-far) says exactly what exists. The page was written on 2026-12-02 from reading the documents and code at commit `a3e8ea5`. No design decision here is final until Mario approves it. Each [decision below](#decisions-for-mario) has a default that holds until Mario says otherwise.
+**Status: build steps 1 to 7 and 3b are built and tested. Everything else on this page is proposed.** [Built so far](#built-so-far) says exactly what exists. The page was written on 2026-12-02 from reading the documents and code at commit `a3e8ea5`. No design decision here is final until Mario approves it. Each [decision below](#decisions-for-mario) has a default that holds until Mario says otherwise.
 
 Mario's instructions of 2026-12-02, which this page is designed around:
 
@@ -521,7 +521,7 @@ Names are indicative. Every command returns the standard [result shape](04-tools
 | Cost | `cost.roll_up`, `cost.estimate` | No sourcing policy is declared, or no build quantity is given. Otherwise it returns complete or incomplete with what is missing |
 | Design | `design.submit`, `design.rebuild`, `design.show` | The rebuild does not produce exactly the declared outputs; an output sent with the submission differs from the rebuild; an output is not a valid solid; a script with no design worker configured; a parameter outside its range or with no unit |
 | Assembly | `interface.define`, `assembly.check`, `assembly.show`, `assembly.import_step` | An interface whose two sides are one line, or with no holes; a line with placements that do not number its quantity, or a rotation that is not one; no assembly worker configured; a worker whose facts do not cover every instance |
-| Study | `study.open`, `study.add_candidate`, `study.conclude`, `study.choose` | No budget; budget spent; `choose` by an agent below the level that allows it |
+| Study | `study.open`, `study.add_candidate`, `study.conclude`, `study.choose`, `study.show` | No budget; budget spent; `choose` by an agent below the level that allows it |
 | Requirements | `product.requirement.add`, `product.requirement.confirm`, `product.requirement.withdraw`, `verification.check`, `verification.record`, `verification.matrix` | A requirement confirmed by an actor the sourcing policy does not name; a result for a proposal, for another product's revision, or typed in for a hub check; an inspection or test without a built unit of that exact revision and its stored data |
 | Assumptions | `assumption.record`, `assumption.rest_on`, `assumption.answer`, `assumption.list` | An answer from an actor the policy does not name; a second answer |
 | Build | `build.start`, `build.set_status`, `build.receive`, `build.assign_serials`, `build.install`, `build.where_lot`, `build.substitute`, `build.plan_assembly`, `build.confirm_assembly`, `build.finish`, `build.as_built`, `build.draft_procedure` | A status that cannot follow the current one; `received` or `made` without a source, or by an actor the sourcing policy does not name; a source for a different item; `finish` with a line still open. Later: the product revision is below `prototype` |
@@ -553,7 +553,7 @@ Ordered by dependency. Each step ends with a proof, not a date. Steps 1 to 4 and
 | 4 (built) | Product requirements, verification matrix, assumptions and batched questions | Step 1 | A requirement shows verified only with evidence for the exact hashes, and goes stale on a change. A different answer to an assumption marks its dependents stale |
 | 5 (built; the product task suite is one stand-in task) | Design submissions: sandboxed rebuild, parameters, predictions, source kinds. First product tasks in the suite | Roadmap phase 3 worker | The same source and versions give the same digests. A submission whose outputs differ from the rebuild is refused. A stand-in agent takes a brief to a checked candidate |
 | 6 (built: five checks; clearance, envelope, tolerance stack, motion and access are not) | Interfaces, assembly checks and STEP assembly import | Step 5, an exact-geometry worker | Fixture assemblies with a known clash, a wrong hole pattern, a short screw and a known mass each give the expected result, and each check fails on its planted fault. A STEP assembly imports with the right lines and quantities |
-| 7 | Design studies, ranking, budgets, review packet | Steps 4 and 6 | A stand-in agent submits 50 candidates. The hub ranks them, gives the failed ones zero, stops at the budget and produces a packet that lists what is not proven |
+| 7 (built) | Design studies, ranking, budgets, review packet | Steps 4 and 6 | A stand-in agent submits 50 candidates. The hub ranks them, gives the failed ones zero, stops at the budget and produces a packet that lists what is not proven |
 | 8 | Structural checks through FieldCraft; design experiments and practices | Step 6, FieldCraft steps, R&D harness | A simulated design experiment concludes and promotes a practice labelled simulated. A lookup returns it for matching conditions |
 | 9 | Maturity gates and change impact | Steps 3, 4 and 7 | A gate refuses with an open assumption or stale evidence. A change marks exactly the dependent evidence stale |
 | 10 | Design classes, autonomy levels, the full product task suite | Step 7, the agent runtime, a live model started by a person | The suite runs on two models. A level changes only with recorded results and a named person, and drops when a version changes |
@@ -729,6 +729,37 @@ What was run by hand on 2026-12-02, on one Mac, through `lsh` with both workers 
 | Planted wrong pattern: base holes 2 mm closer | `interface` failed: 0 of 4 pairs in line. `fastener` was uncertain, not passed |
 | A STEP assembly of one base and three stacked covers | Imported as two lines, quantities 1 and 3, and passed `completeness` and `interference` |
 
+Step 7 is in `crates/harness-core/src/study.rs`, with its proof in `crates/harness-core/tests/study.rs` and one test in `crates/harness-cli/tests/cli.rs`.
+
+| Command | `lsh` form | What it does |
+|---|---|---|
+| `study.open` | `lsh study open <id> <study.json>` | Opens a study: the product, the question, the fixed requirements, the measures to rank by (most important first) and the budget |
+| `study.add_candidate` | `lsh study add <id> <revision> [--note <text>] [--worker-seconds <n>] [--model-cents <n>]` | Adds a product revision as a candidate. The hub runs each fixed requirement's check on it, records each result, and computes each measure. The reply says whether it will be ranked, and why not |
+| `study.conclude` | `lsh study conclude <id> [--out <packet.md>]` | Ranks the candidates, names the finalists, stores the review packet and closes the study |
+| `study.choose` | `lsh study choose <id> <revision>` | A named person picks one of the finalists |
+| `study.show` | `lsh study show <id>` | The candidates, the ranking so far and the budget used |
+
+How a candidate is judged, all by the hub when it is added:
+
+- **Gates.** A fixed requirement is a confirmed requirement of the product with a check the hub runs. A candidate that does not pass every one is kept on record with the reason and is not ranked. A check that is uncertain does not pass.
+- **Measures built:** `cost_at` a build quantity (the complete cost to buy, ex GST), `lead_time_at` a build quantity, `mass` (from the latest assembly check) and `distinct_items`. Each is declared with `lower` or `higher` is better. A candidate with a measure the hub cannot compute, such as a cost with an unpriced line, is not ranked.
+- **An assumption answered differently** under a candidate means it is not ranked. An open assumption does not stop ranking; the packet lists it.
+- **Ranking** is by the measures in their declared order, then by hash, so it never depends on the order candidates arrived. **Finalists** are the ranked candidates that no other candidate beats on every measure.
+- **The conclusion is checked on replay:** it must be exactly what the recorded evaluations give.
+
+The budget has no default. A study states the most candidates it takes and how many minutes it stays open, and may limit worker time and model spend. The hub counts candidates and time itself. Worker time and model spend are summed from what callers report with each candidate, and are labelled as reported.
+
+The review packet is Markdown generated by the hub from records, stored as an artifact. Its sections, in order: what is not proven; the finalists side by side with their measures; each finalist's verification matrix; open questions and assumptions; the candidates not ranked, with why; the full ranking. "What is not proven" always says that costs are from offers and quotes, not money paid, and for each finalist names every requirement not verified by measurement, each open assumption, whether a unit was built, and whether an assembly check ran and what it left uncertain.
+
+Limits of steps 1 to 7:
+
+- **Gates are the fixed requirements, nothing else.** A study does not run the assembly checks; it reads the latest run. So a study that should refuse clashing candidates needs a `no_interference` requirement among its fixed ones, and `assembly.check` run on each candidate first.
+- **A measure is one of four.** Part count, setups and deflection are not measures yet.
+- **The packet has no renders and no comparison with a baseline.** It says so.
+- **Choosing is a person only.** No design autonomy level lets a rule choose (step 10).
+- **The hub adds candidates one at a time** under the tenant's write lock. Checks that need a worker run before the candidate is added, outside the lock; the study itself was not tried with many agents at once.
+- Reported worker time and model spend are not observed.
+
 Limits of steps 1 to 6:
 
 - **Assembly checks not built:** declared clearances between named items, envelope, tolerance stack, motion through a joint's range, and tool access to fasteners. Press fits are not excepted, so an intended interference shows as a clash.
@@ -780,7 +811,8 @@ Limits of steps 1 to 4:
 
 | Proven | Not proven |
 |---|---|
-| Step 1, by tests: a product replays from the log and stays in its tenant; the same lines give the same hash; a refused command writes nothing; a product cannot contain itself; flattened totals match a hand calculation; where-used finds direct and nested uses | Steps 7 to 13, which are a proposal |
+| Step 1, by tests: a product replays from the log and stays in its tenant; the same lines give the same hash; a refused command writes nothing; a product cannot contain itself; flattened totals match a hand calculation; where-used finds direct and nested uses | Steps 8 to 13, which are a proposal |
+| Step 7, by tests: a stand-in agent adds 50 candidates; the hub's ranking, finalists and unranked list equal an independent calculation; candidates that fail a fixed requirement or have an unknown cost are kept and not ranked; the 51st is refused; a study stops at its minutes and at reported spend; the packet is stored and says what is not proven before the finalists; only a named person chooses, and only a finalist; the conclusion replays | A study with a live model, or with many agents at once. Whether a person can decide from the packet in minutes |
 | Step 6, by tests: a sound assembly passes; a clash, a wrong hole pattern and a short screw each fail the right check and only that check; a known mass comes out; an unplaced line, an unlisted thread and a revision nobody checked are uncertain, not passed; a STEP assembly imports as one line per distinct part with the right quantities and placements; a worker whose facts do not cover every instance is not believed. By hand: the same cases with real geometry (above) | The real worker on anything but boxes with round holes. The clearance table against the standard. Checks on a real product |
 | Step 5, by tests: the same source and worker give the same files, and the same submission; a changed parameter gives a new candidate whose revision names the old one; an output sent with a submission that differs from the rebuild is refused; what is declared must be exactly what is produced; a prediction that misses is a finding; a worker whose output drifts is caught by a rebuild; a failing, slow or misdeclared worker is refused with its reason; on macOS the sandbox keeps a worker inside its work area | That any live model can write source this contract accepts. Repeatable bytes for real designs. The sandbox against a determined attacker: it was tried with one script, not audited |
 | Step 3b, by tests: a two-unit build takes one line in two deliveries from two lots and is in hand only at the second; the as-built view names the lot in each unit; a lookup from a lot finds the build and both units; an install cannot exceed what a lot delivered or what a unit takes; the drafted procedure follows the confirmed order with a tool per step | Use on a real build. Whether people keep installs up to date by hand |

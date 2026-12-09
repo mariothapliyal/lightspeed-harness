@@ -21,6 +21,7 @@ use crate::ids::{ActorId, CatalogueId, Digest, PartId, ProductId};
 use crate::result::ToolResult;
 use crate::sourcing::{Env, SourcingCommand, SourcingEvent, SourcingState};
 use crate::state::{TenantState, MAX_FIELD_LEN};
+use crate::study::{StudyCommand, StudyEvent, StudyState};
 use crate::verification::{VerificationCommand, VerificationEvent, VerificationState};
 
 /// Maximum number of lines in one product revision.
@@ -301,6 +302,10 @@ pub enum ProductEvent {
     Assembly {
         record: AssemblyEvent,
     },
+    /// A design study, a candidate, a conclusion or a choice.
+    Study {
+        record: StudyEvent,
+    },
 }
 
 impl ProductEvent {
@@ -321,6 +326,7 @@ impl ProductEvent {
             Self::Verification { record } => record.artifact().into_iter().collect(),
             Self::Design { .. } => Vec::new(),
             Self::Assembly { record } => record.artifact().into_iter().collect(),
+            Self::Study { record } => record.artifact().into_iter().collect(),
         }
     }
 }
@@ -375,6 +381,8 @@ pub enum ProductCommand {
     Design(DesignCommand),
     /// An interface or assembly check command. The hub plans these with its assembly worker.
     Assembly(AssemblyCommand),
+    /// A design study command. The hub plans these so it can store the review packet.
+    Study(StudyCommand),
     /// Adds the rows of a parts list to a product.
     Import {
         product: ProductId,
@@ -425,6 +433,9 @@ pub struct ProductState {
     /// Interfaces and assembly check runs.
     #[serde(default, skip_serializing_if = "AssemblyState::is_empty")]
     pub assembly: AssemblyState,
+    /// Design studies.
+    #[serde(default, skip_serializing_if = "StudyState::is_empty")]
+    pub studies: StudyState,
 }
 
 impl ProductState {
@@ -436,6 +447,7 @@ impl ProductState {
             && self.verification.is_empty()
             && self.designs.is_empty()
             && self.assembly.is_empty()
+            && self.studies.is_empty()
     }
 
     pub fn check_limits(record: &ProductEvent) -> Result<()> {
@@ -455,7 +467,8 @@ impl ProductState {
             | ProductEvent::Build { .. }
             | ProductEvent::Verification { .. }
             | ProductEvent::Design { .. }
-            | ProductEvent::Assembly { .. } => Ok(()),
+            | ProductEvent::Assembly { .. }
+            | ProductEvent::Study { .. } => Ok(()),
             ProductEvent::RevisionCreated { content, .. } => {
                 if content.lines.len() > MAX_LINES {
                     return Err(Error::invalid(
@@ -500,6 +513,7 @@ impl ProductState {
             ProductEvent::Assembly { record } => {
                 self.assembly.check(record, self, &tenant.artifacts)
             }
+            ProductEvent::Study { record } => self.studies.check(record, self, &tenant.artifacts),
         }
     }
 
@@ -669,6 +683,7 @@ impl ProductState {
             }
             ProductEvent::Design { record } => self.designs.apply(record, actor, at_ms),
             ProductEvent::Assembly { record } => self.assembly.apply(record, actor, at_ms),
+            ProductEvent::Study { record } => self.studies.apply(record, actor, at_ms),
             ProductEvent::Created { product, name } => {
                 self.products.insert(
                     product.clone(),
@@ -901,6 +916,7 @@ impl ProductState {
             | ProductCommand::Export { .. }
             | ProductCommand::Design(_)
             | ProductCommand::Assembly(_)
+            | ProductCommand::Study(_)
             | ProductCommand::Verify(_) => Err(Error::invalid(
                 "product command",
                 "import and export are planned separately",

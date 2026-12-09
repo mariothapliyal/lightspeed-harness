@@ -23,10 +23,11 @@ use harness_core::requirement::{Measure, RequirementContent, RequirementKind, So
 use harness_core::research::stock_model::{record_stock_trial, StockTrialSpec};
 use harness_core::research::{Number, Outcome, ResearchCommand, Subject, TruthKind};
 use harness_core::sourcing::SourcingCommand;
+use harness_core::study::{Spend, StudyCommand};
 use harness_core::verification::VerificationCommand;
 use harness_core::{
     ActorId, BuildId, CatalogueId, Command, Context, Digest, Error, ExperimentId, Hub, Length,
-    LengthUnit, PartId, PracticeId, ProductId, Role, TenantId,
+    LengthUnit, PartId, PracticeId, ProductId, Role, StudyId, TenantId,
 };
 use harness_gateway::http::{Credentials, HttpServer, DEFAULT_MAX_BODY_BYTES};
 use harness_gateway::{mcp, Identity};
@@ -162,6 +163,9 @@ enum Action {
     /// Check how a product's items fit together, and import STEP assemblies.
     #[command(subcommand)]
     Assembly(Assembly),
+    /// Compare many candidates for one question; the hub ranks them.
+    #[command(subcommand)]
+    Study(Study),
     /// Hand in a design for the hub to rebuild and check.
     #[command(subcommand)]
     Design(Design),
@@ -540,6 +544,75 @@ fn assembly(action: Assembly) -> Result<Request, Error> {
     Ok(Request::Command(Box::new(Command::Product(
         ProductCommand::Assembly(command),
     ))))
+}
+
+#[derive(Subcommand)]
+enum Study {
+    /// Open a study from a JSON file: product, question, fixed requirements, measures and budget.
+    Open { study: String, content: PathBuf },
+    /// Add a product revision as a candidate. The hub checks and measures it.
+    Add {
+        study: String,
+        revision: String,
+        #[arg(long)]
+        note: Option<String>,
+        /// Worker time this candidate took, as you report it.
+        #[arg(long, default_value_t = 0)]
+        worker_seconds: u64,
+        /// Model spend this candidate took, in cents, as you report it.
+        #[arg(long, default_value_t = 0)]
+        model_cents: u64,
+    },
+    /// Close the study: the hub ranks the candidates and writes the review packet.
+    Conclude {
+        study: String,
+        /// Write the review packet to this file instead of putting it in the reply.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Pick one of the finalists. Only a person named in the sourcing policy may.
+    Choose { study: String, revision: String },
+    /// Show a study: its candidates, the ranking so far and the budget used.
+    Show { study: String },
+}
+
+fn study(action: Study) -> Result<Request, Error> {
+    let wrap = |command| Command::Product(ProductCommand::Study(command));
+    let id = |text: &str| StudyId::parse(text);
+    let command = match action {
+        Study::Open { study, content } => StudyCommand::Open {
+            study: id(&study)?,
+            content: spec_file(&content)?,
+        },
+        Study::Add {
+            study,
+            revision,
+            note,
+            worker_seconds,
+            model_cents,
+        } => StudyCommand::AddCandidate {
+            study: id(&study)?,
+            revision: Digest::parse(&revision)?,
+            spend: Spend {
+                worker_seconds,
+                model_cents,
+            },
+            note,
+        },
+        Study::Conclude { study, out } => {
+            let command = wrap(StudyCommand::Conclude { study: id(&study)? });
+            return Ok(match out {
+                Some(out) => Request::Export(Box::new(command), out),
+                None => Request::Command(Box::new(command)),
+            });
+        }
+        Study::Choose { study, revision } => StudyCommand::Choose {
+            study: id(&study)?,
+            revision: Digest::parse(&revision)?,
+        },
+        Study::Show { study } => StudyCommand::Show { study: id(&study)? },
+    };
+    Ok(Request::Command(Box::new(wrap(command))))
 }
 
 #[derive(Subcommand)]
@@ -1495,6 +1568,7 @@ fn request(action: Action, actor: &ActorId) -> Result<Request, Error> {
         Action::Product(action) => return product(action),
         Action::Build(action) => return build(action),
         Action::Design(action) => return design(action),
+        Action::Study(action) => return study(action),
         Action::Assembly(action) => return assembly(action),
         Action::Requirement(action) => return requirement(action),
         Action::Assume(action) => return assume(action),
