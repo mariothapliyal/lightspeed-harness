@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
@@ -142,6 +142,8 @@ fn parse_seq(bytes: &[u8]) -> Option<u64> {
         .map(|head| head.seq)
 }
 
+type TenantHeadSlot = Arc<Mutex<Option<(Head, u64)>>>;
+
 /// Stores each tenant's log as one JSON object per line in `<root>/<tenant>/events.jsonl`.
 ///
 /// `<root>/<tenant>/events.head` records the newest entry, so a log that has
@@ -150,7 +152,7 @@ pub struct FsEventLog {
     root: PathBuf,
     max_line_bytes: usize,
     max_log_bytes: u64,
-    heads: Mutex<HashMap<TenantId, (Head, u64)>>,
+    heads: Mutex<HashMap<TenantId, TenantHeadSlot>>,
     #[cfg(test)]
     fail_dir_sync: std::sync::atomic::AtomicBool,
 }
@@ -173,6 +175,14 @@ impl FsEventLog {
             #[cfg(test)]
             fail_dir_sync: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    fn head_slot(&self, tenant: &TenantId) -> Result<TenantHeadSlot> {
+        let mut map = self
+            .heads
+            .lock()
+            .map_err(|_| Error::invalid("event log", "an earlier write failed part-way"))?;
+        Ok(Arc::clone(map.entry(tenant.clone()).or_default()))
     }
 
     fn path(&self, tenant: &TenantId) -> PathBuf {
@@ -293,10 +303,23 @@ impl FsEventLog {
         }
     }
 
-    /// The sequence number the head record commits, if there is a readable one.
-    /// The newest committed entry's number, if the head record can be read.
-    pub fn committed_seq(&self, tenant: &TenantId) -> Option<u64> {
-        parse_seq(&self.head_bytes(tenant).ok()??)
+    /// The newest committed entry's number, `Ok(None)` when no head exists yet,
+    /// or `Err(DamagedLog)` when an existing head record is unreadable or oversized.
+    pub fn committed_seq(&self, tenant: &TenantId) -> Result<Option<u64>> {
+        let Some(bytes) = self.head_bytes(tenant)? else {
+            return Ok(None);
+        };
+        if bytes.len() as u64 > MAX_HEAD_BYTES {
+            return Err(Error::DamagedLog {
+                seq: 1,
+                reason: "the record of the newest entry exceeds maximum size".into(),
+            });
+        }
+        let head: Head = serde_json::from_slice(&bytes).map_err(|error| Error::DamagedLog {
+            seq: 1,
+            reason: format!("the record of the newest entry is unreadable: {error}"),
+        })?;
+        Ok(Some(head.seq))
     }
 
     /// Reads and verifies the whole log for a tenant.
@@ -429,14 +452,13 @@ impl FsEventLog {
                 "the lock held was taken on a different log",
             ));
         }
-        let mut heads = self
-            .heads
+        let slot = self.head_slot(tenant)?;
+        let mut cached_head = slot
             .lock()
             .map_err(|_| Error::invalid("event log", "an earlier write failed part-way"))?;
         let on_disk = fs::metadata(self.path(tenant)).map_or(0, |meta| meta.len());
-        let cached = heads.get(tenant).cloned();
-        let (mut head, committed_len) = match cached {
-            Some((head, len)) if len == on_disk => (head, len),
+        let (mut head, committed_len) = match cached_head.as_ref() {
+            Some((head, len)) if *len == on_disk => (head.clone(), *len),
             _ => {
                 let (events, len) = self.read_committed(tenant)?;
                 let head = match events.last() {
@@ -453,7 +475,7 @@ impl FsEventLog {
             }
         };
         if base_seq.is_some_and(|base| base != head.seq) {
-            heads.remove(tenant);
+            *cached_head = None;
             return Err(Error::invalid(
                 "event log",
                 "another writer changed it since it was last read; read it again and retry",
@@ -526,25 +548,25 @@ impl FsEventLog {
         if let Err(error) = file.write_all(&lines).and_then(|()| file.sync_all()) {
             // Remove any partial entry so the earlier history stays readable.
             let _ = file.set_len(length_before);
-            heads.remove(tenant);
+            *cached_head = None;
             return Err(error.into());
         }
         if let Err(error) = self.publish_head(tenant, &head) {
             // The entries must not outlive a refused command, so take them back out.
             let _ = file.set_len(length_before).and_then(|()| file.sync_all());
-            heads.remove(tenant);
+            *cached_head = None;
             return Err(error);
         }
         if let Err(error) = self.sync_dir(tenant) {
             // The head already commits the entries, so they stay; only their durability is unknown.
-            heads.remove(tenant);
+            *cached_head = None;
             return Err(Error::Io(std::io::Error::new(
                 error.kind(),
                 format!("the entries were recorded, but syncing the folder that holds them failed ({error})"),
             )));
         }
         let committed_len = length_before + lines.len() as u64;
-        heads.insert(tenant.clone(), (head, committed_len));
+        *cached_head = Some((head, committed_len));
         Ok(events)
     }
 }

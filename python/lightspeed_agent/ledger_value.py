@@ -31,7 +31,7 @@ def _concluded_tier(hub: Hub) -> str | None:
 
 
 def measure(hub: Hub, limit: int = 20) -> dict[str, Any]:
-    if limit < 1:
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
         raise ValueError("limit must be a positive integer")
     events = hub.run_measure_events()
     finished = events["finished_runs"][:limit]

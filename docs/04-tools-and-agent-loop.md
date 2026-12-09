@@ -1,7 +1,7 @@
 ---
 title: "Harness: tools and agent loop"
 status: Current
-last_updated_utc: "2026-11-27"
+last_updated_utc: "2026-12-08"
 ---
 
 # Tools and agent loop
@@ -74,7 +74,7 @@ Tools are small and single-purpose. Names are indicative.
 2. **Predict, then measure.** Before a change the agent states expected results (volume, bounding box, hole positions). The hub compares after and flags a mismatch. SolidCraft's skill shows why: a cut that leaves the volume unchanged has missed even though it reported success.
 3. **Batches are all-or-nothing** and report the failing step.
 4. **Tools appear when relevant.** A session with no geometry does not see CAM tools. This saves context and reduces mistakes.
-5. **No tool takes a free-text command line.** Scripted CAD (CadQuery or build123d code) runs only inside a sandboxed worker with no network and a fixed file area.
+5. **No tool takes a free-text command line.** Scripted CAD (SolidCraft command scripts by default, or build123d code) runs only inside a sandboxed worker with no network and a fixed file area.
 6. **Tool output is untrusted text.** A customer's file name, drawing note or email can contain instructions. They are data, never commands.
 7. **Reply size is a budget.** Each tool documents its typical reply size.
 
