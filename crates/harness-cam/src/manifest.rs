@@ -1,0 +1,1170 @@
+//! Canonical job manifest declaration and deterministic compiler (Stages 1 & 2).
+//!
+//! Every machine, tool, stock blank, fixture, controller dialect and operation
+//! parameter must be explicitly declared. Missing or out-of-range values refuse
+//! compilation rather than falling back to hidden defaults.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use harness_core::canonical;
+use harness_core::ids::{Digest, TenantId};
+use harness_cutting::{CuttingError, MaterialToolSection};
+use harness_kinematics::{
+    stock::{CylinderExtent, Stock, StockError, TargetRefinement},
+    verify::BodyFrame,
+    Cutter, Machine, MachineProfile, ProfileError, ToolAssembly, ToolError, ToolSegment,
+    ToolSettings, Vec3, WorkOffset, WorkOffsetError, Workpiece,
+};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+const MAX_DECIMALS: u8 = 6;
+const MIN_LINEAR_DECIMALS: u8 = 3;
+const MIN_ROTARY_DECIMALS: u8 = 3;
+
+/// Provenance of declared cutting parameters (`docs/06-cam-and-verification.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DataSourceKind {
+    MakerData,
+    MeasuredTrial,
+    Inferred,
+}
+
+/// Supported controller dialect families.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DialectFamily {
+    /// Standard ISO 6983 / RS-274 metric G-code (`G90`/`G21`/`G17`/`G94`, `G54`..`G59`, `G00`/`G01`, `G43 Hn`).
+    IsoRs274,
+}
+
+/// Controller and postprocessor declaration. No dialect behavior is assumed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControllerDialect {
+    pub dialect_id: String,
+    pub family: DialectFamily,
+    pub post_version: String,
+    /// Work coordinate word, restricted to `G54` through `G59`.
+    pub work_coordinate_code: String,
+    pub linear_decimals: u8,
+    pub rotary_decimals: u8,
+    pub feed_decimals: u8,
+    pub spindle_decimals: u8,
+    pub use_tool_length_comp: bool,
+}
+
+/// Declared spindle capability envelope for the machine profile.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpindleLimits {
+    pub min_rpm: f64,
+    pub max_rpm: f64,
+    pub max_power_kw: f64,
+    pub max_torque_nm: f64,
+}
+
+/// Optional Cartesian slab refinement around target faces.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TargetRefinementSpec {
+    pub band_mm: f64,
+    pub max_cell_mm: f64,
+}
+
+/// Inner (certain) and outer (possible) bounds of the raw blank in part coordinates.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum StockBlankShape {
+    Box {
+        inner: [Vec3; 2],
+        outer: [Vec3; 2],
+    },
+    RoundBar {
+        origin_mm: Vec3,
+        axis: Vec3,
+        inner: CylinderExtent,
+        outer: CylinderExtent,
+    },
+}
+
+/// Declared raw stock blank and simulation grid resolution.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StockDeclaration {
+    pub record_id: String,
+    pub shape: StockBlankShape,
+    pub divisions: [u32; 3],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refinement: Option<TargetRefinementSpec>,
+}
+
+/// Protected finished-part envelope in part coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TargetDeclaration {
+    pub inner: [Vec3; 2],
+    pub outer: [Vec3; 2],
+    /// When true, any remaining stock outside `outer` at job completion emits a blocking/uncertain finding.
+    pub check_leftover: bool,
+}
+
+/// Serializable attachment frame for a fixture or machine body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DeclaredBodyFrame {
+    Machine,
+    Part,
+    HeadLinear,
+    TableLinear,
+    TableRotary { index: usize },
+    HeadRotary { index: usize },
+}
+
+impl DeclaredBodyFrame {
+    pub fn to_kinematics(self) -> BodyFrame {
+        match self {
+            Self::Machine => BodyFrame::Machine,
+            Self::Part => BodyFrame::Part,
+            Self::HeadLinear => BodyFrame::HeadLinear,
+            Self::TableLinear => BodyFrame::TableLinear,
+            Self::TableRotary { index } => BodyFrame::Table(index),
+            Self::HeadRotary { index } => BodyFrame::Head(index),
+        }
+    }
+}
+
+/// Declared workholding or machine obstacle envelope.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FixtureDeclaration {
+    pub record_id: String,
+    pub frame: DeclaredBodyFrame,
+    pub min_mm: Vec3,
+    pub max_mm: Vec3,
+    pub allow_stock_contact: bool,
+}
+
+/// Serializable workpiece load summary for rotary axes declaring load limits.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkpieceDeclaration {
+    pub mass_kg: f64,
+    pub diameter_mm: f64,
+    pub length_mm: f64,
+    pub com_offset_mm: f64,
+    pub tailstock: bool,
+}
+
+impl WorkpieceDeclaration {
+    pub fn to_kinematics(self) -> Workpiece {
+        Workpiece {
+            mass_kg: self.mass_kg,
+            diameter_mm: self.diameter_mm,
+            length_mm: self.length_mm,
+            com_offset_mm: self.com_offset_mm,
+            tailstock: self.tailstock,
+        }
+    }
+}
+
+/// Declared tool assembly, cutting edge count, and optional structural sections for deflection checks.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolDeclaration {
+    pub record_id: String,
+    pub tool_number: u32,
+    pub flutes: u32,
+    pub nominal_diameter_mm: f64,
+    pub gauge_length_mm: f64,
+    pub cutter: Cutter,
+    pub shank: ToolSegment,
+    pub holder: ToolSegment,
+    pub spindle_nose: ToolSegment,
+    pub settings: ToolSettings,
+    pub cutter_radial_tolerance_mm: [f64; 2],
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub structural_sections: Vec<MaterialToolSection>,
+}
+
+/// Optional declared material cutting-force coefficients for power, torque and deflection checks.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaterialCuttingDeclaration {
+    pub name: String,
+    pub source: DataSourceKind,
+    pub kc1_1_n_mm2: f64,
+    pub kienzle_mc: f64,
+    pub radial_to_tangential_ratio: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge_force_n_per_mm: Option<f64>,
+}
+
+/// Cutting parameters explicitly declared per operation.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OperationCuttingParams {
+    pub source: DataSourceKind,
+    pub spindle_rpm: f64,
+    pub feed_mm_min: f64,
+    pub plunge_feed_mm_min: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_deflection_mm: Option<f64>,
+}
+
+/// Explicit Z planes in part coordinates (`top_z_mm < retract_z_mm < clearance_z_mm`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClearanceHeights {
+    pub clearance_z_mm: f64,
+    pub retract_z_mm: f64,
+    pub top_z_mm: f64,
+}
+
+/// Climb versus conventional milling direction for right-hand (`M03`) spindle rotation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MillingDirection {
+    Climb,
+    Conventional,
+}
+
+/// Explicit hole retract mode for drilling and peck-drilling operations.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DrillRetract {
+    /// Axial `G00` rapid retract; permitted only for constant-radius cutters with zero radial tolerance.
+    Rapid,
+    /// Axial `G01` feed retract out of the bore up to `retract_z_mm`.
+    Feed { feed_mm_min: f64 },
+}
+
+/// Supported 3-axis machining strategies built on the 5-axis kinematic foundation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Strategy3Axis {
+    Face {
+        min_xy_mm: [f64; 2],
+        max_xy_mm: [f64; 2],
+        bottom_z_mm: f64,
+        max_stepdown_mm: f64,
+        stepover_mm: f64,
+        overhang_mm: f64,
+    },
+    PocketRect {
+        min_xy_mm: [f64; 2],
+        max_xy_mm: [f64; 2],
+        bottom_z_mm: f64,
+        max_stepdown_mm: f64,
+        stepover_mm: f64,
+        radial_stock_to_leave_mm: f64,
+        axial_stock_to_leave_mm: f64,
+        direction: MillingDirection,
+    },
+    ContourRect {
+        boss_min_xy_mm: [f64; 2],
+        boss_max_xy_mm: [f64; 2],
+        bottom_z_mm: f64,
+        max_stepdown_mm: f64,
+        radial_offset_passes: u32,
+        stepover_mm: f64,
+        radial_stock_to_leave_mm: f64,
+        axial_stock_to_leave_mm: f64,
+        direction: MillingDirection,
+    },
+    Drill {
+        holes_xy_mm: Vec<[f64; 2]>,
+        bottom_z_mm: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peck_depth_mm: Option<f64>,
+        retract: DrillRetract,
+    },
+}
+
+/// One declared machining operation in execution order.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OperationDeclaration {
+    pub id: String,
+    pub tool_record_id: String,
+    pub cutting: OperationCuttingParams,
+    pub heights: ClearanceHeights,
+    pub strategy: Strategy3Axis,
+}
+
+/// Complete, self-contained Phase 4 job manifest.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobManifest {
+    pub tenant: TenantId,
+    pub job_id: String,
+    pub revision: Digest,
+    pub machine_profile_id: String,
+    pub machine_profile_version: String,
+    pub machine_profile: MachineProfile,
+    pub spindle_limits: SpindleLimits,
+    pub dialect: ControllerDialect,
+    pub work_offset: WorkOffset,
+    pub stock: StockDeclaration,
+    pub target: TargetDeclaration,
+    pub fixtures: Vec<FixtureDeclaration>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_body_contacts: Vec<[String; 2]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rotary_workpieces: Vec<Option<WorkpieceDeclaration>>,
+    pub tools: Vec<ToolDeclaration>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material_cutting: Option<MaterialCuttingDeclaration>,
+    pub home_position_part_mm: Vec3,
+    pub tool_axis_part: Vec3,
+    pub verification_subdivisions: u32,
+    pub operations: Vec<OperationDeclaration>,
+}
+
+#[derive(Debug, Error)]
+pub enum CompileError {
+    #[error("invalid identifier for {field}: {reason}")]
+    Identifier {
+        field: &'static str,
+        reason: &'static str,
+    },
+    #[error("invalid machine profile: {0}")]
+    MachineProfile(#[from] ProfileError),
+    #[error("machine axis {axis:?} is missing a declared positive finite max_rate")]
+    MissingAxisRate { axis: String },
+    #[error("invalid work offset: {0}")]
+    WorkOffset(#[from] WorkOffsetError),
+    #[error("invalid spindle limits: {0}")]
+    SpindleLimits(&'static str),
+    #[error("invalid controller dialect: {0}")]
+    Dialect(&'static str),
+    #[error("invalid tool {record_id:?}: {reason}")]
+    Tool { record_id: String, reason: String },
+    #[error("duplicate tool record_id or tool_number: {0}")]
+    DuplicateTool(String),
+    #[error("invalid stock or target declaration: {0}")]
+    Stock(#[from] StockError),
+    #[error("round-bar stock cannot use box target refinement")]
+    RoundBarRefinementUnsupported,
+    #[error("invalid fixture {record_id:?}: {reason}")]
+    Fixture { record_id: String, reason: String },
+    #[error("invalid allowed body contact pair ({0:?}, {1:?})")]
+    AllowedContact(String, String),
+    #[error("rotary_workpieces length ({got}) must match machine rotary axis count ({expected})")]
+    RotaryWorkpieceCount { got: usize, expected: usize },
+    #[error("rotary axis {axis:?} declares load limits and requires a workpiece declaration")]
+    MissingRotaryWorkpiece { axis: String },
+    #[error("invalid material cutting declaration: {0}")]
+    MaterialCutting(&'static str),
+    #[error("invalid home position or tool axis: {0}")]
+    Pose(&'static str),
+    #[error("verification_subdivisions ({0}) must be between 1 and 1024")]
+    Subdivisions(u32),
+    #[error("job manifest must declare at least one operation")]
+    NoOperations,
+    #[error("duplicate operation id {0:?}")]
+    DuplicateOperation(String),
+    #[error("operation {op_id:?} references undeclared tool {tool_record_id:?}")]
+    UnknownOperationTool {
+        op_id: String,
+        tool_record_id: String,
+    },
+    #[error("operation {op_id:?} invalid: {reason}")]
+    Operation { op_id: String, reason: String },
+    #[error("cutting physics validation failed on operation {op_id:?}: {source}")]
+    CuttingPhysics { op_id: String, source: CuttingError },
+    #[error("canonical serialization failed: {0}")]
+    Canonical(String),
+}
+
+/// Validated, immutable compiled job manifest with canonical SHA-256 digests.
+#[derive(Debug, Clone)]
+pub struct CompiledManifest {
+    manifest: JobManifest,
+    canonical_bytes: Vec<u8>,
+    manifest_digest: Digest,
+    machine_profile_digest: Digest,
+    tools_digest: Digest,
+    stock_digest: Digest,
+    fixtures_digest: Digest,
+    machine: Machine,
+    tools_by_id: BTreeMap<String, CompiledTool>,
+    tools_by_number: BTreeMap<u32, String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CompiledTool {
+    pub declaration: ToolDeclaration,
+    pub assembly: ToolAssembly,
+    pub tip_radius_mm: f64,
+    pub max_cutter_radius_mm: f64,
+    pub constant_radius_zero_tol: bool,
+}
+
+fn positive_finite(v: f64) -> bool {
+    v.is_finite() && v > 0.0
+}
+
+fn non_negative_finite(v: f64) -> bool {
+    v.is_finite() && v >= 0.0
+}
+
+fn vec3_finite(v: Vec3) -> bool {
+    v.0.is_finite() && v.1.is_finite() && v.2.is_finite()
+}
+
+pub(crate) fn check_identifier(field: &'static str, value: &str) -> Result<(), CompileError> {
+    if value.is_empty() || value.len() > 64 {
+        return Err(CompileError::Identifier {
+            field,
+            reason: "must be 1 to 64 ASCII characters",
+        });
+    }
+    let ok = value
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+        && !value.starts_with('.');
+    if !ok {
+        return Err(CompileError::Identifier {
+            field,
+            reason: "allowed characters are A-Z, a-z, 0-9, '-', '_' and '.' (not leading '.')",
+        });
+    }
+    Ok(())
+}
+
+fn canonical_digest<T: Serialize>(value: &T) -> Result<Digest, CompileError> {
+    canonical::digest(value).map_err(|e| CompileError::Canonical(e.to_string()))
+}
+
+impl JobManifest {
+    /// Validates every declaration with zero defaults and produces a deterministic [`CompiledManifest`].
+    pub fn compile(&self) -> Result<CompiledManifest, CompileError> {
+        check_identifier("job_id", &self.job_id)?;
+        check_identifier("machine_profile_id", &self.machine_profile_id)?;
+        check_identifier("machine_profile_version", &self.machine_profile_version)?;
+        check_identifier("dialect.dialect_id", &self.dialect.dialect_id)?;
+        check_identifier("dialect.post_version", &self.dialect.post_version)?;
+        check_identifier("stock.record_id", &self.stock.record_id)?;
+
+        // Machine profile & axis rates
+        let machine = Machine::new(self.machine_profile.clone())?;
+        for axis in &self.machine_profile.linear {
+            if !axis.max_rate.is_some_and(positive_finite) {
+                return Err(CompileError::MissingAxisRate {
+                    axis: axis.name.clone(),
+                });
+            }
+        }
+        for axis in &self.machine_profile.rotary {
+            if !axis.max_rate.is_some_and(positive_finite) {
+                return Err(CompileError::MissingAxisRate {
+                    axis: axis.name.clone(),
+                });
+            }
+        }
+
+        // Work offset
+        self.work_offset.validate()?;
+
+        // Spindle limits
+        if !positive_finite(self.spindle_limits.min_rpm)
+            || !positive_finite(self.spindle_limits.max_rpm)
+            || self.spindle_limits.min_rpm > self.spindle_limits.max_rpm
+            || !positive_finite(self.spindle_limits.max_power_kw)
+            || !positive_finite(self.spindle_limits.max_torque_nm)
+        {
+            return Err(CompileError::SpindleLimits(
+                "min_rpm, max_rpm, max_power_kw and max_torque_nm must be positive, finite and min_rpm <= max_rpm",
+            ));
+        }
+
+        // Dialect validation
+        if !matches!(
+            self.dialect.work_coordinate_code.as_str(),
+            "G54" | "G55" | "G56" | "G57" | "G58" | "G59"
+        ) {
+            return Err(CompileError::Dialect(
+                "work_coordinate_code must be one of G54, G55, G56, G57, G58 or G59",
+            ));
+        }
+        if !(MIN_LINEAR_DECIMALS..=MAX_DECIMALS).contains(&self.dialect.linear_decimals) {
+            return Err(CompileError::Dialect(
+                "linear_decimals must be between 3 and 6",
+            ));
+        }
+        if !(MIN_ROTARY_DECIMALS..=MAX_DECIMALS).contains(&self.dialect.rotary_decimals) {
+            return Err(CompileError::Dialect(
+                "rotary_decimals must be between 3 and 6",
+            ));
+        }
+        if !(1..=4).contains(&self.dialect.feed_decimals) {
+            return Err(CompileError::Dialect(
+                "feed_decimals must be between 1 and 4",
+            ));
+        }
+        if self.dialect.spindle_decimals > 2 {
+            return Err(CompileError::Dialect(
+                "spindle_decimals must be between 0 and 2",
+            ));
+        }
+
+        // Stock and target validation (builds grids to prove representability and containment)
+        let _ = build_verification_grids(&self.stock, &self.target)?;
+
+        // Fixtures & allowed contacts
+        let rotary_len = self.machine_profile.rotary.len();
+        let mut fixture_ids = BTreeSet::new();
+        for fixture in &self.fixtures {
+            check_identifier("fixture.record_id", &fixture.record_id)?;
+            if !fixture_ids.insert(fixture.record_id.clone()) {
+                return Err(CompileError::Fixture {
+                    record_id: fixture.record_id.clone(),
+                    reason: "duplicate fixture record_id".into(),
+                });
+            }
+            let valid_frame = match fixture.frame {
+                DeclaredBodyFrame::TableRotary { index } => self
+                    .machine_profile
+                    .rotary
+                    .get(index)
+                    .is_some_and(|r| r.side == harness_kinematics::Side::Table),
+                DeclaredBodyFrame::HeadRotary { index } => self
+                    .machine_profile
+                    .rotary
+                    .get(index)
+                    .is_some_and(|r| r.side == harness_kinematics::Side::Head),
+                _ => true,
+            };
+            if !valid_frame {
+                return Err(CompileError::Fixture {
+                    record_id: fixture.record_id.clone(),
+                    reason: "rotary frame index does not match a declared rotary axis on that side"
+                        .into(),
+                });
+            }
+            let d = fixture.max_mm - fixture.min_mm;
+            if !vec3_finite(fixture.min_mm)
+                || !vec3_finite(fixture.max_mm)
+                || !positive_finite(d.0)
+                || !positive_finite(d.1)
+                || !positive_finite(d.2)
+            {
+                return Err(CompileError::Fixture {
+                    record_id: fixture.record_id.clone(),
+                    reason: "fixture min_mm and max_mm must form a positive finite 3-D box".into(),
+                });
+            }
+        }
+        for [a, b] in &self.allowed_body_contacts {
+            if a == b || !fixture_ids.contains(a) || !fixture_ids.contains(b) {
+                return Err(CompileError::AllowedContact(a.clone(), b.clone()));
+            }
+        }
+
+        // Rotary workpieces
+        if !self.rotary_workpieces.is_empty() && self.rotary_workpieces.len() != rotary_len {
+            return Err(CompileError::RotaryWorkpieceCount {
+                got: self.rotary_workpieces.len(),
+                expected: rotary_len,
+            });
+        }
+        for (i, axis) in self.machine_profile.rotary.iter().enumerate() {
+            let declared = self.rotary_workpieces.get(i).and_then(|w| *w);
+            if axis.load.is_some() && declared.is_none() {
+                return Err(CompileError::MissingRotaryWorkpiece {
+                    axis: axis.name.clone(),
+                });
+            }
+            if let Some(wp) = declared {
+                machine
+                    .check_workpiece(i, &wp.to_kinematics())
+                    .map_err(|e| CompileError::Fixture {
+                        record_id: axis.name.clone(),
+                        reason: e.to_string(),
+                    })?;
+            }
+        }
+
+        // Tools
+        if self.tools.is_empty() {
+            return Err(CompileError::Tool {
+                record_id: String::new(),
+                reason: "declare at least one tool assembly".into(),
+            });
+        }
+        let mut tools_by_id = BTreeMap::new();
+        let mut tools_by_number = BTreeMap::new();
+        for tool in &self.tools {
+            check_identifier("tool.record_id", &tool.record_id)?;
+            if tool.tool_number == 0 {
+                return Err(CompileError::Tool {
+                    record_id: tool.record_id.clone(),
+                    reason: "tool_number must be >= 1".into(),
+                });
+            }
+            if tool.flutes == 0 || tool.flutes > 128 {
+                return Err(CompileError::Tool {
+                    record_id: tool.record_id.clone(),
+                    reason: "flutes must be between 1 and 128".into(),
+                });
+            }
+            if !positive_finite(tool.nominal_diameter_mm) {
+                return Err(CompileError::Tool {
+                    record_id: tool.record_id.clone(),
+                    reason: "nominal_diameter_mm must be positive and finite".into(),
+                });
+            }
+            let assembly = ToolAssembly::new(
+                tool.gauge_length_mm,
+                tool.cutter.clone(),
+                tool.shank.clone(),
+                tool.holder.clone(),
+                tool.spindle_nose.clone(),
+            )
+            .and_then(|a| a.with_settings(tool.settings))
+            .and_then(|a| {
+                a.with_cutter_radial_tolerance(
+                    tool.cutter_radial_tolerance_mm[0],
+                    tool.cutter_radial_tolerance_mm[1],
+                )
+            })
+            .map_err(|e: ToolError| CompileError::Tool {
+                record_id: tool.record_id.clone(),
+                reason: e.to_string(),
+            })?;
+
+            let profile = &assembly.segments()[0].profile;
+            let tip_radius_mm = profile.first().map_or(0.0, |p| p.radius_mm);
+            let max_cutter_radius_mm = profile
+                .iter()
+                .filter(|p| p.z_mm <= assembly.cutting_length_mm() + 1e-9)
+                .map(|p| p.radius_mm)
+                .fold(0.0_f64, f64::max);
+            if (2.0 * max_cutter_radius_mm - tool.nominal_diameter_mm).abs() > 1e-6 {
+                return Err(CompileError::Tool {
+                    record_id: tool.record_id.clone(),
+                    reason: format!(
+                        "nominal_diameter_mm ({}) does not match 2 * max cutting radius ({})",
+                        tool.nominal_diameter_mm,
+                        2.0 * max_cutter_radius_mm
+                    ),
+                });
+            }
+            for section in &tool.structural_sections {
+                if !positive_finite(section.length_mm)
+                    || !positive_finite(section.diameter_mm)
+                    || !positive_finite(section.youngs_modulus_gpa)
+                    || !(0.0..0.5).contains(&section.poissons_ratio)
+                {
+                    return Err(CompileError::Tool {
+                        record_id: tool.record_id.clone(),
+                        reason: "structural_sections require positive length_mm, diameter_mm, youngs_modulus_gpa and poissons_ratio in [0, 0.5)".into(),
+                    });
+                }
+            }
+            let constant_radius_zero_tol = tool.cutter_radial_tolerance_mm == [0.0, 0.0]
+                && profile.windows(2).all(|w| w[0].radius_mm == w[1].radius_mm);
+
+            if tools_by_number
+                .insert(tool.tool_number, tool.record_id.clone())
+                .is_some()
+            {
+                return Err(CompileError::DuplicateTool(format!(
+                    "T{}",
+                    tool.tool_number
+                )));
+            }
+            if tools_by_id
+                .insert(
+                    tool.record_id.clone(),
+                    CompiledTool {
+                        declaration: tool.clone(),
+                        assembly,
+                        tip_radius_mm,
+                        max_cutter_radius_mm,
+                        constant_radius_zero_tol,
+                    },
+                )
+                .is_some()
+            {
+                return Err(CompileError::DuplicateTool(tool.record_id.clone()));
+            }
+        }
+
+        // Material cutting declaration
+        if let Some(mat) = &self.material_cutting {
+            if mat.name.trim().is_empty()
+                || !positive_finite(mat.kc1_1_n_mm2)
+                || !(0.0..1.0).contains(&mat.kienzle_mc)
+                || !non_negative_finite(mat.radial_to_tangential_ratio)
+                || mat
+                    .edge_force_n_per_mm
+                    .is_some_and(|e| !non_negative_finite(e))
+            {
+                return Err(CompileError::MaterialCutting(
+                    "require non-empty name, positive kc1_1_n_mm2, kienzle_mc in [0, 1), and non-negative ratios",
+                ));
+            }
+        }
+
+        // Home position and tool axis
+        if !vec3_finite(self.home_position_part_mm) || !vec3_finite(self.tool_axis_part) {
+            return Err(CompileError::Pose(
+                "home_position_part_mm and tool_axis_part must be finite",
+            ));
+        }
+        let axis_norm = self.tool_axis_part.norm();
+        if (axis_norm - 1.0).abs() > 1e-6 {
+            return Err(CompileError::Pose(
+                "tool_axis_part must be unit length within 1e-6",
+            ));
+        }
+        if (self.tool_axis_part.0.abs() > 1e-9)
+            || (self.tool_axis_part.1.abs() > 1e-9)
+            || (self.tool_axis_part.2 - 1.0).abs() > 1e-6
+        {
+            return Err(CompileError::Pose(
+                "Phase 4 3-axis strategies require tool_axis_part aligned with part +Z (0, 0, 1)",
+            ));
+        }
+
+        if !(1..=1024).contains(&self.verification_subdivisions) {
+            return Err(CompileError::Subdivisions(self.verification_subdivisions));
+        }
+
+        // Operations
+        if self.operations.is_empty() {
+            return Err(CompileError::NoOperations);
+        }
+        let mut op_ids = BTreeSet::new();
+        for op in &self.operations {
+            check_identifier("operation.id", &op.id)?;
+            if !op_ids.insert(op.id.clone()) {
+                return Err(CompileError::DuplicateOperation(op.id.clone()));
+            }
+            let Some(tool) = tools_by_id.get(&op.tool_record_id) else {
+                return Err(CompileError::UnknownOperationTool {
+                    op_id: op.id.clone(),
+                    tool_record_id: op.tool_record_id.clone(),
+                });
+            };
+            validate_operation(
+                op,
+                tool,
+                &self.spindle_limits,
+                self.material_cutting.as_ref(),
+            )?;
+            if self.home_position_part_mm.2 < op.heights.clearance_z_mm {
+                return Err(CompileError::Operation {
+                    op_id: op.id.clone(),
+                    reason: "home_position_part_mm.z must be at or above operation clearance_z_mm"
+                        .into(),
+                });
+            }
+        }
+
+        let canonical_bytes =
+            canonical::to_bytes(self).map_err(|e| CompileError::Canonical(e.to_string()))?;
+        let manifest_digest = Digest::of(&canonical_bytes);
+        let machine_profile_digest =
+            canonical_digest(&(&self.machine_profile, &self.spindle_limits))?;
+        let tools_digest = canonical_digest(&self.tools)?;
+        let stock_digest = canonical_digest(&self.stock)?;
+        let fixtures_digest = canonical_digest(&(&self.fixtures, &self.allowed_body_contacts))?;
+
+        Ok(CompiledManifest {
+            manifest: self.clone(),
+            canonical_bytes,
+            manifest_digest,
+            machine_profile_digest,
+            tools_digest,
+            stock_digest,
+            fixtures_digest,
+            machine,
+            tools_by_id,
+            tools_by_number,
+        })
+    }
+}
+
+fn validate_operation(
+    op: &OperationDeclaration,
+    tool: &CompiledTool,
+    spindle: &SpindleLimits,
+    material: Option<&MaterialCuttingDeclaration>,
+) -> Result<(), CompileError> {
+    let bad = |reason: String| CompileError::Operation {
+        op_id: op.id.clone(),
+        reason,
+    };
+    if !positive_finite(op.cutting.spindle_rpm)
+        || op.cutting.spindle_rpm < spindle.min_rpm
+        || op.cutting.spindle_rpm > spindle.max_rpm
+    {
+        return Err(bad(format!(
+            "spindle_rpm ({}) must lie within declared spindle limits [{}..={}]",
+            op.cutting.spindle_rpm, spindle.min_rpm, spindle.max_rpm
+        )));
+    }
+    if !positive_finite(op.cutting.feed_mm_min) || !positive_finite(op.cutting.plunge_feed_mm_min) {
+        return Err(bad(
+            "feed_mm_min and plunge_feed_mm_min must be positive and finite".into(),
+        ));
+    }
+    if let Some(max_defl) = op.cutting.max_deflection_mm {
+        if !positive_finite(max_defl) {
+            return Err(bad("max_deflection_mm must be positive and finite".into()));
+        }
+        if tool.declaration.structural_sections.is_empty() {
+            return Err(bad(
+                "max_deflection_mm requires structural_sections on the declared tool".into(),
+            ));
+        }
+        if material.is_none() {
+            return Err(bad(
+                "max_deflection_mm requires material_cutting on the job manifest".into(),
+            ));
+        }
+    }
+    if !op.heights.top_z_mm.is_finite()
+        || !op.heights.retract_z_mm.is_finite()
+        || !op.heights.clearance_z_mm.is_finite()
+        || !(op.heights.top_z_mm < op.heights.retract_z_mm
+            && op.heights.retract_z_mm <= op.heights.clearance_z_mm)
+    {
+        return Err(bad(
+            "heights must be finite and satisfy top_z_mm < retract_z_mm <= clearance_z_mm".into(),
+        ));
+    }
+
+    let cutting_len = tool.assembly.cutting_length_mm();
+    let diam = tool.declaration.nominal_diameter_mm;
+    let r_outer = tool.max_cutter_radius_mm + tool.declaration.cutter_radial_tolerance_mm[1];
+
+    match &op.strategy {
+        Strategy3Axis::Face {
+            min_xy_mm,
+            max_xy_mm,
+            bottom_z_mm,
+            max_stepdown_mm,
+            stepover_mm,
+            overhang_mm,
+        } => {
+            if tool.tip_radius_mm <= 0.0 {
+                return Err(bad(
+                    "facing requires a flat-bottom cutter with positive tip radius".into(),
+                ));
+            }
+            if !min_xy_mm.iter().chain(max_xy_mm).all(|v| v.is_finite())
+                || min_xy_mm[0] >= max_xy_mm[0]
+                || min_xy_mm[1] >= max_xy_mm[1]
+            {
+                return Err(bad("min_xy_mm must be strictly less than max_xy_mm".into()));
+            }
+            if !bottom_z_mm.is_finite() || *bottom_z_mm >= op.heights.top_z_mm {
+                return Err(bad("bottom_z_mm must be finite and below top_z_mm".into()));
+            }
+            if !positive_finite(*max_stepdown_mm) || *max_stepdown_mm > cutting_len {
+                return Err(bad(
+                    "max_stepdown_mm must be positive and <= tool cutting_length_mm".into(),
+                ));
+            }
+            if !positive_finite(*stepover_mm) || *stepover_mm >= diam {
+                return Err(bad(
+                    "facing stepover_mm must be positive and strictly less than tool nominal_diameter_mm"
+                        .into(),
+                ));
+            }
+            if !non_negative_finite(*overhang_mm) {
+                return Err(bad("overhang_mm must be finite and >= 0".into()));
+            }
+        }
+        Strategy3Axis::PocketRect {
+            min_xy_mm,
+            max_xy_mm,
+            bottom_z_mm,
+            max_stepdown_mm,
+            stepover_mm,
+            radial_stock_to_leave_mm,
+            axial_stock_to_leave_mm,
+            ..
+        } => {
+            if tool.tip_radius_mm <= 0.0 {
+                return Err(bad(
+                    "rectangular pocketing requires a flat-bottom cutter with positive tip radius"
+                        .into(),
+                ));
+            }
+            if !min_xy_mm.iter().chain(max_xy_mm).all(|v| v.is_finite())
+                || min_xy_mm[0] >= max_xy_mm[0]
+                || min_xy_mm[1] >= max_xy_mm[1]
+            {
+                return Err(bad("min_xy_mm must be strictly less than max_xy_mm".into()));
+            }
+            if !non_negative_finite(*radial_stock_to_leave_mm)
+                || !non_negative_finite(*axial_stock_to_leave_mm)
+            {
+                return Err(bad("stock_to_leave values must be finite and >= 0".into()));
+            }
+            let eff_bottom = *bottom_z_mm + *axial_stock_to_leave_mm;
+            if !bottom_z_mm.is_finite() || eff_bottom >= op.heights.top_z_mm {
+                return Err(bad(
+                    "bottom_z_mm + axial_stock_to_leave_mm must be below top_z_mm".into(),
+                ));
+            }
+            let eff_min_x = min_xy_mm[0] + *radial_stock_to_leave_mm + r_outer;
+            let eff_max_x = max_xy_mm[0] - *radial_stock_to_leave_mm - r_outer;
+            let eff_min_y = min_xy_mm[1] + *radial_stock_to_leave_mm + r_outer;
+            let eff_max_y = max_xy_mm[1] - *radial_stock_to_leave_mm - r_outer;
+            if eff_min_x > eff_max_x || eff_min_y > eff_max_y {
+                return Err(bad(
+                    "tool outer diameter plus radial_stock_to_leave_mm exceeds pocket width or length"
+                        .into(),
+                ));
+            }
+            if !positive_finite(*max_stepdown_mm) || *max_stepdown_mm > cutting_len {
+                return Err(bad(
+                    "max_stepdown_mm must be positive and <= tool cutting_length_mm".into(),
+                ));
+            }
+            if !positive_finite(*stepover_mm) || *stepover_mm >= diam {
+                return Err(bad(
+                    "pocket stepover_mm must be positive and strictly less than tool nominal_diameter_mm"
+                        .into(),
+                ));
+            }
+        }
+        Strategy3Axis::ContourRect {
+            boss_min_xy_mm,
+            boss_max_xy_mm,
+            bottom_z_mm,
+            max_stepdown_mm,
+            radial_offset_passes,
+            stepover_mm,
+            radial_stock_to_leave_mm,
+            axial_stock_to_leave_mm,
+            ..
+        } => {
+            if tool.tip_radius_mm <= 0.0 {
+                return Err(bad(
+                    "rectangular contouring requires a flat-bottom cutter with positive tip radius"
+                        .into(),
+                ));
+            }
+            if !boss_min_xy_mm
+                .iter()
+                .chain(boss_max_xy_mm)
+                .all(|v| v.is_finite())
+                || boss_min_xy_mm[0] >= boss_max_xy_mm[0]
+                || boss_min_xy_mm[1] >= boss_max_xy_mm[1]
+            {
+                return Err(bad(
+                    "boss_min_xy_mm must be strictly less than boss_max_xy_mm".into(),
+                ));
+            }
+            if *radial_offset_passes == 0 || *radial_offset_passes > 1024 {
+                return Err(bad("radial_offset_passes must be between 1 and 1024".into()));
+            }
+            if !non_negative_finite(*radial_stock_to_leave_mm)
+                || !non_negative_finite(*axial_stock_to_leave_mm)
+            {
+                return Err(bad("stock_to_leave values must be finite and >= 0".into()));
+            }
+            let eff_bottom = *bottom_z_mm + *axial_stock_to_leave_mm;
+            if !bottom_z_mm.is_finite() || eff_bottom >= op.heights.top_z_mm {
+                return Err(bad(
+                    "bottom_z_mm + axial_stock_to_leave_mm must be below top_z_mm".into(),
+                ));
+            }
+            if !positive_finite(*max_stepdown_mm) || *max_stepdown_mm > cutting_len {
+                return Err(bad(
+                    "max_stepdown_mm must be positive and <= tool cutting_length_mm".into(),
+                ));
+            }
+            if !positive_finite(*stepover_mm) || *stepover_mm >= diam {
+                return Err(bad(
+                    "contour stepover_mm must be positive and strictly less than tool nominal_diameter_mm"
+                        .into(),
+                ));
+            }
+        }
+        Strategy3Axis::Drill {
+            holes_xy_mm,
+            bottom_z_mm,
+            peck_depth_mm,
+            retract,
+        } => {
+            if holes_xy_mm.is_empty() {
+                return Err(bad(
+                    "drill operation requires at least one hole coordinate".into()
+                ));
+            }
+            if holes_xy_mm
+                .iter()
+                .any(|xy| !xy[0].is_finite() || !xy[1].is_finite())
+            {
+                return Err(bad("drill hole coordinates must be finite".into()));
+            }
+            if !bottom_z_mm.is_finite() || *bottom_z_mm >= op.heights.top_z_mm {
+                return Err(bad("bottom_z_mm must be finite and below top_z_mm".into()));
+            }
+            let total_depth = op.heights.top_z_mm - *bottom_z_mm;
+            if total_depth > cutting_len {
+                return Err(bad(format!(
+                    "drill depth ({total_depth} mm) exceeds declared tool cutting_length_mm ({cutting_len} mm)"
+                )));
+            }
+            if let Some(peck) = peck_depth_mm {
+                if !positive_finite(*peck) {
+                    return Err(bad("peck_depth_mm must be positive and finite".into()));
+                }
+            }
+            match retract {
+                DrillRetract::Rapid => {
+                    if !tool.constant_radius_zero_tol {
+                        return Err(bad(
+                            "rapid hole retract requires a constant-radius cutter with [0, 0] radial tolerance; declare feed retract instead"
+                                .into(),
+                        ));
+                    }
+                }
+                DrillRetract::Feed { feed_mm_min } => {
+                    if !positive_finite(*feed_mm_min) {
+                        return Err(bad(
+                            "drill retract feed_mm_min must be positive and finite".into()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub struct VerificationGrids {
+    pub blank: Stock,
+    /// Minimum-material keep-out region (`target.inner`): any tool contact or missing cell is a gouge.
+    pub protected_target: Stock,
+    /// Maximum-material finished envelope (`target.outer`): any remaining stock outside this envelope is leftover material.
+    pub outer_envelope_target: Stock,
+}
+
+pub(crate) fn build_verification_grids(
+    stock_decl: &StockDeclaration,
+    target_decl: &TargetDeclaration,
+) -> Result<VerificationGrids, CompileError> {
+    let blank = match (&stock_decl.shape, stock_decl.refinement) {
+        (StockBlankShape::Box { inner, outer }, Some(refinement)) => {
+            let (stock, _) = Stock::box_with_refined_target(
+                *inner,
+                *outer,
+                stock_decl.divisions,
+                target_decl.inner,
+                target_decl.outer,
+                TargetRefinement {
+                    band_mm: refinement.band_mm,
+                    max_cell_mm: refinement.max_cell_mm,
+                },
+            )?;
+            stock
+        }
+        (StockBlankShape::Box { inner, outer }, None) => {
+            // Validate target.inner fits inside target.outer first via box_on_grid(inner, outer).
+            let stock = Stock::box_with_bounds(*inner, *outer, stock_decl.divisions)?;
+            let _ = stock.box_on_grid(target_decl.inner, target_decl.outer)?;
+            stock
+        }
+        (
+            StockBlankShape::RoundBar {
+                origin_mm,
+                axis,
+                inner,
+                outer,
+            },
+            None,
+        ) => {
+            let stock = Stock::round_bar(*origin_mm, *axis, *inner, *outer, stock_decl.divisions)?;
+            let _ = stock.box_on_grid(target_decl.inner, target_decl.outer)?;
+            stock
+        }
+        (StockBlankShape::RoundBar { .. }, Some(_)) => {
+            return Err(CompileError::RoundBarRefinementUnsupported);
+        }
+    };
+    let protected_target = blank.box_on_grid(target_decl.inner, target_decl.inner)?;
+    let outer_envelope_target = blank.box_on_grid(target_decl.outer, target_decl.outer)?;
+    Ok(VerificationGrids {
+        blank,
+        protected_target,
+        outer_envelope_target,
+    })
+}
+
+impl CompiledManifest {
+    pub fn manifest(&self) -> &JobManifest {
+        &self.manifest
+    }
+
+    pub fn canonical_bytes(&self) -> &[u8] {
+        &self.canonical_bytes
+    }
+
+    pub fn digest(&self) -> &Digest {
+        &self.manifest_digest
+    }
+
+    pub fn machine_profile_digest(&self) -> &Digest {
+        &self.machine_profile_digest
+    }
+
+    pub fn tools_digest(&self) -> &Digest {
+        &self.tools_digest
+    }
+
+    pub fn stock_digest(&self) -> &Digest {
+        &self.stock_digest
+    }
+
+    pub fn fixtures_digest(&self) -> &Digest {
+        &self.fixtures_digest
+    }
+
+    pub fn machine(&self) -> &Machine {
+        &self.machine
+    }
+
+    pub fn tool_by_id(&self, record_id: &str) -> Option<&CompiledTool> {
+        self.tools_by_id.get(record_id)
+    }
+
+    pub fn tool_by_number(&self, tool_number: u32) -> Option<&CompiledTool> {
+        let id = self.tools_by_number.get(&tool_number)?;
+        self.tools_by_id.get(id)
+    }
+
+    pub fn build_verification_grids(&self) -> Result<VerificationGrids, CompileError> {
+        build_verification_grids(&self.manifest.stock, &self.manifest.target)
+    }
+
+    pub fn effective_rotary_workpieces(&self) -> Vec<Option<Workpiece>> {
+        let count = self.manifest.machine_profile.rotary.len();
+        (0..count)
+            .map(|i| {
+                self.manifest
+                    .rotary_workpieces
+                    .get(i)
+                    .and_then(|w| *w)
+                    .map(WorkpieceDeclaration::to_kinematics)
+            })
+            .collect()
+    }
+
+    /// Re-computes canonical bytes and verifies that the compiled digest matches.
+    pub fn verify_integrity(&self) -> bool {
+        canonical::to_bytes(&self.manifest).is_ok_and(|bytes| {
+            bytes == self.canonical_bytes && Digest::of(&bytes) == self.manifest_digest
+        })
+    }
+}

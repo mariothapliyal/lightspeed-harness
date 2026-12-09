@@ -204,6 +204,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness-cam"
+version = "0.1.0"
+dependencies = [
+ "harness-core",
+ "harness-cutting",
+ "harness-kinematics",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "harness-cli"
 version = "0.1.0"
 dependencies = [
