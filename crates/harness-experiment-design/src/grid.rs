@@ -23,7 +23,7 @@ impl Level {
         match self {
             // Adding 0.0 turns -0.0 into 0.0, so both count as one level.
             Level::Number(value) => LevelKey::Number((value + 0.0).to_bits()),
-            Level::Text(text) => LevelKey::Text(text),
+            Level::Text(text) => LevelKey::Text(text.trim()),
         }
     }
 }
@@ -276,7 +276,7 @@ impl Grid {
             factor.validate()?;
             if self.factors[..index]
                 .iter()
-                .any(|seen| seen.name == factor.name)
+                .any(|seen| seen.name.trim() == factor.name.trim())
             {
                 return Err(DesignError::DuplicateFactor {
                     factor: factor.name.clone(),

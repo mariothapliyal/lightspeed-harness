@@ -32,9 +32,24 @@ struct HarnessSmokeTest {
         }
         let report = try harness.inspect(step, stlUnit: nil)
         precondition(report.passed && report.measurements != nil, "The packaged sample should pass")
-        precondition(report.features.contains { $0.kind == "hole" && abs($0.diameter_mm - 20) < 1e-9 },
-                     "The sample should have a 20 mm hole")
+        if let dims = report.measurements?.bboxDimensionsMM {
+            precondition(dims.allSatisfy { $0 > 0 }, "Bounding box dimensions should be positive")
+        } else {
+            preconditionFailure("The sample report should include bounding box dimensions")
+        }
+        precondition(report.features.contains {
+            $0.kind == "hole" && abs($0.diameter_mm - 20) < 1e-9 && ($0.length_mm ?? 0) > 0
+        }, "The sample should have a 20 mm hole with positive length")
         precondition(!report.findings.isEmpty, "The single-method warning must be shown")
+
+        let cancelled = ProcessCancelToken()
+        cancelled.cancel()
+        do {
+            _ = try harness.inspect(step, stlUnit: nil, cancelToken: cancelled)
+            preconditionFailure("A pre-cancelled inspection should throw HarnessError.cancelled")
+        } catch HarnessError.cancelled {
+            // Expected.
+        }
 
         let invalid = root.appendingPathComponent("unreadable.step")
         try Data("not a STEP file".utf8).write(to: invalid)

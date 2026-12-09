@@ -38,10 +38,18 @@ impl JointMotion<'_> {
         if self.start.rotary_deg != self.end.rotary_deg {
             return false;
         }
-        let [a, b, c] = self.control_on_head(I::point(0.0)).1;
-        let [x, y, z] = self.with_linear_velocity([I::point(0.0); 3]);
-        [y * c - z * b, z * a - x * c, x * b - y * a] == [I::point(0.0); 3]
-            && dot([x, y, z], [a, b, c]).lo > 0.0
+        let [a, b, c] = self.control_on_head(I::point(0.0), None).1;
+        let v @ [x, y, z] = self.with_linear_velocity([I::point(0.0); 3]);
+        let len_hi = norm(v).hi;
+        if len_hi <= 0.0 || dot(v, [a, b, c]).lo <= 0.0 {
+            return false;
+        }
+        let cross = [y * c - z * b, z * a - x * c, x * b - y * a];
+        cross.into_iter().all(|component| {
+            component.lo <= 0.0
+                && component.hi >= 0.0
+                && component.lo.abs().max(component.hi.abs()) <= 1e-10 * len_hi
+        })
     }
 
     fn with_linear_velocity(&self, mut velocity: Vector) -> Vector {
@@ -103,7 +111,13 @@ impl JointMotion<'_> {
     }
 
     pub(super) fn tool_at(&self, frame: BodyFrame, t: I) -> Placement {
-        let (point, axis) = self.control_on_head(t);
+        if let BodyFrame::Head(last) = frame {
+            // Head rotaries 0..=last are shared by both the tool and BodyFrame::Head(last)
+            // and cancel algebraically; only head rotaries carried inside `last` remain.
+            let (point, axis) = self.control_on_head(t, Some(last));
+            return Placement::from_control_point(point, axis, self.tool);
+        }
+        let (point, axis) = self.control_on_head(t, None);
         let point = self.translate_between(point, Some(Side::Head), linear_side(frame), t);
         Placement::from_control_point(
             self.undo_rotaries(point, frame, BodyFrame::Machine, t, false),
@@ -112,7 +126,7 @@ impl JointMotion<'_> {
         )
     }
 
-    fn control_on_head(&self, t: I) -> (Vector, Vector) {
+    fn control_on_head(&self, t: I, skip_through_head: Option<usize>) -> (Vector, Vector) {
         let profile = self.machine.profile();
         let mut axis = vector(profile.tool_axis);
         let control_gauge = I::sum_points(
@@ -123,8 +137,13 @@ impl JointMotion<'_> {
         let rotary = profile
             .rotary
             .iter()
+            .enumerate()
             .zip(self.start.rotary_deg.iter().zip(&self.end.rotary_deg));
-        for (joint, (&start, &end)) in rotary.clone().rev().filter(|(j, _)| j.side == Side::Head) {
+        for ((_index, joint), (&start, &end)) in rotary
+            .rev()
+            .filter(|((_, j), _)| j.side == Side::Head)
+            .filter(|((i, _), _)| skip_through_head.is_none_or(|last| *i > last))
+        {
             let rotation = Rotation::new(vector(joint.direction), interpolate(start, end, t));
             let pivot = vector(joint.pivot_mm);
             control_point = add(pivot, rotation.apply(sub(control_point, pivot)));
@@ -266,51 +285,62 @@ fn interpolate(a: f64, b: f64, t: I) -> I {
     }
 }
 
+/// Interval rotation matrix and its angular derivative, avoiding Rodrigues
+/// vector-dependency bloat by referencing each component of `v` once.
 struct Rotation {
-    direction: Vector,
-    sin: I,
-    cos: I,
-    one_minus_cos: I,
+    matrix: [[I; 3]; 3],
+    deriv: [[I; 3]; 3],
 }
 
 impl Rotation {
     fn new(direction: Vector, angle_deg: I) -> Self {
         let (sin, cos) = sin_cos(angle_deg);
-        let one_minus_cos = if cos == I::point(1.0) {
+        let k = if cos == I::point(1.0) {
             I::point(0.0)
         } else {
             I::point(1.0) - cos
         };
-        Self {
-            direction,
-            sin,
-            cos,
-            one_minus_cos,
-        }
+        let [a, b, c] = direction;
+        let aa = a.square();
+        let bb = b.square();
+        let cc = c.square();
+        let one_minus_aa = (I::point(1.0) - aa).clamp(0.0, 1.0);
+        let one_minus_bb = (I::point(1.0) - bb).clamp(0.0, 1.0);
+        let one_minus_cc = (I::point(1.0) - cc).clamp(0.0, 1.0);
+        let ab = a * b;
+        let ac = a * c;
+        let bc = b * c;
+        let matrix = [
+            [aa + one_minus_aa * cos, ab * k - c * sin, ac * k + b * sin],
+            [ab * k + c * sin, bb + one_minus_bb * cos, bc * k - a * sin],
+            [ac * k - b * sin, bc * k + a * sin, cc + one_minus_cc * cos],
+        ];
+        let deriv = [
+            [
+                I::point(0.0) - one_minus_aa * sin,
+                ab * sin - c * cos,
+                ac * sin + b * cos,
+            ],
+            [
+                ab * sin + c * cos,
+                I::point(0.0) - one_minus_bb * sin,
+                bc * sin - a * cos,
+            ],
+            [
+                ac * sin - b * cos,
+                bc * sin + a * cos,
+                I::point(0.0) - one_minus_cc * sin,
+            ],
+        ];
+        Self { matrix, deriv }
     }
 
     fn apply(&self, v: Vector) -> Vector {
-        let (parallel, cross) = self.components(v);
-        add(
-            v,
-            add(
-                scale(sub(parallel, v), self.one_minus_cos),
-                scale(cross, self.sin),
-            ),
-        )
+        self.matrix.map(|row| dot(row, v))
     }
 
     fn derivative(&self, v: Vector) -> Vector {
-        let (parallel, cross) = self.components(v);
-        add(scale(sub(parallel, v), self.sin), scale(cross, self.cos))
-    }
-
-    fn components(&self, v: Vector) -> (Vector, Vector) {
-        let [a, b, c] = self.direction;
-        let [x, y, z] = v;
-        let parallel = scale(self.direction, a * x + b * y + c * z);
-        let cross = [b * z - c * y, c * x - a * z, a * y - b * x];
-        (parallel, cross)
+        self.deriv.map(|row| dot(row, v))
     }
 }
 
@@ -321,43 +351,78 @@ fn radians_per_degree() -> I {
     ) / I::point(180.0)
 }
 
-fn sin_cos(angle_deg: I) -> (I, I) {
-    let rad_per_deg = radians_per_degree();
-    let width = if angle_deg.lo == angle_deg.hi {
-        0.0
-    } else {
-        ((I::point(angle_deg.hi) - I::point(angle_deg.lo)) * rad_per_deg).hi
-    };
-    if !width.is_finite() || width >= 2.0 {
-        return (I::new(-1.0, 1.0), I::new(-1.0, 1.0));
-    }
-
-    let mut angle = angle_deg.lo % 360.0;
+fn sin_cos_point(deg: f64) -> (I, I) {
+    let mut angle = deg % 360.0;
     if angle.abs() > 180.0 {
         angle -= 360.0_f64.copysign(angle);
     }
-    let (sin, cos) = if angle == 0.0 {
-        (I::point(0.0), I::point(1.0))
-    } else {
-        let x = I::point(angle) * rad_per_deg;
-        let minus_x2 = I::point(0.0) - x.square();
-        let series = |mut term: I, first_order: u32| {
-            let mut sum = term;
-            for n in (first_order + 2..=26).step_by(2) {
-                term = term * minus_x2 / I::point(f64::from(n * (n - 1)));
-                sum = sum + term;
-            }
-            // Both Taylor remainders are below 3.15^26 / 26! < 1e-13.
-            sum + I::new(-1e-13, 1e-13)
-        };
-        (series(x, 1), series(I::point(1.0), 0))
+    if angle == 0.0 {
+        return (I::point(0.0), I::point(1.0));
+    }
+    if angle == 90.0 {
+        return (I::point(1.0), I::point(0.0));
+    }
+    if angle == -90.0 {
+        return (I::point(-1.0), I::point(0.0));
+    }
+    if angle.abs() == 180.0 {
+        return (I::point(0.0), I::point(-1.0));
+    }
+    let x = I::point(angle) * radians_per_degree();
+    let minus_x2 = I::point(0.0) - x.square();
+    let series = |mut term: I, first_order: u32| {
+        let mut sum = term;
+        for n in (first_order + 2..=26).step_by(2) {
+            term = term * minus_x2 / I::point(f64::from(n * (n - 1)));
+            sum = sum + term;
+        }
+        // Both Taylor remainders are below 3.15^26 / 26! < 1e-13.
+        (sum + I::new(-1e-13, 1e-13)).clamp(-1.0, 1.0)
     };
-    // Sine and cosine vary by at most the angular distance in radians.
-    let spread = I::new(-width, width);
-    (
-        (sin + spread).clamp(-1.0, 1.0),
-        (cos + spread).clamp(-1.0, 1.0),
-    )
+    (series(x, 1), series(I::point(1.0), 0))
+}
+
+fn contains_angle_mod_360(lo: f64, hi: f64, target_deg: f64) -> bool {
+    let k_lo = ((lo - target_deg) / 360.0).floor() as i64 - 1;
+    let k_hi = ((hi - target_deg) / 360.0).ceil() as i64 + 1;
+    let lo_pad = lo.next_down();
+    let hi_pad = hi.next_up();
+    (k_lo..=k_hi).any(|k| {
+        let candidate = target_deg + 360.0 * k as f64;
+        candidate >= lo_pad && candidate <= hi_pad
+    })
+}
+
+fn sin_cos(angle_deg: I) -> (I, I) {
+    if !angle_deg.lo.is_finite()
+        || !angle_deg.hi.is_finite()
+        || angle_deg.lo.abs().max(angle_deg.hi.abs()) > 1e12
+    {
+        return (I::new(-1.0, 1.0), I::new(-1.0, 1.0));
+    }
+    if angle_deg.lo == angle_deg.hi {
+        return sin_cos_point(angle_deg.lo);
+    }
+    if angle_deg.hi - angle_deg.lo >= 360.0 {
+        return (I::new(-1.0, 1.0), I::new(-1.0, 1.0));
+    }
+    let (s_lo, c_lo) = sin_cos_point(angle_deg.lo);
+    let (s_hi, c_hi) = sin_cos_point(angle_deg.hi);
+    let mut sin = I::new(s_lo.lo.min(s_hi.lo), s_lo.hi.max(s_hi.hi));
+    let mut cos = I::new(c_lo.lo.min(c_hi.lo), c_lo.hi.max(c_hi.hi));
+    if contains_angle_mod_360(angle_deg.lo, angle_deg.hi, 90.0) {
+        sin.hi = 1.0;
+    }
+    if contains_angle_mod_360(angle_deg.lo, angle_deg.hi, 270.0) {
+        sin.lo = -1.0;
+    }
+    if contains_angle_mod_360(angle_deg.lo, angle_deg.hi, 0.0) {
+        cos.hi = 1.0;
+    }
+    if contains_angle_mod_360(angle_deg.lo, angle_deg.hi, 180.0) {
+        cos.lo = -1.0;
+    }
+    (sin.clamp(-1.0, 1.0), cos.clamp(-1.0, 1.0))
 }
 
 fn add(a: Vector, b: Vector) -> Vector {
@@ -374,4 +439,59 @@ fn scale(v: Vector, n: I) -> Vector {
 
 fn dot(a: Vector, b: Vector) -> I {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{sin_cos, Rotation};
+    use crate::stock::interval::Interval as I;
+
+    #[test]
+    fn rotation_matrix_avoids_rodrigues_vector_bloat() {
+        let z = [I::point(0.0), I::point(0.0), I::point(1.0)];
+        let box_v = [
+            I::new(-100.0, 100.0),
+            I::new(-100.0, 100.0),
+            I::new(0.0, 10.0),
+        ];
+        for angle in [90.0, 180.0, -90.0] {
+            let rotated = Rotation::new(z, I::point(angle)).apply(box_v);
+            assert!((rotated[0].lo - -100.0).abs() <= 1e-9, "{rotated:?}");
+            assert!((rotated[0].hi - 100.0).abs() <= 1e-9, "{rotated:?}");
+            assert!((rotated[1].lo - -100.0).abs() <= 1e-9, "{rotated:?}");
+            assert!((rotated[1].hi - 100.0).abs() <= 1e-9, "{rotated:?}");
+            assert!((rotated[2].lo - 0.0).abs() <= 1e-9, "{rotated:?}");
+            assert!((rotated[2].hi - 10.0).abs() <= 1e-9, "{rotated:?}");
+        }
+    }
+
+    #[test]
+    fn sin_cos_bounds_are_tight_and_contain_sampled_values() {
+        let (sin, cos) = sin_cos(I::new(0.0, 10.0));
+        assert!(cos.hi - cos.lo < 0.02, "cos too wide: {cos:?}");
+        assert!(sin.hi - sin.lo < 0.18, "sin too wide: {sin:?}");
+        for &(lo, hi) in &[
+            (0.0, 10.0),
+            (80.0, 100.0),
+            (170.0, 190.0),
+            (260.0, 280.0),
+            (-10.0, 10.0),
+            (-190.0, -170.0),
+            (350.0, 370.0),
+        ] {
+            let (s, c) = sin_cos(I::new(lo, hi));
+            for step in 0..=40 {
+                let deg = lo + (hi - lo) * (f64::from(step) / 40.0);
+                let rad = deg.to_radians();
+                assert!(
+                    s.lo <= rad.sin() && rad.sin() <= s.hi,
+                    "sin({deg}) missed: {s:?}"
+                );
+                assert!(
+                    c.lo <= rad.cos() && rad.cos() <= c.hi,
+                    "cos({deg}) missed: {c:?}"
+                );
+            }
+        }
+    }
 }

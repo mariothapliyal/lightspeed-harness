@@ -1,7 +1,7 @@
 ---
 title: "Harness: geometry and CAD"
 status: Current
-last_updated_utc: "2026-12-07"
+last_updated_utc: "2026-12-08"
 ---
 
 # Geometry and CAD
@@ -11,7 +11,7 @@ last_updated_utc: "2026-12-07"
 | Input | Treatment |
 |---|---|
 | STEP with exact geometry | Preferred. Becomes the revision's geometry. |
-| STEP with semantic PMI (AP242) | Tolerances and datums become requirements with the file as source. |
+| STEP with semantic PMI (AP242) | Tolerances and datums become requirements with the file as source, read by the [PMI worker](#manufacturing-intent-pmi). |
 | Drawing (PDF, DXF) | Read for requirements. Each extracted value is a claim to confirm, not a fact. |
 | Mesh (STL, 3MF, OBJ) | Accepted for quoting, as the Quoting-engine does today. Marked approximate; not enough for tolerance work. |
 | Photo, sketch, scan, voice, email | Concept or requirement input only. Produces open questions, never shop geometry. |
@@ -27,28 +27,30 @@ last_updated_utc: "2026-12-07"
 
 | Option | Licence | For | Against |
 |---|---|---|---|
-| OCCT through CadQuery or build123d | LGPL-2.1 kernel, Apache-2.0 wrappers | Mature, exact, reads and writes STEP; CadQuery is already an optional Quoting-engine dependency | Face references are not stable across edits; LGPL packaging duties |
+| OCCT through build123d (CadQuery is the alternative wrapper) | LGPL-2.1 kernel, Apache-2.0 wrappers | Mature, exact, reads and writes STEP; build123d is the OCCT library the harness checks use; CadQuery is already an optional Quoting-engine dependency | Face references are not stable across edits; LGPL packaging duties |
 | SolidCraft kernel | Apache-2.0 / MIT | Built for agents, stable face names, permissive | Young; its own skill lists failing cases |
 | Commercial kernel | Paid | Robust | Cost and lock-in |
 
-**Proposal:** start with OCCT behind a worker boundary, through one adapter interface. Run CadQuery and build123d against the same fixture set and choose on results. Keep the interface narrow enough that a second kernel can be added and used as an independent check.
+**Decision (Mario, 2026-12-07):** SolidCraft is the default CAD engine for making and changing parts: phase 3 edits, scripted design and the product-development design worker. It runs as a pinned, hash-checked `solidcraft-cli` worker process, never linked into the hub. OCCT through build123d stays as the independent second kernel the checks use, and the hub's own Rust STEP reader stays its measure, so SolidCraft's output is never checked only by SolidCraft.
 
-The general kernel choice and PMI behaviour still need fixture-based qualification.
+On 2026-12-08 Mario replaced CadQuery with build123d as the OCCT library the checks use, so the harness pins one OCCT library and one kernel version; CadQuery is kept for a later look, and for porting useful features, in [issue 87](https://github.com/mariothapliyal/lightspeed-harness/issues/87). The checker is pinned to build123d 0.11.1 on OCCT 7.9.3. `scripts/make_geometry_fixtures.py`, which is run once by hand, still uses CadQuery, and the committed STEP fixtures were written by CadQuery 2.7.0 on OCCT 7.8.1. The two libraries were not run side by side: the ported checker was tested against hand maths, and the real-engine tests run in CI.
+
+An imported STEP part has no feature parameters. On v0.57.0, resizing a bore in an imported plate adds an offset-face feature, not a hole parameter. `inspect.holes` traces imported blind holes to the imported body, but for an imported through bore in a 10 mm plate it gave the entry at Z = 190.7 with no source feature. Hole positions and heights from SolidCraft therefore never set a drilling start height or a predicted hole position on customer STEP; the hub's own reader measures them. Edits to customer STEP are checked against a prediction like any other. SolidCraft's STEP import and PMI behaviour still need fixture-based qualification.
 
 ## Editing
 
 Two styles, both supported through one command set:
 
 1. **Direct commands**: `geometry.batch` with typed steps (sketch, extrude, hole, fillet, pattern). Best for small edits and for customer agents.
-2. **Scripted CAD**: the agent writes a parametric script that a sandboxed worker runs. Best for new parts and families of parts. The script is stored as an artifact, so the part can be rebuilt.
+2. **Scripted CAD**: the agent writes a parametric script, a SolidCraft command script by default, that a sandboxed worker runs. Best for new parts and families of parts. The script is stored as an artifact, so the part can be rebuilt.
 
 Either way, an edit produces a new revision plus a digest: bodies, volume, bounding box, face count and any failing features.
 
-The [opt-in SolidCraft prototype](../python/README.md#solidcraft-edit-prototype-opt-in) checks one native clearance-hole or radiused-pocket edit against a STEP prediction, then screens the edited feature against staff-supplied wall, floor and depth limits within conservative prototype bounds. The pocket floor check includes the material below the wall. It produces a candidate for staff review, not a hub mutation, customer-facing edit command or approval to generate toolpaths. It does not change the default geometry worker or establish general feature or tolerance preservation.
+The SolidCraft [edit worker](../python/README.md#solidcraft-edit-worker) checks one native clearance-hole or radiused-pocket edit against a STEP prediction made by build123d/OCCT, then screens the edited feature against staff-supplied wall, floor and depth limits within conservative bounds. The pocket floor check includes the material below the wall. Given a parent revision, it records the checked candidate through the hub as a child revision, and the hub's own STEP reader measures that revision against the prediction. It is not a customer-facing edit command or approval to generate toolpaths. Two edit kinds on native parts do not qualify SolidCraft or establish general feature or tolerance preservation.
 
 ## Feature identity
 
-Agents need to say "this hole" and have it mean the same hole after an edit. OCCT does not guarantee this. The plan:
+Agents need to say "this hole" and have it mean the same hole after an edit. SolidCraft names the faces of parts it builds; imported geometry arrives without those names or any feature history. The plan:
 
 - Give features identifiers at creation when we create them.
 - For imported geometry, derive identifiers from geometry (type, axis, size, position) and report when an edit makes one ambiguous.
@@ -62,7 +64,7 @@ Agents need to say "this hole" and have it mean the same hole after an edit. OCC
 | Round trip | Export and re-import give the same volume, area and bounding box within tolerance |
 | Prediction | Measured values match what the agent predicted |
 | Requirements | Every requirement refers to geometry that exists |
-| Independent measure | A second method (second kernel or closed-form maths on test parts) agrees |
+| Independent measure | A second method (OCCT through build123d, the Rust STEP reader, or closed-form maths on test parts) agrees |
 
 ## Manufacturability (DFM)
 
@@ -76,7 +78,23 @@ DFM checks compare a revision with **declared** machine profiles and tool librar
 
 Each finding offers options where possible, with the effect on cost and time from the quoting engine. This is the "optimising" service for customers: the agent proposes a change, the harness quantifies it, the customer decides.
 
+**Independent geometry verification (planned, Mario 2026-12-07):** [runout](https://github.com/Axial-Compute/runout), pinned, runs as a second, advisory check beside the reader. It measures wall thickness by casting rays inward from the surface, so it sees drafted, inclined and curved walls the reader does not cover yet; a wall it finds thinner than the limit that the reader did not report is a finding to look at, and the reader still supplies the sections FieldCraft solves. Its clearance and swept-removal checks are a second check of tool holder, fixture and part clearance beside the machining verifier, and of fit and disassembly for product assemblies. It works on a triangle mesh of the part, never decides on its own, and does not replace FieldCraft or SolidCraft.
+
 Limits are data, not code: they live in machine profiles and material records, so they improve as inspection results come in.
+
+## Manufacturing intent (PMI)
+
+**Decision (Mario, 2026-12-07):** [Specify PMI](https://github.com/pzfreo/specify-pmi) (Apache-2.0, Rust) is adopted as the PMI worker, built to production grade. It runs as a pinned, hash-checked `specify-pmi` process with a timeout, size limits and no network, never linked into the hub, like the SolidCraft and FieldCraft workers.
+
+- **Read.** Each uploaded STEP is analysed for its features (holes, steps, plates) and any semantic PMI it already carries. Existing PMI becomes requirements with the file as source.
+- **Ask.** What a drawing would answer and the file does not (material, general tolerance, fits, finish, coating, hole function) becomes open questions to the customer. The worker's suggested answers (such as ISO 2768-m or Ra 3.2) are recorded as suggestions, never as requirements, until a named person confirms them.
+- **Write.** Confirmed requirements are written as AP242 semantic PMI into a new child revision through the hub; the original revision is never changed. The hub's own STEP reader then checks that the geometry is unchanged, and the worker reads the new file back to check every confirmed requirement is in it. A mismatch refuses the revision.
+- **Cross-check.** The worker's features are compared with the reader's on every part. A hole or size on which they disagree is a finding to resolve, never a value either one supplies alone.
+- **Upgrades.** A new release moves the pin only after it passes the known-answer parts in CI (holes, steps and plates with known sizes, and parts with known PMI), run against the real release.
+
+**Built so far:** the pinned worker and the read and cross-check steps (`python/lightspeed_agent/specify_pmi.py`). `python -m lightspeed_agent.specify_pmi analyse` returns the part's holes, the PMI it states as unconfirmed requirements from the file, and its open questions with any suggestion marked as the tool's; with `--root` it also checks the holes against the hub's reader. Recording those requirements in the hub and writing PMI into a child revision come next. CI runs it against the real v0.4.0 release (`specify-pmi` job).
+
+It records intent; it does not judge manufacturability, which stays with the DFM checks above.
 
 ## Drawings
 
