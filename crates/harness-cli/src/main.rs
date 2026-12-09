@@ -12,6 +12,7 @@ use clap::{Args, Parser, Subcommand};
 use harness_core::artifact::MAX_ARTIFACT_BYTES;
 use harness_core::build::{BuildCommand, LineRef, Source as BuildSource};
 use harness_core::exchange::{self, Format};
+use harness_core::lots::UnitCommand;
 use harness_core::product::{Item, Line, ProductCommand, Target};
 use harness_core::requirement::{Measure, RequirementContent, RequirementKind, Source};
 use harness_core::research::stock_model::{record_stock_trial, StockTrialSpec};
@@ -388,6 +389,46 @@ enum Build {
         #[arg(long)]
         reason: String,
     },
+    /// Record one delivery of some of a line's items, from one lot.
+    Receive {
+        build: String,
+        #[command(flatten)]
+        line: LineArgs,
+        /// How much arrived, in the line's unit.
+        #[arg(long)]
+        quantity: String,
+        /// The lot the items came from, as the supplier or shop names it.
+        #[arg(long)]
+        lot: String,
+        #[arg(long, group = "source")]
+        offer: Option<String>,
+        #[arg(long, requires = "offer")]
+        order_reference: Option<String>,
+        #[arg(long, group = "source")]
+        run: Option<String>,
+        #[arg(long, group = "source")]
+        stock: Option<String>,
+    },
+    /// Give each unit of a build its serial number.
+    Serials { build: String, serials: Vec<String> },
+    /// Record that a unit holds some of a lot.
+    Install {
+        build: String,
+        #[command(flatten)]
+        line: LineArgs,
+        #[arg(long)]
+        serial: String,
+        #[arg(long)]
+        lot: String,
+        #[arg(long)]
+        quantity: String,
+    },
+    /// Find every delivery of a lot and every unit that holds it.
+    WhereLot { lot: String },
+    /// Propose the order of assembly from a JSON list of steps, each with title, tool and items.
+    PlanAssembly { revision: String, steps: PathBuf },
+    /// Confirm the assembly order. Only a person named in the sourcing policy may.
+    ConfirmAssembly { revision: String },
     /// Finish a build once every line is received or made.
     Finish { build: String },
     /// Show what went into a build and how it differs from the design.
@@ -692,9 +733,78 @@ fn line_ref(line: LineArgs) -> Result<LineRef, Error> {
     })
 }
 
+fn build_source(
+    offer: Option<String>,
+    order_reference: Option<String>,
+    run: Option<String>,
+    stock: Option<String>,
+) -> Result<Option<BuildSource>, Error> {
+    Ok(if let Some(offer) = offer {
+        Some(BuildSource::Offer {
+            offer: Digest::parse(&offer)?,
+            order_reference,
+        })
+    } else if let Some(run) = run {
+        Some(BuildSource::Run {
+            run: harness_core::RunId::parse(&run)?,
+        })
+    } else {
+        stock.map(|note| BuildSource::Stock { note })
+    })
+}
+
 fn build(action: Build) -> Result<Request, Error> {
     let id = |text: &str| BuildId::parse(text);
+    let amount = |text: &str| harness_core::product::Decimal::parse(text);
+    let units = |command| BuildCommand::Units(command);
     let command = match action {
+        Build::Receive {
+            build,
+            line,
+            quantity,
+            lot,
+            offer,
+            order_reference,
+            run,
+            stock,
+        } => units(UnitCommand::Receive {
+            build: id(&build)?,
+            line: line_ref(line)?,
+            quantity: amount(&quantity)?,
+            lot: harness_core::LotId::parse(&lot)?,
+            source: build_source(offer, order_reference, run, stock)?
+                .ok_or_else(|| Error::invalid("source", "give --offer, --run or --stock"))?,
+        }),
+        Build::Serials { build, serials } => units(UnitCommand::AssignSerials {
+            build: id(&build)?,
+            serials: serials
+                .iter()
+                .map(|serial| harness_core::SerialId::parse(serial))
+                .collect::<Result<_, _>>()?,
+        }),
+        Build::Install {
+            build,
+            line,
+            serial,
+            lot,
+            quantity,
+        } => units(UnitCommand::Install {
+            build: id(&build)?,
+            line: line_ref(line)?,
+            unit: harness_core::SerialId::parse(&serial)?,
+            lot: harness_core::LotId::parse(&lot)?,
+            quantity: amount(&quantity)?,
+        }),
+        Build::WhereLot { lot } => units(UnitCommand::WhereLot {
+            lot: harness_core::LotId::parse(&lot)?,
+        }),
+        Build::PlanAssembly { revision, steps } => units(UnitCommand::PlanAssembly {
+            revision: Digest::parse(&revision)?,
+            steps: spec_file(&steps)?,
+        }),
+        Build::ConfirmAssembly { revision } => units(UnitCommand::ConfirmAssembly {
+            revision: Digest::parse(&revision)?,
+        }),
         Build::Start {
             build,
             revision,

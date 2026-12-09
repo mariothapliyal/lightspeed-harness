@@ -160,6 +160,16 @@ name_id!(
 name_id!(PartId, "part id", "A part, unique within its tenant.");
 name_id!(BuildId, "build id", "A build, unique within its tenant.");
 name_id!(
+    LotId,
+    "lot id",
+    "A lot of delivered items, as the supplier or shop names it."
+);
+name_id!(
+    SerialId,
+    "serial number",
+    "One built unit, unique within its tenant."
+);
+name_id!(
     CatalogueId,
     "catalogue id",
     "A bought-in item's specification, unique within its tenant."

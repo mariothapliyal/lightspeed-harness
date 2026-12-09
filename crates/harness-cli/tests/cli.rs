@@ -488,6 +488,103 @@ fn a_product_requirement_is_checked_and_an_assumption_answered_from_the_command_
 }
 
 #[test]
+fn deliveries_lots_and_serial_numbers_are_recorded_from_the_command_line() {
+    let lsh = Lsh::new();
+    let write = |name: &str, value: Value| {
+        let path = lsh.root.path().join(name);
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        path.to_str().unwrap().to_owned()
+    };
+    let policy = write(
+        "policy.json",
+        serde_json::json!({ "offer_validity_days": 30, "gst_basis_points": 1500, "approvers": ["mario"] }),
+    );
+    lsh.ok(&["offer", "policy", &policy]);
+    lsh.ok(&["product", "create", "stand", "Stand"]);
+    let list = lsh.root.path().join("bom.csv");
+    std::fs::write(&list, "Name,Qty\nM5 screw,4\n").unwrap();
+    let revision = lsh.ok(&["product", "import", "stand", list.to_str().unwrap()])["metadata"]
+        ["product_revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let steps = write(
+        "steps.json",
+        serde_json::json!([{ "title": "Drive the screws", "tool": "4 mm hex key", "items": [{ "catalogue": "m5-screw" }] }]),
+    );
+    lsh.ok(&["build", "plan-assembly", &revision, &steps]);
+    lsh.ok(&["build", "confirm-assembly", &revision]);
+    let draft = lsh.ok(&["build", "draft-procedure", &revision]);
+    assert_eq!(
+        draft["metadata"]["procedure"]["steps"][1]["title"],
+        "Drive the screws (tool: 4 mm hex key)"
+    );
+
+    lsh.ok(&["build", "start", "b1", &revision, "--quantity", "2"]);
+    lsh.ok(&["build", "serials", "b1", "sn-1", "sn-2"]);
+    let (code, _) = lsh.run(&[
+        "build",
+        "receive",
+        "b1",
+        "--catalogue",
+        "m5-screw",
+        "--quantity",
+        "5",
+        "--lot",
+        "lot-a",
+    ]);
+    assert_eq!(code, 1, "a delivery needs a source");
+    let first = lsh.ok(&[
+        "build",
+        "receive",
+        "b1",
+        "--catalogue",
+        "m5-screw",
+        "--quantity",
+        "5",
+        "--lot",
+        "lot-a",
+        "--stock",
+        "Bin 12",
+    ]);
+    assert_eq!(first["metadata"]["in_hand"], false);
+    let second = lsh.ok(&[
+        "build",
+        "receive",
+        "b1",
+        "--catalogue",
+        "m5-screw",
+        "--quantity",
+        "3",
+        "--lot",
+        "lot-b",
+        "--stock",
+        "Bin 14",
+    ]);
+    assert_eq!(second["metadata"]["in_hand"], true);
+    lsh.ok(&[
+        "build",
+        "install",
+        "b1",
+        "--catalogue",
+        "m5-screw",
+        "--serial",
+        "sn-1",
+        "--lot",
+        "lot-a",
+        "--quantity",
+        "4",
+    ]);
+    let found = lsh.ok(&["build", "where-lot", "lot-a"]);
+    assert_eq!(found["metadata"]["units"], serde_json::json!(["sn-1"]));
+    assert_eq!(
+        lsh.ok(&["build", "as-built", "b1"])["metadata"]["units"][0]["lines"][0]["lots"][0]["lot"],
+        "lot-a"
+    );
+}
+
+#[test]
 fn global_flags_work_after_subcommand_and_link_is_refused_on_queries() {
     let lsh = Lsh::new();
     let out = Command::new(env!("CARGO_BIN_EXE_lsh"))
