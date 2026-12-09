@@ -193,6 +193,83 @@ fn a_product_is_recorded_read_back_and_found_by_where_used() {
 }
 
 #[test]
+fn a_bought_item_is_catalogued_offered_and_costed_from_the_command_line() {
+    let lsh = Lsh::new();
+    let write = |name: &str, value: Value| {
+        let path = lsh.root.path().join(name);
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        path.to_str().unwrap().to_owned()
+    };
+    let policy = write(
+        "policy.json",
+        serde_json::json!({ "offer_validity_days": 30, "gst_basis_points": 1500, "approvers": ["priya"] }),
+    );
+    lsh.ok(&["offer", "policy", &policy]);
+    let screw = write(
+        "screw.json",
+        serde_json::json!({
+            "name": "M5 x 16 cap screw", "class": "screw",
+            "attributes": { "thread": { "text": "M5" }, "length": { "value": 16, "unit": "mm" } }
+        }),
+    );
+    lsh.ok(&["catalogue", "add", "m5x16", &screw]);
+    lsh.ok(&["product", "create", "stand", "Stand"]);
+    let lines = write(
+        "lines.json",
+        serde_json::json!([{
+            "designator": "F1", "item": { "catalogue": "m5x16" },
+            "quantity": { "value": 4, "unit": "each" }, "route": "buy"
+        }]),
+    );
+    let revision = lsh.ok(&["product", "revise", "stand", &lines])["metadata"]["product_revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let incomplete = lsh.ok(&["product", "cost", &revision, "--quantity", "1"]);
+    assert_eq!(incomplete["metadata"]["complete"], false);
+
+    let capture = lsh.root.path().join("listing.html");
+    std::fs::write(&capture, "<html>50 for $11.50</html>").unwrap();
+    let offer = write(
+        "offer.json",
+        serde_json::json!({
+            "item": { "catalogue": "m5x16" }, "supplier": "fastener-co",
+            "url": "https://example.com/m5x20",
+            "price": { "minor_units": 1150, "currency": "NZD", "gst": "included" },
+            "pack": { "value": 50, "unit": "each" },
+            "attributes": { "thread": { "text": "M5" }, "length": { "value": 20, "unit": "mm" } }
+        }),
+    );
+    let recorded = lsh.ok(&[
+        "offer",
+        "record",
+        &offer,
+        "--capture",
+        capture.to_str().unwrap(),
+    ]);
+    let id = recorded["metadata"]["offer"].as_str().unwrap().to_owned();
+    assert_eq!(recorded["metadata"]["standing"], "alternate_needs_approval");
+
+    // The actor here is mario, who the policy does not name.
+    let (code, refused) = lsh.run(&["offer", "approve", &id]);
+    assert_eq!(code, 1, "{refused:#}");
+    assert_eq!(
+        lsh.ok(&["offer", "show", &id])["metadata"]["standing"],
+        "alternate_needs_approval"
+    );
+    assert_eq!(
+        lsh.ok(&["offer", "list", "--catalogue", "m5x16"])["metadata"]["offers"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let (code, _) = lsh.run(&["product", "cost", &revision]);
+    assert_ne!(code, 0, "a cost needs at least one build quantity");
+}
+
+#[test]
 fn global_flags_work_after_subcommand_and_link_is_refused_on_queries() {
     let lsh = Lsh::new();
     let out = Command::new(env!("CARGO_BIN_EXE_lsh"))

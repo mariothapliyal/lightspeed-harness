@@ -14,9 +14,10 @@ use harness_core::product::{Item, Line, ProductCommand, Target};
 use harness_core::requirement::{Measure, RequirementContent, RequirementKind, Source};
 use harness_core::research::stock_model::{record_stock_trial, StockTrialSpec};
 use harness_core::research::{Number, Outcome, ResearchCommand, Subject, TruthKind};
+use harness_core::sourcing::SourcingCommand;
 use harness_core::{
-    ActorId, Command, Context, Digest, Error, ExperimentId, Hub, Length, LengthUnit, PartId,
-    PracticeId, ProductId, Role, TenantId,
+    ActorId, CatalogueId, Command, Context, Digest, Error, ExperimentId, Hub, Length, LengthUnit,
+    PartId, PracticeId, ProductId, Role, TenantId,
 };
 use harness_gateway::http::{Credentials, HttpServer, DEFAULT_MAX_BODY_BYTES};
 use harness_gateway::{mcp, Identity};
@@ -134,6 +135,12 @@ enum Action {
     /// Record products, their bills of materials and where items are used.
     #[command(subcommand)]
     Product(Product),
+    /// Record what bought-in items must be.
+    #[command(subcommand)]
+    Catalogue(Catalogue),
+    /// Record and review supplier offers.
+    #[command(subcommand)]
+    Offer(Offer),
     /// Declare a shop machine profile from its JSON file.
     DeclareMachineProfile { file: PathBuf },
     /// Declare the shop price book from its JSON file.
@@ -259,6 +266,15 @@ enum Product {
         #[arg(long)]
         flat: bool,
     },
+    /// Record a provisional cost for an item from a JSON file, with its reasoning.
+    Estimate { estimate: PathBuf },
+    /// Cost a product revision in NZD, ex GST first, at each build quantity.
+    Cost {
+        revision: String,
+        /// A build quantity. May be given more than once.
+        #[arg(long = "quantity", required = true)]
+        quantities: Vec<u32>,
+    },
     /// Find every product revision that uses an item. Give exactly one option.
     WhereUsed {
         /// Any revision of this part.
@@ -275,6 +291,53 @@ enum Product {
         product_revision: Option<String>,
         /// One stored file used as an external item.
         #[arg(long, group = "target")]
+        artifact: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum Catalogue {
+    /// Add a catalogue item from a JSON file: name, class, attributes and an optional standard.
+    Add { item: String, spec: PathBuf },
+    /// Mark a catalogue item as preferred. Only a declared approver may.
+    Prefer {
+        item: String,
+        /// Remove the mark instead.
+        #[arg(long)]
+        clear: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum Offer {
+    /// Declare the sourcing policy from a JSON file: offer validity, GST rate, approvers and exchange rates.
+    Policy { policy: PathBuf },
+    /// Record a supplier's listing from a JSON file, with a saved copy of the listing.
+    Record {
+        offer: PathBuf,
+        /// The saved copy of the listing, such as the page's HTML or a PDF.
+        #[arg(long)]
+        capture: PathBuf,
+        #[arg(long, default_value = "text/html")]
+        media_type: String,
+    },
+    /// Approve an offer that does not fully match. Only a declared approver who did not record it may.
+    Approve { offer: String },
+    /// Reject an offer, with the reason.
+    Reject {
+        offer: String,
+        #[arg(long)]
+        reason: String,
+    },
+    /// Show one offer with its attribute comparison and standing.
+    Show { offer: String },
+    /// List the offers for an item. Give exactly one option.
+    List {
+        #[arg(long, group = "item")]
+        catalogue: Option<String>,
+        #[arg(long, group = "item")]
+        part_revision: Option<String>,
+        #[arg(long, group = "item")]
         artifact: Option<String>,
     },
 }
@@ -420,8 +483,94 @@ fn research(action: Research) -> Result<Request, Error> {
     Ok(Request::Command(Box::new(Command::Research(command))))
 }
 
+fn sourcing(command: SourcingCommand) -> Result<Request, Error> {
+    Ok(Request::Command(Box::new(Command::Product(
+        ProductCommand::Sourcing(command),
+    ))))
+}
+
+fn spec_file<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, Error> {
+    Ok(serde_json::from_slice(&read_bounded(
+        path,
+        MAX_SPEC_BYTES,
+        "specification",
+    )?)?)
+}
+
+fn catalogue(action: Catalogue) -> Result<Request, Error> {
+    sourcing(match action {
+        Catalogue::Add { item, spec } => SourcingCommand::AddCatalogueItem {
+            item: CatalogueId::parse(&item)?,
+            content: spec_file(&spec)?,
+        },
+        Catalogue::Prefer { item, clear } => SourcingCommand::Prefer {
+            item: CatalogueId::parse(&item)?,
+            preferred: !clear,
+        },
+    })
+}
+
+fn offer(action: Offer) -> Result<Request, Error> {
+    sourcing(match action {
+        Offer::Policy { policy } => SourcingCommand::DeclarePolicy {
+            content: spec_file(&policy)?,
+        },
+        Offer::Record {
+            offer,
+            capture,
+            media_type,
+        } => SourcingCommand::RecordOffer {
+            spec: spec_file(&offer)?,
+            capture: read_bounded(&capture, MAX_ARTIFACT_BYTES, "listing capture")?,
+            capture_media_type: media_type,
+        },
+        Offer::Approve { offer } => SourcingCommand::ApproveAlternate {
+            offer: Digest::parse(&offer)?,
+        },
+        Offer::Reject { offer, reason } => SourcingCommand::RejectOffer {
+            offer: Digest::parse(&offer)?,
+            reason,
+        },
+        Offer::Show { offer } => SourcingCommand::ShowOffer {
+            offer: Digest::parse(&offer)?,
+        },
+        Offer::List {
+            catalogue,
+            part_revision,
+            artifact,
+        } => SourcingCommand::ListOffers {
+            item: if let Some(id) = catalogue {
+                Item::Catalogue(CatalogueId::parse(&id)?)
+            } else if let Some(revision) = part_revision {
+                Item::PartRevision(Digest::parse(&revision)?)
+            } else if let Some(artifact) = artifact {
+                Item::External(Digest::parse(&artifact)?)
+            } else {
+                return Err(Error::invalid(
+                    "offer list",
+                    "give one of --catalogue, --part-revision or --artifact",
+                ));
+            },
+        },
+    })
+}
+
 fn product(action: Product) -> Result<Request, Error> {
     let command = match action {
+        Product::Estimate { estimate } => {
+            return sourcing(SourcingCommand::RecordEstimate {
+                content: spec_file(&estimate)?,
+            })
+        }
+        Product::Cost {
+            revision,
+            quantities,
+        } => {
+            return sourcing(SourcingCommand::RollUp {
+                revision: Digest::parse(&revision)?,
+                quantities,
+            })
+        }
         Product::Create { product, name } => ProductCommand::Create {
             product: ProductId::parse(&product)?,
             name,
@@ -656,6 +805,8 @@ fn request(action: Action, actor: &ActorId) -> Result<Request, Error> {
         Action::Research(action) => return research(action),
         Action::Run(action) => return run_ledger::request(action),
         Action::Product(action) => return product(action),
+        Action::Catalogue(action) => return catalogue(action),
+        Action::Offer(action) => return offer(action),
         Action::State => return Ok(Request::Query(Query::State)),
         Action::Verify => return Ok(Request::Query(Query::Verify)),
     })))

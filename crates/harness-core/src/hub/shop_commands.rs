@@ -615,7 +615,7 @@ fn find_quote<'a>(state: &'a TenantState, quote: &Digest) -> Result<&'a QuoteCon
         .ok_or_else(|| Error::not_found("quote", quote))
 }
 
-fn quote_status(
+pub(super) fn quote_status(
     state: &TenantState,
     shop: ShopRef<'_>,
     quote: &QuoteContent,

@@ -159,6 +159,11 @@ name_id!(
 );
 name_id!(PartId, "part id", "A part, unique within its tenant.");
 name_id!(
+    CatalogueId,
+    "catalogue id",
+    "A bought-in item's specification, unique within its tenant."
+);
+name_id!(
     ProductId,
     "product id",
     "A product, unique within its tenant."

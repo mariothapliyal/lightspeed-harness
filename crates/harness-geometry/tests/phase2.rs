@@ -815,3 +815,82 @@ fn quote_refuses_new_requirements_questions_and_stale_inspections() {
     material_requirement(&h, &part, STEEL);
     refused(request_quote(&h, &original, None), "check_requirements");
 }
+
+#[test]
+fn a_made_line_is_costed_from_a_valid_quote_for_exactly_the_quantity_needed() {
+    use harness_core::product::ProductCommand;
+    use harness_core::sourcing::SourcingCommand;
+    use harness_core::ProductId;
+
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START));
+    let h = hub(dir.path(), Arc::clone(&clock));
+    declare(&h, mill(20.0, 5.0));
+    declare_book(&h, book());
+    let part = part(&h, "plate");
+    let plate = revision(&h, &part, None, PLATE, AL);
+    inspect(&h, &plate);
+    requirements(&h, &part, &plate);
+    ok(dfm(&h, &plate));
+    let quote = id(&ok(request_quote(&h, &plate, Some(2))), "quote");
+
+    let staff = context("buyer", Role::Staff);
+    let product = |command| h.execute(&staff, Command::Product(command));
+    ok(product(ProductCommand::Sourcing(
+        SourcingCommand::DeclarePolicy {
+            content: serde_json::from_value(json!({
+                "offer_validity_days": 30,
+                "gst_basis_points": 1500,
+                "approvers": ["tester"]
+            }))
+            .unwrap(),
+        },
+    )));
+    ok(product(ProductCommand::Create {
+        product: ProductId::parse("pair").unwrap(),
+        name: "Pair of plates".into(),
+    }));
+    let recorded = ok(product(ProductCommand::Revise {
+        product: ProductId::parse("pair").unwrap(),
+        parent: None,
+        lines: serde_json::from_value(json!([{
+            "designator": "A1",
+            "item": { "part_revision": plate },
+            "quantity": { "value": 2, "unit": "each" },
+            "route": "make"
+        }]))
+        .unwrap(),
+    }));
+    let pair = id(&recorded, "product_revision");
+    let cost = || {
+        ok(product(ProductCommand::Sourcing(SourcingCommand::RollUp {
+            revision: pair.clone(),
+            quantities: vec![1, 2],
+        })))
+    };
+
+    // One pair needs two plates: the quote for two, 1472 + 221 GST = 1693.
+    let costed = cost();
+    let one = &costed.metadata["builds"][0];
+    assert_eq!(one["lines"][0]["basis"], "quoted");
+    assert_eq!(one["lines"][0]["source"]["quote"], quote.as_str());
+    assert_eq!(
+        one["priced_to_buy"],
+        json!({"ex_gst_cents": 1472, "gst_cents": 221, "incl_gst_cents": 1693})
+    );
+    assert_eq!(one["complete"], true);
+    assert_eq!(costed.metadata["bound_to"]["quotes"], json!([quote]));
+    // Two pairs need four plates, and no quote for four exists. Nothing is scaled up.
+    let two = &costed.metadata["builds"][1];
+    assert_eq!(two["lines"][0]["basis"], "none");
+    assert!(two["lines"][0]["missing"]
+        .as_str()
+        .unwrap()
+        .contains("--quantity 4"));
+    assert_eq!(two["complete"], false);
+    assert_eq!(costed.metadata["complete"], false);
+
+    // An expired quote prices nothing.
+    clock.store(START + 2 * DAY_MS, Ordering::Relaxed);
+    assert_eq!(cost().metadata["builds"][0]["lines"][0]["basis"], "none");
+}
