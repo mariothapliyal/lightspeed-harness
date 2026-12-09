@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::artifact::{ArtifactStore, FsArtifactStore};
+use crate::build::BuildCommand;
 use crate::canonical;
 use crate::error::{Error, Result};
 use crate::event::{EventKind, FsEventLog, RunLink, TenantLock};
@@ -195,6 +196,12 @@ impl Command {
         Self::Product(ProductCommand::Update { .. }) => "product.update",
         Self::Product(ProductCommand::Bom { .. }) => "product.bom",
         Self::Product(ProductCommand::WhereUsed { .. }) => "product.where_used",
+        Self::Product(ProductCommand::Build(BuildCommand::Start { .. })) => "build.start",
+        Self::Product(ProductCommand::Build(BuildCommand::SetStatus { .. })) => "build.set_status",
+        Self::Product(ProductCommand::Build(BuildCommand::Substitute { .. })) => "build.substitute",
+        Self::Product(ProductCommand::Build(BuildCommand::Finish { .. })) => "build.finish",
+        Self::Product(ProductCommand::Build(BuildCommand::AsBuilt { .. })) => "build.as_built",
+        Self::Product(ProductCommand::Build(BuildCommand::DraftProcedure { .. })) => "build.draft_procedure",
         Self::Product(ProductCommand::Import { .. }) => "product.import",
         Self::Product(ProductCommand::Export { .. }) => "product.export",
         Self::Product(ProductCommand::Sourcing(SourcingCommand::AddCatalogueItem { .. })) => "catalogue.add",
@@ -897,6 +904,7 @@ impl Hub {
                 let env = Env {
                     now_ms,
                     actor: &context.actor,
+                    run: context.run.as_ref().map(|link| &link.run),
                     valid_quotes,
                 };
                 let capture = command

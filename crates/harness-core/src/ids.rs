@@ -158,6 +158,7 @@ name_id!(
     "The person or agent that issued a command."
 );
 name_id!(PartId, "part id", "A part, unique within its tenant.");
+name_id!(BuildId, "build id", "A build, unique within its tenant.");
 name_id!(
     CatalogueId,
     "catalogue id",

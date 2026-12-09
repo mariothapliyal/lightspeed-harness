@@ -11,6 +11,7 @@ use std::fmt;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{json, Value};
 
+use crate::build::{BuildCommand, BuildEvent, BuildState};
 use crate::canonical;
 use crate::error::{Error, Result};
 use crate::exchange::{Format, ImportDoc};
@@ -278,6 +279,10 @@ pub enum ProductEvent {
     Sourcing {
         record: SourcingEvent,
     },
+    /// A build, a line status or a substitution.
+    Build {
+        record: BuildEvent,
+    },
 }
 
 impl ProductEvent {
@@ -294,6 +299,7 @@ impl ProductEvent {
                 })
                 .collect(),
             Self::Sourcing { record } => record.artifact().into_iter().collect(),
+            Self::Build { .. } => Vec::new(),
         }
     }
 }
@@ -340,6 +346,8 @@ pub enum ProductCommand {
     },
     /// A catalogue, offer, policy, estimate or cost command.
     Sourcing(SourcingCommand),
+    /// A build, line status, substitution or as-built command.
+    Build(BuildCommand),
     /// Adds the rows of a parts list to a product.
     Import {
         product: ProductId,
@@ -378,11 +386,17 @@ pub struct ProductState {
     /// Catalogue items, offers, the sourcing policy and estimates.
     #[serde(default, skip_serializing_if = "SourcingState::is_empty")]
     pub sourcing: SourcingState,
+    /// Built units and what went into them.
+    #[serde(default, skip_serializing_if = "BuildState::is_empty")]
+    pub builds: BuildState,
 }
 
 impl ProductState {
     pub fn is_empty(&self) -> bool {
-        self.products.is_empty() && self.revisions.is_empty() && self.sourcing.is_empty()
+        self.products.is_empty()
+            && self.revisions.is_empty()
+            && self.sourcing.is_empty()
+            && self.builds.is_empty()
     }
 
     pub fn check_limits(record: &ProductEvent) -> Result<()> {
@@ -398,7 +412,7 @@ impl ProductState {
         };
         match record {
             ProductEvent::Created { name, .. } => too_long("product name", name),
-            ProductEvent::Sourcing { .. } => Ok(()),
+            ProductEvent::Sourcing { .. } | ProductEvent::Build { .. } => Ok(()),
             ProductEvent::RevisionCreated { content, .. } => {
                 if content.lines.len() > MAX_LINES {
                     return Err(Error::invalid(
@@ -434,6 +448,7 @@ impl ProductState {
                 self.check_revision(revision, content, tenant)
             }
             ProductEvent::Sourcing { record } => self.sourcing.check(record, self, tenant),
+            ProductEvent::Build { record } => self.builds.check(record, self, tenant),
         }
     }
 
@@ -583,6 +598,7 @@ impl ProductState {
     pub fn apply(&mut self, record: &ProductEvent, actor: &ActorId, at_ms: u64) {
         match record {
             ProductEvent::Sourcing { record } => self.sourcing.apply(record, actor, at_ms),
+            ProductEvent::Build { record } => self.builds.apply(record, actor, at_ms),
             ProductEvent::Created { product, name } => {
                 self.products.insert(
                     product.clone(),
@@ -814,6 +830,7 @@ impl ProductState {
                 "product command",
                 "import and export are planned separately",
             )),
+            ProductCommand::Build(command) => self.plan_build(command, tenant, env),
             ProductCommand::Sourcing(command) => {
                 let (record, result) = self.sourcing.plan(command, self, tenant, env)?;
                 Ok((

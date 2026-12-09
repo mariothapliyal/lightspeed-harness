@@ -8,8 +8,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use harness_core::artifact::MAX_ARTIFACT_BYTES;
+use harness_core::build::{BuildCommand, LineRef, Source as BuildSource};
 use harness_core::exchange::{self, Format};
 use harness_core::product::{Item, Line, ProductCommand, Target};
 use harness_core::requirement::{Measure, RequirementContent, RequirementKind, Source};
@@ -17,8 +18,8 @@ use harness_core::research::stock_model::{record_stock_trial, StockTrialSpec};
 use harness_core::research::{Number, Outcome, ResearchCommand, Subject, TruthKind};
 use harness_core::sourcing::SourcingCommand;
 use harness_core::{
-    ActorId, CatalogueId, Command, Context, Digest, Error, ExperimentId, Hub, Length, LengthUnit,
-    PartId, PracticeId, ProductId, Role, TenantId,
+    ActorId, BuildId, CatalogueId, Command, Context, Digest, Error, ExperimentId, Hub, Length,
+    LengthUnit, PartId, PracticeId, ProductId, Role, TenantId,
 };
 use harness_gateway::http::{Credentials, HttpServer, DEFAULT_MAX_BODY_BYTES};
 use harness_gateway::{mcp, Identity};
@@ -136,6 +137,9 @@ enum Action {
     /// Record products, their bills of materials and where items are used.
     #[command(subcommand)]
     Product(Product),
+    /// Record a built unit: what was ordered, received, made and substituted.
+    #[command(subcommand)]
+    Build(Build),
     /// Record what bought-in items must be.
     #[command(subcommand)]
     Catalogue(Catalogue),
@@ -315,6 +319,74 @@ enum Product {
         #[arg(long, group = "target")]
         artifact: Option<String>,
     },
+}
+
+/// One line of a build, named by its item. Give exactly one of the first three.
+#[derive(Args)]
+struct LineArgs {
+    #[arg(long, group = "line_item")]
+    catalogue: Option<String>,
+    #[arg(long, group = "line_item")]
+    part_revision: Option<String>,
+    #[arg(long, group = "line_item")]
+    artifact: Option<String>,
+    /// Needed only when the item is on more than one line: each, mm, g or ml.
+    #[arg(long)]
+    unit: Option<String>,
+    /// Needed only when the item is on more than one line: make, buy or buy_custom.
+    #[arg(long)]
+    route: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum Build {
+    /// Start a build of a product revision.
+    Start {
+        build: String,
+        revision: String,
+        /// How many units the build makes.
+        #[arg(long)]
+        quantity: u32,
+    },
+    /// Set a line's status: to_get, ordered, received, to_make, in_work or made.
+    Status {
+        build: String,
+        status: String,
+        #[command(flatten)]
+        line: LineArgs,
+        /// The recorded offer the items were bought against.
+        #[arg(long, group = "source")]
+        offer: Option<String>,
+        /// The supplier's order number, with --offer.
+        #[arg(long, requires = "offer")]
+        order_reference: Option<String>,
+        /// The recorded run that made the items.
+        #[arg(long, group = "source")]
+        run: Option<String>,
+        /// The items came from stock on hand; say which.
+        #[arg(long, group = "source")]
+        stock: Option<String>,
+    },
+    /// Record that a different item was used on a line, with the reason.
+    Substitute {
+        build: String,
+        #[command(flatten)]
+        line: LineArgs,
+        #[arg(long, group = "with")]
+        with_catalogue: Option<String>,
+        #[arg(long, group = "with")]
+        with_part_revision: Option<String>,
+        #[arg(long, group = "with")]
+        with_artifact: Option<String>,
+        #[arg(long)]
+        reason: String,
+    },
+    /// Finish a build once every line is received or made.
+    Finish { build: String },
+    /// Show what went into a build and how it differs from the design.
+    AsBuilt { build: String },
+    /// Draft an assembly procedure for the run ledger from a product revision.
+    DraftProcedure { revision: String },
 }
 
 #[derive(Subcommand)]
@@ -519,6 +591,113 @@ fn spec_file<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, Error> {
         MAX_SPEC_BYTES,
         "specification",
     )?)?)
+}
+
+fn one_item(
+    what: &'static str,
+    catalogue: Option<String>,
+    part_revision: Option<String>,
+    artifact: Option<String>,
+) -> Result<Item, Error> {
+    if let Some(id) = catalogue {
+        Ok(Item::Catalogue(CatalogueId::parse(&id)?))
+    } else if let Some(revision) = part_revision {
+        Ok(Item::PartRevision(Digest::parse(&revision)?))
+    } else if let Some(artifact) = artifact {
+        Ok(Item::External(Digest::parse(&artifact)?))
+    } else {
+        Err(Error::invalid(
+            what,
+            "name the item with a catalogue id, a part revision or an artifact",
+        ))
+    }
+}
+
+fn line_ref(line: LineArgs) -> Result<LineRef, Error> {
+    Ok(LineRef {
+        item: one_item(
+            "build line",
+            line.catalogue,
+            line.part_revision,
+            line.artifact,
+        )?,
+        unit: line
+            .unit
+            .as_deref()
+            .map(|text| word("unit", text))
+            .transpose()?,
+        route: line
+            .route
+            .as_deref()
+            .map(|text| word("route", text))
+            .transpose()?,
+    })
+}
+
+fn build(action: Build) -> Result<Request, Error> {
+    let id = |text: &str| BuildId::parse(text);
+    let command = match action {
+        Build::Start {
+            build,
+            revision,
+            quantity,
+        } => BuildCommand::Start {
+            build: id(&build)?,
+            revision: Digest::parse(&revision)?,
+            quantity,
+        },
+        Build::Status {
+            build,
+            status,
+            line,
+            offer,
+            order_reference,
+            run,
+            stock,
+        } => BuildCommand::SetStatus {
+            build: id(&build)?,
+            line: line_ref(line)?,
+            status: word("status", &status)?,
+            source: if let Some(offer) = offer {
+                Some(BuildSource::Offer {
+                    offer: Digest::parse(&offer)?,
+                    order_reference,
+                })
+            } else if let Some(run) = run {
+                Some(BuildSource::Run {
+                    run: harness_core::RunId::parse(&run)?,
+                })
+            } else {
+                stock.map(|note| BuildSource::Stock { note })
+            },
+        },
+        Build::Substitute {
+            build,
+            line,
+            with_catalogue,
+            with_part_revision,
+            with_artifact,
+            reason,
+        } => BuildCommand::Substitute {
+            build: id(&build)?,
+            line: line_ref(line)?,
+            with: one_item(
+                "substitute",
+                with_catalogue,
+                with_part_revision,
+                with_artifact,
+            )?,
+            reason,
+        },
+        Build::Finish { build } => BuildCommand::Finish { build: id(&build)? },
+        Build::AsBuilt { build } => BuildCommand::AsBuilt { build: id(&build)? },
+        Build::DraftProcedure { revision } => BuildCommand::DraftProcedure {
+            revision: Digest::parse(&revision)?,
+        },
+    };
+    Ok(Request::Command(Box::new(Command::Product(
+        ProductCommand::Build(command),
+    ))))
 }
 
 fn catalogue(action: Catalogue) -> Result<Request, Error> {
@@ -879,6 +1058,7 @@ fn request(action: Action, actor: &ActorId) -> Result<Request, Error> {
         Action::Research(action) => return research(action),
         Action::Run(action) => return run_ledger::request(action),
         Action::Product(action) => return product(action),
+        Action::Build(action) => return build(action),
         Action::Catalogue(action) => return catalogue(action),
         Action::Offer(action) => return offer(action),
         Action::State => return Ok(Request::Query(Query::State)),

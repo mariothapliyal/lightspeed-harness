@@ -9,6 +9,7 @@
 //! - [`product`]: products, their revisions and bills of materials.
 //! - [`sourcing`]: catalogue items, supplier offers and product cost.
 //! - [`exchange`]: bill of materials import and export as `bom.toml`, CSV and Markdown.
+//! - [`build`]: built units, line status and the as-built bill of materials.
 //! - [`hub`]: the only way to change anything, through typed commands.
 //! - [`units`]: lengths that always carry their unit.
 //! - [`requirement`]: requirements and open questions, each with its source.
@@ -19,6 +20,7 @@
 //! Every record belongs to one tenant. Nothing is edited in place.
 
 pub mod artifact;
+pub mod build;
 pub mod canonical;
 pub mod error;
 pub mod event;
@@ -43,8 +45,8 @@ pub use error::{Error, Result};
 pub use event::RunLink;
 pub use hub::{Command, Context, Hub, Role};
 pub use ids::{
-    ActorId, CatalogueId, Digest, ExperimentId, PartId, PracticeId, ProcedureId, ProductId, RunId,
-    StepId, TenantId,
+    ActorId, BuildId, CatalogueId, Digest, ExperimentId, PartId, PracticeId, ProcedureId,
+    ProductId, RunId, StepId, TenantId,
 };
 pub use ledger::LedgerCommand;
 pub use product::ProductCommand;
