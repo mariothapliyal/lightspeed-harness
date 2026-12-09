@@ -26,11 +26,15 @@ mod deflection;
 mod error;
 mod milling;
 
-pub use deflection::{second_moment_of_area_mm4, tip_deflection_mm, ToolSection};
+pub use deflection::{
+    second_moment_of_area_mm4, tip_deflection_mm, tip_deflection_with_shear_mm,
+    MaterialToolSection, ToolSection,
+};
 pub use error::{CuttingError, MAX_INPUT, MIN_INPUT};
 pub use milling::{
     chip_load_mm, cutting_power_kw, feed_per_tooth_for_chip_thickness_mm, feed_rate_mm_min,
     material_removal_rate_cm3_min, max_chip_thickness_mm, mean_chip_thickness_mm,
-    mean_tangential_force_n, peak_tangential_force_n, spindle_speed_rpm, spindle_torque_n_m,
-    surface_speed_m_min, CutMetrics, MillingCut, SpecificCuttingForce,
+    mean_tangential_force_n, peak_cutting_forces_n, peak_tangential_force_n, spindle_speed_rpm,
+    spindle_torque_n_m, surface_speed_m_min, tooth_passing_frequency_hz, CutMetrics, MillingCut,
+    PeakCuttingForces, SpecificCuttingForce,
 };
