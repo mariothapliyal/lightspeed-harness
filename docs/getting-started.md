@@ -1,7 +1,7 @@
 ---
 title: "Getting started with the Lightspeed Harness"
 status: Current
-last_updated_utc: "2026-11-30"
+last_updated_utc: "2026-12-01"
 ---
 
 # Run the Lightspeed Harness on your laptop
@@ -13,9 +13,12 @@ You need a Mac with an Apple chip (M1 or newer) and macOS Ventura 13 or later. Y
 1. Sign in to GitHub and open the [Lightspeed Harness releases](https://github.com/mariothapliyal/lightspeed-harness/releases). Under **Assets**, download **Lightspeed-Harness.zip** (not the source code). If someone shares a preview from GitHub Actions instead, double-click the downloaded ZIP to get **Lightspeed-Harness.zip** inside.
 2. Double-click **Lightspeed-Harness.zip** to unpack it (Safari may already have done this). Drag **Lightspeed Harness** into **Applications**, then open it from Applications in Finder.
 3. The first time, macOS may stop it because Apple hasn’t verified the developer. If that happens and you trust where you got the app, dismiss the warning, then go to **System Settings → Privacy & Security**, scroll to **Security**, and click **Open Anyway**. Confirm by clicking **Open Anyway** (or **Open**) and enter your Mac administrator password if asked. On older macOS versions, you can also Control-click the app in Finder and choose **Open**.
-4. Click **Use Sample Part**, then **Run Inspection**. The sample should show **Inspection passed** and a through hole with a diameter of 20 mm. To try your own file, click **Choose Part…** and pick a STEP or STL file. For STL, select the unit used when the file was exported before you run the inspection.
+4. Click **Try the sample**, then **Import and inspect**. The part opens on its **Inspect** step: the drawing shows balloon 1 on a ⌀20 through hole, and the **Characteristics** table lists it with the 100 × 60 × 10 mm envelope. To use your own file, click **Import part** and pick a STEP or STL file. For STL, select the unit used when the file was exported; the app never guesses it.
+5. Work through the steps across the top of the part: **Requirements** (record and confirm what the part must meet), **Manufacturability** (checks against the machines declared under **Shop**) and **Quote**. A quote needs a confirmed requirement, a passing manufacturability check and a declared price book.
 
-The app measures the file locally. It doesn’t change your original file, connect to an X1, or send instructions to any machine.
+The app keeps its data in `~/Library/Application Support/Lightspeed Harness`. It doesn’t change your original file, connect to an X1, or send instructions to any machine.
+
+To change how the app looks, open **Settings → Appearance** or use **View → Interface** (⌥⌘1 to ⌥⌘6). **Studio** is the default and primary interface; the other five show the same screens in a different style.
 
 ## Run from Terminal instead
 
