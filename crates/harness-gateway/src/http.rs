@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use harness_core::{ActorId, Digest, Error, Hub, TenantId, ToolResult};
 use serde_json::{json, Value};
 
-use crate::{call, tools, CallError, Identity, MAX_REQUEST_BYTES};
+use crate::{call, has_tool, tools, CallError, Identity, MAX_REQUEST_BYTES};
 
 pub const DEFAULT_MAX_BODY_BYTES: u64 = MAX_REQUEST_BYTES;
 const MAX_WORKERS: usize = 16;
@@ -34,6 +34,12 @@ impl Credentials {
                 "expected a JSON object of bearer tokens and identities",
             )
         })?;
+        if values.is_empty() {
+            return Err(Error::invalid(
+                "credentials",
+                "at least one bearer token is required",
+            ));
+        }
         let entries = values
             .iter()
             .map(|(token, identity)| {
@@ -65,6 +71,10 @@ impl Credentials {
             })
             .collect::<harness_core::Result<_>>()?;
         Ok(Self(entries))
+    }
+
+    pub fn has_tenant(&self, tenant: &TenantId) -> bool {
+        self.0.values().any(|identity| identity.tenant() == tenant)
     }
 
     fn identify(&self, headers: &[httparse::Header<'_>]) -> Option<&Identity> {
@@ -100,6 +110,16 @@ impl<'a> HttpServer<'a> {
                 "invalid HTTP body limit",
             ));
         }
+        if let Some(shop) = hub.shop() {
+            if credentials.has_tenant(shop) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "customer credentials must not grant access to the shop tenant {shop:?}"
+                    ),
+                ));
+            }
+        }
         let listener = TcpListener::bind(address)?;
         Ok(Self {
             listener,
@@ -125,7 +145,14 @@ impl<'a> HttpServer<'a> {
         let active = AtomicUsize::new(0);
         thread::scope(|scope| {
             for connection in connections {
-                let stream = connection?;
+                let stream = match connection {
+                    Ok(stream) => stream,
+                    Err(error) if is_transient_accept_error(&error) => {
+                        thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
                 dispatch(stream, &active, limit, |stream, slot| {
                     thread::Builder::new().spawn_scoped(scope, move || {
                         let _slot = slot;
@@ -178,34 +205,72 @@ impl<'a> HttpServer<'a> {
             deadline,
             expired: false,
         });
-        let (status, body) = self.read_request(&mut reader);
-        if !reader.get_ref().expired {
-            let _ = write_response(&mut reader.get_mut().stream, status, &body);
+        let response = self.read_request(&mut reader);
+        let expired = reader.get_ref().expired;
+        let stream = &mut reader.get_mut().stream;
+        if expired {
+            if stream
+                .set_write_timeout(Some(Duration::from_millis(100)))
+                .is_ok()
+            {
+                let (status, body) = refusal(
+                    408,
+                    "Request timed out.",
+                    "Send the complete HTTP request within the timeout.",
+                );
+                let _ = write_response(stream, status, None, &body);
+            }
+        } else {
+            let _ = write_response(stream, response.status, response.allow, &response.body);
         }
+        let _ = stream.shutdown(Shutdown::Write);
     }
 
-    fn read_request(&self, reader: &mut BufReader<RequestReader>) -> (u16, Value) {
+    fn read_request(&self, reader: &mut BufReader<RequestReader>) -> HttpResponse {
         let mut head = Vec::new();
         loop {
             let start = head.len();
-            match read_line(
-                reader,
-                &mut head,
-                MAX_HEAD_BYTES.saturating_sub(start as u64),
-            ) {
+            let remaining = MAX_HEAD_BYTES.saturating_sub(start as u64);
+            match read_line(reader, &mut head, remaining) {
                 Ok(()) if &head[start..] == b"\r\n" => break,
                 Ok(()) => {}
-                Err(_) => return bad_request(),
+                Err(LineError::TooLong) => {
+                    return HttpResponse::new(
+                        431,
+                        json!(ToolResult::refusal(
+                            "Request headers are too large.",
+                            format!("Send no more than {MAX_HEAD_BYTES} bytes of HTTP headers."),
+                        )),
+                    );
+                }
+                Err(LineError::Invalid) => return HttpResponse::from_tuple(bad_request()),
             }
         }
         let mut headers = [httparse::EMPTY_HEADER; 64];
         let mut request = httparse::Request::new(&mut headers);
-        if !matches!(request.parse(&head), Ok(httparse::Status::Complete(_))) {
-            return bad_request();
+        match request.parse(&head) {
+            Ok(httparse::Status::Complete(_)) => {}
+            Err(httparse::Error::TooManyHeaders) => {
+                return HttpResponse::new(
+                    431,
+                    json!(ToolResult::refusal(
+                        "Request has too many headers.",
+                        "Send at most 64 HTTP headers.",
+                    )),
+                );
+            }
+            _ => return HttpResponse::from_tuple(bad_request()),
         }
-        let (Some(method), Some(path)) = (request.method, request.path) else {
-            return bad_request();
+        if request.version == Some(1) {
+            match header(request.headers, "Host") {
+                Ok(Some(host)) if !host.is_empty() => {}
+                _ => return HttpResponse::from_tuple(bad_request()),
+            }
+        }
+        let (Some(method), Some(raw_path)) = (request.method, request.path) else {
+            return HttpResponse::from_tuple(bad_request());
         };
+        let path = raw_path.split_once('?').map_or(raw_path, |(p, _)| p);
         self.route(reader, method, path, request.headers)
     }
 
@@ -215,46 +280,60 @@ impl<'a> HttpServer<'a> {
         method: &str,
         path: &str,
         headers: &[httparse::Header<'_>],
-    ) -> (u16, Value) {
+    ) -> HttpResponse {
         let Some(identity) = self.credentials.identify(headers) else {
-            return refusal(
+            return HttpResponse::from_tuple(refusal(
                 401,
                 "Authentication required.",
                 "Supply a valid bearer token.",
-            );
+            ));
         };
-        if method == "GET" && path == "/v1/tools" {
-            return (200, json!({"tools": tools()}));
+        if path == "/v1/tools" {
+            if method == "GET" {
+                return HttpResponse::new(200, json!({"tools": tools()}));
+            }
+            return HttpResponse::method_not_allowed(
+                "GET",
+                "Listing tools requires GET.",
+                "Send GET /v1/tools.",
+            );
         }
         let Some(name) = path
             .strip_prefix("/v1/tools/")
             .filter(|name| !name.is_empty() && !name.contains('/'))
         else {
-            return refusal(
+            return HttpResponse::from_tuple(refusal(
                 404,
                 "Route not found.",
                 "Use GET /v1/tools or POST /v1/tools/{name}.",
-            );
+            ));
         };
         if method != "POST" {
-            return refusal(
-                405,
+            return HttpResponse::method_not_allowed(
+                "POST",
                 "Tool calls require POST.",
                 "Send a POST request with a JSON object.",
             );
         }
+        if !has_tool(name) {
+            return HttpResponse::from_tuple(refusal(
+                404,
+                "Unknown tool.",
+                "List the available tools with GET /v1/tools.",
+            ));
+        }
         let too_large = || {
-            refusal(
+            HttpResponse::from_tuple(refusal(
                 413,
                 "Request body is too large.",
                 &format!("Send no more than {} bytes of JSON.", self.max_body_bytes),
-            )
+            ))
         };
         let Ok(length) = header(headers, "Content-Length") else {
-            return bad_request();
+            return HttpResponse::from_tuple(bad_request());
         };
         let Ok(transfer) = header(headers, "Transfer-Encoding") else {
-            return bad_request();
+            return HttpResponse::from_tuple(bad_request());
         };
         let (length, chunked) = match (length, transfer) {
             (None, None) => (0, false),
@@ -265,7 +344,7 @@ impl<'a> HttpServer<'a> {
                 }
             }
             (None, Some(encoding)) if encoding.eq_ignore_ascii_case("chunked") => (0, true),
-            _ => return bad_request(),
+            _ => return HttpResponse::from_tuple(bad_request()),
         };
         match header(headers, "Expect") {
             Ok(None) => {}
@@ -276,15 +355,15 @@ impl<'a> HttpServer<'a> {
                     .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
                     .is_err()
                 {
-                    return bad_request();
+                    return HttpResponse::from_tuple(bad_request());
                 }
             }
             _ => {
-                return refusal(
+                return HttpResponse::from_tuple(refusal(
                     417,
                     "Unsupported expectation.",
                     "Use Expect: 100-continue or omit the header.",
-                )
+                ))
             }
         }
         let mut body = Vec::new();
@@ -296,27 +375,70 @@ impl<'a> HttpServer<'a> {
         match read {
             Ok(()) => {}
             Err(BodyError::TooLarge) => return too_large(),
-            Err(BodyError::Invalid) => return bad_request(),
+            Err(BodyError::Invalid) => return HttpResponse::from_tuple(bad_request()),
         }
         let Ok(arguments) = serde_json::from_slice(&body) else {
-            return refusal(
+            return HttpResponse::from_tuple(refusal(
                 400,
                 "Invalid JSON body.",
                 "Send a JSON object of tool arguments.",
-            );
+            ));
         };
         match call(self.hub, identity, name, &arguments) {
-            Ok(result) => (200, json!(result)),
-            Err(CallError::UnknownTool) => refusal(
+            Ok(result) => HttpResponse::new(200, json!(result)),
+            Err(CallError::Internal(result)) => HttpResponse::new(500, json!(result)),
+            Err(CallError::UnknownTool) => HttpResponse::from_tuple(refusal(
                 404,
                 "Unknown tool.",
                 "List the available tools with GET /v1/tools.",
-            ),
-            Err(CallError::InvalidArguments(message)) => {
-                refusal(400, &message, "Use the tool schema from GET /v1/tools.")
-            }
+            )),
+            Err(CallError::InvalidArguments(message)) => HttpResponse::from_tuple(refusal(
+                400,
+                &message,
+                "Use the tool schema from GET /v1/tools.",
+            )),
         }
     }
+}
+
+struct HttpResponse {
+    status: u16,
+    allow: Option<&'static str>,
+    body: Value,
+}
+
+impl HttpResponse {
+    fn new(status: u16, body: Value) -> Self {
+        Self {
+            status,
+            allow: None,
+            body,
+        }
+    }
+
+    fn from_tuple((status, body): (u16, Value)) -> Self {
+        Self::new(status, body)
+    }
+
+    fn method_not_allowed(allow: &'static str, summary: &str, hint: &str) -> Self {
+        let (status, body) = refusal(405, summary, hint);
+        Self {
+            status,
+            allow: Some(allow),
+            body,
+        }
+    }
+}
+
+fn is_transient_accept_error(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::Interrupted
+            | io::ErrorKind::WouldBlock
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::TimedOut
+    ) || matches!(error.raw_os_error(), Some(23 | 24))
 }
 
 struct RequestReader {
@@ -403,7 +525,7 @@ fn dispatch<'a>(
         .set_write_timeout(Some(Duration::from_millis(100)))
         .is_ok()
     {
-        let _ = write_response(&mut stream, status, &body);
+        let _ = write_response(&mut stream, status, None, &body);
         let _ = stream.shutdown(Shutdown::Write);
     }
 }
@@ -423,16 +545,26 @@ fn header<'a>(headers: &[httparse::Header<'a>], name: &str) -> Result<Option<&'a
     ))
 }
 
-fn read_line(reader: &mut impl BufRead, bytes: &mut Vec<u8>, limit: u64) -> io::Result<()> {
+enum LineError {
+    Invalid,
+    TooLong,
+}
+
+fn read_line(reader: &mut impl BufRead, bytes: &mut Vec<u8>, limit: u64) -> Result<(), LineError> {
+    if limit == 0 {
+        return Err(LineError::TooLong);
+    }
     let start = bytes.len();
-    reader.take(limit).read_until(b'\n', bytes)?;
+    let count = reader
+        .take(limit)
+        .read_until(b'\n', bytes)
+        .map_err(|_| LineError::Invalid)?;
     if bytes[start..].ends_with(b"\r\n") {
         Ok(())
+    } else if count as u64 == limit {
+        Err(LineError::TooLong)
     } else {
-        Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "unterminated HTTP line",
-        ))
+        Err(LineError::Invalid)
     }
 }
 
@@ -455,13 +587,24 @@ fn read_bytes(reader: &mut impl Read, body: &mut Vec<u8>, length: u64) -> Result
 
 fn read_chunks(reader: &mut impl BufRead, body: &mut Vec<u8>, limit: u64) -> Result<(), BodyError> {
     let mut line = Vec::new();
+    let mut framing_budget = MAX_HEAD_BYTES;
     loop {
         line.clear();
-        read_line(reader, &mut line, MAX_HEAD_BYTES).map_err(|_| BodyError::Invalid)?;
-        let size = line[..line.len() - 2]
+        read_line(reader, &mut line, framing_budget).map_err(|err| match err {
+            LineError::TooLong => BodyError::TooLarge,
+            LineError::Invalid => BodyError::Invalid,
+        })?;
+        framing_budget = framing_budget.saturating_sub(line.len() as u64);
+        let raw_size = line[..line.len() - 2]
             .split(|&b| b == b';')
             .next()
             .unwrap_or_default();
+        // RFC 9112 §7.1.1 allows BWS (SP / HTAB) before `;` chunk extensions.
+        let mut size_end = raw_size.len();
+        while size_end > 0 && matches!(raw_size[size_end - 1], b' ' | b'\t') {
+            size_end -= 1;
+        }
+        let size = &raw_size[..size_end];
         if size.is_empty() || !size.iter().all(u8::is_ascii_hexdigit) {
             return Err(BodyError::Invalid);
         }
@@ -471,14 +614,16 @@ fn read_chunks(reader: &mut impl BufRead, body: &mut Vec<u8>, limit: u64) -> Res
             return Err(BodyError::TooLarge);
         }
         if length == 0 {
-            let mut remaining = MAX_HEAD_BYTES;
             loop {
                 line.clear();
-                read_line(reader, &mut line, remaining).map_err(|_| BodyError::Invalid)?;
+                read_line(reader, &mut line, framing_budget).map_err(|err| match err {
+                    LineError::TooLong => BodyError::TooLarge,
+                    LineError::Invalid => BodyError::Invalid,
+                })?;
+                framing_budget = framing_budget.saturating_sub(line.len() as u64);
                 if line == b"\r\n" {
                     return Ok(());
                 }
-                remaining -= line.len() as u64;
             }
         }
         read_bytes(reader, body, length)?;
@@ -489,18 +634,30 @@ fn read_chunks(reader: &mut impl BufRead, body: &mut Vec<u8>, limit: u64) -> Res
         if ending != *b"\r\n" {
             return Err(BodyError::Invalid);
         }
+        if framing_budget < 2 {
+            return Err(BodyError::TooLarge);
+        }
+        framing_budget -= 2;
     }
 }
 
-fn write_response(stream: &mut TcpStream, status: u16, body: &Value) -> io::Result<()> {
+fn write_response(
+    stream: &mut TcpStream,
+    status: u16,
+    allow: Option<&str>,
+    body: &Value,
+) -> io::Result<()> {
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
         401 => "Unauthorized",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        408 => "Request Timeout",
         413 => "Content Too Large",
         417 => "Expectation Failed",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
         503 => "Service Unavailable",
         _ => "Error",
     };
@@ -509,8 +666,14 @@ fn write_response(stream: &mut TcpStream, status: u16, body: &Value) -> io::Resu
     } else {
         ""
     };
+    let allow_header = allow
+        .map(|methods| format!("Allow: {methods}\r\n"))
+        .unwrap_or_default();
     let body = body.to_string();
-    let response = format!("HTTP/1.1 {status} {reason}\r\n{auth}Connection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+    let response = format!(
+        "HTTP/1.1 {status} {reason}\r\n{auth}{allow_header}X-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
     stream.write_all(response.as_bytes())
 }
 
@@ -825,9 +988,9 @@ mod tests {
                 value: length.as_bytes(),
             },
         ];
-        let (status, result) = server.route(&mut reader, "POST", "/v1/tools/part.create", &headers);
-        assert_eq!(status, 200);
-        assert_eq!(result["ok"], true);
+        let response = server.route(&mut reader, "POST", "/v1/tools/part.create", &headers);
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body["ok"], true);
         assert!(!reader.get_ref().expired);
         assert_eq!(
             hub.state(&TenantId::parse("buyer").unwrap()).unwrap().seq,
@@ -859,11 +1022,18 @@ mod tests {
                         break;
                     }
                 }
-                let mut byte = [0; 1];
-                match client.read(&mut byte) {
+                let mut response = String::new();
+                match client.read_to_string(&mut response) {
                     Ok(0) => {}
+                    Ok(_) => assert!(
+                        response.starts_with("HTTP/1.1 408 Request Timeout\r\n"),
+                        "expected 408 or closed connection, got {response:?}"
+                    ),
                     Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}
-                    result => assert!(matches!(result, Ok(0)), "expected a closed connection, got {result:?}"),
+                    result => assert!(
+                        matches!(result, Ok(0)),
+                        "expected 408 or closed connection, got {result:?}"
+                    ),
                 }
                 worker.join().unwrap();
             });
@@ -943,5 +1113,197 @@ mod tests {
             },
         );
         assert_eq!(status(&mut next), 200);
+    }
+
+    fn send_raw(address: SocketAddr, raw: &str) -> String {
+        let mut socket = TcpStream::connect(address).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let _ = socket.write_all(raw.as_bytes());
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match socket.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+                Err(error) => {
+                    assert_eq!(
+                        error.kind(),
+                        io::ErrorKind::ConnectionReset,
+                        "send_raw read failed: {error}"
+                    );
+                    break;
+                }
+            }
+        }
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn credentials_reject_empty_map_and_shop_tenant_token() {
+        assert!(Credentials::from_json(b"{}").is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let shop = TenantId::parse("shop").unwrap();
+        let hub = Hub::open(dir.path()).with_shop(shop);
+        let creds =
+            Credentials::from_json(br#"{"shop-tok":{"tenant":"shop","actor":"a"}}"#).unwrap();
+        let err = HttpServer::bind("127.0.0.1:0", &hub, creds).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("shop"));
+    }
+
+    #[test]
+    fn transient_accept_errors_do_not_terminate_serve_connections() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::open(dir.path());
+        let server = server(&hub);
+        let address = server.local_addr().unwrap();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let injected = std::iter::once(Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "transient",
+                )))
+                .chain(server.listener.incoming().take(1));
+                server.serve_connections(injected, MAX_WORKERS).unwrap();
+            });
+            assert_eq!(status(&mut send(address, "GET /v1/tools", "\r\n")), 200);
+        });
+    }
+
+    #[test]
+    fn chunked_framing_limits_amplification_and_accepts_bws_before_extensions() {
+        let mut out = Vec::new();
+        let mut valid_bws = &b"2 \t;ext=1\r\n{}\r\n0 ;end\r\n\r\n"[..];
+        assert!(read_chunks(&mut valid_bws, &mut out, 16).is_ok());
+        assert_eq!(out, b"{}");
+
+        // Many tiny 0-extension lines exceeding MAX_HEAD_BYTES must be rejected as TooLarge.
+        let mut huge_framing = String::new();
+        for _ in 0..400 {
+            huge_framing.push_str("1;");
+            huge_framing.push_str(&"x".repeat(60));
+            huge_framing.push_str("\r\na\r\n");
+        }
+        huge_framing.push_str("0\r\n\r\n");
+        let mut reader = huge_framing.as_bytes();
+        let mut body = Vec::new();
+        assert!(matches!(
+            read_chunks(&mut reader, &mut body, 10_000),
+            Err(BodyError::TooLarge)
+        ));
+    }
+
+    #[test]
+    fn http_protocol_status_codes_headers_and_storage_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::open(dir.path());
+        let server = server(&hub);
+        let address = server.local_addr().unwrap();
+
+        let (unknown, too_big_head, wrong_tools, wrong_call, no_host, with_query, internal_err) =
+            thread::scope(|scope| {
+                scope.spawn(|| {
+                    server
+                        .serve_connections(server.listener.incoming().take(7), MAX_WORKERS)
+                        .unwrap();
+                });
+
+                let unknown = send_raw(
+                    address,
+                    &format!(
+                        "POST /v1/tools/no.such.tool HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer token\r\nContent-Length: 2\r\nExpect: 100-continue\r\n\r\n"
+                    ),
+                );
+                let big = "a".repeat(MAX_HEAD_BYTES as usize + 64);
+                let too_big_head = send_raw(
+                    address,
+                    &format!(
+                        "GET /v1/tools HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer token\r\nX-Big: {big}\r\n\r\n"
+                    ),
+                );
+                let wrong_tools = send_raw(
+                    address,
+                    &format!(
+                        "POST /v1/tools HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer token\r\nContent-Length: 0\r\n\r\n"
+                    ),
+                );
+                let wrong_call = send_raw(
+                    address,
+                    &format!(
+                        "GET /v1/tools/capabilities.get HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer token\r\n\r\n"
+                    ),
+                );
+                let no_host = send_raw(
+                    address,
+                    "GET /v1/tools HTTP/1.1\r\nAuthorization: Bearer token\r\n\r\n",
+                );
+                let with_query = send_raw(
+                    address,
+                    &format!(
+                        "GET /v1/tools?foo=bar HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer token\r\n\r\n"
+                    ),
+                );
+                let buyer_dir = dir.path().join("buyer");
+                std::fs::create_dir_all(&buyer_dir).unwrap();
+                std::fs::write(buyer_dir.join("events.head"), b"corrupt-head\n").unwrap();
+                let internal_err = send_raw(
+                    address,
+                    &format!(
+                        "POST /v1/tools/part.list HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer token\r\nContent-Length: 2\r\n\r\n{{}}"
+                    ),
+                );
+
+                (
+                    unknown,
+                    too_big_head,
+                    wrong_tools,
+                    wrong_call,
+                    no_host,
+                    with_query,
+                    internal_err,
+                )
+            });
+
+        assert!(
+            unknown.starts_with("HTTP/1.1 404 Not Found\r\n"),
+            "{unknown}"
+        );
+        assert!(
+            too_big_head.starts_with("HTTP/1.1 431 Request Header Fields Too Large\r\n"),
+            "{too_big_head}"
+        );
+        assert!(
+            wrong_tools.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"),
+            "{wrong_tools}"
+        );
+        assert!(wrong_tools.contains("Allow: GET\r\n"), "{wrong_tools}");
+        assert!(
+            wrong_call.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"),
+            "{wrong_call}"
+        );
+        assert!(wrong_call.contains("Allow: POST\r\n"), "{wrong_call}");
+        assert!(
+            no_host.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+            "{no_host}"
+        );
+        assert!(
+            with_query.starts_with("HTTP/1.1 200 OK\r\n"),
+            "{with_query}"
+        );
+        assert!(
+            with_query.contains("X-Content-Type-Options: nosniff\r\n"),
+            "{with_query}"
+        );
+        assert!(
+            with_query.contains("Cache-Control: no-store\r\n"),
+            "{with_query}"
+        );
+        assert!(
+            internal_err.starts_with("HTTP/1.1 500 Internal Server Error\r\n"),
+            "{internal_err}"
+        );
     }
 }

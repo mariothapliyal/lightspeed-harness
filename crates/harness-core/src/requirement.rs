@@ -34,7 +34,7 @@ impl Measure {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RequirementKind {
     /// A size with its allowed deviations, for example 40 +0.05/-0.05 mm.
     Dimension {

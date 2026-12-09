@@ -20,6 +20,9 @@ private struct InspectionView: View {
     @State private var file: URL?
     @State private var stlUnit: STLUnit?
     @State private var status = Status.ready
+    @State private var activeTask: Task<Void, Never>?
+    @State private var cancelToken: ProcessCancelToken?
+    @State private var historyNotice: String?
 
     private var isSTL: Bool { file?.pathExtension.lowercased() == "stl" }
     private var isRunning: Bool {
@@ -38,6 +41,7 @@ private struct InspectionView: View {
                 HStack {
                     Button("Choose Part…", action: choosePart)
                     Button("Use Sample Part", action: chooseSample)
+                    Button("Clear History", action: clearHistory)
                     Spacer()
                     Button("Run Inspection", action: inspect)
                         .keyboardShortcut(.defaultAction)
@@ -47,6 +51,11 @@ private struct InspectionView: View {
                 Text(file?.lastPathComponent ?? "No part selected")
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
+                if let historyNotice {
+                    Text(historyNotice)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
                 if isSTL {
                     Picker("STL export unit", selection: $stlUnit) {
                         Text("Choose a unit").tag(nil as STLUnit?)
@@ -67,7 +76,11 @@ private struct InspectionView: View {
                         Text("Choose a part or use the sample to get started.")
                             .foregroundStyle(.secondary)
                     case .running:
-                        ProgressView("Inspecting part…")
+                        HStack(spacing: 12) {
+                            ProgressView("Inspecting part…")
+                            Spacer()
+                            Button("Cancel", role: .cancel, action: cancelInspection)
+                        }
                     case .finished(let report):
                         results(report)
                     case .failed(let message):
@@ -81,6 +94,7 @@ private struct InspectionView: View {
         }
         .padding(24)
         .frame(minWidth: 510, minHeight: 380)
+        .onDisappear { cancelInspection() }
     }
 
     private func results(_ report: Inspection) -> some View {
@@ -92,11 +106,34 @@ private struct InspectionView: View {
             if let measurements = report.measurements {
                 Text("Volume: \(Inspection.formatMeasurement(measurements.volume_mm3)) mm³")
                 Text("Surface area: \(Inspection.formatMeasurement(measurements.area_mm2)) mm²")
+                if let dims = measurements.bboxDimensionsMM {
+                    let x = Inspection.formatMeasurement(dims[0])
+                    let y = Inspection.formatMeasurement(dims[1])
+                    let z = Inspection.formatMeasurement(dims[2])
+                    Text("Bounding box: \(x) × \(y) × \(z) mm")
+                }
             }
             if !report.features.isEmpty {
                 Text("Features").font(.headline)
                 ForEach(report.features) { feature in
-                    Text("\(featureName(feature)): ⌀ \(Inspection.formatMeasurement(feature.diameter_mm)) mm")
+                    if let length = feature.length_mm {
+                        Text("\(featureName(feature)): ⌀ \(Inspection.formatMeasurement(feature.diameter_mm)) mm, length \(Inspection.formatMeasurement(length)) mm")
+                    } else {
+                        Text("\(featureName(feature)): ⌀ \(Inspection.formatMeasurement(feature.diameter_mm)) mm")
+                    }
+                }
+            }
+            if !report.thin_sections.isEmpty {
+                Text("Thin sections").font(.headline)
+                ForEach(report.thin_sections) { section in
+                    let thickness = Inspection.formatMeasurement(section.thickness_mm)
+                    if section.span_mm.count == 2 {
+                        let a = Inspection.formatMeasurement(section.span_mm[0])
+                        let b = Inspection.formatMeasurement(section.span_mm[1])
+                        Text("\(section.kind.capitalized): \(thickness) mm thick, span \(a) × \(b) mm")
+                    } else {
+                        Text("\(section.kind.capitalized): \(thickness) mm thick")
+                    }
                 }
             }
             if !report.findings.isEmpty {
@@ -136,25 +173,70 @@ private struct InspectionView: View {
     private func select(_ chosen: URL) {
         file = chosen
         stlUnit = nil
+        historyNotice = nil
         status = .ready
+    }
+
+    private func storageDirectory() -> URL? {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)
+            .first?
+            .appendingPathComponent("Lightspeed Harness")
+    }
+
+    private func clearHistory() {
+        guard !isRunning, let storage = storageDirectory() else { return }
+        if FileManager.default.fileExists(atPath: storage.path) {
+            do {
+                try FileManager.default.removeItem(at: storage)
+                historyNotice = "Local inspection history cleared."
+            } catch {
+                status = .failed("Could not clear local history: \(error.localizedDescription)")
+            }
+        } else {
+            historyNotice = "No local inspection history to clear."
+        }
+    }
+
+    private func cancelInspection() {
+        cancelToken?.cancel()
+        activeTask?.cancel()
+        cancelToken = nil
+        activeTask = nil
+        if isRunning {
+            status = .ready
+        }
     }
 
     private func inspect() {
         guard let file else { return }
-        guard let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first,
+        guard let storage = storageDirectory(),
               let executable = Bundle.main.url(forAuxiliaryExecutable: "lsh") else {
             status = .failed("The app cannot find its bundled harness or its data folder.")
             return
         }
-        let harness = Harness(executable: executable, storage: support.appendingPathComponent("Lightspeed Harness"))
+        cancelInspection()
+        let harness = Harness(executable: executable, storage: storage)
         let unit = stlUnit
+        let token = ProcessCancelToken()
+        cancelToken = token
+        historyNotice = nil
         status = .running
-        Task {
+        activeTask = Task {
             do {
-                let report = try await Task.detached { try harness.inspect(file, stlUnit: unit) }.value
+                let report = try await Task.detached {
+                    try harness.inspect(file, stlUnit: unit, cancelToken: token)
+                }.value
+                guard !token.isCancelled else { return }
                 status = .finished(report)
+            } catch HarnessError.cancelled {
+                status = .ready
             } catch {
+                guard !token.isCancelled else { return }
                 status = .failed(error.localizedDescription)
+            }
+            if cancelToken === token {
+                cancelToken = nil
+                activeTask = nil
             }
         }
     }

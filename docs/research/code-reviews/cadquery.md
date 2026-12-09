@@ -1,7 +1,7 @@
 ---
 title: "CadQuery — source review"
 status: Current
-last_updated_utc: "2026-11-27"
+last_updated_utc: "2026-12-08"
 ---
 
 # CadQuery
@@ -12,4 +12,4 @@ Read `cadquery/cq.py:Workplane/CQContext`, `selectors.py:StringSyntaxSelector`, 
 
 **Works in design:** concise parametric recipes, explicit geometric query syntax and multiple exchange formats. Face order and topology-derived queries are not stable design IDs; return structured “target changed/ambiguous” evidence when an edit alters selection. Standard shape import is not a preservation guarantee for assembly metadata or all PMI. Repo geometry/selector/import tests inspected, not run; OCP and CadQuery are absent from the review test environment.
 
-**Decision:** candidate exact-kernel adapter already used optionally by Panacea. Generate bounded declarative changes where possible, isolate any script execution, and compare topology/mating intent independently from API success.
+**Decision:** candidate exact-kernel adapter already used optionally by Panacea. Generate bounded declarative changes where possible, isolate any script execution, and compare topology/mating intent independently from API success. On 2026-12-08 Mario chose build123d as the harness's one OCCT library, and CadQuery is kept for a later look in [issue 87](https://github.com/mariothapliyal/lightspeed-harness/issues/87).
