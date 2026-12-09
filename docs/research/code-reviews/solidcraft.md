@@ -1,7 +1,7 @@
 ---
 title: "Code review: SolidCraft"
 status: Current
-last_updated_utc: "2026-11-27"
+last_updated_utc: "2026-12-07"
 ---
 
 # SolidCraft
@@ -13,7 +13,7 @@ last_updated_utc: "2026-11-27"
 | Licence | Apache-2.0 and MIT for code, plus a separate brand and interface licence |
 | Language | Rust throughout, including its own B-rep kernel (`solidcore/`) and sketch solver |
 | What we ran | Nothing. Findings come from reading code, skills and docs. |
-| Decision | **Learn from the command and skill design. Do not depend on the kernel yet.** |
+| Decision | **Learn from the command and skill design. Do not depend on the kernel yet.** Superseded on 2026-12-07: Mario made SolidCraft the default CAD engine ([Geometry and CAD](../../05-geometry-and-cad.md#kernel-choice)). |
 
 ## What it is
 

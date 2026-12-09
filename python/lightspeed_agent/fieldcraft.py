@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -29,12 +30,15 @@ FIELDCRAFT_VERSION = "0.9.0"
 FIELDCRAFT_SHA256 = "28abc112ab2ac3085c19a60e9dfe16f9a5a3f360f093787e06eda5a595e00b30"
 PROTOCOL_VERSION = "2025-06-18"
 MAX_REPLY_BYTES = 16 * 1024 * 1024
+MAX_STDERR_BYTES = 8 * 1024
 MAX_DOFS = 500_000
 DEFAULT_TIMEOUT_S = 120.0
 MAX_CONVERGENCE_CHANGE = 0.01
 # A DFM deflection whose meshes differ by less than this has converged for any machining decision, however
 # small and so relatively noisy it is: a micrometre is below what a finishing pass holds.
 MAX_CONVERGENCE_CHANGE_MM = 0.001
+# Under a declared tolerance the micrometre gives way to a tenth of it, the share of a tolerance a gauge may take.
+TOLERANCE_SHARE = 0.1
 COARSE, FINE = 2, 4  # elements across the thinnest side
 ANALYSIS_COMMANDS = (
     "mesh.block", "model.set.create", "model.material.create", "model.section.create",
@@ -74,13 +78,16 @@ class Worker:
         self.timeout_s = timeout_s
         self._next_id = 0
         self._lines: queue.Queue = queue.Queue()
+        self._stderr_lock = threading.Lock()
+        self._stderr_buf = bytearray()
         self._process = subprocess.Popen(
             [str(binary), "mcp", "--automation-read-root", str(work), "--automation-write-root", str(work)],
             cwd=work, env={"HOME": str(work), "XDG_CONFIG_HOME": str(work / "config"),
                            "XDG_DATA_HOME": str(work / "data"), "PATH": os.defpath},
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
         threading.Thread(target=self._read, daemon=True).start()
+        threading.Thread(target=self._read_stderr, daemon=True).start()
         try:
             self._request("initialize", {"protocolVersion": PROTOCOL_VERSION, "capabilities": {},
                                          "clientInfo": {"name": "lightspeed-harness", "version": "0"}})
@@ -99,7 +106,7 @@ class Worker:
         if self._process.poll() is None:
             self._process.kill()
         self._process.wait()
-        for pipe in (self._process.stdin, self._process.stdout):
+        for pipe in (self._process.stdin, self._process.stdout, self._process.stderr):
             if pipe:
                 pipe.close()
 
@@ -113,6 +120,24 @@ class Worker:
             if not line:
                 return
 
+    def _read_stderr(self) -> None:
+        stderr = self._process.stderr
+        if stderr is None:
+            return
+        while True:
+            chunk = stderr.read(4096)
+            if not chunk:
+                return
+            with self._stderr_lock:
+                remaining = MAX_STDERR_BYTES - len(self._stderr_buf)
+                if remaining > 0:
+                    self._stderr_buf.extend(chunk[:remaining])
+
+    def _stderr_snippet(self) -> str:
+        with self._stderr_lock:
+            text = bytes(self._stderr_buf).decode("utf-8", "replace").strip()
+        return text[-500:] if text else ""
+
     def _send(self, message: dict) -> None:
         stdin = self._process.stdin
         try:
@@ -121,21 +146,30 @@ class Worker:
             stdin.write(json.dumps(message).encode() + b"\n")
             stdin.flush()
         except (BrokenPipeError, OSError) as error:
-            raise FieldCraftError("FieldCraft stopped") from error
+            detail = self._stderr_snippet()
+            suffix = f": {detail}" if detail else ""
+            raise FieldCraftError(f"FieldCraft stopped{suffix}") from error
 
     def _request(self, method: str, params: dict) -> dict:
         self._next_id += 1
         ident = self._next_id
         self._send({"jsonrpc": "2.0", "id": ident, "method": method, "params": params})
+        deadline = time.monotonic() + self.timeout_s
         while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self.close()
+                raise TimedOut(f"FieldCraft did not answer {method} within {self.timeout_s:g} s")
             try:
-                line = self._lines.get(timeout=self.timeout_s)
+                line = self._lines.get(timeout=remaining)
             except queue.Empty:
                 self.close()
                 raise TimedOut(f"FieldCraft did not answer {method} within {self.timeout_s:g} s") from None
             if not line or len(line) > MAX_REPLY_BYTES or not line.endswith(b"\n"):
                 self.close()
-                raise FieldCraftError("FieldCraft stopped or sent an oversized reply")
+                detail = self._stderr_snippet()
+                suffix = f": {detail}" if detail else ""
+                raise FieldCraftError(f"FieldCraft stopped or sent an oversized reply{suffix}")
             try:
                 reply = json.loads(line)
             except ValueError as error:
@@ -438,8 +472,10 @@ def check(binary: Path, case: Case, *, sha256: str = FIELDCRAFT_SHA256, timeout_
 ORACLE = (cantilever_tip, cantilever_stress, bar_peak_stress, wall_top, clamped_floor, cantilever_frequency)
 
 
-def oracle(binary: Path, *, sha256: str = FIELDCRAFT_SHA256, scratch: str | None = None) -> dict:
-    results = [check(binary, make(kind=kind), sha256=sha256, scratch=scratch) for kind in ELEMENTS for make in ORACLE]
+def oracle(binary: Path, *, sha256: str = FIELDCRAFT_SHA256, timeout_s: float = DEFAULT_TIMEOUT_S,
+           scratch: str | None = None) -> dict:
+    results = [check(binary, make(kind=kind), sha256=sha256, timeout_s=timeout_s, scratch=scratch)
+               for kind in ELEMENTS for make in ORACLE]
     return {"evidence": "simulated", "engine": engine(sha256), "cases": results,
             "passed": all(result["passed"] for result in results)}
 
@@ -526,7 +562,10 @@ class BlockSpec:
                     or not isinstance(load["face"], str) or load["face"] not in FACES
                     or not isinstance(load["force_n"], list) or len(load["force_n"]) != 3):
                 raise FieldCraftError(f"a load is {{face, force_n: [x, y, z]}}, face one of {', '.join(FACES)}")
-            parsed_loads.append((load["face"], tuple(_finite("force_n", value) for value in load["force_n"])))
+            force = tuple(_finite("force_n", value) for value in load["force_n"])
+            if math.hypot(*force) == 0:
+                raise FieldCraftError("each load must have a non-zero force_n")
+            parsed_loads.append((load["face"], force))
         faces = [face for face, _ in parsed_supports] + [face for face, _ in parsed_loads]
         if len(set(faces)) != len(faces):
             raise FieldCraftError("each face takes at most one support or load")
@@ -538,8 +577,6 @@ class BlockSpec:
                    Material(_finite("young_mpa", material["young_mpa"], positive=True), poisson,
                             _finite("density_t_per_mm3", material["density_t_per_mm3"], positive=True)),
                    tuple(parsed_supports), tuple(parsed_loads), modes)
-        if math.hypot(*spec.total_force()) == 0:
-            raise FieldCraftError("the loads add up to no force")
         return spec
 
     def total_force(self) -> tuple[float, float, float]:
@@ -584,9 +621,18 @@ def solve_block(binary: Path, spec: BlockSpec, refinement: int, *, sha256: str, 
         by_command.setdefault(command, []).append(reply)
     total = spec.total_force()
     length = math.hypot(*total)
-    along = [component / length for component in total]
-    deflections = [sum(mean(probe, "displacement", axis) * along[axis] for axis in range(3))
-                   for probe in by_command["solve.probe"]]
+    if length > 0:
+        along = [component / length for component in total]
+        deflections = [sum(mean(probe, "displacement", axis) * along[axis] for axis in range(3))
+                       for probe in by_command["solve.probe"]]
+    else:
+        # Balanced opposing loads (for example symmetric clamping): project each face's mean
+        # displacement along its own applied force direction.
+        deflections = []
+        for (_, force), probe in zip(spec.loads, by_command["solve.probe"]):
+            flen = math.hypot(*force)
+            along = [component / flen for component in force]
+            deflections.append(sum(mean(probe, "displacement", axis) * along[axis] for axis in range(3)))
     solved = by_command["solve.static"][0]
     results = {"deflection_mm": sum(deflections) / len(deflections),
                "max_displacement_mm": peak(solved, "max_displacement"),
@@ -614,7 +660,7 @@ def simulate(binary: Path, spec: BlockSpec, *, sha256: str = FIELDCRAFT_SHA256,
     failed = None
     if unconverged:
         failed = (f"mesh did not converge: {', '.join(unconverged)} changed by more than "
-                  f"{100 * MAX_CONVERGENCE_CHANGE:g}% between {COARSE} and {FINE}x divisions")
+                  f"{100 * MAX_CONVERGENCE_CHANGE:g}% between 1x and 2x divisions")
     return {"evidence": "simulated", "engine": engine(sha256), "spec": spec_json(spec),
             "meshes": [coarse, fine], "mesh_change": changes, "max_mesh_change": MAX_CONVERGENCE_CHANGE,
             "measurements": measurements, "failed": failed}
@@ -666,7 +712,7 @@ def record_simulation(hub: Hub, binary: Path, experiment: str, arm: str, spec: B
         raise RunnerError(f"a FieldCraft trial does not report {', '.join(missing)}, which experiment "
                           f"{experiment} requires; nothing was recorded")
     scratch = hub.scratch()
-    checked = (known_answers or (lambda: oracle(binary, sha256=sha256, scratch=scratch)))()
+    checked = (known_answers or (lambda: oracle(binary, sha256=sha256, timeout_s=timeout_s, scratch=scratch)))()
     if not checked["passed"]:
         failing = [case["case"] for case in checked["cases"] if not case["passed"]]
         raise FieldCraftError(f"the known-answer checks failed ({', '.join(failing)}); nothing was recorded")
@@ -865,48 +911,123 @@ def held_faces(faces: list[dict], base: float, size: float) -> list[str]:
             if abs(face["normal"][2]) >= 1 - 1e-6 and face["high"][2] - base <= 1e-6 * size]
 
 
-def unplaced_faces(body: Any, faces: list[dict], centre: Any) -> dict[str, tuple[list[list[float]], list[float]]]:
-    """Faces with too few corners to place by them, such as a disc bounded by one circle: their corners and
-    area centroid. `centre(face)` is FieldCraft's `geometry.centre` reply; a hole's wall, whose centre is its
-    axis rather than a point on it, is left out."""
+def unplaced_faces(body: Any, faces: list[dict], centre: Any) -> dict[str, tuple[list[list[float]], list[float], list]]:
+    """Faces with too few corners to place by them, such as a disc bounded by one circle: their corners, area
+    centroid and rims. `centre(face)` is FieldCraft's `geometry.centre` reply; a hole's wall, whose centre is its
+    axis rather than a point on it, is left out. A rim is an edge shared with such a wall: the wall's centre, the
+    edge's length and the points on it, from which `round_faces` finds the circle the face is bounded by."""
     placed = {face["face"] for face in faces}
     corners: dict[str, list[list[float]]] = {}
     for vertex in body.get("vertices", []):
         for face in vertex["name"].split("~")[0].split("|"):
             corners.setdefault(face, []).append([number(c) for c in vertex["point"]])
+    replies: dict[str, Any] = {}
+
+    def centre_of(face: str) -> Any:
+        if face not in replies:
+            replies[face] = centre(face)
+        return replies[face]
+
     unplaced = {}
     for face, points in sorted(corners.items()):
-        if face not in placed:
-            reply = centre(face)
-            if isinstance(reply, dict) and reply.get("from") == "centroid":
-                unplaced[face] = (points, [number(c) for c in reply.get("point", [])])
+        if face in placed:
+            continue
+        reply = centre_of(face)
+        if not (isinstance(reply, dict) and reply.get("from") == "centroid"):
+            continue
+        rims = []
+        for edge in body.get("edges", []):
+            pair = str(edge.get("name", "")).split("~")[0].split("|")
+            if len(pair) != 2 or face not in pair:
+                continue
+            wall = pair[1 - pair.index(face)]
+            axis = centre_of(wall)
+            if isinstance(axis, dict) and axis.get("from") == "circle":
+                on = [[number(c) for c in vertex["point"]] for vertex in body.get("vertices", [])
+                      if set(pair) <= set(vertex["name"].split("~")[0].split("|"))]
+                rims.append(([number(c) for c in axis.get("point", [])], number(edge["length"]), on))
+        unplaced[face] = (points, [number(c) for c in reply.get("point", [])], rims)
     return unplaced
 
 
-def round_faces(unplaced: dict[str, tuple[list[list[float]], list[float]]], normal: list[float],
+def rim_circle(rims: list, normal: list[float], offset: float, size: float,
+               corners: list[list[float]]) -> tuple[list[float], float] | None:
+    """The circle a flat face is bounded by, as its centre in the face's plane and its radius. Each rim's points on
+    the edge must be one radius from its wall's centre put on the plane; rims on one circle, such as the arcs of a
+    rim split at a seam, are added up, and their lengths must make its circumference (FieldCraft measures them on
+    the edges' polylines, so within 1%). The circle must hold every corner of the face, so a bore inside it is not
+    taken for its boundary."""
+    tol = 1e-6 * size
+    circles: list[tuple[list[float], float, float]] = []
+    for axis, length, on in rims:
+        if len(axis) != 3 or not on or length <= 0:
+            continue
+        height = sum(n * c for n, c in zip(normal, axis)) - offset
+        middle = [c - height * n for c, n in zip(axis, normal)]
+        radius = math.dist(on[0], middle)
+        if radius <= 0 or any(abs(math.dist(p, middle) - radius) > tol for p in on):
+            continue
+        for index, (other, other_radius, total) in enumerate(circles):
+            if math.dist(other, middle) <= tol and abs(other_radius - radius) <= tol:
+                circles[index] = (other, other_radius, total + length)
+                break
+        else:
+            circles.append((middle, radius, length))
+    found = None
+    for middle, radius, total in circles:
+        if abs(total - 2 * math.pi * radius) <= 0.01 * total and all(
+                math.dist(p, middle) <= radius + tol for p in corners):
+            if found is None or radius > found[1]:
+                found = (middle, radius)
+    return found
+
+
+def round_faces(unplaced: dict[str, tuple[list[list[float]], list[float], list]], normal: list[float],
                 size: float) -> list[dict]:
     """The unplaced faces lying flat across `normal`: every corner and the area centroid in one plane. A curved
-    face that meets the plane only at its rim has its centroid off it. The box is the circle round the centroid
-    through the farthest corner, which holds a disc."""
+    face that meets the plane only at its rim has its centroid off it. The box is the circle the face is bounded
+    by, from its widest rim. A face with none takes the circle round the centroid through the farthest corner,
+    which holds a disc but not one with a hole off its centre, whose centroid is off the circle's."""
     length = math.hypot(*normal)
     normal = [c / length for c in normal]
     tol = 1e-6 * size
     found = []
-    for face, (points, centroid) in unplaced.items():
+    for face, (points, centroid, rims) in unplaced.items():
         if len(centroid) != 3:
             continue
         offset = sum(n * c for n, c in zip(normal, centroid))
         if all(abs(sum(n * c for n, c in zip(normal, p)) - offset) <= tol for p in points):
-            radius = max(math.dist(p, centroid) for p in points)
+            middle, radius = rim_circle(rims, normal, offset, size, points) or (
+                centroid, max(math.dist(p, centroid) for p in points))
             reach = [radius * math.sqrt(max(0.0, 1 - n * n)) for n in normal]
-            found.append({"face": face, "normal": normal, "offset": offset, "centre": centroid, "radius": radius,
-                          "low": [c - r for c, r in zip(centroid, reach)],
-                          "high": [c + r for c, r in zip(centroid, reach)]})
+            found.append({"face": face, "normal": normal, "offset": offset, "centre": middle, "radius": radius,
+                          "low": [c - r for c, r in zip(middle, reach)],
+                          "high": [c + r for c, r in zip(middle, reach)]})
     return found
 
 
 class TooBig(FieldCraftError):
     """FieldCraft could not solve this mesh within its limits; a coarser one may fit."""
+
+
+class SolverModelError(FieldCraftError):
+    """FieldCraft rejected the model itself (not a mesh-size limit); retrying coarser meshes will not help."""
+
+
+class _PatchSplitFailed(Exception):
+    """A mid-sequence face split failed on a topology/kernel error; restart on the unsplit face."""
+
+
+_MODEL_SOLVER_ERROR_MARKERS = (
+    "singular",
+    "unconstrained",
+    "rigid body",
+    "not positive definite",
+    "zero pivot",
+    "no such set",
+    "unknown set",
+    "invalid step",
+)
 
 
 def section_size(section: dict, cells: int) -> float:
@@ -959,9 +1080,10 @@ def plate_spans(sections: list[dict]) -> dict[str, float]:
     return {s["id"]: widest[root(s["id"])] for s in pieces}
 
 
-def dfm_session(binary: Path, step: Path, section: dict, material: Material, force_n: float, cells: int,
-                contact_mm: float, *, sha256: str, timeout_s: float, scratch: str | None) -> dict:
-    """One section on one mesh: the part held on its base, a patch of the section's face pushed."""
+def _dfm_session_once(binary: Path, step: Path, section: dict, material: Material, force_n: float, cells: int,
+                      contact_mm: float, *, sha256: str, timeout_s: float, scratch: str | None,
+                      use_patch: bool) -> dict:
+    """One section on one mesh: the part held on its base, a patch (or whole face) of the section pushed."""
     with tempfile.TemporaryDirectory(prefix=".lsh-fea-", dir=scratch) as directory, \
             Worker(binary, Path(directory), sha256=sha256, timeout_s=timeout_s) as worker:
         worker.require(*DFM_COMMANDS)
@@ -991,17 +1113,39 @@ def dfm_session(binary: Path, step: Path, section: dict, material: Material, for
         if back is not None and back[0]["face"] in held:
             return {"held": held, "skipped": "it rests on the held base, so the cut presses it into the support"}
         patch = face["face"]
-        for index, (point, normal) in enumerate(patch_planes(section, contact_mm)):
-            worker.execute("geometry.datum", {"name": f"patch{index}",
-                                              "by": {"type": "point_normal", "point": point, "normal": normal}})
-            try:
-                worker.execute("geometry.face.split", {"name": f"patch{index}", "face": {"body": name, "face": patch},
-                                                       "datum": f"patch{index}"})
-            except FieldCraftError:
-                if not worker.alive():
-                    raise
-                continue
-            patch = f"split:patch{index}:b"
+        if use_patch:
+            for index, (point, normal) in enumerate(patch_planes(section, contact_mm)):
+                worker.execute("geometry.datum", {"name": f"patch{index}",
+                                                  "by": {"type": "point_normal", "point": point, "normal": normal}})
+                try:
+                    worker.execute("geometry.face.split", {"name": f"patch{index}", "face": {"body": name, "face": patch},
+                                                           "datum": f"patch{index}"})
+                except FieldCraftError as error:
+                    if not worker.alive():
+                        raise
+                    if "does not cross" in str(error).lower():
+                        continue
+                    if patch != face["face"]:
+                        raise _PatchSplitFailed() from error
+                    break
+                candidate_b = f"split:patch{index}:b"
+                candidate_a = f"split:patch{index}:a"
+                chosen = candidate_b
+                try:
+                    centre_reply = worker.execute(
+                        "geometry.centre", {"geometry": [{"body": name, "face": candidate_b}]}
+                    )
+                    if (isinstance(centre_reply, dict)
+                            and isinstance(centre_reply.get("point"), list)
+                            and len(centre_reply["point"]) == 3):
+                        pt = [number(c) for c in centre_reply["point"]]
+                        side_b = sum((pt[k] - point[k]) * normal[k] for k in range(3))
+                        if side_b < -1e-6 * size:
+                            chosen = candidate_a
+                except FieldCraftError:
+                    if not worker.alive():
+                        raise
+                patch = chosen
         on = [patch] + ([back[0]["face"]] if back is not None else [])
         worker.execute("mesh.size.set", {"name": "section", "size": section_size(section, cells),
                                          "faces": [{"body": name, "face": f} for f in on]})
@@ -1029,9 +1173,27 @@ def dfm_session(binary: Path, step: Path, section: dict, material: Material, for
         except FieldCraftError as error:
             if not worker.alive():
                 raise
+            message = str(error).lower()
+            if any(marker in message for marker in _MODEL_SOLVER_ERROR_MARKERS):
+                raise SolverModelError(str(error)) from error
             raise TooBig(str(error)) from error
     return {"held": held, "face": face["face"], "patch": patch != face["face"], "direction": direction,
             "deflection_mm": sum(mean(probe, "displacement", a) * direction[a] for a in range(3))}
+
+
+def dfm_session(binary: Path, step: Path, section: dict, material: Material, force_n: float, cells: int,
+                contact_mm: float, *, sha256: str, timeout_s: float, scratch: str | None) -> dict:
+    """One section on one mesh: the part held on its base, a patch of the section's face pushed."""
+    try:
+        return _dfm_session_once(
+            binary, step, section, material, force_n, cells, contact_mm,
+            sha256=sha256, timeout_s=timeout_s, scratch=scratch, use_patch=True,
+        )
+    except _PatchSplitFailed:
+        return _dfm_session_once(
+            binary, step, section, material, force_n, cells, contact_mm,
+            sha256=sha256, timeout_s=timeout_s, scratch=scratch, use_patch=False,
+        )
 
 
 def dfm_section(binary: Path, step: Path, section: dict, material: Material, force_n: float, contact_mm: float,
@@ -1046,6 +1208,8 @@ def dfm_section(binary: Path, step: Path, section: dict, material: Material, for
     for cells in DFM_CELLS:
         try:
             result = dfm_session(binary, step, section, material, force_n, cells, contact_mm, **engine)
+        except SolverModelError as error:
+            return {"skipped": f"FieldCraft solver rejected the model: {error}"}
         except (TooBig, TimedOut) as error:
             # Each session runs in its own engine, so one stopped at the timeout leaves the next to start afresh.
             reason = str(error)
@@ -1081,7 +1245,7 @@ def dfm(binary: Path, step: Path, report: Any, material: Material, force_n: floa
     releases a program.
     """
     sections = thin_sections(report)
-    passed = (known_answers or (lambda: oracle(binary, sha256=sha256, scratch=scratch)))()
+    passed = (known_answers or (lambda: oracle(binary, sha256=sha256, timeout_s=timeout_s, scratch=scratch)))()
     if not passed["passed"]:
         failing = [case["case"] for case in passed["cases"] if not case["passed"]]
         raise FieldCraftError(f"the known-answer checks failed ({', '.join(failing)}); nothing was checked")
@@ -1102,16 +1266,20 @@ def dfm(binary: Path, step: Path, report: Any, material: Material, force_n: floa
                                 "reason": f"pushed on the same whole face as {faces[result['face']]}"})
                 continue
             faces[result["face"]] = section["id"]
-        change = result["mesh_change"]
+        change, deflection = result["mesh_change"], abs(result["deflection_mm"])
+        noise = MAX_CONVERGENCE_CHANGE_MM if tolerance_mm is None else min(MAX_CONVERGENCE_CHANGE_MM,
+                                                                          TOLERANCE_SHARE * tolerance_mm)
         findings.append({**section, "loaded_face": result["face"], "force_direction": result["direction"],
                          "contact_patch": result["patch"], "deflection_mm": result["deflection_mm"],
                          "mesh_cells": result["cells"], "mesh_change": change,
                          "mesh_change_mm": result["mesh_change_mm"], "finer_unsolved": result["finer_unsolved"],
+                         "large_deflection_warning": deflection > 0.5 * section["thickness_mm"],
+                         "negative_deflection_warning": result["deflection_mm"] < 0,
                          "converged": (change is not None and change <= MAX_CONVERGENCE_CHANGE
-                                       or result["mesh_change_mm"] <= MAX_CONVERGENCE_CHANGE_MM)
+                                       or result["mesh_change_mm"] <= noise)
                          and not result["finer_timed_out"]
-                         and (tolerance_mm is None or (abs(result["deflection_mm"]) > tolerance_mm)
-                              == (abs(result["coarse_deflection_mm"]) > tolerance_mm)),
+                         # Nearer the tolerance than the meshes are to each other, a finer one could cross it.
+                         and (tolerance_mm is None or abs(deflection - tolerance_mm) > result["mesh_change_mm"]),
                          "exceeds_tolerance": None if tolerance_mm is None
                          else abs(result["deflection_mm"]) > tolerance_mm})
     return {"evidence": "simulated", "advisory": True, "engine": engine(sha256), "step_sha256": file_digest(step),
