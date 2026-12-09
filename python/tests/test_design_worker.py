@@ -1,0 +1,52 @@
+"""The build123d design worker: the parts that need no CAD kernel."""
+
+import importlib.util
+import pathlib
+import tempfile
+import unittest
+
+_PATH = pathlib.Path(__file__).resolve().parents[1] / "workers" / "build123d_worker.py"
+_SPEC = importlib.util.spec_from_file_location("build123d_worker", _PATH)
+worker = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(worker)
+
+HEADER = (
+    "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('Open CASCADE Model'),'2;1');\n"
+    "FILE_NAME('Open CASCADE Shape Model','{time}',('Author'),(\n"
+    "    'Open CASCADE'),'Open CASCADE STEP processor 7.9','build123d',\n  'Unknown');\n"
+    "FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n#1 = X('2026-12-02T10:00:00');\n"
+)
+
+
+class NormaliseTest(unittest.TestCase):
+    def test_two_exports_at_different_times_become_the_same_text(self):
+        first = worker._normalise(HEADER.format(time="2026-12-02T10:00:00"))
+        second = worker._normalise(HEADER.format(time="2027-01-15T23:59:59"))
+        self.assertEqual(first, second)
+        self.assertIn("'1970-01-01T00:00:00'", first)
+
+    def test_only_the_header_time_is_changed(self):
+        text = worker._normalise(HEADER.format(time="2026-12-02T10:00:00"))
+        self.assertIn("#1 = X('2026-12-02T10:00:00');", text)
+        self.assertIn("'Open CASCADE Shape Model'", text)
+        self.assertIn("'build123d'", text)
+
+    def test_text_with_no_header_is_left_alone(self):
+        self.assertEqual(worker._normalise("DATA;\n#1 = X();\n"), "DATA;\n#1 = X();\n")
+
+
+class UsageTest(unittest.TestCase):
+    def test_a_wrong_argument_count_is_a_usage_error(self):
+        self.assertEqual(worker.main(["build123d_worker.py"]), 2)
+
+    def test_an_entry_outside_the_source_tree_is_refused_before_anything_runs(self):
+        with tempfile.TemporaryDirectory() as folder:
+            work = pathlib.Path(folder)
+            (work / "source").mkdir()
+            (work / "request.json").write_text('{"entry": "../escape.py", "parameters": {}}')
+            (work / "escape.py").write_text("raise SystemExit('ran')")
+            self.assertEqual(worker.main(["build123d_worker.py", str(work)]), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

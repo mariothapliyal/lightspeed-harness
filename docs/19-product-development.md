@@ -1,6 +1,6 @@
 ---
 title: "Harness: product development"
-status: Steps 1 to 4 and 3b built; the rest proposed
+status: Steps 1 to 5 and 3b built; the rest proposed
 last_updated_utc: "2026-12-02"
 ---
 
@@ -10,7 +10,7 @@ Product development is where agents and people take a whole product from an idea
 
 It is a module of this repository, not a separate product. It uses the same hub, event log, artifact store, tenant boundary and result shape as everything else.
 
-**Status: build steps 1 to 4 and 3b are built and tested. Everything else on this page is proposed.** [Built so far](#built-so-far) says exactly what exists. The page was written on 2026-12-02 from reading the documents and code at commit `a3e8ea5`. No design decision here is final until Mario approves it. Each [decision below](#decisions-for-mario) has a default that holds until Mario says otherwise.
+**Status: build steps 1 to 5 and 3b are built and tested. Everything else on this page is proposed.** [Built so far](#built-so-far) says exactly what exists. The page was written on 2026-12-02 from reading the documents and code at commit `a3e8ea5`. No design decision here is final until Mario approves it. Each [decision below](#decisions-for-mario) has a default that holds until Mario says otherwise.
 
 Mario's instructions of 2026-12-02, which this page is designed around:
 
@@ -519,7 +519,7 @@ Names are indicative. Every command returns the standard [result shape](04-tools
 | Catalogue | `catalogue.add`, `catalogue.prefer` | An attribute has no unit; `prefer` is called by an agent |
 | Offer | `sourcing.declare_policy`, `offer.record`, `offer.approve_alternate`, `offer.reject`, `offer.show`, `offer.list` | No capture stored; no validity period declared; the approver is not named in the policy or recorded the offer |
 | Cost | `cost.roll_up`, `cost.estimate` | No sourcing policy is declared, or no build quantity is given. Otherwise it returns complete or incomplete with what is missing |
-| Design | `design.submit`, `design.rebuild`, `design.check` | The rebuild differs from declared outputs; the source kind is undeclared; the worker is not pinned |
+| Design | `design.submit`, `design.rebuild`, `design.show` | The rebuild does not produce exactly the declared outputs; an output sent with the submission differs from the rebuild; an output is not a valid solid; a script with no design worker configured; a parameter outside its range or with no unit |
 | Interface | `interface.define`, `interface.check` | A side names geometry that does not exist |
 | Study | `study.open`, `study.add_candidate`, `study.conclude`, `study.choose` | No budget; budget spent; `choose` by an agent below the level that allows it |
 | Requirements | `product.requirement.add`, `product.requirement.confirm`, `product.requirement.withdraw`, `verification.check`, `verification.record`, `verification.matrix` | A requirement confirmed by an actor the sourcing policy does not name; a result for a proposal, for another product's revision, or typed in for a hub check; an inspection or test without a built unit of that exact revision and its stored data |
@@ -551,7 +551,7 @@ Ordered by dependency. Each step ends with a proof, not a date. Steps 1 to 4 and
 | 3 (built) | Builds, line status, as-built BOM, assembly procedure through the run ledger | Step 2, run ledger | One unit is built on paper from fixtures: every line has a recorded source, a substitution appears as a deviation, and the hub computes the difference from the engineering BOM |
 | 3b (built) | Units and lots: a serial number per built unit and a lot per received delivery, so the record says which unit holds which lot; part deliveries, with a received quantity per line; an assembly procedure in a stated order, with the tool for each step | Step 3 | A two-unit build receives one line in two deliveries from two lots. The as-built view names the lot in each unit, and a lookup from a lot finds both the units and the build. A line is in hand only when its received quantity reaches its need. The drafted procedure lists steps in the order a person confirms, each with its tool |
 | 4 (built) | Product requirements, verification matrix, assumptions and batched questions | Step 1 | A requirement shows verified only with evidence for the exact hashes, and goes stale on a change. A different answer to an assumption marks its dependents stale |
-| 5 | Design submissions: sandboxed rebuild, parameters, predictions, source kinds. First product tasks in the suite | Roadmap phase 3 worker | The same source and versions give the same digests. A submission whose outputs differ from the rebuild is refused. A stand-in agent takes a brief to a checked candidate |
+| 5 (built; the product task suite is one stand-in task) | Design submissions: sandboxed rebuild, parameters, predictions, source kinds. First product tasks in the suite | Roadmap phase 3 worker | The same source and versions give the same digests. A submission whose outputs differ from the rebuild is refused. A stand-in agent takes a brief to a checked candidate |
 | 6 | Interfaces, assembly checks and STEP assembly import | Step 5, an exact-geometry worker | Fixture assemblies with a known clash, a wrong hole pattern, a short screw and a known mass each give the expected result, and each check fails on its planted fault. A STEP assembly imports with the right lines and quantities |
 | 7 | Design studies, ranking, budgets, review packet | Steps 4 and 6 | A stand-in agent submits 50 candidates. The hub ranks them, gives the failed ones zero, stops at the budget and produces a packet that lists what is not proven |
 | 8 | Structural checks through FieldCraft; design experiments and practices | Step 6, FieldCraft steps, R&D harness | A simulated design experiment concludes and promotes a practice labelled simulated. A lookup returns it for matching conditions |
@@ -677,6 +677,33 @@ The matrix gives each confirmed requirement one state:
 
 A product revision rests on an assumption if it, or any revision it replaced, was recorded as resting on it. So a revision made after the assumption carries it forward, and a different answer makes that revision stale too.
 
+Step 5 is in `crates/harness-core/src/design.rs` and `crates/harness-core/src/hub/design_commands.rs`, with the process runner in `crates/harness-cli/src/design_worker.rs` and a build123d worker in `python/workers/build123d_worker.py`. Its proof is in `crates/harness-geometry/tests/design.rs` (a stand-in worker and the real geometry worker) and `crates/harness-cli/tests/design.rs` (a worker run as a process, and the macOS sandbox).
+
+| Command | `lsh` form | What it does |
+|---|---|---|
+| `design.submit` | `lsh --design-worker <worker.json> design submit <spec.json> --source <folder>` | The hub stores every source file, runs the declared worker on them, and makes a part revision from each file the worker produced. Each revision names its geometry and its source tree. The geometry worker measures each output and compares it with the prediction |
+| `design.submit` (exact) | `lsh design submit <spec.json> --exact <name>=<file.step>` | Takes exact geometry with no recipe. Labelled as such; no parameters, no rebuild |
+| `design.rebuild` | `lsh --design-worker <worker.json> design rebuild <submission>` | Runs the worker again from the stored source and records whether the same bytes came out. Exit code 3 when they did not |
+| `design.show` | `lsh design show <submission>` | The submission with its outputs, measurements, findings and rebuild checks |
+
+The spec file names `entry`, `parameters` (each with a value, a unit and an optional range), `outputs` (output name to part id) and `predictions` (volume and bounding box per output). `--claim <name>=<file>` sends the agent's own copy of an output; it must equal the rebuild or the submission is refused.
+
+**The worker is declared, not built in.** A JSON file gives its name, version, command, the files that pin it (their hash becomes part of the version), its sandbox and its timeout. The hub writes the source into a fresh work area, runs the command with that folder as its only argument and a cleared environment, and reads back `out/<name>.step`. The contract is small on purpose: any CAD scripting library, or a later kind of generator, fits behind it.
+
+**The sandbox built is macOS `sandbox-exec`:** no network, and writes only inside the work area. A worker declared with `"sandbox": "none"` still runs, and every submission it makes records that and carries a finding.
+
+What was run by hand on 2026-12-02, on one Mac, with build123d 0.11.1 from a local environment: a two-part script was rebuilt inside the sandbox; the harness's own geometry worker measured the plate at 56,858.407 mm3 and 100 by 60 by 10 mm, matching the prediction and the closed-form answer; a second rebuild gave byte-identical files; and a script that tried to write a file outside its work area and open a network connection was refused both. The build123d worker fixes the export time in the STEP header, which is what makes the bytes repeat. This is not in the automated tests, because the test machines have no build123d.
+
+Limits of steps 1 to 5:
+
+- **Source kinds built: `script` and `exact`.** `recipe`, `mesh` and `template` are not.
+- **Only macOS has a sandbox.** On other systems a worker runs only if declared unsandboxed.
+- **The geometry worker reads planes and cylinders.** An output with fillets, splines or other surfaces is stored and becomes a revision, but is reported as "could not be measured", so its prediction is not checked. This is the roadmap phase 1 limit, and the reason assembly checks (step 6) need an exact-geometry worker.
+- **Repeatable bytes were shown for one simple build123d script.** `design.rebuild` is the check for any other.
+- A parameter is a non-negative number with at most six decimal places.
+- A submission makes part revisions. It does not make the product revision: the caller does that with `product.revise` or `product.update`.
+- The product task suite is one task with a stand-in agent. No live model has been run.
+
 Limits of steps 1 to 4:
 
 - Three hub checks exist. Mass, envelope, interference and the other assembly checks need geometry workers (step 6).
@@ -707,7 +734,8 @@ Limits of steps 1 to 4:
 
 | Proven | Not proven |
 |---|---|
-| Step 1, by tests: a product replays from the log and stays in its tenant; the same lines give the same hash; a refused command writes nothing; a product cannot contain itself; flattened totals match a hand calculation; where-used finds direct and nested uses | Steps 5 to 13, which are a proposal |
+| Step 1, by tests: a product replays from the log and stays in its tenant; the same lines give the same hash; a refused command writes nothing; a product cannot contain itself; flattened totals match a hand calculation; where-used finds direct and nested uses | Steps 6 to 13, which are a proposal |
+| Step 5, by tests: the same source and worker give the same files, and the same submission; a changed parameter gives a new candidate whose revision names the old one; an output sent with a submission that differs from the rebuild is refused; what is declared must be exactly what is produced; a prediction that misses is a finding; a worker whose output drifts is caught by a rebuild; a failing, slow or misdeclared worker is refused with its reason; on macOS the sandbox keeps a worker inside its work area | That any live model can write source this contract accepts. Repeatable bytes for real designs. The sandbox against a determined attacker: it was tried with one script, not audited |
 | Step 3b, by tests: a two-unit build takes one line in two deliveries from two lots and is in hand only at the second; the as-built view names the lot in each unit; a lookup from a lot finds the build and both units; an install cannot exceed what a lot delivered or what a unit takes; the drafted procedure follows the confirmed order with a tool per step | Use on a real build. Whether people keep installs up to date by hand |
 | Step 4, by tests: a requirement counts only when a named person confirms it; it is verified only by a result for the exact product revision; a new revision, an expired offer or a different answer to an assumption makes it stale; a test result needs a built unit of that revision and its stored data | That the three hub checks are the useful ones. The matrix on a real product |
 | Step 3, by tests: a unit is built on paper under a run; every line ends with a recorded source; a substitution shows as a computed difference from the design; an unnamed actor cannot mark a line in hand; a finished build takes no changes; the run holds the linked events | A real build of a real product. Whether the drafted procedure is one a person can follow |

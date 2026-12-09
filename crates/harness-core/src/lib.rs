@@ -12,6 +12,7 @@
 //! - [`build`]: built units, line status and the as-built bill of materials.
 //! - [`verification`]: product requirements, the verification matrix and assumptions.
 //! - [`lots`]: deliveries, lots, serial numbers and the order of assembly.
+//! - [`design`]: design submissions and the worker that rebuilds them.
 //! - [`hub`]: the only way to change anything, through typed commands.
 //! - [`units`]: lengths that always carry their unit.
 //! - [`requirement`]: requirements and open questions, each with its source.
@@ -24,6 +25,7 @@
 pub mod artifact;
 pub mod build;
 pub mod canonical;
+pub mod design;
 pub mod error;
 pub mod event;
 pub mod evidence;

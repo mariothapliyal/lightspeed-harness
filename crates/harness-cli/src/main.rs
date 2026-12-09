@@ -1,5 +1,6 @@
 //! `lsh`: a command-line client for the harness hub. Prints each result as JSON.
 
+mod design_worker;
 mod run_ledger;
 
 use std::collections::BTreeMap;
@@ -11,6 +12,9 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use clap::{Args, Parser, Subcommand};
 use harness_core::artifact::MAX_ARTIFACT_BYTES;
 use harness_core::build::{BuildCommand, LineRef, Source as BuildSource};
+use harness_core::design::{
+    DesignCommand, FileBytes, Parameter, Prediction, SourceInput, SubmitInput,
+};
 use harness_core::exchange::{self, Format};
 use harness_core::lots::UnitCommand;
 use harness_core::product::{Item, Line, ProductCommand, Target};
@@ -42,6 +46,9 @@ struct Cli {
     /// Tenant holding the shop's declared machine profiles and price book.
     #[arg(long, env = "LSH_SHOP", global = true)]
     shop: Option<String>,
+    /// The design worker's declaration file, for rebuilding submitted design source.
+    #[arg(long, env = "LSH_DESIGN_WORKER", global = true)]
+    design_worker: Option<PathBuf>,
     /// Link a hub command to an open attempt as RUN/STEP/ATTEMPT.
     #[arg(long, global = true, value_name = "RUN/STEP/ATTEMPT")]
     link: Option<String>,
@@ -148,6 +155,9 @@ enum Action {
     /// Record what work assumes, and a person's answers.
     #[command(subcommand)]
     Assume(Assume),
+    /// Hand in a design for the hub to rebuild and check.
+    #[command(subcommand)]
+    Design(Design),
     /// Record what bought-in items must be.
     #[command(subcommand)]
     Catalogue(Catalogue),
@@ -486,6 +496,148 @@ enum Assume {
         #[arg(long)]
         open: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum Design {
+    /// Submit a design from a JSON file: outputs, and optionally entry, parameters and predictions.
+    Submit {
+        spec: PathBuf,
+        /// A folder of script source. The hub's design worker rebuilds it.
+        #[arg(long, group = "design_source")]
+        source: Option<PathBuf>,
+        /// Exact geometry with no recipe, as NAME=FILE.step. May be given more than once.
+        #[arg(long = "exact", group = "design_source")]
+        exact: Vec<String>,
+        /// Your own copy of an output, as NAME=FILE.step. It must equal the rebuild.
+        #[arg(long = "claim")]
+        claimed: Vec<String>,
+    },
+    /// Rebuild a submission again and check that the same files come out.
+    Rebuild { submission: String },
+    /// Show a submission with its outputs, measurements and rebuild checks.
+    Show { submission: String },
+}
+
+/// The JSON a caller writes for `design submit`.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DesignSpec {
+    /// The file the worker runs, for script source.
+    #[serde(default)]
+    entry: Option<String>,
+    #[serde(default)]
+    parameters: BTreeMap<String, Parameter>,
+    /// Each output name and the part it is a revision of.
+    outputs: BTreeMap<String, String>,
+    #[serde(default)]
+    predictions: BTreeMap<String, Prediction>,
+}
+
+/// Every file under `root`, by relative path. Hidden files and caches are left out.
+fn source_files(root: &Path) -> Result<BTreeMap<String, FileBytes>, Error> {
+    let mut files = BTreeMap::new();
+    let mut folders = vec![root.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder)? {
+            let path = entry?.path();
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if name.starts_with('.') || name == "__pycache__" {
+                continue;
+            }
+            if path.is_dir() {
+                folders.push(path);
+            } else {
+                let relative = path
+                    .strip_prefix(root)
+                    .map_err(|_| {
+                        Error::invalid("design source", "a file is outside the source folder")
+                    })?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                files.insert(
+                    relative,
+                    FileBytes(read_bounded(
+                        &path,
+                        MAX_ARTIFACT_BYTES,
+                        "design source file",
+                    )?),
+                );
+            }
+        }
+    }
+    Ok(files)
+}
+
+fn design(action: Design) -> Result<Request, Error> {
+    let command = match action {
+        Design::Submit {
+            spec,
+            source,
+            exact,
+            claimed,
+        } => {
+            let spec: DesignSpec = spec_file(&spec)?;
+            let named_file =
+                |what: &'static str, entry: &str| -> Result<(String, Vec<u8>), Error> {
+                    let (name, file) = key_value(what, entry)?;
+                    Ok((
+                        name.to_owned(),
+                        read_bounded(Path::new(file), MAX_ARTIFACT_BYTES, what)?,
+                    ))
+                };
+            let source = match source {
+                Some(folder) => SourceInput::Script {
+                    files: source_files(&folder)?,
+                    entry: spec
+                        .entry
+                        .ok_or_else(|| Error::invalid("design", "script source needs an entry file in the JSON"))?,
+                },
+                None if exact.is_empty() => {
+                    return Err(Error::invalid(
+                        "design",
+                        "give --source <folder> for a script, or --exact NAME=FILE.step for exact geometry",
+                    ))
+                }
+                None => {
+                    let mut outputs = BTreeMap::new();
+                    for entry in &exact {
+                        let (name, bytes) = named_file("exact output", entry)?;
+                        outputs.insert(name, FileBytes(bytes));
+                    }
+                    SourceInput::Exact { outputs }
+                }
+            };
+            let mut claims = BTreeMap::new();
+            for entry in &claimed {
+                let (name, bytes) = named_file("claimed output", entry)?;
+                claims.insert(name, Digest::of(&bytes));
+            }
+            let mut outputs = BTreeMap::new();
+            for (name, part) in &spec.outputs {
+                outputs.insert(name.clone(), PartId::parse(part)?);
+            }
+            DesignCommand::Submit(Box::new(SubmitInput {
+                source,
+                parameters: spec.parameters,
+                outputs,
+                predictions: spec.predictions,
+                claimed: claims,
+            }))
+        }
+        Design::Rebuild { submission } => DesignCommand::Rebuild {
+            submission: Digest::parse(&submission)?,
+        },
+        Design::Show { submission } => DesignCommand::Show {
+            submission: Digest::parse(&submission)?,
+        },
+    };
+    Ok(Request::Command(Box::new(Command::Product(
+        ProductCommand::Design(command),
+    ))))
 }
 
 #[derive(Subcommand)]
@@ -1294,6 +1446,7 @@ fn request(action: Action, actor: &ActorId) -> Result<Request, Error> {
         Action::Run(action) => return run_ledger::request(action),
         Action::Product(action) => return product(action),
         Action::Build(action) => return build(action),
+        Action::Design(action) => return design(action),
         Action::Requirement(action) => return requirement(action),
         Action::Assume(action) => return assume(action),
         Action::Catalogue(action) => return catalogue(action),
@@ -1324,6 +1477,12 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
     let hub = Hub::open(root).with_geometry(Box::new(LocalGeometryWorker));
     let hub = match cli.shop {
         Some(shop) => hub.with_shop(TenantId::parse(&shop)?),
+        None => hub,
+    };
+    let hub = match &cli.design_worker {
+        Some(declaration) => hub.with_design_worker(Box::new(
+            design_worker::ProcessDesignWorker::load(declaration)?,
+        )),
         None => hub,
     };
     if let Action::ServeHttp {

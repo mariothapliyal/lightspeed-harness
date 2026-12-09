@@ -1,0 +1,291 @@
+//! `lsh design`: the hub runs a declared worker in its own process and
+//! records only what that worker rebuilt.
+
+#![allow(clippy::unwrap_used, clippy::panic)]
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde_json::{json, Value};
+
+struct Lsh {
+    root: tempfile::TempDir,
+}
+
+fn fixture() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../harness-geometry/tests/fixtures/plate_with_hole.step")
+}
+
+impl Lsh {
+    fn new() -> Self {
+        Self {
+            root: tempfile::tempdir().unwrap(),
+        }
+    }
+
+    fn path(&self, name: &str) -> String {
+        self.root.path().join(name).to_str().unwrap().to_owned()
+    }
+
+    fn write(&self, name: &str, text: &str) -> String {
+        let path = self.root.path().join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text).unwrap();
+        path.to_str().unwrap().to_owned()
+    }
+
+    /// A worker that is a shell script: it runs `body` with the work area as `$1`.
+    fn worker(&self, sandbox: &str, body: &str) -> String {
+        let script = self.write("worker.sh", body);
+        self.write(
+            "worker.json",
+            &json!({
+                "name": "shell-stand-in", "version": "1", "command": ["/bin/sh", script],
+                "pin": ["worker.sh"], "sandbox": sandbox, "timeout_seconds": 20
+            })
+            .to_string(),
+        )
+    }
+
+    fn run(&self, worker: Option<&str>, args: &[&str]) -> (i32, Value) {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_lsh"));
+        command
+            .args(["--root", &self.path("data")])
+            .args(["--tenant", "lightspeed", "--actor", "mario"])
+            .env_remove("LSH_DESIGN_WORKER");
+        if let Some(worker) = worker {
+            command.args(["--design-worker", worker]);
+        }
+        let output = command.args(args).output().unwrap();
+        let value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
+        (output.status.code().unwrap(), value)
+    }
+
+    fn spec(&self) -> String {
+        self.write(
+            "spec.json",
+            &json!({ "entry": "main.py", "outputs": { "plate": "plate" } }).to_string(),
+        )
+    }
+}
+
+#[test]
+fn a_script_is_rebuilt_by_the_declared_worker_and_checked_again() {
+    let lsh = Lsh::new();
+    lsh.write("src/main.py", "# the stand-in ignores this\n");
+    lsh.write("src/.hidden", "left out");
+    let copy = format!("cp '{}' \"$1/out/plate.step\"\n", fixture().display());
+    let worker = lsh.worker("none", &copy);
+    let spec = lsh.spec();
+    let source = lsh.path("src");
+
+    // Without a worker a script cannot be rebuilt, so it is refused.
+    let (code, refused) = lsh.run(None, &["design", "submit", &spec, "--source", &source]);
+    assert_eq!(code, 1, "{refused:#}");
+
+    let (code, submitted) = lsh.run(
+        Some(&worker),
+        &["design", "submit", &spec, "--source", &source],
+    );
+    assert_eq!(code, 0, "{submitted:#}");
+    assert_eq!(submitted["metadata"]["worker"]["name"], "shell-stand-in");
+    assert_eq!(submitted["metadata"]["worker"]["sandboxed"], false);
+    // The version carries the hash of the pinned script.
+    assert!(submitted["metadata"]["worker"]["version"]
+        .as_str()
+        .unwrap()
+        .starts_with("1+"));
+    assert!(submitted["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f.as_str().unwrap().contains("without a sandbox")));
+    assert_eq!(
+        submitted["metadata"]["outputs"]["plate"]["measured"]["bbox_mm"],
+        json!(["100", "60", "10"])
+    );
+    let submission = submitted["metadata"]["submission"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let (code, rebuilt) = lsh.run(Some(&worker), &["design", "rebuild", &submission]);
+    assert_eq!(code, 0, "{rebuilt:#}");
+    assert_eq!(rebuilt["metadata"]["passed"], true);
+    let (_, shown) = lsh.run(None, &["design", "show", &submission]);
+    assert_eq!(
+        shown["metadata"]["record"]["rebuilds"][0]["reproduced"],
+        true
+    );
+    // Hidden files are not part of the source.
+    let (_, state) = lsh.run(None, &["state"]);
+    assert!(!state.to_string().contains(".hidden"));
+
+    // A copy of the output that differs from the rebuild is refused.
+    let forged = lsh.write("forged.step", "not what the worker made");
+    lsh.write("src/main.py", "# changed, so this is a new submission\n");
+    let (code, _) = lsh.run(
+        Some(&worker),
+        &[
+            "design",
+            "submit",
+            &spec,
+            "--source",
+            &source,
+            "--claim",
+            &format!("plate={forged}"),
+        ],
+    );
+    assert_eq!(code, 1);
+    let honest = format!("plate={}", fixture().display());
+    let (code, _) = lsh.run(
+        Some(&worker),
+        &[
+            "design", "submit", &spec, "--source", &source, "--claim", &honest,
+        ],
+    );
+    assert_eq!(code, 0);
+
+    // A worker whose file changes on each run does not reproduce: exit code 3.
+    let drifting = lsh.worker(
+        "none",
+        &format!("{copy}date +%s%N >> \"$1/out/plate.step\"; echo $$ >> \"$1/out/plate.step\"\n"),
+    );
+    lsh.write("src/main.py", "# third\n");
+    let (code, third) = lsh.run(
+        Some(&drifting),
+        &["design", "submit", &spec, "--source", &source],
+    );
+    assert_eq!(code, 0, "{third:#}");
+    let (code, drifted) = lsh.run(
+        Some(&drifting),
+        &[
+            "design",
+            "rebuild",
+            third["metadata"]["submission"].as_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 3, "{drifted:#}");
+    assert_eq!(drifted["metadata"]["passed"], false);
+}
+
+#[test]
+fn a_failing_slow_or_misdeclared_worker_is_refused_with_its_reason() {
+    let lsh = Lsh::new();
+    lsh.write("src/main.py", "x\n");
+    let spec = lsh.spec();
+    let source = lsh.path("src");
+    let submit = |worker: &str| {
+        lsh.run(
+            Some(worker),
+            &["design", "submit", &spec, "--source", &source],
+        )
+    };
+
+    let failing = lsh.worker(
+        "none",
+        "echo 'NameError: wall is not defined' >&2\nexit 1\n",
+    );
+    let (code, failed) = submit(&failing);
+    assert_eq!(code, 1);
+    assert!(
+        failed["summary"]
+            .as_str()
+            .unwrap()
+            .contains("NameError: wall is not defined"),
+        "{failed:#}"
+    );
+
+    // It produced a file nobody declared.
+    let extra = lsh.worker(
+        "none",
+        &format!(
+            "cp '{0}' \"$1/out/plate.step\"; cp '{0}' \"$1/out/extra.step\"\n",
+            fixture().display()
+        ),
+    );
+    let (code, undeclared) = submit(&extra);
+    assert_eq!(code, 1);
+    assert!(
+        undeclared["summary"]
+            .as_str()
+            .unwrap()
+            .contains("not declared: [extra]"),
+        "{undeclared:#}"
+    );
+
+    let slow = lsh.write("slow.sh", "sleep 30\n");
+    let slow = lsh.write(
+        "slow.json",
+        &json!({ "name": "slow", "version": "1", "command": ["/bin/sh", slow], "sandbox": "none", "timeout_seconds": 1 }).to_string(),
+    );
+    let (code, stopped) = submit(&slow);
+    assert_eq!(code, 1);
+    assert!(
+        stopped["summary"]
+            .as_str()
+            .unwrap()
+            .contains("did not finish within 1 seconds"),
+        "{stopped:#}"
+    );
+
+    for bad in [
+        json!({ "name": "x", "version": "1", "command": [], "sandbox": "none", "timeout_seconds": 5 }),
+        json!({ "name": "x", "version": "1", "command": ["/bin/sh"], "sandbox": "none", "timeout_seconds": 0 }),
+        json!({ "name": "x", "version": "1", "command": ["/bin/sh"], "pin": ["missing.sh"], "sandbox": "none", "timeout_seconds": 5 }),
+        json!({ "name": "x", "version": "1", "command": ["/bin/sh"], "sandbox": "jail", "timeout_seconds": 5 }),
+    ] {
+        let declaration = lsh.write("bad.json", &bad.to_string());
+        let (code, refused) = submit(&declaration);
+        assert_eq!(code, 1, "{bad}: {refused:#}");
+        assert_eq!(refused["ok"], false);
+    }
+
+    // Exact geometry needs no worker.
+    let exact = lsh.write(
+        "exact.json",
+        &json!({ "outputs": { "plate": "plate" } }).to_string(),
+    );
+    let (code, taken) = lsh.run(
+        None,
+        &[
+            "design",
+            "submit",
+            &exact,
+            "--exact",
+            &format!("plate={}", fixture().display()),
+        ],
+    );
+    assert_eq!(code, 0, "{taken:#}");
+    assert_eq!(taken["metadata"]["kind"], "exact");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_macos_sandbox_keeps_a_worker_inside_its_work_area() {
+    let lsh = Lsh::new();
+    lsh.write("src/main.py", "x\n");
+    let outside = lsh.path("escaped.txt");
+    let body = format!(
+        "echo escaped > '{outside}' 2>/dev/null && echo 'WROTE OUTSIDE' >&2\n\
+         echo inside > \"$1/tmp/scratch.txt\" || exit 9\n\
+         cp '{}' \"$1/out/plate.step\"\n",
+        fixture().display()
+    );
+    let worker = lsh.worker("macos", &body);
+    let spec = lsh.spec();
+    let (code, submitted) = lsh.run(
+        Some(&worker),
+        &["design", "submit", &spec, "--source", &lsh.path("src")],
+    );
+    assert_eq!(code, 0, "{submitted:#}");
+    assert_eq!(submitted["metadata"]["worker"]["sandboxed"], true);
+    assert!(
+        !Path::new(&outside).exists(),
+        "the worker wrote outside its work area"
+    );
+    assert!(!submitted["findings"]
+        .to_string()
+        .contains("without a sandbox"));
+}

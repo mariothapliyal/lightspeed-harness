@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 
 use crate::build::{BuildCommand, BuildEvent, BuildState};
 use crate::canonical;
+use crate::design::{DesignCommand, DesignEvent, DesignState};
 use crate::error::{Error, Result};
 use crate::exchange::{Format, ImportDoc};
 use crate::ids::{ActorId, CatalogueId, Digest, PartId, ProductId};
@@ -288,6 +289,10 @@ pub enum ProductEvent {
     Verification {
         record: VerificationEvent,
     },
+    /// A design submission or a rebuild check.
+    Design {
+        record: DesignEvent,
+    },
 }
 
 impl ProductEvent {
@@ -306,6 +311,7 @@ impl ProductEvent {
             Self::Sourcing { record } => record.artifact().into_iter().collect(),
             Self::Build { .. } => Vec::new(),
             Self::Verification { record } => record.artifact().into_iter().collect(),
+            Self::Design { .. } => Vec::new(),
         }
     }
 }
@@ -356,6 +362,8 @@ pub enum ProductCommand {
     Build(BuildCommand),
     /// A product requirement, verification or assumption command.
     Verify(VerificationCommand),
+    /// A design submission command. The hub plans these with its design worker.
+    Design(DesignCommand),
     /// Adds the rows of a parts list to a product.
     Import {
         product: ProductId,
@@ -400,6 +408,9 @@ pub struct ProductState {
     /// Product requirements, results and assumptions.
     #[serde(default, skip_serializing_if = "VerificationState::is_empty")]
     pub verification: VerificationState,
+    /// Design submissions and their rebuild checks.
+    #[serde(default, skip_serializing_if = "DesignState::is_empty")]
+    pub designs: DesignState,
 }
 
 impl ProductState {
@@ -409,6 +420,7 @@ impl ProductState {
             && self.sourcing.is_empty()
             && self.builds.is_empty()
             && self.verification.is_empty()
+            && self.designs.is_empty()
     }
 
     pub fn check_limits(record: &ProductEvent) -> Result<()> {
@@ -426,7 +438,8 @@ impl ProductState {
             ProductEvent::Created { name, .. } => too_long("product name", name),
             ProductEvent::Sourcing { .. }
             | ProductEvent::Build { .. }
-            | ProductEvent::Verification { .. } => Ok(()),
+            | ProductEvent::Verification { .. }
+            | ProductEvent::Design { .. } => Ok(()),
             ProductEvent::RevisionCreated { content, .. } => {
                 if content.lines.len() > MAX_LINES {
                     return Err(Error::invalid(
@@ -464,6 +477,10 @@ impl ProductState {
             ProductEvent::Sourcing { record } => self.sourcing.check(record, self, tenant),
             ProductEvent::Build { record } => self.builds.check(record, self, tenant),
             ProductEvent::Verification { record } => self.verification.check(record, self, tenant),
+            ProductEvent::Design { record } => {
+                self.designs
+                    .check(record, &tenant.revisions, &tenant.artifacts)
+            }
         }
     }
 
@@ -617,6 +634,7 @@ impl ProductState {
             ProductEvent::Verification { record } => {
                 self.verification.apply(record, actor, at_ms);
             }
+            ProductEvent::Design { record } => self.designs.apply(record, actor, at_ms),
             ProductEvent::Created { product, name } => {
                 self.products.insert(
                     product.clone(),
@@ -847,6 +865,7 @@ impl ProductState {
         match command {
             ProductCommand::Import { .. }
             | ProductCommand::Export { .. }
+            | ProductCommand::Design(_)
             | ProductCommand::Verify(_) => Err(Error::invalid(
                 "product command",
                 "import and export are planned separately",
