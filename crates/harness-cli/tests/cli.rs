@@ -1420,5 +1420,8 @@ fn a_tool_is_defined_loaded_worn_and_checked_for_a_job_from_the_command_line() {
     // The log replays to the same state.
     ok(&["verify"]);
     let state = ok(&["state"]);
-    assert_eq!(state["tooling"]["serials"]["em6-001"]["statuses"][0]["status"], "worn");
+    assert_eq!(
+        state["tooling"]["serials"]["em6-001"]["statuses"][0]["status"],
+        "worn"
+    );
 }
