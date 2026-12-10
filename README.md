@@ -2,9 +2,9 @@
 
 The engineering-agent harness for Lightspeed OS, by Lightspeed Metal Limited (Auckland, New Zealand).
 
-The harness lets agents submit, inspect, check and quote parts, with results tied to evidence. The roadmap adds design edits, a handoff package for the person who makes the machine program in the machine maker's CAM software, and records for release, runs and inspection. The harness does not make machine programs; see [Vendor CAM and handoff](docs/20-vendor-cam-and-handoff.md). The same contracts serve Lightspeed's own component R&D and customers' agents.
+The harness lets agents submit, inspect, check and quote parts, with results tied to evidence. The roadmap adds design edits, machining plans and release, including a planned machining engine for 3-axis, 4-axis, 3+2 and simultaneous 5-axis work. The same contracts serve Lightspeed's own component R&D and customers' agents.
 
-**Status: phases 0–2 of the [roadmap](docs/13-roadmap.md) are built and tested.** Steps 1–3 of the [multi-axis engine](docs/15-multi-axis-engine.md) are built, now frozen; the engine they belonged to was archived on 2026-12-10. Phase 2 adds design-for-manufacture (DFM) checks against declared shop capabilities, options with estimated cost effects, and revision-bound quotes over customer MCP and HTTP. No real machine, controller or live model was used in the phase 2 proof. Product development, steps 1 to 10, 3b and 11, is also built; steps 12 and 13 are not started ([docs/19](docs/19-product-development.md)). The frozen multi-axis verifier uses declared profiles and geometry; it has not been checked against a real machine, external simulator or controller.
+**Status: phases 0–2 of the [roadmap](docs/13-roadmap.md) and steps 1–3 of the [multi-axis engine](docs/15-multi-axis-engine.md) are built and tested.** Phase 2 adds design-for-manufacture (DFM) checks against declared shop capabilities, options with estimated cost effects, and revision-bound quotes over customer MCP and HTTP. No real machine, controller or live model was used in the phase 2 proof. Product development, steps 1 to 10, 3b and 11, is also built; steps 12 and 13 are not started ([docs/19](docs/19-product-development.md)). The multi-axis verifier uses declared profiles and geometry; it has not been checked against a real machine, external simulator or controller.
 
 ## How it fits together
 
@@ -19,7 +19,7 @@ Solid boxes are built and tested on `main`; dashed boxes are on the roadmap. The
 Many products generate 3D geometry. Few prove a result is correct, and fewer connect that proof to a real machine and a measured part. The roadmap aims for one chain of evidence:
 
 ```
-Requirement -> Revision -> Handoff package -> Program -> Release -> Run -> Inspection
+Requirement -> Revision -> Job manifest -> Program -> Release -> Run -> Inspection
 ```
 
 Every link is a hash reference, so any finished part can be traced back to the requirement, the exact design revision, the machine profile, the program, the approvals and the measurements.
@@ -46,7 +46,7 @@ To run it on your laptop, start with [Getting started](docs/getting-started.md).
 | Data model | [docs/03-data-model.md](docs/03-data-model.md) |
 | Tools and agent loop | [docs/04-tools-and-agent-loop.md](docs/04-tools-and-agent-loop.md) |
 | Geometry and CAD | [docs/05-geometry-and-cad.md](docs/05-geometry-and-cad.md) |
-| CAM and verification (archived) | [docs/06-cam-and-verification.md](docs/06-cam-and-verification.md) |
+| CAM and verification | [docs/06-cam-and-verification.md](docs/06-cam-and-verification.md) |
 | Devices and MHS | [docs/07-devices-and-mhs.md](docs/07-devices-and-mhs.md) |
 | Customer agents | [docs/08-customer-agents.md](docs/08-customer-agents.md) |
 | Safety and release | [docs/09-safety-and-release.md](docs/09-safety-and-release.md) |
@@ -55,12 +55,11 @@ To run it on your laptop, start with [Getting started](docs/getting-started.md).
 | Security, tenancy and observability | [docs/12-security-tenancy-observability.md](docs/12-security-tenancy-observability.md) |
 | Roadmap | [docs/13-roadmap.md](docs/13-roadmap.md) |
 | Open questions | [docs/14-open-questions.md](docs/14-open-questions.md) |
-| Multi-axis machining engine (archived) | [docs/15-multi-axis-engine.md](docs/15-multi-axis-engine.md) |
+| Multi-axis machining engine | [docs/15-multi-axis-engine.md](docs/15-multi-axis-engine.md) |
 | R&D harness | [docs/16-rnd-harness.md](docs/16-rnd-harness.md) |
 | Run ledger | [docs/17-run-ledger.md](docs/17-run-ledger.md) |
 | FieldCraft analysis | [docs/18-fieldcraft.md](docs/18-fieldcraft.md) |
 | Product development | [docs/19-product-development.md](docs/19-product-development.md) |
-| Vendor CAM and handoff | [docs/20-vendor-cam-and-handoff.md](docs/20-vendor-cam-and-handoff.md) |
 
 ## Research
 
@@ -82,7 +81,7 @@ The design rests on a review of 18 public code bases read at pinned commits, the
 | Phase 1 measures five fixed STEP parts to within 1e-9 of hand maths, and their STL exports agree by a second method to 0.1% | Geometry beyond planes and cylinders bounded by lines and circles; drawings, PDF or AP242 PMI intake; any real model turn |
 | The R&D harness computes verdicts and records simulated stock trials with hub-stored evidence | Any experiment on a real machine, external simulator or live model |
 | The [phase 2 exit proof](crates/harness-gateway/tests/exit_proof.rs) was run: a scripted MCP client gets a blocking finding and a refusal, submits revised STEP files, compares quotes against hand calculations, and reads the earlier quote as void. An HTTP test verifies bearer-token authentication and tenant isolation. | Quote accuracy against actual machining, automated CAD edits, order tools, or delegated identity |
-| The [step 3 move suite](crates/harness-kinematics/tests/verify.rs) of the archived machining engine (code frozen) passes known-clear moves and blocks declared limit violations and contacts, including between clear endpoints. | Finish tolerance or net shape; real X1 limits and geometry; controller feed or interpolation; release-gate integration |
+| The [step 3 move suite](crates/harness-kinematics/tests/verify.rs) passes known-clear moves and blocks declared limit violations and contacts, including between clear endpoints. | Finish tolerance or net shape; real X1 limits and geometry; controller feed or interpolation; release-gate integration |
 
 ## What is built
 
@@ -99,10 +98,10 @@ The design rests on a review of 18 public code bases read at pinned commits, the
 | R&D harness | Experiments with a pass rule fixed up front, trials with evidence, a verdict computed by the hub, and practices promoted from supported results. See [R&D harness](docs/16-rnd-harness.md) |
 | Run ledger | Versioned procedures, run attempts, deviations, stale-checked approvals, linked events, receipts and reverse lookups (`lsh run`). Steps 1–7 and step 8 tooling are built; the human ledger-value experiment is pending. See [Run ledger](docs/17-run-ledger.md) |
 | R&D runner & workers (Python) | The agent-side piece that drives an experiment from open to a promoted practice through `lsh`, plus SolidCraft, FieldCraft and Specify PMI workers. See [`python/`](python/README.md) |
-| Cutting maths | `crates/harness-cutting`: closed-form milling chip thickness, Kienzle cutting forces, spindle power/torque, tooth-passing frequency and stepped-tool bending/shear deflection. Built, now frozen |
+| Cutting maths | `crates/harness-cutting`: closed-form milling chip thickness, Kienzle cutting forces, spindle power/torque, tooth-passing frequency and stepped-tool bending/shear deflection |
 | Measurement readers | Read a measurement or simulation report (CSV or JSON) into named values with units; refuse a missing unit, a non-number or an undeclared kind. Not yet called by the hub |
-| Multi-axis stock model | Tracks definite and possible material in box and round blanks, including undercuts and joint-linear rotary sweeps. Built, now frozen; the engine it belonged to was archived on 2026-12-10 |
-| Multi-axis verifier | Checks joint-linear moves against declared axis limits, stock, protected target material, tool assembly and attached body envelopes. Built, now frozen; the engine it belonged to was archived on 2026-12-10 |
+| Multi-axis stock model | Tracks definite and possible material in box and round blanks, including undercuts and joint-linear rotary sweeps |
+| Multi-axis verifier | Checks joint-linear moves against declared axis limits, stock, protected target material, tool assembly and attached body envelopes |
 | Experiment design | Expands a parameter grid (for example stepover x feed) into a bounded, repeatable list of experiment arms (full factorial, OFAT, sampled, Latin hypercube, shuffled, replicated, filtered). Not yet called by the hub |
 | Evidence | Inspections, requirement checks and DFM checks are recorded with reports and the inputs they depend on |
 | Shop declarations and advice | Staff declare versioned machine profiles and a price book; customers can discover machine limits, run DFM and ask for estimated effects of changes |
@@ -112,7 +111,7 @@ The design rests on a review of 18 public code bases read at pinned commits, the
 | Mac app | A macOS app over `lsh`: parts, quotes, the shop, activity and a Products section. Built and tested by `scripts/build_mac_app.sh` and `scripts/test_mac_app.sh` |
 | `lsh` | Command-line client for the hub, including `lsh research` and `lsh run`, and launcher for both customer transports |
 
-The code is Rust, in `crates/harness-core`, `crates/harness-geometry`, `crates/harness-gateway`, `crates/harness-cli`, `crates/harness-kinematics` (frozen), `crates/harness-cutting` (frozen), [`crates/harness-measurements`](crates/harness-measurements/README.md) and `crates/harness-experiment-design`. The agent side is Python, in [`python/`](python/README.md).
+The code is Rust, in `crates/harness-core`, `crates/harness-geometry`, `crates/harness-gateway`, `crates/harness-cli`, `crates/harness-kinematics`, `crates/harness-cutting`, [`crates/harness-measurements`](crates/harness-measurements/README.md) and `crates/harness-experiment-design`. The agent side is Python, in [`python/`](python/README.md).
 
 ```sh
 cargo build
@@ -135,7 +134,7 @@ For phase 2, set `LSH_SHOP` or `--shop` to the shop tenant. From that tenant, us
 
 The hub serializes writes per tenant and reloads state after another process commits. A running server can read shop declarations written by a separate CLI process using the same data directory. Keep HTTP on loopback or behind a TLS proxy.
 
-The frozen verifier in `crates/harness-kinematics` checks collisions and gouges against declared geometry. It belonged to the machining engine archived on 2026-12-10. The [release rule](docs/20-vendor-cam-and-handoff.md#release-rule) does not use it. For rectangular blanks and targets, a [shared grid refined near target faces](docs/15-multi-axis-engine.md#step-3-collision-and-limit-proof) (archived page) gives finer clearance checks without refining the whole blank. This is not proof of finish tolerance or net shape. The verifier models joint-linear sweeps, not controller-specific tool-centre-point compensation. Possible contacts, missing speed limits for moving axes, and rapid moves labelled as cuts block the move.
+The verifier checks collisions and gouges against declared geometry. For rectangular blanks and targets, a [shared grid refined near target faces](docs/15-multi-axis-engine.md#step-3-collision-and-limit-proof) gives finer clearance checks without refining the whole blank. This is not proof of finish tolerance or net shape. The verifier models joint-linear sweeps, not controller-specific tool-centre-point compensation. Possible contacts, missing speed limits for moving axes, and rapid moves labelled as cuts block the move.
 
 ## Repository checks
 

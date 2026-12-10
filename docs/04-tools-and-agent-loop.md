@@ -1,7 +1,7 @@
 ---
 title: "Harness: tools and agent loop"
 status: Current
-last_updated_utc: "2026-12-10"
+last_updated_utc: "2026-12-08"
 ---
 
 # Tools and agent loop
@@ -62,19 +62,18 @@ Tools are small and single-purpose. Names are indicative.
 | Check | `dfm.check`, `tolerance.check`, `drawing.findings` | Read-only |
 | Quote | `quote.request`, `quote.get`, `quote.compare` | Low |
 | Order | `order.intent`, `order.confirm` | Commitment |
-| Handoff | `handoff.prepare`, `program.record` (proposed names; not built) | Change, internal |
-| Release | `release.request`, `release.approve` | High; every release needs a named person ([release gate](09-safety-and-release.md#the-release-gate)) |
+| Plan | `job.declare`, `job.compile`, `cam.plan` | Change, internal |
+| Verify | `cam.simulate`, `cam.verify`, `post.write`, `post.decode` | Read-only on results |
+| Release | `release.request`, `release.approve` | High; needs a person where policy says |
 | Device | `device.read`, `device.deliver` | Read-only / highest |
 | Evidence | `evidence.list`, `finding.accept` | `accept` needs a named person |
-
-There are no CAM, simulation or post tools. `cam.plan`, `cam.simulate`, `cam.verify`, `post.write` and `post.decode` were archived with the machining engine on 2026-12-10 ([Vendor CAM and handoff](20-vendor-cam-and-handoff.md#what-the-harness-no-longer-claims)).
 
 ## Design rules for tools
 
 1. **Semantic, not raw.** Tools express engineering actions. Backplane measured 91% fewer context tokens and 195 → 17 calls moving from raw commands to a semantic tool.
 2. **Predict, then measure.** Before a change the agent states expected results (volume, bounding box, hole positions). The hub compares after and flags a mismatch. SolidCraft's skill shows why: a cut that leaves the volume unchanged has missed even though it reported success.
 3. **Batches are all-or-nothing** and report the failing step.
-4. **Tools appear when relevant.** A session with no geometry does not see handoff or release tools. This saves context and reduces mistakes.
+4. **Tools appear when relevant.** A session with no geometry does not see CAM tools. This saves context and reduces mistakes.
 5. **No tool takes a free-text command line.** Scripted CAD (SolidCraft command scripts by default, or build123d code) runs only inside a sandboxed worker with no network and a fixed file area.
 6. **Tool output is untrusted text.** A customer's file name, drawing note or email can contain instructions. They are data, never commands.
 7. **Reply size is a budget.** Each tool documents its typical reply size.
@@ -88,6 +87,7 @@ Use separate, isolated contexts for separate jobs:
 | Intake reader | Customer files and messages | Requirements with sources and open questions |
 | Designer | Part digest, requirements, skills | Proposed edits with predictions |
 | DFM reviewer | Revision and machine profiles | Findings |
+| CAM planner | Revision, machine profile, tool library | Job manifest |
 | Checker | Outputs only, not the maker's reasoning | Pass or fail with evidence |
 
 The checker never sees the maker's explanation, so it cannot be talked into agreeing. Independent subtasks can run in parallel and be joined.
@@ -103,4 +103,4 @@ A skill is a short, hand-written procedure for one job stage, loaded only when n
 
 ## Hooks
 
-Deterministic code runs at fixed points regardless of what the model says: before any change (checkpoint), after any geometry change (validity check), before any quote (requirements complete), before any release (required records complete), and at session end (summary to memory, failures to the ratchet list).
+Deterministic code runs at fixed points regardless of what the model says: before any change (checkpoint), after any geometry change (validity check), before any quote (requirements complete), before any release (evidence complete), and at session end (summary to memory, failures to the ratchet list).

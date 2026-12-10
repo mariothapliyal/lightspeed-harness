@@ -1,7 +1,7 @@
 ---
 title: "Code reviews: what the source actually does"
 status: Current
-last_updated_utc: "2026-12-10"
+last_updated_utc: "2026-12-08"
 ---
 
 # Code reviews
@@ -19,7 +19,7 @@ Systems in the archive with no public source are listed at the bottom. For those
 
 | System | Commit | Licence | Language | Ran | Strongest idea | Main limit for us | Decision |
 |---|---|---|---|---|---|---|---|
-| [camlib](camlib.md) | `0251488` | MIT | Rust, Python | Tests run: 513 passed, 5 ignored | Job digest, per-move stock checks, decode the posted G-code, export gate | Not proven on a real machine; no 4/5-axis | Adopt the design; evaluate as CAM core; role lapsed when the machining engine was archived on 2026-12-10 |
+| [camlib](camlib.md) | `0251488` | MIT | Rust, Python | Tests run: 513 passed, 5 ignored | Job digest, per-move stock checks, decode the posted G-code, export gate | Not proven on a real machine; no 4/5-axis | Adopt the design; evaluate as CAM core |
 | [Backplane](backplane.md) | `73c00c4` | MIT | Rust, Swift, Kotlin, C++, Python | Read only | One hub serves every model the same tools; CAD session wrapper with checkpoint and recovery | No engineering verification; large operational surface | Copy the pattern |
 | [SolidCraft](solidcraft.md) | `41c56c9` | Apache-2.0 / MIT, brand licence | Rust | Read only | Everything is a command; predict-then-measure modelling skill; two-oracle tests | Young kernel; no CAM or PMI | Superseded: adopted as the default CAD engine ([decision](../../05-geometry-and-cad.md#kernel-choice), Mario, 2026-12-07) |
 | [CADGenBench](cadgenbench.md) | `33304cf` | Apache-2.0 | Python | Read only | Validity gate, separate interface score, edits scored against "do nothing" | No tolerances, machining or cost | Adopt scoring ideas; one outside benchmark |
@@ -35,8 +35,8 @@ Systems in the archive with no public source are listed at the bottom. For those
 | [Open CASCADE (OCCT)](occt.md) | `4dbfdcc` | LGPL-2.1 with exception | C++ | Read only | Exact B-rep kernel and STEP exchange | Valid shape is not design intent or tolerance proof | Evaluate behind pinned workers |
 | [CadQuery](cadquery.md) | `37f9043` | Apache-2.0 | Python on OCCT | Read only | Parametric modelling scripts; already optional in Panacea | Selectors are not stable IDs; scripts are arbitrary Python | Candidate kernel adapter, sandboxed. On 2026-12-08 Mario chose build123d as the one OCCT library; CadQuery is kept for a later look ([issue 87](https://github.com/mariothapliyal/lightspeed-harness/issues/87)) |
 | [build123d](build123d.md) | `ecef934` | Apache-2.0 | Python on OCCT | Read only | Parametric modelling scripts | Same identity and sandbox limits | Chosen on 2026-12-08 (Mario) as the one OCCT library, pinned at 0.11.1; the fixture comparison with CadQuery was not run |
-| [FreeCAD CAM](freecad-cam.md) | `b2385bb` | LGPL | Python, C++ | Read only | Job, tool, operation and post structure; about 45 post scripts | Tied to the FreeCAD document and runtime | Reference and offline comparator; role lapsed when the machining engine was archived on 2026-12-10 |
-| [OpenCAMLib](opencamlib.md) | `1a450b7` | LGPL-2.1 | C++ | Read only | Drop-cutter, push-cutter and waterline primitives | Primitives only; no job, stock or post proof | Offline comparator; role lapsed when the machining engine was archived on 2026-12-10 |
+| [FreeCAD CAM](freecad-cam.md) | `b2385bb` | LGPL | Python, C++ | Read only | Job, tool, operation and post structure; about 45 post scripts | Tied to the FreeCAD document and runtime | Reference and offline comparator |
+| [OpenCAMLib](opencamlib.md) | `1a450b7` | LGPL-2.1 | C++ | Read only | Drop-cutter, push-cutter and waterline primitives | Primitives only; no job, stock or post proof | Offline comparator |
 | [OpenSCAD](openscad.md) | `e11e0d0` | GPL | C++ | Read only | Script plus parameters gives reproducible CSG | Mesh and CSG, not exact B-rep with PMI | Simple reference input only |
 
 ## Adjacent systems

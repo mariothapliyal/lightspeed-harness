@@ -1,7 +1,7 @@
 ---
 title: "Harness: safety and release"
 status: Current
-last_updated_utc: "2026-12-10"
+last_updated_utc: "2026-11-27"
 ---
 
 # Safety and release
@@ -19,37 +19,32 @@ Every command has a class, fixed in code.
 | R0 Read | Inspect, measure, list | Any authorised caller | None |
 | R1 Reversible change | Edit geometry, add requirement | Owner of the part | None; checkpointed |
 | R2 Commitment | Confirm order, accept quote | Authorised account | Customer confirmation or mandate |
-| R3 Internal engineering | Prepare a handoff package, record a program made in vendor CAM | Lightspeed roles | None; gated by checks |
+| R3 Internal engineering | Declare job, plan, post | Lightspeed roles | None; gated by checks |
 | R4 Release | Release a program to a device | Lightspeed roles | Named person, until a job class has earned automatic release |
 | R5 Physical action | Any device write | MHS only | Device ladder rung plus named person |
 
 ## The release gate
 
-The harness does not make machine programs and does not verify them. A person makes each program in the machine maker's CAM software ([Vendor CAM and handoff](20-vendor-cam-and-handoff.md), Mario's decision of 2026-12-10). The gate therefore checks that the required records exist. It does not check the program itself.
-
-A program can be delivered to a device only if **all** of these hold for the exact program file and revision hashes involved:
+A program can be delivered to a device only if **all** of these hold for the exact hashes involved:
 
 1. The revision has no open blocking requirement or question.
-2. Geometry checks passed for that revision.
-3. A program record exists: the file's hash, the revision it was made for, the CAM software and its version, and who made it.
-4. The vendor software's simulation result for that program is attached, labelled as vendor evidence.
-5. Tool, stock and fixture records exist for the job.
-6. A dry run in air, with a person at the machine, is recorded before the first cutting run of that program.
-7. A named person has signed the release.
+2. Geometry checks passed.
+3. The job manifest compiled with no missing values.
+4. Simulation and verification passed with no unaccepted finding and no "uncertain" result.
+5. The posted program decoded and matched the plan.
+6. The machine profile version and post version are qualified.
+7. Tool, stock and fixture records exist for what the manifest names.
+8. Required approvals are recorded.
 
-If anything changes after a record is made, that record no longer counts and the gate closes again.
+If anything changes after a check, that check's evidence no longer counts and the gate closes again.
 
-The gate is code in the delivery path. No prompt, tool or caller can bypass it, and there is no "force" option. No agent can sign a release.
-
-**What the gate cannot show.** It cannot show that the program is safe, that it matches the revision, or what the vendor's simulation covered. Those rest on the vendor software and on the people who sign. The earlier design had the harness decode and re-check every program with its own code; that was archived with the machining engine.
-
-The gate is not built.
+The gate is code in the delivery path. No prompt, tool or caller can bypass it, and there is no "force" option. An acceptance of a specific finding by a named person is the only override, and it is recorded.
 
 ## At the machine
 
 Software checks cannot see the physical setup. Before a first run of a program:
 
-- Tool lengths and diameters are measured and compared with the tool list of the program.
+- Tool lengths and diameters are measured and compared with the manifest.
 - The work offset is probed or confirmed.
 - Stock size and fixture position are confirmed.
 - The first run is supervised, at reduced feed where practical.
@@ -69,8 +64,6 @@ The device ladder in MHS (`read_only` → `advise` → `code_rules_may_pause` �
 | A3 | Agent releases a defined class of new jobs; a person samples |
 
 A class moves up only on recorded evidence (runs, first-pass yield, no safety findings) and a named person's decision. It moves down automatically after a serious finding. Everything starts at A0 or A1.
-
-Under the release gate above, every release needs a named person, and "the work" an agent does stops at the handoff package. So no job class can reach A2 or A3 today. Whether any job may ever be released without a person's review is still [open question 3](14-open-questions.md), and it now also depends on a way to check a vendor program that the harness does not have. An agent may later make the program in a person's place ([An agent in the CAM seat](20-vendor-cam-and-handoff.md#an-agent-in-the-cam-seat)); a named person still signs every release.
 
 ## Failure handling
 

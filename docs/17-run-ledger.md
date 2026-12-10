@@ -1,7 +1,7 @@
 ---
 title: "Harness: run ledger (spec and plan)"
 status: Steps 1–7 and step 8 tooling built; measures experiment pending
-last_updated_utc: "2026-12-10"
+last_updated_utc: "2026-11-29T10:50:38Z"
 ---
 
 # Run ledger: spec and plan
@@ -213,7 +213,7 @@ This reuses the R&D records end to end:
 | Attempt evidence | The `add_artifact` events for the trial's evidence files and the `record_trial` event, linked; the runner already checks the hub's digest against its own SHA-256 |
 | Run outcome evidence | The hub's conclusion from `conclude_experiment` |
 
-The plan's optional `"run": {"id": "run-1"}` enables the ledger. The runner stores the spec as an input and links its re-upload, then links the open, trial, conclude and promotion commands to their attempts. It does not recompute experiment results. It closes the run even when a trial raises and reports the ledger outcome and receipt digest separately from the experiment result. A finished run ID cannot be reused; supply a new ID and optionally set `"resumes": "run-1"` in the run object. Picking up an existing experiment records a skipped `open` deviation rather than claiming a new open event, so that receipt is incomplete. Plans without a run behave as before. Dogfooding uses the plan-file command on internal experiments; the release-evidence alternative waits for the release gate of phase 4 (hand off and release). That gate checks that the required records exist; it does not check the program ([Safety and release](09-safety-and-release.md#the-release-gate)). It is not built.
+The plan's optional `"run": {"id": "run-1"}` enables the ledger. The runner stores the spec as an input and links its re-upload, then links the open, trial, conclude and promotion commands to their attempts. It does not recompute experiment results. It closes the run even when a trial raises and reports the ledger outcome and receipt digest separately from the experiment result. A finished run ID cannot be reused; supply a new ID and optionally set `"resumes": "run-1"` in the run object. Picking up an existing experiment records a skipped `open` deviation rather than claiming a new open event, so that receipt is incomplete. Plans without a run behave as before. Dogfooding uses the plan-file command on internal experiments; the release-evidence alternative waits for the phase 4 release gate.
 
 ## Measures
 

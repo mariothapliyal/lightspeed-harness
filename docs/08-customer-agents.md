@@ -1,7 +1,7 @@
 ---
 title: "Harness: customer agents"
 status: Current
-last_updated_utc: "2026-12-10"
+last_updated_utc: "2026-12-09"
 ---
 
 # Customer agents
@@ -61,12 +61,12 @@ Requirement confirmation is not exposed by the gateway; a person can confirm a c
 ## What a customer agent can never do
 
 - See another tenant's data.
-- Reach handoff, program record, release or device commands.
+- Reach CAM, release or device commands.
 - Change a machine profile, price rule or policy.
 - Accept a finding on our behalf.
 - Commit to an order without a confirmation step tied to an authorised person or a pre-agreed mandate.
 
-The phase 2 gateway binds the caller's tenant and actor and does not expose shop declaration, handoff, program record, release or device commands. The hub also refuses shop declarations from customers or from outside the configured shop tenant.
+The phase 2 gateway binds the caller's tenant and actor and does not expose shop declaration, CAM, release or device commands. The hub also refuses shop declarations from customers or from outside the configured shop tenant.
 
 ## Phase 2 shop data and quotes
 

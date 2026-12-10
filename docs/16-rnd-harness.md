@@ -1,7 +1,7 @@
 ---
 title: "Harness: R&D harness"
 status: Current
-last_updated_utc: "2026-12-10"
+last_updated_utc: "2026-12-07"
 ---
 
 # R&D harness
@@ -12,7 +12,7 @@ This page covers machining experiments only. Developing whole products, with tex
 
 It is a module of this repository, not a separate product: `crates/harness-core/src/research.rs`. It uses the same hub, event log, artifact store and tenant boundary as everything else, so an experiment is traced by the same hashes as a production job.
 
-**Status: the records, verdict rule, research commands, built-in stock-model trials and the Python agent-side runner are tested. The stock-model trials are built, now frozen; the engine they belonged to was archived on 2026-12-10. No experiment has been run on a real machine, external simulator or live model.** The design below is proposed and is not final until Mario approves it.
+**Status: the records, verdict rule, research commands, built-in stock-model trials and the Python agent-side runner are tested. No experiment has been run on a real machine, external simulator or live model.** The design below is proposed and is not final until Mario approves it.
 
 ## Why it is part of the harness
 
@@ -75,7 +75,7 @@ Rules for anything that reads a practice:
 3. A practice built on simulated trials stays labelled simulated wherever it is used.
 4. A retired practice is no longer returned, and its record keeps who retired it and why.
 
-No planner of ours will read practices. The in-house machining engine that would have held planners was archived on 2026-12-10 ([Vendor CAM and handoff](20-vendor-cam-and-handoff.md#what-the-harness-no-longer-claims)). A person doing CAM can read practices with `lsh research practices`.
+No planner reads practices yet. That starts with phase 4 of the [roadmap](13-roadmap.md).
 
 ## Commands
 
@@ -85,7 +85,7 @@ Every command goes through the hub and returns the standard result shape. A comm
 |---|---|---|
 | `open_experiment` | `lsh research open <id> <spec.json>` | No baseline, fewer than two arms, undeclared metric, fewer than 3 trials per arm, no conditions, a primary or limit metric that does not converge as a mesh is refined (`peak_von_mises_mpa`) |
 | `record_trial` | `lsh research trial <id> --arm <arm> --attempt <n> --truth measured\|simulated --measure <metric>=<value> --evidence <digest>` | Unknown arm or metric, missing required metric, no evidence, evidence not stored or damaged, attempt not the arm's next, experiment concluded |
-| Stock-model trial (frozen) | `lsh research simulate-stock <id> --arm <arm> <stock.json>` | Unknown arm, incompatible metric or unit, invalid or incompatible stock input, same input already recorded on this arm, experiment concluded |
+| Stock-model trial | `lsh research simulate-stock <id> --arm <arm> <stock.json>` | Unknown arm, incompatible metric or unit, invalid or incompatible stock input, same input already recorded on this arm, experiment concluded |
 | `conclude_experiment` | `lsh research conclude <id>` | Already concluded |
 | `promote_practice` | `lsh research promote <id> --arm <arm> --practice <id> --statement <text>` | Not concluded, arm not supported, result already in force |
 | `retire_practice` | `lsh research retire <practice> --reason <text>` | Unknown or already retired |
@@ -137,8 +137,6 @@ The runner drives an experiment. It does not design one: the caller writes the s
 
 ## Stock-model trials
 
-`lsh research simulate-stock` and `harness-core`'s `research/stock_model.rs` are built, now frozen; the engine they belonged to was archived on 2026-12-10. They still build and run in the workspace tests. No further work is planned on them ([Vendor CAM and handoff](20-vendor-cam-and-handoff.md#what-stays-in-the-repository)).
-
 The command runs an ordered list of joint-space cuts on a fresh blank and records a **simulated** trial. It accepts no truth, measurement or evidence override. The experiment must declare the primary and any limit metrics using the following names and unit `mm3`:
 
 | Metric | Value |
@@ -152,7 +150,7 @@ A simulated experiment with stock trials uses `stock-separated-mean-bounds/1`. F
 
 The same minimum trial count, failed-trial rule and limits on declared metrics still apply. The verdict compares exact binary endpoint values against the exact decimal threshold. Stock conclusions publish `stock_mean_bounds`, `stock_min_bounds`, and `stock_max_bounds` instead of single values in `mean`, `min`, and `max`. Each statistic is applied separately to the lower and upper endpoints; published bounds round outward. This rule does not test trial-to-trial noise: different deterministic inputs need not be independent, so `std_dev` is null. A supported candidate can still promote a practice labelled simulated, recording the same bounds and the verdict rule that supported it.
 
-Start from this [synthetic stock input](../crates/harness-cli/tests/fixtures/stock-trial.json). Declare the machine, tool (including inward and outward cutter radial tolerances), work offset and grid divisions. A `box` blank uses inner and outer `[min, max]` pairs. A `round_bar` uses `origin_mm`, `axis`, and inner and outer objects with `min_axial_mm`, `max_axial_mm` and `radius_mm`. For a `stationary` cut provide `joints`; for a `sweep` provide `start`, `end` and `subdivisions`. Each joint pose has `linear_mm` in machine linear-axis order and `rotary_deg` in rotary profile order. The input file is bounded to 128 KiB and 256 cuts; grid cells × summed passes × cutter profile segments cannot exceed 16,777,216. One stationary cut or one sweep subdivision is one pass. The [stock model's own limits](15-multi-axis-engine.md#step-2-stock-proof) (archived page) also apply.
+Start from this [synthetic stock input](../crates/harness-cli/tests/fixtures/stock-trial.json). Declare the machine, tool (including inward and outward cutter radial tolerances), work offset and grid divisions. A `box` blank uses inner and outer `[min, max]` pairs. A `round_bar` uses `origin_mm`, `axis`, and inner and outer objects with `min_axial_mm`, `max_axial_mm` and `radius_mm`. For a `stationary` cut provide `joints`; for a `sweep` provide `start`, `end` and `subdivisions`. Each joint pose has `linear_mm` in machine linear-axis order and `rotary_deg` in rotary profile order. The input file is bounded to 128 KiB and 256 cuts; grid cells × summed passes × cutter profile segments cannot exceed 16,777,216. One stationary cut or one sweep subdivision is one pass. The [stock model's own limits](15-multi-axis-engine.md#step-2-stock-proof) also apply.
 
 The first recorded stock trial fixes the blank, grid, machine profile, work offset, and radial and measured-gauge tolerances for every stock trial in the experiment. All sweeps must use the same subdivision count, including sweeps within one trial. Paths and physical tool definitions can vary. An identical parsed input on the same arm is refused before any write, even after reopening the hub. A simulated verdict cannot mix completed built-in stock trials and externally supplied simulated trials.
 
@@ -166,7 +164,7 @@ These bounds depend on the supplied envelopes, tool and discretisation. The comm
 |---|---|
 | A clear win is supported, promoted and found by lookup | Any experiment on a real machine, simulator or live model |
 | A gain below the threshold, a gain inside the scatter, a breached limit, a failed trial and too few trials are each not promoted | That two standard errors is the right noise test for small trial counts |
-| Simulated trials do not count towards a measured experiment | That the condition keys people choose will match between experiments |
+| Simulated trials do not count towards a measured experiment | That the condition keys people choose will match between experiments and planners |
 | Bad experiments and trials are refused and change nothing | Behaviour under concurrent writers |
 | The whole record replays from the log, stays inside its tenant, and an edited measurement is detected | |
 | The Python runner takes an experiment from open to a promoted practice through `lsh`, with made-up numbers, and stops instead of promoting anything the hub did not support | The runner with a real trial source, a long run, or two runners on one experiment (known unsafe: it can give a wrong `supported` verdict) |
@@ -177,11 +175,11 @@ These bounds depend on the supplied envelopes, tool and discretisation. The comm
 | Piece | Depends on |
 |---|---|
 | An agent that designs experiments: proposes the arms, metrics and pass rule | The Python agent runtime and a live model |
-| Trials produced by the collision and limit verifier | Archived with the machining engine on 2026-12-10; not planned |
+| Trials produced by the collision and limit verifier | Multi-axis engine step 3 |
 | Research commands over MCP and HTTP | The customer agent surface of phase 2 |
 | Simulated part and fixture deflection trials from [FieldCraft](18-fieldcraft.md) | Steps 1–3 (worker, oracle, block trials and advisory thin-section DFM) are built; fixture contact and measured X1 qualification remain pending |
 | Measured trials from machine and inspection records | Phases 5 and 7 |
-| Planners that consult practices | Archived with the machining engine on 2026-12-10; not planned |
+| Planners that consult practices | Phase 4 |
 | Who may promote or retire a practice | Identity and permissions |
 
 Open design questions are listed under [open questions](14-open-questions.md#for-mario).

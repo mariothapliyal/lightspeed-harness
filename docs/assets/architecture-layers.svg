@@ -76,7 +76,7 @@
 <text x="707.0" y="513" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">model, context, skills</text>
 <rect x="927.5" y="456" width="218.5" height="84" rx="6" fill="#fbfbfc" stroke="#2f7d6d" stroke-width="1.2" stroke-dasharray="6 4"/>
 <text x="939.5" y="478" font-size="13.5" fill="#1d4f45" font-weight="600" text-anchor="start">Release gate</text>
-<text x="939.5" y="497" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">All records present for</text>
+<text x="939.5" y="497" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">All evidence present for</text>
 <text x="939.5" y="513" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">these exact hashes</text>
 <line x1="480" y1="554" x2="480" y2="580" stroke="#52606d" stroke-width="1.6" marker-end="url(#head)"/>
 <line x1="923" y1="554" x2="923" y2="580" stroke="#52606d" stroke-width="1.6" marker-end="url(#head)"/>
@@ -103,17 +103,17 @@
 <text x="939.5" y="637" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">Structural analysis;</text>
 <text x="939.5" y="653" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">tolerance notes on parts</text>
 <rect x="230.0" y="694" width="218.5" height="84" rx="6" fill="#ffffff" stroke="#9a7b3c" stroke-width="1.2"/>
-<text x="242.0" y="716" font-size="13.5" fill="#5e4a1f" font-weight="600" text-anchor="start">Engine code (frozen)</text>
-<text x="242.0" y="735" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">Kinematics, stock, move verifier;</text>
-<text x="242.0" y="751" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">the engine was archived</text>
+<text x="242.0" y="716" font-size="13.5" fill="#5e4a1f" font-weight="600" text-anchor="start">Multi-axis verifier</text>
+<text x="242.0" y="735" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">Axis limits, stock, collisions</text>
+<text x="242.0" y="751" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">for declared machines</text>
 <rect x="462.5" y="694" width="218.5" height="84" rx="6" fill="#ffffff" stroke="#9a7b3c" stroke-width="1.2"/>
 <text x="474.5" y="716" font-size="13.5" fill="#5e4a1f" font-weight="600" text-anchor="start">Cutting maths</text>
 <text x="474.5" y="735" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">Chip thickness, forces,</text>
 <text x="474.5" y="751" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">power, tool deflection</text>
 <rect x="695.0" y="694" width="218.5" height="84" rx="6" fill="#fbfbfc" stroke="#9a7b3c" stroke-width="1.2" stroke-dasharray="6 4"/>
-<text x="707.0" y="716" font-size="13.5" fill="#5e4a1f" font-weight="600" text-anchor="start">Handoff and program records</text>
-<text x="707.0" y="735" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">Pack for the person doing CAM;</text>
-<text x="707.0" y="751" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">record the program they make</text>
+<text x="707.0" y="716" font-size="13.5" fill="#5e4a1f" font-weight="600" text-anchor="start">CAM, post and decoder</text>
+<text x="707.0" y="735" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">Plan operations, write the</text>
+<text x="707.0" y="751" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">program, check it back</text>
 <rect x="927.5" y="694" width="218.5" height="84" rx="6" fill="#fbfbfc" stroke="#9a7b3c" stroke-width="1.2" stroke-dasharray="6 4"/>
 <text x="939.5" y="716" font-size="13.5" fill="#5e4a1f" font-weight="600" text-anchor="start">Device layer (MHS)</text>
 <text x="939.5" y="735" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">The only part that may</text>
@@ -139,5 +139,5 @@
 <text x="939.5" y="856" font-size="13.5" fill="#333c48" font-weight="600" text-anchor="start">Evidence ledger</text>
 <text x="939.5" y="875" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">Reports tied to the exact</text>
 <text x="939.5" y="891" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">inputs they depend on</text>
-<text x="40" y="958" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">Rust: hub, stores, gateway, geometry.  Python: agent side and the SolidCraft, build123d, FieldCraft and Specify PMI workers.  No real machine or live model has been used yet.</text>
+<text x="40" y="958" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">Rust: hub, stores, gateway, geometry, verifier.  Python: agent side and the SolidCraft, build123d, FieldCraft and Specify PMI workers.  No real machine or live model has been used yet.</text>
 </svg>

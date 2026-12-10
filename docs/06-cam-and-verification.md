@@ -1,14 +1,10 @@
 ---
 title: "Harness: CAM and verification"
-status: "Archived 2026-12-10"
-last_updated_utc: "2026-12-10"
+status: Current
+last_updated_utc: "2026-11-27"
 ---
 
 # CAM and verification
-
-> **Archived on 2026-12-10 by Mario's decision.** The harness will not build its own machining engine, post or decoder. A person makes machine programs in the machine maker's CAM software, which for the ToolDance X1 is ToolDance Studio. The current design is [Vendor CAM and handoff](20-vendor-cam-and-handoff.md).
->
-> This page is kept as a record of the design that was planned. Nothing below is current. Only the cutting arithmetic in the last section was built; the pipeline, the post, the decoder and the export gate were not.
 
 This is where a mistake costs a cutter, a spindle or an injury. The pipeline follows camlib's design because it is the only code in the archive built around that fact. It applies to every axis mode, from 3-axis to simultaneous 5-axis.
 
