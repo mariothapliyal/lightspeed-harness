@@ -1988,3 +1988,254 @@ enum BuildSource: Sendable, Equatable {
         }
     }
 }
+
+// MARK: - Tools
+
+/// What the hub returns from `lsh tooling overview`, read as it is. Every
+/// status, usability verdict, staleness and reason comes from the hub.
+struct ToolsOverview: Sendable, Equatable {
+    let tools: [ToolRow]
+    let machines: [ToolMachine]
+    let cutters: [JSON]
+    let holders: [JSON]
+    let serials: [JSON]
+
+    init(metadata: JSON) {
+        tools = (metadata["assemblies"]?.array ?? []).map(ToolRow.init(json:))
+        machines = (metadata["machines"]?.array ?? []).map(ToolMachine.init(json:))
+        cutters = metadata["cutters"]?.array ?? []
+        holders = metadata["holders"]?.array ?? []
+        serials = metadata["serials"]?.array ?? []
+    }
+
+    func tool(_ id: String) -> ToolRow? { tools.first { $0.id == id } }
+    func machine(_ name: String) -> ToolMachine? { machines.first { $0.id == name } }
+
+    /// Physical cutters the hub lists as in no holder now.
+    var looseSerials: [JSON] { serials.filter { $0["assembly"]?.isNull ?? true } }
+}
+
+/// One tool assembly as the hub lists it.
+struct ToolRow: Identifiable, Sendable, Equatable {
+    let id: String
+    let cutter: String
+    let serial: String
+    let holder: String
+    let kind: String
+    let diameter: Double?
+    let reach: Double?
+    let holderKind: String
+    let interface: String
+    let stickOut: Double?
+    let declaredGauge: Double?
+    let measuredGauge: Double?
+    let measurements: Int
+    /// The hub's verdict on the latest measurement; nil when never measured.
+    let withinTolerance: Bool?
+    let machine: String?
+    let station: Int?
+    let dismantled: Bool
+    let status: String
+    let usedMinutes: Double?
+    let usedCount: Int?
+    let lifeMinutes: Double?
+    let lifeCount: Int?
+    let usable: Bool
+    let reasons: [String]
+    let notes: [String]
+
+    init(json: JSON) {
+        id = json["assembly"]?.string ?? ""
+        cutter = json["cutter"]?.string ?? ""
+        serial = json["serial"]?.string ?? ""
+        holder = json["holder"]?.string ?? ""
+        kind = json["kind"]?.string ?? ""
+        diameter = json["diameter_mm"]?.double
+        reach = json["reach_mm"]?.double
+        holderKind = json["holder_kind"]?.string ?? ""
+        interface = json["interface"]?.string ?? ""
+        stickOut = json["stick_out_mm"]?.double
+        declaredGauge = json["declared_gauge_mm"]?.double
+        measuredGauge = json["measured_gauge_mm"]?.double
+        measurements = json["measurements"]?.int ?? 0
+        withinTolerance = json["within_tolerance"]?.bool
+        machine = json["machine"]?.string
+        station = json["station"]?.int
+        dismantled = json["dismantled"]?.bool ?? false
+        status = json["status"]?.string ?? ""
+        usedMinutes = json["used_minutes"]?.double
+        usedCount = json["used_count"]?.int
+        lifeMinutes = json["life_limit"]?["minutes"]?.double
+        lifeCount = json["life_limit"]?["count"]?.int
+        usable = json["usable"]?.bool ?? false
+        reasons = json["reasons"]?.strings ?? []
+        notes = json["notes"]?.strings ?? []
+    }
+
+    /// Where the tool is, in words, for a list.
+    var placeText: String {
+        if dismantled { return "Dismantled" }
+        guard let machine, let station else { return "Not loaded" }
+        return "T\(station) · \(machine)"
+    }
+}
+
+/// One declared machine and its stations, as the hub lists them.
+struct ToolMachine: Identifiable, Sendable, Equatable {
+    struct Station: Identifiable, Sendable, Equatable {
+        let number: Int
+        let assembly: String?
+        var id: Int { number }
+    }
+
+    let id: String
+    let hasCapacity: Bool
+    let changer: String?
+    let stationCount: Int?
+    let maxGauge: Double?
+    let maxDiameter: Double?
+    let maxMass: Double?
+    let interface: String?
+    let declaredBy: String?
+    let declaredAt: Date?
+    let declarations: Int
+    let stale: Bool
+    let stations: [Station]
+    let loaded: Int
+    let findings: [String]
+
+    init(json: JSON) {
+        id = json["machine"]?.string ?? ""
+        let capacity = json["capacity"]
+        hasCapacity = !(capacity?.isNull ?? true)
+        let spec = capacity?["spec"]
+        changer = spec?["changer"]?.string
+        stationCount = spec?["stations"]?.int
+        maxGauge = spec?["max_gauge_length_mm"]?.double
+        maxDiameter = spec?["max_tool_diameter_mm"]?.double
+        maxMass = spec?["max_mass_g"]?.double
+        interface = spec?["spindle_interface"]?.string
+        declaredBy = capacity?["by"]?.string
+        declaredAt = capacity?["at_ms"]?.double.map { Date(timeIntervalSince1970: $0 / 1000) }
+        declarations = json["declarations"]?.int ?? 0
+        stale = json["stale"]?.bool ?? false
+        stations = (json["stations"]?.array ?? []).compactMap { station in
+            station["station"]?.int.map { Station(number: $0, assembly: station["assembly"]?.string) }
+        }
+        loaded = json["loaded"]?.int ?? 0
+        findings = json["findings"]?.strings ?? []
+    }
+
+    var emptyStations: [Int] { stations.filter { $0.assembly == nil }.map(\.number) }
+}
+
+/// The measurement form. Numbers go to the hub as typed, once they read as plain decimals.
+struct ToolMeasureDraft: Sendable, Equatable {
+    static let methods: [(String, String)] = [
+        ("presetter", "PRESETTER"), ("on_machine_setter", "MACHINE SETTER"), ("touch_probe", "TOUCH PROBE"), ("manual", "MANUAL")
+    ]
+
+    var gauge = ""
+    var diameter = ""
+    /// Nothing is chosen until the person says how it was measured.
+    var method = ""
+    var instrument = ""
+    /// Empty when it was not measured on a machine.
+    var machine = ""
+    var note = ""
+
+    private func trimmed(_ text: String) -> String { text.trimmingCharacters(in: .whitespaces) }
+
+    var problems: [String] {
+        var out: [String] = []
+        if Format.decimal(gauge) == nil { out.append("Type the measured gauge length in millimetres, digits only.") }
+        if !trimmed(diameter).isEmpty && Format.decimal(diameter) == nil { out.append("Type the measured diameter in millimetres, digits only, or leave it empty.") }
+        if !Self.methods.contains(where: { $0.0 == method }) { out.append("Say how it was measured.") }
+        if trimmed(instrument).isEmpty { out.append("Name the instrument.") }
+        return out
+    }
+
+    var options: [LshOption]? {
+        guard problems.isEmpty else { return nil }
+        var options: [LshOption] = [.value("gauge-length", trimmed(gauge)), .value("method", method), .value("instrument", trimmed(instrument))]
+        if !trimmed(diameter).isEmpty { options.append(.value("diameter", trimmed(diameter))) }
+        if !trimmed(machine).isEmpty { options.append(.value("machine", trimmed(machine))) }
+        if !trimmed(note).isEmpty { options.append(.value("note", trimmed(note))) }
+        return options
+    }
+}
+
+/// Minutes, a count or both, with a note (use) or a reason (life limit).
+struct ToolAmountDraft: Sendable, Equatable {
+    var minutes = ""
+    var count = ""
+    var text = ""
+    /// True for a life limit, whose reason the hub requires.
+    var textRequired = false
+
+    private func trimmed(_ value: String) -> String { value.trimmingCharacters(in: .whitespaces) }
+
+    var problems: [String] {
+        var out: [String] = []
+        let hasMinutes = !trimmed(minutes).isEmpty, hasCount = !trimmed(count).isEmpty
+        if !hasMinutes && !hasCount { out.append("Give minutes, a count or both.") }
+        if hasMinutes && Format.decimal(minutes) == nil { out.append("Type minutes as digits, such as 12.5.") }
+        if hasCount && Format.wholeCount(count) == nil { out.append("Type the count as a whole number.") }
+        if textRequired && trimmed(text).isEmpty { out.append("Give the reason.") }
+        return out
+    }
+
+    func options(text name: String) -> [LshOption]? {
+        guard problems.isEmpty else { return nil }
+        var options: [LshOption] = []
+        if !trimmed(minutes).isEmpty { options.append(.value("minutes", trimmed(minutes))) }
+        if let count = Format.wholeCount(count) { options.append(.value("count", "\(count)")) }
+        if !trimmed(text).isEmpty { options.append(.value(name, trimmed(text))) }
+        return options
+    }
+}
+
+/// One tool a job check names, with the station the job expects, if any.
+struct JobToolPick: Sendable, Equatable {
+    let assembly: String
+    var station: Int?
+
+    var option: LshOption { .value("tool", station.map { "\(assembly)@\($0)" } ?? assembly) }
+}
+
+/// The new-assembly form: one physical cutter in one holder at one stick-out.
+struct AssemblyDraft: Sendable, Equatable {
+    var id = ""
+    var cutter = ""
+    var serial = ""
+    var holder = ""
+    var stickOut = ""
+    var gaugeTolerance = ""
+    var diameterTolerance = ""
+    var mass = ""
+
+    var problems: [String] {
+        var out: [String] = []
+        if !Format.isIdentifier(id) { out.append("Name the assembly with 1 to 64 characters from a to z, 0 to 9, - and _.") }
+        if cutter.isEmpty { out.append("Choose the cutter definition.") }
+        if !Format.isIdentifier(serial) { out.append("Give the cutter's serial with 1 to 64 characters from a to z, 0 to 9, - and _.") }
+        if holder.isEmpty { out.append("Choose the holder definition.") }
+        if Format.decimal(stickOut) == nil { out.append("Type the stick-out in millimetres.") }
+        if Format.decimal(gaugeTolerance) == nil { out.append("Type the gauge length tolerance in millimetres.") }
+        if Format.decimal(diameterTolerance) == nil { out.append("Type the diameter tolerance in millimetres.") }
+        if !mass.trimmingCharacters(in: .whitespaces).isEmpty && Format.decimal(mass) == nil { out.append("Type the mass in grams, or leave it empty.") }
+        return out
+    }
+
+    /// The specification file `lsh tooling assemble` reads; nil until the form reads.
+    var spec: JSON? {
+        guard problems.isEmpty, let stick = Format.decimal(stickOut), let gauge = Format.decimal(gaugeTolerance),
+              let diameter = Format.decimal(diameterTolerance) else { return nil }
+        var fields: [String: JSON] = [
+            "cutter": .string(cutter), "serial": .string(serial), "holder": .string(holder),
+            "stick_out_mm": .number(stick), "gauge_tolerance_mm": .number(gauge), "diameter_tolerance_mm": .number(diameter)
+        ]
+        if let grams = Format.decimal(mass) { fields["mass_g"] = .number(grams) }
+        return .object(fields)
+    }
+}

@@ -668,3 +668,58 @@ extension HarnessClient {
         try command(["assume", "answer"], [answer.map { .value("answer", $0) } ?? .flag("confirm")], positionals: [assumption])
     }
 }
+
+// MARK: - Tools (run as the shop tenant, where machines are declared)
+
+extension HarnessClient {
+    /// Every assembly, machine station, definition and serial, with the hub's verdict on each.
+    func toolingOverview() throws -> Reply {
+        try command(["tooling", "overview"])
+    }
+
+    /// One assembly with its measurements, life, status history and cutting data.
+    func toolingShow(_ assembly: String) throws -> Reply {
+        try command(["tooling", "show"], positionals: [assembly])
+    }
+
+    func measureTool(_ assembly: String, _ draft: ToolMeasureDraft) throws -> Reply {
+        guard let options = draft.options else { throw HarnessError.message("The measurement is not complete.") }
+        return try command(["tooling", "measure"], options, positionals: [assembly])
+    }
+
+    func loadTool(_ assembly: String, machine: String, station: Int) throws -> Reply {
+        try command(["tooling", "load"], [.value("machine", machine), .value("station", "\(station)")], positionals: [assembly])
+    }
+
+    func unloadTool(_ assembly: String) throws -> Reply {
+        try command(["tooling", "unload"], positionals: [assembly])
+    }
+
+    func dismantleTool(_ assembly: String, reason: String) throws -> Reply {
+        try command(["tooling", "dismantle"], [.value("reason", reason)], positionals: [assembly])
+    }
+
+    func setToolStatus(serial: String, status: String, reason: String) throws -> Reply {
+        try command(["tooling", "set-status"], [.value("status", status), .value("reason", reason)], positionals: [serial])
+    }
+
+    func recordToolUse(serial: String, _ draft: ToolAmountDraft) throws -> Reply {
+        guard let options = draft.options(text: "note") else { throw HarnessError.message("Give minutes, a count or both.") }
+        return try command(["tooling", "record-use"], options, positionals: [serial])
+    }
+
+    func setToolLife(serial: String, _ draft: ToolAmountDraft) throws -> Reply {
+        guard let options = draft.options(text: "reason") else { throw HarnessError.message("Give minutes, a count or both, and a reason.") }
+        return try command(["tooling", "set-life"], options, positionals: [serial])
+    }
+
+    /// Puts a physical cutter in a holder, from a specification file the app wrote.
+    func assembleTool(_ assembly: String, spec: URL) throws -> Reply {
+        try command(["tooling", "assemble"], positionals: [assembly, spec.path])
+    }
+
+    /// Whether every tool named is loaded on the machine and usable. Exit code 3 means it ran and did not pass.
+    func checkJob(machine: String, tools: [JobToolPick]) throws -> Reply {
+        try command(["tooling", "check-job"], [.value("machine", machine)] + tools.map(\.option), allowFailedCheck: true)
+    }
+}
