@@ -1,0 +1,707 @@
+import SwiftUI
+
+// Tools: the shop's cutting tools. These screens show what the hub holds and works out
+// (`lsh tooling overview` and `lsh tooling show`, run as the shop tenant): status,
+// usability and every reason come from the hub. They decide nothing themselves.
+
+extension Tone {
+    static func forToolStatus(_ status: String) -> Tone {
+        switch status {
+        case "in_service": .positive
+        case "worn": .warning
+        case "broken": .critical
+        default: .neutral
+        }
+    }
+
+    static func forTruth(_ truth: String) -> Tone {
+        switch truth {
+        case "measured": .positive
+        case "simulated": .accent
+        default: .neutral
+        }
+    }
+}
+
+enum ToolText {
+    static func status(_ status: String) -> String { readable(status).uppercased() }
+
+    static func cutter(kind: String, diameter: Double?) -> String {
+        "\(readable(kind)) ⌀\(Format.mm(diameter))"
+    }
+
+    static func date(_ ms: JSON?) -> String {
+        guard let ms = ms?.double else { return "—" }
+        return Date(timeIntervalSince1970: ms / 1000).formatted(date: .abbreviated, time: .shortened)
+    }
+
+    static func number(_ value: JSON?, unit: String = "") -> String {
+        guard let value = value?.double else { return "—" }
+        return unit.isEmpty ? Format.mm(value) : "\(Format.mm(value)) \(unit)"
+    }
+
+    /// Minutes and a count of use, as the hub gave them.
+    static func amounts(minutes: Double?, count: Int?) -> String {
+        var parts: [String] = []
+        if let minutes { parts.append("\(Format.mm(minutes)) min") }
+        if let count { parts.append("\(count) use\(count == 1 ? "" : "s")") }
+        return parts.isEmpty ? "—" : parts.joined(separator: " · ")
+    }
+
+    /// The commands that record what the app does not, named in full so they can be copied.
+    static let lshOnly = "Cutter and holder definitions, machine tool capacity and cutting data are recorded with lsh: lsh tooling define-cutter, define-holder, declare-capacity and record-cutting-data, run as the shop tenant."
+}
+
+struct UsablePill: View {
+    let usable: Bool
+    var dismantled = false
+
+    var body: some View {
+        if dismantled {
+            StatusPill(text: "DISMANTLED", tone: .neutral)
+        } else {
+            StatusPill(text: usable ? "USABLE" : "NOT USABLE", tone: usable ? .positive : .warning)
+        }
+    }
+}
+
+// MARK: - Tools page
+
+enum ToolsTab: Hashable { case tools, machines, library, check }
+
+/// One sheet of the Tools screens, with what it acts on.
+enum ToolSheet: Identifiable {
+    case assemble
+    case measure(String)
+    case load(assembly: String?, machine: String?, station: Int?)
+    case status(serial: String, current: String, allowed: [String])
+    case use(String)
+    case life(String)
+    case dismantle(String)
+
+    var id: String {
+        switch self {
+        case .assemble: "assemble"
+        case .measure(let id): "measure:\(id)"
+        case .load(let assembly, let machine, let station): "load:\(assembly ?? ""):\(machine ?? ""):\(station ?? 0)"
+        case .status(let serial, _, _): "status:\(serial)"
+        case .use(let serial): "use:\(serial)"
+        case .life(let serial): "life:\(serial)"
+        case .dismantle(let id): "dismantle:\(id)"
+        }
+    }
+}
+
+struct ToolsPage: View {
+    @EnvironmentObject private var store: WorkspaceStore
+    @State private var tab = ToolsTab.tools
+    @State private var sheet: ToolSheet?
+
+    var body: some View {
+        let overview = store.toolsOverview
+        let canAssemble = !(overview?.cutters.isEmpty ?? true) && !(overview?.holders.isEmpty ?? true)
+        PageScaffold(title: "Tools", subtitle: "Recorded in the shop tenant, \(store.shopTenant): each physical cutter in its holder, where it is loaded, and whether the hub counts it usable.") {
+            CommandButton("New assembly…", systemImage: "plus", key: "tools", enabled: canAssemble) { sheet = .assemble }
+                .buttonStyle(GhostButtonStyle())
+                .help(canAssemble ? "Put a physical cutter in a holder at a stick-out"
+                      : "Needs at least one cutter and one holder definition; define them with lsh tooling define-cutter and define-holder")
+        } content: {
+            HubAnswer(answer: store.toolsAnswer) { metadata in
+                let overview = ToolsOverview(metadata: metadata)
+                VStack(alignment: .leading, spacing: Metric.gutter) {
+                    summary(overview)
+                    Segmented(options: [(ToolsTab.tools, "TOOLS"), (.machines, "MACHINES"), (.library, "LIBRARY"), (.check, "JOB CHECK")],
+                              selection: $tab)
+                    switch tab {
+                    case .tools: ToolListTab(overview: overview, sheet: $sheet)
+                    case .machines: MachinesTab(overview: overview, sheet: $sheet)
+                    case .library: LibraryTab(overview: overview)
+                    case .check: JobCheckTab(overview: overview)
+                    }
+                }
+            }
+        }
+        .sheet(item: $sheet) { sheet in ToolSheetView(sheet: sheet).environmentObject(store) }
+    }
+
+    private func summary(_ overview: ToolsOverview) -> some View {
+        let live = overview.tools.filter { !$0.dismantled }
+        let loaded = live.filter { $0.station != nil }
+        let usable = loaded.filter(\.usable).count
+        let blocked = loaded.count - usable
+        let withCapacity = overview.machines.filter(\.hasCapacity).count
+        let stale = overview.machines.filter(\.stale).count
+        return HStack(spacing: Metric.gutter) {
+            StatTile(label: "Tool assemblies", value: "\(live.count)",
+                     caption: "\(loaded.count) loaded · \(overview.tools.count - live.count) dismantled", icon: "wrench.and.screwdriver")
+            StatTile(label: "Usable", value: "\(usable)", unit: "of \(loaded.count) loaded",
+                     caption: loaded.isEmpty ? "No tool is loaded" : "As the hub counts it",
+                     tone: loaded.isEmpty ? .neutral : (blocked == 0 ? .positive : .neutral), icon: "checkmark.circle")
+            StatTile(label: "Loaded, not usable", value: "\(blocked)", caption: blocked == 0 ? "None" : "Each with the hub's reason",
+                     tone: blocked == 0 ? .neutral : .warning, icon: "exclamationmark.triangle")
+            StatTile(label: "Machines", value: "\(overview.machines.count)",
+                     caption: stale > 0 ? "\(withCapacity) with tool capacity · \(stale) stale" : "\(withCapacity) with tool capacity",
+                     tone: stale > 0 ? .warning : .neutral, icon: "gearshape.2")
+        }
+    }
+}
+
+// MARK: - Tool list
+
+private struct ToolListTab: View {
+    let overview: ToolsOverview
+    @Binding var sheet: ToolSheet?
+    @EnvironmentObject private var store: WorkspaceStore
+    @State private var machine = "*"
+    @State private var usability = "all"
+    @State private var status = "any"
+    @State private var showDismantled = false
+
+    private static let notLoaded = "-"
+
+    private var filtered: [ToolRow] {
+        overview.tools.filter { tool in
+            (showDismantled || !tool.dismantled)
+                && (machine == "*" || (machine == Self.notLoaded ? tool.machine == nil : tool.machine == machine))
+                && (usability == "all" || (usability == "usable") == tool.usable)
+                && (status == "any" || tool.status == status)
+        }
+    }
+
+    /// Tools by machine, in the hub's machine order, then those in no machine, then the dismantled.
+    private var groups: [(title: String, subtitle: String?, tools: [ToolRow])] {
+        let tools = filtered
+        var out: [(String, String?, [ToolRow])] = []
+        for machine in overview.machines {
+            let here = tools.filter { $0.machine == machine.id && !$0.dismantled }.sorted { ($0.station ?? 0) < ($1.station ?? 0) }
+            if !here.isEmpty {
+                let capacity = machine.stationCount.map { "\(machine.loaded) of \($0) stations loaded" }
+                out.append((machine.id, machine.stale ? "Tool capacity stale · \(capacity ?? "")" : capacity, here))
+            }
+        }
+        let loose = tools.filter { $0.machine == nil && !$0.dismantled }
+        if !loose.isEmpty { out.append(("Not loaded", "In no machine, so not usable anywhere", loose)) }
+        let gone = tools.filter(\.dismantled)
+        if !gone.isEmpty { out.append(("Dismantled", "Cutter out of the holder; takes no more changes", gone)) }
+        return out
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Metric.gutter) {
+            if overview.tools.isEmpty {
+                Panel("No tools yet") {
+                    EmptyState(icon: "wrench.and.screwdriver", title: "Record the first tool",
+                               message: "Define a cutter and a holder with lsh tooling define-cutter and define-holder, run as the shop. Then put a cutter in a holder here with New assembly, measure it and load it.") {
+                        Button("New assembly…") { sheet = .assemble }
+                            .buttonStyle(PrimaryButtonStyle())
+                            .disabled(overview.cutters.isEmpty || overview.holders.isEmpty)
+                    }
+                }
+            } else {
+                filters
+                if groups.isEmpty {
+                    Text("No tool matches these filters.").font(Typeface.caption).foregroundStyle(Palette.tertiary)
+                        .frame(maxWidth: .infinity, minHeight: 80)
+                        .card()
+                }
+                ForEach(groups, id: \.title) { group in
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 8) {
+                            Text(group.title).font(Typeface.headline).foregroundStyle(Palette.text)
+                            if let subtitle = group.subtitle { MonoLabel(subtitle) }
+                            Spacer()
+                            MonoLabel("\(group.tools.count) tool\(group.tools.count == 1 ? "" : "s")")
+                        }
+                        table(group.tools)
+                    }
+                }
+            }
+        }
+    }
+
+    private var filters: some View {
+        HStack(spacing: 10) {
+            Picker("", selection: $machine) {
+                Text("All machines").tag("*")
+                ForEach(overview.machines) { Text($0.id).tag($0.id) }
+                Text("Not loaded").tag(Self.notLoaded)
+            }
+            .labelsHidden().fixedSize()
+            .accessibilityLabel("Machine")
+            Segmented(options: [("all", "ALL"), ("usable", "USABLE"), ("blocked", "NOT USABLE")], selection: $usability)
+            Picker("", selection: $status) {
+                Text("Any status").tag("any")
+                ForEach(["in_service", "worn", "broken", "retired"], id: \.self) { Text(readable($0).capitalized).tag($0) }
+            }
+            .labelsHidden().fixedSize()
+            .accessibilityLabel("Cutter status")
+            Toggle("Show dismantled", isOn: $showDismantled).toggleStyle(.checkbox).font(Typeface.caption)
+            Spacer()
+        }
+    }
+
+    private var columns: [Column] {
+        [Column(title: "Station", width: 58), Column(title: "Tool"), Column(title: "Cutter", width: 130),
+         Column(title: "Holder", width: 130), Column(title: "Stick-out", width: 74, alignment: .trailing),
+         Column(title: "Gauge · meas / decl", width: 140, alignment: .trailing),
+         Column(title: "Status", width: 104, alignment: .trailing), Column(title: "Usable", width: 112, alignment: .trailing)]
+    }
+
+    private func table(_ tools: [ToolRow]) -> some View {
+        VStack(spacing: 0) {
+            TableHeader(columns: columns)
+            Divided()
+            ForEach(tools) { tool in
+                row(tool)
+                if tool.id != tools.last?.id { Divided() }
+            }
+        }
+        .card(padding: 0)
+    }
+
+    private func row(_ tool: ToolRow) -> some View {
+        Button { store.route = .tool(tool.id) } label: {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 12) {
+                    Text(tool.station.map { "T\($0)" } ?? "—").font(Typeface.mono(12, .semibold)).frame(width: 58, alignment: .leading)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(tool.id).font(Typeface.ui(12.5, .semibold)).foregroundStyle(Palette.text).lineLimit(1)
+                        MonoLabel("\(tool.cutter) · serial \(tool.serial)")
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    Text(ToolText.cutter(kind: tool.kind, diameter: tool.diameter)).lineLimit(1).frame(width: 130, alignment: .leading)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(tool.holder).lineLimit(1)
+                        MonoLabel(tool.interface)
+                    }
+                    .frame(width: 130, alignment: .leading)
+                    Text(Format.mm(tool.stickOut)).frame(width: 74, alignment: .trailing)
+                    HStack(spacing: 4) {
+                        Text(tool.measuredGauge.map(Format.mm) ?? "not measured")
+                            .foregroundStyle(tool.withinTolerance == false ? Palette.warning : (tool.measuredGauge == nil ? Palette.tertiary : Palette.text))
+                        Text("/ \(Format.mm(tool.declaredGauge))").foregroundStyle(Palette.secondary)
+                    }
+                    .lineLimit(1)
+                    .frame(width: 140, alignment: .trailing)
+                    HStack { Spacer(); StatusPill(text: ToolText.status(tool.status), tone: .forToolStatus(tool.status)) }.frame(width: 104)
+                    HStack { Spacer(); UsablePill(usable: tool.usable, dismantled: tool.dismantled) }.frame(width: 112)
+                }
+                if !tool.usable && !tool.reasons.isEmpty && !tool.dismantled {
+                    Text(tool.reasons.joined(separator: "; "))
+                        .font(Typeface.caption).foregroundStyle(Palette.warning).lineLimit(2)
+                        .padding(.leading, 70)
+                }
+            }
+            .font(Typeface.mono(11.5))
+            .foregroundStyle(Palette.text)
+            .padding(.horizontal, 14).padding(.vertical, 10)
+            .rowHover(radius: 0)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Open tool \(tool.id)")
+    }
+}
+
+// MARK: - Machines
+
+private struct MachinesTab: View {
+    let overview: ToolsOverview
+    @Binding var sheet: ToolSheet?
+    @EnvironmentObject private var store: WorkspaceStore
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Metric.gutter) {
+            if overview.machines.isEmpty {
+                Panel("No machine declared") {
+                    EmptyState(icon: "gearshape.2", title: "Declare a machine first",
+                               message: "Declare a machine profile on the Shop page. Its tool capacity is then declared beside it with lsh tooling declare-capacity.") {
+                        Button("Open Shop") { store.route = .shop }.buttonStyle(PrimaryButtonStyle())
+                    }
+                }
+            }
+            ForEach(overview.machines) { machine in panel(machine) }
+        }
+    }
+
+    private func panel(_ machine: ToolMachine) -> some View {
+        Panel(machine.id, subtitle: capacityLine(machine)) {
+            if !machine.hasCapacity {
+                StatusPill(text: "NO TOOL CAPACITY", tone: .neutral)
+            } else if machine.stale {
+                StatusPill(text: "CAPACITY STALE", tone: .critical)
+            } else {
+                StatusPill(text: "CAPACITY CURRENT", tone: .positive)
+            }
+        } content: {
+            HStack(alignment: .top, spacing: Metric.gutter) {
+                VStack(alignment: .leading, spacing: 8) {
+                    KeyValueRow(key: "Tool change", value: machine.changer.map { readable($0).capitalized } ?? "—")
+                    KeyValueRow(key: "Stations", value: machine.stationCount.map { "\($0)" } ?? "—")
+                    KeyValueRow(key: "Longest gauge length", value: limit(machine, machine.maxGauge, "mm"))
+                    KeyValueRow(key: "Largest tool diameter", value: limit(machine, machine.maxDiameter, "mm"))
+                    KeyValueRow(key: "Heaviest tool", value: limit(machine, machine.maxMass, "g"))
+                    KeyValueRow(key: "Spindle interface", value: machine.hasCapacity ? (machine.interface ?? "Not declared") : "—")
+                    if machine.hasCapacity {
+                        Divided()
+                        KeyValueRow(key: "Declared by", value: machine.declaredBy ?? "—")
+                        KeyValueRow(key: "Declared", value: machine.declaredAt?.formatted(date: .abbreviated, time: .shortened) ?? "—")
+                        KeyValueRow(key: "Declarations", value: "\(machine.declarations)")
+                    }
+                    if !machine.findings.isEmpty {
+                        Divided()
+                        ForEach(machine.findings, id: \.self) { finding in
+                            AlertRow(text: finding, tone: machine.stale && finding == machine.findings.first ? .critical : .neutral)
+                        }
+                    }
+                }
+                .frame(width: 300)
+                stations(machine).frame(maxWidth: .infinity)
+            }
+        }
+    }
+
+    private func capacityLine(_ machine: ToolMachine) -> String {
+        guard machine.hasCapacity, let count = machine.stationCount else { return "No tool capacity declared" }
+        return "\(machine.loaded) of \(count) stations loaded"
+    }
+
+    private func limit(_ machine: ToolMachine, _ value: Double?, _ unit: String) -> String {
+        guard machine.hasCapacity else { return "—" }
+        return value.map { "\(Format.mm($0)) \(unit)" } ?? "Not declared"
+    }
+
+    @ViewBuilder private func stations(_ machine: ToolMachine) -> some View {
+        if machine.stations.isEmpty {
+            Text("No stations: declare its tool capacity with lsh tooling declare-capacity \(machine.id) <spec.json>.")
+                .font(Typeface.caption).foregroundStyle(Palette.secondary).fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, minHeight: 80).card(fill: Palette.well)
+        } else {
+            VStack(spacing: 0) {
+                TableHeader(columns: [Column(title: "Station", width: 58), Column(title: "Tool"),
+                                      Column(title: "Status", width: 104, alignment: .trailing),
+                                      Column(title: "Usable", width: 112, alignment: .trailing), Column(title: "", width: 100, alignment: .trailing)])
+                Divided()
+                ForEach(machine.stations) { station in
+                    stationRow(machine, station)
+                    if station.id != machine.stations.last?.id { Divided() }
+                }
+            }
+            .background(RoundedRectangle(cornerRadius: Metric.smallRadius, style: .continuous).fill(Palette.well))
+            .overlay(RoundedRectangle(cornerRadius: Metric.smallRadius, style: .continuous).strokeBorder(Palette.hairline))
+        }
+    }
+
+    private func stationRow(_ machine: ToolMachine, _ station: ToolMachine.Station) -> some View {
+        let tool = station.assembly.flatMap(overview.tool)
+        return HStack(spacing: 12) {
+            Text("T\(station.number)").font(Typeface.mono(12, .semibold)).frame(width: 58, alignment: .leading)
+            if let id = station.assembly {
+                Button { store.route = .tool(id) } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(id).font(Typeface.ui(12.5, .semibold)).foregroundStyle(Palette.text)
+                        MonoLabel(tool.map { "\(ToolText.cutter(kind: $0.kind, diameter: $0.diameter)) · \($0.serial)" } ?? "")
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .pointerCursor()
+                HStack { Spacer(); if let tool { StatusPill(text: ToolText.status(tool.status), tone: .forToolStatus(tool.status)) } }.frame(width: 104)
+                HStack { Spacer(); if let tool { UsablePill(usable: tool.usable) } }.frame(width: 112)
+                HStack {
+                    Spacer()
+                    CommandButton("Unload", systemImage: "arrow.up.bin", key: "tools") { Task { await store.unloadTool(id) } }
+                        .buttonStyle(GhostButtonStyle(compact: true))
+                        .fixedSize()
+                }
+                .frame(width: 100)
+            } else {
+                Text("Empty").font(Typeface.caption).foregroundStyle(Palette.tertiary).frame(maxWidth: .infinity, alignment: .leading)
+                HStack {
+                    Spacer()
+                    CommandButton("Load…", systemImage: "arrow.down.to.line", key: "tools", enabled: !machine.stale) {
+                        sheet = .load(assembly: nil, machine: machine.id, station: station.number)
+                    }
+                    .buttonStyle(GhostButtonStyle(compact: true))
+                    .fixedSize()
+                    .help(machine.stale ? "The hub refuses to load into a machine whose profile was declared again after its tool capacity; declare the capacity again first" : "Load a tool into station \(station.number)")
+                }
+                .frame(width: 104 + 112 + 100 + 24)
+            }
+        }
+        .font(Typeface.mono(11.5)).foregroundStyle(Palette.text)
+        .padding(.horizontal, 12).padding(.vertical, 8)
+    }
+}
+
+// MARK: - Library
+
+private struct LibraryTab: View {
+    let overview: ToolsOverview
+    @EnvironmentObject private var store: WorkspaceStore
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Metric.gutter) {
+            Panel("Cutter definitions", subtitle: "Kinds of cutter, by nominal size. A changed definition is a new identifier.") {
+                if overview.cutters.isEmpty {
+                    empty("No cutter is defined. Define one with lsh tooling define-cutter <id> <spec.json>.")
+                } else {
+                    cutterTable
+                }
+            }
+            Panel("Holder definitions", subtitle: "Kinds of holder. A holder is not tracked as a physical item and does not wear.") {
+                if overview.holders.isEmpty {
+                    empty("No holder is defined. Define one with lsh tooling define-holder <id> <spec.json>.")
+                } else {
+                    holderTable
+                }
+            }
+            Panel("Cutters out of every holder", subtitle: "Physical cutters, by serial, in no assembly now. Their use and status stay with them.") {
+                if overview.looseSerials.isEmpty {
+                    empty("Every recorded cutter is in a holder.")
+                } else {
+                    serialTable
+                }
+            }
+            Text(ToolText.lshOnly).font(Typeface.caption).foregroundStyle(Palette.tertiary).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func empty(_ text: String) -> some View {
+        Text(text).font(Typeface.caption).foregroundStyle(Palette.secondary).fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var cutterTable: some View {
+        VStack(spacing: 0) {
+            TableHeader(columns: [Column(title: "Cutter"), Column(title: "Kind", width: 92), Column(title: "⌀ · shank", width: 96, alignment: .trailing),
+                                  Column(title: "Flutes", width: 50, alignment: .trailing), Column(title: "Cut · reach · OAL", width: 130, alignment: .trailing),
+                                  Column(title: "Material", width: 150), Column(title: "Serials", width: 56, alignment: .trailing),
+                                  Column(title: "Data", width: 46, alignment: .trailing)])
+            Divided()
+            ForEach(overview.cutters.indices, id: \.self) { index in
+                let entry = overview.cutters[index]
+                let spec = entry["spec"]
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(entry["cutter"]?.string ?? "").font(Typeface.ui(12.5, .semibold))
+                        MonoLabel([spec?["maker"]?.string, spec?["part_number"]?.string].compactMap { $0 }.joined(separator: " · "))
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    Text(readable(spec?["kind"]?.string ?? "")).frame(width: 92, alignment: .leading)
+                    Text("\(ToolText.number(spec?["diameter_mm"])) · \(ToolText.number(spec?["shank_diameter_mm"]))").frame(width: 96, alignment: .trailing)
+                    Text(spec?["flutes"]?.int.map { "\($0)" } ?? "—").frame(width: 50, alignment: .trailing)
+                    Text("\(ToolText.number(spec?["cutting_length_mm"])) · \(ToolText.number(spec?["reach_mm"])) · \(ToolText.number(spec?["overall_length_mm"]))")
+                        .frame(width: 130, alignment: .trailing)
+                    Text([spec?["substrate"]?.string, spec?["coating"]?.string].compactMap { $0 }.joined(separator: " · ")).lineLimit(1)
+                        .frame(width: 150, alignment: .leading)
+                    Text("\(entry["serials"]?.array?.count ?? 0)").frame(width: 56, alignment: .trailing)
+                    Text("\(entry["cutting_data"]?.int ?? 0)").frame(width: 46, alignment: .trailing)
+                }
+                .font(Typeface.mono(11.5)).foregroundStyle(Palette.text)
+                .padding(.horizontal, 14).padding(.vertical, 9)
+                if index != overview.cutters.count - 1 { Divided() }
+            }
+        }
+        .background(RoundedRectangle(cornerRadius: Metric.smallRadius, style: .continuous).fill(Palette.well))
+    }
+
+    private var holderTable: some View {
+        VStack(spacing: 0) {
+            TableHeader(columns: [Column(title: "Holder"), Column(title: "Kind", width: 110), Column(title: "Interface", width: 100),
+                                  Column(title: "Clamps", width: 100, alignment: .trailing), Column(title: "Projection", width: 84, alignment: .trailing),
+                                  Column(title: "Min grip", width: 70, alignment: .trailing), Column(title: "In use", width: 56, alignment: .trailing)])
+            Divided()
+            ForEach(overview.holders.indices, id: \.self) { index in
+                let entry = overview.holders[index]
+                let spec = entry["spec"]
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(entry["holder"]?.string ?? "").font(Typeface.ui(12.5, .semibold))
+                        MonoLabel([spec?["maker"]?.string, spec?["part_number"]?.string].compactMap { $0 }.joined(separator: " · "))
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    Text(readable(spec?["kind"]?.string ?? "")).frame(width: 110, alignment: .leading)
+                    Text(spec?["interface"]?.string ?? "").lineLimit(1).frame(width: 100, alignment: .leading)
+                    Text("\(ToolText.number(spec?["clamp_min_mm"]))–\(ToolText.number(spec?["clamp_max_mm"])) mm").frame(width: 100, alignment: .trailing)
+                    Text(ToolText.number(spec?["projection_mm"], unit: "mm")).frame(width: 84, alignment: .trailing)
+                    Text(ToolText.number(spec?["min_grip_mm"])).frame(width: 70, alignment: .trailing)
+                    Text("\(entry["in_use"]?.int ?? 0)").frame(width: 56, alignment: .trailing)
+                }
+                .font(Typeface.mono(11.5)).foregroundStyle(Palette.text)
+                .padding(.horizontal, 14).padding(.vertical, 9)
+                if index != overview.holders.count - 1 { Divided() }
+            }
+        }
+        .background(RoundedRectangle(cornerRadius: Metric.smallRadius, style: .continuous).fill(Palette.well))
+    }
+
+    private var serialTable: some View {
+        let serials = overview.looseSerials
+        return VStack(spacing: 0) {
+            TableHeader(columns: [Column(title: "Serial"), Column(title: "Cutter", width: 120), Column(title: "Used", width: 150, alignment: .trailing),
+                                  Column(title: "Last assembly", width: 120, alignment: .trailing), Column(title: "Status", width: 104, alignment: .trailing)])
+            Divided()
+            ForEach(serials.indices, id: \.self) { index in
+                let entry = serials[index]
+                let status = entry["status"]?.string ?? ""
+                let last = entry["assemblies"]?.strings.last
+                HStack(spacing: 12) {
+                    Text(entry["serial"]?.string ?? "").font(Typeface.ui(12.5, .semibold)).frame(maxWidth: .infinity, alignment: .leading)
+                    Text(entry["cutter"]?.string ?? "").frame(width: 120, alignment: .leading)
+                    Text(ToolText.amounts(minutes: entry["used_minutes"]?.double, count: entry["used_count"]?.int)).frame(width: 150, alignment: .trailing)
+                    HStack {
+                        Spacer()
+                        if let last {
+                            Button(last) { store.route = .tool(last) }.buttonStyle(.plain).foregroundStyle(Palette.accent).pointerCursor()
+                        } else {
+                            Text("—")
+                        }
+                    }
+                    .frame(width: 120)
+                    HStack { Spacer(); StatusPill(text: ToolText.status(status), tone: .forToolStatus(status)) }.frame(width: 104)
+                }
+                .font(Typeface.mono(11.5)).foregroundStyle(Palette.text)
+                .padding(.horizontal, 14).padding(.vertical, 9)
+                if index != serials.count - 1 { Divided() }
+            }
+        }
+        .background(RoundedRectangle(cornerRadius: Metric.smallRadius, style: .continuous).fill(Palette.well))
+    }
+}
+
+// MARK: - Job check
+
+private struct JobCheckTab: View {
+    let overview: ToolsOverview
+    @EnvironmentObject private var store: WorkspaceStore
+    @State private var machine = ""
+    @State private var picked: Set<String> = []
+    @State private var stations: [String: String] = [:]
+    @State private var result: Reply?
+
+    private var candidates: [ToolRow] { overview.tools.filter { !$0.dismantled } }
+    /// Until one is chosen: the first machine with a tool capacity, as only those can hold a tool.
+    private var chosenMachine: String {
+        machine.isEmpty ? ((overview.machines.first(where: \.hasCapacity) ?? overview.machines.first)?.id ?? "") : machine
+    }
+
+    /// The tools named, in list order, or nil while an expected station does not read as a whole number.
+    private var picks: [JobToolPick]? {
+        var out: [JobToolPick] = []
+        for tool in candidates where picked.contains(tool.id) {
+            let typed = (stations[tool.id] ?? "").trimmingCharacters(in: .whitespaces)
+            if typed.isEmpty {
+                out.append(JobToolPick(assembly: tool.id))
+            } else if let station = Format.wholeCount(typed) {
+                out.append(JobToolPick(assembly: tool.id, station: station))
+            } else {
+                return nil
+            }
+        }
+        return out
+    }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: Metric.gutter) {
+            Panel("Tools the job names", subtitle: "Tick each tool, and type the station the job expects when it expects one.") {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(spacing: 10) {
+                        MonoLabel("Machine")
+                        Picker("", selection: Binding(get: { chosenMachine }, set: { machine = $0; result = nil })) {
+                            ForEach(overview.machines) { Text($0.id).tag($0.id) }
+                        }
+                        .labelsHidden().fixedSize()
+                        .disabled(overview.machines.isEmpty)
+                        Spacer()
+                        CommandButton("Run the check", systemImage: "checklist", key: "tools:check",
+                                      enabled: !chosenMachine.isEmpty && !(picks?.isEmpty ?? true)) {
+                            guard let picks else { return }
+                            let machine = chosenMachine
+                            Task { result = await store.checkJob(machine: machine, tools: picks) ?? result }
+                        }
+                        .buttonStyle(PrimaryButtonStyle())
+                    }
+                    if candidates.isEmpty {
+                        Text("No tool assembly is recorded yet.").font(Typeface.caption).foregroundStyle(Palette.tertiary)
+                    } else {
+                        VStack(spacing: 0) {
+                            ForEach(candidates) { tool in
+                                pickRow(tool)
+                                if tool.id != candidates.last?.id { Divided() }
+                            }
+                        }
+                        .background(RoundedRectangle(cornerRadius: Metric.smallRadius, style: .continuous).fill(Palette.well))
+                    }
+                    if picks == nil {
+                        Text("Type an expected station as a whole number, or leave it empty.").font(Typeface.caption).foregroundStyle(Palette.warning)
+                    }
+                    Text("There is no job record yet, so the job is this list. The hub checks that each tool is loaded on the machine, in the station expected, its cutter in service and under its life limit, its latest measurement inside tolerance, and the machine's tool capacity current. The check writes nothing.")
+                        .font(Typeface.caption).foregroundStyle(Palette.tertiary).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            answer.frame(width: 420)
+        }
+    }
+
+    private func pickRow(_ tool: ToolRow) -> some View {
+        HStack(spacing: 10) {
+            Toggle("", isOn: Binding(get: { picked.contains(tool.id) }, set: { on in
+                if on { picked.insert(tool.id) } else { picked.remove(tool.id) }
+                result = nil
+            }))
+            .toggleStyle(.checkbox).labelsHidden()
+            .accessibilityLabel("Include \(tool.id)")
+            VStack(alignment: .leading, spacing: 2) {
+                Text(tool.id).font(Typeface.ui(12.5, .semibold)).foregroundStyle(Palette.text)
+                MonoLabel("\(ToolText.cutter(kind: tool.kind, diameter: tool.diameter)) · \(tool.placeText)")
+            }
+            Spacer()
+            MonoLabel("Expects station")
+            TextField("any", text: Binding(get: { stations[tool.id] ?? "" }, set: { stations[tool.id] = $0; result = nil }))
+                .textFieldStyle(.plain).fieldStyle().frame(width: 60)
+                .disabled(!picked.contains(tool.id))
+        }
+        .padding(.horizontal, 12).padding(.vertical, 8)
+    }
+
+    @ViewBuilder private var answer: some View {
+        if let result {
+            let checks = result.metadata["tools"]?.array ?? []
+            Panel("The hub's answer", subtitle: result.metadata["machine"]?.string) {
+                StatusPill(text: result.checkPassed ? "PASSED" : "NOT READY", tone: result.checkPassed ? .positive : .warning)
+            } content: {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text(result.summary).font(Typeface.body).foregroundStyle(Palette.text).fixedSize(horizontal: false, vertical: true)
+                    ForEach(checks.indices, id: \.self) { index in
+                        let check = checks[index]
+                        let passed = check["passed"]?.bool == true
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text(check["assembly"]?.string ?? "").font(Typeface.ui(12.5, .semibold)).foregroundStyle(Palette.text)
+                                MonoLabel(stationText(check))
+                                Spacer()
+                                StatusPill(text: passed ? "PASS" : "FAIL", tone: passed ? .positive : .warning)
+                            }
+                            ForEach(check["reasons"]?.strings ?? [], id: \.self) { AlertRow(text: $0, tone: .warning) }
+                            ForEach(check["notes"]?.strings ?? [], id: \.self) { AlertRow(text: $0, tone: .neutral) }
+                        }
+                        if index != checks.count - 1 { Divided() }
+                    }
+                }
+            }
+        } else {
+            Panel("The hub's answer") {
+                Text("Choose the machine and the tools, then run the check.").font(Typeface.caption).foregroundStyle(Palette.tertiary)
+                    .frame(maxWidth: .infinity, minHeight: 80)
+            }
+        }
+    }
+
+    private func stationText(_ check: JSON) -> String {
+        let found = check["station"]?.int.map { "in T\($0)" } ?? "not in a station here"
+        guard let expected = check["expected_station"]?.int else { return found }
+        return "expects T\(expected) · \(found)"
+    }
+}
