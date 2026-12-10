@@ -1532,6 +1532,8 @@ fn overview_lists_every_tool_station_and_definition_with_the_hubs_verdict() {
     assert_eq!(t1["measured_gauge_mm"], json!(70.01));
     assert_eq!(t1["within_tolerance"], json!(true));
     assert_eq!(t1["status"], json!("in_service"));
+    // No use recorded reads as 0, not -0 (json! compares -0.0 equal to 0.0).
+    assert_eq!(t1["used_minutes"].to_string(), "0.0");
     assert!(t1["notes"][0]
         .as_str()
         .unwrap()
@@ -1637,7 +1639,7 @@ fn show_gives_each_measurement_its_verdict_and_the_statuses_a_cutter_may_take() 
     assert!(history[1]["deviations"][0]
         .as_str()
         .unwrap()
-        .contains("outside the 0.05 mm tolerance"));
+        .contains("+0.3 mm from the declared 70 mm, outside the 0.05 mm tolerance"));
     assert_eq!(history[1]["gauge_length_mm"], json!(70.3));
     assert_eq!(history[1]["by"], json!("mario"));
     assert_eq!(history[2]["within_tolerance"], json!(true));

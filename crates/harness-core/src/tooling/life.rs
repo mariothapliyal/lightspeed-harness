@@ -90,7 +90,8 @@ impl SerialRecord {
             .iter()
             .filter_map(|used| used.minutes)
             .map(Number::get)
-            .sum()
+            // Folded from +0.0: an empty f64 `sum` is -0.0, which reads as "-0".
+            .fold(0.0, |total, minutes| total + minutes)
     }
 
     pub fn used_count(&self) -> u64 {

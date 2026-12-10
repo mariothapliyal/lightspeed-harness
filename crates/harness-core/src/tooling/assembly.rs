@@ -57,6 +57,12 @@ pub fn within(measured: f64, nominal: f64, tolerance: f64) -> bool {
     (measured - nominal).abs() <= tolerance + 2.0 * f64::EPSILON * nominal.max(1.0)
 }
 
+/// A difference of two decimal readings, rounded to a nanometre so binary
+/// round-off (0.3100000000000023) does not reach a message.
+fn tidy(difference: f64) -> f64 {
+    (difference * 1e6).round() / 1e6
+}
+
 /// What goes in the spindle. A new stick-out is a new assembly.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -110,7 +116,7 @@ impl AssemblyRecord {
         if !within(gauge, declared, tolerance) {
             out.push(format!(
                 "measured gauge length {gauge} mm is {:+} mm from the declared {declared} mm, outside the {tolerance} mm tolerance",
-                gauge - declared
+                tidy(gauge - declared)
             ));
         }
         if let Some(diameter) = input.diameter_mm.map(Number::get) {
@@ -118,7 +124,7 @@ impl AssemblyRecord {
             if !within(diameter, nominal_diameter_mm, tolerance) {
                 out.push(format!(
                     "measured diameter {diameter} mm is {:+} mm from the nominal {nominal_diameter_mm} mm, outside the {tolerance} mm tolerance",
-                    diameter - nominal_diameter_mm
+                    tidy(diameter - nominal_diameter_mm)
                 ));
             }
         }
