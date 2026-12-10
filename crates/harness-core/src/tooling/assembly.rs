@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::loading::{Closure, Loading};
 use super::{positive, ToolingEnv, ToolingState};
 use crate::error::{Error, Result};
 use crate::ids::{ActorId, CutterId, CutterSerial, Digest, HolderId, ToolAssemblyId};
@@ -85,6 +86,12 @@ pub struct AssemblyRecord {
     /// Every measurement, oldest first. Never overwritten.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub measurements: Vec<Measurement>,
+    /// The machine station it is in now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loaded: Option<Loading>,
+    /// Set when the cutter is taken out of the holder. It then takes no more changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dismantled: Option<Closure>,
 }
 
 impl AssemblyRecord {
@@ -283,7 +290,9 @@ impl ToolingState {
 
     /// Whether an assembly still holds its cutter.
     pub fn is_active(&self, id: &ToolAssemblyId) -> bool {
-        self.assemblies.contains_key(id)
+        self.assemblies
+            .get(id)
+            .is_some_and(|record| record.dismantled.is_none())
     }
 
     pub(super) fn apply_assembly(
@@ -304,6 +313,8 @@ impl ToolingState {
                 by: actor.clone(),
                 at_ms,
                 measurements: Vec::new(),
+                loaded: None,
+                dismantled: None,
             },
         );
         self.serials

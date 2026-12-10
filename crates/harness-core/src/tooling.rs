@@ -18,10 +18,12 @@ use crate::state::{check_text, nonblank, statement, ArtifactInfo};
 
 pub mod assembly;
 pub mod engine;
+pub mod loading;
 
 pub use assembly::{
     AssemblyRecord, AssemblySpec, MeasureMethod, Measurement, MeasurementInput, SerialRecord,
 };
+pub use loading::{CapacityRecord, CapacitySpec, Changer, Closure, Loading};
 
 /// Most points in a holder body profile.
 pub const MAX_BODY_POINTS: usize = 64;
@@ -420,6 +422,23 @@ pub enum ToolingEvent {
         assembly: ToolAssemblyId,
         measurement: MeasurementInput,
     },
+    Dismantled {
+        assembly: ToolAssemblyId,
+        reason: String,
+    },
+    CapacityDeclared {
+        machine: String,
+        profile: Digest,
+        spec: CapacitySpec,
+    },
+    Loaded {
+        assembly: ToolAssemblyId,
+        machine: String,
+        station: u32,
+    },
+    Unloaded {
+        assembly: ToolAssemblyId,
+    },
 }
 
 impl ToolingEvent {
@@ -451,6 +470,22 @@ pub enum ToolingCommand {
         assembly: ToolAssemblyId,
         measurement: MeasurementInput,
     },
+    Dismantle {
+        assembly: ToolAssemblyId,
+        reason: String,
+    },
+    DeclareCapacity {
+        machine: String,
+        spec: CapacitySpec,
+    },
+    Load {
+        assembly: ToolAssemblyId,
+        machine: String,
+        station: u32,
+    },
+    Unload {
+        assembly: ToolAssemblyId,
+    },
 }
 
 impl ToolingCommand {
@@ -461,6 +496,10 @@ impl ToolingCommand {
             Self::DefineHolder { .. } => "tooling.define_holder",
             Self::Assemble { .. } => "tooling.assemble",
             Self::Measure { .. } => "tooling.measure",
+            Self::Dismantle { .. } => "tooling.dismantle",
+            Self::DeclareCapacity { .. } => "tooling.declare_capacity",
+            Self::Load { .. } => "tooling.load",
+            Self::Unload { .. } => "tooling.unload",
         }
     }
 }
@@ -471,6 +510,10 @@ pub const COMMAND_KINDS: &[&str] = &[
     "tooling.define_holder",
     "tooling.assemble",
     "tooling.measure",
+    "tooling.dismantle",
+    "tooling.declare_capacity",
+    "tooling.load",
+    "tooling.unload",
 ];
 
 /// What tool management may read beside its own records.
@@ -489,6 +532,9 @@ pub struct ToolingState {
     pub assemblies: BTreeMap<ToolAssemblyId, AssemblyRecord>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub serials: BTreeMap<CutterSerial, SerialRecord>,
+    /// Each machine's tool capacity declarations, oldest first. The last is in force.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub capacities: BTreeMap<String, Vec<CapacityRecord>>,
 }
 
 impl ToolingState {
@@ -497,6 +543,7 @@ impl ToolingState {
             && self.holders.is_empty()
             && self.assemblies.is_empty()
             && self.serials.is_empty()
+            && self.capacities.is_empty()
     }
 
     pub fn cutter(&self, id: &CutterId) -> Result<&CutterRecord> {
@@ -509,6 +556,12 @@ impl ToolingState {
         self.holders
             .get(id)
             .ok_or_else(|| Error::not_found("holder", id))
+    }
+
+    fn assembly_mut(&mut self, id: &ToolAssemblyId) -> Result<&mut AssemblyRecord> {
+        self.assemblies
+            .get_mut(id)
+            .ok_or_else(|| Error::not_found("tool assembly", id))
     }
 
     /// Turns a command into the records to append and the reply to give.
@@ -630,6 +683,80 @@ impl ToolingState {
                     result,
                 )
             }
+            ToolingCommand::Dismantle { assembly, reason } => {
+                self.check_dismantle(&assembly, &reason)?;
+                let serial = &self.assembly(&assembly)?.spec.serial;
+                let result = ToolResult::success(format!(
+                    "Dismantled {assembly}; cutter {serial} may go in a new assembly."
+                ))
+                .meta("assembly", assembly.as_str());
+                (vec![ToolingEvent::Dismantled { assembly, reason }], result)
+            }
+            ToolingCommand::DeclareCapacity { machine, spec } => {
+                let profile = env
+                    .machine_profiles
+                    .get(&machine)
+                    .cloned()
+                    .ok_or_else(|| Error::not_found("machine profile", &machine))?;
+                self.check_capacity(&machine, &profile, &spec, env)?;
+                let mut result = ToolResult::success(format!(
+                    "Declared the tool capacity of {machine}: {} station(s).",
+                    spec.stations
+                ))
+                .meta("machine", machine.as_str())
+                .meta("profile", profile.as_str());
+                for (limit, value) in [
+                    ("gauge length", spec.max_gauge_length_mm),
+                    ("tool diameter", spec.max_tool_diameter_mm),
+                    ("mass", spec.max_mass_g),
+                ] {
+                    if value.is_none() {
+                        result
+                            .findings
+                            .push(format!("No {limit} limit is declared, so none is checked."));
+                    }
+                }
+                (
+                    vec![ToolingEvent::CapacityDeclared {
+                        machine,
+                        profile,
+                        spec,
+                    }],
+                    result,
+                )
+            }
+            ToolingCommand::Load {
+                assembly,
+                machine,
+                station,
+            } => {
+                self.check_load(&assembly, &machine, station, env)?;
+                let mut result = ToolResult::success(format!(
+                    "Loaded {assembly} into station {station} of {machine}."
+                ))
+                .meta("assembly", assembly.as_str())
+                .meta("machine", machine.as_str())
+                .meta("station", station);
+                if self.assembly(&assembly)?.latest().is_none() {
+                    result.findings.push(format!(
+                        "{assembly} has not been measured, so it is not usable yet."
+                    ));
+                }
+                (
+                    vec![ToolingEvent::Loaded {
+                        assembly,
+                        machine,
+                        station,
+                    }],
+                    result,
+                )
+            }
+            ToolingCommand::Unload { assembly } => {
+                self.check_unload(&assembly)?;
+                let result = ToolResult::success(format!("Unloaded {assembly}."))
+                    .meta("assembly", assembly.as_str());
+                (vec![ToolingEvent::Unloaded { assembly }], result)
+            }
         })
     }
 
@@ -650,7 +777,14 @@ impl ToolingState {
                     ));
                 }
             }
-            ToolingEvent::Assembled { .. } | ToolingEvent::Measured { .. } => {}
+            ToolingEvent::Dismantled { reason, .. } => {
+                check_text("dismantle reason", reason, crate::state::MAX_STATEMENT_LEN)?;
+            }
+            ToolingEvent::Assembled { .. }
+            | ToolingEvent::Measured { .. }
+            | ToolingEvent::CapacityDeclared { .. }
+            | ToolingEvent::Loaded { .. }
+            | ToolingEvent::Unloaded { .. } => {}
         }
         Ok(())
     }
@@ -714,6 +848,18 @@ impl ToolingState {
                 assembly,
                 measurement,
             } => self.check_measurement(assembly, measurement, env),
+            ToolingEvent::Dismantled { assembly, reason } => self.check_dismantle(assembly, reason),
+            ToolingEvent::CapacityDeclared {
+                machine,
+                profile,
+                spec,
+            } => self.check_capacity(machine, profile, spec, env),
+            ToolingEvent::Loaded {
+                assembly,
+                machine,
+                station,
+            } => self.check_load(assembly, machine, *station, env),
+            ToolingEvent::Unloaded { assembly } => self.check_unload(assembly),
         }
     }
 
@@ -763,15 +909,48 @@ impl ToolingState {
                 assembly,
                 measurement,
             } => {
-                self.assemblies
-                    .get_mut(assembly)
-                    .ok_or_else(|| Error::not_found("tool assembly", assembly))?
-                    .measurements
-                    .push(Measurement {
-                        input: measurement.clone(),
+                self.assembly_mut(assembly)?.measurements.push(Measurement {
+                    input: measurement.clone(),
+                    by: actor.clone(),
+                    at_ms,
+                });
+            }
+            ToolingEvent::Dismantled { assembly, reason } => {
+                self.assembly_mut(assembly)?.dismantled = Some(Closure {
+                    reason: reason.clone(),
+                    by: actor.clone(),
+                    at_ms,
+                });
+            }
+            ToolingEvent::CapacityDeclared {
+                machine,
+                profile,
+                spec,
+            } => {
+                self.capacities
+                    .entry(machine.clone())
+                    .or_default()
+                    .push(CapacityRecord {
+                        spec: spec.clone(),
+                        profile: profile.clone(),
                         by: actor.clone(),
                         at_ms,
                     });
+            }
+            ToolingEvent::Loaded {
+                assembly,
+                machine,
+                station,
+            } => {
+                self.assembly_mut(assembly)?.loaded = Some(Loading {
+                    machine: machine.clone(),
+                    station: *station,
+                    by: actor.clone(),
+                    at_ms,
+                });
+            }
+            ToolingEvent::Unloaded { assembly } => {
+                self.assembly_mut(assembly)?.loaded = None;
             }
         }
         Ok(())

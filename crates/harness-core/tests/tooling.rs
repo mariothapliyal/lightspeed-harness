@@ -385,16 +385,20 @@ fn tooling_replays_from_the_log_and_stays_inside_its_tenant() {
         for (n, spec) in every_kind().into_iter().enumerate() {
             ok(run(&hub, define_cutter(&format!("c{n}"), spec)));
         }
-        library(&hub);
+        shop_floor(&hub);
         ok(run(&hub, assemble("t1", "em6-001", 30.0)));
         ok(run(&hub, measure("t1", 70.2)));
         ok(run(&hub, measure("t1", 70.01)));
+        ok(run(&hub, load("t1", "mill-1", 2)));
+        ok(run(&hub, assemble("t2", "em6-002", 30.0)));
+        ok(run(&hub, dismantle("t2")));
         hub.state(&staff().tenant).unwrap()
     };
     let reopened = hub(dir.path());
     assert_eq!(reopened.verify(&staff().tenant).unwrap(), live);
     assert_eq!(live.tooling.cutters.len(), 10);
-    assert_eq!(live.tooling.assemblies.len(), 1);
+    assert_eq!(live.tooling.assemblies.len(), 2);
+    assert_eq!(live.tooling.occupant("mill-1", 2), Some(&tool("t1")));
     let other = TenantId::parse("globex").unwrap();
     assert!(reopened.state(&other).unwrap().tooling.is_empty());
 }
@@ -677,4 +681,209 @@ fn a_measurement_can_name_stored_evidence_and_each_bad_one_is_refused() {
         &run(&hub, measure("t9", 70.0)),
         "tool assembly t9 was not found",
     );
+}
+
+fn declare_machine(hub: &Hub, name: &str, material: &str) {
+    let content: harness_core::shop::MachineProfile = serde_json::from_value(json!({
+        "name": name, "travel_mm": [300.0, 200.0, 150.0], "materials": [material],
+        "tools": [{"diameter_mm": 6.0, "reach_mm": 20.0}]
+    }))
+    .unwrap();
+    ok(hub.execute(&staff(), Command::DeclareMachineProfile { content }));
+}
+
+fn capacity_json() -> Value {
+    json!({"changer": "automatic", "stations": 6, "max_gauge_length_mm": 120.0,
+           "max_tool_diameter_mm": 12.0, "max_mass_g": 1500.0, "spindle_interface": "BT30"})
+}
+
+fn capacity(machine: &str, value: Value) -> ToolingCommand {
+    ToolingCommand::DeclareCapacity {
+        machine: machine.into(),
+        spec: serde_json::from_value(value).unwrap(),
+    }
+}
+
+fn load(id: &str, machine: &str, station: u32) -> ToolingCommand {
+    ToolingCommand::Load {
+        assembly: tool(id),
+        machine: machine.into(),
+        station,
+    }
+}
+
+fn unload(id: &str) -> ToolingCommand {
+    ToolingCommand::Unload { assembly: tool(id) }
+}
+
+fn dismantle(id: &str) -> ToolingCommand {
+    ToolingCommand::Dismantle {
+        assembly: tool(id),
+        reason: "collet changed".into(),
+    }
+}
+
+/// The library, with `mill-1` declared and given the standard capacity.
+fn shop_floor(hub: &Hub) {
+    library(hub);
+    declare_machine(hub, "mill-1", "6061");
+    ok(run(hub, capacity("mill-1", capacity_json())));
+}
+
+#[test]
+fn a_tool_is_loaded_into_one_station_and_unloading_frees_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    shop_floor(&hub);
+    ok(run(&hub, assemble("t1", "em6-001", 30.0)));
+    let result = ok(run(&hub, load("t1", "mill-1", 1)));
+    assert_eq!(result.metadata["station"], json!(1));
+    assert!(result.findings[0].contains("not been measured"));
+    let state = hub.state(&staff().tenant).unwrap();
+    assert_eq!(state.tooling.occupant("mill-1", 1), Some(&tool("t1")));
+    ok(run(&hub, unload("t1")));
+    let state = hub.state(&staff().tenant).unwrap();
+    assert_eq!(state.tooling.occupant("mill-1", 1), None);
+    ok(run(&hub, load("t1", "mill-1", 6)));
+}
+
+#[test]
+fn each_impossible_loading_is_refused_with_its_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    library(&hub);
+    declare_machine(&hub, "mill-1", "6061");
+    declare_machine(&hub, "mill-2", "6061");
+    ok(run(&hub, assemble("t1", "em6-001", 30.0)));
+    ok(run(&hub, assemble("t2", "em6-002", 30.0)));
+    ok(run(
+        &hub,
+        assemble_with(
+            "t3",
+            with(assembly_json("em6-003", 30.0), json!({"mass_g": null})),
+        ),
+    ));
+    let mut cases = vec![
+        (load("t1", "mill-1", 1), "mill-1 has no tool capacity"),
+        (
+            capacity("mill-9", capacity_json()),
+            "machine profile mill-9 was not found",
+        ),
+        (
+            capacity("mill-1", with(capacity_json(), json!({"stations": 0}))),
+            "stations",
+        ),
+        (
+            capacity("mill-1", with(capacity_json(), json!({"max_mass_g": 0.0}))),
+            "max_mass_g",
+        ),
+    ];
+    for (command, needle) in cases.drain(..) {
+        let before = seq(&hub);
+        refused(&run(&hub, command), needle);
+        assert_eq!(seq(&hub), before);
+    }
+    ok(run(&hub, capacity("mill-1", capacity_json())));
+    ok(run(&hub, load("t1", "mill-1", 1)));
+    let tight = |changes: Value| capacity("mill-2", with(capacity_json(), changes));
+    let cases = vec![
+        (load("t2", "mill-1", 0), "outside stations 1 to 6"),
+        (load("t2", "mill-1", 7), "outside stations 1 to 6"),
+        (
+            load("t2", "mill-1", 1),
+            "station 1 of mill-1 already holds t1",
+        ),
+        (load("t1", "mill-1", 2), "already in station 1 of mill-1"),
+        (load("t3", "mill-1", 2), "states no mass"),
+        (load("t9", "mill-1", 2), "tool assembly t9 was not found"),
+        (unload("t2"), "t2 is not loaded"),
+        (dismantle("t1"), "unload it first"),
+        (
+            capacity(
+                "mill-1",
+                with(capacity_json(), json!({"max_gauge_length_mm": 60.0})),
+            ),
+            "t1 in station 1 would no longer fit",
+        ),
+        (capacity("mill-1", capacity_json()), "already current"),
+    ];
+    for (command, needle) in cases {
+        let before = seq(&hub);
+        refused(&run(&hub, command), needle);
+        assert_eq!(seq(&hub), before);
+    }
+    // One machine at a time, each with one limit that t2 breaks.
+    for (changes, needle) in [
+        (
+            json!({"max_gauge_length_mm": 60.0}),
+            "70 mm long, more than the machine's 60 mm limit",
+        ),
+        (
+            json!({"max_tool_diameter_mm": 5.0}),
+            "6 mm across, more than the machine's 5 mm limit",
+        ),
+        (
+            json!({"max_mass_g": 500.0}),
+            "weighs 860 g, more than the machine's 500 g limit",
+        ),
+        (
+            json!({"spindle_interface": "ISO20"}),
+            "holder is BT30, and the machine's spindle takes ISO20",
+        ),
+    ] {
+        ok(run(&hub, tight(changes)));
+        let before = seq(&hub);
+        refused(&run(&hub, load("t2", "mill-2", 1)), needle);
+        assert_eq!(seq(&hub), before);
+    }
+    // Shrinking mill-1 below an occupied station is refused too.
+    ok(run(&hub, unload("t1")));
+    ok(run(&hub, load("t1", "mill-1", 5)));
+    refused(
+        &run(
+            &hub,
+            capacity("mill-1", with(capacity_json(), json!({"stations": 4}))),
+        ),
+        "t1 in station 5 would no longer fit",
+    );
+}
+
+#[test]
+fn a_redeclared_machine_profile_makes_its_capacity_stale_until_declared_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    shop_floor(&hub);
+    ok(run(&hub, assemble("t1", "em6-001", 30.0)));
+    declare_machine(&hub, "mill-1", "brass");
+    refused(
+        &run(&hub, load("t1", "mill-1", 1)),
+        "declared again after its tool capacity",
+    );
+    // The same capacity, declared against the new profile, is accepted.
+    ok(run(&hub, capacity("mill-1", capacity_json())));
+    ok(run(&hub, load("t1", "mill-1", 1)));
+    let state = hub.state(&staff().tenant).unwrap();
+    assert_eq!(state.tooling.capacities["mill-1"].len(), 2);
+}
+
+#[test]
+fn a_dismantled_assembly_takes_no_more_changes_and_frees_its_cutter() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    shop_floor(&hub);
+    ok(run(&hub, assemble("t1", "em6-001", 30.0)));
+    ok(run(&hub, dismantle("t1")));
+    for command in [
+        load("t1", "mill-1", 1),
+        measure("t1", 70.0),
+        dismantle("t1"),
+    ] {
+        refused(&run(&hub, command), "t1 is dismantled");
+    }
+    // The cutter goes into a new assembly at a longer stick-out.
+    let result = ok(run(&hub, assemble("t1b", "em6-001", 32.0)));
+    assert!(result.findings[0].contains("carry over"), "{result:#?}");
+    let state = hub.state(&staff().tenant).unwrap();
+    let serial = &state.tooling.serials[&harness_core::CutterSerial::parse("em6-001").unwrap()];
+    assert_eq!(serial.assemblies, [tool("t1"), tool("t1b")]);
 }
