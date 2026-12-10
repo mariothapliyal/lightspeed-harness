@@ -1,14 +1,14 @@
 ---
 title: "Harness: multi-axis machining engine"
 status: Current
-last_updated_utc: "2026-11-29"
+last_updated_utc: "2026-12-09"
 ---
 
 # Multi-axis machining engine
 
 The harness includes its own machining engine covering 3-axis, 4-axis, 3+2 (positional 5-axis) and full simultaneous 5-axis. This is in scope from the start, by Mario's decision. It is built in-house.
 
-Steps 1–3 are built in `crates/harness-kinematics`. They have not been checked against a real machine, external simulator or controller. Steps 4 onward are design only.
+Steps 1–3 are built in `crates/harness-kinematics` and step 4's 3-axis CAM pipeline, ISO postprocessor, independent G-code decoder and release gate are built in `crates/harness-cam` (camlib comparator runs and hub/CLI wiring remain). They have not been checked against a real machine, external simulator or controller. Steps 5 onward are design only.
 
 ## Why build it
 
@@ -133,6 +133,17 @@ For a rectangular blank and protected target, use `Stock::box_with_refined_targe
 Use the refined check to reject gouges into the declared protected region, not to certify net shape or tolerance. Exact tool–target contact still blocks. If a nominal finishing pass needs to touch the finished surface, declare where cutting is allowed within the job's tolerance; any material outside the protected region is not checked for gouges. Choose the grid and motion subdivisions for the declared clearances, and do not interpret a cell edge length as a physical error bound. `compare_target` reports grid-level missing and leftover material on matching grids, not part conformance.
 
 `cargo test -p harness-kinematics --test verify` uses synthetic declarations, not X1 specifications. A Ø6 mm cutter sweeping a 60 × 40 × 20 mm blank clears the rectangular protected face at 0.1 mm and witnesses a 0.1 mm gouge with a 0.08 mm cell limit in a 0.25 mm band; a 2.5 mm uniform grid reports both as possible contact. The suite also checks rotary collisions between clear endpoints, body clearances under tilt and shared rotation, rapid and excessive-feed cuts, and a translating table fixture contacting a fixed base body. It does not establish actual X1 axis sides, limits, geometry or work offsets, any simulator or controller behaviour, controller feed modes or TCP, fixture compliance, cutting loads, general CAD target ingestion, or an integrated export gate.
+
+### Step 4: 3-axis CAM pipeline, ISO post, independent decoder and release gate
+
+`crates/harness-cam` implements Stages 1 through 9 of [CAM and verification](06-cam-and-verification.md) and the eight-condition [release gate](09-safety-and-release.md) as a standalone Rust crate over `harness-kinematics` and `harness-cutting`:
+
+- **Manifest compiler (`manifest.rs`):** requires explicit tenant, revision digest, machine profile and axis speed limits, spindle limits, controller dialect (`IsoRs274`, `G54`–`G59`, decimal precisions, `G43` policy), work offset, box or round-bar stock blank, minimum-material (`inner`) and maximum-material (`outer`) target envelopes, fixture envelopes, tool assemblies and operations, producing a canonical SHA-256 `CompiledManifest`.
+- **3-axis planners (`plan.rs`):** multi-depth facing (`Face`), center-outward offset-ring rectangular pocketing (`PocketRect`), outside-inward boss contouring (`ContourRect`), and single-pass or peck drilling (`Drill`) with separated safe-plane XY and vertical Z rapids, paired with `harness-cutting` force, power, torque and Timoshenko tool-deflection metrics.
+- **Simulation, post, independent decode & Stage 8 re-verify (`verify.rs`, `post.rs`, `decode.rs`):** replays planned moves through `VerificationSetup`, posts explicit ISO 6983 / RS-274 G-code with no canned cycles, parses the posted G-code back with a separate lexer and modal interpreter, verifies plan agreement within the declared quantization floor, and replays the decoded motion through stock and collision verification.
+- **Release gate (`gate.rs`):** enforces all eight release conditions against exact hashes, permits named-person finding acceptances only for non-uncertain findings, enforces `A0`–`A3` autonomy rules and four-step ordered machine/post qualification, and outputs the NC program, setup sheet and evidence bundle only when every condition holds.
+
+`cargo test -p harness-cam` exercises canonical hashing, zero-default refusals, all four 3-axis strategies, cutting-physics findings, hand-calculated facing stock volume on a refined target grid, multi-tool and indexed 5-axis jobs, tampered G-code coordinates and feed rates, planted fixture collisions and target gouges, and all eight release gate conditions. Side-by-side camlib comparator jobs and hub/CLI persistence commands are not built yet.
 
 ## ToolDance X1 4-axis kit
 

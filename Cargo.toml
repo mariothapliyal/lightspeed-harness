@@ -9,6 +9,7 @@ members = [
     "crates/harness-measurements",
     "crates/harness-cutting",
     "crates/harness-experiment-design",
+    "crates/harness-cam",
 ]
 
 [workspace.package]

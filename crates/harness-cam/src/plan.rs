@@ -1,0 +1,819 @@
+//! Stage 3: Deterministic 3-axis operation planners built on the 5-axis kinematic solver.
+//!
+//! Supported strategies:
+//! - [`Strategy3Axis::Face`]: multi-depth bidirectional zig-zag facing with air overhang
+//! - [`Strategy3Axis::PocketRect`]: multi-depth center-outward offset-ring pocket clearing
+//! - [`Strategy3Axis::ContourRect`]: multi-depth outside-inward rectangular boss contouring
+//! - [`Strategy3Axis::Drill`]: single-pass and peck drilling with explicit rapid or feed retract
+//!
+//! Rapid moves are strictly separated into vertical Z rapids and safe-plane XY
+//! rapids (`Z >= clearance_z_mm`) so dog-leg rapid interpolation on a real
+//! controller stays inside the clearance plane and axial retracts out of cuts
+//! stay collinear with the tool axis.
+
+use harness_core::canonical;
+use harness_core::ids::Digest;
+use harness_cutting::{
+    cutting_power_kw, mean_tangential_force_n, peak_cutting_forces_n, spindle_torque_n_m,
+    tip_deflection_with_shear_mm, tooth_passing_frequency_hz, CutMetrics, CuttingError, MillingCut,
+    PeakCuttingForces, SpecificCuttingForce,
+};
+use harness_kinematics::{
+    verify::{MotionMode, MoveKind},
+    JointPose, ToolPose, Vec3,
+};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::manifest::{
+    CompiledManifest, CompiledTool, DrillRetract, MaterialCuttingDeclaration, MillingDirection,
+    OperationDeclaration, Strategy3Axis,
+};
+use crate::motion::{compute_move_duration_s, joints_differ, solve_part_pose, MotionSolveError};
+
+#[derive(Debug, Error)]
+pub enum PlanError {
+    #[error("operation {op_id:?} references missing compiled tool {tool_id:?}")]
+    MissingTool { op_id: String, tool_id: String },
+    #[error("operation {op_id:?} kinematic failure: {source}")]
+    Motion {
+        op_id: String,
+        source: MotionSolveError,
+    },
+    #[error("operation {op_id:?} cutting physics error: {source}")]
+    CuttingPhysics { op_id: String, source: CuttingError },
+    #[error("operation {op_id:?} generated zero moves")]
+    EmptyOperation { op_id: String },
+    #[error("canonical digest failure: {0}")]
+    Canonical(String),
+}
+
+/// Serializable move kind (`G00` rapid traverse vs `G01` feed cut).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlannedMoveKind {
+    RapidTraverse,
+    FeedCut,
+}
+
+impl PlannedMoveKind {
+    pub fn kinematics_kind(self) -> MoveKind {
+        match self {
+            Self::RapidTraverse => MoveKind::Traverse,
+            Self::FeedCut => MoveKind::Cut,
+        }
+    }
+
+    pub fn kinematics_mode(self) -> MotionMode {
+        match self {
+            Self::RapidTraverse => MotionMode::Rapid,
+            Self::FeedCut => MotionMode::Feed,
+        }
+    }
+}
+
+/// One planned, kinematically solved joint-linear move.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlannedMove {
+    pub index: usize,
+    pub kind: PlannedMoveKind,
+    pub start_part_tip_mm: Vec3,
+    pub end_part_tip_mm: Vec3,
+    pub tool_axis_part: Vec3,
+    pub start_joints: JointPose,
+    pub end_joints: JointPose,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feed_mm_min: Option<f64>,
+    pub duration_s: f64,
+    pub near_pole: bool,
+    pub singular: bool,
+}
+
+/// Cutting physics summary for one planned operation, derived from `harness-cutting`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OperationCuttingSummary {
+    pub axial_passes: u32,
+    pub actual_stepdown_mm: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_radial_engagement_mm: Option<f64>,
+    pub tooth_passing_frequency_hz: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<CutMetrics>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cutting_power_kw: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spindle_torque_nm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_forces: Option<PeakCuttingForces>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tip_deflection_mm: Option<f64>,
+}
+
+/// Planned toolpath and cutting summary for one operation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlannedOperation {
+    pub operation_id: String,
+    pub tool_record_id: String,
+    pub tool_number: u32,
+    pub spindle_rpm: f64,
+    pub max_feed_mm_min: f64,
+    pub max_plunge_feed_mm_min: f64,
+    pub home_joints: JointPose,
+    pub cutting_summary: OperationCuttingSummary,
+    pub moves: Vec<PlannedMove>,
+}
+
+/// Complete planned job across all operations, identified by its canonical SHA-256 digest.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlannedJob {
+    pub manifest_digest: Digest,
+    pub plan_digest: Digest,
+    pub estimated_cycle_time_s: f64,
+    pub operations: Vec<PlannedOperation>,
+}
+
+#[derive(Serialize)]
+struct PlanHashPayload<'a> {
+    manifest_digest: &'a Digest,
+    operations: &'a [PlannedOperation],
+}
+
+#[derive(Clone, Copy)]
+struct Waypoint {
+    kind: PlannedMoveKind,
+    tip_mm: Vec3,
+    feed_mm_min: Option<f64>,
+}
+
+/// Plans all declared 3-axis operations in `compiled`, solving every waypoint
+/// through `harness-kinematics` and computing `harness-cutting` physics metrics.
+pub fn plan_job(compiled: &CompiledManifest) -> Result<PlannedJob, PlanError> {
+    let manifest = compiled.manifest();
+    let mut planned_ops = Vec::with_capacity(manifest.operations.len());
+    let mut total_time_s = 0.0_f64;
+
+    for op in &manifest.operations {
+        let tool =
+            compiled
+                .tool_by_id(&op.tool_record_id)
+                .ok_or_else(|| PlanError::MissingTool {
+                    op_id: op.id.clone(),
+                    tool_id: op.tool_record_id.clone(),
+                })?;
+
+        let planned = plan_single_operation(compiled, op, tool)?;
+        for mv in &planned.moves {
+            total_time_s += mv.duration_s;
+        }
+        planned_ops.push(planned);
+    }
+
+    let payload = PlanHashPayload {
+        manifest_digest: compiled.digest(),
+        operations: &planned_ops,
+    };
+    let plan_digest =
+        canonical::digest(&payload).map_err(|e| PlanError::Canonical(e.to_string()))?;
+
+    Ok(PlannedJob {
+        manifest_digest: compiled.digest().clone(),
+        plan_digest,
+        estimated_cycle_time_s: total_time_s,
+        operations: planned_ops,
+    })
+}
+
+fn equal_z_levels(top_z_mm: f64, bottom_z_mm: f64, max_stepdown_mm: f64) -> (Vec<f64>, f64) {
+    let depth = top_z_mm - bottom_z_mm;
+    let count = ((depth / max_stepdown_mm) - 1e-12).ceil().max(1.0) as u32;
+    let step = depth / f64::from(count);
+    let levels = (1..=count)
+        .map(|k| {
+            if k == count {
+                bottom_z_mm
+            } else {
+                top_z_mm - step * f64::from(k)
+            }
+        })
+        .collect();
+    (levels, step)
+}
+
+fn compute_cutting_summary(
+    op: &OperationDeclaration,
+    tool: &CompiledTool,
+    material: Option<&MaterialCuttingDeclaration>,
+    axial_passes: u32,
+    actual_stepdown_mm: f64,
+    max_radial_engagement_mm: Option<f64>,
+) -> Result<OperationCuttingSummary, PlanError> {
+    let tpf = tooth_passing_frequency_hz(tool.declaration.flutes, op.cutting.spindle_rpm).map_err(
+        |source| PlanError::CuttingPhysics {
+            op_id: op.id.clone(),
+            source,
+        },
+    )?;
+
+    let Some(radial_mm) = max_radial_engagement_mm else {
+        return Ok(OperationCuttingSummary {
+            axial_passes,
+            actual_stepdown_mm,
+            max_radial_engagement_mm: None,
+            tooth_passing_frequency_hz: tpf,
+            metrics: None,
+            cutting_power_kw: None,
+            spindle_torque_nm: None,
+            peak_forces: None,
+            tip_deflection_mm: None,
+        });
+    };
+
+    let cut = MillingCut {
+        tool_diameter_mm: tool.declaration.nominal_diameter_mm,
+        flutes: tool.declaration.flutes,
+        spindle_rpm: op.cutting.spindle_rpm,
+        feed_mm_min: op.cutting.feed_mm_min,
+        radial_engagement_mm: radial_mm,
+        axial_depth_mm: actual_stepdown_mm,
+    };
+    let map_cut = |source: CuttingError| PlanError::CuttingPhysics {
+        op_id: op.id.clone(),
+        source,
+    };
+    let metrics = cut.metrics().map_err(map_cut)?;
+
+    let (power, torque, peak, deflection) = if let Some(mat) = material {
+        let kc_mean = SpecificCuttingForce::kienzle(
+            mat.kc1_1_n_mm2,
+            mat.kienzle_mc,
+            metrics.mean_chip_thickness_mm,
+        )
+        .map_err(map_cut)?;
+        let power_kw =
+            cutting_power_kw(metrics.material_removal_rate_cm3_min, kc_mean).map_err(map_cut)?;
+        let f_mean =
+            mean_tangential_force_n(power_kw, metrics.surface_speed_m_min).map_err(map_cut)?;
+        let torque_nm =
+            spindle_torque_n_m(f_mean, tool.declaration.nominal_diameter_mm).map_err(map_cut)?;
+        let kc_max = SpecificCuttingForce::kienzle_at_max(
+            mat.kc1_1_n_mm2,
+            mat.kienzle_mc,
+            metrics.max_chip_thickness_mm,
+        )
+        .map_err(map_cut)?;
+        let peak_forces = peak_cutting_forces_n(
+            &cut,
+            kc_max,
+            mat.radial_to_tangential_ratio,
+            mat.edge_force_n_per_mm,
+        )
+        .map_err(map_cut)?;
+        let defl = if tool.declaration.structural_sections.is_empty() {
+            None
+        } else {
+            Some(
+                tip_deflection_with_shear_mm(
+                    peak_forces.resultant_n,
+                    &tool.declaration.structural_sections,
+                )
+                .map_err(map_cut)?,
+            )
+        };
+        (Some(power_kw), Some(torque_nm), Some(peak_forces), defl)
+    } else {
+        (None, None, None, None)
+    };
+
+    Ok(OperationCuttingSummary {
+        axial_passes,
+        actual_stepdown_mm,
+        max_radial_engagement_mm: Some(radial_mm),
+        tooth_passing_frequency_hz: tpf,
+        metrics: Some(metrics),
+        cutting_power_kw: power,
+        spindle_torque_nm: torque,
+        peak_forces: peak,
+        tip_deflection_mm: deflection,
+    })
+}
+
+fn plan_single_operation(
+    compiled: &CompiledManifest,
+    op: &OperationDeclaration,
+    tool: &CompiledTool,
+) -> Result<PlannedOperation, PlanError> {
+    let manifest = compiled.manifest();
+    let home = manifest.home_position_part_mm;
+    let axis = manifest.tool_axis_part;
+
+    let home_solved = solve_part_pose(
+        compiled.machine(),
+        &tool.assembly,
+        &manifest.work_offset,
+        ToolPose { tip_mm: home, axis },
+        None,
+    )
+    .map_err(|source| PlanError::Motion {
+        op_id: op.id.clone(),
+        source,
+    })?;
+
+    let mut waypoints = Vec::new();
+    let summary = match &op.strategy {
+        Strategy3Axis::Face {
+            min_xy_mm,
+            max_xy_mm,
+            bottom_z_mm,
+            max_stepdown_mm,
+            stepover_mm,
+            overhang_mm,
+        } => {
+            let (z_levels, actual_ap) =
+                equal_z_levels(op.heights.top_z_mm, *bottom_z_mm, *max_stepdown_mm);
+            let span_y = max_xy_mm[1] - min_xy_mm[1];
+            let y_intervals = ((span_y / *stepover_mm) - 1e-12).ceil().max(1.0) as u32;
+            let actual_ae = span_y / f64::from(y_intervals);
+            let x_lo = min_xy_mm[0] - *overhang_mm;
+            let x_hi = max_xy_mm[0] + *overhang_mm;
+
+            for (level_idx, &z_cut) in z_levels.iter().enumerate() {
+                let first_y = min_xy_mm[1];
+                if level_idx == 0 {
+                    // Move XY at home.z first, then step down to clearance_z_mm.
+                    waypoints.push(Waypoint {
+                        kind: PlannedMoveKind::RapidTraverse,
+                        tip_mm: Vec3(x_lo, first_y, home.2),
+                        feed_mm_min: None,
+                    });
+                    waypoints.push(Waypoint {
+                        kind: PlannedMoveKind::RapidTraverse,
+                        tip_mm: Vec3(x_lo, first_y, op.heights.clearance_z_mm),
+                        feed_mm_min: None,
+                    });
+                } else {
+                    waypoints.push(Waypoint {
+                        kind: PlannedMoveKind::RapidTraverse,
+                        tip_mm: Vec3(x_lo, first_y, op.heights.clearance_z_mm),
+                        feed_mm_min: None,
+                    });
+                }
+                waypoints.push(Waypoint {
+                    kind: PlannedMoveKind::RapidTraverse,
+                    tip_mm: Vec3(x_lo, first_y, op.heights.retract_z_mm),
+                    feed_mm_min: None,
+                });
+                waypoints.push(Waypoint {
+                    kind: PlannedMoveKind::FeedCut,
+                    tip_mm: Vec3(x_lo, first_y, z_cut),
+                    feed_mm_min: Some(op.cutting.plunge_feed_mm_min),
+                });
+
+                for pass in 0..=y_intervals {
+                    let y = if pass == y_intervals {
+                        max_xy_mm[1]
+                    } else {
+                        min_xy_mm[1] + actual_ae * f64::from(pass)
+                    };
+                    if pass > 0 {
+                        let cur_x = if !pass.is_multiple_of(2) { x_hi } else { x_lo };
+                        waypoints.push(Waypoint {
+                            kind: PlannedMoveKind::FeedCut,
+                            tip_mm: Vec3(cur_x, y, z_cut),
+                            feed_mm_min: Some(op.cutting.feed_mm_min),
+                        });
+                    }
+                    let target_x = if pass.is_multiple_of(2) { x_hi } else { x_lo };
+                    waypoints.push(Waypoint {
+                        kind: PlannedMoveKind::FeedCut,
+                        tip_mm: Vec3(target_x, y, z_cut),
+                        feed_mm_min: Some(op.cutting.feed_mm_min),
+                    });
+                }
+
+                let end_x = if y_intervals.is_multiple_of(2) {
+                    x_hi
+                } else {
+                    x_lo
+                };
+                waypoints.push(Waypoint {
+                    kind: PlannedMoveKind::RapidTraverse,
+                    tip_mm: Vec3(end_x, max_xy_mm[1], op.heights.clearance_z_mm),
+                    feed_mm_min: None,
+                });
+            }
+
+            let max_ae = actual_ae.min(tool.declaration.nominal_diameter_mm);
+            compute_cutting_summary(
+                op,
+                tool,
+                manifest.material_cutting.as_ref(),
+                z_levels.len() as u32,
+                actual_ap,
+                Some(max_ae),
+            )?
+        }
+        Strategy3Axis::PocketRect {
+            min_xy_mm,
+            max_xy_mm,
+            bottom_z_mm,
+            max_stepdown_mm,
+            stepover_mm,
+            radial_stock_to_leave_mm,
+            axial_stock_to_leave_mm,
+            direction,
+        } => {
+            let eff_bottom = *bottom_z_mm + *axial_stock_to_leave_mm;
+            let (z_levels, actual_ap) =
+                equal_z_levels(op.heights.top_z_mm, eff_bottom, *max_stepdown_mm);
+            let r_outer =
+                tool.max_cutter_radius_mm + tool.declaration.cutter_radial_tolerance_mm[1];
+            let eff_min_x = min_xy_mm[0] + *radial_stock_to_leave_mm + r_outer;
+            let eff_max_x = max_xy_mm[0] - *radial_stock_to_leave_mm - r_outer;
+            let eff_min_y = min_xy_mm[1] + *radial_stock_to_leave_mm + r_outer;
+            let eff_max_y = max_xy_mm[1] - *radial_stock_to_leave_mm - r_outer;
+
+            let cx = 0.5 * (eff_min_x + eff_max_x);
+            let cy = 0.5 * (eff_min_y + eff_max_y);
+            let rx = 0.5 * (eff_max_x - eff_min_x);
+            let ry = 0.5 * (eff_max_y - eff_min_y);
+            let r_max = rx.max(ry);
+            let n_rings = if r_max <= 1e-12 {
+                0u32
+            } else {
+                ((r_max / *stepover_mm) - 1e-12).ceil().max(1.0) as u32
+            };
+            let ring_step = if n_rings == 0 {
+                0.0
+            } else {
+                r_max / f64::from(n_rings)
+            };
+
+            for (level_idx, &z_cut) in z_levels.iter().enumerate() {
+                let inset0 = f64::from(n_rings) * ring_step;
+                let hx0 = (rx - inset0).max(0.0);
+                let hy0 = (ry - inset0).max(0.0);
+                let start_x = cx - hx0;
+                let start_y = cy - hy0;
+
+                if level_idx == 0 {
+                    waypoints.push(Waypoint {
+                        kind: PlannedMoveKind::RapidTraverse,
+                        tip_mm: Vec3(start_x, start_y, home.2),
+                        feed_mm_min: None,
+                    });
+                    waypoints.push(Waypoint {
+                        kind: PlannedMoveKind::RapidTraverse,
+                        tip_mm: Vec3(start_x, start_y, op.heights.clearance_z_mm),
+                        feed_mm_min: None,
+                    });
+                } else {
+                    waypoints.push(Waypoint {
+                        kind: PlannedMoveKind::RapidTraverse,
+                        tip_mm: Vec3(start_x, start_y, op.heights.clearance_z_mm),
+                        feed_mm_min: None,
+                    });
+                }
+                waypoints.push(Waypoint {
+                    kind: PlannedMoveKind::RapidTraverse,
+                    tip_mm: Vec3(start_x, start_y, op.heights.retract_z_mm),
+                    feed_mm_min: None,
+                });
+                waypoints.push(Waypoint {
+                    kind: PlannedMoveKind::FeedCut,
+                    tip_mm: Vec3(start_x, start_y, z_cut),
+                    feed_mm_min: Some(op.cutting.plunge_feed_mm_min),
+                });
+
+                // Initial central spine (if oblong)
+                if hx0 > 1e-12 || hy0 > 1e-12 {
+                    waypoints.push(Waypoint {
+                        kind: PlannedMoveKind::FeedCut,
+                        tip_mm: Vec3(cx + hx0, cy + hy0, z_cut),
+                        feed_mm_min: Some(op.cutting.feed_mm_min),
+                    });
+                }
+
+                let mut last_xy = (cx + hx0, cy + hy0);
+                for k in 1..=n_rings {
+                    let inset = f64::from(n_rings - k) * ring_step;
+                    let hx = (rx - inset).max(0.0);
+                    let hy = (ry - inset).max(0.0);
+                    let (x0, x1) = (cx - hx, cx + hx);
+                    let (y0, y1) = (cy - hy, cy + hy);
+                    // Internal pocket with right-hand M03 spindle:
+                    // Climb = CCW, Conventional = CW.
+                    let corners = match direction {
+                        MillingDirection::Climb => {
+                            [(x1, y0), (x1, y1), (x0, y1), (x0, y0), (x1, y0)]
+                        }
+                        MillingDirection::Conventional => {
+                            [(x1, y0), (x0, y0), (x0, y1), (x1, y1), (x1, y0)]
+                        }
+                    };
+                    for &(px, py) in &corners {
+                        waypoints.push(Waypoint {
+                            kind: PlannedMoveKind::FeedCut,
+                            tip_mm: Vec3(px, py, z_cut),
+                            feed_mm_min: Some(op.cutting.feed_mm_min),
+                        });
+                        last_xy = (px, py);
+                    }
+                }
+
+                waypoints.push(Waypoint {
+                    kind: PlannedMoveKind::RapidTraverse,
+                    tip_mm: Vec3(last_xy.0, last_xy.1, op.heights.clearance_z_mm),
+                    feed_mm_min: None,
+                });
+            }
+
+            // Initial spine/ring in a solid pocket slots at full cutter diameter.
+            let max_ae = if r_max > 1e-12 {
+                Some(tool.declaration.nominal_diameter_mm)
+            } else {
+                None
+            };
+            compute_cutting_summary(
+                op,
+                tool,
+                manifest.material_cutting.as_ref(),
+                z_levels.len() as u32,
+                actual_ap,
+                max_ae,
+            )?
+        }
+        Strategy3Axis::ContourRect {
+            boss_min_xy_mm,
+            boss_max_xy_mm,
+            bottom_z_mm,
+            max_stepdown_mm,
+            radial_offset_passes,
+            stepover_mm,
+            radial_stock_to_leave_mm,
+            axial_stock_to_leave_mm,
+            direction,
+        } => {
+            let eff_bottom = *bottom_z_mm + *axial_stock_to_leave_mm;
+            let (z_levels, actual_ap) =
+                equal_z_levels(op.heights.top_z_mm, eff_bottom, *max_stepdown_mm);
+            let r_outer =
+                tool.max_cutter_radius_mm + tool.declaration.cutter_radial_tolerance_mm[1];
+            let base_offset = r_outer + *radial_stock_to_leave_mm;
+
+            for (level_idx, &z_cut) in z_levels.iter().enumerate() {
+                for pass_idx in (0..*radial_offset_passes).rev() {
+                    let offset = base_offset + f64::from(pass_idx) * (*stepover_mm);
+                    let x0 = boss_min_xy_mm[0] - offset;
+                    let x1 = boss_max_xy_mm[0] + offset;
+                    let y0 = boss_min_xy_mm[1] - offset;
+                    let y1 = boss_max_xy_mm[1] + offset;
+
+                    let first_pass_of_level = pass_idx + 1 == *radial_offset_passes;
+                    if first_pass_of_level {
+                        if level_idx == 0 {
+                            waypoints.push(Waypoint {
+                                kind: PlannedMoveKind::RapidTraverse,
+                                tip_mm: Vec3(x0, y0, home.2),
+                                feed_mm_min: None,
+                            });
+                            waypoints.push(Waypoint {
+                                kind: PlannedMoveKind::RapidTraverse,
+                                tip_mm: Vec3(x0, y0, op.heights.clearance_z_mm),
+                                feed_mm_min: None,
+                            });
+                        } else {
+                            waypoints.push(Waypoint {
+                                kind: PlannedMoveKind::RapidTraverse,
+                                tip_mm: Vec3(x0, y0, op.heights.clearance_z_mm),
+                                feed_mm_min: None,
+                            });
+                        }
+                        waypoints.push(Waypoint {
+                            kind: PlannedMoveKind::RapidTraverse,
+                            tip_mm: Vec3(x0, y0, op.heights.retract_z_mm),
+                            feed_mm_min: None,
+                        });
+                        waypoints.push(Waypoint {
+                            kind: PlannedMoveKind::FeedCut,
+                            tip_mm: Vec3(x0, y0, z_cut),
+                            feed_mm_min: Some(op.cutting.plunge_feed_mm_min),
+                        });
+                    } else {
+                        waypoints.push(Waypoint {
+                            kind: PlannedMoveKind::FeedCut,
+                            tip_mm: Vec3(x0, y0, z_cut),
+                            feed_mm_min: Some(op.cutting.feed_mm_min),
+                        });
+                    }
+
+                    // External boss with right-hand M03 spindle:
+                    // Climb = CW, Conventional = CCW.
+                    let loop_pts = match direction {
+                        MillingDirection::Climb => [(x0, y1), (x1, y1), (x1, y0), (x0, y0)],
+                        MillingDirection::Conventional => [(x1, y0), (x1, y1), (x0, y1), (x0, y0)],
+                    };
+                    for &(px, py) in &loop_pts {
+                        waypoints.push(Waypoint {
+                            kind: PlannedMoveKind::FeedCut,
+                            tip_mm: Vec3(px, py, z_cut),
+                            feed_mm_min: Some(op.cutting.feed_mm_min),
+                        });
+                    }
+
+                    if pass_idx == 0 {
+                        waypoints.push(Waypoint {
+                            kind: PlannedMoveKind::RapidTraverse,
+                            tip_mm: Vec3(x0, y0, op.heights.clearance_z_mm),
+                            feed_mm_min: None,
+                        });
+                    }
+                }
+            }
+
+            compute_cutting_summary(
+                op,
+                tool,
+                manifest.material_cutting.as_ref(),
+                z_levels.len() as u32,
+                actual_ap,
+                Some(*stepover_mm),
+            )?
+        }
+        Strategy3Axis::Drill {
+            holes_xy_mm,
+            bottom_z_mm,
+            peck_depth_mm,
+            retract,
+        } => {
+            let total_depth = op.heights.top_z_mm - *bottom_z_mm;
+            let (z_pecks, actual_peck) = match peck_depth_mm {
+                Some(peck) => equal_z_levels(op.heights.top_z_mm, *bottom_z_mm, *peck),
+                None => (vec![*bottom_z_mm], total_depth),
+            };
+
+            for (hole_idx, &[hx, hy]) in holes_xy_mm.iter().enumerate() {
+                if hole_idx == 0 {
+                    waypoints.push(Waypoint {
+                        kind: PlannedMoveKind::RapidTraverse,
+                        tip_mm: Vec3(hx, hy, home.2),
+                        feed_mm_min: None,
+                    });
+                    waypoints.push(Waypoint {
+                        kind: PlannedMoveKind::RapidTraverse,
+                        tip_mm: Vec3(hx, hy, op.heights.clearance_z_mm),
+                        feed_mm_min: None,
+                    });
+                } else {
+                    waypoints.push(Waypoint {
+                        kind: PlannedMoveKind::RapidTraverse,
+                        tip_mm: Vec3(hx, hy, op.heights.clearance_z_mm),
+                        feed_mm_min: None,
+                    });
+                }
+                waypoints.push(Waypoint {
+                    kind: PlannedMoveKind::RapidTraverse,
+                    tip_mm: Vec3(hx, hy, op.heights.retract_z_mm),
+                    feed_mm_min: None,
+                });
+
+                for &z_target in &z_pecks {
+                    waypoints.push(Waypoint {
+                        kind: PlannedMoveKind::FeedCut,
+                        tip_mm: Vec3(hx, hy, z_target),
+                        feed_mm_min: Some(op.cutting.plunge_feed_mm_min),
+                    });
+                    match retract {
+                        DrillRetract::Rapid => {
+                            waypoints.push(Waypoint {
+                                kind: PlannedMoveKind::RapidTraverse,
+                                tip_mm: Vec3(hx, hy, op.heights.retract_z_mm),
+                                feed_mm_min: None,
+                            });
+                        }
+                        DrillRetract::Feed { feed_mm_min } => {
+                            waypoints.push(Waypoint {
+                                kind: PlannedMoveKind::FeedCut,
+                                tip_mm: Vec3(hx, hy, op.heights.retract_z_mm),
+                                feed_mm_min: Some(*feed_mm_min),
+                            });
+                        }
+                    }
+                }
+
+                waypoints.push(Waypoint {
+                    kind: PlannedMoveKind::RapidTraverse,
+                    tip_mm: Vec3(hx, hy, op.heights.clearance_z_mm),
+                    feed_mm_min: None,
+                });
+            }
+
+            compute_cutting_summary(
+                op,
+                tool,
+                manifest.material_cutting.as_ref(),
+                z_pecks.len() as u32,
+                actual_peck,
+                None,
+            )?
+        }
+    };
+
+    // Return vertically to home.z, then XY to home.(x, y) before any tool change or M30.
+    if let Some(last) = waypoints.last().copied() {
+        waypoints.push(Waypoint {
+            kind: PlannedMoveKind::RapidTraverse,
+            tip_mm: Vec3(last.tip_mm.0, last.tip_mm.1, home.2),
+            feed_mm_min: None,
+        });
+    }
+    waypoints.push(Waypoint {
+        kind: PlannedMoveKind::RapidTraverse,
+        tip_mm: home,
+        feed_mm_min: None,
+    });
+
+    // Solve every waypoint sequentially and skip zero-displacement steps.
+    let mut moves = Vec::new();
+    let mut current_tip = home;
+    let mut current_joints = home_solved.joints.clone();
+
+    for wp in waypoints {
+        let solved = solve_part_pose(
+            compiled.machine(),
+            &tool.assembly,
+            &manifest.work_offset,
+            ToolPose {
+                tip_mm: wp.tip_mm,
+                axis,
+            },
+            Some(&current_joints),
+        )
+        .map_err(|source| PlanError::Motion {
+            op_id: op.id.clone(),
+            source,
+        })?;
+
+        if !joints_differ(&current_joints, &solved.joints) {
+            current_tip = wp.tip_mm;
+            continue;
+        }
+
+        let duration_s = compute_move_duration_s(
+            compiled.machine(),
+            &tool.assembly,
+            &manifest.work_offset,
+            &current_joints,
+            &solved.joints,
+            wp.kind.kinematics_mode(),
+            wp.feed_mm_min,
+        )
+        .map_err(|source| PlanError::Motion {
+            op_id: op.id.clone(),
+            source,
+        })?;
+
+        let index = moves.len();
+        moves.push(PlannedMove {
+            index,
+            kind: wp.kind,
+            start_part_tip_mm: current_tip,
+            end_part_tip_mm: wp.tip_mm,
+            tool_axis_part: axis,
+            start_joints: current_joints,
+            end_joints: solved.joints.clone(),
+            feed_mm_min: wp.feed_mm_min,
+            duration_s,
+            near_pole: solved.near_pole,
+            singular: solved.singular,
+        });
+
+        current_tip = wp.tip_mm;
+        current_joints = solved.joints;
+    }
+
+    if moves.is_empty() {
+        return Err(PlanError::EmptyOperation {
+            op_id: op.id.clone(),
+        });
+    }
+
+    let max_feed_mm_min = match &op.strategy {
+        Strategy3Axis::Drill {
+            retract: DrillRetract::Feed { feed_mm_min },
+            ..
+        } => op.cutting.feed_mm_min.max(*feed_mm_min),
+        _ => op.cutting.feed_mm_min,
+    };
+
+    Ok(PlannedOperation {
+        operation_id: op.id.clone(),
+        tool_record_id: op.tool_record_id.clone(),
+        tool_number: tool.declaration.tool_number,
+        spindle_rpm: op.cutting.spindle_rpm,
+        max_feed_mm_min,
+        max_plunge_feed_mm_min: op.cutting.plunge_feed_mm_min,
+        home_joints: home_solved.joints,
+        cutting_summary: summary,
+        moves,
+    })
+}

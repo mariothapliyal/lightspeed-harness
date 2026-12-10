@@ -102,6 +102,7 @@ The design rests on a review of 18 public code bases read at pinned commits, the
 | Measurement readers | Read a measurement or simulation report (CSV or JSON) into named values with units; refuse a missing unit, a non-number or an undeclared kind. Not yet called by the hub |
 | Multi-axis stock model | Tracks definite and possible material in box and round blanks, including undercuts and joint-linear rotary sweeps |
 | Multi-axis verifier | Checks joint-linear moves against declared axis limits, stock, protected target material, tool assembly and attached body envelopes |
+| Phase 4 CAM & release gate | `crates/harness-cam`: canonical job manifest compiler, 3-axis planners (`Face`, `PocketRect`, `ContourRect`, `Drill`), move-by-move stock/collision/cutting-physics verification, ISO RS-274 postprocessor, independent G-code decoder & Stage 8 re-verifier, and the eight-condition release gate (library crate; not yet wired into `lsh`) |
 | Experiment design | Expands a parameter grid (for example stepover x feed) into a bounded, repeatable list of experiment arms (full factorial, OFAT, sampled, Latin hypercube, shuffled, replicated, filtered). Not yet called by the hub |
 | Evidence | Inspections, requirement checks and DFM checks are recorded with reports and the inputs they depend on |
 | Shop declarations and advice | Staff declare versioned machine profiles and a price book; customers can discover machine limits, run DFM and ask for estimated effects of changes |
@@ -111,7 +112,7 @@ The design rests on a review of 18 public code bases read at pinned commits, the
 | Mac app | A macOS app over `lsh`: parts, quotes, the shop, activity and a Products section. Built and tested by `scripts/build_mac_app.sh` and `scripts/test_mac_app.sh` |
 | `lsh` | Command-line client for the hub, including `lsh research` and `lsh run`, and launcher for both customer transports |
 
-The code is Rust, in `crates/harness-core`, `crates/harness-geometry`, `crates/harness-gateway`, `crates/harness-cli`, `crates/harness-kinematics`, `crates/harness-cutting`, [`crates/harness-measurements`](crates/harness-measurements/README.md) and `crates/harness-experiment-design`. The agent side is Python, in [`python/`](python/README.md).
+The code is Rust, in `crates/harness-core`, `crates/harness-geometry`, `crates/harness-gateway`, `crates/harness-cli`, `crates/harness-kinematics`, `crates/harness-cutting`, `crates/harness-cam`, [`crates/harness-measurements`](crates/harness-measurements/README.md) and `crates/harness-experiment-design`. The agent side is Python, in [`python/`](python/README.md).
 
 ```sh
 cargo build

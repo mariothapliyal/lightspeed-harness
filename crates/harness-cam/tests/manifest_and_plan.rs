@@ -1,0 +1,245 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod common;
+
+use harness_cam::{
+    plan_job, verify_plan, CompileError, DrillRetract, FindingCode, FindingSeverity, JobManifest,
+    MillingDirection, PlannedMoveKind, Strategy3Axis,
+};
+use harness_kinematics::{ProfilePoint, Vec3};
+
+use common::{flat_endmill, sample_facing_manifest};
+
+#[test]
+fn canonical_manifest_digest_is_invariant_to_negative_zero_and_json_key_order() {
+    let m1 = sample_facing_manifest();
+    let mut m2 = m1.clone();
+    m2.home_position_part_mm = Vec3(-0.0, -0.0, 35.0);
+    m2.work_offset.origin_mm = Vec3(-0.0, -0.0, -0.0);
+
+    let c1 = m1.compile().unwrap();
+    let c2 = m2.compile().unwrap();
+    assert_eq!(c1.digest(), c2.digest());
+    assert_eq!(c1.canonical_bytes(), c2.canonical_bytes());
+    assert!(c1.verify_integrity());
+
+    // Round-trip through shuffled JSON object keys and verify identical digest.
+    let val = serde_json::to_value(&m1).unwrap();
+    let reparsed: JobManifest = serde_json::from_value(val).unwrap();
+    assert_eq!(reparsed.compile().unwrap().digest(), c1.digest());
+}
+
+#[test]
+fn compiler_refuses_missing_rates_bad_dialects_bad_tools_and_impossible_operations() {
+    // 1. Missing linear axis max_rate
+    let mut no_rate = sample_facing_manifest();
+    no_rate.machine_profile.linear[2].max_rate = None;
+    assert!(matches!(
+        no_rate.compile(),
+        Err(CompileError::MissingAxisRate { axis }) if axis == "Z"
+    ));
+
+    // 2. Unsupported work coordinate system G53
+    let mut bad_wcs = sample_facing_manifest();
+    bad_wcs.dialect.work_coordinate_code = "G53".into();
+    assert!(matches!(bad_wcs.compile(), Err(CompileError::Dialect(_))));
+
+    // 3. Tool nominal diameter disagrees with revolved cutter profile
+    let mut bad_diam = sample_facing_manifest();
+    bad_diam.tools[0].nominal_diameter_mm = 12.0;
+    assert!(matches!(bad_diam.compile(), Err(CompileError::Tool { .. })));
+
+    // 4. max_deflection_mm without structural_sections
+    let mut no_sections = sample_facing_manifest();
+    no_sections.tools[0].structural_sections.clear();
+    assert!(matches!(
+        no_sections.compile(),
+        Err(CompileError::Operation { .. })
+    ));
+
+    // 5. Pocket narrower than cutter diameter + radial stock to leave
+    let mut tiny_pocket = sample_facing_manifest();
+    tiny_pocket.operations[0].strategy = Strategy3Axis::PocketRect {
+        min_xy_mm: [10.0, 10.0],
+        max_xy_mm: [19.5, 25.0],
+        bottom_z_mm: 8.0,
+        max_stepdown_mm: 1.0,
+        stepover_mm: 4.0,
+        radial_stock_to_leave_mm: 0.2,
+        axial_stock_to_leave_mm: 0.1,
+        direction: MillingDirection::Climb,
+    };
+    assert!(matches!(
+        tiny_pocket.compile(),
+        Err(CompileError::Operation { reason, .. }) if reason.contains("exceeds pocket width")
+    ));
+
+    // 6. Pointed/tapered drill with rapid hole retract is refused (must declare feed retract)
+    let mut pointed_drill_job = sample_facing_manifest();
+    let mut drill = flat_endmill("tool-drill8", 2, 8.0);
+    drill.cutter.segment.profile = vec![
+        ProfilePoint {
+            z_mm: 0.0,
+            radius_mm: 0.0,
+        },
+        ProfilePoint {
+            z_mm: 2.4,
+            radius_mm: 4.0,
+        },
+        ProfilePoint {
+            z_mm: 16.0,
+            radius_mm: 4.0,
+        },
+    ];
+    pointed_drill_job.tools.push(drill);
+    pointed_drill_job.operations[0].tool_record_id = "tool-drill8".into();
+    pointed_drill_job.operations[0].strategy = Strategy3Axis::Drill {
+        holes_xy_mm: vec![[10.0, 15.0]],
+        bottom_z_mm: 4.0,
+        peck_depth_mm: Some(2.0),
+        retract: DrillRetract::Rapid,
+    };
+    assert!(matches!(
+        pointed_drill_job.compile(),
+        Err(CompileError::Operation { reason, .. }) if reason.contains("constant-radius cutter")
+    ));
+
+    // Switching the pointed drill to explicit feed retract compiles and plans cleanly.
+    pointed_drill_job.operations[0].strategy = Strategy3Axis::Drill {
+        holes_xy_mm: vec![[10.0, 15.0], [30.0, 15.0]],
+        bottom_z_mm: 4.0,
+        peck_depth_mm: Some(3.0),
+        retract: DrillRetract::Feed { feed_mm_min: 600.0 },
+    };
+    let compiled_drill = pointed_drill_job.compile().unwrap();
+    let planned_drill = plan_job(&compiled_drill).unwrap();
+    assert_eq!(planned_drill.operations[0].cutting_summary.axial_passes, 3);
+
+    // 7. Home Z below clearance Z is refused
+    let mut low_home = sample_facing_manifest();
+    low_home.home_position_part_mm = Vec3(0.0, 0.0, 18.0);
+    assert!(matches!(
+        low_home.compile(),
+        Err(CompileError::Operation { .. })
+    ));
+}
+
+#[test]
+fn all_four_three_axis_strategies_separate_rapids_and_compute_cutting_physics() {
+    let mut manifest = sample_facing_manifest();
+    manifest.target.check_leftover = false;
+
+    // Add PocketRect (oblong climb), ContourRect (outside boss climb), and Peck Drill.
+    let mut op_pocket = manifest.operations[0].clone();
+    op_pocket.id = "op2-pocket-oblong".into();
+    op_pocket.heights.top_z_mm = 10.0;
+    op_pocket.strategy = Strategy3Axis::PocketRect {
+        min_xy_mm: [6.0, 6.0],
+        max_xy_mm: [34.0, 24.0],
+        bottom_z_mm: 7.0,
+        max_stepdown_mm: 1.5,
+        stepover_mm: 4.0,
+        radial_stock_to_leave_mm: 0.2,
+        axial_stock_to_leave_mm: 0.1,
+        direction: MillingDirection::Climb,
+    };
+
+    let mut op_contour = manifest.operations[0].clone();
+    op_contour.id = "op3-contour-boss".into();
+    op_contour.heights.top_z_mm = 10.0;
+    op_contour.strategy = Strategy3Axis::ContourRect {
+        boss_min_xy_mm: [10.0, 8.0],
+        boss_max_xy_mm: [30.0, 22.0],
+        bottom_z_mm: 8.5,
+        max_stepdown_mm: 1.5,
+        radial_offset_passes: 2,
+        stepover_mm: 3.0,
+        radial_stock_to_leave_mm: 0.0,
+        axial_stock_to_leave_mm: 0.0,
+        direction: MillingDirection::Climb,
+    };
+
+    let mut op_drill = manifest.operations[0].clone();
+    op_drill.id = "op4-peck-drill".into();
+    op_drill.heights.top_z_mm = 10.0;
+    op_drill.strategy = Strategy3Axis::Drill {
+        holes_xy_mm: vec![[12.0, 15.0], [28.0, 15.0]],
+        bottom_z_mm: 5.0,
+        peck_depth_mm: Some(2.5),
+        retract: DrillRetract::Rapid,
+    };
+
+    manifest.operations.push(op_pocket);
+    manifest.operations.push(op_contour);
+    manifest.operations.push(op_drill);
+
+    let compiled = manifest.compile().unwrap();
+    let planned = plan_job(&compiled).unwrap();
+    assert_eq!(planned.operations.len(), 4);
+    assert!(planned.estimated_cycle_time_s > 0.0);
+
+    // Every rapid traverse in every strategy must either stay purely in an XY safe plane
+    // (Z >= clearance_z_mm, delta_z == 0) or move purely along Z (delta_x == 0, delta_y == 0).
+    for (op_plan, op_decl) in planned.operations.iter().zip(&manifest.operations) {
+        let first = op_plan.moves.first().unwrap();
+        let last = op_plan.moves.last().unwrap();
+        assert_eq!(first.start_part_tip_mm, manifest.home_position_part_mm);
+        assert_eq!(last.end_part_tip_mm, manifest.home_position_part_mm);
+
+        for mv in &op_plan.moves {
+            if mv.kind == PlannedMoveKind::RapidTraverse {
+                let dx = (mv.end_part_tip_mm.0 - mv.start_part_tip_mm.0).abs();
+                let dy = (mv.end_part_tip_mm.1 - mv.start_part_tip_mm.1).abs();
+                let dz = (mv.end_part_tip_mm.2 - mv.start_part_tip_mm.2).abs();
+                let pure_z = dx < 1e-9 && dy < 1e-9;
+                let safe_xy =
+                    dz < 1e-9 && mv.start_part_tip_mm.2 >= op_decl.heights.clearance_z_mm - 1e-9;
+                assert!(
+                    pure_z || safe_xy,
+                    "diagonal XY+Z rapid detected in {}: {:?} -> {:?}",
+                    op_plan.operation_id,
+                    mv.start_part_tip_mm,
+                    mv.end_part_tip_mm
+                );
+            }
+        }
+    }
+
+    // Milling operations populate full harness-cutting metrics; axial drill leaves peripheral metrics None.
+    for milling_idx in [0, 1, 2] {
+        let s = &planned.operations[milling_idx].cutting_summary;
+        assert!(s.metrics.is_some());
+        assert!(s.cutting_power_kw.unwrap() > 0.0);
+        assert!(s.spindle_torque_nm.unwrap() > 0.0);
+        assert!(s.peak_forces.unwrap().resultant_n > 0.0);
+        assert!(s.tip_deflection_mm.unwrap() > 0.0);
+    }
+    assert!(planned.operations[3].cutting_summary.metrics.is_none());
+}
+
+#[test]
+fn verifier_flags_spindle_power_torque_and_tool_deflection_exceedances() {
+    let mut manifest = sample_facing_manifest();
+    manifest.spindle_limits.max_power_kw = 0.02;
+    manifest.spindle_limits.max_torque_nm = 0.02;
+    manifest.operations[0].cutting.max_deflection_mm = Some(1e-6);
+
+    let compiled = manifest.compile().unwrap();
+    let planned = plan_job(&compiled).unwrap();
+    let bundle = verify_plan(&compiled, &planned).unwrap();
+
+    for expected in [
+        FindingCode::SpindlePowerExceeded,
+        FindingCode::SpindleTorqueExceeded,
+        FindingCode::ToolDeflectionExceeded,
+    ] {
+        assert!(
+            bundle
+                .findings
+                .iter()
+                .any(|f| f.code == expected && f.severity == FindingSeverity::Blocking),
+            "missing expected finding {expected:?} in {:?}",
+            bundle.findings
+        );
+    }
+}
