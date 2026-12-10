@@ -14,12 +14,14 @@ use crate::error::{Error, Result};
 use crate::ids::{ActorId, CutterId, CutterSerial, Digest, HolderId, ToolAssemblyId};
 use crate::research::Number;
 use crate::result::ToolResult;
-use crate::state::{check_text, nonblank, statement};
+use crate::state::{check_text, nonblank, statement, ArtifactInfo};
 
 pub mod assembly;
 pub mod engine;
 
-pub use assembly::{AssemblyRecord, AssemblySpec, SerialRecord};
+pub use assembly::{
+    AssemblyRecord, AssemblySpec, MeasureMethod, Measurement, MeasurementInput, SerialRecord,
+};
 
 /// Most points in a holder body profile.
 pub const MAX_BODY_POINTS: usize = 64;
@@ -414,6 +416,20 @@ pub enum ToolingEvent {
         digest: Digest,
         spec: AssemblySpec,
     },
+    Measured {
+        assembly: ToolAssemblyId,
+        measurement: MeasurementInput,
+    },
+}
+
+impl ToolingEvent {
+    /// Artifacts this record relies on, which must be readable when it is written.
+    pub fn evidence(&self) -> Option<&Digest> {
+        match self {
+            Self::Measured { measurement, .. } => measurement.evidence.as_ref(),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -431,6 +447,10 @@ pub enum ToolingCommand {
         assembly: ToolAssemblyId,
         spec: AssemblySpec,
     },
+    Measure {
+        assembly: ToolAssemblyId,
+        measurement: MeasurementInput,
+    },
 }
 
 impl ToolingCommand {
@@ -440,6 +460,7 @@ impl ToolingCommand {
             Self::DefineCutter { .. } => "tooling.define_cutter",
             Self::DefineHolder { .. } => "tooling.define_holder",
             Self::Assemble { .. } => "tooling.assemble",
+            Self::Measure { .. } => "tooling.measure",
         }
     }
 }
@@ -449,11 +470,13 @@ pub const COMMAND_KINDS: &[&str] = &[
     "tooling.define_cutter",
     "tooling.define_holder",
     "tooling.assemble",
+    "tooling.measure",
 ];
 
 /// What tool management may read beside its own records.
 pub struct ToolingEnv<'a> {
     pub machine_profiles: &'a BTreeMap<String, Digest>,
+    pub artifacts: &'a BTreeMap<Digest, ArtifactInfo>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -493,7 +516,7 @@ impl ToolingState {
     pub fn plan(
         &self,
         command: ToolingCommand,
-        _env: &ToolingEnv,
+        env: &ToolingEnv,
     ) -> Result<(Vec<ToolingEvent>, ToolResult)> {
         Ok(match command {
             ToolingCommand::DefineCutter { cutter, spec } => {
@@ -568,6 +591,45 @@ impl ToolingState {
                     result,
                 )
             }
+            ToolingCommand::Measure {
+                assembly,
+                measurement,
+            } => {
+                self.check_measurement(&assembly, &measurement, env)?;
+                let record = self.assembly(&assembly)?;
+                let nominal = self.cutter(&record.spec.cutter)?.spec.diameter_mm.get();
+                let deviations = record.deviations(nominal, &measurement);
+                let mut result = ToolResult::success(format!(
+                    "Recorded measurement {} of {assembly}: gauge length {} mm (declared {} mm).",
+                    record.measurements.len() + 1,
+                    measurement.gauge_length_mm.get(),
+                    record.declared_gauge_mm.get()
+                ))
+                .meta("assembly", assembly.as_str())
+                .meta("within_tolerance", deviations.is_empty());
+                if let Some(evidence) = &measurement.evidence {
+                    result = result.artifact(evidence.clone());
+                }
+                if deviations.is_empty() {
+                    result = result.next("Load it with tooling.load.");
+                } else {
+                    for deviation in deviations {
+                        result.findings.push(format!(
+                            "Out of tolerance: {deviation}. It stays recorded. The tool is not usable and the engine refuses it until a measurement inside tolerance is recorded or a new assembly is declared."
+                        ));
+                    }
+                    result = result.next(
+                        "Check the stick-out and the setter, then measure again with tooling.measure, or declare the assembly as it really is with tooling.assemble.",
+                    );
+                }
+                (
+                    vec![ToolingEvent::Measured {
+                        assembly,
+                        measurement,
+                    }],
+                    result,
+                )
+            }
         })
     }
 
@@ -588,14 +650,14 @@ impl ToolingState {
                     ));
                 }
             }
-            ToolingEvent::Assembled { .. } => {}
+            ToolingEvent::Assembled { .. } | ToolingEvent::Measured { .. } => {}
         }
         Ok(())
     }
 
     /// Checks that `record` is allowed in this state. Used before a record is
     /// written and again when it is replayed.
-    pub fn check(&self, record: &ToolingEvent, _env: &ToolingEnv) -> Result<()> {
+    pub fn check(&self, record: &ToolingEvent, env: &ToolingEnv) -> Result<()> {
         match record {
             ToolingEvent::CutterDefined {
                 cutter,
@@ -648,6 +710,10 @@ impl ToolingState {
                 }
                 self.check_assembly(assembly, spec).map(|_| ())
             }
+            ToolingEvent::Measured {
+                assembly,
+                measurement,
+            } => self.check_measurement(assembly, measurement, env),
         }
     }
 
@@ -692,6 +758,20 @@ impl ToolingState {
                 let projection = self.holder(&spec.holder)?.spec.projection_mm.get();
                 let gauge = Number::new(spec.stick_out_mm.get() + projection)?;
                 self.apply_assembly(assembly, digest, spec, gauge, actor, at_ms);
+            }
+            ToolingEvent::Measured {
+                assembly,
+                measurement,
+            } => {
+                self.assemblies
+                    .get_mut(assembly)
+                    .ok_or_else(|| Error::not_found("tool assembly", assembly))?
+                    .measurements
+                    .push(Measurement {
+                        input: measurement.clone(),
+                        by: actor.clone(),
+                        at_ms,
+                    });
             }
         }
         Ok(())

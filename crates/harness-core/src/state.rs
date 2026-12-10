@@ -165,6 +165,7 @@ impl TenantState {
     pub fn tooling_env(&self) -> ToolingEnv<'_> {
         ToolingEnv {
             machine_profiles: &self.machine_profiles,
+            artifacts: &self.artifacts,
         }
     }
 

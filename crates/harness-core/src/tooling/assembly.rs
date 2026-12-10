@@ -2,10 +2,58 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{positive, ToolingState};
+use super::{positive, ToolingEnv, ToolingState};
 use crate::error::{Error, Result};
 use crate::ids::{ActorId, CutterId, CutterSerial, Digest, HolderId, ToolAssemblyId};
 use crate::research::Number;
+use crate::state::{nonblank, statement};
+
+/// How a measurement was taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MeasureMethod {
+    /// An offline tool presetter.
+    Presetter,
+    /// The machine's own tool setter.
+    OnMachineSetter,
+    TouchProbe,
+    /// By hand, with a height gauge or calipers.
+    Manual,
+}
+
+/// What was measured on one assembly, and how. Who and when come from the event.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MeasurementInput {
+    pub gauge_length_mm: Number,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diameter_mm: Option<Number>,
+    pub method: MeasureMethod,
+    /// Which instrument, in words.
+    pub instrument: String,
+    /// The declared machine it was measured on, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+    /// A stored artifact, such as a presetter printout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<Digest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Measurement {
+    #[serde(flatten)]
+    pub input: MeasurementInput,
+    pub by: ActorId,
+    pub at_ms: u64,
+}
+
+/// Whether `measured` is within `tolerance` of `nominal`, allowing the same
+/// round-off as the engine's own measured-gauge check.
+pub fn within(measured: f64, nominal: f64, tolerance: f64) -> bool {
+    (measured - nominal).abs() <= tolerance + 2.0 * f64::EPSILON * nominal.max(1.0)
+}
 
 /// What goes in the spindle. A new stick-out is a new assembly.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,6 +82,40 @@ pub struct AssemblyRecord {
     pub declared_gauge_mm: Number,
     pub by: ActorId,
     pub at_ms: u64,
+    /// Every measurement, oldest first. Never overwritten.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub measurements: Vec<Measurement>,
+}
+
+impl AssemblyRecord {
+    /// The measurement that counts: the latest.
+    pub fn latest(&self) -> Option<&Measurement> {
+        self.measurements.last()
+    }
+
+    /// Why a measurement is outside this assembly's tolerances, if it is.
+    pub fn deviations(&self, nominal_diameter_mm: f64, input: &MeasurementInput) -> Vec<String> {
+        let mut out = Vec::new();
+        let declared = self.declared_gauge_mm.get();
+        let tolerance = self.spec.gauge_tolerance_mm.get();
+        let gauge = input.gauge_length_mm.get();
+        if !within(gauge, declared, tolerance) {
+            out.push(format!(
+                "measured gauge length {gauge} mm is {:+} mm from the declared {declared} mm, outside the {tolerance} mm tolerance",
+                gauge - declared
+            ));
+        }
+        if let Some(diameter) = input.diameter_mm.map(Number::get) {
+            let tolerance = self.spec.diameter_tolerance_mm.get();
+            if !within(diameter, nominal_diameter_mm, tolerance) {
+                out.push(format!(
+                    "measured diameter {diameter} mm is {:+} mm from the nominal {nominal_diameter_mm} mm, outside the {tolerance} mm tolerance",
+                    diameter - nominal_diameter_mm
+                ));
+            }
+        }
+        out
+    }
 }
 
 /// One physical cutter.
@@ -150,6 +232,46 @@ impl ToolingState {
         Number::new(stick_out + holder.projection_mm.get())
     }
 
+    pub(super) fn check_measurement(
+        &self,
+        assembly: &ToolAssemblyId,
+        input: &MeasurementInput,
+        env: &ToolingEnv,
+    ) -> Result<()> {
+        self.active_assembly(assembly)?;
+        positive("measured gauge_length_mm", input.gauge_length_mm)?;
+        if let Some(diameter) = input.diameter_mm {
+            positive("measured diameter_mm", diameter)?;
+        }
+        nonblank("measurement instrument", &input.instrument)?;
+        if let Some(note) = &input.note {
+            statement("measurement note", note)?;
+        }
+        if let Some(machine) = &input.machine {
+            if !env.machine_profiles.contains_key(machine) {
+                return Err(Error::not_found("machine profile", machine));
+            }
+        }
+        if let Some(evidence) = &input.evidence {
+            if !env.artifacts.contains_key(evidence) {
+                return Err(Error::not_found("artifact", evidence));
+            }
+        }
+        Ok(())
+    }
+
+    /// An assembly that still holds its cutter.
+    pub fn active_assembly(&self, id: &ToolAssemblyId) -> Result<&AssemblyRecord> {
+        let record = self.assembly(id)?;
+        if !self.is_active(id) {
+            return Err(Error::invalid(
+                "tool assembly",
+                format!("{id} is dismantled"),
+            ));
+        }
+        Ok(record)
+    }
+
     /// The assembly a cutter is in now, if any.
     pub fn current_assembly(&self, serial: &CutterSerial) -> Option<&ToolAssemblyId> {
         self.serials
@@ -181,6 +303,7 @@ impl ToolingState {
                 declared_gauge_mm,
                 by: actor.clone(),
                 at_ms,
+                measurements: Vec::new(),
             },
         );
         self.serials

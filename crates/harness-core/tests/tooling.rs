@@ -387,6 +387,8 @@ fn tooling_replays_from_the_log_and_stays_inside_its_tenant() {
         }
         library(&hub);
         ok(run(&hub, assemble("t1", "em6-001", 30.0)));
+        ok(run(&hub, measure("t1", 70.2)));
+        ok(run(&hub, measure("t1", 70.01)));
         hub.state(&staff().tenant).unwrap()
     };
     let reopened = hub(dir.path());
@@ -547,5 +549,132 @@ fn each_bad_assembly_is_refused_with_its_reason() {
     refused(
         &run(&hub, assemble("t1", "em6-002", 30.0)),
         "already exists",
+    );
+}
+
+fn measurement_json(gauge: f64) -> Value {
+    json!({"gauge_length_mm": gauge, "diameter_mm": 5.995, "method": "presetter",
+           "instrument": "presetter PS-1"})
+}
+
+fn measure_with(id: &str, value: Value) -> ToolingCommand {
+    ToolingCommand::Measure {
+        assembly: tool(id),
+        measurement: serde_json::from_value(value).unwrap(),
+    }
+}
+
+fn measure(id: &str, gauge: f64) -> ToolingCommand {
+    measure_with(id, measurement_json(gauge))
+}
+
+#[test]
+fn measurements_are_kept_in_order_and_an_out_of_tolerance_one_is_a_finding() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    library(&hub);
+    ok(run(&hub, assemble("t1", "em6-001", 30.0)));
+
+    // 0.2 mm long: recorded, never refused, and reported.
+    let result = ok(run(&hub, measure("t1", 70.2)));
+    assert_eq!(result.metadata["within_tolerance"], json!(false));
+    assert!(
+        result.findings[0].contains("outside the 0.05 mm tolerance"),
+        "{result:#?}"
+    );
+    let state = hub.state(&staff().tenant).unwrap();
+    let error = state.tooling.engine_tool(&tool("t1"), &nose()).unwrap_err();
+    assert!(error.to_string().contains("out of tolerance"), "{error}");
+
+    // Measured again inside tolerance: the latest counts, the first stays.
+    let result = ok(run(&hub, measure("t1", 70.03)));
+    assert_eq!(result.metadata["within_tolerance"], json!(true));
+    assert!(result.findings.is_empty());
+    let state = hub.state(&staff().tenant).unwrap();
+    let record = &state.tooling.assemblies[&tool("t1")];
+    let gauges: Vec<f64> = record
+        .measurements
+        .iter()
+        .map(|m| m.input.gauge_length_mm.get())
+        .collect();
+    assert_eq!(gauges, [70.2, 70.03]);
+    assert_eq!(record.measurements[0].by.as_str(), "mario");
+    assert_eq!(record.declared_gauge_mm.get(), 70.0);
+    let built = state.tooling.engine_tool(&tool("t1"), &nose()).unwrap();
+    assert_eq!(built.assembly.settings().measured_gauge_mm, Some(70.03));
+    assert_eq!(built.assembly.settings().measured_tolerance_mm, Some(0.05));
+    assert_eq!(built.assembly.gauge_length_mm(), 70.0);
+
+    // A diameter outside its tolerance is also a finding, and blocks the engine.
+    let result = ok(run(
+        &hub,
+        measure_with(
+            "t1",
+            with(measurement_json(70.0), json!({"diameter_mm": 5.95})),
+        ),
+    ));
+    assert!(result.findings[0].contains("measured diameter 5.95 mm"));
+    let state = hub.state(&staff().tenant).unwrap();
+    assert!(state.tooling.engine_tool(&tool("t1"), &nose()).is_err());
+}
+
+#[test]
+fn a_measurement_can_name_stored_evidence_and_each_bad_one_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    library(&hub);
+    ok(run(&hub, assemble("t1", "em6-001", 30.0)));
+    let stored = ok(hub.execute(
+        &staff(),
+        Command::AddArtifact {
+            bytes: b"T1 70.012 mm 5.996 mm".to_vec(),
+            media_type: "text/plain".into(),
+            name: Some("presetter.txt".into()),
+        },
+    ));
+    let printout = stored.artifacts[0].clone();
+    let result = ok(run(
+        &hub,
+        measure_with(
+            "t1",
+            with(
+                measurement_json(70.012),
+                json!({"evidence": printout.as_str()}),
+            ),
+        ),
+    ));
+    assert_eq!(result.artifacts, [printout]);
+
+    let missing = Digest::of(b"never stored");
+    let cases = [
+        (measurement_json(0.0), "gauge_length_mm"),
+        (
+            with(measurement_json(70.0), json!({"diameter_mm": -1.0})),
+            "diameter_mm",
+        ),
+        (
+            with(measurement_json(70.0), json!({"instrument": " "})),
+            "instrument",
+        ),
+        (
+            with(measurement_json(70.0), json!({"machine": "mill-1"})),
+            "machine profile mill-1 was not found",
+        ),
+        (
+            with(
+                measurement_json(70.0),
+                json!({"evidence": missing.as_str()}),
+            ),
+            "was not found",
+        ),
+    ];
+    for (value, needle) in cases {
+        let before = seq(&hub);
+        refused(&run(&hub, measure_with("t1", value.clone())), needle);
+        assert_eq!(seq(&hub), before, "{value}");
+    }
+    refused(
+        &run(&hub, measure("t9", 70.0)),
+        "tool assembly t9 was not found",
     );
 }

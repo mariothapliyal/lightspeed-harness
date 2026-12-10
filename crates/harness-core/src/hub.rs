@@ -833,6 +833,12 @@ impl Hub {
                     self.artifacts.verify(&context.tenant, artifact)?;
                 }
             }
+            if let EventKind::Tooling { record } = kind {
+                // A measurement's evidence must still be readable intact.
+                if let Some(artifact) = record.evidence() {
+                    self.artifacts.verify(&context.tenant, artifact)?;
+                }
+            }
             if let EventKind::Product { record } = kind {
                 // A line may only name a file that can still be read intact.
                 for artifact in record.artifacts() {

@@ -5,7 +5,9 @@
 
 use std::f64::consts::FRAC_PI_2;
 
-use harness_kinematics::{Cutter, ProfilePoint, ToolAssembly, ToolSegment};
+use harness_kinematics::{
+    ControlPoint, Cutter, ProfilePoint, ToolAssembly, ToolSegment, ToolSettings,
+};
 
 use super::{CutterKind, CutterSpec, ToolingState};
 use crate::error::{Error, Result};
@@ -172,6 +174,11 @@ impl ToolingState {
     /// z measured from the gauge line (its first point at z 0). The cutter's
     /// radial tolerance is half the diameter tolerance inward, and half the
     /// diameter tolerance plus the chord gap outward.
+    ///
+    /// The latest measurement, if any, is the measured gauge length, with the
+    /// assembly's gauge tolerance. A latest measurement outside a tolerance is
+    /// refused rather than replaced by the nominal length, because it says the
+    /// nominal length is wrong.
     pub fn engine_tool(
         &self,
         id: &ToolAssemblyId,
@@ -210,9 +217,31 @@ impl ToolingState {
                 .map(|p| point(p.z_mm + gauge, p.radius_mm))
                 .collect(),
         };
+        let mut settings = ToolSettings {
+            control_point: ControlPoint::Tip,
+            measured_gauge_mm: None,
+            measured_tolerance_mm: None,
+        };
+        if let Some(latest) = record.latest() {
+            let deviations = record.deviations(cutter.diameter_mm.get(), &latest.input);
+            if !deviations.is_empty() {
+                return Err(Error::invalid(
+                    "tool assembly",
+                    format!(
+                        "{id}'s latest measurement (by {} at {} ms) is out of tolerance: {}; measure it again or declare a new assembly",
+                        latest.by,
+                        latest.at_ms,
+                        deviations.join("; ")
+                    ),
+                ));
+            }
+            settings.measured_gauge_mm = Some(latest.input.gauge_length_mm.get());
+            settings.measured_tolerance_mm = Some(record.spec.gauge_tolerance_mm.get());
+        }
         let half = 0.5 * record.spec.diameter_tolerance_mm.get();
         let tolerance = [half, half + built.chord_gap_mm];
         let assembly = ToolAssembly::new(gauge, built.cutter, shank, holder_segment, nose)
+            .and_then(|tool| tool.with_settings(settings))
             .and_then(|tool| tool.with_cutter_radial_tolerance(tolerance[0], tolerance[1]))
             .map_err(engine_error)?;
         Ok(EngineTool {
