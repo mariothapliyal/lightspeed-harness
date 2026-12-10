@@ -227,6 +227,26 @@ name_id!(
 );
 name_id!(StepId, "step id", "A stable step within a procedure.");
 name_id!(
+    CutterId,
+    "cutter id",
+    "A cutter definition: a kind of cutting tool, unique within its tenant."
+);
+name_id!(
+    HolderId,
+    "holder id",
+    "A holder definition, unique within its tenant."
+);
+name_id!(
+    ToolAssemblyId,
+    "tool assembly id",
+    "One physical cutter in one holder at one stick-out, unique within its tenant."
+);
+name_id!(
+    CutterSerial,
+    "cutter serial",
+    "One physical cutter, unique within its tenant."
+);
+name_id!(
     DesignClassId,
     "design class id",
     "A design class, declared as data, unique within its tenant."

@@ -35,6 +35,7 @@ use crate::shop::{MachineProfile, PriceBook};
 use crate::sourcing::{Env, SourcingCommand};
 use crate::state::{TenantState, MAX_STATEMENT_LEN};
 use crate::study::StudyCommand;
+use crate::tooling::ToolingCommand;
 use crate::units::LengthUnit;
 use crate::verification::VerificationCommand;
 
@@ -186,6 +187,8 @@ pub enum Command {
         b: Digest,
     },
     GetCapabilities,
+    /// A command of tool management.
+    Tooling(ToolingCommand),
 }
 
 macro_rules! command_kinds {
@@ -193,6 +196,7 @@ macro_rules! command_kinds {
         /// The command's stable name in a ledger procedure.
         pub fn kind(&self) -> &'static str {
             match self {
+                Self::Tooling(command) => command.kind(),
                 $($variant => $name,)+
             }
         }
@@ -202,7 +206,7 @@ macro_rules! command_kinds {
             matches!(
                 name,
                 $($name)|+
-            )
+            ) || crate::tooling::COMMAND_KINDS.contains(&name)
         }
 
         #[cfg(test)]
@@ -363,7 +367,10 @@ mod tests {
     #[test]
     fn every_implemented_command_kind_is_known_and_unique() {
         let mut seen = BTreeSet::new();
-        for &kind in Command::IMPLEMENTED_KINDS {
+        for &kind in Command::IMPLEMENTED_KINDS
+            .iter()
+            .chain(crate::tooling::COMMAND_KINDS)
+        {
             assert!(Command::is_known_kind(kind));
             assert!(seen.insert(kind), "duplicate command kind {kind}");
         }
@@ -1212,6 +1219,23 @@ impl Hub {
             Command::GetQuote { quote } => self.plan_get_quote(state, shop, &quote)?,
             Command::CompareQuotes { a, b } => self.plan_compare_quotes(state, shop, &a, &b)?,
             Command::GetCapabilities => self.plan_capabilities(shop)?,
+            Command::Tooling(command) => {
+                // The shop's own records: staff only, like the R&D harness.
+                if context.role != Role::Staff {
+                    return Ok(Plan::new(ToolResult::refusal(
+                        "Tool management is staff-only.",
+                        "Ask an authorised staff member to run it.",
+                    )));
+                }
+                let (records, result) = state.tooling.plan(command, &state.tooling_env())?;
+                let mut plan = Plan::new(result);
+                plan.kinds.extend(
+                    records
+                        .into_iter()
+                        .map(|record| EventKind::Tooling { record }),
+                );
+                plan
+            }
         })
     }
 
