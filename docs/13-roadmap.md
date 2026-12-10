@@ -1,12 +1,16 @@
 ---
 title: "Harness: roadmap"
 status: Current
-last_updated_utc: "2026-12-08"
+last_updated_utc: "2026-12-10"
 ---
 
 # Roadmap
 
 Phases are ordered by dependency and each ends with a proof, not a date. Durations depend on who is building and are not estimated here.
+
+![The roadmap: ten phases with their proofs and build status, the tracks that run alongside, what comes next and what is not proven](assets/roadmap.svg)
+
+The drawing shows what was merged on `main` on 2026-12-10. The tables below are the source; when they change, the drawing is redrawn.
 
 The harness is a standalone product in its own repository.
 
