@@ -1,6 +1,6 @@
 ---
 title: "Harness: tool management"
-status: Proposed; not built
+status: Steps 1 to 9 built; decisions pending
 last_updated_utc: "2026-12-10"
 ---
 
@@ -8,7 +8,7 @@ last_updated_utc: "2026-12-10"
 
 Tool management is the shop's record of its cutting tools. The hub holds it like every other record, so that planning, posting, simulation and machine set-up all agree on which tool is which. It is a module of this repository, `crates/harness-core/src/tooling.rs`, on the same hub, event log, artifact store and tenant boundary as everything else.
 
-**Status: proposed, not built.** This page was written on 2026-12-10 from the documents and code on `main` at `afedbfb`. No design decision here is final until Mario approves it. Each [decision below](#decisions-for-mario) has a default that holds until Mario says otherwise. [Built so far](#built-so-far) says what exists, and [Limits](#limits) says what it does not do.
+**Status: steps 1 to 9 built on branch `feat/tool-management`; not merged.** This page was written on 2026-12-10 from the documents and code on `main` at `afedbfb`, then corrected to match what was built. No design decision here is final until Mario approves it. Each [decision below](#decisions-for-mario) has a default that holds until Mario says otherwise, and the code follows those defaults. [Built so far](#built-so-far) says what exists, and [Limits](#limits) says what it does not do.
 
 This is records, rules and commands only. Nothing here writes G-code, talks to a machine or changes the machining engine.
 
@@ -57,7 +57,7 @@ So today nothing says that tool 3 on a machine is a particular 6 mm carbide flat
 | `diameter_mm` | The cutting diameter. Positive. This is not the shank: real libraries keep a 0.5 mm cutter on a 3.175 mm shank |
 | `shank_diameter_mm` | Positive |
 | `flutes` | 1 to 128, as the CAM compiler accepts |
-| `cutting_length_mm` | Positive. For a ball, at least the radius; for a bull-nose, at least the corner radius; for a pointed kind, longer than the point |
+| `cutting_length_mm` | Positive. For a ball, at least the radius; for a bull-nose, at least the corner radius; for a pointed kind, at least the length of the point |
 | `reach_mm`, `neck_diameter_mm` | Optional. Reach is from the tip to the end of a reduced neck. If reach is longer than the cutting length, the neck diameter is required and no larger than the cutting diameter |
 | `overall_length_mm` | Longer than the reach (or the cutting length) |
 | `corner_radius_mm` | Required for `bull_nose`, more than zero and less than the radius. Not allowed for other kinds |
@@ -83,7 +83,7 @@ So today nothing says that tool 3 on a machine is a particular 6 mm carbide flat
 | Field | Rule |
 |---|---|
 | `cutter`, `serial`, `holder` | The cutter definition, the physical cutter's serial and the holder definition |
-| `stick_out_mm` | At least the cutter's reach, so no flute or neck is inside the holder. At most the overall length less the holder's minimum grip (or less than the overall length when no grip is declared) |
+| `stick_out_mm` | Longer than the cutter's reach, so no flute or neck is inside the holder. At most the overall length less the holder's minimum grip (or less than the overall length when no grip is declared) |
 | `gauge_tolerance_mm` | Required. How far a measured gauge length may be from the declared one |
 | `diameter_tolerance_mm` | Required. How far a measured diameter may be from the nominal one |
 | `mass_g` | Optional. Needed only to load into a machine that declares a mass limit |
@@ -95,15 +95,15 @@ Every rule is checked when the command is planned and again when the event is re
 | Command | Refused when |
 |---|---|
 | Define a cutter or holder | The id exists; a size is not positive and finite; a kind-specific field is missing or not allowed; the lengths are out of order; a clamp range or body profile is malformed |
-| Assemble | The id exists; the cutter or holder is unknown; the shank is outside the holder's clamp range; the stick-out is shorter than the reach or leaves less than the minimum grip; a tolerance is negative; the serial is in another assembly that is not dismantled; the serial belongs to another cutter definition; the serial is broken or retired |
+| Assemble | The id exists; the cutter or holder is unknown; the shank is outside the holder's clamp range; the stick-out is not longer than the reach, or leaves less than the minimum grip; a tolerance is negative; the serial is in another assembly that is not dismantled; the serial belongs to another cutter definition; the serial is broken or retired |
 | Measure | The assembly is unknown or dismantled; a value is not positive and finite; the evidence is not a stored artifact; the machine is named and not declared. An out-of-tolerance value is recorded with a finding |
 | Dismantle | The assembly is loaded or already dismantled |
-| Declare tool capacity | The machine profile is not declared in this tenant; the station count is 0 or above 1,000; a limit is not positive; a tool already loaded would break the new declaration (a station beyond the new count, or a limit it exceeds) |
-| Load | No tool capacity for the machine; the station is out of range or occupied; the assembly is dismantled or already loaded anywhere; its cutter is not in service; it is longer, wider or heavier than a declared limit; a mass limit is declared and the assembly states no mass; a spindle interface is declared and the holder's differs |
+| Declare tool capacity | The machine profile is not declared in this tenant; the station count is 0 or above 1,000; a limit is not positive; a tool already loaded would break the new declaration (a station beyond the new count, or a limit it exceeds); the same declaration is already in force |
+| Load | No tool capacity for the machine; the machine profile was declared again after the capacity, so the capacity is stale; the station is out of range or occupied; the assembly is dismantled or already loaded anywhere; its cutter is not in service; it is longer, wider or heavier than a declared limit; a mass limit is declared and the assembly states no mass; a spindle interface is declared and the holder's differs |
 | Unload | The assembly is not loaded |
-| Set life | Neither minutes nor a count is given; a value is not positive |
+| Set life | Neither minutes nor a count is given; a value is not positive; the serial is unknown; the reason is blank |
 | Record use | Neither minutes nor a count is given; a value is not positive; the serial is unknown |
-| Set status | The change is not allowed: in service to worn, broken or retired; worn to in service, broken or retired; broken to retired; retired to nothing |
+| Set status | The serial is unknown; the reason is blank; the change is not allowed: in service to worn, broken or retired; worn to in service, broken or retired; broken to retired; retired to nothing |
 | Record cutting data | The cutter definition is unknown; a value is not positive; a named machine is not declared; a `declared` entry names a practice; a named practice is unknown, retired, or of the other evidence kind |
 
 A loaded tool can still be marked worn, broken or retired, because that is what happened. Lookups then report it as not usable, and a new load of it is refused.
@@ -128,18 +128,18 @@ Cutting profiles by kind:
 | Kind | Profile from the tip |
 |---|---|
 | `flat` | Full radius at the tip, straight up |
-| `ball` | A quarter circle of 32 chords from the tip to the full radius, then straight up |
-| `bull_nose` | A flat bottom out to the radius less the corner radius, a quarter circle of 32 chords, then straight up |
+| `ball` | A quarter circle drawn as chords from the tip to the full radius, then straight up |
+| `bull_nose` | A flat bottom out to the radius less the corner radius, a quarter circle drawn as chords, then straight up |
 | `drill`, `spot_drill` | A cone of the point angle from a sharp tip to the full radius, then straight up |
 | `chamfer`, `engraving` | A cone of the point angle from the tip diameter to the full radius, then straight up |
 
-A chord lies inside its arc, so a chorded profile is never larger than the real one. The largest gap at one height between a chord and its arc is at the chord's middle angle, where the arc's tangent is parallel to the chord. The hub computes that gap exactly for every chord and adds the largest to the outward tolerance, as [engine step 2](15-multi-axis-engine.md#step-2-stock-proof) requires for a curved cutter drawn as a polyline. The full radius is a vertex, so the compiled cutter's largest radius equals the nominal diameter, as `harness-cam` checks.
+The arc is split into chords until each chord's gap to the arc is at most 0.001 mm, with at most 256 chords. Equal chords would not do: near the tip of a ball the radius changes fastest, and 32 equal chords left a gap of about 0.037 mm there on a 6 mm ball. A chord lies inside its arc, so a chorded profile is never larger than the real one. The largest gap at one height between a chord and its arc is at the chord's middle angle, where the arc's tangent is parallel to the chord. The hub computes that gap exactly for every chord and adds the largest to the outward tolerance, as [engine step 2](15-multi-axis-engine.md#step-2-stock-proof) requires for a curved cutter drawn as a polyline. The full radius is a vertex, so the compiled cutter's largest radius equals the nominal diameter, as `harness-cam` checks.
 
 Where a neck or shank is wider than the cutter, the change of diameter is drawn as a step at the lower end. The real taper lies inside that step, so collision checks see more tool, not less.
 
 If the latest measurement is outside the gauge tolerance, the hub refuses to build the engine assembly and says which measurement. The engine would refuse it anyway (`MeasuredGauge`). It does not fall back to the nominal length, because the measurement says the nominal length is wrong.
 
-`harness-cam` can then turn the engine assembly and the definition into its `ToolDeclaration` with a tool number, so a job manifest can name library tools instead of typing them out ([build step 9](#build-order)).
+`harness-cam` turns the engine assembly into its `ToolDeclaration` with a tool number (`ToolDeclaration::from_library`), so a job manifest can name library tools instead of typing them out ([build step 9](#build-order)). The library holds no material stiffness, so the declaration has no structural sections; a job operation with a deflection limit is refused until the job states them.
 
 ## How it connects to the rest
 
@@ -171,24 +171,24 @@ All are staff only. Each returns the standard [result shape](04-tools-and-agent-
 
 | Command | `lsh` form |
 |---|---|
-| `tooling.define_cutter` | `lsh tooling cutter <id> <spec.json>` |
-| `tooling.define_holder` | `lsh tooling holder <id> <spec.json>` |
+| `tooling.define_cutter` | `lsh tooling define-cutter <id> <spec.json>` |
+| `tooling.define_holder` | `lsh tooling define-holder <id> <spec.json>` |
 | `tooling.assemble` | `lsh tooling assemble <id> <spec.json>` |
-| `tooling.measure` | `lsh tooling measure <assembly> --gauge-mm <n> [--diameter-mm <n>] --method <presetter\|on_machine_setter\|touch_probe\|manual> --instrument <text> [--machine <name>] [--evidence <digest>] [--note <text>]` |
+| `tooling.measure` | `lsh tooling measure <assembly> --gauge-length <mm> [--diameter <mm>] --method <presetter\|on_machine_setter\|touch_probe\|manual> --instrument <text> [--machine <name>] [--evidence <digest>] [--note <text>]` |
 | `tooling.dismantle` | `lsh tooling dismantle <assembly> --reason <text>` |
-| `tooling.declare_capacity` | `lsh tooling capacity <machine> <spec.json>` |
+| `tooling.declare_capacity` | `lsh tooling declare-capacity <machine> <spec.json>` |
 | `tooling.load` | `lsh tooling load <assembly> --machine <name> --station <n>` |
 | `tooling.unload` | `lsh tooling unload <assembly>` |
-| `tooling.set_life` | `lsh tooling life <serial> [--minutes <n>] [--count <n>] --reason <text>` |
-| `tooling.record_use` | `lsh tooling use <serial> [--minutes <n>] [--count <n>] [--note <text>]` |
-| `tooling.set_status` | `lsh tooling status <serial> <in_service\|worn\|broken\|retired> --reason <text>` |
-| `tooling.record_cutting_data` | `lsh tooling cutting-data <cutter> <spec.json>` |
-| `tooling.cutting_data` | `lsh tooling feeds <cutter> [--material <text>] [--machine <name>]` |
+| `tooling.set_life` | `lsh tooling set-life <serial> [--minutes <n>] [--count <n>] --reason <text>` |
+| `tooling.record_use` | `lsh tooling record-use <serial> [--minutes <n>] [--count <n>] [--note <text>]` |
+| `tooling.set_status` | `lsh tooling set-status <serial> --status <in_service\|worn\|broken\|retired> --reason <text>` |
+| `tooling.record_cutting_data` | `lsh tooling record-cutting-data <cutter> <spec.json>` |
+| `tooling.cutting_data` | `lsh tooling cutting-data <cutter> [--material <text>] [--machine <name>]` |
 | `tooling.show` | `lsh tooling show <assembly>` |
-| `tooling.find` | `lsh tooling find --machine <name> [--kind <kind>] [--min-diameter-mm <n>] [--max-diameter-mm <n>] [--min-reach-mm <n>] [--material <text>]` |
+| `tooling.find` | `lsh tooling find --machine <name> [--kind <kind>] [--min-diameter <mm>] [--max-diameter <mm>] [--min-reach <mm>] [--material <text>]` |
 | `tooling.check_job` | `lsh tooling check-job --machine <name> --tool <assembly>[@<station>] ...` |
 
-`check-job` exits as a check that did not pass when `passed` is false, like the other checks.
+`check-job` exits with code 3, as a check that did not pass, when `passed` is false, like the other checks.
 
 MCP and HTTP tools and Mac app screens are not part of this plan. Research commands are not on the gateway either, and a Mac app screen must be built and polished in Studio light and dark. Both are listed under [not built](#not-built).
 
@@ -212,7 +212,7 @@ Steps 1 to 5 are a clean stopping point if the work runs long.
 
 ## Limits
 
-These hold for the plan as written. [Built so far](#built-so-far) will narrow them to what is built.
+These hold for what is built.
 
 - **Machines are in the shop tenant only.** Machine profiles can only be declared in the configured shop tenant, so tool capacity and loading work only there.
 - **A station is the tool number.** Programs call a tool by the station it is loaded in. A random-pocket changer, where a tool number and a pocket differ, is not modelled ([decision 2](#decisions-for-mario)).
@@ -224,6 +224,11 @@ These hold for the plan as written. [Built so far](#built-so-far) will narrow th
 - **Cutting data is copied, not computed.** It is not checked against the spindle limits, the cutting maths or the practice's conditions.
 - **The DFM tool list in a machine profile is separate.** DFM does not read the library ([decision 6](#decisions-for-mario)).
 - **Use is what someone records.** Nothing counts minutes from a machine yet; that needs phase 5 run records.
+- **The spindle nose comes from the caller.** The engine assembly and the `harness-cam` declaration need a spindle nose profile, which no record holds yet.
+- **No stiffness in the library.** A `ToolDeclaration` built from the library has no structural sections, so deflection is not checked until the job states them.
+- **`find` matches a material only through cutting data.** A tool with no cutting data for the material is not listed for it, even if it could cut it.
+- **`show` reports usability only on the machine the tool is loaded in.**
+- **A capacity is replaced, not edited.** A new declaration replaces the last in force; both stay recorded.
 
 ## Not built
 
@@ -234,7 +239,8 @@ These hold for the plan as written. [Built so far](#built-so-far) will narrow th
 | Tool measurements read from a machine's tool setter | Phase 5 device adapters |
 | Cutting data and life limits set from measured wear | Phase 7 and R&D experiments |
 | MCP and HTTP tooling commands | A decision to expose shop records to agents through the gateway |
-| A Tools screen in the Mac app | Steps 1 to 8, and Studio light and dark polish |
+| A Tools screen in the Mac app | Studio light and dark polish |
+| A spindle nose record per machine, so callers need not supply it | A decision on where machine geometry lives in the hub |
 
 ## Decisions for Mario
 
@@ -253,4 +259,18 @@ Each has a default that holds until Mario says otherwise. They are also listed i
 
 ## Built so far
 
-Nothing yet. This section is updated as each step lands.
+All nine steps, one commit each, on `feat/tool-management`.
+
+| Step | Built | Where | Tests |
+|---|---|---|---|
+| 1 | Ids `CutterId`, `HolderId`, `ToolAssemblyId`, `CutterSerial`; the `Tooling` event and command; cutter and holder definitions with their hashes; cutter profiles for the engine with an exact chord gap | `crates/harness-core/src/tooling.rs`, `tooling/engine.rs` | `crates/harness-core/tests/tooling.rs` |
+| 2 | Tool assemblies, the declared gauge length, the serial record, and the engine `ToolAssembly` built on demand | `tooling/assembly.rs`, `tooling/engine.rs` | As above |
+| 3 | Measurements kept in order; out of tolerance is a finding, and the engine assembly is then refused | `tooling/assembly.rs` | As above |
+| 4 | Tool capacity beside the machine profile, loading, unloading and dismantling | `tooling/loading.rs` | As above |
+| 5 | Life limits, use and status on the serial | `tooling/life.rs` | As above |
+| 6 | Cutting data labelled declared, simulated or measured, checked against R&D practices | `tooling/cutting.rs` | As above |
+| 7 | `tooling.find`, `tooling.check_job` and `tooling.show` as pure reads; the replay test checks they answer the same after reopening | `tooling/lookup.rs` | As above |
+| 8 | `lsh tooling` subcommands | `crates/harness-cli/src/tooling.rs` | `crates/harness-cli/tests/cli.rs` |
+| 9 | `ToolDeclaration::from_library` | `crates/harness-cam/src/manifest.rs` | `crates/harness-cam/tests/library_tools.rs` |
+
+Not built: see [Not built](#not-built).
