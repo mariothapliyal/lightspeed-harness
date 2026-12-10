@@ -408,8 +408,34 @@ fn tooling_replays_from_the_log_and_stays_inside_its_tenant() {
         ));
         hub.state(&staff().tenant).unwrap()
     };
+    // The same lookups, run before and after reopening, give the same answers.
+    let lookups = || {
+        vec![
+            find("mill-1", json!({"material": "6061"})),
+            check_job("mill-1", json!([{"assembly": "t1", "station": 2}])),
+            ToolingCommand::Show {
+                assembly: tool("t1"),
+            },
+            feeds("em6", Some("6061"), Some("mill-1")),
+        ]
+    };
+    let answers = |hub: &Hub| -> Vec<(String, Value)> {
+        lookups()
+            .into_iter()
+            .map(|command| {
+                let result = ok(run(hub, command));
+                (
+                    result.summary,
+                    serde_json::to_value(&result.metadata).unwrap(),
+                )
+            })
+            .collect()
+    };
+    let before = answers(&hub(dir.path()));
     let reopened = hub(dir.path());
     assert_eq!(reopened.verify(&staff().tenant).unwrap(), live);
+    assert_eq!(answers(&reopened), before);
+    assert_eq!(before[1].1["passed"], json!(true), "{before:#?}");
     assert_eq!(live.tooling.cutters.len(), 10);
     assert_eq!(live.tooling.assemblies.len(), 2);
     assert_eq!(live.tooling.occupant("mill-1", 2), Some(&tool("t1")));
@@ -1299,4 +1325,168 @@ fn each_bad_cutting_data_entry_is_refused_with_its_reason() {
         refused(&run(&hub, record_feeds(cutter, value.clone())), needle);
         assert_eq!(seq(&hub), before, "{value}");
     }
+}
+
+fn find(machine: &str, need: Value) -> ToolingCommand {
+    ToolingCommand::Find {
+        machine: machine.into(),
+        need: serde_json::from_value(need).unwrap(),
+    }
+}
+
+fn check_job(machine: &str, tools: Value) -> ToolingCommand {
+    ToolingCommand::CheckJob {
+        machine: machine.into(),
+        tools: serde_json::from_value(tools).unwrap(),
+    }
+}
+
+fn names(list: &Value) -> Vec<&str> {
+    list.as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["assembly"].as_str().unwrap())
+        .collect()
+}
+
+/// Four em6 tools on mill-1: t1 usable, t2 unmeasured, t3 worn, t4 measured out of tolerance.
+fn loaded_floor(hub: &Hub) {
+    shop_floor(hub);
+    for (n, id) in ["t1", "t2", "t3", "t4"].iter().enumerate() {
+        ok(run(hub, assemble(id, &format!("em6-00{}", n + 1), 30.0)));
+        ok(run(hub, load(id, "mill-1", n as u32 + 1)));
+    }
+    ok(run(hub, measure("t1", 70.01)));
+    ok(run(hub, measure("t3", 70.0)));
+    ok(run(hub, set_status("em6-003", "worn")));
+    ok(run(hub, measure("t4", 70.3)));
+}
+
+#[test]
+fn find_lists_usable_tools_first_and_says_why_the_others_are_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    loaded_floor(&hub);
+    let before = seq(&hub);
+    let result = ok(run(
+        &hub,
+        find("mill-1", json!({"kind": "flat", "min_diameter_mm": 6.0})),
+    ));
+    assert_eq!(seq(&hub), before, "a lookup writes nothing");
+    assert_eq!(names(&result.metadata["usable"]), ["t1"]);
+    assert_eq!(names(&result.metadata["not_usable"]), ["t2", "t3", "t4"]);
+    let joined = result.findings.join("\n");
+    assert!(joined.contains("t2: not measured"), "{joined}");
+    assert!(joined.contains("t3: cutter em6-003 is worn"), "{joined}");
+    assert!(
+        joined.contains("t4: latest measurement out of tolerance"),
+        "{joined}"
+    );
+    // A need nothing meets.
+    for need in [
+        json!({"kind": "ball"}),
+        json!({"min_diameter_mm": 8.0}),
+        json!({"max_diameter_mm": 4.0}),
+        json!({"min_reach_mm": 40.0}),
+        json!({"material": "6061"}),
+    ] {
+        let result = ok(run(&hub, find("mill-1", need.clone())));
+        assert_eq!(result.metadata["usable"], json!([]), "{need}");
+        assert_eq!(result.metadata["not_usable"], json!([]), "{need}");
+    }
+    // Cutting data for the material makes it match, and comes back with it.
+    ok(run(
+        &hub,
+        record_feeds("em6", feeds_json("declared", 8000.0)),
+    ));
+    let result = ok(run(&hub, find("mill-1", json!({"material": "6061"}))));
+    assert_eq!(names(&result.metadata["usable"]), ["t1"]);
+    assert_eq!(
+        result.metadata["usable"][0]["cutting_data"][0]["truth"],
+        json!("declared")
+    );
+    // A tool past its life limit is not usable.
+    ok(run(&hub, set_life("em6-001", Some(10.0), None)));
+    ok(run(&hub, record_use("em6-001", Some(10.0), None)));
+    let result = ok(run(&hub, find("mill-1", json!({}))));
+    assert_eq!(result.metadata["usable"], json!([]));
+    refused(
+        &run(&hub, find("mill-9", json!({}))),
+        "machine profile mill-9 was not found",
+    );
+}
+
+#[test]
+fn check_job_passes_only_when_every_tool_is_loaded_and_usable() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    loaded_floor(&hub);
+    declare_machine(&hub, "mill-2", "6061");
+    let result = ok(run(
+        &hub,
+        check_job("mill-1", json!([{"assembly": "t1", "station": 1}])),
+    ));
+    assert_eq!(result.metadata["passed"], json!(true));
+    let result = ok(run(
+        &hub,
+        check_job(
+            "mill-1",
+            json!([{"assembly": "t1", "station": 2}, {"assembly": "t2"}, {"assembly": "t9"},
+                   {"assembly": "t1"}]),
+        ),
+    ));
+    assert_eq!(result.metadata["passed"], json!(false));
+    let joined = result.findings.join("\n");
+    assert!(
+        joined.contains("expects station 2, and it is in station 1"),
+        "{joined}"
+    );
+    assert!(joined.contains("t2: not measured"), "{joined}");
+    assert!(
+        joined.contains("t9: tool assembly t9 is not recorded"),
+        "{joined}"
+    );
+    assert!(joined.contains("named twice"), "{joined}");
+    let result = ok(run(&hub, check_job("mill-2", json!([{"assembly": "t1"}]))));
+    assert_eq!(result.metadata["passed"], json!(false));
+    assert!(result.findings[0].contains("loaded on mill-1, station 1, not on mill-2"));
+    // A re-declared profile makes a loaded tool unusable until capacity is declared again.
+    declare_machine(&hub, "mill-1", "brass");
+    let result = ok(run(&hub, check_job("mill-1", json!([{"assembly": "t1"}]))));
+    assert_eq!(result.metadata["passed"], json!(false));
+    refused(
+        &run(&hub, check_job("mill-1", json!([]))),
+        "name at least one tool",
+    );
+}
+
+#[test]
+fn show_gives_an_assembly_with_its_cutter_life_and_usability() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    loaded_floor(&hub);
+    ok(run(&hub, record_use("em6-003", Some(4.0), Some(2))));
+    let result = ok(run(
+        &hub,
+        ToolingCommand::Show {
+            assembly: tool("t3"),
+        },
+    ));
+    assert!(
+        result.summary.contains("serial em6-003, worn"),
+        "{}",
+        result.summary
+    );
+    assert_eq!(result.metadata["used_minutes"], json!(4.0));
+    assert_eq!(result.metadata["usability"]["usable"], json!(false));
+    assert_eq!(result.metadata["assembly"]["loaded"]["station"], json!(3));
+    refused(
+        &run(
+            &hub,
+            ToolingCommand::Show {
+                assembly: tool("t9"),
+            },
+        ),
+        "tool assembly t9 was not found",
+    );
 }

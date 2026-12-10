@@ -21,6 +21,7 @@ pub mod cutting;
 pub mod engine;
 pub mod life;
 pub mod loading;
+pub mod lookup;
 
 pub use assembly::{
     AssemblyRecord, AssemblySpec, MeasureMethod, Measurement, MeasurementInput, SerialRecord,
@@ -28,6 +29,7 @@ pub use assembly::{
 pub use cutting::{CuttingDataRecord, CuttingDataSpec, DataTruth};
 pub use life::{LifeLimit, StatusChange, ToolStatus, Use};
 pub use loading::{CapacityRecord, CapacitySpec, Changer, Closure, Loading};
+pub use lookup::{Candidate, JobTool, JobToolCheck, ToolNeed, Usability};
 
 /// Most points in a holder body profile.
 pub const MAX_BODY_POINTS: usize = 64;
@@ -543,6 +545,20 @@ pub enum ToolingCommand {
         material: Option<String>,
         machine: Option<String>,
     },
+    /// Reads one assembly with its cutter's life and status. Writes nothing.
+    Show {
+        assembly: ToolAssemblyId,
+    },
+    /// Which loaded tools on a machine meet a need. Writes nothing.
+    Find {
+        machine: String,
+        need: ToolNeed,
+    },
+    /// Whether every tool a job names is loaded and usable. Writes nothing.
+    CheckJob {
+        machine: String,
+        tools: Vec<JobTool>,
+    },
 }
 
 impl ToolingCommand {
@@ -562,6 +578,9 @@ impl ToolingCommand {
             Self::SetStatus { .. } => "tooling.set_status",
             Self::RecordCuttingData { .. } => "tooling.record_cutting_data",
             Self::CuttingData { .. } => "tooling.cutting_data",
+            Self::Show { .. } => "tooling.show",
+            Self::Find { .. } => "tooling.find",
+            Self::CheckJob { .. } => "tooling.check_job",
         }
     }
 }
@@ -581,6 +600,9 @@ pub const COMMAND_KINDS: &[&str] = &[
     "tooling.set_status",
     "tooling.record_cutting_data",
     "tooling.cutting_data",
+    "tooling.show",
+    "tooling.find",
+    "tooling.check_job",
 ];
 
 /// Minutes and a count, in words.
@@ -969,6 +991,79 @@ impl ToolingState {
                     result
                         .findings
                         .push("No cutting data matches; nothing is assumed.".to_owned());
+                }
+                (Vec::new(), result)
+            }
+            ToolingCommand::Show { assembly } => {
+                let record = self.assembly(&assembly)?;
+                let serial = self.serial(&record.spec.serial)?;
+                let mut result = ToolResult::success(format!(
+                    "{assembly}: cutter {} (serial {}, {}) in holder {}; declared gauge length {} mm, {} measurement(s).",
+                    record.spec.cutter,
+                    record.spec.serial,
+                    serial.status().as_str(),
+                    record.spec.holder,
+                    record.declared_gauge_mm.get(),
+                    record.measurements.len()
+                ))
+                .meta("assembly", serde_json::to_value(record)?)
+                .meta("serial", serde_json::to_value(serial)?)
+                .meta("cutter", serde_json::to_value(&self.cutter(&record.spec.cutter)?.spec)?)
+                .meta("holder", serde_json::to_value(&self.holder(&record.spec.holder)?.spec)?)
+                .meta("used_minutes", serial.used_minutes())
+                .meta("used_count", serial.used_count());
+                if let Some(loading) = &record.loaded {
+                    let usability = self.usability(&assembly, &loading.machine, env)?;
+                    result.findings.extend(usability.reasons.iter().cloned());
+                    result = result.meta("usability", serde_json::to_value(&usability)?);
+                }
+                (Vec::new(), result)
+            }
+            ToolingCommand::Find { machine, need } => {
+                let (usable, unusable) = self.find(&machine, &need, env)?;
+                let mut result = ToolResult::success(format!(
+                    "{} usable tool(s) on {machine} meet the need; {} more meet it but are not usable.",
+                    usable.len(),
+                    unusable.len()
+                ))
+                .meta("machine", machine.as_str())
+                .meta("usable", serde_json::to_value(&usable)?)
+                .meta("not_usable", serde_json::to_value(&unusable)?);
+                for candidate in &unusable {
+                    result.findings.push(format!(
+                        "{}: {}",
+                        candidate.usability.assembly,
+                        candidate.usability.reasons.join("; ")
+                    ));
+                }
+                (Vec::new(), result)
+            }
+            ToolingCommand::CheckJob { machine, tools } => {
+                let (passed, checks) = self.check_job(&machine, &tools, env)?;
+                let failing = checks.iter().filter(|check| !check.passed).count();
+                let summary = if passed {
+                    format!(
+                        "All {} tool(s) are loaded on {machine} and usable.",
+                        checks.len()
+                    )
+                } else {
+                    format!(
+                        "{failing} of {} tool(s) are not ready on {machine}.",
+                        checks.len()
+                    )
+                };
+                let mut result = ToolResult::success(summary)
+                    .meta("machine", machine.as_str())
+                    .meta("passed", passed)
+                    .meta("tools", serde_json::to_value(&checks)?);
+                for check in &checks {
+                    if !check.passed {
+                        result.findings.push(format!(
+                            "{}: {}",
+                            check.assembly,
+                            check.reasons.join("; ")
+                        ));
+                    }
                 }
                 (Vec::new(), result)
             }
