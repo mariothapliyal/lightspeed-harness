@@ -1,14 +1,14 @@
 ---
 title: "Harness: tool management"
-status: Steps 1 to 9 built; decisions pending
-last_updated_utc: "2026-12-10"
+status: Steps 1 to 9 and a Mac app Tools section built; decisions pending
+last_updated_utc: "2026-12-11"
 ---
 
 # Tool management: spec and plan
 
 Tool management is the shop's record of its cutting tools. The hub holds it like every other record, so that planning, posting, simulation and machine set-up all agree on which tool is which. It is a module of this repository, `crates/harness-core/src/tooling.rs`, on the same hub, event log, artifact store and tenant boundary as everything else.
 
-**Status: steps 1 to 9 built on branch `feat/tool-management`; not merged.** This page was written on 2026-12-10 from the documents and code on `main` at `afedbfb`, then corrected to match what was built. No design decision here is final until Mario approves it. Each [decision below](#decisions-for-mario) has a default that holds until Mario says otherwise, and the code follows those defaults. [Built so far](#built-so-far) says what exists, and [Limits](#limits) says what it does not do.
+**Status: steps 1 to 9 and a Tools section in the Mac app built on branch `feat/tool-management`; not merged.** This page was written on 2026-12-10 from the documents and code on `main` at `afedbfb`, then corrected to match what was built. No design decision here is final until Mario approves it. Each [decision below](#decisions-for-mario) has a default that holds until Mario says otherwise, and the code follows those defaults. [Built so far](#built-so-far) says what exists, and [Limits](#limits) says what it does not do.
 
 This is records, rules and commands only. Nothing here writes G-code, talks to a machine or changes the machining engine.
 
@@ -193,7 +193,7 @@ All are staff only. Each returns the standard [result shape](04-tools-and-agent-
 
 `overview` reads the whole library in one reply, for a screen: every assembly with its station, status, use, life limit, latest measurement and whether it is usable where it is now (with each reason when not); every declared machine with its capacity, whether that capacity is stale, and every station from 1, empty ones included; every cutter and holder definition; and every serial, with the assembly it is in now or none. A tool in no machine is never usable, and its reasons say so without naming a machine. `show` also gives each measurement with the hub's verdict on it (inside tolerance or not, and by how much), the statuses the cutter may move to, the life limit and how far past it the cutter is, every cutting data entry for the cutter, and the same standing as `overview`.
 
-MCP and HTTP tools and Mac app screens are not part of this plan. Research commands are not on the gateway either, and a Mac app screen must be built and polished in Studio light and dark. Both are listed under [not built](#not-built).
+MCP and HTTP tools are not part of this plan. Research commands are not on the gateway either. They are listed under [not built](#not-built). The Mac app has a Tools section; see [the Mac app's Tools section](#the-mac-apps-tools-section).
 
 ## Build order
 
@@ -230,7 +230,9 @@ These hold for what is built.
 - **The spindle nose comes from the caller.** The engine assembly and the `harness-cam` declaration need a spindle nose profile, which no record holds yet.
 - **No stiffness in the library.** A `ToolDeclaration` built from the library has no structural sections, so deflection is not checked until the job states them.
 - **`find` matches a material only through cutting data.** A tool with no cutting data for the material is not listed for it, even if it could cut it.
-- **`show` reports usability only on the machine the tool is loaded in.**
+- **A tool is usable only where it is loaded.** `show` and `overview` judge a loaded tool on the machine it is in, and say a tool in no machine is not usable. To ask about another machine, use `find` or `check-job`.
+- **Tooling events are not in the Mac app's Activity page.** Activity reads the workspace tenant's log, and tooling is recorded in the shop tenant.
+- **Some commands are `lsh` only.** The Mac app does not define cutters or holders, declare a tool capacity, record cutting data, or attach evidence to a measurement. Evidence must first be stored in the shop as an artifact, which the app cannot do yet.
 - **A capacity is replaced, not edited.** A new declaration replaces the last in force; both stay recorded.
 
 ## Not built
@@ -242,7 +244,7 @@ These hold for what is built.
 | Tool measurements read from a machine's tool setter | Phase 5 device adapters |
 | Cutting data and life limits set from measured wear | Phase 7 and R&D experiments |
 | MCP and HTTP tooling commands | A decision to expose shop records to agents through the gateway |
-| A Tools screen in the Mac app | Studio light and dark polish |
+| Mac app forms to define cutters and holders, declare a capacity and record cutting data | A decision that these belong in the app; they take many fields and are rare |
 | A spindle nose record per machine, so callers need not supply it | A decision on where machine geometry lives in the hub |
 
 ## Decisions for Mario
@@ -262,7 +264,7 @@ Each has a default that holds until Mario says otherwise. They are also listed i
 
 ## Built so far
 
-All nine steps, one commit each, on `feat/tool-management`.
+All nine steps, one commit each, and the Mac app Tools section, on `feat/tool-management`.
 
 | Step | Built | Where | Tests |
 |---|---|---|---|
@@ -275,5 +277,21 @@ All nine steps, one commit each, on `feat/tool-management`.
 | 7 | `tooling.find`, `tooling.check_job` and `tooling.show` as pure reads; the replay test checks they answer the same after reopening | `tooling/lookup.rs` | As above |
 | 8 | `lsh tooling` subcommands | `crates/harness-cli/src/tooling.rs` | `crates/harness-cli/tests/cli.rs` |
 | 9 | `ToolDeclaration::from_library` | `crates/harness-cam/src/manifest.rs` | `crates/harness-cam/tests/library_tools.rs` |
+| Mac app | `tooling.overview` and a fuller `tooling.show`; a Tools section with its records, forms and sheets | `tooling/overview.rs`, `tooling/lookup.rs`; `macos/App/ToolPages.swift`, `ToolDetail.swift`, `ToolSheets.swift`, `ToolStore.swift`; `macos/Harness.swift`, `macos/HarnessModels.swift` | `crates/harness-core/tests/tooling.rs`, `crates/harness-cli/tests/cli.rs`, the tool flow in `macos/HarnessSmokeTest.swift` |
 
 Not built: see [Not built](#not-built).
+
+### The Mac app's Tools section
+
+The Tools section is in the sidebar after Shop (Command-8). It reads the shop tenant, because tooling is recorded there. Like the Products section, it shows what the hub returns and decides nothing: every verdict, reason, finding and allowed status comes from `lsh tooling overview` or `lsh tooling show`.
+
+- **Tools tab.** Every assembly, grouped by machine, then "Not loaded", then "Dismantled" (hidden until asked for). Filters by machine, usable or not, and status. Each row shows the station, cutter, holder, stick-out, measured and declared gauge length, status, whether it is usable, and the hub's reasons when it is not. An empty library shows an empty state that says what to declare first.
+- **Machines tab.** Each declared machine with its tool capacity or a note that it has none, its limits ("Not declared" where a limit is not set), whether the capacity is stale, the hub's findings, and every station from 1, empty ones included. A loaded station has an Unload button. An empty station has a Load button, which is disabled with the reason when the capacity is stale.
+- **Library tab.** Cutter and holder definitions, and serials that are in no holder.
+- **Job check tab.** Pick a machine and the tools a job names, with an expected station where the job sets one. The hub's answer is shown per tool. There is no job record yet, so the job is the list picked here.
+- **A tool's page.** The hub's verdict and its reasons, then the station, gauge length, cutter status and use. Below these: the measurement history (newest first, each with the hub's verdict and deviation), status history with reasons, life limits and use, and cutting data labelled declared, simulated or measured. The cutter, holder and assembly definitions are beside them.
+- **Sheets.** Measure, load, unload, change status, record use, set a life limit, dismantle, and a new assembly. Each sheet sends one `lsh tooling` command. A refusal is shown in the sheet word for word. On success the banner shows the hub's summary and any finding, for example out of tolerance or past a life limit. An action the hub would always refuse is disabled, with the reason as help text: measuring or loading a dismantled tool, dismantling a loaded tool, or a status change the hub does not allow from the current status (the sheet offers only the statuses `show` lists).
+
+Proof: the tool flow in `macos/HarnessSmokeTest.swift`, run by `scripts/test_mac_app.sh`, drives every client command against a real hub, including its refusals and findings. Code under `macos/App` is not compiled into the smoke test, so the screens and sheets are shown only by the build and by eye. On 2026-12-11 these were looked at on screen, with a copy of the app's sample workspace with tools added, and rendered correctly. In Studio light: the four tabs, two tool pages, the empty Tools tab, and the measure, load and status sheets. In Studio dark: the Tools and Machines tabs, a tool page, the empty Machines tab and the new assembly sheet. In Drawing sheet light: the Tools tab and a tool page. In Workstation dark: the Tools tab. The sheets were opened by a launch setting in a copy of the app built only for this look; no button was clicked and no command was sent from the app by hand. The use, life limit and dismantle sheets, a refusal shown in a sheet, the success banner, and the Field console, Inspection report and Watch station themes were not looked at.
+
+

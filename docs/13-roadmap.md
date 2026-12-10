@@ -1,7 +1,7 @@
 ---
 title: "Harness: roadmap"
 status: Current
-last_updated_utc: "2026-12-10"
+last_updated_utc: "2026-12-11"
 ---
 
 # Roadmap
@@ -43,7 +43,7 @@ The [R&D harness](16-rnd-harness.md) runs alongside the phases. Its records and 
 
 [Product development](19-product-development.md) also runs alongside the phases. Its steps 1 to 10, 3b and both halves of step 11 (the gateway tools and the Mac app Products screens) are built; steps 12 and 13 are not started. [Built so far](19-product-development.md#built-so-far) lists what exists and [Limits](19-product-development.md#limits) lists what it does not do; no real model and no real FieldCraft run has been used ([limits of proof](19-product-development.md#limits-of-proof)). The design worker contract and its macOS sandbox are the first piece of phase 3's scripted CAD. Its first four steps (products and bills of materials, sourcing and cost, builds, product requirements) need only phases 0 to 2 and the run ledger. Design submissions need the phase 3 sandboxed CAD worker, assembly checks need an exact-geometry worker, and a first real product needs a machine or an outside supplier.
 
-[Tool management](20-tool-management.md) is the shop's record of its cutting tools: definitions, assemblies, measurements, machine loading, life and cutting data. Steps 1 to 9 are built, with the hub records, `lsh tooling` commands and a `harness-cam` bridge; its decisions are pending. It needs only phase 0 and the declared machine profiles of phase 2. Phase 4's job manifest and export gate will read it, phase 5 will feed it measurements and minutes of use, and phase 7 will set cutting data and life limits from measured results ([how it connects](20-tool-management.md#how-it-connects-to-the-rest)).
+[Tool management](20-tool-management.md) is the shop's record of its cutting tools: definitions, assemblies, measurements, machine loading, life and cutting data. Steps 1 to 9 are built, with the hub records, `lsh tooling` commands and a `harness-cam` bridge, and so is a Tools section in the Mac app; its decisions are pending. It needs only phase 0 and the declared machine profiles of phase 2. Phase 4's job manifest and export gate will read it, phase 5 will feed it measurements and minutes of use, and phase 7 will set cutting data and life limits from measured results ([how it connects](20-tool-management.md#how-it-connects-to-the-rest)).
 
 ## Build, adopt or learn
 

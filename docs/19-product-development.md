@@ -1,7 +1,7 @@
 ---
 title: "Harness: product development"
 status: Steps 1 to 10, 3b and step 11 (gateway tools and Mac app Products screens) built and tested; steps 12 and 13 not started
-last_updated_utc: "2026-12-09"
+last_updated_utc: "2026-12-11"
 ---
 
 # Product development: spec and plan
@@ -1231,10 +1231,10 @@ This is the one current list of what the built steps do not do. It replaces the 
 
 ### Limits of the Mac app
 
-- **The app shows steps 1 to 4:** products, the parts list, cost, sourcing, builds and requirements. It does not show studies and review packets, design submissions, assembly checks, gates, design classes and levels, deliveries by lot, serial numbers or the assembly plan; those are `lsh` only. Gate and autonomy events appear in Activity. It shows each substitution and its reason but cannot record one.
+- **Its Products section shows steps 1 to 4:** products, the parts list, cost, sourcing, builds and requirements. It does not show studies and review packets, design submissions, assembly checks, gates, design classes and levels, deliveries by lot, serial numbers or the assembly plan; those are `lsh` only. Gate and autonomy events appear in Activity. It shows each substitution and its reason but cannot record one.
 - **The ticks in "Ready to quote?" are the latest run, not the hub's readiness.** They read "Latest requirements check passed" and "Latest manufacturability check passed", and a line says that the hub checks again when the job is priced. A refusal from "Price this job" is shown in the Request panel with its reason. The hub also refuses on a material missing from the revision, a missing rate for a capable machine and a quantity that disagrees with a quantity requirement, which the panel does not list. Open decision: add a hub read that says whether "Price this job" would be accepted, and replace the ticks with its answer. The default is as built.
 - **"Create revision in <material>" and "Cross-check with an STL export" are offered only on the latest revision.** On an older revision the control says to switch to the latest.
-- **Activity has no Shop series**, since the workspace log never holds shop events. Activity says "Newest 400 of N shown" when its list is cut, and Alerts say "and N more" under the eight shown. The Evidence panel on the part page shows 8 rows and does not say when it cuts.
+- **Activity has no Shop series**, since the workspace log never holds shop events, so tooling events are not in Activity either. The Mac app also has a Tools section, for tool management; its screens and limits are in [tool management](20-tool-management.md#the-mac-apps-tools-section). Activity says "Newest 400 of N shown" when its list is cut, and Alerts say "and N more" under the eight shown. The Evidence panel on the part page shows 8 rows and does not say when it cuts.
 - **A lower deviation typed with an explicit "+" is sent as a positive value**; bare digits stay negative. The form's preview says exactly what will be recorded, including "(above the nominal)".
 - **The price book sheet offers no example values when it revises a book.**
 - **A machine profile or price book is read from its file once and then kept.** If its stored file is later deleted or damaged, the Shop page still shows it as declared; the content shown is the declared content, and Verify Ledger still catches the file.
