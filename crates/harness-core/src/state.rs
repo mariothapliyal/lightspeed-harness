@@ -166,6 +166,7 @@ impl TenantState {
         ToolingEnv {
             machine_profiles: &self.machine_profiles,
             artifacts: &self.artifacts,
+            research: &self.research,
         }
     }
 

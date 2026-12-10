@@ -12,11 +12,12 @@ use serde::{Deserialize, Serialize};
 use crate::canonical;
 use crate::error::{Error, Result};
 use crate::ids::{ActorId, CutterId, CutterSerial, Digest, HolderId, ToolAssemblyId};
-use crate::research::Number;
+use crate::research::{Number, ResearchState};
 use crate::result::ToolResult;
 use crate::state::{check_text, nonblank, statement, ArtifactInfo};
 
 pub mod assembly;
+pub mod cutting;
 pub mod engine;
 pub mod life;
 pub mod loading;
@@ -24,6 +25,7 @@ pub mod loading;
 pub use assembly::{
     AssemblyRecord, AssemblySpec, MeasureMethod, Measurement, MeasurementInput, SerialRecord,
 };
+pub use cutting::{CuttingDataRecord, CuttingDataSpec, DataTruth};
 pub use life::{LifeLimit, StatusChange, ToolStatus, Use};
 pub use loading::{CapacityRecord, CapacitySpec, Changer, Closure, Loading};
 
@@ -463,6 +465,10 @@ pub enum ToolingEvent {
         status: ToolStatus,
         reason: String,
     },
+    CuttingDataRecorded {
+        cutter: CutterId,
+        spec: CuttingDataSpec,
+    },
 }
 
 impl ToolingEvent {
@@ -527,6 +533,16 @@ pub enum ToolingCommand {
         status: ToolStatus,
         reason: String,
     },
+    RecordCuttingData {
+        cutter: CutterId,
+        spec: CuttingDataSpec,
+    },
+    /// Reads cutting data. Writes nothing.
+    CuttingData {
+        cutter: CutterId,
+        material: Option<String>,
+        machine: Option<String>,
+    },
 }
 
 impl ToolingCommand {
@@ -544,6 +560,8 @@ impl ToolingCommand {
             Self::SetLife { .. } => "tooling.set_life",
             Self::RecordUse { .. } => "tooling.record_use",
             Self::SetStatus { .. } => "tooling.set_status",
+            Self::RecordCuttingData { .. } => "tooling.record_cutting_data",
+            Self::CuttingData { .. } => "tooling.cutting_data",
         }
     }
 }
@@ -561,6 +579,8 @@ pub const COMMAND_KINDS: &[&str] = &[
     "tooling.set_life",
     "tooling.record_use",
     "tooling.set_status",
+    "tooling.record_cutting_data",
+    "tooling.cutting_data",
 ];
 
 /// Minutes and a count, in words.
@@ -577,6 +597,7 @@ fn amounts(minutes: Option<Number>, count: Option<u32>) -> String {
 pub struct ToolingEnv<'a> {
     pub machine_profiles: &'a BTreeMap<String, Digest>,
     pub artifacts: &'a BTreeMap<Digest, ArtifactInfo>,
+    pub research: &'a ResearchState,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -592,6 +613,9 @@ pub struct ToolingState {
     /// Each machine's tool capacity declarations, oldest first. The last is in force.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub capacities: BTreeMap<String, Vec<CapacityRecord>>,
+    /// Each cutter definition's cutting data, oldest first.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cutting_data: BTreeMap<CutterId, Vec<CuttingDataRecord>>,
 }
 
 impl ToolingState {
@@ -601,6 +625,7 @@ impl ToolingState {
             && self.assemblies.is_empty()
             && self.serials.is_empty()
             && self.capacities.is_empty()
+            && self.cutting_data.is_empty()
     }
 
     pub fn cutter(&self, id: &CutterId) -> Result<&CutterRecord> {
@@ -899,6 +924,54 @@ impl ToolingState {
                     result,
                 )
             }
+            ToolingCommand::RecordCuttingData { cutter, spec } => {
+                self.check_cutting_data(&cutter, &spec, env)?;
+                let result = ToolResult::success(format!(
+                    "Recorded {} cutting data for cutter {cutter} in {}: {} rpm, feed {} mm/min, plunge {} mm/min.",
+                    spec.truth.as_str(),
+                    spec.material,
+                    spec.spindle_rpm.get(),
+                    spec.feed_mm_min.get(),
+                    spec.plunge_mm_min.get()
+                ))
+                .meta("cutter", cutter.as_str())
+                .meta("truth", spec.truth.as_str());
+                (
+                    vec![ToolingEvent::CuttingDataRecorded { cutter, spec }],
+                    result,
+                )
+            }
+            ToolingCommand::CuttingData {
+                cutter,
+                material,
+                machine,
+            } => {
+                self.cutter(&cutter)?;
+                let entries =
+                    self.cutting_data_for(&cutter, material.as_deref(), machine.as_deref());
+                let count = |truth: DataTruth| {
+                    entries
+                        .iter()
+                        .filter(|entry| entry.spec.truth == truth)
+                        .count()
+                };
+                let mut result = ToolResult::success(format!(
+                    "{} cutting data entr{} for cutter {cutter}: {} declared, {} simulated, {} measured, newest first. Kinds are kept apart and never averaged.",
+                    entries.len(),
+                    if entries.len() == 1 { "y" } else { "ies" },
+                    count(DataTruth::Declared),
+                    count(DataTruth::Simulated),
+                    count(DataTruth::Measured)
+                ))
+                .meta("cutter", cutter.as_str())
+                .meta("entries", serde_json::to_value(&entries)?);
+                if entries.is_empty() {
+                    result
+                        .findings
+                        .push("No cutting data matches; nothing is assumed.".to_owned());
+                }
+                (Vec::new(), result)
+            }
         })
     }
 
@@ -932,6 +1005,7 @@ impl ToolingState {
             }
             ToolingEvent::Assembled { .. }
             | ToolingEvent::Measured { .. }
+            | ToolingEvent::CuttingDataRecorded { .. }
             | ToolingEvent::CapacityDeclared { .. }
             | ToolingEvent::Loaded { .. }
             | ToolingEvent::Unloaded { .. } => {}
@@ -1027,6 +1101,9 @@ impl ToolingState {
                 status,
                 reason,
             } => self.check_status(serial, *status, reason),
+            ToolingEvent::CuttingDataRecorded { cutter, spec } => {
+                self.check_cutting_data(cutter, spec, env)
+            }
         }
     }
 
@@ -1153,6 +1230,15 @@ impl ToolingState {
                 by: actor.clone(),
                 at_ms,
             }),
+            ToolingEvent::CuttingDataRecorded { cutter, spec } => self
+                .cutting_data
+                .entry(cutter.clone())
+                .or_default()
+                .push(CuttingDataRecord {
+                    spec: spec.clone(),
+                    by: actor.clone(),
+                    at_ms,
+                }),
         }
         Ok(())
     }

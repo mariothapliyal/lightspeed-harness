@@ -395,6 +395,17 @@ fn tooling_replays_from_the_log_and_stays_inside_its_tenant() {
         ok(run(&hub, set_life("em6-001", Some(60.0), Some(500))));
         ok(run(&hub, record_use("em6-001", Some(12.25), Some(8))));
         ok(run(&hub, set_status("em6-002", "worn")));
+        promoted_practice(&hub, "feed-measured", "em6-feed-measured", "measured");
+        ok(run(
+            &hub,
+            record_feeds(
+                "em6",
+                with(
+                    feeds_json("measured", 10000.0),
+                    json!({"practice": "em6-feed-measured"}),
+                ),
+            ),
+        ));
         hub.state(&staff().tenant).unwrap()
     };
     let reopened = hub(dir.path());
@@ -1065,4 +1076,227 @@ fn a_loaded_tool_can_break_and_its_wear_follows_the_cutter_into_a_new_assembly()
         result.findings[0].contains("still in station 3 of mill-1"),
         "{result:#?}"
     );
+}
+
+/// Runs a clear-win feed experiment with trials of `truth` and promotes `practice`.
+fn promoted_practice(hub: &Hub, experiment: &str, practice: &str, truth: &str) {
+    use harness_core::research::{Outcome, ResearchCommand, TruthKind};
+    use harness_core::{ExperimentId, PracticeId};
+    let spec = serde_json::from_value(json!({
+        "title": "Faster feed on em6 in 6061",
+        "hypothesis": "A 900 mm/min feed cuts cycle time by 10% at the same finish.",
+        "subject": "setting",
+        "conditions": {"material": "6061", "tool": "em6"},
+        "metrics": {"cycle_time_s": {"unit": "s", "better": "lower"}},
+        "arms": {"slow": {"feed_mm_min": "600"}, "fast": {"feed_mm_min": "900"}},
+        "baseline": "slow",
+        "criterion": {"primary": "cycle_time_s", "min_improvement_percent": 10, "min_trials": 3,
+                      "max_failed_trials": 0, "limits": [], "evidence": truth}
+    }))
+    .unwrap();
+    let id = ExperimentId::parse(experiment).unwrap();
+    let research = |command| ok(hub.execute(&staff(), Command::Research(command)));
+    research(ResearchCommand::OpenExperiment {
+        experiment: id.clone(),
+        spec,
+    });
+    let truth: TruthKind = serde_json::from_value(json!(truth)).unwrap();
+    for (arm, times) in [("slow", [100.0, 101.0, 99.0]), ("fast", [80.0, 81.0, 79.0])] {
+        for (n, time) in times.into_iter().enumerate() {
+            let stored = ok(hub.execute(
+                &staff(),
+                Command::AddArtifact {
+                    bytes: format!("{experiment} {arm} {n} {time}").into_bytes(),
+                    media_type: "text/plain".into(),
+                    name: None,
+                },
+            ));
+            research(ResearchCommand::RecordTrial {
+                experiment: id.clone(),
+                arm: arm.into(),
+                attempt: n as u32 + 1,
+                truth,
+                outcome: Outcome::Completed,
+                measurements: [("cycle_time_s".to_owned(), num(time))].into(),
+                evidence: stored.artifacts.clone(),
+                note: None,
+            });
+        }
+    }
+    research(ResearchCommand::ConcludeExperiment {
+        experiment: id.clone(),
+    });
+    research(ResearchCommand::PromotePractice {
+        practice: PracticeId::parse(practice).unwrap(),
+        experiment: id,
+        arm: "fast".into(),
+        statement: "Feed em6 at 900 mm/min in 6061.".into(),
+    });
+}
+
+fn feeds_json(truth: &str, rpm: f64) -> Value {
+    json!({"material": "6061", "truth": truth, "source": "maker catalogue p. 12",
+           "spindle_rpm": rpm, "feed_mm_min": 900.0, "plunge_mm_min": 300.0,
+           "stepdown_mm": 1.5, "stepover_mm": 2.4})
+}
+
+fn record_feeds(cutter: &str, value: Value) -> ToolingCommand {
+    ToolingCommand::RecordCuttingData {
+        cutter: CutterId::parse(cutter).unwrap(),
+        spec: serde_json::from_value(value).unwrap(),
+    }
+}
+
+fn feeds(cutter: &str, material: Option<&str>, machine: Option<&str>) -> ToolingCommand {
+    ToolingCommand::CuttingData {
+        cutter: CutterId::parse(cutter).unwrap(),
+        material: material.map(str::to_owned),
+        machine: machine.map(str::to_owned),
+    }
+}
+
+#[test]
+fn cutting_data_keeps_its_label_and_kinds_are_never_averaged() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    shop_floor(&hub);
+    promoted_practice(&hub, "feed-measured", "em6-feed-measured", "measured");
+    promoted_practice(&hub, "feed-simulated", "em6-feed-simulated", "simulated");
+    ok(run(
+        &hub,
+        record_feeds("em6", feeds_json("declared", 8000.0)),
+    ));
+    ok(run(
+        &hub,
+        record_feeds(
+            "em6",
+            with(
+                feeds_json("simulated", 9000.0),
+                json!({"practice": "em6-feed-simulated", "source": "stock model trial"}),
+            ),
+        ),
+    ));
+    ok(run(
+        &hub,
+        record_feeds(
+            "em6",
+            with(
+                feeds_json("measured", 10000.0),
+                json!({"practice": "em6-feed-measured", "machine": "mill-1",
+                       "source": "slot trials on mill-1"}),
+            ),
+        ),
+    ));
+    ok(run(
+        &hub,
+        record_feeds(
+            "em6",
+            with(feeds_json("declared", 4000.0), json!({"material": "brass"})),
+        ),
+    ));
+    let before = seq(&hub);
+    let result = ok(run(&hub, feeds("em6", Some("6061"), Some("mill-1"))));
+    assert_eq!(seq(&hub), before, "a read writes nothing");
+    assert!(result
+        .summary
+        .contains("1 declared, 1 simulated, 1 measured"));
+    let entries = result.metadata["entries"].as_array().unwrap();
+    // Newest first, each with its own label and numbers.
+    let labelled: Vec<(&str, f64)> = entries
+        .iter()
+        .map(|e| {
+            (
+                e["truth"].as_str().unwrap(),
+                e["spindle_rpm"].as_f64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        labelled,
+        [
+            ("measured", 10000.0),
+            ("simulated", 9000.0),
+            ("declared", 8000.0)
+        ]
+    );
+    // Another machine does not see mill-1's measured data.
+    let result = ok(run(&hub, feeds("em6", Some("6061"), Some("mill-2"))));
+    assert!(result
+        .summary
+        .contains("1 declared, 1 simulated, 0 measured"));
+    let result = ok(run(&hub, feeds("ball6", None, None)));
+    assert!(result.findings[0].contains("nothing is assumed"));
+}
+
+#[test]
+fn each_bad_cutting_data_entry_is_refused_with_its_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    shop_floor(&hub);
+    promoted_practice(&hub, "feed-measured", "em6-feed-measured", "measured");
+    promoted_practice(&hub, "feed-old", "em6-feed-old", "measured");
+    ok(hub.execute(
+        &staff(),
+        Command::Research(harness_core::research::ResearchCommand::RetirePractice {
+            practice: harness_core::PracticeId::parse("em6-feed-old").unwrap(),
+            reason: "superseded".into(),
+        }),
+    ));
+    let cases = [
+        (
+            "nope",
+            feeds_json("declared", 8000.0),
+            "cutter nope was not found",
+        ),
+        ("em6", feeds_json("declared", 0.0), "spindle_rpm"),
+        (
+            "em6",
+            with(feeds_json("declared", 8000.0), json!({"material": ""})),
+            "material",
+        ),
+        (
+            "em6",
+            with(feeds_json("declared", 8000.0), json!({"source": " "})),
+            "source",
+        ),
+        (
+            "em6",
+            with(feeds_json("declared", 8000.0), json!({"machine": "mill-9"})),
+            "machine profile mill-9 was not found",
+        ),
+        (
+            "em6",
+            with(
+                feeds_json("declared", 8000.0),
+                json!({"practice": "em6-feed-measured"}),
+            ),
+            "declared data cannot name practice",
+        ),
+        (
+            "em6",
+            with(feeds_json("measured", 8000.0), json!({"practice": "nope"})),
+            "practice nope was not found",
+        ),
+        (
+            "em6",
+            with(
+                feeds_json("measured", 8000.0),
+                json!({"practice": "em6-feed-old"}),
+            ),
+            "em6-feed-old is retired",
+        ),
+        (
+            "em6",
+            with(
+                feeds_json("simulated", 8000.0),
+                json!({"practice": "em6-feed-measured"}),
+            ),
+            "rests on measured trials, so its data cannot be labelled simulated",
+        ),
+    ];
+    for (cutter, value, needle) in cases {
+        let before = seq(&hub);
+        refused(&run(&hub, record_feeds(cutter, value.clone())), needle);
+        assert_eq!(seq(&hub), before, "{value}");
+    }
 }
