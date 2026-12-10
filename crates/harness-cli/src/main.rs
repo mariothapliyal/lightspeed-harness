@@ -1,6 +1,7 @@
 //! `lsh`: a command-line client for the harness hub. Prints each result as JSON.
 
 mod run_ledger;
+mod tooling;
 mod worker;
 
 use std::collections::BTreeMap;
@@ -148,6 +149,9 @@ enum Action {
     /// Run R&D experiments and manage the practices they prove.
     #[command(subcommand)]
     Research(Research),
+    /// Keep the tool library, machine loading, tool life and cutting data.
+    #[command(subcommand)]
+    Tooling(tooling::Action),
     /// Record and inspect as-run workflows.
     #[command(subcommand)]
     Run(run_ledger::Action),
@@ -1868,6 +1872,7 @@ fn request(action: Action, actor: &ActorId) -> Result<Request, Error> {
             ));
         }
         Action::Research(action) => return research(action),
+        Action::Tooling(action) => return tooling::request(action),
         Action::Run(action) => return run_ledger::request(action),
         Action::Product(action) => return product(action),
         Action::Build(action) => return build(action),
