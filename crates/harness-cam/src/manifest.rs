@@ -188,6 +188,38 @@ pub struct ToolDeclaration {
     pub structural_sections: Vec<MaterialToolSection>,
 }
 
+impl ToolDeclaration {
+    /// Builds a declaration from a tool-library assembly the hub turned into
+    /// an engine tool (`ToolingState::engine_tool`), so a job names library
+    /// tools instead of typing their shapes out. The hub has already refused
+    /// an assembly whose latest measurement is out of tolerance. No structural
+    /// sections are declared, so deflection is not checked for it.
+    pub fn from_library(
+        record_id: impl Into<String>,
+        tool_number: u32,
+        tool: &harness_core::tooling::engine::EngineTool,
+    ) -> Self {
+        let [cutter, shank, holder, spindle_nose] = tool.assembly.segments().clone();
+        Self {
+            record_id: record_id.into(),
+            tool_number,
+            flutes: tool.flutes,
+            nominal_diameter_mm: tool.nominal_diameter_mm,
+            gauge_length_mm: tool.assembly.gauge_length_mm(),
+            cutter: Cutter {
+                segment: cutter,
+                cutting_length_mm: tool.assembly.cutting_length_mm(),
+            },
+            shank,
+            holder,
+            spindle_nose,
+            settings: tool.assembly.settings(),
+            cutter_radial_tolerance_mm: tool.cutter_radial_tolerance_mm,
+            structural_sections: Vec::new(),
+        }
+    }
+}
+
 /// Optional declared material cutting-force coefficients for power, torque and deflection checks.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
