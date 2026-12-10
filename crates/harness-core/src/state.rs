@@ -696,7 +696,7 @@ impl TenantState {
                 self.quotes.insert(quote.clone(), content.as_ref().clone());
             }
             EventKind::Product { record } => self.products.apply(record, actor, at_ms),
-            EventKind::Tooling { record } => self.tooling.apply(record, actor, at_ms),
+            EventKind::Tooling { record } => self.tooling.apply(record, actor, at_ms)?,
         }
         Ok(())
     }

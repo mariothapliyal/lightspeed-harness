@@ -11,12 +11,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::canonical;
 use crate::error::{Error, Result};
-use crate::ids::{ActorId, CutterId, Digest, HolderId};
+use crate::ids::{ActorId, CutterId, CutterSerial, Digest, HolderId, ToolAssemblyId};
 use crate::research::Number;
 use crate::result::ToolResult;
 use crate::state::{check_text, nonblank, statement};
 
+pub mod assembly;
 pub mod engine;
+
+pub use assembly::{AssemblyRecord, AssemblySpec, SerialRecord};
 
 /// Most points in a holder body profile.
 pub const MAX_BODY_POINTS: usize = 64;
@@ -406,13 +409,28 @@ pub enum ToolingEvent {
         digest: Digest,
         spec: HolderSpec,
     },
+    Assembled {
+        assembly: ToolAssemblyId,
+        digest: Digest,
+        spec: AssemblySpec,
+    },
 }
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "kind", content = "arguments", rename_all = "snake_case")]
 pub enum ToolingCommand {
-    DefineCutter { cutter: CutterId, spec: CutterSpec },
-    DefineHolder { holder: HolderId, spec: HolderSpec },
+    DefineCutter {
+        cutter: CutterId,
+        spec: CutterSpec,
+    },
+    DefineHolder {
+        holder: HolderId,
+        spec: HolderSpec,
+    },
+    Assemble {
+        assembly: ToolAssemblyId,
+        spec: AssemblySpec,
+    },
 }
 
 impl ToolingCommand {
@@ -421,12 +439,17 @@ impl ToolingCommand {
         match self {
             Self::DefineCutter { .. } => "tooling.define_cutter",
             Self::DefineHolder { .. } => "tooling.define_holder",
+            Self::Assemble { .. } => "tooling.assemble",
         }
     }
 }
 
 /// Every hub command name of tool management, for the router's name list.
-pub const COMMAND_KINDS: &[&str] = &["tooling.define_cutter", "tooling.define_holder"];
+pub const COMMAND_KINDS: &[&str] = &[
+    "tooling.define_cutter",
+    "tooling.define_holder",
+    "tooling.assemble",
+];
 
 /// What tool management may read beside its own records.
 pub struct ToolingEnv<'a> {
@@ -439,11 +462,18 @@ pub struct ToolingState {
     pub cutters: BTreeMap<CutterId, CutterRecord>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub holders: BTreeMap<HolderId, HolderRecord>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub assemblies: BTreeMap<ToolAssemblyId, AssemblyRecord>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub serials: BTreeMap<CutterSerial, SerialRecord>,
 }
 
 impl ToolingState {
     pub fn is_empty(&self) -> bool {
-        self.cutters.is_empty() && self.holders.is_empty()
+        self.cutters.is_empty()
+            && self.holders.is_empty()
+            && self.assemblies.is_empty()
+            && self.serials.is_empty()
     }
 
     pub fn cutter(&self, id: &CutterId) -> Result<&CutterRecord> {
@@ -507,6 +537,37 @@ impl ToolingState {
                     result,
                 )
             }
+            ToolingCommand::Assemble { assembly, spec } => {
+                let gauge = self.check_assembly(&assembly, &spec)?;
+                let digest = canonical::digest(&spec)?;
+                let reused = self.serials.contains_key(&spec.serial);
+                let mut result = ToolResult::success(format!(
+                    "Assembled {assembly}: cutter {} (serial {}) in holder {} at {} mm stick-out; declared gauge length {} mm.",
+                    spec.cutter,
+                    spec.serial,
+                    spec.holder,
+                    spec.stick_out_mm.get(),
+                    gauge.get()
+                ))
+                .meta("assembly", assembly.as_str())
+                .meta("digest", digest.as_str())
+                .meta("declared_gauge_mm", gauge.get())
+                .next("Measure its gauge length with tooling.measure before it is used.");
+                if reused {
+                    result.findings.push(format!(
+                        "Cutter {} was in an earlier assembly; its use and status carry over.",
+                        spec.serial
+                    ));
+                }
+                (
+                    vec![ToolingEvent::Assembled {
+                        assembly,
+                        digest,
+                        spec,
+                    }],
+                    result,
+                )
+            }
         })
     }
 
@@ -527,6 +588,7 @@ impl ToolingState {
                     ));
                 }
             }
+            ToolingEvent::Assembled { .. } => {}
         }
         Ok(())
     }
@@ -573,11 +635,24 @@ impl ToolingState {
                 }
                 spec.validate()
             }
+            ToolingEvent::Assembled {
+                assembly,
+                digest,
+                spec,
+            } => {
+                if &canonical::digest(spec)? != digest {
+                    return Err(Error::invalid(
+                        "tool assembly",
+                        "its digest is not the hash of its specification",
+                    ));
+                }
+                self.check_assembly(assembly, spec).map(|_| ())
+            }
         }
     }
 
     /// Applies a record that has passed [`Self::check`].
-    pub fn apply(&mut self, record: &ToolingEvent, actor: &ActorId, at_ms: u64) {
+    pub fn apply(&mut self, record: &ToolingEvent, actor: &ActorId, at_ms: u64) -> Result<()> {
         match record {
             ToolingEvent::CutterDefined {
                 cutter,
@@ -609,6 +684,16 @@ impl ToolingState {
                     },
                 );
             }
+            ToolingEvent::Assembled {
+                assembly,
+                digest,
+                spec,
+            } => {
+                let projection = self.holder(&spec.holder)?.spec.projection_mm.get();
+                let gauge = Number::new(spec.stick_out_mm.get() + projection)?;
+                self.apply_assembly(assembly, digest, spec, gauge, actor, at_ms);
+            }
         }
+        Ok(())
     }
 }

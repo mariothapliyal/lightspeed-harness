@@ -9,9 +9,10 @@ use std::path::Path;
 use harness_core::canonical;
 use harness_core::hub::Clock;
 use harness_core::tooling::engine;
-use harness_core::tooling::{CutterSpec, HolderSpec, ToolingCommand};
+use harness_core::tooling::{AssemblySpec, CutterSpec, HolderSpec, ToolingCommand};
 use harness_core::{
-    ActorId, Command, Context, CutterId, Digest, HolderId, Hub, Role, TenantId, ToolResult,
+    ActorId, Command, Context, CutterId, Digest, HolderId, Hub, Role, TenantId, ToolAssemblyId,
+    ToolResult,
 };
 use harness_kinematics::{ProfilePoint, ToolAssembly, ToolSegment};
 use serde_json::{json, Value};
@@ -194,47 +195,41 @@ fn every_kind_builds_a_cutter_the_engine_accepts() {
     }
 }
 
-/// Radius of a polyline profile at height `z`, taking the larger value at a step.
-fn polyline_radius(profile: &[ProfilePoint], z: f64) -> f64 {
-    profile
-        .windows(2)
-        .filter(|pair| pair[0].z_mm <= z && z <= pair[1].z_mm && pair[0].z_mm < pair[1].z_mm)
-        .map(|pair| {
-            let t = (z - pair[0].z_mm) / (pair[1].z_mm - pair[0].z_mm);
-            pair[0].radius_mm + t * (pair[1].radius_mm - pair[0].radius_mm)
-        })
-        .fold(f64::NEG_INFINITY, f64::max)
-}
-
 #[test]
 fn chorded_arcs_stay_inside_the_exact_arc_and_within_the_reported_gap() {
     for (spec, radius, corner) in [(ball(), 3.0, 3.0), (bull_nose(), 5.0, 1.0)] {
         let built = engine::cutter(&spec).unwrap();
         let profile = &built.cutter.segment.profile;
         let base = radius - corner;
+        let exact = |z: f64| {
+            base + (corner * corner - (corner - z) * (corner - z))
+                .max(0.0)
+                .sqrt()
+        };
+        let arc: Vec<_> = profile.iter().filter(|p| p.z_mm <= corner).collect();
+        assert!(arc.len() <= engine::MAX_ARC_CHORDS + 1, "{}", arc.len());
+        assert!(built.chord_gap_mm <= engine::ARC_TARGET_GAP_MM + 1e-12);
         let mut largest_gap = 0.0_f64;
-        for i in 0..=20_000 {
-            let z = corner * f64::from(i) / 20_000.0;
-            let exact = base
-                + (corner * corner - (corner - z) * (corner - z))
-                    .max(0.0)
-                    .sqrt();
-            let drawn = polyline_radius(profile, z);
-            assert!(
-                drawn <= exact + 1e-12,
-                "z {z}: drawn {drawn} > exact {exact}"
-            );
-            assert!(
-                exact - drawn <= built.chord_gap_mm,
-                "z {z}: gap {} > reported {}",
-                exact - drawn,
-                built.chord_gap_mm
-            );
-            largest_gap = largest_gap.max(exact - drawn);
+        // Every chord, sampled densely along its own length.
+        for pair in arc.windows(2) {
+            let (low, high) = (pair[0], pair[1]);
+            assert!(low.z_mm < high.z_mm);
+            for i in 0..=400 {
+                let t = f64::from(i) / 400.0;
+                let z = low.z_mm + t * (high.z_mm - low.z_mm);
+                let drawn = low.radius_mm + t * (high.radius_mm - low.radius_mm);
+                assert!(drawn <= exact(z) + 1e-12, "z {z}: drawn {drawn} > exact");
+                largest_gap = largest_gap.max(exact(z) - drawn);
+            }
         }
+        assert!(
+            largest_gap <= built.chord_gap_mm,
+            "sampled {largest_gap} > reported {}",
+            built.chord_gap_mm
+        );
         // The reported gap is a bound, not a loose guess.
         assert!(
-            largest_gap > 0.95 * built.chord_gap_mm,
+            largest_gap > 0.99 * built.chord_gap_mm,
             "sampled {largest_gap}, reported {}",
             built.chord_gap_mm
         );
@@ -390,15 +385,167 @@ fn tooling_replays_from_the_log_and_stays_inside_its_tenant() {
         for (n, spec) in every_kind().into_iter().enumerate() {
             ok(run(&hub, define_cutter(&format!("c{n}"), spec)));
         }
-        ok(run(
-            &hub,
-            define_holder("bt30-er", holder_spec(holder_json())),
-        ));
+        library(&hub);
+        ok(run(&hub, assemble("t1", "em6-001", 30.0)));
         hub.state(&staff().tenant).unwrap()
     };
     let reopened = hub(dir.path());
     assert_eq!(reopened.verify(&staff().tenant).unwrap(), live);
-    assert_eq!(live.tooling.cutters.len(), 8);
+    assert_eq!(live.tooling.cutters.len(), 10);
+    assert_eq!(live.tooling.assemblies.len(), 1);
     let other = TenantId::parse("globex").unwrap();
     assert!(reopened.state(&other).unwrap().tooling.is_empty());
+}
+
+/// The library most later proofs start from: a 6 mm flat (`em6`), a ball
+/// (`ball6`) and a BT30 collet chuck (`bt30-er`, projection 40 mm, grip 15 mm).
+fn library(hub: &Hub) {
+    ok(run(hub, define_cutter("em6", cutter_spec(flat_json()))));
+    ok(run(hub, define_cutter("ball6", ball())));
+    ok(run(
+        hub,
+        define_holder("bt30-er", holder_spec(holder_json())),
+    ));
+}
+
+fn assembly_json(serial: &str, stick_out: f64) -> Value {
+    json!({
+        "cutter": "em6", "serial": serial, "holder": "bt30-er", "stick_out_mm": stick_out,
+        "gauge_tolerance_mm": 0.05, "diameter_tolerance_mm": 0.02, "mass_g": 860.0
+    })
+}
+
+fn assemble_with(id: &str, value: Value) -> ToolingCommand {
+    ToolingCommand::Assemble {
+        assembly: ToolAssemblyId::parse(id).unwrap(),
+        spec: serde_json::from_value::<AssemblySpec>(value).unwrap(),
+    }
+}
+
+fn assemble(id: &str, serial: &str, stick_out: f64) -> ToolingCommand {
+    assemble_with(id, assembly_json(serial, stick_out))
+}
+
+fn tool(id: &str) -> ToolAssemblyId {
+    ToolAssemblyId::parse(id).unwrap()
+}
+
+/// A spindle nose measured from the gauge line.
+fn nose() -> ToolSegment {
+    seg(&[(0.0, 25.0), (30.0, 25.0)])
+}
+
+#[test]
+fn an_assembly_declares_its_gauge_length_and_builds_an_engine_tool() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    library(&hub);
+    let result = ok(run(&hub, assemble("t1", "em6-001", 30.0)));
+    assert_eq!(result.metadata["declared_gauge_mm"], json!(70.0));
+    let state = hub.state(&staff().tenant).unwrap();
+    let built = state.tooling.engine_tool(&tool("t1"), &nose()).unwrap();
+    assert_eq!(built.assembly.gauge_length_mm(), 70.0);
+    assert_eq!(built.assembly.cutting_length_mm(), 15.0);
+    assert_eq!(built.assembly.cutter_radial_tolerance_mm(), [0.01, 0.01]);
+    assert_eq!(built.nominal_diameter_mm, 6.0);
+    assert_eq!(built.flutes, 3);
+    // Nothing measured yet: the engine uses the nominal gauge length.
+    assert_eq!(built.assembly.settings().measured_gauge_mm, None);
+    // A ball's chord gap is added outward only.
+    ok(run(
+        &hub,
+        assemble_with(
+            "t2",
+            with(assembly_json("ball6-001", 30.0), json!({"cutter": "ball6"})),
+        ),
+    ));
+    let state = hub.state(&staff().tenant).unwrap();
+    let ball_tool = state.tooling.engine_tool(&tool("t2"), &nose()).unwrap();
+    let [inward, outward] = ball_tool.cutter_radial_tolerance_mm;
+    assert_eq!(inward, 0.01);
+    assert!(
+        outward > 0.01 && outward <= 0.01 + engine::ARC_TARGET_GAP_MM + 1e-12,
+        "{outward}"
+    );
+    let bad_nose = seg(&[(5.0, 25.0), (30.0, 25.0)]);
+    let error = state
+        .tooling
+        .engine_tool(&tool("t1"), &bad_nose)
+        .unwrap_err();
+    assert!(error.to_string().contains("gauge line"), "{error}");
+}
+
+#[test]
+fn each_bad_assembly_is_refused_with_its_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    library(&hub);
+    ok(run(
+        &hub,
+        define_cutter(
+            "em12",
+            cutter_spec(with(
+                flat_json(),
+                json!({"diameter_mm": 12.0, "shank_diameter_mm": 12.0, "overall_length_mm": 75.0}),
+            )),
+        ),
+    ));
+    ok(run(&hub, assemble("t1", "em6-001", 30.0)));
+    let cases = [
+        (
+            with(assembly_json("x", 30.0), json!({"cutter": "nope"})),
+            "cutter nope was not found",
+        ),
+        (
+            with(assembly_json("x", 30.0), json!({"holder": "nope"})),
+            "holder nope was not found",
+        ),
+        (
+            with(assembly_json("x", 30.0), json!({"cutter": "em12"})),
+            "outside the 3 to 10 mm clamp range",
+        ),
+        (
+            assembly_json("x", 15.0),
+            "longer than the cutter's reach of 15 mm",
+        ),
+        (
+            assembly_json("x", 40.0),
+            "less than its minimum grip of 15 mm",
+        ),
+        (
+            with(
+                assembly_json("x", 30.0),
+                json!({"gauge_tolerance_mm": -0.01}),
+            ),
+            "gauge_tolerance_mm",
+        ),
+        (
+            with(
+                assembly_json("x", 30.0),
+                json!({"diameter_tolerance_mm": -0.01}),
+            ),
+            "diameter_tolerance_mm",
+        ),
+        (
+            with(assembly_json("x", 30.0), json!({"mass_g": 0.0})),
+            "mass_g",
+        ),
+        (
+            with(assembly_json("em6-001", 30.0), json!({"cutter": "ball6"})),
+            "is a em6 cutter, not a ball6",
+        ),
+        (
+            assembly_json("em6-001", 32.0),
+            "already in tool assembly t1",
+        ),
+    ];
+    for (value, needle) in cases {
+        let before = seq(&hub);
+        refused(&run(&hub, assemble_with("t9", value.clone())), needle);
+        assert_eq!(seq(&hub), before, "{value}");
+    }
+    refused(
+        &run(&hub, assemble("t1", "em6-002", 30.0)),
+        "already exists",
+    );
 }
