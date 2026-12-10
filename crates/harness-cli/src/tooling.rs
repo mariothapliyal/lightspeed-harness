@@ -124,6 +124,9 @@ pub(super) enum Action {
         #[arg(long = "tool", required = true)]
         tools: Vec<String>,
     },
+    /// Every assembly, machine station, definition and serial, with whether
+    /// each tool is usable and why not.
+    Overview,
 }
 
 fn number(value: f64) -> Result<Number, Error> {
@@ -276,6 +279,7 @@ pub(super) fn request(action: Action) -> Result<Request, Error> {
                 .map(|entry| job_tool(entry))
                 .collect::<Result<_, _>>()?,
         },
+        Action::Overview => ToolingCommand::Overview,
     };
     Ok(Request::Command(Box::new(Command::Tooling(command))))
 }

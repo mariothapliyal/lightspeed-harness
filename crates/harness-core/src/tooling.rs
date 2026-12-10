@@ -22,6 +22,7 @@ pub mod engine;
 pub mod life;
 pub mod loading;
 pub mod lookup;
+pub mod overview;
 
 pub use assembly::{
     AssemblyRecord, AssemblySpec, MeasureMethod, Measurement, MeasurementInput, SerialRecord,
@@ -30,6 +31,10 @@ pub use cutting::{CuttingDataRecord, CuttingDataSpec, DataTruth};
 pub use life::{LifeLimit, StatusChange, ToolStatus, Use};
 pub use loading::{CapacityRecord, CapacitySpec, Changer, Closure, Loading};
 pub use lookup::{Candidate, JobTool, JobToolCheck, ToolNeed, Usability};
+pub use overview::{
+    CutterEntry, HolderEntry, MachineTools, MeasurementEntry, Overview, SerialEntry, Station,
+    ToolSummary,
+};
 
 /// Most points in a holder body profile.
 pub const MAX_BODY_POINTS: usize = 64;
@@ -559,6 +564,9 @@ pub enum ToolingCommand {
         machine: String,
         tools: Vec<JobTool>,
     },
+    /// Every assembly, machine, definition and serial, with what the hub
+    /// works out about each. Writes nothing.
+    Overview,
 }
 
 impl ToolingCommand {
@@ -581,6 +589,7 @@ impl ToolingCommand {
             Self::Show { .. } => "tooling.show",
             Self::Find { .. } => "tooling.find",
             Self::CheckJob { .. } => "tooling.check_job",
+            Self::Overview => "tooling.overview",
         }
     }
 }
@@ -603,6 +612,7 @@ pub const COMMAND_KINDS: &[&str] = &[
     "tooling.show",
     "tooling.find",
     "tooling.check_job",
+    "tooling.overview",
 ];
 
 /// Minutes and a count, in words.
@@ -1011,7 +1021,23 @@ impl ToolingState {
                 .meta("cutter", serde_json::to_value(&self.cutter(&record.spec.cutter)?.spec)?)
                 .meta("holder", serde_json::to_value(&self.holder(&record.spec.holder)?.spec)?)
                 .meta("used_minutes", serial.used_minutes())
-                .meta("used_count", serial.used_count());
+                .meta("used_count", serial.used_count())
+                .meta("status", serial.status().as_str())
+                .meta("may_become", serde_json::to_value(serial.status().may_become())?)
+                .meta("life_limit", serde_json::to_value(serial.life_limit())?)
+                .meta("over_life", serde_json::to_value(serial.over_life())?)
+                .meta(
+                    "measurements",
+                    serde_json::to_value(self.measurement_entries(&assembly)?)?,
+                )
+                .meta(
+                    "cutting_data",
+                    serde_json::to_value(self.all_cutting_data(&record.spec.cutter))?,
+                )
+                .meta(
+                    "standing",
+                    serde_json::to_value(self.standing(&assembly, env)?)?,
+                );
                 if let Some(loading) = &record.loaded {
                     let usability = self.usability(&assembly, &loading.machine, env)?;
                     result.findings.extend(usability.reasons.iter().cloned());
@@ -1065,6 +1091,29 @@ impl ToolingState {
                         ));
                     }
                 }
+                (Vec::new(), result)
+            }
+            ToolingCommand::Overview => {
+                let overview = self.overview(env)?;
+                let usable = overview.assemblies.iter().filter(|a| a.usable).count();
+                let loaded = overview
+                    .assemblies
+                    .iter()
+                    .filter(|a| a.station.is_some())
+                    .count();
+                let result = ToolResult::success(format!(
+                    "{} tool assembl{} ({loaded} loaded, {usable} usable), {} cutter definition(s), {} holder definition(s), {} machine(s).",
+                    overview.assemblies.len(),
+                    if overview.assemblies.len() == 1 { "y" } else { "ies" },
+                    overview.cutters.len(),
+                    overview.holders.len(),
+                    overview.machines.len()
+                ))
+                .meta("assemblies", serde_json::to_value(&overview.assemblies)?)
+                .meta("machines", serde_json::to_value(&overview.machines)?)
+                .meta("cutters", serde_json::to_value(&overview.cutters)?)
+                .meta("holders", serde_json::to_value(&overview.holders)?)
+                .meta("serials", serde_json::to_value(&overview.serials)?);
                 (Vec::new(), result)
             }
         })

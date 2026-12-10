@@ -1379,6 +1379,28 @@ fn a_tool_is_defined_loaded_worn_and_checked_for_a_job_from_the_command_line() {
     ]);
     let shown = ok(&["tooling", "show", "t1"]);
     assert_eq!(shown["metadata"]["usability"]["usable"], Value::Bool(false));
+    assert_eq!(
+        shown["metadata"]["measurements"][0]["within_tolerance"],
+        Value::Bool(true),
+        "{shown:#}"
+    );
+    assert_eq!(
+        shown["metadata"]["may_become"],
+        json!(["in_service", "broken", "retired"])
+    );
+    // The whole library in one read: the tool, its station, and every empty station.
+    let overview = ok(&["tooling", "overview"]);
+    let listed = &overview["metadata"]["assemblies"][0];
+    assert_eq!(listed["assembly"], "t1", "{overview:#}");
+    assert_eq!(listed["station"], 2);
+    assert_eq!(listed["status"], "worn");
+    assert_eq!(listed["usable"], Value::Bool(false));
+    let stations = overview["metadata"]["machines"][0]["stations"]
+        .as_array()
+        .unwrap();
+    assert_eq!(stations.len(), 6);
+    assert_eq!(stations[1]["assembly"], "t1");
+    assert_eq!(stations[0]["assembly"], Value::Null);
     let feeds = lsh.write(
         "feeds.json",
         json!({"material": "6061", "truth": "declared", "source": "catalogue p. 12",

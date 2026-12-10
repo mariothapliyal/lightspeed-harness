@@ -96,30 +96,57 @@ impl ToolingState {
         machine: &str,
         env: &ToolingEnv,
     ) -> Result<Usability> {
+        self.assess(assembly, Some(machine), env)
+    }
+
+    /// Whether an assembly is usable where it is now: on the machine it is
+    /// loaded in, or, when it is in none, every reason it is not usable
+    /// anywhere. The same rule as [`Self::usability`].
+    pub fn standing(&self, assembly: &ToolAssemblyId, env: &ToolingEnv) -> Result<Usability> {
+        match &self.assembly(assembly)?.loaded {
+            Some(loading) => self.assess(assembly, Some(&loading.machine), env),
+            None => self.assess(assembly, None, env),
+        }
+    }
+
+    fn assess(
+        &self,
+        assembly: &ToolAssemblyId,
+        machine: Option<&str>,
+        env: &ToolingEnv,
+    ) -> Result<Usability> {
         let record = self.assembly(assembly)?;
         let mut reasons = Vec::new();
         let mut notes = Vec::new();
         if let Some(closed) = &record.dismantled {
             reasons.push(format!("dismantled: {}", closed.reason));
         }
-        let station = match &record.loaded {
-            Some(loading) if loading.machine == machine => Some(loading.station),
-            Some(loading) => {
+        let station = match (&record.loaded, machine) {
+            (Some(loading), Some(machine)) if loading.machine == machine => Some(loading.station),
+            (Some(loading), Some(machine)) => {
                 reasons.push(format!(
                     "loaded on {}, station {}, not on {machine}",
                     loading.machine, loading.station
                 ));
                 None
             }
-            None => {
+            (None, Some(machine)) => {
                 reasons.push(format!("not loaded on {machine}"));
                 None
             }
+            (_, None) => {
+                if record.dismantled.is_none() {
+                    reasons.push("not loaded in any machine".into());
+                }
+                None
+            }
         };
-        if station.is_some() && self.capacity_is_stale(machine, env) {
-            reasons.push(format!(
-                "{machine}'s profile was declared again after its tool capacity"
-            ));
+        if let (Some(_), Some(machine)) = (station, machine) {
+            if self.capacity_is_stale(machine, env) {
+                reasons.push(format!(
+                    "{machine}'s profile was declared again after its tool capacity"
+                ));
+            }
         }
         let serial = self.serial(&record.spec.serial)?;
         let status = serial.status();

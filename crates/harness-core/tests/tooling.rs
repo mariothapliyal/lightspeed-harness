@@ -417,6 +417,7 @@ fn tooling_replays_from_the_log_and_stays_inside_its_tenant() {
                 assembly: tool("t1"),
             },
             feeds("em6", Some("6061"), Some("mill-1")),
+            ToolingCommand::Overview,
         ]
     };
     let answers = |hub: &Hub| -> Vec<(String, Value)> {
@@ -1489,4 +1490,179 @@ fn show_gives_an_assembly_with_its_cutter_life_and_usability() {
         ),
         "tool assembly t9 was not found",
     );
+}
+
+fn overview(hub: &Hub) -> Value {
+    serde_json::to_value(ok(run(hub, ToolingCommand::Overview)).metadata).unwrap()
+}
+
+fn entry<'a>(list: &'a Value, key: &str, id: &str) -> &'a Value {
+    list.as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item[key] == json!(id))
+        .unwrap_or_else(|| panic!("{id} is not in {list:#}"))
+}
+
+#[test]
+fn overview_lists_every_tool_station_and_definition_with_the_hubs_verdict() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    // An empty library is an empty answer, not a refusal.
+    let empty = overview(&hub);
+    assert_eq!(empty["assemblies"], json!([]), "{empty:#}");
+    assert_eq!(empty["machines"], json!([]), "{empty:#}");
+    loaded_floor(&hub);
+    ok(run(&hub, assemble("t5", "em6-005", 30.0)));
+    ok(run(&hub, assemble("t6", "em6-006", 30.0)));
+    ok(run(&hub, dismantle("t6")));
+    declare_machine(&hub, "mill-2", "6061");
+    let before = seq(&hub);
+    let view = overview(&hub);
+    assert_eq!(seq(&hub), before, "the overview writes nothing");
+    let tools = &view["assemblies"];
+    assert_eq!(tools.as_array().unwrap().len(), 6);
+    let t1 = entry(tools, "assembly", "t1");
+    assert_eq!(t1["usable"], json!(true), "{t1:#}");
+    assert_eq!(t1["machine"], json!("mill-1"));
+    assert_eq!(t1["station"], json!(1));
+    assert_eq!(t1["kind"], json!("flat"));
+    assert_eq!(t1["holder_kind"], json!("collet_chuck"));
+    assert_eq!(t1["declared_gauge_mm"], json!(70.0));
+    assert_eq!(t1["measured_gauge_mm"], json!(70.01));
+    assert_eq!(t1["within_tolerance"], json!(true));
+    assert_eq!(t1["status"], json!("in_service"));
+    assert!(t1["notes"][0]
+        .as_str()
+        .unwrap()
+        .contains("no life limit is declared"));
+    let reasons = |id: &str| entry(tools, "assembly", id)["reasons"].to_string();
+    assert!(reasons("t2").contains("not measured"), "{}", reasons("t2"));
+    assert_eq!(
+        entry(tools, "assembly", "t2")["within_tolerance"],
+        json!(null)
+    );
+    assert!(reasons("t3").contains("cutter em6-003 is worn"));
+    assert_eq!(entry(tools, "assembly", "t3")["status"], json!("worn"));
+    assert!(reasons("t4").contains("latest measurement out of tolerance"));
+    assert_eq!(
+        entry(tools, "assembly", "t4")["within_tolerance"],
+        json!(false)
+    );
+    // A tool in no machine is never usable, and says so without naming a machine.
+    let t5 = entry(tools, "assembly", "t5");
+    assert_eq!(t5["usable"], json!(false));
+    assert_eq!(t5["machine"], json!(null));
+    assert!(reasons("t5").contains("not loaded in any machine"));
+    assert!(reasons("t5").contains("not measured"));
+    let t6 = entry(tools, "assembly", "t6");
+    assert_eq!(t6["dismantled"], json!(true));
+    assert!(reasons("t6").contains("dismantled: collet changed"));
+    assert!(!reasons("t6").contains("not loaded"), "{}", reasons("t6"));
+    // Every station of mill-1, the empty ones included; mill-2 has no capacity.
+    let mill = entry(&view["machines"], "machine", "mill-1");
+    assert_eq!(mill["stale"], json!(false));
+    assert_eq!(mill["loaded"], json!(4));
+    assert_eq!(mill["declarations"], json!(1));
+    assert_eq!(mill["capacity"]["spec"]["stations"], json!(6));
+    let stations = mill["stations"].as_array().unwrap();
+    assert_eq!(stations.len(), 6);
+    assert_eq!(stations[0], json!({"station": 1, "assembly": "t1"}));
+    assert_eq!(stations[5], json!({"station": 6, "assembly": null}));
+    let bare = entry(&view["machines"], "machine", "mill-2");
+    assert_eq!(bare["capacity"], json!(null));
+    assert_eq!(bare["stations"], json!([]));
+    assert_eq!(bare["stale"], json!(false));
+    assert!(bare["findings"][0]
+        .as_str()
+        .unwrap()
+        .contains("No tool capacity is declared"));
+    // The library: definitions, which holders are in use, and cutters out of every holder.
+    let em6 = entry(&view["cutters"], "cutter", "em6");
+    assert_eq!(em6["serials"].as_array().unwrap().len(), 6);
+    assert_eq!(
+        entry(&view["cutters"], "cutter", "ball6")["serials"],
+        json!([])
+    );
+    assert_eq!(
+        entry(&view["holders"], "holder", "bt30-er")["in_use"],
+        json!(5)
+    );
+    assert_eq!(
+        entry(&view["serials"], "serial", "em6-006")["assembly"],
+        json!(null)
+    );
+    assert_eq!(
+        entry(&view["serials"], "serial", "em6-005")["assembly"],
+        json!("t5")
+    );
+    // A re-declared profile makes the capacity stale, and the loaded tools unusable.
+    declare_machine(&hub, "mill-1", "brass");
+    let view = overview(&hub);
+    let mill = entry(&view["machines"], "machine", "mill-1");
+    assert_eq!(mill["stale"], json!(true));
+    assert!(mill["findings"][0]
+        .as_str()
+        .unwrap()
+        .contains("declared again after its tool capacity"));
+    let t1 = entry(&view["assemblies"], "assembly", "t1");
+    assert_eq!(t1["usable"], json!(false));
+    assert!(t1["reasons"][0]
+        .as_str()
+        .unwrap()
+        .contains("declared again after its tool capacity"));
+}
+
+#[test]
+fn show_gives_each_measurement_its_verdict_and_the_statuses_a_cutter_may_take() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    loaded_floor(&hub);
+    ok(run(&hub, measure("t1", 70.3)));
+    ok(run(&hub, measure("t1", 70.0)));
+    ok(run(
+        &hub,
+        record_feeds("em6", feeds_json("declared", 8000.0)),
+    ));
+    let shown = |id: &str| {
+        serde_json::to_value(ok(run(&hub, ToolingCommand::Show { assembly: tool(id) })).metadata)
+            .unwrap()
+    };
+    let t1 = shown("t1");
+    let history = t1["measurements"].as_array().unwrap();
+    assert_eq!(history.len(), 3);
+    assert_eq!(history[0]["number"], json!(1));
+    assert_eq!(history[0]["within_tolerance"], json!(true));
+    assert_eq!(history[1]["within_tolerance"], json!(false));
+    assert!(history[1]["deviations"][0]
+        .as_str()
+        .unwrap()
+        .contains("outside the 0.05 mm tolerance"));
+    assert_eq!(history[1]["gauge_length_mm"], json!(70.3));
+    assert_eq!(history[1]["by"], json!("mario"));
+    assert_eq!(history[2]["within_tolerance"], json!(true));
+    assert_eq!(t1["standing"]["usable"], json!(true), "{t1:#}");
+    assert_eq!(t1["status"], json!("in_service"));
+    assert_eq!(t1["may_become"], json!(["worn", "broken", "retired"]));
+    assert_eq!(t1["life_limit"], json!(null));
+    assert_eq!(t1["cutting_data"][0]["truth"], json!("declared"));
+    assert_eq!(
+        shown("t3")["may_become"],
+        json!(["in_service", "broken", "retired"])
+    );
+    // An unloaded tool still has a standing, with every reason it is not usable.
+    ok(run(&hub, unload("t2")));
+    let t2 = shown("t2");
+    assert_eq!(t2["usability"], json!(null));
+    assert_eq!(t2["standing"]["usable"], json!(false));
+    assert!(t2["standing"]["reasons"]
+        .to_string()
+        .contains("not loaded in any machine"));
+    ok(run(&hub, set_status("em6-002", "retired")));
+    assert_eq!(shown("t2")["may_become"], json!([]));
+    ok(run(&hub, set_life("em6-001", Some(5.0), None)));
+    ok(run(&hub, record_use("em6-001", Some(6.0), None)));
+    let t1 = shown("t1");
+    assert_eq!(t1["life_limit"]["minutes"], json!(5.0));
+    assert!(t1["over_life"][0].as_str().unwrap().contains("life limit"));
 }

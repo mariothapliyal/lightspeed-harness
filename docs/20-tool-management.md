@@ -187,8 +187,11 @@ All are staff only. Each returns the standard [result shape](04-tools-and-agent-
 | `tooling.show` | `lsh tooling show <assembly>` |
 | `tooling.find` | `lsh tooling find --machine <name> [--kind <kind>] [--min-diameter <mm>] [--max-diameter <mm>] [--min-reach <mm>] [--material <text>]` |
 | `tooling.check_job` | `lsh tooling check-job --machine <name> --tool <assembly>[@<station>] ...` |
+| `tooling.overview` | `lsh tooling overview` |
 
 `check-job` exits with code 3, as a check that did not pass, when `passed` is false, like the other checks.
+
+`overview` reads the whole library in one reply, for a screen: every assembly with its station, status, use, life limit, latest measurement and whether it is usable where it is now (with each reason when not); every declared machine with its capacity, whether that capacity is stale, and every station from 1, empty ones included; every cutter and holder definition; and every serial, with the assembly it is in now or none. A tool in no machine is never usable, and its reasons say so without naming a machine. `show` also gives each measurement with the hub's verdict on it (inside tolerance or not, and by how much), the statuses the cutter may move to, the life limit and how far past it the cutter is, every cutting data entry for the cutter, and the same standing as `overview`.
 
 MCP and HTTP tools and Mac app screens are not part of this plan. Research commands are not on the gateway either, and a Mac app screen must be built and polished in Studio light and dark. Both are listed under [not built](#not-built).
 
