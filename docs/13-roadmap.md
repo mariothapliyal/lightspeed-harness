@@ -37,7 +37,7 @@ The workspace tests were run on the rebased phase 2 implementation at `9245a07`.
 
 Evaluation, security controls and the ratchet run through every phase.
 
-The [first three multi-axis engine steps](15-multi-axis-engine.md#build-order) are built as library components. Phase 4 still needs the job manifest, planner, post, decoder and export gate.
+The [first three multi-axis engine steps](15-multi-axis-engine.md#build-order) are built as library components. Step 4's job manifest, 3-axis planner, verifier, ISO post, independent decoder and release gate are built as a library in `crates/harness-cam`, with cutting maths in `crates/harness-cutting`. Phase 4 still needs that library wired into the hub and `lsh`, and comparator runs against camlib.
 
 The [R&D harness](16-rnd-harness.md) runs alongside the phases. Its records and verdict rule are built on phase 0. It gains simulated trials with the machining engine and part and fixture deflection from [FieldCraft](18-fieldcraft.md), measured trials from phase 5, and planners that read its practices from phase 4.
 

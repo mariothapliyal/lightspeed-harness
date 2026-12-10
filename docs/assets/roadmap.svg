@@ -61,9 +61,9 @@
 <text x="960" y="140" font-size="11" fill="#52606d" font-weight="600" text-anchor="start">Phase 4</text>
 <circle cx="1144" cy="136" r="5.4" fill="#ffffff" stroke="#9a7b3c" stroke-width="1.2"/><path d="M1144 130.6a5.4 5.4 0 0 0 0 10.8z" fill="#9a7b3c"/>
 <text x="960" y="159" font-size="14" fill="#1d4f45" font-weight="700" text-anchor="start">Plan and verify</text>
-<text x="960" y="178" font-size="11" fill="#52606d" font-weight="400" text-anchor="start">Built: kinematics, stock</text>
-<text x="960" y="193" font-size="11" fill="#52606d" font-weight="400" text-anchor="start">model, collision verifier.</text>
-<text x="960" y="208" font-size="11" fill="#52606d" font-weight="400" text-anchor="start">Not: planner, post, export gate</text>
+<text x="960" y="178" font-size="11" fill="#52606d" font-weight="400" text-anchor="start">Built as a library: 3-axis plan,</text>
+<text x="960" y="193" font-size="11" fill="#52606d" font-weight="400" text-anchor="start">verify, post, decode, release</text>
+<text x="960" y="208" font-size="11" fill="#52606d" font-weight="400" text-anchor="start">gate. Not wired into hub or lsh</text>
 <text x="960" y="252" font-size="9.5" fill="#1d4f45" font-weight="700" text-anchor="start">PROOF</text>
 <text x="960" y="267" font-size="11" fill="#1f2933" font-weight="400" text-anchor="start">Bad jobs refused; no program</text>
 <text x="960" y="282" font-size="11" fill="#1f2933" font-weight="400" text-anchor="start">exports without evidence</text>
@@ -191,7 +191,7 @@
 <rect x="40" y="750" width="1120" height="80" rx="10" fill="#f6efe0" stroke="#9a7b3c" stroke-width="1"/>
 <text x="58" y="778" font-size="15" fill="#5e4a1f" font-weight="700" text-anchor="start">Machining engine</text>
 <text x="58" y="798" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">Our own, five-axis from</text>
-<text x="58" y="813" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">the start. Feeds phases 4, 6</text>
+<text x="58" y="813" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">the start. Has cutting maths</text>
 <rect x="250.0" y="765" width="103.2" height="50" rx="6" fill="#ffffff" stroke="#9a7b3c" stroke-width="1.2"/>
 <circle cx="340.2" cy="779" r="6" fill="#2f7d6d"/><path d="M337.2 779l2.2 2.4l4-4.6" fill="none" stroke="#fff" stroke-width="1.6"/>
 <text x="260.0" y="783" font-size="10.5" fill="#52606d" font-weight="600" text-anchor="start">Step 1</text>
@@ -204,10 +204,10 @@
 <circle cx="566.7" cy="779" r="6" fill="#2f7d6d"/><path d="M563.7 779l2.2 2.4l4-4.6" fill="none" stroke="#fff" stroke-width="1.6"/>
 <text x="486.5" y="783" font-size="10.5" fill="#52606d" font-weight="600" text-anchor="start">Step 3</text>
 <text x="486.5" y="800" font-size="11.5" fill="#5e4a1f" font-weight="600" text-anchor="start">Verifier</text>
-<rect x="589.8" y="765" width="103.2" height="50" rx="6" fill="#fbfbfc" stroke="#9a7b3c" stroke-width="1.2" stroke-dasharray="6 4"/>
-<circle cx="680.0" cy="779" r="5.4" fill="#ffffff" stroke="#52606d" stroke-width="1.2" stroke-dasharray="3 2.4"/>
+<rect x="589.8" y="765" width="103.2" height="50" rx="6" fill="#ffffff" stroke="#9a7b3c" stroke-width="1.2"/>
+<circle cx="680.0" cy="779" r="5.4" fill="#ffffff" stroke="#9a7b3c" stroke-width="1.2"/><path d="M680.0 773.6a5.4 5.4 0 0 0 0 10.8z" fill="#9a7b3c"/>
 <text x="599.8" y="783" font-size="10.5" fill="#52606d" font-weight="600" text-anchor="start">Step 4</text>
-<text x="599.8" y="800" font-size="11.5" fill="#52606d" font-weight="600" text-anchor="start">3-axis, post</text>
+<text x="599.8" y="800" font-size="11.5" fill="#5e4a1f" font-weight="600" text-anchor="start">3-axis, post</text>
 <rect x="703.0" y="765" width="103.2" height="50" rx="6" fill="#fbfbfc" stroke="#9a7b3c" stroke-width="1.2" stroke-dasharray="6 4"/>
 <circle cx="793.2" cy="779" r="5.4" fill="#ffffff" stroke="#52606d" stroke-width="1.2" stroke-dasharray="3 2.4"/>
 <text x="713.0" y="783" font-size="10.5" fill="#52606d" font-weight="600" text-anchor="start">Step 5</text>
@@ -313,8 +313,8 @@
 <circle cx="64" cy="1182" r="2.4" fill="#52606d"/>
 <text x="76" y="1186" font-size="12" fill="#52606d" font-weight="400" text-anchor="start">Finish phase 3: more edit kinds, then the agent task suite on two models.</text>
 <circle cx="64" cy="1202" r="2.4" fill="#52606d"/>
-<text x="76" y="1206" font-size="12" fill="#52606d" font-weight="400" text-anchor="start">Finish phase 4: job manifest, planner, 3-axis strategies, post,</text>
-<text x="76" y="1226" font-size="12" fill="#52606d" font-weight="400" text-anchor="start">independent decode and the export gate.</text>
+<text x="76" y="1206" font-size="12" fill="#52606d" font-weight="400" text-anchor="start">Finish phase 4: wire the CAM library into the hub and lsh,</text>
+<text x="76" y="1226" font-size="12" fill="#52606d" font-weight="400" text-anchor="start">then compare its results with camlib.</text>
 <circle cx="64" cy="1242" r="2.4" fill="#52606d"/>
 <text x="76" y="1246" font-size="12" fill="#52606d" font-weight="400" text-anchor="start">Product step 6: clearance, envelope, tolerance stack, motion, access.</text>
 <circle cx="64" cy="1262" r="2.4" fill="#52606d"/>
