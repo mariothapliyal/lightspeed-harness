@@ -392,6 +392,9 @@ fn tooling_replays_from_the_log_and_stays_inside_its_tenant() {
         ok(run(&hub, load("t1", "mill-1", 2)));
         ok(run(&hub, assemble("t2", "em6-002", 30.0)));
         ok(run(&hub, dismantle("t2")));
+        ok(run(&hub, set_life("em6-001", Some(60.0), Some(500))));
+        ok(run(&hub, record_use("em6-001", Some(12.25), Some(8))));
+        ok(run(&hub, set_status("em6-002", "worn")));
         hub.state(&staff().tenant).unwrap()
     };
     let reopened = hub(dir.path());
@@ -886,4 +889,180 @@ fn a_dismantled_assembly_takes_no_more_changes_and_frees_its_cutter() {
     let state = hub.state(&staff().tenant).unwrap();
     let serial = &state.tooling.serials[&harness_core::CutterSerial::parse("em6-001").unwrap()];
     assert_eq!(serial.assemblies, [tool("t1"), tool("t1b")]);
+}
+
+fn serial(name: &str) -> harness_core::CutterSerial {
+    harness_core::CutterSerial::parse(name).unwrap()
+}
+
+fn num(value: f64) -> harness_core::research::Number {
+    harness_core::research::Number::new(value).unwrap()
+}
+
+fn set_life(name: &str, minutes: Option<f64>, count: Option<u32>) -> ToolingCommand {
+    ToolingCommand::SetLife {
+        serial: serial(name),
+        minutes: minutes.map(num),
+        count,
+        reason: "maker's guidance for 6061".into(),
+    }
+}
+
+fn record_use(name: &str, minutes: Option<f64>, count: Option<u32>) -> ToolingCommand {
+    ToolingCommand::RecordUse {
+        serial: serial(name),
+        minutes: minutes.map(num),
+        count,
+        note: None,
+    }
+}
+
+fn set_status(name: &str, status: &str) -> ToolingCommand {
+    ToolingCommand::SetStatus {
+        serial: serial(name),
+        status: serde_json::from_value(json!(status)).unwrap(),
+        reason: "inspected under the microscope".into(),
+    }
+}
+
+#[test]
+fn use_adds_up_and_passing_a_life_limit_is_a_finding_not_a_status_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    shop_floor(&hub);
+    ok(run(&hub, assemble("t1", "em6-001", 30.0)));
+    ok(run(&hub, set_life("em6-001", Some(60.0), Some(100))));
+    let result = ok(run(&hub, record_use("em6-001", Some(30.0), Some(40))));
+    assert!(result.findings.is_empty(), "{result:#?}");
+    let result = ok(run(&hub, record_use("em6-001", Some(35.5), None)));
+    assert_eq!(result.metadata["used_minutes"], json!(65.5));
+    assert!(
+        result.findings[0].contains("65.5 of 60 minutes used"),
+        "{result:#?}"
+    );
+    let result = ok(run(&hub, record_use("em6-001", None, Some(60))));
+    assert!(result
+        .findings
+        .iter()
+        .any(|finding| finding.contains("100 of 100 uses")));
+    let state = hub.state(&staff().tenant).unwrap();
+    let found = &state.tooling.serials[&serial("em6-001")];
+    assert_eq!(found.status().as_str(), "in_service");
+    assert_eq!(found.used_minutes(), 65.5);
+    assert_eq!(found.used_count(), 100);
+    // A later limit replaces the earlier one; both stay recorded.
+    ok(run(&hub, set_life("em6-001", Some(240.0), None)));
+    let state = hub.state(&staff().tenant).unwrap();
+    let found = &state.tooling.serials[&serial("em6-001")];
+    assert_eq!(found.life.len(), 2);
+    assert!(found.over_life().is_empty());
+}
+
+#[test]
+fn each_bad_life_use_or_status_change_is_refused_with_its_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    shop_floor(&hub);
+    ok(run(&hub, assemble("t1", "em6-001", 30.0)));
+    let cases = vec![
+        (
+            set_life("em6-001", None, None),
+            "give minutes, a count, or both",
+        ),
+        (set_life("em6-001", Some(0.0), None), "more than zero"),
+        (set_life("em6-001", None, Some(0)), "at least 1"),
+        (
+            set_life("nope", Some(60.0), None),
+            "cutter serial nope was not found",
+        ),
+        (
+            record_use("em6-001", None, None),
+            "give minutes, a count, or both",
+        ),
+        (record_use("em6-001", Some(-1.0), None), "more than zero"),
+        (
+            set_status("em6-001", "in_service"),
+            "em6-001 is in_service and may become worn or broken or retired, not in_service",
+        ),
+        (
+            ToolingCommand::SetStatus {
+                serial: serial("em6-001"),
+                status: serde_json::from_value(json!("worn")).unwrap(),
+                reason: " ".into(),
+            },
+            "status reason",
+        ),
+    ];
+    for (command, needle) in cases {
+        let before = seq(&hub);
+        refused(&run(&hub, command), needle);
+        assert_eq!(seq(&hub), before);
+    }
+    // Worn may go back into service; broken may only be retired; retired is final.
+    ok(run(&hub, set_status("em6-001", "worn")));
+    ok(run(&hub, set_status("em6-001", "in_service")));
+    ok(run(&hub, set_status("em6-001", "broken")));
+    refused(
+        &run(&hub, set_status("em6-001", "in_service")),
+        "is broken and may become retired, not in_service",
+    );
+    ok(run(&hub, set_status("em6-001", "retired")));
+    refused(
+        &run(&hub, set_status("em6-001", "worn")),
+        "is retired and may become nothing else",
+    );
+}
+
+#[test]
+fn only_an_in_service_cutter_is_loaded_and_a_broken_one_is_never_reassembled() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    shop_floor(&hub);
+    for (id, name) in [("t1", "em6-001"), ("t2", "em6-002"), ("t3", "em6-003")] {
+        ok(run(&hub, assemble(id, name, 30.0)));
+    }
+    ok(run(&hub, set_status("em6-001", "worn")));
+    ok(run(&hub, set_status("em6-002", "broken")));
+    ok(run(&hub, set_status("em6-003", "retired")));
+    for (id, status) in [("t1", "worn"), ("t2", "broken"), ("t3", "retired")] {
+        refused(
+            &run(&hub, load(id, "mill-1", 1)),
+            &format!("is {status}; only an in-service cutter can be loaded"),
+        );
+    }
+    // A worn cutter may be held again; a broken or retired one may not.
+    for id in ["t1", "t2", "t3"] {
+        ok(run(&hub, dismantle(id)));
+    }
+    ok(run(&hub, assemble("t1b", "em6-001", 32.0)));
+    refused(
+        &run(&hub, assemble("t2b", "em6-002", 32.0)),
+        "em6-002 is broken, so it cannot go in a new assembly",
+    );
+    refused(
+        &run(&hub, assemble("t3b", "em6-003", 32.0)),
+        "em6-003 is retired, so it cannot go in a new assembly",
+    );
+}
+
+#[test]
+fn a_loaded_tool_can_break_and_its_wear_follows_the_cutter_into_a_new_assembly() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    shop_floor(&hub);
+    ok(run(&hub, assemble("t1", "em6-001", 30.0)));
+    ok(run(&hub, set_life("em6-001", Some(60.0), None)));
+    ok(run(&hub, record_use("em6-001", Some(50.0), None)));
+    // Re-held at a longer stick-out: the 50 minutes stay with the cutter.
+    ok(run(&hub, dismantle("t1")));
+    ok(run(&hub, assemble("t1b", "em6-001", 32.0)));
+    let result = ok(run(&hub, record_use("em6-001", Some(15.0), None)));
+    assert!(result.findings[0].contains("65 of 60 minutes used"));
+    ok(run(&hub, load("t1b", "mill-1", 3)));
+    // It breaks in the machine: the change is recorded, and the reply says it is still loaded.
+    let result = ok(run(&hub, set_status("em6-001", "broken")));
+    assert!(
+        result.findings[0].contains("still in station 3 of mill-1"),
+        "{result:#?}"
+    );
 }

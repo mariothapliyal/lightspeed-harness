@@ -271,6 +271,7 @@ impl ToolingState {
                 format!("{machine}'s profile was declared again after its tool capacity; declare the capacity again"),
             ));
         }
+        self.check_in_service(&record.spec.serial, "loaded")?;
         self.misfit(assembly, record, station, &capacity.spec)?;
         if let Some(occupant) = self.occupant(machine, station) {
             return Err(Error::invalid(

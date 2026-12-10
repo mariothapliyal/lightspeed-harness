@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::life::{LifeLimit, StatusChange, ToolStatus, Use};
 use super::loading::{Closure, Loading};
 use super::{positive, ToolingEnv, ToolingState};
 use crate::error::{Error, Result};
@@ -131,6 +132,14 @@ pub struct SerialRecord {
     pub cutter: CutterId,
     /// Every assembly it has been in, oldest first.
     pub assemblies: Vec<ToolAssemblyId>,
+    /// Declared life limits, oldest first. The last is in force.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub life: Vec<LifeLimit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uses: Vec<Use>,
+    /// Status changes, oldest first. A cutter is in service until the first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub statuses: Vec<StatusChange>,
 }
 
 impl ToolingState {
@@ -223,6 +232,16 @@ impl ToolingState {
                     format!(
                         "{} is a {} cutter, not a {}",
                         spec.serial, found.cutter, spec.cutter
+                    ),
+                ));
+            }
+            if matches!(found.status(), ToolStatus::Broken | ToolStatus::Retired) {
+                return Err(Error::invalid(
+                    "cutter serial",
+                    format!(
+                        "{} is {}, so it cannot go in a new assembly",
+                        spec.serial,
+                        found.status().as_str()
                     ),
                 ));
             }
@@ -322,6 +341,9 @@ impl ToolingState {
             .or_insert_with(|| SerialRecord {
                 cutter: spec.cutter.clone(),
                 assemblies: Vec::new(),
+                life: Vec::new(),
+                uses: Vec::new(),
+                statuses: Vec::new(),
             })
             .assemblies
             .push(assembly.clone());

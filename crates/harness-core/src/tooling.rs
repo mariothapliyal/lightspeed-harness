@@ -18,11 +18,13 @@ use crate::state::{check_text, nonblank, statement, ArtifactInfo};
 
 pub mod assembly;
 pub mod engine;
+pub mod life;
 pub mod loading;
 
 pub use assembly::{
     AssemblyRecord, AssemblySpec, MeasureMethod, Measurement, MeasurementInput, SerialRecord,
 };
+pub use life::{LifeLimit, StatusChange, ToolStatus, Use};
 pub use loading::{CapacityRecord, CapacitySpec, Changer, Closure, Loading};
 
 /// Most points in a holder body profile.
@@ -439,6 +441,28 @@ pub enum ToolingEvent {
     Unloaded {
         assembly: ToolAssemblyId,
     },
+    LifeSet {
+        serial: CutterSerial,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        minutes: Option<Number>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        count: Option<u32>,
+        reason: String,
+    },
+    UseRecorded {
+        serial: CutterSerial,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        minutes: Option<Number>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        count: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
+    StatusSet {
+        serial: CutterSerial,
+        status: ToolStatus,
+        reason: String,
+    },
 }
 
 impl ToolingEvent {
@@ -486,6 +510,23 @@ pub enum ToolingCommand {
     Unload {
         assembly: ToolAssemblyId,
     },
+    SetLife {
+        serial: CutterSerial,
+        minutes: Option<Number>,
+        count: Option<u32>,
+        reason: String,
+    },
+    RecordUse {
+        serial: CutterSerial,
+        minutes: Option<Number>,
+        count: Option<u32>,
+        note: Option<String>,
+    },
+    SetStatus {
+        serial: CutterSerial,
+        status: ToolStatus,
+        reason: String,
+    },
 }
 
 impl ToolingCommand {
@@ -500,6 +541,9 @@ impl ToolingCommand {
             Self::DeclareCapacity { .. } => "tooling.declare_capacity",
             Self::Load { .. } => "tooling.load",
             Self::Unload { .. } => "tooling.unload",
+            Self::SetLife { .. } => "tooling.set_life",
+            Self::RecordUse { .. } => "tooling.record_use",
+            Self::SetStatus { .. } => "tooling.set_status",
         }
     }
 }
@@ -514,7 +558,20 @@ pub const COMMAND_KINDS: &[&str] = &[
     "tooling.declare_capacity",
     "tooling.load",
     "tooling.unload",
+    "tooling.set_life",
+    "tooling.record_use",
+    "tooling.set_status",
 ];
+
+/// Minutes and a count, in words.
+fn amounts(minutes: Option<Number>, count: Option<u32>) -> String {
+    match (minutes, count) {
+        (Some(minutes), Some(count)) => format!("{} minute(s) and {count} use(s)", minutes.get()),
+        (Some(minutes), None) => format!("{} minute(s)", minutes.get()),
+        (None, Some(count)) => format!("{count} use(s)"),
+        (None, None) => "nothing".to_owned(),
+    }
+}
 
 /// What tool management may read beside its own records.
 pub struct ToolingEnv<'a> {
@@ -757,6 +814,91 @@ impl ToolingState {
                     .meta("assembly", assembly.as_str());
                 (vec![ToolingEvent::Unloaded { assembly }], result)
             }
+            ToolingCommand::SetLife {
+                serial,
+                minutes,
+                count,
+                reason,
+            } => {
+                self.check_life(&serial, minutes, count, &reason)?;
+                let result = ToolResult::success(format!(
+                    "Set the life limit of cutter {serial}: {}.",
+                    amounts(minutes, count)
+                ))
+                .meta("serial", serial.as_str());
+                (
+                    vec![ToolingEvent::LifeSet {
+                        serial,
+                        minutes,
+                        count,
+                        reason,
+                    }],
+                    result,
+                )
+            }
+            ToolingCommand::RecordUse {
+                serial,
+                minutes,
+                count,
+                note,
+            } => {
+                self.check_use(&serial, minutes, count, note.as_deref())?;
+                let found = self.serial(&serial)?;
+                let more_minutes = minutes.map_or(0.0, Number::get);
+                let more_count = count.map_or(0, u64::from);
+                let used_minutes = found.used_minutes() + more_minutes;
+                let used_count = found.used_count() + more_count;
+                let mut result = ToolResult::success(format!(
+                    "Recorded {} on cutter {serial}; it has now used {used_minutes} minute(s) and {used_count} use(s).",
+                    amounts(minutes, count),
+                ))
+                .meta("serial", serial.as_str())
+                .meta("used_minutes", used_minutes)
+                .meta("used_count", used_count);
+                for reason in found.over_life_after(more_minutes, more_count) {
+                    result.findings.push(format!(
+                        "Cutter {serial}: {reason}. Its status is unchanged; mark it worn with tooling.set_status if it is."
+                    ));
+                }
+                (
+                    vec![ToolingEvent::UseRecorded {
+                        serial,
+                        minutes,
+                        count,
+                        note,
+                    }],
+                    result,
+                )
+            }
+            ToolingCommand::SetStatus {
+                serial,
+                status,
+                reason,
+            } => {
+                self.check_status(&serial, status, &reason)?;
+                let mut result =
+                    ToolResult::success(format!("Cutter {serial} is now {}.", status.as_str()))
+                        .meta("serial", serial.as_str())
+                        .meta("status", status.as_str());
+                if let Some(assembly) = self.current_assembly(&serial) {
+                    if let Some(loading) = &self.assembly(assembly)?.loaded {
+                        if status != ToolStatus::InService {
+                            result.findings.push(format!(
+                                "It is still in station {} of {} as {assembly}, and is not usable there. Unload it with tooling.unload.",
+                                loading.station, loading.machine
+                            ));
+                        }
+                    }
+                }
+                (
+                    vec![ToolingEvent::StatusSet {
+                        serial,
+                        status,
+                        reason,
+                    }],
+                    result,
+                )
+            }
         })
     }
 
@@ -775,6 +917,14 @@ impl ToolingState {
                         "holder body",
                         format!("has more than {MAX_BODY_POINTS} points"),
                     ));
+                }
+            }
+            ToolingEvent::LifeSet { reason, .. } | ToolingEvent::StatusSet { reason, .. } => {
+                check_text("reason", reason, crate::state::MAX_STATEMENT_LEN)?;
+            }
+            ToolingEvent::UseRecorded { note, .. } => {
+                if let Some(note) = note {
+                    check_text("use note", note, crate::state::MAX_STATEMENT_LEN)?;
                 }
             }
             ToolingEvent::Dismantled { reason, .. } => {
@@ -860,6 +1010,23 @@ impl ToolingState {
                 station,
             } => self.check_load(assembly, machine, *station, env),
             ToolingEvent::Unloaded { assembly } => self.check_unload(assembly),
+            ToolingEvent::LifeSet {
+                serial,
+                minutes,
+                count,
+                reason,
+            } => self.check_life(serial, *minutes, *count, reason),
+            ToolingEvent::UseRecorded {
+                serial,
+                minutes,
+                count,
+                note,
+            } => self.check_use(serial, *minutes, *count, note.as_deref()),
+            ToolingEvent::StatusSet {
+                serial,
+                status,
+                reason,
+            } => self.check_status(serial, *status, reason),
         }
     }
 
@@ -952,6 +1119,40 @@ impl ToolingState {
             ToolingEvent::Unloaded { assembly } => {
                 self.assembly_mut(assembly)?.loaded = None;
             }
+            ToolingEvent::LifeSet {
+                serial,
+                minutes,
+                count,
+                reason,
+            } => self.serial_mut(serial)?.life.push(LifeLimit {
+                minutes: *minutes,
+                count: *count,
+                reason: reason.clone(),
+                by: actor.clone(),
+                at_ms,
+            }),
+            ToolingEvent::UseRecorded {
+                serial,
+                minutes,
+                count,
+                note,
+            } => self.serial_mut(serial)?.uses.push(Use {
+                minutes: *minutes,
+                count: *count,
+                note: note.clone(),
+                by: actor.clone(),
+                at_ms,
+            }),
+            ToolingEvent::StatusSet {
+                serial,
+                status,
+                reason,
+            } => self.serial_mut(serial)?.statuses.push(StatusChange {
+                status: *status,
+                reason: reason.clone(),
+                by: actor.clone(),
+                at_ms,
+            }),
         }
         Ok(())
     }
