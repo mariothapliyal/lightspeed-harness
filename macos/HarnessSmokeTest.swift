@@ -46,6 +46,7 @@ struct HarnessSmokeTest {
         precondition(!LedgerEvent.Category.allCases.map(\.rawValue).contains("Shop"),
                      "The workspace log never holds shop events, so Activity has no Shop series")
         formRules()
+        toolFormRules()
         characteristicRules()
         dimensionRules()
         shopDraftRules()
@@ -136,7 +137,7 @@ struct HarnessSmokeTest {
 
         try workspaceFlow(app: app, root: root, step: step)
 
-        print("Packaged harness passed STEP, STL, refusal, failed-inspection, workspace and product smoke tests.")
+        print("Packaged harness passed STEP, STL, refusal, failed-inspection, workspace, product and tool smoke tests.")
     }
 
     /// Runs a call that the hub must refuse and gives the refusal's summary. Any other error goes on up.
@@ -874,5 +875,130 @@ struct HarnessSmokeTest {
         let productEvents = LedgerEvent.read(from: data.appendingPathComponent("workspace/events.jsonl"))
         precondition(productEvents.count == state.seq && productEvents.contains { $0.title == "Created product Stand" },
                      "Product events should read as sentences in the log")
+
+        try toolingFlow(shop: shop, root: root)
+    }
+
+    /// What the Tools forms accept before anything is sent to the hub.
+    static func toolFormRules() {
+        var measure = ToolMeasureDraft()
+        precondition(measure.options == nil && measure.problems.count == 3, "An empty measurement is not sent: \(measure.problems)")
+        measure.gauge = " 70.01 "
+        measure.instrument = "PS-1"
+        precondition(measure.options == nil && measure.problems == ["Say how it was measured."],
+                     "No method is preselected, so none is assumed")
+        measure.method = "presetter"
+        measure.diameter = "6,0"
+        precondition(measure.options == nil, "A diameter that is not a plain decimal is refused before sending")
+        measure.diameter = ""
+        measure.note = "-reset after crash"
+        precondition(measure.options == [.value("gauge-length", "70.01"), .value("method", "presetter"),
+                                         .value("instrument", "PS-1"), .value("note", "-reset after crash")],
+                     "A measurement goes as typed, trimmed, with no machine or diameter when none is given")
+        var use = ToolAmountDraft()
+        precondition(use.options(text: "note") == nil, "Use needs minutes, a count or both")
+        use.count = "1.5"
+        precondition(use.options(text: "note") == nil, "A count is a whole number")
+        use.count = "3"
+        precondition(use.options(text: "note") == [.value("count", "3")], "A count alone is enough")
+        var life = ToolAmountDraft(minutes: "60", textRequired: true)
+        precondition(life.options(text: "reason") == nil && life.problems == ["Give the reason."], "A life limit needs its reason")
+        life.text = "maker guidance"
+        precondition(life.options(text: "reason") == [.value("minutes", "60"), .value("reason", "maker guidance")],
+                     "A life limit goes with its reason")
+        precondition(JobToolPick(assembly: "t1", station: 2).option == .value("tool", "t1@2")
+                     && JobToolPick(assembly: "t1").option == .value("tool", "t1"), "A job tool names its expected station only when given")
+        var assembly = AssemblyDraft(id: "T1", cutter: "em6", serial: "em6-001", holder: "er", stickOut: "30",
+                                     gaugeTolerance: "0.05", diameterTolerance: "0.02")
+        precondition(assembly.spec == nil, "An identifier the hub would refuse is refused before sending")
+        assembly.id = "t1"
+        precondition(assembly.spec?["stick_out_mm"]?.double == 30 && assembly.spec?["mass_g"] == nil,
+                     "An assembly with no mass sends none")
+        let row = ToolRow(json: .object(["assembly": .string("t9"), "dismantled": .bool(true), "station": .number(2), "machine": .string("m")]))
+        precondition(row.placeText == "Dismantled" && ToolRow(json: .object(["assembly": .string("t8")])).placeText == "Not loaded",
+                     "Where a tool is reads from the hub's fields")
+    }
+
+    /// The Tools section's commands, run as the shop against the real hub.
+    static func toolingFlow(shop: HarnessClient, root: URL) throws {
+        var overview = ToolsOverview(metadata: try shop.toolingOverview().metadata)
+        precondition(overview.tools.isEmpty && overview.machine("example-mill")?.hasCapacity == false
+                     && overview.machine("example-mill")?.findings.first?.contains("No tool capacity") == true,
+                     "An empty library lists the declared machine with no capacity: \(overview)")
+        let write = { (name: String, json: JSON) -> String in
+            let file = root.appendingPathComponent("\(name).json")
+            try JSONEncoder().encode(json).write(to: file)
+            return file.path
+        }
+        _ = try shop.command(["tooling", "define-cutter"], positionals: ["em6", try write("em6", .object([
+            "kind": .string("flat"), "diameter_mm": .number(6), "shank_diameter_mm": .number(6), "flutes": .number(3),
+            "cutting_length_mm": .number(15), "overall_length_mm": .number(50), "substrate": .string("carbide")
+        ]))])
+        _ = try shop.command(["tooling", "define-holder"], positionals: ["er20", try write("er20", .object([
+            "kind": .string("collet_chuck"), "interface": .string("ISO20"), "clamp_min_mm": .number(1), "clamp_max_mm": .number(13),
+            "projection_mm": .number(40), "body": .array([.object(["z_mm": .number(0), "radius_mm": .number(10)]),
+                                                         .object(["z_mm": .number(40), "radius_mm": .number(16)])])
+        ]))])
+        _ = try shop.command(["tooling", "declare-capacity"], positionals: ["example-mill", try write("capacity", .object([
+            "changer": .string("manual"), "stations": .number(4)
+        ]))])
+        let draft = AssemblyDraft(id: "t1", cutter: "em6", serial: "em6-001", holder: "er20", stickOut: "30",
+                                  gaugeTolerance: "0.05", diameterTolerance: "0.02")
+        guard let spec = draft.spec else { preconditionFailure("The assembly draft should read: \(draft.problems)") }
+        let assembled = try shop.assembleTool("t1", spec: URL(fileURLWithPath: try write("t1", spec)))
+        precondition(assembled.metadata["declared_gauge_mm"]?.double == 70, "The hub declares projection plus stick-out")
+        overview = ToolsOverview(metadata: try shop.toolingOverview().metadata)
+        guard let fresh = overview.tool("t1"), let mill = overview.machine("example-mill") else {
+            preconditionFailure("The overview should list the tool and the machine")
+        }
+        precondition(!fresh.usable && fresh.machine == nil && fresh.reasons.contains("not loaded in any machine")
+                     && fresh.withinTolerance == nil && fresh.status == "in_service" && fresh.declaredGauge == 70,
+                     "An unloaded tool is not usable, with the hub's reasons: \(fresh)")
+        precondition(mill.hasCapacity && mill.changer == "manual" && mill.emptyStations == [1, 2, 3, 4] && !mill.stale,
+                     "Every station is listed, empty ones included: \(mill)")
+        let loaded = try shop.loadTool("t1", machine: "example-mill", station: 2)
+        precondition(loaded.findings.contains { $0.contains("not been measured") }, "Loading an unmeasured tool says so: \(loaded.findings)")
+        let unready = try shop.checkJob(machine: "example-mill", tools: [JobToolPick(assembly: "t1", station: 2)])
+        precondition(!unready.checkPassed && unready.metadata["passed"]?.bool == false, "An unmeasured tool fails the job check")
+        let out = try shop.measureTool("t1", ToolMeasureDraft(gauge: "70.3", method: "manual", instrument: "height gauge"))
+        precondition(out.metadata["within_tolerance"]?.bool == false && out.findings.first?.hasPrefix("Out of tolerance") == true,
+                     "An out-of-tolerance measurement is recorded with a finding")
+        _ = try shop.measureTool("t1", ToolMeasureDraft(gauge: "70.01", diameter: "5.995", method: "presetter",
+                                                       instrument: "PS-1", machine: "example-mill", note: "-after reset"))
+        let ready = try shop.checkJob(machine: "example-mill", tools: [JobToolPick(assembly: "t1", station: 2)])
+        precondition(ready.checkPassed && ready.metadata["tools"]?.array?.first?["passed"]?.bool == true, "A measured, loaded tool passes")
+        let wrongStation = try shop.checkJob(machine: "example-mill", tools: [JobToolPick(assembly: "t1", station: 3)])
+        precondition(!wrongStation.checkPassed && wrongStation.findings.first?.contains("expects station 3") == true,
+                     "The job check names a wrong station")
+        let shown = try shop.toolingShow("t1").metadata
+        let history = shown["measurements"]?.array ?? []
+        precondition(history.count == 2 && history[0]["within_tolerance"]?.bool == false && history[1]["note"]?.string == "-after reset"
+                     && shown["standing"]?["usable"]?.bool == true && shown["may_become"]?.strings == ["worn", "broken", "retired"],
+                     "Show gives each measurement's verdict and the statuses the cutter may take: \(shown.prettyText)")
+        let twice = try refusal("A loaded tool cannot be loaded again") { try shop.loadTool("t1", machine: "example-mill", station: 3) }
+        precondition(twice.contains("already in station 2"), "The refusal says where it is: \(twice)")
+        let used = try shop.recordToolUse(serial: "em6-001", ToolAmountDraft(minutes: "12.5", count: "3", text: "-first job"))
+        precondition(used.metadata["used_minutes"]?.double == 12.5 && used.metadata["used_count"]?.int == 3, "Use adds up on the hub")
+        let limited = try shop.setToolLife(serial: "em6-001", ToolAmountDraft(minutes: "10", text: "maker guidance", textRequired: true))
+        precondition(limited.ok, "A life limit is recorded")
+        let over = ToolsOverview(metadata: try shop.toolingOverview().metadata).tool("t1")
+        precondition(over?.usable == false && over?.lifeMinutes == 10 && over?.reasons.contains { $0.contains("life limit") } == true,
+                     "Past its life limit the tool is not usable, by the hub's rule: \(String(describing: over))")
+        _ = try shop.setToolStatus(serial: "em6-001", status: "broken", reason: "snapped in a slot")
+        let back = try refusal("A broken cutter cannot go back in service") {
+            try shop.setToolStatus(serial: "em6-001", status: "in_service", reason: "looks fine")
+        }
+        precondition(back.contains("may become retired"), "The refusal says what is allowed: \(back)")
+        let notLoaded = try refusal("A loaded tool cannot be dismantled") { try shop.dismantleTool("t1", reason: "regrind") }
+        precondition(notLoaded.contains("unload it first"), "The refusal says why: \(notLoaded)")
+        _ = try shop.unloadTool("t1")
+        _ = try shop.dismantleTool("t1", reason: "-regrind")
+        overview = ToolsOverview(metadata: try shop.toolingOverview().metadata)
+        precondition(overview.tool("t1")?.dismantled == true && overview.tool("t1")?.status == "broken"
+                     && overview.looseSerials.first?["serial"]?.string == "em6-001"
+                     && overview.machine("example-mill")?.emptyStations == [1, 2, 3, 4],
+                     "A dismantled tool frees its station and its cutter")
+        let replayed = try shop.verify()
+        precondition(replayed.ok, "The shop log replays with the tool records")
     }
 }

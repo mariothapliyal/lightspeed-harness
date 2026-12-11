@@ -4,7 +4,7 @@ import Foundation
 import SwiftUI
 
 enum Route: Hashable {
-    case overview, parts, part(String), products, product(String), quotes, shop, research, activity
+    case overview, parts, part(String), products, product(String), quotes, shop, tools, tool(String), research, activity
 
     var title: String {
         switch self {
@@ -13,6 +13,7 @@ enum Route: Hashable {
         case .products, .product: "Products"
         case .quotes: "Quotes"
         case .shop: "Shop"
+        case .tools, .tool: "Tools"
         case .research: "Research"
         case .activity: "Activity"
         }
@@ -221,6 +222,7 @@ final class WorkspaceStore: ObservableObject {
         await refreshQuoteStatuses()
         if case .part(let id) = route, state.part(id) == nil { route = .parts }
         if case .product(let id) = route, state.products.product(id) == nil { route = .products }
+        if case .tool = route { route = .tools }
     }
 
     /// Names the data folder, tenant and shop a read is for.

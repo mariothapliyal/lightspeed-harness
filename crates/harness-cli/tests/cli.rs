@@ -1242,3 +1242,208 @@ fn cli_exposes_get_artifact_summarize_geometry_get_capabilities_and_compare_quot
     assert_eq!(cmp["ok"], true);
     assert!(cmp["metadata"]["deltas"]["total"]["ex_gst_cents"].is_number());
 }
+
+#[test]
+fn a_tool_is_defined_loaded_worn_and_checked_for_a_job_from_the_command_line() {
+    use serde_json::json;
+    let lsh = Lsh::new();
+    let shop = |args: &[&str]| -> (i32, Value) {
+        let output = Command::new(env!("CARGO_BIN_EXE_lsh"))
+            .args(["--root", lsh.root.path().to_str().unwrap()])
+            .args(["--tenant", "shop", "--actor", "mario", "--shop", "shop"])
+            .args(args)
+            .output()
+            .unwrap();
+        let value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
+        (output.status.code().unwrap(), value)
+    };
+    let ok = |args: &[&str]| {
+        let (code, value) = shop(args);
+        assert_eq!(code, 0, "{args:?}: {value:#}");
+        value
+    };
+    let profile = lsh.write(
+        "mill.json",
+        json!({"name": "mill-1", "travel_mm": [300, 200, 150], "materials": ["6061"],
+               "tools": [{"diameter_mm": 6, "reach_mm": 20}]}),
+    );
+    ok(&["declare-machine-profile", &profile]);
+    let cutter = lsh.write(
+        "em6.json",
+        json!({"kind": "flat", "diameter_mm": 6.0, "shank_diameter_mm": 6.0, "flutes": 3,
+               "cutting_length_mm": 15.0, "overall_length_mm": 50.0, "substrate": "carbide"}),
+    );
+    let holder = lsh.write(
+        "bt30.json",
+        json!({"kind": "collet_chuck", "interface": "BT30", "clamp_min_mm": 3.0,
+               "clamp_max_mm": 10.0, "projection_mm": 40.0,
+               "body": [{"z_mm": 0.0, "radius_mm": 10.0}, {"z_mm": 40.0, "radius_mm": 16.0}],
+               "min_grip_mm": 15.0}),
+    );
+    let assembly = lsh.write(
+        "t1.json",
+        json!({"cutter": "em6", "serial": "em6-001", "holder": "bt30-er", "stick_out_mm": 30.0,
+               "gauge_tolerance_mm": 0.05, "diameter_tolerance_mm": 0.02}),
+    );
+    let capacity = lsh.write(
+        "capacity.json",
+        json!({"changer": "automatic", "stations": 6, "spindle_interface": "BT30"}),
+    );
+    ok(&["tooling", "define-cutter", "em6", &cutter]);
+    ok(&["tooling", "define-holder", "bt30-er", &holder]);
+    let built = ok(&["tooling", "assemble", "t1", &assembly]);
+    assert!(
+        built["summary"].as_str().unwrap().contains("70 mm"),
+        "{built:#}"
+    );
+    ok(&["tooling", "declare-capacity", "mill-1", &capacity]);
+    ok(&[
+        "tooling",
+        "load",
+        "t1",
+        "--machine",
+        "mill-1",
+        "--station",
+        "2",
+    ]);
+    // Not yet measured: the job check does not pass, and exits 3.
+    let (code, value) = shop(&[
+        "tooling",
+        "check-job",
+        "--machine",
+        "mill-1",
+        "--tool",
+        "t1@2",
+    ]);
+    assert_eq!(value["metadata"]["passed"], Value::Bool(false), "{value:#}");
+    assert_eq!(code, 3);
+    ok(&[
+        "tooling",
+        "measure",
+        "t1",
+        "--gauge-length",
+        "70.01",
+        "--diameter",
+        "5.995",
+        "--method",
+        "presetter",
+        "--instrument",
+        "presetter PS-1",
+    ]);
+    let passed = ok(&[
+        "tooling",
+        "check-job",
+        "--machine",
+        "mill-1",
+        "--tool",
+        "t1@2",
+    ]);
+    assert_eq!(
+        passed["metadata"]["passed"],
+        Value::Bool(true),
+        "{passed:#}"
+    );
+    let found = ok(&[
+        "tooling",
+        "find",
+        "--machine",
+        "mill-1",
+        "--kind",
+        "flat",
+        "--min-diameter",
+        "6",
+    ]);
+    assert_eq!(found["metadata"]["usable"][0]["assembly"], "t1");
+    ok(&[
+        "tooling",
+        "set-life",
+        "em6-001",
+        "--minutes",
+        "60",
+        "--reason",
+        "maker guidance",
+    ]);
+    let used = ok(&["tooling", "record-use", "em6-001", "--minutes", "61"]);
+    assert!(
+        used["findings"][0].as_str().unwrap().contains("life limit"),
+        "{used:#}"
+    );
+    ok(&[
+        "tooling",
+        "set-status",
+        "em6-001",
+        "--status",
+        "worn",
+        "--reason",
+        "edge chipped",
+    ]);
+    let shown = ok(&["tooling", "show", "t1"]);
+    assert_eq!(shown["metadata"]["usability"]["usable"], Value::Bool(false));
+    assert_eq!(
+        shown["metadata"]["measurements"][0]["within_tolerance"],
+        Value::Bool(true),
+        "{shown:#}"
+    );
+    assert_eq!(
+        shown["metadata"]["may_become"],
+        json!(["in_service", "broken", "retired"])
+    );
+    // The whole library in one read: the tool, its station, and every empty station.
+    let overview = ok(&["tooling", "overview"]);
+    let listed = &overview["metadata"]["assemblies"][0];
+    assert_eq!(listed["assembly"], "t1", "{overview:#}");
+    assert_eq!(listed["station"], 2);
+    assert_eq!(listed["status"], "worn");
+    assert_eq!(listed["usable"], Value::Bool(false));
+    let stations = overview["metadata"]["machines"][0]["stations"]
+        .as_array()
+        .unwrap();
+    assert_eq!(stations.len(), 6);
+    assert_eq!(stations[1]["assembly"], "t1");
+    assert_eq!(stations[0]["assembly"], Value::Null);
+    let feeds = lsh.write(
+        "feeds.json",
+        json!({"material": "6061", "truth": "declared", "source": "catalogue p. 12",
+               "spindle_rpm": 8000, "feed_mm_min": 900, "plunge_mm_min": 300}),
+    );
+    ok(&["tooling", "record-cutting-data", "em6", &feeds]);
+    let listed = ok(&["tooling", "cutting-data", "em6", "--material", "6061"]);
+    assert_eq!(listed["metadata"]["entries"][0]["truth"], "declared");
+    // Refusals exit non-zero with the reason.
+    let (code, value) = shop(&[
+        "tooling",
+        "set-status",
+        "em6-001",
+        "--status",
+        "gone",
+        "--reason",
+        "x",
+    ]);
+    assert_ne!(code, 0, "{value:#}");
+    let (code, value) = shop(&[
+        "tooling",
+        "load",
+        "t1",
+        "--machine",
+        "mill-1",
+        "--station",
+        "3",
+    ]);
+    assert_ne!(code, 0);
+    assert!(
+        value["summary"]
+            .as_str()
+            .unwrap()
+            .contains("already in station 2"),
+        "{value:#}"
+    );
+    ok(&["tooling", "unload", "t1"]);
+    ok(&["tooling", "dismantle", "t1", "--reason", "regrind"]);
+    // The log replays to the same state.
+    ok(&["verify"]);
+    let state = ok(&["state"]);
+    assert_eq!(
+        state["tooling"]["serials"]["em6-001"]["statuses"][0]["status"],
+        "worn"
+    );
+}

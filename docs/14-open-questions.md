@@ -1,7 +1,7 @@
 ---
 title: "Harness: open questions"
 status: Current
-last_updated_utc: "2026-12-08"
+last_updated_utc: "2026-12-10"
 ---
 
 # Open questions
@@ -68,6 +68,7 @@ Items that need Mario's decision, outside advice or more evidence. Nothing here 
 | 3ao | Should the Drawing sheet and Workstation shells of the Mac app have a Refresh control? ([limits of the Mac app](19-product-development.md#limits-of-the-mac-app)) | Today only Workspace, Refresh (Shift-Command-R) refreshes them, like the Settings button of 3u |
 | 3ap | Should the Mac app's offer sheet require a GST basis when no price is typed? ([limits of the Mac app](19-product-development.md#limits-of-the-mac-app)) | Today it requires one only when a price is typed, because the app records offers with the price not stated |
 | 3aq | Should the choices the core fixes of the final review made be overruled? ([limits of gates](19-product-development.md#limits-of-gates)) | Today a `pilot` finding with no result binds its acceptance to the requirement digest; an acceptance with no `about` replays and counts for nothing; a duplicate structural report is refused; an import row for an item already on a parent line is refused; the packet's cost column keeps the stored measure name |
+| 3ar | The eight [tool management decisions](20-tool-management.md#decisions-for-mario): where tool capacity lives, tool number versus pocket, life on the serial, measurement before use, life limits before use, DFM reading the library, loading a worn tool, who returns a tool to service | Each has a default, and the built code follows it |
 
 ## Needs evidence
 

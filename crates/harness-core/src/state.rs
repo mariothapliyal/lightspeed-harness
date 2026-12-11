@@ -14,6 +14,7 @@ use crate::requirement::{QuestionContent, RequirementContent};
 use crate::research::ResearchState;
 use crate::revision::RevisionContent;
 use crate::shop::{QuoteContent, DFM_CHECK};
+use crate::tooling::{ToolingEnv, ToolingState};
 
 /// Maximum byte length for free-form text metadata fields (part name, media type, material, etc.).
 pub const MAX_FIELD_LEN: usize = 256;
@@ -116,6 +117,9 @@ pub struct TenantState {
     /// Products and their revisions.
     #[serde(default, skip_serializing_if = "ProductState::is_empty")]
     pub products: ProductState,
+    /// Cutting tools: definitions, assemblies, measurements, loading and wear.
+    #[serde(default, skip_serializing_if = "ToolingState::is_empty")]
+    pub tooling: ToolingState,
     /// Number of events applied.
     pub seq: u64,
 }
@@ -155,6 +159,15 @@ impl TenantState {
             }
         }
         Ok(())
+    }
+
+    /// What tool management may read beside its own records.
+    pub fn tooling_env(&self) -> ToolingEnv<'_> {
+        ToolingEnv {
+            machine_profiles: &self.machine_profiles,
+            artifacts: &self.artifacts,
+            research: &self.research,
+        }
     }
 
     pub fn replay(events: &[Event]) -> Result<Self> {
@@ -210,6 +223,7 @@ impl TenantState {
             | EventKind::PriceBookDeclared { .. } => {}
             EventKind::Research { record } => ResearchState::check_limits(record)?,
             EventKind::Product { record } => ProductState::check_limits(record)?,
+            EventKind::Tooling { record } => ToolingState::check_limits(record)?,
         }
         Ok(())
     }
@@ -399,6 +413,7 @@ impl TenantState {
                 }
             }
             EventKind::Product { record } => self.products.check(record, self)?,
+            EventKind::Tooling { record } => self.tooling.check(record, &self.tooling_env())?,
         }
         Ok(())
     }
@@ -683,6 +698,7 @@ impl TenantState {
                 self.quotes.insert(quote.clone(), content.as_ref().clone());
             }
             EventKind::Product { record } => self.products.apply(record, actor, at_ms),
+            EventKind::Tooling { record } => self.tooling.apply(record, actor, at_ms)?,
         }
         Ok(())
     }

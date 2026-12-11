@@ -21,6 +21,7 @@ use crate::requirement::{QuestionContent, RequirementContent};
 use crate::research::ResearchEvent;
 use crate::revision::RevisionContent;
 use crate::shop::QuoteContent;
+use crate::tooling::ToolingEvent;
 
 /// Default maximum size of a single JSONL event line (256 KiB).
 pub const MAX_EVENT_LINE_BYTES: usize = 256 * 1024;
@@ -87,6 +88,10 @@ pub enum EventKind {
     /// A record of product development.
     Product {
         record: ProductEvent,
+    },
+    /// A record of tool management.
+    Tooling {
+        record: ToolingEvent,
     },
 }
 
