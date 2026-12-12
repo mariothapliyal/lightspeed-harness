@@ -8,11 +8,11 @@ last_updated_utc: "2026-12-12"
 
 A job is one machining job file: the `harness-cam` job manifest for one part revision, written by an agent or exported from elsewhere. This page plans how jobs become hub records, how the hub runs the CAM pipeline on them, how the release gate decides whether G-code may leave, and how the person sees and acts on all of it in the Mac app. It also plans the setup sheet for the person at the machine, and the Mac app forms for the tool records that are `lsh` only today.
 
-**Status: design only. Nothing on this page is built.** It was written on 2026-12-12 from the documents and code on `main` at `d85ba19` (the merge of the tool management work), read in the worktree for branch `feat/jobs-mac-app`. The `harness-cam` and `harness-cutting` tests (14 and 20 passed) and the run times quoted below come from a mapping pass on 2026-12-12 at that commit: the times were measured in a throwaway probe crate outside the repository, which called the `harness-cam` stages directly. Neither was repeated by the writer of this page. No design decision here is final until Mario approves it. Each [decision below](#decisions-for-mario) has a default that holds until Mario says otherwise.
+**Status: design only. Nothing on this page is built.** It was written on 2026-12-12 from the documents and code on `main` at `d85ba19` (the merge of the tool management work), read in the worktree for branch `feat/jobs-mac-app`. It was revised the same day after a review. Each review point was checked against the code at that commit before the design changed. The `harness-cam` and `harness-cutting` tests (14 and 20 passed) and the run times quoted below come from a mapping pass on 2026-12-12 at that commit: the times were measured in a throwaway probe crate outside the repository, which called the `harness-cam` stages directly. Neither was repeated by the writer of this page. No design decision here is final until Mario approves it. Each [decision below](#decisions-for-mario) has a default that holds until Mario says otherwise.
 
 Mario works only through the Mac app. `lsh` is the engine the app calls and the surface for agents and tests. So every action a person takes on this page has a place in the app, and the app decides nothing: every verdict, reason, number and allowed action comes from the hub as JSON.
 
-Nothing on this page talks to a machine. The only file of G-code that leaves the hub is one the person chooses with a save panel, and only after the release gate passes. The gate has no bypass.
+Nothing on this page talks to a machine. The G-code text is not stored in the hub until the release gate passes. Before that, the hub keeps the plan, the reports and the program's digest, but not the program. So no hub interface (`lsh get-artifact`, the gateway's `artifact.get`, a job read, or the app) can hand out the program of a run that was not released. The only path that produces it is export, which runs the gate. The gate has no bypass. The gate governs the hub's interfaces. Files under the data root on disk are outside it ([limits](#limits)).
 
 In this page "tool" means a cutting tool, as in [tool management](20-tool-management.md). The word "run" alone is kept for the [run ledger](17-run-ledger.md); one execution of the CAM stages on a job is a **pipeline result**.
 
@@ -36,9 +36,11 @@ Not in this plan: a form-based job editor, any 3D viewer, feed optimisation, mac
 |---|---|---|
 | The job manifest, stages 1 to 8, and the release gate, as pure functions | `crates/harness-cam` (`manifest.rs`, `plan.rs`, `verify.rs`, `post.rs`, `decode.rs`, `gate.rs`) | Any caller. No crate depends on `harness-cam`, and `lsh` has no CAM command |
 | The gate's evidence inputs as typed structs | `crates/harness-cam/src/gate.rs` | Any hub source. Nothing builds revision clearance, geometry evidence, qualification, shop records, acceptances or approvals from hub state |
+| Gate failures | `GateFailure` in `gate.rs` | A condition number. Some kinds are pushed for more than one condition ([below](#the-answer-condition-by-condition)) |
 | A setup sheet | `gate.rs` (`SetupSheet`) | It exists only after the gate passes, and holds no stick-out, holder, measured length, stock material, work zero position or time per operation |
 | A bridge from a library tool assembly to a manifest tool | `ToolDeclaration::from_library` (`manifest.rs`), fed by `ToolingState::engine_tool` | Any record that says which manifest tool is which assembly. Tool number and station are not tied |
 | A tool check for a list of assemblies | `tooling.check_job` (`crates/harness-core/src/tooling/lookup.rs`) | A job to check. Nothing in the pipeline or the gate calls it |
+| An engine version | `harness-cam`'s crate version | Meaning. It is the workspace version, 0.1.0, and it did not change across the two commits that changed `harness-cam` (`5555a5a`, `3b830b0`) |
 | The Mac app's Tools section | `macos/App/Tool*.swift` | Forms to define cutters and holders, declare capacity, record cutting data, attach evidence |
 | Printing | Nowhere in `macos/` or `lsh` | Any print or PDF path |
 
@@ -46,13 +48,15 @@ There is no JSON job manifest in the repository. The one sample is the Rust func
 
 ## Design rules
 
-1. **The hub runs the pipeline and records what it found.** The app and agents do not run stages and hand in results. The hub calls the engine in process, stores every stage output as an artifact, and records the digests.
-2. **A result is tied to exact bytes.** Every pipeline result names the resolved manifest digest, the program digest, each report's digest, the tool library state it used, and the engine's name and version. Change any of them and the result no longer counts.
-3. **The hub checks what it can, and can repeat the rest.** It checks the digest chain itself. It cannot re-run the engine on replay, so a recheck command re-runs it on demand and compares.
-4. **The gate has no bypass.** Export calls `export_release` with evidence the hub builds from its own records. There is no force option on any command, read or form.
-5. **The app decides nothing.** State words, condition titles, condition numbers, finding text, formatted numbers and which buttons are allowed all come from Rust.
-6. **No defaults.** A station, a spindle nose, a stock size or a structural section is stated or it is absent. An absent value is not filled in.
-7. **Nothing is edited in place.** A new job file with the same job id is a new version. A new stock or fixture is a new id.
+1. **The hub runs the pipeline and records what it found.** The app and agents do not run stages and hand in results. The hub calls the engine in process, stores the stage outputs it needs as artifacts, and records the digests.
+2. **The hub reads the reports itself.** Findings, severities and facts on a result come from the stored report bytes, read by the hub. The engine's own summary must agree with them, or nothing is recorded.
+3. **A result is tied to exact bytes and an exact engine.** Every pipeline result names the resolved manifest digest, the program digest, each report's digest, the tool library state it used, and the engine revision. Change any of them and the result no longer counts for export.
+4. **The hub checks what it can, and can repeat the rest.** It checks the digest chain and the report contents itself. It cannot re-run the engine on replay, so a recheck command re-runs it on demand and compares.
+5. **No G-code before release.** The program text is never stored before the gate passes. Export makes it again from the stored plan and must get the recorded digest.
+6. **The gate has no bypass.** Export calls `export_release` with evidence the hub builds from its own records. There is no force option on any command, read or form.
+7. **The app decides nothing.** State words, condition titles, condition numbers, finding text, formatted numbers, which buttons are allowed and which sheet a gate failure opens all come from Rust.
+8. **No defaults.** A station, a spindle nose, a stock size or a structural section is stated or it is absent. An absent value is not filled in.
+9. **Nothing is edited in place.** A new job file with the same job id is a new version. A new stock or fixture is a new id.
 
 ## Where the pipeline runs
 
@@ -67,25 +71,42 @@ The trait:
 
 | Method | Does | Cost |
 |---|---|---|
-| `name()`, `version()` | `harness-cam` and its crate version, recorded on every result | None |
-| `read(job file bytes)` | Parses the manifest and returns a `ManifestSummary`: tenant, job id, revision, machine profile id and version, dialect and post version, stock, fixture, tool and operation ids, and display rows for the declaration | Milliseconds |
+| `revision()` | The engine revision ([below](#the-engine-revision)), recorded on every result | None |
+| `read(job file bytes)` | Parses the manifest and returns a `ManifestSummary`: tenant, job id, revision, machine profile id and version, the profile's linear axis travel, dialect and post version, stock, fixture, tool and operation ids, material name, and display rows for the declaration | Milliseconds |
 | `resolve(manifest bytes, library tools)` | Adds the library tools to the manifest with `ToolDeclaration::from_library` and returns its canonical bytes | Milliseconds |
-| `run(resolved bytes)` | Stages 1 to 8. Returns every stage output as bytes, the digests, the findings, the stage that stopped (if any) with its error text, and a summary with the cutting numbers and time per operation | Seconds to minutes |
-| `release(input)` | Rebuilds the compiled manifest from the stored bytes (compile takes about 1 ms), reads the stored reports, and calls `export_release` | Milliseconds |
+| `estimate(resolved bytes)` | Compiles and plans, and returns the work estimate ([below](#what-a-run-costs-and-where-it-waits)): stock divisions, an upper bound on the refined cell count, total planned moves, verification subdivisions, and the work figure | Milliseconds to seconds; the plan is not kept |
+| `run(resolved bytes)` | Stages 1 to 8. Returns the outputs the hub stores (not the program text), the program digest, the digests, a summary of findings and facts, the stage that stopped (if any) with its error text, and the cutting numbers and time per operation. The program text is decoded in memory in stage 6 and dropped | Seconds to minutes |
+| `post(resolved bytes, plan bytes)` | Compiles the stored manifest (about 1 ms) and calls `post_program` on the stored plan. Returns the program text | Milliseconds |
+| `release(input)` | Compiles the stored manifest, reads the stored reports, takes the program text from `post`, and calls `export_release` | Milliseconds |
 | `sheet(resolved bytes, plan bytes)` | The engine part of the setup sheet ([below](#the-setup-sheet)) | Milliseconds |
 
 The gate's evidence structs (`RevisionClearanceEvidence`, `GeometryCheckEvidence`, `FindingAcceptance`, `QualificationRecord`, `ShopInventoryRecords`, `ReleaseApproval`, `AutonomyPolicy` and its parts) and `GateFailure` use only core types. They move to a new module `crates/harness-core/src/job/release.rs`, and `harness-cam`'s `gate.rs` re-exports them under the same names, so its API and its tests do not change. The hub then builds the real structs, and nothing crosses the crate boundary as hand-written JSON. The module is not named `gate`, because `harness_core::gate` is the product maturity gate.
+
+### The engine revision
+
+The crate version cannot say whether the engine changed. So `harness-cam` gets its own identity:
+
+- A const list `ENGINE_REVISIONS` in `harness-cam`'s `lib.rs`: pairs of a revision number and a source digest, newest last. `ENGINE_REVISION` is the newest number.
+- A `harness-cam` test reads every `src/*.rs` file of `harness-cam`, `harness-cutting` and `harness-kinematics`, in sorted path order, and hashes the paths and bytes with `harness_core` `Digest::of`. It fails unless the digest equals the newest entry's digest, the revision numbers rise strictly, and no digest appears twice. So a code change in any of the three crates cannot pass the tests until a new revision is added. The failure message says what to add.
+- It adds no dependency: the test reads files from `CARGO_MANIFEST_DIR`.
+- `harness-core` is left out. Including it would change the engine revision on every hub change. The engine uses it for ids, digests, canonical JSON and the tool types that `from_library` reads; a change there that alters output shows as a digest change, which the digest checks catch. A change there that alters nothing visible is not caught ([limits](#limits)).
+- A formatting-only change in the three crates also needs a new revision. That is the price of a rule that needs no judgement.
 
 ### What a run costs, and where it waits
 
 Measured in the probe, release build, on this Mac: the sample facing job (37 moves, grid 16 by 12 by 6) runs stages 1 to 8 in about 0.4 s. A 100 by 80 by 20 mm face job with 373 moves took 48.5 s at a grid of 100 by 80 by 20, and 268 s at 200 by 160 by 40. Stage 5 verify and stage 8 re-verify take nearly all of it. The debug build is about 13 times slower. Memory was not measured. Pocket, contour and drill jobs at scale were not measured.
 
+The grid alone does not bound the work. `TargetRefinementSpec` (`band_mm`, `max_cell_mm`) adds cells beyond the divisions (`Stock::box_with_refined_target` in `build_verification_grids`). `verification_subdivisions` (1 to 1024) multiplies the sampling of every move in verify and re-verify. The move count grows as step-over and step-down shrink.
+
 The engine has no progress report and no cancel. So:
 
-- **The run happens outside the tenant's file lock.** `job.run` takes the shop-bound path the quote commands use (`run_shop_bound` in `hub.rs`), which plans before it takes the file locks. Other `lsh` calls on the tenant do not wait for a run. This answers [open question 3af](14-open-questions.md#for-mario) for jobs only.
-- **No retry.** The shop-bound path plans twice when the shop changed. For `job.run` it plans once. If the shop's tooling, stock or fixtures changed during the run, the result is refused: "The tool library changed while the job ran. Run it again."
-- **Another command does not void a run.** The shop-bound path refuses when the tenant's sequence moved. A run's events name only the job version, the revision and artifacts, none of which can be removed. So for `job.run` the commit checks the events again against the state at commit time, through the usual `check_limits` and `apply_entry` on a cloned state, and does not refuse on the sequence alone.
-- **A work cap.** The hub refuses a manifest whose stock grid is larger than a cap, before running it. The cap is set in step A by measurement, so that the largest allowed job finishes within 10 minutes in a release build on an Apple silicon Mac ([decision 10](#decisions-for-mario)). The refusal states the grid size and the cap.
+- **Two caps, before stage 5.** First, a cap on the stock divisions, checked on the summary from `read` with no allocation. Second, after compile and plan, the work estimate from `estimate`: the refined cell count bound, times the total planned moves, times `verification_subdivisions`, times 2 for stage 8. The cell count bound is computed from the divisions, the target box, `band_mm` and `max_cell_mm`, without building the grid, so a job the cap exists to stop cannot exhaust memory while it is being estimated. The figure is a proxy, not a time prediction. Its cap is set by measurement in step A, so that the largest allowed job finishes within 10 minutes in a release build on an Apple silicon Mac ([decision 10](#decisions-for-mario)). Each refusal states the numbers and the cap, for example "Work estimate 4.1e12 (cells 812000, moves 2520, subdivisions 1000, twice for stage 8) is over the cap of 2.0e11. Coarsen the grid, lower verification_subdivisions or split the job."
+- **A shop is required.** `job.run` and `job.export` refuse when no shop tenant is configured: "No shop is set, so the tool library, stock and fixtures cannot be checked. Set the shop tenant, then run the job again." In the app the shop tenant is set in Settings; for `lsh` it is `--shop`.
+- **The run happens outside every file lock.** `job.run` does not use `run_shop_bound` and is not added to `records_shop_bindings`, so the quote commands do not change. It has its own path. It plans on cloned snapshots of the workspace and the shop, with no file lock held. Then it takes the file locks in tenant order, or one lock when the shop is the workspace tenant (taking the same tenant's lock twice would deadlock), and commits. Other `lsh` calls on either tenant do not wait for a run. This answers [open question 3af](14-open-questions.md#for-mario) for jobs only.
+- **What the commit checks.** At commit, under the locks, the hub resolves the library tools again against the current shop (milliseconds) and requires the same resolved manifest digest. It runs the tool check again and records the commit-time answer. Unrelated changes, such as another tool loaded or another stock declared, do not void the run. When the resolved digest differs, the run is refused: "The tool library changed while the job ran: em10-a was measured again. Run it again." There is no retry.
+- **Another command does not void a run.** A run's events name only the job version, the revision and artifacts, none of which can be removed. So the commit does not refuse on the workspace's sequence alone. It rebuilds the list of `ArtifactAdded` events against the commit-time state, dropping any artifact now recorded (by another run of the same version, for example), then checks the events through the usual `check_limits` and `apply_entry` on a cloned state.
+- **Two runs of one version.** Both can finish. The second records its own result event; it is not refused for an artifact the first stored.
+- **Export is short.** `job.export` re-posts and runs the gate in milliseconds, so it plans and commits while holding the locks, in tenant order or as one lock. It needs no comparison at commit.
 - **Stop.** The app passes a `ProcessCancelToken` to this one call and shows a Stop button. Stop ends `lsh`. Nothing is written to the log before the commit, so a stopped run records nothing; at most it leaves unreferenced artifacts, which are harmless. This answers [open question 3t](14-open-questions.md#for-mario) for job runs only.
 
 ## The job file
@@ -106,10 +127,10 @@ The engine has no progress report and no cancel. So:
 
 | Field | Rule |
 |---|---|
-| `format` | Exactly `lightspeed-job-1` |
-| `machine` | A machine profile declared in the shop. Used for the tool check. It is not the manifest's `machine_profile`, which is a kinematics profile embedded in the manifest |
-| `spindle_nose_mm` | The spindle nose profile from the gauge line, as `ToolingState::engine_tool` needs. Required when `library_tools` is not empty |
-| `library_tools` | Each entry names a tool assembly and the station (tool number) the job expects. `structural_sections` is optional, because the library holds no stiffness. Without it, an operation with `max_deflection_mm` is refused at compile |
+| `format` | Exactly `lightspeed-job-1`. Any other field in the wrapper is refused |
+| `machine` | Required. A machine profile declared in the shop. Used for the tool check and the machine checks before the gate. It is not the manifest's `machine_profile`, which is a kinematics profile embedded in the manifest |
+| `spindle_nose_mm` | The spindle nose profile from the gauge line, as `ToolingState::engine_tool` needs. Required when `library_tools` is not empty. Its first point must be at z 0 |
+| `library_tools` | Each entry names a tool assembly and the station (tool number) the job expects. `structural_sections` is optional, because the library holds no stiffness. Without it, an operation with `max_deflection_mm` is refused at compile. At most a number of entries step A sets, so the import event stays small |
 | `manifest` | A `JobManifest`. Its `tenant` must be the importing tenant, its `job_id` must be a hub id (a to z, 0 to 9, `-`, `_`, up to 64), and its `revision` must be a revision recorded in that tenant. A library tool's record id in the manifest is its assembly id. Operations name library tools by assembly id; `manifest.tools` holds only typed tools |
 
 A bare `JobManifest` with no wrapper is also accepted ([decision 13](#decisions-for-mario)). It has no shop machine and no library tools, so it can run but can never export.
@@ -125,16 +146,16 @@ Jobs live in the workspace tenant, beside the part revision they are for ([decis
 | **Job** | Workspace | A job id and its versions, newest last | The id is the manifest's `job_id`. A version is an imported job file, stored as an artifact and named by its digest |
 | **Pipeline result** | Workspace | One execution of stages 1 to 8 on one resolved manifest | Identified by the digest of its contents. Names every artifact and digest it rests on. Recorded even when a stage stopped |
 | **Recheck** | Workspace | The engine run again on a result's stored manifest, and whether every digest agreed | Appended; never changes the result |
-| **Finding acceptance** | Workspace | A named person accepts one blocking finding of one manifest, with a reason | Bound to the manifest digest and finding id, as the gate requires. An uncertain finding cannot be accepted |
+| **Finding acceptance** | Workspace | A named person accepts one blocking finding of one manifest, with a reason | Bound to the manifest digest and finding id, as the gate requires. An uncertain finding cannot be accepted. The reason must not be empty |
 | **Release approval** | Workspace | A named person approves one manifest and program | Bound to the manifest digest and program digest |
-| **Qualification step** | Workspace | One of the four steps for one machine profile id, version and digest, dialect and post version, with an evidence artifact | Steps in strict order 1 to 4. Named person only |
-| **Release** | Workspace | The gate passed and the program was written to a file | Stores the release record, evidence bundle and setup sheet as artifacts. Recorded each time it is exported |
+| **Qualification step** | Workspace | One of the four steps for one shop machine and one machine profile id, version and digest, dialect and post version, with an evidence artifact | Steps in strict order 1 to 4, each once. Named person only. Each step is that person's attestation; the hub checks only that the evidence file is stored ([decision 17](#decisions-for-mario)) |
+| **Release** | Workspace | The gate passed and the program was written to a file | Stores the program text, the release record, the evidence bundle and the setup sheet as artifacts, in the same commit. Recorded each time it is exported |
 | **Stock** | Shop | A blank: material, shape and size | Immutable. A changed blank is a new id |
 | **Fixture** | Shop | A piece of workholding: kind and description | Immutable, as for stock |
 
 ### Job
 
-Event `job_imported`: `job`, `version` (the job file's artifact digest), `revision`, `machine` (or none), the library tool list, the manifest summary from `read`, and the importer and time from the event. Recording the same bytes again is refused ("this version is already imported"). The job's part is the revision's part.
+Event `job_imported`: `job`, `version` (the job file's artifact digest), `revision`, `machine` (or none), the library tool list (assembly and station only), and `summary`, the digest of an artifact that holds the manifest summary from `read` and its display rows. The importer and time are the event's. A drill operation with many holes can make the display rows large, so they are never put in the event. Recording the same bytes again is refused ("this version is already imported"). The job's part is the revision's part.
 
 ### Pipeline result
 
@@ -144,27 +165,28 @@ Event `job_pipeline_recorded`. Its content, hashed to give the result id:
 |---|---|
 | `job`, `version`, `revision` | What was run |
 | `manifest` | The resolved manifest digest. It equals the digest of the stored canonical bytes, because `harness-cam` takes the manifest digest as SHA-256 of those bytes |
-| `library` | For each library tool: assembly, expected station, the assembly record digest, the cutter and holder definition digests, and the latest measurement's position and time. Plus `library_digest`, the canonical digest of that list |
-| `tool_check` | The `check_job` answer at run time, with the expected stations: passed, and each tool's reasons. A tool need not be loaded to run |
-| `engine` | Name and version |
-| `stages` | For each of compile, plan, verify, post, decode, compare and re-verify: done or not, and its output artifact |
+| `library` | For each library tool: assembly, expected station, the assembly record digest, the cutter and holder definition digests, the latest measurement's position and time, the measured gauge length, the stick-out and the status at run time. Plus `library_digest`, the canonical digest of that list. The setup sheet prints these values |
+| `tool_check` | The `check_job` answer at commit time, with the expected stations: passed, and each tool's reasons. A tool need not be loaded to run. `not_applicable` when the job has no library tools; `check_job` is then not called, because it refuses an empty tool list |
+| `engine` | The engine revision |
+| `stages` | For each of compile, plan, verify, post, decode, compare and re-verify: done or not, and its stored output artifact where one is stored |
 | `stopped` | The stage that stopped and its error text, or none |
 | `digests` | Plan, verification, program, agreement and re-verification digests, each where its stage ran |
-| `facts` | Stage 5 and stage 8 simulation completed, decode matched, re-verification agreed, estimated cycle time |
-| `findings` | Every finding from stage 5 and stage 8: id, stage, severity, code, operation and move, up to a cap; beyond it, counts only ([limits](#limits)). Step A sets the cap so that the largest possible event, with the library list and stages, stays well under the 256 KiB event line limit |
+| `facts` | Stage 5 and stage 8 simulation completed, decode matched, re-verification agreed, estimated cycle time. Read by the hub from the stored reports |
+| `findings` | Every finding from stage 5 and stage 8: id, stage, severity, code, operation and move, up to a cap; beyond it, counts only ([limits](#limits)). Read by the hub from the stored reports. Step A sets the cap so that the largest possible event, with the library list and stages, stays well under the 256 KiB event line limit |
+| `work` | The work estimate the run was allowed under |
 | `summary` | An artifact with finding detail text, cutting numbers and time per operation, volumes and the tolerance floor |
 
-Artifacts stored with it: the resolved manifest (canonical JSON), the plan, the stage 5 bundle, the posted program text (its artifact digest equals the program digest, which is SHA-256 of the text), the decoded program, the agreement report, the stage 8 report and the summary.
+Artifacts stored with it: the resolved manifest (canonical JSON), the plan, the stage 5 bundle, the agreement report, the stage 8 report and the summary. The posted program text and the decoded program are not stored. The decoded program is G-code in all but syntax, and `ReleaseRequest` does not need it.
 
 ### Recheck, acceptance, approval, qualification, release
 
 | Event | Fields |
 |---|---|
-| `job_pipeline_rechecked` | Result, engine name and version, agreed, and each digest that differed |
+| `job_pipeline_rechecked` | Result, the engine revision used, agreed, each digest that differed, and whether the engine revision differs from the result's. So a disagreement names its likely cause |
 | `job_finding_accepted` | Result it was read from, manifest digest, finding id, reason. The person and time are the event's |
 | `job_approved` | Result, manifest digest, program digest |
-| `job_qualification_recorded` | Machine profile id, version and digest, dialect id, post version, step (1 to 4), evidence artifact, note |
-| `job_released` | Result, release digest, program digest, and the artifacts for the release record, evidence bundle and setup sheet. No file path is recorded |
+| `job_qualification_recorded` | Shop machine, machine profile id, version and digest, dialect id, post version, step (1 to 4), evidence artifact, note |
+| `job_released` | Result, release digest, program digest, and the artifacts for the program text, release record, evidence bundle and setup sheet. No file path is recorded |
 
 The gate wants times as UTC text. The hub writes the event's time in RFC 3339 form.
 
@@ -181,23 +203,25 @@ Ids follow the hub's id rule. A manifest's `stock.record_id` and fixture `record
 
 When it plans `job.run`, before calling the engine:
 
-1. The job and version exist. The revision is still recorded in this tenant.
-2. Each library tool resolves against the shop as it is now ([below](#how-library-tools-are-resolved)). A tool that cannot be resolved refuses the run with the hub's reason.
-3. The stock grid is within the work cap.
+1. A shop tenant is configured.
+2. The job and version exist. The revision is still recorded in this tenant.
+3. Each library tool resolves against the shop as it is now ([below](#how-library-tools-are-resolved)). A tool that cannot be resolved refuses the run with the hub's reason.
+4. The stock divisions are within the grid cap. Then the work estimate is within the work cap.
 
 After the engine returns, before recording:
 
 1. The resolved manifest's digest equals SHA-256 of the bytes about to be stored.
-2. The program digest equals SHA-256 of the program text about to be stored.
-3. The digest chain holds. The hub reads only the digest fields of each stored report (`manifest_digest`, `plan_digest`, `verification_digest`, `program_digest`, `agreement_digest`, `stage5_verification_digest`, `reverification_digest`) and checks each names the one before it. This reads field names; it judges nothing.
-4. Finding ids are unique and every severity and code is one of the known words.
+2. The engine hashed the program text in memory. The hub checks that this digest equals the `program_digest` named in the agreement report and the stage 8 report. The text itself is not handed to the hub.
+3. The digest chain holds. Each stored report names the one before it: `manifest_digest`, `plan_digest`, `verification_digest`, `program_digest`, `agreement_digest`, `stage5_verification_digest`, `reverification_digest`.
+4. **The hub reads the reports itself.** `crates/harness-core/src/job/reports.rs` holds a minimal serde view of the stored stage 5 `VerificationBundle`, the `DecodeAgreementReport` and the stage 8 `ReverificationReport`: findings with id, stage, severity, code, operation and move, and `simulation_completed`, `matched` and `agreed_with_stage5`. The `harness-cam` structs already derive `Deserialize`, and the views read only those fields. The hub derives the event's `findings` and `facts` from the stored bytes. If the engine's summary differs from them in any finding or fact, the run is refused: "The engine's summary does not match its own reports. Nothing was recorded." Every later decision (the `job.list` state, `allowed`, the uncertain-finding refusal in `job.accept_finding`, the `job.run` exit code, the Run tab) reads the hub's derived values.
+5. Finding ids are unique and every severity and code is one of the known words.
 
-On replay, `check` cannot call the engine. It checks that every named artifact is recorded in the tenant, that the manifest and program artifact digests equal the recorded digests, that the result id is the digest of its content, and that the job and version exist. `lsh verify` re-hashes every stored artifact. `job.recheck` runs the engine again on the stored manifest and records whether every digest agreed. The pipeline is deterministic, so a disagreement means the engine or its inputs changed.
+On replay, `check` cannot call the engine. It checks that every named artifact is recorded in the tenant, that the manifest artifact digest equals the recorded digest, that the result id is the digest of its content, and that the job and version exist. `lsh verify` re-hashes every stored artifact, and for job results also derives the findings and facts from the stored reports again and compares them with the event. `job.recheck` runs the engine again on the stored manifest and records whether every digest agreed. The pipeline is deterministic, so a disagreement means the engine or its inputs changed; the recheck says whether the engine revision changed.
 
 ## How library tools are resolved
 
-1. For each library tool, the hub refuses an unknown or dismantled assembly itself (`engine_tool` does not check dismantling). Then it builds the engine tool with `ToolingState::engine_tool(assembly, spindle nose)` on the shop's state, which refuses an assembly whose latest measurement is outside its tolerance, with the tooling module's reason word for word. An assembly never measured resolves with no measured gauge length; the tool check then reports it as not usable.
-2. `CamEngine::resolve` turns each into a `ToolDeclaration` with `from_library`, using the job file's station as the tool number and adding the job file's structural sections if given. It refuses a library tool whose assembly id is also a typed tool in the manifest, and two tools on one station.
+1. For each library tool, the hub refuses an unknown or dismantled assembly itself (`engine_tool` does not check dismantling). Then it builds the engine tool with `ToolingState::engine_tool(assembly, spindle nose)` on the shop's state, which refuses an assembly whose latest measurement is outside its tolerance, and a spindle nose whose first point is not at z 0, with the tooling module's reason word for word. An assembly never measured resolves with no measured gauge length; the tool check then reports it as not usable.
+2. `CamEngine::resolve` turns each into a `ToolDeclaration` with `from_library`, using the job file's station as the tool number and adding the job file's structural sections if given. It refuses a library tool whose assembly id is also a typed tool in the manifest, and two tools on one station. Import runs the same checks, so these are found when the file is imported.
 3. The resolved manifest is what runs. Its digest is the job's identity for everything after: the result, acceptances, approvals and the gate.
 
 `from_library` copies the latest measured gauge length into the declaration. So re-measuring a tool changes the resolved manifest and its digest. That is intended:
@@ -205,7 +229,7 @@ On replay, `check` cannot call the engine. It checks that every named artifact i
 - **A re-measure voids the result for release.** At export the hub resolves again from the current library. If the digest differs from the result's, export is refused: "The tool library changed since this result: em10-a was measured again. Run the job again." No extra pinning is needed.
 - **A re-measure voids acceptances and approvals.** The gate binds both to the manifest digest. The person accepts and approves again on the new result. The Gate tab says why.
 
-The tool check (`check_job`) runs at run time and is recorded, but does not refuse: a job can be simulated before its tools are loaded. At export it runs again, and a tool that does not pass is left out of the gate's shop records, so condition 7 fails for it ([below](#the-release-gate-and-export)).
+The tool check (`check_job`) runs at commit time and is recorded, but does not refuse: a job can be simulated before its tools are loaded. At export it runs again, and a tool that does not pass is left out of the gate's shop records, so condition 7 fails for it ([below](#the-release-gate-and-export)). When the job has no library tools, the tool check is recorded as not applicable and `check_job` is not called.
 
 A typed tool (in `manifest.tools`, not from the library) runs, but has no shop record, so condition 7 always fails for it. A job with a typed tool can be checked but never exported ([decision 4](#decisions-for-mario)).
 
@@ -219,8 +243,8 @@ A typed tool (in `manifest.tools`, not from the library) runs, but has no shop r
 | 2 | Geometry passed | `GeometryCheckEvidence` from `latest_check(revision, "geometry.inspect")`: its evidence id and `passed`. None recorded is a failure |
 | 3 | Manifest compiled and intact | The stored resolved manifest, compiled again by `release`, which also re-checks its canonical bytes |
 | 4 | Verification passed | The stored stage 5 and stage 8 reports, and every `job_finding_accepted` for this manifest digest |
-| 5 | Program decoded and matched | The stored program text, agreement report and stage 8 report. The gate re-hashes the text |
-| 6 | Machine and post qualified | `QualificationRecord` from the qualification steps recorded for this manifest's profile id, version and digest, dialect id and post version |
+| 5 | Program decoded and matched | The program text made again by `post` from the stored manifest and plan, the stored agreement report and the stored stage 8 report. The gate re-hashes the text |
+| 6 | Machine and post qualified | `QualificationRecord` from the qualification steps recorded for this job's shop machine and this manifest's profile id, version and digest, dialect id and post version. A step recorded for another shop machine does not count |
 | 7 | Tool, stock and fixture records exist | `ShopInventoryRecords` from the shop: a library tool is included only if `check_job` passes for it on the job's machine at its expected station; stock and fixtures by id with their record digests |
 | 8 | Approvals | Every `job_approved` for this manifest and program digest. Autonomy is fixed at A1 ([decision 7](#decisions-for-mario)) |
 
@@ -228,23 +252,46 @@ The gate refuses any evidence record whose tenant is not the manifest's. The sho
 
 ### Hub checks before the gate
 
-These are not in `export_release`. The hub refuses export when any fails, and the gate answer lists them beside the eight conditions:
+These are not in `export_release`. The hub refuses export when any fails, and the gate answer lists them beside the eight conditions, each with its refusal text:
 
 | Check | Refused when |
 |---|---|
+| Shop set | No shop tenant is configured |
 | Finished | The result stopped before stage 8, so there is no program |
 | Latest version | A newer version of the job was imported |
 | Latest revision | A newer revision of the part was recorded |
+| Shop machine | The job has no shop machine (a bare manifest), or the machine is no longer declared |
 | Library unchanged | Resolving again gives a different manifest digest |
+| Engine unchanged | The result's engine revision is not the current one, and no `job.recheck` under the current revision agreed: "This result was made by an older engine. Run the job again." |
+| Program unchanged | The SHA-256 of the program made again by `post` is not the recorded program digest: "The program made again does not match the verified program. Nothing was exported." |
+| Travel | The span of one of the manifest profile's three linear axes (max minus min) is longer than the shop machine's `travel_mm` on that axis |
+| Machine material | The stock record's material is not in the shop machine's `materials` |
+| Cutting material | The manifest gives `material_cutting`, and its `name` is not the stock record's material, compared as text |
 | Stock size | The manifest's outer stock box (or round bar diameter and length) differs from the stock record's size by more than 0.01 mm ([decision 9](#decisions-for-mario)) |
 
 ### The answer, condition by condition
 
-`GateFailure` carries no condition number, and two of its kinds (`tenant_mismatch`, `stale_or_mismatched_hash`) belong to a condition by their `component` text. Step A adds `GateFailure::condition()` in Rust, with a test that covers every kind and every component the gate emits. The answer gives each condition its number, title from [safety and release](09-safety-and-release.md#the-release-gate), passed or not, and its failures. The app shows them in order and maps nothing.
+`GateFailure` carries no condition number, and the condition cannot be worked out afterwards from the kind:
+
+- `TenantMismatch` and `StaleOrMismatchedHash` are pushed for several conditions.
+- `UnqualifiedMachineOrPost` is pushed for condition 6 and also in the condition 5 block, when the posted `dialect_id` or `post_version` does not match the manifest. That push has no component, only detail text.
+- `StaleOrMismatchedHash` with component `plan.manifest_digest` sits between conditions 2 and 4.
+- `ManifestIntegrityFailed` is pushed for condition 3 and also when the release record's canonical digest fails.
+
+So in step A, `gate.rs` changes so that every push site sets its condition. Nothing parses detail or component text. The change is chosen so that every existing `release_gate.rs` test compiles and passes unchanged (they match with `{ .. }` patterns and compare `GateFailure::AutonomyDraftOnly` by value):
+
+- `TenantMismatch` and `StaleOrMismatchedHash` gain a field `condition: u8`, set at each push site. `plan.manifest_digest` is condition 4, because the plan is what stage 5 verified.
+- A new kind, `PostedDialectMismatch { detail }`, for the condition 5 post mismatch. `UnqualifiedMachineOrPost` stays for condition 6 only.
+- A new kind, `ReleaseRecordDigestFailed`, for the release record's canonical digest. It is condition 8, because the release record is what the approvals sign.
+- Every other kind belongs to one condition. `GateFailure::condition()` returns the field where there is one, and the kind's fixed number otherwise.
+
+A new test per push site asserts its condition number. The answer gives each condition its number, title from [safety and release](09-safety-and-release.md#the-release-gate), passed or not, and its failures. The app shows them in order and maps nothing.
 
 ### Export
 
-`lsh job export <result> --out <file>` uses the CLI's existing export path (`Request::Export` in `main.rs`): the file is opened before the hub is asked, without emptying it; a refusal leaves an existing file untouched and removes a file it created. The hub runs the checks above, builds the gate inputs and calls `release`. On a pass it stores the release record, evidence bundle and setup sheet as artifacts, records `job_released`, and returns the program text, which the CLI writes. The CLI then reads the file back and reports its SHA-256 beside the program digest. On a refusal it returns `ok: false` with every failure, and no G-code is written anywhere.
+`lsh job export <result> --out <file>` uses the CLI's existing export path (`Request::Export` in `main.rs`): the file is opened before the hub is asked, without emptying it; a refusal leaves an existing file untouched and removes a file it created. Holding the locks, the hub runs the checks above, makes the program text again with `post` from the stored manifest and plan, requires its SHA-256 to equal the recorded program digest, builds the gate inputs and calls `release`. On a pass it stores the program text, the release record, the evidence bundle and the setup sheet as artifacts, records `job_released` in the same commit, and returns the program text, which the CLI writes. The CLI then reads the file back and reports its SHA-256 beside the program digest. On a refusal it returns `ok: false` with every failure, no G-code is written anywhere, and nothing is stored.
+
+After release the program artifact is an ordinary stored artifact: `lsh get-artifact` and the gateway's `artifact.get` return it like any other. That is correct, because it passed the gate. Before release there is nothing to return.
 
 There is no flag, read, form or environment variable that skips a check. The release record is deterministic: the same inputs give the same release digest.
 
@@ -269,11 +316,11 @@ All are staff only. Customers are refused, like tooling. None is on the gateway.
 | `job.gate` | `lsh job gate <result>` | Workspace | Staff |
 | `job.setup_sheet` | `lsh job setup-sheet <result>` | Workspace | Staff |
 
-Which commands see the shop: `job.run` and `job.export` take the shop-bound path (`records_shop_bindings`), so the shop cannot change between the hub's checks and the commit; `job.export` re-resolves the tools, runs `check_job` and reads the stock and fixture records. `job.result` (the tool check now), `job.gate` and `job.setup_sheet` read a shop snapshot (`reads_shop`). The shop comparison at commit covers tooling, stock and fixtures as well as the price book and machine profiles.
+Which commands see the shop: `job.run` and `job.export` use the job path [above](#what-a-run-costs-and-where-it-waits). `job.result` (the tool check now), `job.gate` and `job.setup_sheet` read a shop snapshot (`reads_shop`). `run_shop_bound` and its price book and machine profile comparison stay as they are for `CheckDfm` and `RequestQuote`.
 
-A named person is an approver in the tenant's sourcing policy, the only list of named persons the hub has. The app can declare that policy in Settings. `job.qualify` takes the machine profile id, version and digest, dialect and post version from the result's manifest, so nobody types a digest. Its evidence is an artifact already stored in the workspace.
+A named person is an approver in the tenant's sourcing policy, the only list of named persons the hub has. The app can declare that policy on the Products screen (`PolicyPanel` in `macos/App/ProductTabs.swift`). `job.qualify` takes the shop machine from the job version, and the machine profile id, version and digest, dialect and post version from the result's manifest, so nobody types a digest. It refuses a job with no shop machine. Its evidence is an artifact already stored in the workspace.
 
-`job.run` exits 3 when the result did not pass (a stage stopped, a finding, no match or no agreement). `job.gate` exits 3 when the gate did not pass. The reads write nothing.
+`job.run` exits 3 when the result did not pass (a stage stopped, a finding, no match or no agreement), as derived by the hub. `job.gate` exits 3 when the gate did not pass. The reads write nothing.
 
 ### What the reads return
 
@@ -282,30 +329,30 @@ All values the app shows are in the JSON. Numbers come as `{value, unit, text}`,
 | Read | `metadata` holds |
 |---|---|
 | `job.list` | `jobs`: id, part id and name, revision, number of versions, machine, `state` (`imported`, `stopped`, `findings`, `clean`, `gate_passed`, `released`) with `state_text`, the latest result (id, time, actor, finding counts by severity) and the latest release (time, actor) |
-| `job.show` | `header` rows (job, part, revision, machine profile and version, dialect, post version, work coordinate); `stock` (record id, shape, size, whether a shop record exists); `fixtures`; `tools` (record id, library assembly or "typed", station, diameter, flutes, gauge length, cutting length); `operations` in order, each with strategy kind and its key settings as label and value rows; `versions`; `results` |
-| `job.result` | `stages` (each done, stopped with its text, or not reached, with its digest); `findings` (severity, code, operation, move, detail, accepted by whom and why, or `cannot_accept` for uncertain ones); `operations` (time and cutting numbers: passes, step-down, radial engagement, surface speed, chip load, chip thickness, removal rate, power, torque, forces and deflection where computed, each with the spindle limit beside it); `tool_check` at run time and now; volumes; tolerance floor; `recheck` history; `allowed` actions |
-| `job.gate` | `passed`; `before_gate` checks; `conditions` 1 to 8 with number, title, passed, failures and the inputs used (for example the qualification steps present); `approvals`; `acceptances`; `allowed` actions (export, approve, record the next qualification step) |
+| `job.show` | `header` rows (job, part, revision, machine profile and version, dialect, post version, work coordinate); `stock` (record id, shape, size, whether a shop record exists); `fixtures`; `tools` (record id, library assembly or "typed", station, diameter, flutes, gauge length, cutting length); `operations` in order, each with strategy kind and its key settings as label and value rows, read from the summary artifact; `versions`; `results` |
+| `job.result` | `stages` (each done, stopped with its text, or not reached, with its digest); `findings` (severity, code, operation, move, detail, accepted by whom and why, or `cannot_accept` for uncertain ones); `operations` (time and cutting numbers: passes, step-down, radial engagement, surface speed, chip load, chip thickness, removal rate, power, torque, forces and deflection where computed, each with the spindle limit beside it); `tool_check` at run time and now; the work estimate; volumes; tolerance floor; engine revision and whether it is current; `recheck` history; `allowed` actions |
+| `job.gate` | `passed`; `before_gate` checks; `conditions` 1 to 8 with number, title, passed, failures and the inputs used (for example the qualification steps present); `approvals`; `acceptances`; `allowed` actions: export, approve, record the next qualification step, and `declare_stock` and `declare_fixture`, each with the record id the gate wants and the reason |
 | `job.setup_sheet` | The sheet ([below](#the-setup-sheet)) |
 
-`allowed` lists the actions the hub would accept now, each with the reason when not, as `tooling.show` does for status changes. The app enables buttons from it.
+`allowed` lists the actions the hub would accept now, each with the reason when not, as `tooling.show` does for status changes. The app enables buttons from it, and opens a Declare stock or Declare fixture sheet only from a `declare_stock` or `declare_fixture` entry, prefilled with its record id.
 
 ## The setup sheet
 
-One printable page, or more when the job is long, for the person at the machine. The engine part comes from `CamEngine::sheet` (stock geometry, work zero, operations and times from the manifest and plan). The hub adds the library and record facts and the hashes. It is built from a result at read time, so it is available before release; until a release is recorded, every page says "Not released: do not run".
+One printable page, or more when the job is long, for the person at the machine. The engine part comes from `CamEngine::sheet` (stock geometry, work offset, fixtures, operations and times from the manifest and plan). The hub adds the library and record facts and the hashes.
+
+Before release the sheet is built from a result at read time and every page says "Not released: do not run". At release (from step C on), `job.export` builds the full sheet and stores it as an artifact named by `job_released`. After release the Setup sheet tab shows that stored sheet, so its `sheet_digest` matches the artifact the release names.
 
 | Section | Content | From |
 |---|---|---|
 | Header | Job, part and revision, machine (shop name and manifest profile id and version), dialect and post version, released or not, release time and approver | Job, manifest, release |
-| Stock | Record id, material, declared size; the manifest's stock box size; whether they agree | Stock record, manifest |
-| Work zero | The work coordinate code. Where the part origin is, in words and numbers, from the stock's lower X, Y and Z corner (or the bar axis for round bar). The work offset's axes when they are not the machine's | Manifest stock and work offset |
-| Fixtures | Record id, kind, description, and its box in the part frame | Fixture records, manifest |
-| Tools | Per tool: station, assembly, cutter (kind, diameter, flutes), holder, stick-out, declared gauge length, latest measured gauge length and when, status, usable now with the hub's reasons | Library, `check_job` |
+| Stock | Record id; the stock record's material and the manifest's cutting material name, side by side; declared size; the manifest's stock box size; whether they agree | Stock record, manifest |
+| Work zero | The work coordinate code. The planned work offset: origin and X and Z axes, in machine coordinates (or table coordinates at rotary zero, for a machine with a table rotary), as `manifest.work_offset` states them. Where the part origin is on the stock, in words and numbers. The rule: the probed offset must match the planned one, or the job must be run again with the measured value, because travel and collision were verified for the planned one | Manifest work offset and stock |
+| Fixtures | Record id, kind, description, and its min and max corners in its declared frame, with the frame named (machine, part, head linear, table linear, table rotary or head rotary). Converted to part coordinates only where the frame is the part frame | Fixture records, manifest |
+| Tools | Per tool: station, assembly, cutter (kind, diameter, flutes), holder, stick-out, declared gauge length, the measured gauge length and status the program was verified with (from the result's `library` list), the current values beside them, and a hub-supplied "changed since run" flag with its reason | Result, library, `check_job` |
 | Operations | In order: id, tool station, strategy, depth and step-down, step-over, speed, feed, plunge, clearance and retract heights, estimated time | Manifest, plan |
 | Time | Total estimated time, labelled as a model estimate that leaves out tool changes, spindle ramp, probing and operator steps | Plan |
 | At the machine | The five checks from [safety and release](09-safety-and-release.md#at-the-machine), with a tick box each | Fixed text in Rust |
-| Footer, every page | Job version digest, resolved manifest digest, program digest, result id, release digest or "Not released", and `sheet_digest`, the canonical digest of the sheet's own content | Hub |
-
-The physical G54 register value is not on the sheet: the manifest states the part frame, not the register. The sheet says to probe or confirm it.
+| Footer, every page | Job version digest, resolved manifest digest, program digest, result id, engine revision, release digest or "Not released", and `sheet_digest`, the canonical digest of the sheet's own content | Hub |
 
 ## The tool forms
 
@@ -330,13 +377,17 @@ A Jobs section after Tools in the sidebar, Command-9, in `NavItem.all` and the s
 | Jobs list | Every job: id, part and revision, machine, versions, last result, state pill with the hub's state text, finding counts | Import job (open panel, JSON); open a job |
 | Job page, header | Job, part, revision, state, version picker | Run (with Stop and elapsed time while running), Export G-code (enabled only when `job.gate` says passed), Recheck, Import new version |
 | Declaration tab | Header, stock, fixtures, tools and operations as tables from `job.show` | None |
-| Run tab | The seven stages with their state and digest; findings with severity, code, operation, move, detail and acceptance; cutting numbers per operation; volumes and tolerance floor | Accept finding (sheet with reason), offered only where `allowed` says |
+| Run tab | The seven stages with their state and digest; findings with severity, code, operation, move, detail and acceptance; cutting numbers per operation; work estimate, volumes and tolerance floor; engine revision | Accept finding (sheet with reason), offered only where `allowed` says |
 | Tools tab | Each tool: expected station, station now, usable now, the hub's reasons, and the answer at run time; a link to the tool's page | None |
-| Gate tab | Hub checks, then conditions 1 to 8 in order, each passed or failed with its failures word for word | Approve (sheet), Record qualification step (sheet with evidence file), Declare stock or fixture (sheet, prefilled with the id the gate names), Export G-code |
-| Setup sheet tab | The sheet as it will print | Print, Save as PDF |
+| Gate tab | Hub checks, then conditions 1 to 8 in order, each passed or failed with its failures word for word | Approve (sheet), Record qualification step (sheet with evidence file), Declare stock or Declare fixture (sheet, opened only from a `declare_stock` or `declare_fixture` entry in `allowed`, prefilled with its record id), Export G-code |
+| Setup sheet tab | The sheet as it will print: the stored released sheet after release, the live sheet marked "Not released" before | Print, Save as PDF |
 | History tab | Versions, results, rechecks, acceptances, approvals, qualification steps and releases, each with who and when | None |
 
+The app never builds an artifact path (`HarnessClient.artifactURL`, `WorkspaceStore.artifactURL`) for a job's stored outputs, and never reveals them in Finder. There is no program artifact before release in any case.
+
 Export opens a save panel, then sends `lsh job export --out`; `lsh` writes the file, as product export does. Swift never writes G-code. The banner shows where it was written and the digest read back.
+
+`HarnessClient` already has a `cancelToken` that it passes to the process run, and `with(tenant:)` copies it. So `JobStore` builds a separate `HarnessClient` for each run, with its own `ProcessCancelToken`, and derives no other client from it. Stop then ends only the run, not other calls that share a client.
 
 Print and PDF use `NSPrintOperation` on a print layout of the sheet, drawn in a fixed black-on-white palette whatever the theme. Save as PDF uses the same operation with the save job disposition and a path from a save panel; the macOS print system writes the PDF. This is the one file the app has written for it by the system, and its content is the hub's, tied back by the digests in its footer.
 
@@ -344,61 +395,92 @@ The Activity page gets titles for the job events. The smoke test cannot compile 
 
 ## Build order
 
-Four steps, each one or more commits, each ending in a proof. Every step's tests include its refusals, each with a useful message, and fail without the change.
+Four steps, each one or more commits, each ending in a proof. Step A is built in two halves, A1 and A2, each with its own proof. Every step's tests include its refusals, each with a useful message, and fail without the change.
 
 | Step | Depends on |
 |---|---|
-| A | Nothing new. Start first |
-| B | A |
-| C | A for its Rust half; B for its Mac half, which adds a tab and sheets to B's job page |
+| A1 | Nothing new. Start first |
+| A2 | A1 |
+| B | A1 for the list, Declaration, Run and Tools tabs, import, Run, Stop and Recheck. A2 for Accept finding, the Gate tab and its sheets, and Export |
+| C | A2 for its Rust half; B for its Mac half, which adds a tab to B's job page |
 | D | Nothing new: it sends existing `tooling` commands and `add-artifact`. It can start now, beside A |
 
-### Step A: Rust records, the run and the JSON reads
+### Step A: Rust records, the run, the gate and the JSON reads
+
+#### A1: the engine, import, run and reads
 
 Build:
 
-- `crates/harness-core/src/job.rs` and `job/` (`engine.rs` with the `CamEngine` trait and its core types; `release.rs` with the gate evidence types and `GateFailure` moved from `harness-cam`, plus `GateFailure::condition()`; `records.rs`; `stock.rs`; `reads.rs`). The `JobId`, `StockId` and `FixtureId` ids. The `Job` event and command families, `COMMAND_KINDS`, `TenantState` field, `check_limits`, `check`, `apply`, hub dispatch, the staff-only refusal, the hub's kind list test.
-- `harness-cam`: `pub use` of the moved types in `gate.rs`; `LocalCamEngine` in `engine.rs`, calling the stages one by one.
-- The hub: `Hub::with_cam`; `job.run` on the shop-bound path with no retry and commit by re-check, the shop comparison extended to tooling, stock and fixtures; the work cap, set by measuring release-build runs; the gate input builders; the commit branch that re-verifies the artifacts a job record names.
-- `harness-cli`: the path dependency on `harness-cam`, `Hub::with_cam` in `main.rs`, `crates/harness-cli/src/job.rs` with every command in the table, `job export` on `Request::Export` with the read-back digest.
+- `crates/harness-core/src/job.rs` and `job/` (`engine.rs` with the `CamEngine` trait and its core types; `release.rs` with the gate evidence types and `GateFailure` moved from `harness-cam`; `reports.rs` with the minimal report views; `records.rs`; `reads.rs`). The `JobId` id. The job events `job_imported`, `job_pipeline_recorded` and `job_pipeline_rechecked`, `COMMAND_KINDS`, `TenantState` field, `check_limits`, `check`, `apply`, hub dispatch, the staff-only refusal, the hub's kind list test.
+- `harness-cam`: `pub use` of the moved types in `gate.rs`; `LocalCamEngine` in `engine.rs`, calling the stages one by one and never returning the program text from `run`; `ENGINE_REVISIONS`, `ENGINE_REVISION` and the source digest test.
+- The hub: `Hub::with_cam`; the job path for `job.run` (no shop refused, snapshots with no file lock, one lock when the shop is the workspace, re-resolve and tool check at commit, `ArtifactAdded` rebuilt at commit, no refusal on sequence alone); the grid cap and the work cap, set by measuring release-build runs of face, pocket, contour and drill jobs; findings and facts derived from the stored reports; `lsh verify` deriving them again.
+- `harness-cli`: the path dependency on `harness-cam`, `Hub::with_cam` in `main.rs`, `crates/harness-cli/src/job.rs` with `job import`, `job run`, `job recheck`, `job list`, `job show` and `job result`.
 - The fixture job file.
 
 Tests: `crates/harness-core/tests/job.rs` with a stand-in `CamEngine` that returns fixed outputs fast; `crates/harness-cam/tests/engine.rs` with the real engine; `crates/harness-cli/tests/job.rs` end to end with `lsh`.
 
 Proof:
 
-1. A CLI test imports the fixture, declares the stock, fixture and tools, records the four qualification steps and an approval as a named person, runs the job, reads the gate as passed, exports, and the written file's SHA-256 equals the result's program digest.
-2. Before each of those records exists, `job gate` exits 3 and names the failing condition with its number; `job export` is refused, and the chosen file is not created, or is left unchanged if it existed.
-3. Re-measuring a tool after the run refuses export with the library-changed reason; running again gives a new manifest digest; the old approval no longer counts.
-4. A result with a blocking finding needs an acceptance; an uncertain finding cannot be accepted.
-5. Each import refusal: wrong format, wrong tenant, unknown revision, bad ids, unknown machine, unknown or out-of-tolerance assembly, file too large. A grid over the cap is refused before running. A customer is refused.
-6. A stopped stage is recorded with its text, and its result cannot be approved or exported.
-7. `lsh verify` replays every job record; `job recheck` agrees; a tampered stored report is found by `lsh verify`; another tenant sees nothing.
-8. A command committed in the workspace while a run is planning does not void the run. A change to the shop's tooling during a run or an export refuses it.
-9. `GateFailure::condition()` covers every kind and component, tested exhaustively.
-10. The largest result the finding cap allows is recorded, and its event stays under the line limit.
+1. A CLI test imports the fixture, declares the tools, runs the job, and reads the result: every stage done, the findings and facts as the stored reports say, the tool check passed, the engine revision current.
+2. Import refusals, each with its message: wrong format; an unknown wrapper field; wrong tenant; unknown revision; bad job, stock or fixture ids; unknown machine; unknown, dismantled or out-of-tolerance assembly; two library tools on one station; an assembly id that is also a typed tool; library tools with no spindle nose; a spindle nose whose first point is not at z 0; too many library tools; file too large. The same bytes imported twice. A customer is refused.
+3. A maximum-size job file (1 MiB, a drill operation with many holes) imports, and its `job_imported` event stays under the line limit.
+4. `job.run` with no shop configured is refused with its reason. A job whose divisions are over the grid cap is refused before compile. A refined-grid job and a high-subdivision job that the grid cap alone would have let through are refused on the work estimate, with the numbers in the message.
+5. A bare manifest and a wrapper with only typed tools both run, and record the tool check as not applicable.
+6. A stopped stage is recorded with its text.
+7. In a core test, the stand-in engine returns a summary that says clean over a stored stage 5 report holding a blocking finding. The run is refused and nothing is recorded. A second test disagrees on `matched`, and is refused the same way.
+8. No program text is stored by a run: after a run, no recorded artifact hashes to the program digest, so `lsh get-artifact` and the gateway's `artifact.get` with that digest both answer not found.
+9. A command committed in the workspace while a run is planning does not void the run. A tool loaded on an unrelated assembly during a run leaves the run valid. A re-measure of one of the job's tools during a run refuses it with the library-changed reason. A run with the shop equal to the workspace tenant plans without holding the file lock: another write completes while it plans.
+10. Two overlapping runs of one version both record a result; the second is not refused for an artifact the first stored.
+11. `lsh verify` replays every job record; `job recheck` agrees; a tampered stored report is found by `lsh verify`; another tenant sees nothing.
+12. The source digest test fails when a byte in `harness-cam`, `harness-cutting` or `harness-kinematics` `src/` changes without a new `ENGINE_REVISIONS` entry, and when a revision number is reused.
+13. The largest result the finding cap allows is recorded, and its event stays under the line limit.
+
+At the end of A1, jobs can be imported, run, rechecked and read through `lsh`. Nothing can be exported.
+
+#### A2: records, the gate and export
+
+Build:
+
+- In core: `stock.rs` with the `StockId` and `FixtureId` ids and their records; the events `job_finding_accepted`, `job_approved`, `job_qualification_recorded` and `job_released`; the stock and fixture events in the shop.
+- `gate.rs`: the `condition` field on `TenantMismatch` and `StaleOrMismatchedHash`, the kinds `PostedDialectMismatch` and `ReleaseRecordDigestFailed`, and `GateFailure::condition()`.
+- The hub: the gate input builders; the checks before the gate; `CamEngine::post` and `release`; `job.export` under the locks, storing the program text, the release record, the evidence bundle and `gate.rs`'s `SetupSheet` (the full sheet comes in step C) with `job_released` in one commit; the `allowed` lists with `declare_stock` and `declare_fixture`.
+- `harness-cli`: `job accept-finding`, `job approve`, `job qualify`, `job declare-stock`, `job declare-fixture`, `job gate`, and `job export` on `Request::Export` with the read-back digest.
+
+Proof:
+
+1. A CLI test imports the fixture, declares the stock, fixture and tools, records the four qualification steps and an approval as a named person, runs the job, reads the gate as passed, exports, and the written file's SHA-256 equals the result's program digest. After export, `lsh get-artifact` returns the program.
+2. Before each of those records exists, `job gate` exits 3 and names the failing condition with its number, and lists a `declare_stock` or `declare_fixture` entry where the record is missing; `job export` is refused, and the chosen file is not created, or is left unchanged if it existed. No program artifact is stored by a refused export.
+3. Each check before the gate refuses with its message: no shop; a result that stopped; an older job version; a superseded revision; a bare manifest; a job with a typed tool; a re-measured tool (library changed); an older engine revision with no agreeing recheck, then the same result exported after an agreeing recheck under the current revision; a re-posted program whose digest differs (forced through the stand-in engine); a profile axis longer than the shop machine's travel; a stock material not in the shop machine's materials; a `material_cutting` name that is not the stock material; a stock size mismatch over 0.01 mm.
+4. Running again after a re-measure gives a new manifest digest, and the old approval no longer counts.
+5. A result with a blocking finding needs an acceptance; an uncertain finding cannot be accepted; an acceptance with an empty reason is refused.
+6. A staff actor who is not an approver is refused for accept, approve and qualify, each with its message.
+7. Qualification refusals: a step out of order, a step recorded twice, an evidence digest that is not stored, a job with no shop machine. A qualification recorded for one shop machine does not count for a job on another.
+8. A stopped result cannot be approved or exported.
+9. Every `GateFailure` push site in `gate.rs` has a test that asserts its condition number. The existing `release_gate.rs` tests pass unchanged.
 
 At the end of A, nothing is in the app. An export can pass only through `lsh`.
 
 ### Step B: the Mac app Jobs section
 
-Build: `macos/App/JobStore.swift` (reads through the hub cache with tenant-keyed keys, writes through `perform`, a cancellable run), `JobPages.swift` (list), `JobDetail.swift` (header and tabs), `JobSheets.swift` (import, accept finding, approve, record qualification step with an evidence file, export with a save panel). In `macos/Harness.swift`: every `lsh job` client call, and a cancel token on `HarnessClient.command`. In `macos/HarnessModels.swift`: the JSON models and drafts. Navigation in both lists, Command-9, routes, breadcrumbs, Activity titles. `scripts/test_mac_app.sh` passes the fixture job file to the smoke test.
+Build: `macos/App/JobStore.swift` (reads through the hub cache with tenant-keyed keys, writes through `perform`, a run on its own `HarnessClient` with its own `ProcessCancelToken`), `JobPages.swift` (list), `JobDetail.swift` (header and tabs), `JobSheets.swift` (import, accept finding, approve, record qualification step with an evidence file, declare stock, declare fixture, export with a save panel). In `macos/Harness.swift`: every `lsh job` client call. In `macos/HarnessModels.swift`: the JSON models and drafts, including the stock and fixture drafts. Navigation in both lists, Command-9, routes, breadcrumbs, Activity titles. `scripts/test_mac_app.sh` passes the fixture job file to the smoke test.
+
+The list, Declaration, Run and Tools tabs, import, Run, Stop and Recheck can be built on A1. Accept finding, the Gate tab, its sheets and Export wait for A2.
 
 Proof:
 
-1. `bash scripts/build_mac_app.sh` and `bash scripts/test_mac_app.sh` pass. The smoke test's job flow drives every job client call against the packaged `lsh`: import, run, result, accept, approve, qualify with an evidence file, gate, export to a scratch file whose digest matches; a refusal for each sheet, shown as the hub's text; a run stopped by its cancel token records nothing.
+1. `bash scripts/build_mac_app.sh` and `bash scripts/test_mac_app.sh` pass. The smoke test's job flow drives every job client call against the packaged `lsh`: import, run, result, accept, approve, qualify with an evidence file, declare stock and a fixture, gate, export to a scratch file whose digest matches; a refusal for each sheet, shown as the hub's text; a run stopped by its cancel token records nothing, and a read on another client during the run is not stopped.
 2. Looked at on screen, by clicking the real buttons in a foreground window: the list (empty and filled), each tab, each sheet, a refusal in a sheet, the success banner, in Studio light and dark; the list and a job page in the other five themes; the nine navigation items at the 1080 by 680 minimum in the top tabs and rail shells. Each look is listed in the docs with what was seen and what was not.
 
-At the end of B, an export can pass from the app only if the stock and fixture records, and the cutters, holders and tool capacity the tools need, were made with `lsh`.
+At the end of B, an export can pass from the app only if the cutters, holders and tool capacity the tools need were made with `lsh`.
 
 ### Step C: the setup sheet
 
-Build: `CamEngine::sheet` in `harness-cam` (stock size, work zero in words and numbers, operations with key settings and time per operation); the `job.setup_sheet` read in core (library facts, records, hashes, `sheet_digest`); `lsh job setup-sheet`. In the app: the Setup sheet tab, a print layout, Print and Save as PDF through `NSPrintOperation`; the Declare stock and Declare fixture sheets, prefilled from the gate.
+Build: `CamEngine::sheet` in `harness-cam` (stock size, the planned work offset, fixtures in their declared frames, operations with key settings and time per operation); the `job.setup_sheet` read in core (the result's library values with the current values and the "changed since run" flag, records, hashes, `sheet_digest`); `job.export` building and storing the full sheet in place of `gate.rs`'s `SetupSheet`; after release, `job.setup_sheet` returning the stored sheet; `lsh job setup-sheet`. In the app: the Setup sheet tab, a print layout, Print and Save as PDF through `NSPrintOperation`.
 
 Proof:
 
-1. Rust tests on the fixture: stock 40 by 30 by 12 mm and its material from the record; part origin at the stock's lower corner; the total time equals the plan's estimated cycle time and the sum of the operation times; tool rows carry station, stick-out, holder, declared and measured gauge length and status from the library; the sheet says "Not released" before a release and carries the release digest after; the same inputs give the same `sheet_digest`; a re-measure changes the measured length and the usable state.
-2. The smoke test reads the sheet through the client and declares stock and a fixture through the new drafts, with a refusal each.
+1. Rust tests on the fixture: stock 40 by 30 by 12 mm and its material from the record, beside the manifest's cutting material name; the planned work offset origin and axes, and the rule to match it; part origin at the stock's lower corner; each fixture's corners in its declared frame with the frame named, and a part-frame fixture converted; the total time equals the plan's estimated cycle time and the sum of the operation times; tool rows carry station, stick-out, holder, declared gauge length, and the run-time measured length and status; after a re-measure, the run-time values are unchanged, the current values differ, and the "changed since run" flag is set; the sheet says "Not released" before a release; after release the read returns the stored sheet, whose `sheet_digest` equals that of the artifact `job_released` names; the same inputs give the same `sheet_digest`.
+2. The smoke test reads the sheet through the client before and after release.
 3. Looked at on screen: the tab in Studio light and dark, and a PDF saved from it, which prints black on white from both.
 
 At the end of C, cutters, holders and tool capacity still need `lsh` unless D is in.
@@ -418,10 +500,15 @@ At the end of D, with A to C in, a person can go from an empty tool library to a
 
 These would hold for what is designed here.
 
+- **The gate governs the hub's interfaces, not the disk.** Files under the data root are outside it. The stored plan is a full toolpath, and anyone with the data root and the engine could post it themselves. After release the program is an ordinary artifact.
+- **The engine revision covers three crates.** It does not cover `harness-core`. A change there that alters the engine's output without changing a digest is not caught.
+- **The work estimate is a proxy.** It bounds cells, moves and subdivisions, not seconds. The cap comes from measured runs on one Mac.
 - **No conflict record.** Condition 1 counts conflicts as 0, because the hub records no conflict between part requirements.
 - **Unconfirmed requirements block release.** A requirement nobody confirmed counts as open.
 - **Shop records are stamped with the job's tenant.** The gate requires one tenant; the evidence bundle names the shop tenant and the record digests.
-- **Two machine profiles.** The job file names a shop machine for the tool check; the manifest embeds a kinematics profile for planning and qualification. Nothing ties them.
+- **Two machine profiles, tied by checks only.** The job file names a shop machine; the manifest embeds a kinematics profile. Export checks that the profile's axes fit the shop machine's travel and that the material is one the machine takes, and qualification is keyed to both. Nothing proves the kinematics profile describes that machine.
+- **Qualification is attestation.** Each step is a named person's statement with a stored file. The hub checks the order and that the file is stored, not what it shows. No decoder test suite exists for the hub to run for step 1.
+- **The work offset is planned, not measured.** The sheet prints the planned offset; the person at the machine must match it.
 - **A station is the tool number.** The job file states it; the tool check compares it with the loading.
 - **The spindle nose comes from the job file.** No machine record holds it.
 - **No stiffness in the library.** Deflection is checked only where the job file gives structural sections.
@@ -429,7 +516,6 @@ These would hold for what is designed here.
 - **Findings per result are capped** by the event line limit. A result with more than the cap has counts only, cannot be accepted finding by finding, and so cannot be released.
 - **Time is a model estimate.** It leaves out tool changes, spindle ramp, probing and operator steps, and was never checked against a machine.
 - **No progress.** A run shows elapsed time only. Stop ends it and records nothing.
-- **The work cap is a guess until measured.** Only facing jobs were timed.
 - **Phase 4 limits of `harness-cam` stand:** the tool axis is +Z, four 3-axis strategies, ISO dialect only, no coolant, canned cycles, arcs or dwell, no check against a real controller.
 - **Compile stops at the first problem**, so an imported job with several mistakes shows one at a time.
 - **Every edit means a full run.** Any change gives a new manifest digest, and verification is most of the cost.
@@ -446,6 +532,7 @@ These would hold for what is designed here.
 | A spindle nose and kinematics profile per shop machine | A decision on where machine geometry lives in the hub |
 | A conflict record for part requirements | A design for recording conflicts |
 | Progress and cancel inside the engine | A change to `harness-cam`'s stage functions |
+| A decoder test suite the hub runs itself for qualification step 1 | A fixed suite of test programs per profile and post ([decision 17](#decisions-for-mario)) |
 
 ## Decisions for Mario
 
@@ -462,9 +549,14 @@ Each has a default that holds until Mario says otherwise. They are also listed i
 | 7 | Which autonomy levels are offered for jobs? | A1 only: a named person approves every release |
 | 8 | May an older job version, or a job for a superseded revision, be exported? | No |
 | 9 | Must the manifest's stock size match the stock record? | Yes, within 0.01 mm, or export is refused |
-| 10 | How long may a run take, and how is it stopped? | A grid cap set so the largest allowed job takes at most 10 minutes in a release build; a Stop button that ends `lsh` |
-| 11 | May the setup sheet be shown and printed before release? | The sheet is available before release, marked "Not released: do not run" on every page |
+| 10 | How long may a run take, and how is it stopped? | A grid cap and a work estimate cap (cells times moves times subdivisions, twice), set by measurement so the largest allowed job takes at most 10 minutes in a release build; a Stop button that ends `lsh` |
+| 11 | May the setup sheet be shown and printed before release? | Yes, built live and marked "Not released: do not run" on every page. After release the stored released sheet is shown |
 | 12 | Where does a library tool's spindle nose and stiffness come from? | The job file, until a machine record holds them |
 | 13 | Is a bare manifest, with no wrapper, accepted? | Yes. It can run, but never export |
 | 14 | Should job commands be staff only and off the gateway? | Yes |
 | 15 | Does a part requirement nobody has confirmed block release (condition 1)? | Yes, it counts as open. Intake creates unconfirmed requirements, so a part read from a request cannot be released until a person confirms every one |
+| 16 | Is the G-code text stored before release? | No. The hub keeps its digest and the reports; export makes the text again from the stored plan and requires the same digest |
+| 17 | Is qualification step 1 (decoder agreement) a person's attestation, or a decoder suite the hub runs? | An attestation with a stored file, like steps 2 to 4. A hub-run suite is not built |
+| 18 | Does a change of engine revision void a result for export? | Yes, unless a recheck under the current revision agreed |
+| 19 | Must the shop machine fit the manifest's kinematics profile and the stock material? | Yes: axis spans within the machine's travel, the stock material in the machine's materials, and the cutting material name equal to the stock material. Qualification counts only for the shop machine it was recorded on |
+| 20 | May a job run or export with no shop configured? | No. Both are refused with a reason |
