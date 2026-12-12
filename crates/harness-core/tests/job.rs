@@ -18,10 +18,12 @@ use common::{ok, refused};
 use harness_core::canonical;
 use harness_core::event::{EventKind, FsEventLog};
 use harness_core::hub::Clock;
+use harness_core::job::release::GateFailure;
 use harness_core::job::reports;
 use harness_core::job::{
-    CamEngine, EngineRun, JobCommand, JobEnv, JobEvent, LibraryTool, LibraryToolRef,
-    ManifestSummary, OperationRef, Stage, Stopped, ToolCheck, TypedTool, WorkEstimate,
+    AxisSpan, CamEngine, EngineRun, GateEvidence, GateInput, GateOutcome, JobCommand, JobEnv,
+    JobEvent, LibraryTool, LibraryToolRef, ManifestSummary, OperationRef, ProfileIdentity, Program,
+    Released, Stage, StockSize, Stopped, ToolCheck, TypedTool, WorkEstimate,
 };
 use harness_core::ledger::{
     ApprovalDecision, AttemptOutcome, ProcedureContent, ProcedureStep, RunEnvironmentInput,
@@ -59,6 +61,14 @@ struct Script {
     /// Signals when a run starts, then waits for the go-ahead.
     pause: Option<(Sender<()>, Receiver<()>)>,
     runs: u32,
+    /// Replaces the text `post` gives, as a changed post would.
+    repost: Option<String>,
+    /// The evidence each gate run was given, oldest first.
+    gates: Vec<GateEvidence>,
+    /// Makes `post` fail, as an engine that cannot post the plan again.
+    post_fails: bool,
+    /// Makes `release` name a release digest its record does not hash to.
+    wrong_release_digest: bool,
 }
 
 #[derive(Clone, Default)]
@@ -84,7 +94,17 @@ impl CamEngine for StandIn {
             revision: Digest::parse(&field("revision"))?,
             machine_profile_id: "mill-1-profile".into(),
             machine_profile_version: "1".into(),
-            linear_axes: Vec::new(),
+            // X 300, Y 200 and Z 150 unless the manifest names its `axes`.
+            linear_axes: match value.get("axes") {
+                Some(axes) => serde_json::from_value(axes.clone())
+                    .map_err(|error| Error::invalid("job manifest", error.to_string()))?,
+                None => [("X", 300.0), ("Y", 200.0), ("Z", 150.0)]
+                    .map(|(name, span_mm)| AxisSpan {
+                        name: name.into(),
+                        span_mm,
+                    })
+                    .to_vec(),
+            },
             dialect_id: "iso".into(),
             post_version: "1".into(),
             work_coordinate_code: "G54".into(),
@@ -97,9 +117,42 @@ impl CamEngine for StandIn {
                 id: "op1".into(),
                 tool_record_id: "t1".into(),
             }],
-            material: Some("6061-T6".into()),
+            material: match value.get("material") {
+                Some(material) => material.as_str().map(str::to_owned),
+                None => Some("6061-T6".into()),
+            },
+            stock_size: match value.get("stock_size") {
+                Some(Value::Null) => None,
+                Some(size) => Some(
+                    serde_json::from_value(size.clone())
+                        .map_err(|error| Error::invalid("job manifest", error.to_string()))?,
+                ),
+                None => Some(StockSize::Box {
+                    size_mm: [40.0, 30.0, 12.0],
+                }),
+            },
             verification_subdivisions: 4,
             display: json!({"header": [{"label": "Material", "value": "6061-T6"}]}),
+        })
+    }
+
+    /// The profile is `mill-1-profile` version 1 unless the manifest names
+    /// another `profile_version`, and its digest follows the two.
+    fn profile(&self, manifest: &[u8]) -> Result<ProfileIdentity, Error> {
+        let value: Value = serde_json::from_slice(manifest)?;
+        let version = value["manifest"]["profile_version"]
+            .as_str()
+            .unwrap_or("1")
+            .to_owned();
+        if version == "unreadable" {
+            return Err(Error::invalid("job manifest", "its profile cannot be read"));
+        }
+        Ok(ProfileIdentity {
+            machine_profile_id: "mill-1-profile".into(),
+            machine_profile_digest: d(&format!("profile mill-1-profile {version}")),
+            machine_profile_version: version,
+            dialect_id: "iso".into(),
+            post_version: "1".into(),
         })
     }
 
@@ -257,6 +310,205 @@ impl CamEngine for StandIn {
             "time": {"total": {"value": plan["estimated_cycle_time_s"], "unit": "s"}},
         }))
     }
+
+    fn post(&self, resolved: &[u8], plan: &[u8]) -> Result<Program, Error> {
+        if self.0.lock().unwrap().post_fails {
+            return Err(Error::invalid("program", "the post cannot be run"));
+        }
+        let plan: Value = serde_json::from_slice(plan)?;
+        if plan["manifest_digest"] != json!(Digest::of(resolved)) {
+            return Err(Error::invalid(
+                "program",
+                "the stored plan is not for this manifest",
+            ));
+        }
+        Ok(Program::new(self.program_text(resolved)))
+    }
+
+    fn release(&self, input: &GateInput<'_>) -> Result<GateOutcome, Error> {
+        if input.program.text() != self.program_text(input.resolved) {
+            return Err(Error::invalid(
+                "program",
+                "it is not the program the stored plan posts",
+            ));
+        }
+        let wrong_release_digest = {
+            let mut script = self.0.lock().unwrap();
+            script.gates.push(input.evidence.clone());
+            script.wrong_release_digest
+        };
+        stand_in_gate(input, wrong_release_digest)
+    }
+}
+
+impl StandIn {
+    /// The program text: the run hashes exactly this, so its digest is the
+    /// result's program digest unless `repost` changes it.
+    fn program_text(&self, resolved: &[u8]) -> String {
+        let script = self.0.lock().unwrap();
+        match &script.repost {
+            Some(text) => text.clone(),
+            None => format!("program/{}/{}", Digest::of(resolved), script.salt),
+        }
+    }
+
+    /// The evidence the last gate run was given.
+    fn last_gate(&self) -> GateEvidence {
+        self.0.lock().unwrap().gates.last().cloned().unwrap()
+    }
+}
+
+/// The stand-in's gate: a few of the real gate's rules, enough to see the
+/// hub place each failure under its condition. Like the real gate, it fails
+/// any acceptance or approval the hub gives it for another manifest or
+/// program, so a hub that gives the wrong ones is caught here too. The real
+/// gate is proved in `harness-cam` and through `lsh`.
+fn stand_in_gate(input: &GateInput<'_>, wrong_release_digest: bool) -> Result<GateOutcome, Error> {
+    let resolved: Value = serde_json::from_slice(input.resolved)?;
+    let manifest = &resolved["manifest"];
+    let m = Digest::of(input.resolved);
+    let stage5: Value = serde_json::from_slice(input.stage5)?;
+    let stage8: Value = serde_json::from_slice(input.stage8)?;
+    let e = input.evidence;
+    let mut failures = Vec::new();
+    let clearance = &e.revision_clearance;
+    if clearance.open_blocking_requirements + clearance.open_questions > 0 {
+        failures.push(GateFailure::RevisionNotClear {
+            detail: "open items".into(),
+        });
+    }
+    if !e.geometry_check.passed {
+        failures.push(GateFailure::GeometryNotPassed {
+            detail: "not passed".into(),
+        });
+    }
+    // As the real gate: an acceptance of another manifest fails condition 4.
+    for acceptance in &e.acceptances {
+        if acceptance.manifest_digest != m {
+            failures.push(GateFailure::StaleOrMismatchedHash {
+                condition: 4,
+                component: "finding_acceptance.manifest_digest".into(),
+                expected: m.clone(),
+                got: acceptance.manifest_digest.clone(),
+            });
+        }
+    }
+    for finding in stage5["findings"].as_array().unwrap() {
+        let id = Digest::parse(finding["id"].as_str().unwrap()).unwrap();
+        if finding["severity"] == "uncertain" {
+            failures.push(GateFailure::UncertainFindingCannotBeReleased {
+                finding_id: id,
+                detail: "uncertain".into(),
+            });
+        } else if !e
+            .acceptances
+            .iter()
+            .any(|a| a.finding_id == id && a.manifest_digest == m)
+        {
+            failures.push(GateFailure::UnacceptedFinding {
+                finding_id: id,
+                detail: "blocking".into(),
+            });
+        }
+    }
+    if stage8["program_digest"] != json!(input.program.digest()) {
+        failures.push(GateFailure::StaleOrMismatchedHash {
+            condition: 5,
+            component: "stage8.program_digest".into(),
+            expected: input.program.digest().clone(),
+            got: Digest::parse(stage8["program_digest"].as_str().unwrap()).unwrap(),
+        });
+    }
+    if e.qualification.check_order_and_completeness() != Ok(true) {
+        failures.push(GateFailure::UnqualifiedMachineOrPost {
+            detail: "all four ordered qualification steps must be completed".into(),
+        });
+    }
+    let shop = &e.shop_records;
+    let mut wanted = vec![("stock", manifest["stock"].as_str().unwrap().to_owned())];
+    for fixture in manifest["fixtures"].as_array().unwrap() {
+        wanted.push(("fixture", fixture.as_str().unwrap().to_owned()));
+    }
+    for tool in manifest["typed_tools"].as_array().unwrap() {
+        wanted.push(("tool", tool["record_id"].as_str().unwrap().to_owned()));
+    }
+    for tool in resolved["library"].as_array().unwrap() {
+        wanted.push(("tool", tool["id"].as_str().unwrap().to_owned()));
+    }
+    for (kind, record_id) in wanted {
+        let records = match kind {
+            "stock" => &shop.stock_records,
+            "fixture" => &shop.fixture_records,
+            _ => &shop.tool_records,
+        };
+        if !records.contains_key(&record_id) {
+            failures.push(GateFailure::MissingShopRecord {
+                kind: kind.into(),
+                record_id,
+            });
+        }
+    }
+    // As the real gate: an approval of another manifest or program fails
+    // condition 8, and only approvals of this manifest and program count.
+    let mut approvers = Vec::new();
+    for approval in &e.approvals {
+        if approval.manifest_digest != m {
+            failures.push(GateFailure::StaleOrMismatchedHash {
+                condition: 8,
+                component: "release_approval.manifest_digest".into(),
+                expected: m.clone(),
+                got: approval.manifest_digest.clone(),
+            });
+        } else if &approval.program_digest != input.program.digest() {
+            failures.push(GateFailure::StaleOrMismatchedHash {
+                condition: 8,
+                component: "release_approval.program_digest".into(),
+                expected: input.program.digest().clone(),
+                got: approval.program_digest.clone(),
+            });
+        } else {
+            approvers.push(approval.approver.clone());
+        }
+    }
+    if approvers.is_empty() {
+        failures.push(GateFailure::MissingApproval {
+            detail: "no approval".into(),
+        });
+    }
+    if !failures.is_empty() {
+        return Ok(GateOutcome::Refused(failures));
+    }
+    // A release record and an evidence bundle shaped like the real gate's,
+    // with the fields the hub checks on verify.
+    let plan: Value = serde_json::from_slice(input.plan)?;
+    let agreement: Value = serde_json::from_slice(input.agreement)?;
+    let digests = json!({
+        "tenant": e.tenant,
+        "revision": clearance.revision,
+        "manifest_digest": m,
+        "program_digest": input.program.digest(),
+        "stage5_verification_digest": stage5["verification_digest"],
+        "decode_agreement_digest": agreement["agreement_digest"],
+        "stage8_reverification_digest": stage8["reverification_digest"],
+    });
+    let mut record = digests.clone();
+    record["autonomy_level"] = json!("a1");
+    record["approvers"] = json!(approvers);
+    let release_record = canonical::to_bytes(&record)?;
+    let release_digest = if wrong_release_digest {
+        d("not the record")
+    } else {
+        Digest::of(&release_record)
+    };
+    let mut evidence = digests;
+    evidence["plan_digest"] = plan["plan_digest"].clone();
+    evidence["approvals"] = json!(e.approvals.len());
+    Ok(GateOutcome::Passed(Released {
+        release_digest,
+        release_record,
+        evidence_bundle: serde_json::to_vec(&evidence)?,
+        setup_sheet: b"{\"sheet\": \"the gate's own\"}".to_vec(),
+    }))
 }
 
 fn tenant(name: &str) -> TenantId {
@@ -1221,13 +1473,13 @@ fn the_setup_sheet_is_not_released_and_flags_a_tool_measured_again_since_the_run
     assert_eq!(page["job"], "bracket-op1");
     assert_eq!(page["result"], json!(id));
     // The stock: the manifest's cutting material beside the stock record,
-    // which the hub does not hold yet.
+    // which the shop does not hold here.
     assert_eq!(page["stock"]["cutting_material"], "6061-T6");
     assert_eq!(page["stock"]["record"], Value::Null);
-    assert!(page["stock"]["record_text"]
-        .as_str()
-        .unwrap()
-        .contains("no stock records yet"));
+    assert_eq!(
+        page["stock"]["record_text"],
+        "No stock record bar-6061 in the shop: its material and size are the manifest's only. Declare it before the job can be released."
+    );
     // Tool t1 as it was at the run: station, stick-out, holder, declared
     // and measured gauge length and status.
     let tool = &page["tools"][0];
@@ -1397,6 +1649,11 @@ fn an_uncertain_finding_is_read_as_one_that_cannot_be_accepted() {
         finding["cannot_accept_text"],
         "An uncertain finding cannot be accepted. Change the job so it does not arise."
     );
+    assert_eq!(finding["acceptable"], false);
+    assert!(finding["acceptable_text"]
+        .as_str()
+        .unwrap()
+        .ends_with("is uncertain, and an uncertain finding cannot be accepted; change the job so it does not arise"));
     // A blocking finding can be accepted in time, so it says nothing of the kind.
     let blocking = set_with(
         &set_with(&manifest(&revision), "/outcome", json!("findings")),
@@ -1788,4 +2045,2868 @@ fn a_declared_approver_cannot_run_or_recheck_a_job_through_the_gateway() {
     assert_eq!(seq(&hub, "acme"), before);
     // The same person through lsh on the hub is not refused.
     ok(run(&hub));
+}
+
+// Step A2, first part: the records the release gate reads.
+
+fn as_actor(name: &str, tenant_name: &str) -> Context {
+    Context {
+        actor: ActorId::parse(name).unwrap(),
+        ..staff(tenant_name)
+    }
+}
+
+/// Declares the sourcing policy of tenant acme, naming `approvers`.
+fn policy(hub: &Hub, approvers: &[&str]) {
+    let policy = json!({
+        "offer_validity_days": 30, "gst_basis_points": 1500, "approvers": approvers,
+        "fx": {"USD": {"nzd_per_unit": "1.6", "source": "bank rate sheet", "as_of": "2026-12-02"}}
+    });
+    ok(hub.execute(
+        &staff("acme"),
+        Command::Product(ProductCommand::Sourcing(SourcingCommand::DeclarePolicy {
+            content: serde_json::from_value(policy).unwrap(),
+        })),
+    ));
+}
+
+fn stock_spec() -> Value {
+    json!({"material": "6061-T6", "shape": {"kind": "box", "size_mm": [40.0, 30.0, 12.0]},
+           "supplier": "Ullrich"})
+}
+
+fn fixture_spec() -> Value {
+    json!({"kind": "vise", "description": "100 mm machine vise, soft jaws"})
+}
+
+fn declare_stock(hub: &Hub, ctx: &Context, id: &str, spec: Value) -> ToolResult {
+    hub.execute(
+        ctx,
+        Command::Job(JobCommand::DeclareStock {
+            stock: harness_core::StockId::parse(id).unwrap(),
+            spec: serde_json::from_value(spec).unwrap(),
+        }),
+    )
+}
+
+fn declare_fixture(hub: &Hub, ctx: &Context, id: &str, spec: Value) -> ToolResult {
+    hub.execute(
+        ctx,
+        Command::Job(JobCommand::DeclareFixture {
+            fixture: harness_core::FixtureId::parse(id).unwrap(),
+            spec: serde_json::from_value(spec).unwrap(),
+        }),
+    )
+}
+
+fn accept(hub: &Hub, ctx: &Context, result: &Digest, finding: &Digest, reason: &str) -> ToolResult {
+    hub.execute(
+        ctx,
+        Command::Job(JobCommand::AcceptFinding {
+            result: result.clone(),
+            finding: finding.clone(),
+            reason: reason.into(),
+        }),
+    )
+}
+
+fn approve(hub: &Hub, ctx: &Context, result: &Digest) -> ToolResult {
+    hub.execute(
+        ctx,
+        Command::Job(JobCommand::Approve {
+            result: result.clone(),
+        }),
+    )
+}
+
+fn qualify(hub: &Hub, ctx: &Context, result: &Digest, step: u8, evidence: &Digest) -> ToolResult {
+    hub.execute(
+        ctx,
+        Command::Job(JobCommand::Qualify {
+            result: result.clone(),
+            step,
+            evidence: evidence.clone(),
+            note: Some(format!("step {step} done")),
+        }),
+    )
+}
+
+fn read_result(hub: &Hub, id: &Digest) -> ToolResult {
+    ok(job(hub, JobCommand::ShowResult { result: id.clone() }))
+}
+
+fn allowed<'a>(read: &'a ToolResult, action: &str) -> &'a Value {
+    read.metadata["allowed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["action"] == action)
+        .unwrap()
+}
+
+/// The shop's replay check of a hand-written record.
+fn shop_replay_check(hub: &Hub, record: &JobEvent) -> String {
+    let state = hub.state(&tenant("shop")).unwrap();
+    match state.jobs.check(record, &state.job_env()) {
+        Ok(()) => "accepted".to_owned(),
+        Err(error) => error.to_string(),
+    }
+}
+
+#[test]
+fn stock_and_fixtures_are_declared_in_the_shop_read_and_replayed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _engine, revision) = ready(dir.path());
+    let shop = staff("shop");
+    let declared = ok(declare_stock(&hub, &shop, "bar-6061", stock_spec()));
+    assert_eq!(
+        declared.summary,
+        "Declared stock bar-6061: 6061-T6, 40 by 30 by 12 mm."
+    );
+    let spec: harness_core::job::StockSpec = serde_json::from_value(stock_spec()).unwrap();
+    assert_eq!(
+        declared.metadata["digest"],
+        json!(canonical::digest(&spec).unwrap())
+    );
+    let fixture = ok(declare_fixture(&hub, &shop, "vise-1", fixture_spec()));
+    assert_eq!(
+        fixture.summary,
+        "Declared fixture vise-1: Vise, 100 mm machine vise, soft jaws."
+    );
+    ok(declare_stock(
+        &hub,
+        &shop,
+        "rod-25",
+        json!({"material": "6061-T6", "note": "sawn to length",
+               "shape": {"kind": "round_bar", "diameter_mm": 25.0, "length_mm": 60.5}}),
+    ));
+
+    let read = ok(hub.execute(&shop, Command::Job(JobCommand::ShopRecords)));
+    assert_eq!(read.metadata["is_shop"], true);
+    let stock = read.metadata["stock"].as_array().unwrap();
+    assert_eq!(stock.len(), 2);
+    assert_eq!(stock[0]["stock"], "bar-6061");
+    assert_eq!(stock[0]["material"], "6061-T6");
+    assert_eq!(stock[0]["size"]["x"]["text"], "40 mm");
+    assert_eq!(stock[0]["supplier"], "Ullrich");
+    assert_eq!(
+        stock[1]["size_text"],
+        "Round bar 25 mm across, 60.5 mm long"
+    );
+    assert_eq!(read.metadata["fixtures"][0]["kind"], "vise");
+    assert_eq!(read.metadata["fixtures"][0]["kind_text"], "Vise");
+    assert_eq!(read.metadata["fixtures"][0]["by"], "mario");
+    // The forms list only the shapes and kinds the hub reads.
+    let forms = &read.metadata["forms"];
+    assert_eq!(
+        forms["stock_shapes"],
+        json!([{"kind": "box", "title": "Box"}, {"kind": "round_bar", "title": "Round bar"}])
+    );
+    let kinds: Vec<&str> = forms["fixture_kinds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|kind| kind["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["vise", "clamps", "fixture_plate", "chuck", "other"]);
+    for kind in &kinds {
+        let spec = json!({"kind": kind, "description": "Any"});
+        serde_json::from_value::<harness_core::job::FixtureSpec>(spec).unwrap();
+    }
+    assert_eq!(forms["fixture_kinds"][2]["title"], "Fixture plate");
+
+    // The setup sheet names the records it finds in the shop.
+    ok(import(&hub, &wrap(manifest(&revision), one_tool())));
+    let id = result_id(&ok(run(&hub)));
+    let page = &ok(sheet(&hub, &id)).metadata["sheet"];
+    assert_eq!(page["stock"]["record_material"], "6061-T6");
+    assert_eq!(
+        page["stock"]["record_text"],
+        "Stock record bar-6061: 6061-T6, 40 by 30 by 12 mm."
+    );
+    assert_eq!(
+        page["stock"]["record"]["digest"],
+        declared.metadata["digest"]
+    );
+
+    let live = hub.state(&tenant("shop")).unwrap();
+    assert_eq!(live.jobs.stock.len(), 2);
+    assert_eq!(Hub::open(dir.path()).state(&tenant("shop")).unwrap(), live);
+    assert_eq!(hub.verify(&tenant("shop")).unwrap(), live);
+}
+
+#[test]
+fn each_stock_and_fixture_rule_is_refused_with_its_reason_and_nothing_is_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _engine, _revision) = ready(dir.path());
+    let shop = staff("shop");
+    ok(declare_stock(&hub, &shop, "bar-6061", stock_spec()));
+    ok(declare_fixture(&hub, &shop, "vise-1", fixture_spec()));
+    let before = seq(&hub, "shop");
+    let mut zero = stock_spec();
+    zero["shape"]["size_mm"][2] = json!(0.0);
+    let mut blank = stock_spec();
+    blank["material"] = json!("  ");
+    let bar = json!({"material": "6061-T6",
+                     "shape": {"kind": "round_bar", "diameter_mm": -3.0, "length_mm": 50.0}});
+    for (id, spec, needle) in [
+        (
+            "bar-6061",
+            stock_spec(),
+            "stock bar-6061 is already declared; a changed blank needs a new id",
+        ),
+        (
+            "bar-2",
+            zero,
+            "stock size z is not valid: it must be more than zero",
+        ),
+        ("bar-3", blank, "stock material is not valid: it is empty"),
+        (
+            "bar-4",
+            bar,
+            "stock diameter is not valid: it must be more than zero",
+        ),
+    ] {
+        refused(&declare_stock(&hub, &shop, id, spec), needle);
+    }
+    let mut no_description = fixture_spec();
+    no_description["description"] = json!("");
+    refused(
+        &declare_fixture(&hub, &shop, "vise-1", fixture_spec()),
+        "fixture vise-1 is already declared; a changed fixture needs a new id",
+    );
+    refused(
+        &declare_fixture(&hub, &shop, "vise-2", no_description),
+        "fixture description is not valid: it is empty",
+    );
+    assert_eq!(seq(&hub, "shop"), before);
+    // An unknown kind or field is refused when the spec is read.
+    assert!(serde_json::from_value::<harness_core::job::FixtureSpec>(
+        json!({"kind": "magnet", "description": "chuck"})
+    )
+    .is_err());
+    assert!(serde_json::from_value::<harness_core::job::StockSpec>(
+        json!({"material": "x", "shape": {"kind": "box", "size_mm": [1, 1, 1]}, "colour": "red"})
+    )
+    .is_err());
+
+    // Stock and fixtures are the shop's: not in the workspace, not with no
+    // shop set, and not by a customer.
+    let before_acme = seq(&hub, "acme");
+    refused(
+        &declare_stock(&hub, &staff("acme"), "bar-9", stock_spec()),
+        "Stock is declared in the shop tenant, shop, not in acme.",
+    );
+    refused(
+        &declare_fixture(&hub, &staff("acme"), "vise-9", fixture_spec()),
+        "A fixture is declared in the shop tenant, shop, not in acme.",
+    );
+    let no_shop =
+        Hub::with_clock(dir.path(), Box::new(FixedClock)).with_cam(Box::new(StandIn::default()));
+    refused(
+        &declare_stock(&no_shop, &shop, "bar-9", stock_spec()),
+        "Stock is declared in the shop tenant, and no shop is set.",
+    );
+    let customer_in_shop = Context {
+        role: Role::Customer,
+        ..staff("shop")
+    };
+    refused(
+        &declare_stock(&hub, &customer_in_shop, "bar-9", stock_spec()),
+        "Machining jobs are staff-only.",
+    );
+    refused(
+        &hub.execute(&customer_in_shop, Command::Job(JobCommand::ShopRecords)),
+        "Machining jobs are staff-only.",
+    );
+    assert_eq!(seq(&hub, "acme"), before_acme);
+    assert_eq!(seq(&hub, "shop"), before);
+}
+
+#[test]
+fn a_hand_written_stock_or_fixture_record_is_refused_on_replay_by_each_rule() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _engine, _revision) = ready(dir.path());
+    ok(declare_stock(
+        &hub,
+        &staff("shop"),
+        "bar-6061",
+        stock_spec(),
+    ));
+    ok(declare_fixture(
+        &hub,
+        &staff("shop"),
+        "vise-1",
+        fixture_spec(),
+    ));
+    let stock = |id: &str, spec: Value, digest: Option<Digest>| {
+        let spec: harness_core::job::StockSpec = serde_json::from_value(spec).unwrap();
+        JobEvent::StockDeclared {
+            stock: harness_core::StockId::parse(id).unwrap(),
+            digest: digest.unwrap_or_else(|| canonical::digest(&spec).unwrap()),
+            spec,
+        }
+    };
+    let fixture = |id: &str, spec: Value, digest: Option<Digest>| {
+        let spec: harness_core::job::FixtureSpec = serde_json::from_value(spec).unwrap();
+        JobEvent::FixtureDeclared {
+            fixture: harness_core::FixtureId::parse(id).unwrap(),
+            digest: digest.unwrap_or_else(|| canonical::digest(&spec).unwrap()),
+            spec,
+        }
+    };
+    assert_eq!(
+        shop_replay_check(&hub, &stock("bar-2", stock_spec(), None)),
+        "accepted"
+    );
+    assert_eq!(
+        shop_replay_check(&hub, &fixture("vise-2", fixture_spec(), None)),
+        "accepted"
+    );
+    let mut zero = stock_spec();
+    zero["shape"]["size_mm"][0] = json!(0.0);
+    let mut blank = fixture_spec();
+    blank["description"] = json!(" ");
+    for (record, needle) in [
+        (stock("bar-6061", stock_spec(), None), "already declared"),
+        (
+            stock("bar-2", stock_spec(), Some(d("other"))),
+            "its digest is not the hash of its specification",
+        ),
+        (stock("bar-2", zero, None), "stock size x is not valid"),
+        (fixture("vise-1", fixture_spec(), None), "already declared"),
+        (
+            fixture("vise-2", fixture_spec(), Some(d("other"))),
+            "its digest is not the hash of its specification",
+        ),
+        (
+            fixture("vise-2", blank, None),
+            "fixture description is not valid",
+        ),
+    ] {
+        let message = shop_replay_check(&hub, &record);
+        assert!(message.contains(needle), "{needle:?}: {message}");
+    }
+}
+
+/// A job with one blocking finding, run, with mario a named person.
+fn with_finding(dir: &Path) -> (Hub, StandIn, Digest, Digest) {
+    let (hub, engine, revision) = ready(dir);
+    policy(&hub, &["mario", "ana"]);
+    ok(import(
+        &hub,
+        &wrap(
+            set_with(&manifest(&revision), "/outcome", json!("findings")),
+            one_tool(),
+        ),
+    ));
+    let id = result_id(&ok(run(&hub)));
+    let finding = Digest::parse(
+        read_result(&hub, &id).metadata["findings"][0]["id"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    (hub, engine, id, finding)
+}
+
+#[test]
+fn a_named_person_accepts_a_blocking_finding_and_the_result_says_who_and_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _engine, id, finding) = with_finding(dir.path());
+    let before = read_result(&hub, &id);
+    assert_eq!(allowed(&before, "accept_finding")["allowed"], true);
+    assert_eq!(before.metadata["findings"][0]["acceptance"], Value::Null);
+    // The read says, finding by finding, whether it is open to acceptance.
+    assert_eq!(before.metadata["findings"][0]["acceptable"], true);
+    assert_eq!(
+        before.metadata["findings"][0]["acceptable_text"],
+        Value::Null
+    );
+
+    let accepted = ok(accept(
+        &hub,
+        &staff("acme"),
+        &id,
+        &finding,
+        "Light finishing pass; the spindle copes at 2.2 kW in trials.",
+    ));
+    assert!(accepted.summary.starts_with(&format!(
+        "Accepted finding {finding} (blocking spindle_power_exceeded) of job bracket-op1"
+    )));
+    assert!(accepted.findings.is_empty(), "{:?}", accepted.findings);
+
+    let read = read_result(&hub, &id);
+    let acceptance = &read.metadata["findings"][0]["acceptance"];
+    assert_eq!(acceptance["by"], "mario");
+    assert_eq!(
+        acceptance["reason"],
+        "Light finishing pass; the spindle copes at 2.2 kW in trials."
+    );
+    assert_eq!(acceptance["at_ms"], 1_797_000_000_000u64);
+    let entry = allowed(&read, "accept_finding");
+    assert_eq!(entry["allowed"], false);
+    assert!(entry["reason"]
+        .as_str()
+        .unwrap()
+        .starts_with("No finding of this result is open to acceptance"));
+    assert_eq!(read.metadata["findings"][0]["acceptable"], false);
+    assert_eq!(
+        read.metadata["findings"][0]["acceptable_text"],
+        format!("finding is not valid: {finding} of this manifest is already accepted, by mario")
+    );
+
+    // The same manifest run again gives the same finding, already accepted.
+    let again = result_id(&ok(run(&hub)));
+    assert_eq!(again, id);
+    let live = hub.state(&tenant("acme")).unwrap();
+    assert_eq!(live.jobs.acceptances.len(), 1);
+    assert_eq!(Hub::open(dir.path()).state(&tenant("acme")).unwrap(), live);
+    assert_eq!(hub.verify(&tenant("acme")).unwrap(), live);
+}
+
+#[test]
+fn each_acceptance_rule_is_refused_with_its_reason_and_nothing_is_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _engine, id, finding) = with_finding(dir.path());
+    let mario = staff("acme");
+    let before = seq(&hub, "acme");
+    refused(
+        &accept(&hub, &as_actor("bob", "acme"), &id, &finding, "fine"),
+        "bob is not a declared approver in this tenant's sourcing policy, so cannot accept a finding",
+    );
+    refused(
+        &accept(&hub, &customer(), &id, &finding, "fine"),
+        "Machining jobs are staff-only.",
+    );
+    refused(
+        &accept(&hub, &mario, &id, &finding, "   "),
+        "acceptance reason is not valid: it is empty",
+    );
+    refused(
+        &accept(&hub, &mario, &id, &d("no such finding"), "fine"),
+        "finding",
+    );
+    refused(
+        &accept(&hub, &mario, &d("no such result"), &finding, "fine"),
+        "job result",
+    );
+    // A named person may not accept through the gateway.
+    refused(
+        &hub.execute_via_gateway(
+            &mario,
+            Command::Job(JobCommand::AcceptFinding {
+                result: id.clone(),
+                finding: finding.clone(),
+                reason: "fine".into(),
+            }),
+        ),
+        "mario is a declared approver of tenant acme",
+    );
+    assert_eq!(seq(&hub, "acme"), before);
+    ok(accept(&hub, &mario, &id, &finding, "fine"));
+    refused(
+        &accept(&hub, &as_actor("ana", "acme"), &id, &finding, "also fine"),
+        "of this manifest is already accepted, by mario",
+    );
+
+    // An uncertain finding cannot be accepted.
+    let revision = hub.state(&tenant("acme")).unwrap().jobs.results[&id]
+        .content
+        .revision
+        .clone();
+    let uncertain = set_with(
+        &set_with(&manifest(&revision), "/outcome", json!("uncertain")),
+        "/job_id",
+        json!("bracket-op2"),
+    );
+    ok(import(&hub, &uncertain));
+    let unsure = result_id(&ok(job(
+        &hub,
+        JobCommand::Run {
+            job: job_id("bracket-op2"),
+            version: None,
+        },
+    )));
+    let unsure_finding = Digest::parse(
+        read_result(&hub, &unsure).metadata["findings"][0]["id"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    refused(
+        &accept(&hub, &mario, &unsure, &unsure_finding, "fine"),
+        "is uncertain, and an uncertain finding cannot be accepted",
+    );
+    let read = read_result(&hub, &unsure);
+    assert_eq!(allowed(&read, "accept_finding")["allowed"], false);
+
+    // A result whose findings are cut at the cap cannot be accepted one by one.
+    let mut many = set_with(&manifest(&revision), "/outcome", json!("many"));
+    many["findings"] = json!(250);
+    many["job_id"] = json!("bracket-op3");
+    ok(import(&hub, &many));
+    let cut = result_id(&ok(job(
+        &hub,
+        JobCommand::Run {
+            job: job_id("bracket-op3"),
+            version: None,
+        },
+    )));
+    let first = Digest::parse(
+        read_result(&hub, &cut).metadata["findings"][0]["id"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    refused(
+        &accept(&hub, &mario, &cut, &first, "fine"),
+        "has 250 findings and records only the first 200",
+    );
+    let read = read_result(&hub, &cut);
+    assert!(allowed(&read, "accept_finding")["reason"]
+        .as_str()
+        .unwrap()
+        .contains("250 findings"));
+}
+
+#[test]
+fn a_named_person_approves_a_finished_result_once_and_a_stopped_one_cannot_be() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _engine, id, finding) = with_finding(dir.path());
+    let mario = staff("acme");
+    let read = read_result(&hub, &id);
+    assert_eq!(allowed(&read, "approve")["allowed"], true);
+    let approved = ok(approve(&hub, &mario, &id));
+    let program = read.metadata["digests"]["program"].as_str().unwrap();
+    assert_eq!(
+        approved.summary,
+        format!(
+            "Approved job bracket-op1: manifest {} and program {program}, as mario.",
+            read.metadata["manifest"].as_str().unwrap()
+        )
+    );
+    // It says what the gate will still want.
+    assert_eq!(
+        approved.findings,
+        ["1 blocking finding(s) of this manifest are not accepted."]
+    );
+    let read = read_result(&hub, &id);
+    assert_eq!(read.metadata["approvals"][0]["by"], "mario");
+    let entry = allowed(&read, "approve");
+    assert_eq!(entry["allowed"], false);
+    assert_eq!(
+        entry["reason"],
+        "mario has already approved this manifest and program"
+    );
+    let before = seq(&hub, "acme");
+    refused(
+        &approve(&hub, &mario, &id),
+        "mario has already approved this manifest and program",
+    );
+    refused(
+        &approve(&hub, &as_actor("bob", "acme"), &id),
+        "bob is not a declared approver in this tenant's sourcing policy, so cannot approve a job for release",
+    );
+    refused(
+        &approve(&hub, &customer(), &id),
+        "Machining jobs are staff-only.",
+    );
+    let bob_reads = ok(hub.execute(
+        &as_actor("bob", "acme"),
+        Command::Job(JobCommand::ShowResult { result: id.clone() }),
+    ));
+    assert!(allowed(&bob_reads, "approve")["reason"]
+        .as_str()
+        .unwrap()
+        .starts_with("bob is not a declared approver"));
+    assert_eq!(seq(&hub, "acme"), before);
+    // A second named person approves too.
+    ok(approve(&hub, &as_actor("ana", "acme"), &id));
+    ok(accept(&hub, &mario, &id, &finding, "fine"));
+    assert_eq!(
+        read_result(&hub, &id).metadata["approvals"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // A result that stopped has no program to approve.
+    let revision = hub.state(&tenant("acme")).unwrap().jobs.results[&id]
+        .content
+        .revision
+        .clone();
+    let stop = set_with(
+        &set_with(&manifest(&revision), "/outcome", json!("stop")),
+        "/job_id",
+        json!("bracket-op2"),
+    );
+    ok(import(&hub, &stop));
+    let stopped = result_id(&job(
+        &hub,
+        JobCommand::Run {
+            job: job_id("bracket-op2"),
+            version: None,
+        },
+    ));
+    let before = seq(&hub, "acme");
+    refused(
+        &approve(&hub, &mario, &stopped),
+        "stopped at verify, so it has no program to approve",
+    );
+    assert_eq!(seq(&hub, "acme"), before);
+    let read = read_result(&hub, &stopped);
+    assert_eq!(
+        allowed(&read, "approve")["reason"],
+        "The result stopped at verify, so it has no program to approve"
+    );
+    let live = hub.state(&tenant("acme")).unwrap();
+    assert_eq!(Hub::open(dir.path()).state(&tenant("acme")).unwrap(), live);
+    assert_eq!(hub.verify(&tenant("acme")).unwrap(), live);
+}
+
+#[test]
+fn a_hand_written_acceptance_or_approval_is_refused_on_replay_by_each_rule() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _engine, id, finding) = with_finding(dir.path());
+    let state = hub.state(&tenant("acme")).unwrap();
+    let content = &state.jobs.results[&id].content;
+    let manifest = content.manifest.clone();
+    let program = content.digests.program.clone().unwrap();
+    let acceptance = |result: &Digest, manifest: &Digest, finding: &Digest, reason: &str| {
+        JobEvent::JobFindingAccepted {
+            result: result.clone(),
+            manifest: manifest.clone(),
+            finding: finding.clone(),
+            reason: reason.into(),
+        }
+    };
+    let approval = |manifest: &Digest, program: &Digest| JobEvent::JobApproved {
+        result: id.clone(),
+        manifest: manifest.clone(),
+        program: program.clone(),
+    };
+    assert_eq!(
+        replay_check(&hub, &acceptance(&id, &manifest, &finding, "fine")),
+        "accepted"
+    );
+    assert_eq!(
+        replay_check(&hub, &approval(&manifest, &program)),
+        "accepted"
+    );
+    for (record, needle) in [
+        (
+            acceptance(&d("none"), &manifest, &finding, "fine"),
+            "job result",
+        ),
+        (
+            acceptance(&id, &d("other"), &finding, "fine"),
+            "is not the manifest of result",
+        ),
+        (acceptance(&id, &manifest, &d("other"), "fine"), "finding"),
+        (
+            acceptance(&id, &manifest, &finding, ""),
+            "acceptance reason is not valid: it is empty",
+        ),
+        (
+            approval(&d("other"), &program),
+            "is not the manifest of result",
+        ),
+        (
+            approval(&manifest, &d("other")),
+            "is not the program of result",
+        ),
+    ] {
+        let message = replay_check(&hub, &record);
+        assert!(message.contains(needle), "{needle:?}: {message}");
+    }
+    // Who made it is checked too: a staff member the policy does not name.
+    let bob = ActorId::parse("bob").unwrap();
+    for record in [
+        acceptance(&id, &manifest, &finding, "fine"),
+        approval(&manifest, &program),
+    ] {
+        let message = state
+            .jobs
+            .check_actor(&record, &bob, &state.products.sourcing)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            message.contains("bob is not a declared approver"),
+            "{message}"
+        );
+    }
+    // And on replay of the log: an acceptance written by bob is refused.
+    FsEventLog::new(dir.path())
+        .append(
+            &tenant("acme"),
+            &bob,
+            1_797_000_000_001,
+            EventKind::Job {
+                record: acceptance(&id, &manifest, &finding, "fine"),
+            },
+        )
+        .unwrap();
+    let error = TenantState::replay(&FsEventLog::new(dir.path()).read(&tenant("acme")).unwrap())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("bob is not a declared approver"), "{error}");
+    assert!(Hub::open(dir.path()).verify(&tenant("acme")).is_err());
+}
+
+#[test]
+fn a_named_person_records_the_four_qualification_steps_in_order_for_one_machine_and_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _engine, revision) = ready(dir.path());
+    policy(&hub, &["mario"]);
+    ok(import(&hub, &wrap(manifest(&revision), one_tool())));
+    let id = result_id(&ok(run(&hub)));
+    let mario = staff("acme");
+    let read = read_result(&hub, &id);
+    let qualification = &read.metadata["qualification"];
+    assert_eq!(qualification["status"], "incomplete");
+    assert_eq!(qualification["next_step"], 1);
+    assert_eq!(qualification["key"]["machine"], "mill-1");
+    assert_eq!(qualification["key"]["machine_profile_id"], "mill-1-profile");
+    assert_eq!(
+        qualification["key"]["machine_profile_digest"],
+        json!(d("profile mill-1-profile 1"))
+    );
+    assert_eq!(
+        qualification["steps"][0]["title"],
+        "Decoder agreement on the fixed test suite"
+    );
+    assert_eq!(allowed(&read, "qualify")["allowed"], true);
+    assert_eq!(allowed(&read, "qualify")["step"], 1);
+
+    let evidence: Vec<Digest> = (1..=4)
+        .map(|step| stored(&hub, &format!("qualification evidence {step}")))
+        .collect();
+    let before = seq(&hub, "acme");
+    refused(
+        &qualify(&hub, &mario, &id, 2, &evidence[1]),
+        "step 2 cannot be recorded before step 1; the steps are recorded in order, 1 to 4",
+    );
+    refused(
+        &qualify(&hub, &mario, &id, 5, &evidence[0]),
+        "step 5 is not one of 1 to 4",
+    );
+    refused(&qualify(&hub, &mario, &id, 1, &d("not stored")), "artifact");
+    refused(
+        &qualify(&hub, &as_actor("bob", "acme"), &id, 1, &evidence[0]),
+        "bob is not a declared approver in this tenant's sourcing policy, so cannot record a qualification step",
+    );
+    refused(
+        &qualify(&hub, &customer(), &id, 1, &evidence[0]),
+        "Machining jobs are staff-only.",
+    );
+    assert_eq!(seq(&hub, "acme"), before);
+
+    let first = ok(qualify(&hub, &mario, &id, 1, &evidence[0]));
+    assert_eq!(
+        first.summary,
+        "Recorded qualification step 1 of 4 (Decoder agreement on the fixed test suite) for shop machine mill-1 with profile mill-1-profile version 1 and post iso 1, as mario."
+    );
+    assert_eq!(
+        first.next_actions,
+        ["Record step 2 next: Supervised dry run in air at the machine."]
+    );
+    // Decision 3: each step is an attestation, not for real work before phase 5.
+    assert_eq!(first.findings, [harness_core::job::QUALIFY_BEFORE_PHASE_5]);
+    refused(
+        &qualify(&hub, &mario, &id, 1, &evidence[0]),
+        "step 1 is already recorded for mill-1 with this profile and post",
+    );
+    for step in 2..=4u8 {
+        ok(qualify(
+            &hub,
+            &mario,
+            &id,
+            step,
+            &evidence[usize::from(step) - 1],
+        ));
+    }
+    let read = read_result(&hub, &id);
+    let qualification = &read.metadata["qualification"];
+    assert_eq!(qualification["status"], "qualified");
+    assert_eq!(qualification["next_step"], Value::Null);
+    assert_eq!(qualification["steps"][3]["evidence"], json!(evidence[3]));
+    assert_eq!(qualification["steps"][3]["note"], "step 4 done");
+    assert_eq!(qualification["steps"][3]["by"], "mario");
+    assert_eq!(
+        allowed(&read, "qualify")["reason"],
+        "All four steps are recorded"
+    );
+    refused(
+        &qualify(&hub, &mario, &id, 4, &evidence[3]),
+        "step 4 is already recorded",
+    );
+
+    // Another version of the job on the same machine and profile shares
+    // the steps; a changed profile does not.
+    let mut changed = manifest(&revision);
+    changed["profile_version"] = json!("2");
+    ok(import(&hub, &wrap(changed, one_tool())));
+    let other = result_id(&ok(run(&hub)));
+    let read = read_result(&hub, &other);
+    assert_eq!(read.metadata["qualification"]["next_step"], 1);
+    assert_eq!(
+        read.metadata["qualification"]["key"]["machine_profile_version"],
+        "2"
+    );
+
+    let live = hub.state(&tenant("acme")).unwrap();
+    assert_eq!(live.jobs.qualifications.len(), 4);
+    assert_eq!(Hub::open(dir.path()).state(&tenant("acme")).unwrap(), live);
+    assert_eq!(hub.verify(&tenant("acme")).unwrap(), live);
+    // A damaged evidence file is found by verify.
+    let text = evidence[2].as_str();
+    let path = dir
+        .path()
+        .join("acme/artifacts")
+        .join(&text[..2])
+        .join(text);
+    std::fs::write(&path, b"changed").unwrap();
+    assert!(Hub::open(dir.path()).verify(&tenant("acme")).is_err());
+}
+
+#[test]
+fn a_qualification_counts_only_for_the_shop_machine_it_was_recorded_on_and_a_bare_job_has_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _engine, revision) = ready(dir.path());
+    policy(&hub, &["mario"]);
+    let mill2: harness_core::shop::MachineProfile = serde_json::from_value(json!({
+        "name": "mill-2", "travel_mm": [300.0, 200.0, 150.0], "materials": ["6061-T6"],
+        "tools": [{"diameter_mm": 6.0, "reach_mm": 20.0}]
+    }))
+    .unwrap();
+    ok(hub.execute(
+        &staff("shop"),
+        Command::DeclareMachineProfile { content: mill2 },
+    ));
+    ok(import(&hub, &wrap(manifest(&revision), one_tool())));
+    let on_mill1 = result_id(&ok(run(&hub)));
+    let mut on_mill2 = wrap(
+        set_with(&manifest(&revision), "/job_id", json!("bracket-op2")),
+        json!([]),
+    );
+    on_mill2["machine"] = json!("mill-2");
+    ok(import(&hub, &on_mill2));
+    let on_mill2 = result_id(&ok(job(
+        &hub,
+        JobCommand::Run {
+            job: job_id("bracket-op2"),
+            version: None,
+        },
+    )));
+    let evidence = stored(&hub, "decoder agreement report");
+    ok(qualify(&hub, &staff("acme"), &on_mill1, 1, &evidence));
+    assert_eq!(
+        read_result(&hub, &on_mill1).metadata["qualification"]["next_step"],
+        2
+    );
+    let read = read_result(&hub, &on_mill2);
+    assert_eq!(read.metadata["qualification"]["key"]["machine"], "mill-2");
+    assert_eq!(read.metadata["qualification"]["next_step"], 1);
+
+    // A bare manifest names no shop machine, so there is nothing to qualify.
+    let bare = set_with(&manifest(&revision), "/job_id", json!("bracket-bare"));
+    ok(import(&hub, &bare));
+    let bare = result_id(&ok(job(
+        &hub,
+        JobCommand::Run {
+            job: job_id("bracket-bare"),
+            version: None,
+        },
+    )));
+    let before = seq(&hub, "acme");
+    refused(
+        &qualify(&hub, &staff("acme"), &bare, 1, &evidence),
+        "job bracket-bare names no shop machine (a bare manifest), so there is no machine to qualify",
+    );
+    assert_eq!(seq(&hub, "acme"), before);
+    let read = read_result(&hub, &bare);
+    assert_eq!(read.metadata["qualification"]["status"], "no_machine");
+    assert_eq!(allowed(&read, "qualify")["allowed"], false);
+}
+
+#[test]
+fn a_hand_written_qualification_step_is_refused_on_replay_by_each_rule() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, engine, revision) = ready(dir.path());
+    policy(&hub, &["mario"]);
+    ok(import(&hub, &wrap(manifest(&revision), one_tool())));
+    let id = result_id(&ok(run(&hub)));
+    let evidence = stored(&hub, "decoder agreement report");
+    let profile = engine
+        .profile(&serde_json::to_vec(&json!({"manifest": {}})).unwrap())
+        .unwrap();
+    let key = harness_core::job::QualificationKey::new("mill-1".into(), profile);
+    let step = |key: &harness_core::job::QualificationKey,
+                step: u8,
+                evidence: &Digest,
+                note: Option<&str>| {
+        JobEvent::JobQualificationRecorded {
+            result: id.clone(),
+            key: key.clone(),
+            step,
+            evidence: evidence.clone(),
+            note: note.map(str::to_owned),
+        }
+    };
+    assert_eq!(
+        replay_check(&hub, &step(&key, 1, &evidence, None)),
+        "accepted"
+    );
+    let mut elsewhere = key.clone();
+    elsewhere.machine = "mill-2".into();
+    let mut blank = key.clone();
+    blank.dialect_id = " ".into();
+    for (record, needle) in [
+        (
+            step(&key, 2, &evidence, None),
+            "step 2 cannot be recorded before step 1",
+        ),
+        (
+            step(&key, 0, &evidence, None),
+            "step 0 is not one of 1 to 4",
+        ),
+        (step(&key, 1, &d("not stored"), None), "artifact"),
+        (
+            step(&key, 1, &evidence, Some("")),
+            "qualification note is not valid: it is empty",
+        ),
+        (
+            step(&elsewhere, 1, &evidence, None),
+            "it names shop machine mill-2, and the job of result",
+        ),
+        (
+            step(&blank, 1, &evidence, None),
+            "dialect id is not valid: it is empty",
+        ),
+    ] {
+        let message = replay_check(&hub, &record);
+        assert!(message.contains(needle), "{needle:?}: {message}");
+    }
+    let state = hub.state(&tenant("acme")).unwrap();
+    let message = state
+        .jobs
+        .check_actor(
+            &step(&key, 1, &evidence, None),
+            &ActorId::parse("bob").unwrap(),
+            &state.products.sourcing,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        message.contains("bob is not a declared approver"),
+        "{message}"
+    );
+}
+
+#[test]
+fn record_text_over_its_limit_a_blank_optional_field_and_qualify_with_no_engine_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _engine, id, finding) = with_finding(dir.path());
+    let mario = staff("acme");
+    let shop = staff("shop");
+    let evidence = stored(&hub, "decoder agreement report");
+    let (before, before_shop) = (seq(&hub, "acme"), seq(&hub, "shop"));
+    let long = "x".repeat(1025);
+    refused(
+        &accept(&hub, &mario, &id, &finding, &long),
+        "acceptance reason is not valid: exceeds maximum length of 1024 bytes",
+    );
+    refused(
+        &hub.execute(
+            &mario,
+            Command::Job(JobCommand::Qualify {
+                result: id.clone(),
+                step: 1,
+                evidence: evidence.clone(),
+                note: Some(long.clone()),
+            }),
+        ),
+        "qualification note is not valid: exceeds maximum length of 1024 bytes",
+    );
+    refused(
+        &hub.execute(
+            &mario,
+            Command::Job(JobCommand::Qualify {
+                result: id.clone(),
+                step: 1,
+                evidence: evidence.clone(),
+                note: Some(" ".into()),
+            }),
+        ),
+        "qualification note is not valid: it is empty",
+    );
+    let mut supplier = stock_spec();
+    supplier["supplier"] = json!(" ");
+    let mut stock_note = stock_spec();
+    stock_note["note"] = json!("");
+    let mut fixture_note = fixture_spec();
+    fixture_note["note"] = json!("  ");
+    let mut long_material = stock_spec();
+    long_material["material"] = json!("x".repeat(257));
+    refused(
+        &declare_stock(&hub, &shop, "bar-1", supplier),
+        "stock supplier is not valid: it is empty",
+    );
+    refused(
+        &declare_stock(&hub, &shop, "bar-1", stock_note),
+        "stock note is not valid: it is empty",
+    );
+    refused(
+        &declare_stock(&hub, &shop, "bar-1", long_material),
+        "stock material is not valid: exceeds maximum length of 256 bytes",
+    );
+    refused(
+        &declare_fixture(&hub, &shop, "vise-1", fixture_note),
+        "fixture note is not valid: it is empty",
+    );
+    // A hub with no engine cannot read the profile a step is keyed to.
+    let no_engine = Hub::with_clock(dir.path(), Box::new(FixedClock)).with_shop(tenant("shop"));
+    refused(
+        &qualify(&no_engine, &mario, &id, 1, &evidence),
+        "This hub has no CAM engine",
+    );
+    assert_eq!(seq(&hub, "acme"), before);
+    assert_eq!(seq(&hub, "shop"), before_shop);
+}
+
+#[test]
+fn a_manifest_whose_profile_cannot_be_read_leaves_the_result_read_standing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _engine, revision) = ready(dir.path());
+    policy(&hub, &["mario"]);
+    let mut unreadable = manifest(&revision);
+    unreadable["profile_version"] = json!("unreadable");
+    ok(import(&hub, &wrap(unreadable, one_tool())));
+    let id = result_id(&ok(run(&hub)));
+    let read = read_result(&hub, &id);
+    assert_eq!(read.metadata["state"], "clean");
+    assert_eq!(read.metadata["qualification"]["status"], "unknown");
+    assert_eq!(
+        read.metadata["qualification"]["status_text"],
+        "The machine profile of this result's manifest cannot be read: job manifest is not valid: its profile cannot be read"
+    );
+    let entry = allowed(&read, "qualify");
+    assert_eq!(entry["allowed"], false);
+    assert_eq!(
+        entry["reason"],
+        read.metadata["qualification"]["status_text"]
+    );
+    let evidence = stored(&hub, "decoder agreement report");
+    let before = seq(&hub, "acme");
+    refused(
+        &qualify(&hub, &staff("acme"), &id, 1, &evidence),
+        "its profile cannot be read",
+    );
+    assert_eq!(seq(&hub, "acme"), before);
+}
+
+// The release gate read, `job.gate` (page 21, step A2).
+
+/// A geometry worker that passes every file except one that says "broken".
+struct Shapes;
+
+impl harness_core::geometry::GeometryWorker for Shapes {
+    fn name(&self) -> &str {
+        "shapes"
+    }
+
+    fn version(&self) -> &str {
+        "1"
+    }
+
+    fn inspect(
+        &self,
+        input: &harness_core::geometry::GeometryInput<'_>,
+    ) -> Result<harness_core::geometry::GeometryReport, Error> {
+        let broken = String::from_utf8_lossy(input.bytes).contains("broken");
+        Ok(harness_core::geometry::GeometryReport {
+            method: "stand-in".into(),
+            source_unit: harness_core::LengthUnit::Millimetre,
+            valid: !broken,
+            findings: Vec::new(),
+            measurements: Some(harness_core::geometry::Measurements {
+                volume_mm3: 1000.0,
+                area_mm2: 600.0,
+                bbox_min_mm: [0.0; 3],
+                bbox_max_mm: [10.0; 3],
+            }),
+            features: Vec::new(),
+            thin_sections: Vec::new(),
+        })
+    }
+
+    fn render(&self, _: &harness_core::geometry::GeometryInput<'_>) -> Result<Vec<u8>, Error> {
+        Ok(Vec::new())
+    }
+}
+
+fn gate(hub: &Hub, id: &Digest) -> ToolResult {
+    ok(job(hub, JobCommand::Gate { result: id.clone() }))
+}
+
+fn export(hub: &Hub, id: &Digest) -> ToolResult {
+    job(hub, JobCommand::Export { result: id.clone() })
+}
+
+/// What either tenant holds: its sequence and its artifacts.
+fn holdings(hub: &Hub) -> (u64, u64, Vec<Digest>, Vec<Digest>) {
+    let acme = hub.state(&tenant("acme")).unwrap();
+    let shop = hub.state(&tenant("shop")).unwrap();
+    (
+        acme.seq,
+        shop.seq,
+        acme.artifacts.keys().cloned().collect(),
+        shop.artifacts.keys().cloned().collect(),
+    )
+}
+
+/// Exports `id` and requires a refusal that names `needle` in its summary or
+/// failures, holds no program text, and stores nothing in either tenant.
+fn export_refused(hub: &Hub, id: &Digest, needle: &str) -> ToolResult {
+    let before = holdings(hub);
+    let refusal = export(hub, id);
+    assert!(!refusal.ok, "the export was not refused: {refusal:#?}");
+    let words = format!("{}\n{}", refusal.summary, refusal.findings.join("\n"));
+    assert!(words.contains(needle), "{needle:?} not in:\n{words}");
+    assert!(
+        !refusal.metadata.contains_key("text"),
+        "a refusal holds no program text"
+    );
+    let answer = serde_json::to_string(&refusal).unwrap();
+    assert!(!answer.contains("program/"), "{answer}");
+    assert!(!answer.contains("SECRET"), "{answer}");
+    assert_eq!(holdings(hub), before, "a refused export stores nothing");
+    let state = hub.state(&tenant("acme")).unwrap();
+    if let Some(program) = state
+        .jobs
+        .results
+        .get(id)
+        .and_then(|found| found.content.digests.program.as_ref())
+    {
+        assert!(!state.artifacts.contains_key(program));
+        assert!(hub.artifact(&tenant("acme"), program).is_err());
+    }
+    refusal
+}
+
+fn check<'a>(read: &'a ToolResult, name: &str) -> &'a Value {
+    read.metadata["before_gate"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["check"] == name)
+        .unwrap_or_else(|| panic!("no check {name}"))
+}
+
+fn condition(read: &ToolResult, number: u8) -> &Value {
+    &read.metadata["conditions"][usize::from(number) - 1]
+}
+
+/// The hub's words for the failures of one condition.
+fn failure_texts(read: &ToolResult, number: u8) -> Vec<String> {
+    condition(read, number)["failures"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|failure| failure["text"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// The numbers of the conditions that failed.
+fn failed_conditions(read: &ToolResult) -> Vec<u64> {
+    read.metadata["conditions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|found| found["state"] == "failed")
+        .map(|found| found["number"].as_u64().unwrap())
+        .collect()
+}
+
+/// The checks before the gate that did not pass, with their state.
+fn checks_not_passed(read: &ToolResult) -> Vec<(String, String)> {
+    read.metadata["before_gate"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|found| found["state"] != "passed")
+        .map(|found| {
+            (
+                found["check"].as_str().unwrap().to_owned(),
+                found["state"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+fn inspect(hub: &Hub, revision: &Digest) {
+    ok(hub.execute(
+        &staff("acme"),
+        Command::InspectGeometry {
+            revision: revision.clone(),
+            role: "geometry".into(),
+            cross_check: None,
+        },
+    ));
+}
+
+/// A hub with a geometry worker, the shop floor, part bracket, mario named
+/// in the sourcing policy and the bracket's geometry inspected.
+fn gate_ready(dir: &Path) -> (Hub, StandIn, Digest) {
+    let engine = StandIn::default();
+    let hub = hub_with(dir, &engine).with_geometry(Box::new(Shapes));
+    shop_floor(&hub);
+    let revision = workspace(&hub, "bracket");
+    policy(&hub, &["mario"]);
+    inspect(&hub, &revision);
+    (hub, engine, revision)
+}
+
+/// Declares the stock and the fixture the sample manifest names.
+fn shop_records(hub: &Hub, stock: Value) {
+    ok(declare_stock(hub, &staff("shop"), "bar-6061", stock));
+    ok(declare_fixture(
+        hub,
+        &staff("shop"),
+        "vise-1",
+        fixture_spec(),
+    ));
+}
+
+/// Records the four qualification steps for a result's machine and profile.
+fn qualify_all(hub: &Hub, result: &Digest) {
+    for step in 1..=4 {
+        let evidence = stored(hub, &format!("qualification step {step} of {result}"));
+        ok(qualify(hub, &staff("acme"), result, step, &evidence));
+    }
+}
+
+/// Imports and runs `file`, then qualifies and approves the result.
+fn released_ready(hub: &Hub, file: &Value) -> Digest {
+    ok(import(hub, file));
+    let id = result_id(&ok(job(
+        hub,
+        JobCommand::Run {
+            job: job_id(file["manifest"]["job_id"].as_str().unwrap()),
+            version: None,
+        },
+    )));
+    qualify_all(hub, &id);
+    ok(approve(hub, &staff("acme"), &id));
+    id
+}
+
+/// Everything in place: the gate passes.
+fn passing(dir: &Path) -> (Hub, StandIn, Digest, Digest) {
+    let (hub, engine, revision) = gate_ready(dir);
+    shop_records(&hub, stock_spec());
+    let id = released_ready(&hub, &wrap(manifest(&revision), one_tool()));
+    (hub, engine, revision, id)
+}
+
+#[test]
+fn with_every_record_in_place_the_gate_passes_and_the_read_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, engine, revision, id) = passing(dir.path());
+    let before = (seq(&hub, "acme"), seq(&hub, "shop"));
+    let artifacts = hub.state(&tenant("acme")).unwrap().artifacts.len();
+    let read = gate(&hub, &id);
+    assert_eq!(read.metadata["passed"], true, "{read:#?}");
+    assert!(
+        read.summary.starts_with("The release gate passed"),
+        "{}",
+        read.summary
+    );
+    assert!(checks_not_passed(&read).is_empty(), "{read:#?}");
+    assert!(failed_conditions(&read).is_empty());
+    for number in 1..=8 {
+        assert_eq!(condition(&read, number)["state"], "passed");
+        assert_eq!(condition(&read, number)["number"], number);
+    }
+    assert_eq!(
+        condition(&read, 1)["title"],
+        "The revision has no open blocking requirement or question"
+    );
+    assert!(read.metadata["release_digest"].is_string());
+    assert_eq!(read.metadata["released"], false);
+    assert_eq!(read.metadata["needed"], json!([]));
+    // The read writes nothing, in either tenant.
+    assert_eq!((seq(&hub, "acme"), seq(&hub, "shop")), before);
+    assert_eq!(
+        hub.state(&tenant("acme")).unwrap().artifacts.len(),
+        artifacts
+    );
+    // The program text is made in memory and never put in the answer.
+    let content = &hub.state(&tenant("acme")).unwrap().jobs.results[&id].content;
+    let resolved = hub.artifact(&tenant("acme"), &content.manifest).unwrap();
+    let text = format!("program/{}/", Digest::of(&resolved));
+    assert!(!serde_json::to_string(&read).unwrap().contains(&text));
+    assert_eq!(read.metadata["program"], json!(content.digests.program));
+    assert_eq!(
+        condition(&read, 5)["inputs"]["made_again"],
+        json!(content.digests.program)
+    );
+
+    // The evidence the hub built from its records.
+    let evidence = engine.last_gate();
+    assert_eq!(evidence.tenant, tenant("acme"));
+    assert_eq!(evidence.revision_clearance.revision, revision);
+    assert_eq!(evidence.revision_clearance.open_blocking_requirements, 0);
+    assert!(evidence.geometry_check.passed);
+    let state = hub.state(&tenant("acme")).unwrap();
+    assert!(state
+        .evidence
+        .contains_key(&evidence.geometry_check.evidence_digest));
+    let shop = hub.state(&tenant("shop")).unwrap();
+    let stock = &shop.jobs.stock[&harness_core::StockId::parse("bar-6061").unwrap()];
+    assert_eq!(
+        evidence.shop_records.stock_records["bar-6061"],
+        stock.digest
+    );
+    assert_eq!(evidence.shop_records.tenant, tenant("acme"));
+    let t1 = shop
+        .tooling
+        .assembly(&ToolAssemblyId::parse("t1").unwrap())
+        .unwrap();
+    assert_eq!(evidence.shop_records.tool_records["t1"], t1.digest);
+    assert_eq!(
+        evidence
+            .shop_records
+            .fixture_records
+            .keys()
+            .collect::<Vec<_>>(),
+        ["vise-1"]
+    );
+    assert_eq!(
+        evidence.qualification.check_order_and_completeness(),
+        Ok(true)
+    );
+    assert_eq!(evidence.approvals.len(), 1);
+    assert_eq!(
+        evidence.approvals[0].approver,
+        ActorId::parse("mario").unwrap()
+    );
+    // Times in RFC 3339, from the hub's clock.
+    assert_eq!(
+        evidence.approvals[0].approved_at_utc,
+        "2026-12-11T14:40:00.000Z"
+    );
+
+    // Each action the hub would take now, with its reason when not.
+    let export = allowed(&read, "export");
+    assert_eq!(export["allowed"], true);
+    assert_eq!(export["reason"], Value::Null);
+    assert_eq!(allowed(&read, "approve")["allowed"], false);
+    assert_eq!(allowed(&read, "qualify")["allowed"], false);
+    assert_eq!(allowed(&read, "accept_finding")["allowed"], false);
+    let stock = allowed(&read, "declare_stock");
+    assert_eq!(stock["allowed"], false);
+    assert_eq!(stock["record_id"], "bar-6061");
+    assert_eq!(stock["tenant"], "shop");
+    assert_eq!(
+        stock["reason"],
+        "Stock bar-6061 is already declared in the shop, shop."
+    );
+    assert_eq!(allowed(&read, "declare_fixture")["record_id"], "vise-1");
+    assert_eq!(read.metadata["approvals"].as_array().unwrap().len(), 1);
+    assert_eq!(read.metadata["qualification"]["status"], "qualified");
+
+    // Customers are refused, as for every job command.
+    refused(
+        &hub.execute(&customer(), Command::Job(JobCommand::Gate { result: id })),
+        "staff-only",
+    );
+}
+
+#[test]
+fn with_no_records_the_gate_names_each_missing_one_and_offers_to_declare_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _engine, revision) = gate_ready(dir.path());
+    ok(import(&hub, &wrap(manifest(&revision), one_tool())));
+    let id = result_id(&ok(run(&hub)));
+    let read = gate(&hub, &id);
+    assert_eq!(read.metadata["passed"], false);
+    assert_eq!(failed_conditions(&read), [6, 7, 8]);
+    assert_eq!(
+        failure_texts(&read, 7),
+        [
+            "There is no stock record bar-6061 in the shop. Declare it there.",
+            "There is no fixture record vise-1 in the shop. Declare it there."
+        ]
+    );
+    assert_eq!(
+        failure_texts(&read, 6),
+        ["0 of 4 qualification steps are recorded for shop machine mill-1 with profile mill-1-profile version 1 and post iso 1; step 1 is next."]
+    );
+    assert_eq!(
+        failure_texts(&read, 8),
+        ["No named person has approved this manifest and program. A person named in the sourcing policy approves it."]
+    );
+    // The checks that need the stock record are not made, and say why.
+    assert_eq!(
+        checks_not_passed(&read),
+        [
+            ("machine_material".to_owned(), "not_checked".to_owned()),
+            ("cutting_material".to_owned(), "not_checked".to_owned()),
+            ("stock_size".to_owned(), "not_checked".to_owned()),
+        ]
+    );
+    assert_eq!(
+        check(&read, "stock_size")["text"],
+        "Not checked: there is no stock record bar-6061 in the shop. Declare it there."
+    );
+    let stock = allowed(&read, "declare_stock");
+    assert_eq!(stock["allowed"], true);
+    assert_eq!(stock["record_id"], "bar-6061");
+    assert_eq!(stock["tenant"], "shop");
+    let fixture = allowed(&read, "declare_fixture");
+    assert_eq!(
+        (fixture["allowed"].clone(), fixture["record_id"].clone()),
+        (json!(true), json!("vise-1"))
+    );
+    assert_eq!(allowed(&read, "approve")["allowed"], true);
+    assert_eq!(allowed(&read, "qualify")["allowed"], true);
+    assert_eq!(allowed(&read, "qualify")["step"], 1);
+    let export = allowed(&read, "export");
+    assert_eq!(export["allowed"], false);
+    assert_eq!(
+        export["reason"],
+        "The gate did not pass: conditions failed: 6, 7, 8."
+    );
+    assert_eq!(
+        read.summary,
+        format!("The release gate did not pass for result {id} of job bracket-op1: conditions failed: 6, 7, 8.")
+    );
+    assert!(read.ok);
+    // What is still needed, one line per failure, in the gate's words.
+    let needed: Vec<&str> = read.metadata["needed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|line| line.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        needed,
+        [
+            "Condition 6 (The machine profile version and post version are qualified): 0 of 4 qualification steps are recorded for shop machine mill-1 with profile mill-1-profile version 1 and post iso 1; step 1 is next.",
+            "Condition 7 (Tool, stock and fixture records exist for what the manifest names): There is no stock record bar-6061 in the shop. Declare it there.",
+            "Condition 7 (Tool, stock and fixture records exist for what the manifest names): There is no fixture record vise-1 in the shop. Declare it there.",
+            "Condition 8 (Required approvals are recorded): No named person has approved this manifest and program. A person named in the sourcing policy approves it.",
+        ]
+    );
+    // Export is refused with every failure, in the gate's words.
+    let refusal = export_refused(&hub, &id, "conditions failed: 6, 7, 8");
+    assert_eq!(
+        refusal.summary,
+        format!("Export refused for result {id} of job bracket-op1: conditions failed: 6, 7, 8. Nothing was exported or stored.")
+    );
+    assert_eq!(
+        refusal.findings,
+        [
+            "Condition 6 (The machine profile version and post version are qualified): 0 of 4 qualification steps are recorded for shop machine mill-1 with profile mill-1-profile version 1 and post iso 1; step 1 is next.",
+            "Condition 7 (Tool, stock and fixture records exist for what the manifest names): There is no stock record bar-6061 in the shop. Declare it there.",
+            "Condition 7 (Tool, stock and fixture records exist for what the manifest names): There is no fixture record vise-1 in the shop. Declare it there.",
+            "Condition 8 (Required approvals are recorded): No named person has approved this manifest and program. A person named in the sourcing policy approves it.",
+        ]
+    );
+    assert_eq!(refusal.metadata["conditions"], read.metadata["conditions"]);
+
+    // A named person outside the policy is told why they cannot approve.
+    let other = hub.execute(
+        &as_actor("sam", "acme"),
+        Command::Job(JobCommand::Gate { result: id.clone() }),
+    );
+    let reason = allowed(&other, "approve")["reason"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        reason.contains("sam is not a declared approver"),
+        "{reason}"
+    );
+
+    // Declaring the records clears condition 7 and the record checks.
+    shop_records(&hub, stock_spec());
+    let read = gate(&hub, &id);
+    assert_eq!(failed_conditions(&read), [6, 8]);
+    assert!(checks_not_passed(&read).is_empty());
+}
+
+/// A hub after one run of the sample job, changed by `change`, with `stock`
+/// declared: qualified and approved when the run finished.
+struct Case {
+    _dir: tempfile::TempDir,
+    hub: Hub,
+    engine: StandIn,
+    revision: Digest,
+    id: Digest,
+}
+
+impl Case {
+    fn new(change: impl Fn(Value) -> Value, stock: Value) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let (hub, engine, revision) = gate_ready(dir.path());
+        shop_records(&hub, stock);
+        ok(import(&hub, &change(wrap(manifest(&revision), one_tool()))));
+        let id = result_id(&ok(run(&hub)));
+        let finished = hub.state(&tenant("acme")).unwrap().jobs.results[&id]
+            .content
+            .stopped
+            .is_none();
+        if finished {
+            qualify_all(&hub, &id);
+            ok(approve(&hub, &staff("acme"), &id));
+        }
+        Self {
+            _dir: dir,
+            hub,
+            engine,
+            revision,
+            id,
+        }
+    }
+
+    fn sample() -> Self {
+        Self::new(|file| file, stock_spec())
+    }
+
+    fn gate(&self) -> ToolResult {
+        gate(&self.hub, &self.id)
+    }
+
+    fn export_refused(&self, needle: &str) -> ToolResult {
+        export_refused(&self.hub, &self.id, needle)
+    }
+}
+
+/// Sets `key` of the job file's manifest.
+fn with_key(key: &'static str, value: Value) -> impl Fn(Value) -> Value {
+    move |mut file| {
+        file["manifest"][key] = value.clone();
+        file
+    }
+}
+
+fn stock_of(size: [f64; 3], material: &str) -> Value {
+    json!({"material": material, "shape": {"kind": "box", "size_mm": size}})
+}
+
+/// The one check before the gate that failed, with its text.
+fn the_failed_check(read: &ToolResult) -> (String, String) {
+    let failed: Vec<&Value> = read.metadata["before_gate"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|found| found["state"] == "failed")
+        .collect();
+    assert_eq!(failed.len(), 1, "{:#?}", read.metadata["before_gate"]);
+    (
+        failed[0]["check"].as_str().unwrap().to_owned(),
+        failed[0]["text"].as_str().unwrap().to_owned(),
+    )
+}
+
+#[test]
+fn a_stopped_result_has_no_program_so_the_gate_is_not_run() {
+    let case = Case::new(with_key("outcome", json!("stop")), stock_spec());
+    let read = case.gate();
+    assert_eq!(read.metadata["passed"], false);
+    assert_eq!(
+        the_failed_check(&read),
+        (
+            "finished".to_owned(),
+            "The result stopped at verify before stage 8, so there is no program. Fix the job and run it again.".to_owned()
+        )
+    );
+    assert_eq!(check(&read, "program_unchanged")["state"], "not_checked");
+    for number in 1..=8 {
+        assert_eq!(condition(&read, number)["state"], "not_run");
+        assert_eq!(
+            condition(&read, number)["text"],
+            "The result has no program, so the gate was not run."
+        );
+    }
+    assert_eq!(
+        allowed(&read, "export")["reason"],
+        "The gate did not pass: checks failed: Finished; The result has no program, so the gate was not run."
+    );
+    // A stopped result cannot be exported.
+    case.export_refused("Finished: The result stopped at verify before stage 8");
+}
+
+#[test]
+fn a_newer_job_version_or_part_revision_fails_its_check() {
+    let case = Case::sample();
+    // A second version of the job.
+    ok(import(
+        &case.hub,
+        &with_key("moves", json!(11))(wrap(manifest(&case.revision), one_tool())),
+    ));
+    let read = case.gate();
+    let (name, text) = the_failed_check(&read);
+    assert_eq!(name, "latest_version");
+    assert!(
+        text.starts_with("A newer version of job bracket-op1 was imported ("),
+        "{text}"
+    );
+    assert!(text.ends_with("). Run the newest version."), "{text}");
+    case.export_refused("Latest version: A newer version of job bracket-op1 was imported");
+
+    let case = Case::sample();
+    let added = ok(case.hub.execute(
+        &staff("acme"),
+        Command::AddArtifact {
+            bytes: b"solid bracket, revised".to_vec(),
+            media_type: "model/step".into(),
+            name: Some("bracket-b.step".into()),
+        },
+    ));
+    ok(case.hub.execute(
+        &staff("acme"),
+        Command::CreateRevision {
+            part: PartId::parse("bracket").unwrap(),
+            parent: Some(case.revision.clone()),
+            artifacts: BTreeMap::from([("geometry".to_owned(), added.artifacts[0].clone())]),
+            material: Some("6061-T6".into()),
+            quantity: Some(1),
+            units: BTreeMap::new(),
+        },
+    ));
+    assert_eq!(
+        the_failed_check(&case.gate()),
+        (
+            "latest_revision".to_owned(),
+            "A newer revision of part bracket was recorded. Import the job for the newest revision and run it.".to_owned()
+        )
+    );
+    case.export_refused("Latest revision: A newer revision of part bracket was recorded.");
+}
+
+#[test]
+fn a_bare_manifest_names_no_shop_machine_and_can_never_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _engine, revision) = gate_ready(dir.path());
+    shop_records(&hub, stock_spec());
+    ok(import(
+        &hub,
+        &set_with(&manifest(&revision), "/job_id", json!("bracket-bare")),
+    ));
+    let id = result_id(&ok(job(
+        &hub,
+        JobCommand::Run {
+            job: job_id("bracket-bare"),
+            version: None,
+        },
+    )));
+    ok(approve(&hub, &staff("acme"), &id));
+    let read = gate(&hub, &id);
+    assert_eq!(
+        the_failed_check(&read),
+        (
+            "shop_machine".to_owned(),
+            "The job names no shop machine (a bare manifest), so it can never be exported."
+                .to_owned()
+        )
+    );
+    assert_eq!(
+        check(&read, "travel")["text"],
+        "Not checked: the job names no shop machine."
+    );
+    assert_eq!(check(&read, "machine_material")["state"], "not_checked");
+    assert_eq!(failed_conditions(&read), [6]);
+    assert_eq!(
+        failure_texts(&read, 6),
+        ["The job names no shop machine, so no qualification counts for it."]
+    );
+    export_refused(
+        &hub,
+        &id,
+        "Shop machine: The job names no shop machine (a bare manifest), so it can never be exported.",
+    );
+    // A hand-written release of it is refused on replay, though it is
+    // approved and names four stored, different files.
+    let files: Vec<Digest> = (0..4)
+        .map(|n| stored(&hub, &format!("{{\"bare file\": {n}}}")))
+        .collect();
+    let program = hub.state(&tenant("acme")).unwrap().jobs.results[&id]
+        .content
+        .digests
+        .program
+        .clone()
+        .unwrap();
+    let message = replay_check(
+        &hub,
+        &JobEvent::JobReleased {
+            result: id.clone(),
+            release: files[0].clone(),
+            program,
+            evidence: files[1].clone(),
+            sheet: files[2].clone(),
+            shop: tenant("shop"),
+            engine: 1,
+        },
+    );
+    assert!(
+        message.contains(
+            "job bracket-bare names no shop machine (a bare manifest), so it can never be released"
+        ),
+        "{message}"
+    );
+}
+
+#[test]
+fn a_tool_changed_since_the_run_fails_library_unchanged() {
+    let case = Case::sample();
+    ok(measure(&case.hub, 70.02));
+    assert_eq!(
+        the_failed_check(&case.gate()),
+        (
+            "library_unchanged".to_owned(),
+            "The tool library changed since this result: t1 was measured again. Run the job again."
+                .to_owned()
+        )
+    );
+    case.export_refused(
+        "Library unchanged: The tool library changed since this result: t1 was measured again.",
+    );
+}
+
+#[test]
+fn a_tool_that_no_longer_passes_the_tool_check_is_left_out_of_condition_7() {
+    let case = Case::sample();
+    ok(tooling(
+        &case.hub,
+        json!({"kind": "unload", "arguments": {"assembly": "t1"}}),
+    ));
+    let read = case.gate();
+    assert_eq!(
+        failure_texts(&read, 7),
+        ["Tool t1 does not pass the tool check on mill-1 now, so it does not count. The Tools tab says why."]
+    );
+    assert!(case.engine.last_gate().shop_records.tool_records.is_empty());
+    case.export_refused("Tool t1 does not pass the tool check on mill-1 now");
+}
+
+#[test]
+fn a_result_of_an_older_engine_passes_only_after_a_recheck_under_the_new_one_agrees() {
+    let case = Case::sample();
+    case.engine.0.lock().unwrap().revision = 2;
+    assert_eq!(
+        the_failed_check(&case.gate()),
+        (
+            "engine_unchanged".to_owned(),
+            "This result was made by an older engine (revision 1; revision 2 is in force). Run the job again, or recheck it under the engine in force.".to_owned()
+        )
+    );
+    case.export_refused("Engine unchanged: This result was made by an older engine (revision 1; revision 2 is in force).");
+    // A recheck under the new engine that does not agree is no help.
+    case.engine.0.lock().unwrap().salt = "build-2".into();
+    let differed = ok(job(
+        &case.hub,
+        JobCommand::Recheck {
+            result: case.id.clone(),
+        },
+    ));
+    assert_eq!(differed.metadata["agreed"], false);
+    case.export_refused("Engine unchanged: This result was made by an older engine (revision 1; revision 2 is in force).");
+    case.engine.0.lock().unwrap().salt = String::new();
+    ok(job(
+        &case.hub,
+        JobCommand::Recheck {
+            result: case.id.clone(),
+        },
+    ));
+    let read = case.gate();
+    assert_eq!(read.metadata["passed"], true, "{read:#?}");
+    assert_eq!(
+        check(&read, "engine_unchanged")["text"],
+        "Made by engine revision 1; a recheck under revision 2, the one in force, agreed."
+    );
+    // The same result exports once a recheck under the engine in force agreed.
+    let released = ok(export(&case.hub, &case.id));
+    assert_eq!(released.metadata["released"], true);
+}
+
+#[test]
+fn a_program_that_posts_differently_fails_program_unchanged_and_condition_5_and_is_never_shown() {
+    let case = Case::sample();
+    let secret = "G0 X0 Y0 (SECRET PROGRAM TEXT)";
+    case.engine.0.lock().unwrap().repost = Some(secret.into());
+    let read = case.gate();
+    assert_eq!(
+        the_failed_check(&read),
+        (
+            "program_unchanged".to_owned(),
+            "The program made again does not match the verified program. Nothing was exported."
+                .to_owned()
+        )
+    );
+    // The approval names the recorded program, not the one made again, so
+    // condition 8 fails as well, as it does in the real gate.
+    assert_eq!(failed_conditions(&read), [5, 8]);
+    assert_eq!(
+        condition(&read, 8)["failures"][0]["gate"]["component"],
+        "release_approval.program_digest"
+    );
+    assert_eq!(
+        condition(&read, 5)["failures"][0]["kind"],
+        "stale_or_mismatched_hash"
+    );
+    assert_eq!(
+        condition(&read, 5)["inputs"]["made_again"],
+        json!(Digest::of(secret.as_bytes()))
+    );
+    assert!(!serde_json::to_string(&read).unwrap().contains("SECRET"));
+    case.export_refused(
+        "Program unchanged: The program made again does not match the verified program.",
+    );
+}
+
+#[test]
+fn travel_is_matched_by_axis_name_and_an_axis_longer_than_the_travel_fails() {
+    let axes = |spans: Value| with_key("axes", spans);
+    // A span equal to the travel fits.
+    let read = Case::new(
+        axes(json!([{"name": "X", "span_mm": 300.0}, {"name": "Y", "span_mm": 200.0}])),
+        stock_spec(),
+    )
+    .gate();
+    assert_eq!(read.metadata["passed"], true, "{read:#?}");
+    assert_eq!(
+        check(&read, "travel")["text"],
+        "Every linear axis of profile mill-1-profile fits shop machine mill-1's travel (X 300 mm, Y 200 mm, Z 150 mm)."
+    );
+    let read = Case::new(
+        axes(json!([{"name": "Y", "span_mm": 200.5}, {"name": "A", "span_mm": 10.0}])),
+        stock_spec(),
+    )
+    .gate();
+    assert_eq!(
+        the_failed_check(&read),
+        (
+            "travel".to_owned(),
+            "Shop machine mill-1: axis Y of profile mill-1-profile spans 200.5 mm, longer than the machine's Y travel of 200 mm; axis A of profile mill-1-profile is not X, Y or Z, so it cannot be matched with the machine's travel.".to_owned()
+        )
+    );
+    Case::new(axes(json!([{"name": "Y", "span_mm": 200.5}])), stock_spec()).export_refused(
+        "Travel: Shop machine mill-1: axis Y of profile mill-1-profile spans 200.5 mm",
+    );
+    let read = Case::new(axes(json!([])), stock_spec()).gate();
+    assert_eq!(
+        the_failed_check(&read).1,
+        "Profile mill-1-profile names no linear axis, so its travel cannot be checked against shop machine mill-1."
+    );
+}
+
+#[test]
+fn the_stock_material_must_be_one_the_machine_takes_and_the_one_cut() {
+    let case = Case::new(
+        with_key("material", json!("7075-T6")),
+        stock_of([40.0, 30.0, 12.0], "7075-T6"),
+    );
+    case.export_refused(
+        "Machine material: Stock material 7075-T6 is not one shop machine mill-1 takes",
+    );
+    let read = case.gate();
+    assert_eq!(
+        the_failed_check(&read),
+        (
+            "machine_material".to_owned(),
+            "Stock material 7075-T6 is not one shop machine mill-1 takes (6061-T6).".to_owned()
+        )
+    );
+    assert_eq!(check(&read, "cutting_material")["state"], "passed");
+
+    let case = Case::new(with_key("material", json!("6061-T651")), stock_spec());
+    case.export_refused("Cutting material: The manifest's cutting material is 6061-T651");
+    let read = case.gate();
+    assert_eq!(
+        the_failed_check(&read),
+        (
+            "cutting_material".to_owned(),
+            "The manifest's cutting material is 6061-T651, and stock record bar-6061 is 6061-T6."
+                .to_owned()
+        )
+    );
+    let read = Case::new(with_key("material", Value::Null), stock_spec()).gate();
+    assert_eq!(read.metadata["passed"], true, "{read:#?}");
+    assert_eq!(
+        check(&read, "cutting_material")["text"],
+        "The manifest gives no material_cutting, so there is nothing to compare."
+    );
+}
+
+#[test]
+fn the_stock_size_agrees_within_a_hundredth_of_a_millimetre_on_the_gate_and_the_sheet() {
+    let size = |value: Value| with_key("stock_size", value);
+    let case = Case::new(
+        size(json!({"kind": "box", "size_mm": [40.009, 30.0, 12.0]})),
+        stock_spec(),
+    );
+    let read = case.gate();
+    assert_eq!(read.metadata["passed"], true, "{read:#?}");
+    let agrees = "The manifest's stock, 40.009 by 30 by 12 mm, agrees with stock record bar-6061, 40 by 30 by 12 mm, within 0.01 mm.";
+    assert_eq!(check(&read, "stock_size")["text"], agrees);
+    let page = ok(sheet(&case.hub, &case.id));
+    assert_eq!(page.metadata["sheet"]["stock"]["agreement"], true);
+    assert_eq!(page.metadata["sheet"]["stock"]["agreement_text"], agrees);
+
+    let case = Case::new(
+        size(json!({"kind": "box", "size_mm": [40.011, 30.0, 12.0]})),
+        stock_spec(),
+    );
+    let differs = "The manifest's stock is 40.011 by 30 by 12 mm and stock record bar-6061 is 40 by 30 by 12 mm: X differs by 0.011 mm, more than 0.01 mm.";
+    assert_eq!(
+        the_failed_check(&case.gate()),
+        ("stock_size".to_owned(), differs.to_owned())
+    );
+    case.export_refused(&format!("Stock size: {differs}"));
+    let page = ok(sheet(&case.hub, &case.id));
+    assert_eq!(page.metadata["sheet"]["stock"]["agreement"], false);
+    assert_eq!(page.metadata["sheet"]["stock"]["agreement_text"], differs);
+
+    let read = Case::new(
+        size(json!({"kind": "round_bar", "diameter_mm": 40.0, "length_mm": 12.0})),
+        stock_spec(),
+    )
+    .gate();
+    assert_eq!(
+        the_failed_check(&read).1,
+        "The manifest's stock is a round bar and stock record bar-6061 is a box."
+    );
+
+    // A version imported before sizes were recorded fails closed.
+    let case = Case::new(size(Value::Null), stock_spec());
+    assert_eq!(
+        the_failed_check(&case.gate()).1,
+        "This job version was imported before stock sizes were recorded. Import the job file again."
+    );
+    let page = ok(sheet(&case.hub, &case.id));
+    assert_eq!(page.metadata["sheet"]["stock"]["agreement"], Value::Null);
+}
+
+#[test]
+fn an_open_question_or_a_geometry_inspection_that_did_not_pass_fails_conditions_1_and_2() {
+    let case = Case::sample();
+    let raised = ok(case.hub.execute(
+        &staff("acme"),
+        Command::RaiseQuestion {
+            content: serde_json::from_value(json!({"part": "bracket",
+                "text": "Which face is the datum?",
+                "source": {"from": "stated", "by": "mario", "text": "Which face is the datum?"}}))
+            .unwrap(),
+        },
+    ));
+    let read = case.gate();
+    assert_eq!(failed_conditions(&read), [1]);
+    assert_eq!(
+        failure_texts(&read, 1),
+        ["The part has 0 requirement(s) no named person has confirmed and 1 unanswered question(s). Confirm or answer each, then read the gate again."]
+    );
+    assert_eq!(condition(&read, 1)["inputs"]["open_questions"], 1);
+    case.export_refused("Condition 1 (The revision has no open blocking requirement or question): The part has 0 requirement(s)");
+    let question = Digest::parse(raised.metadata["question"].as_str().unwrap()).unwrap();
+    ok(case.hub.execute(
+        &staff("acme"),
+        Command::AnswerQuestion {
+            question,
+            answer: "The bottom face.".into(),
+        },
+    ));
+    assert!(failed_conditions(&case.gate()).is_empty());
+
+    // No inspection recorded, then one that did not pass.
+    let dir = tempfile::tempdir().unwrap();
+    let engine = StandIn::default();
+    let hub = hub_with(dir.path(), &engine).with_geometry(Box::new(Shapes));
+    shop_floor(&hub);
+    policy(&hub, &["mario"]);
+    shop_records(&hub, stock_spec());
+    let revision = workspace(&hub, "broken");
+    let id = released_ready(&hub, &wrap(manifest(&revision), one_tool()));
+    let read = gate(&hub, &id);
+    assert_eq!(failed_conditions(&read), [2]);
+    assert_eq!(
+        failure_texts(&read, 2),
+        [format!(
+            "No geometry inspection is recorded for revision {revision}. Inspect its geometry."
+        )]
+    );
+    assert!(!engine.last_gate().geometry_check.passed);
+    export_refused(
+        &hub,
+        &id,
+        "Condition 2 (Geometry checks passed): No geometry inspection is recorded",
+    );
+    inspect(&hub, &revision);
+    let read = gate(&hub, &id);
+    let text = &failure_texts(&read, 2)[0];
+    assert!(
+        text.starts_with(&format!(
+            "The latest geometry inspection of revision {revision} ("
+        )) && text.ends_with(") did not pass."),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_blocking_finding_passes_condition_4_only_once_accepted_and_an_uncertain_one_never() {
+    let case = Case::new(with_key("outcome", json!("findings")), stock_spec());
+    let read = case.gate();
+    assert_eq!(failed_conditions(&read), [4]);
+    assert_eq!(
+        condition(&read, 4)["failures"][0]["kind"],
+        "unaccepted_finding"
+    );
+    case.export_refused("conditions failed: 4");
+    assert_eq!(allowed(&read, "accept_finding")["allowed"], true);
+    let finding = hub_finding(&case.hub, &case.id);
+    ok(accept(
+        &case.hub,
+        &staff("acme"),
+        &case.id,
+        &finding,
+        "Light passes; checked by hand.",
+    ));
+    let read = case.gate();
+    assert_eq!(read.metadata["passed"], true, "{read:#?}");
+    assert_eq!(read.metadata["acceptances"][0]["finding"], json!(finding));
+    assert_eq!(case.engine.last_gate().acceptances.len(), 1);
+
+    let case = Case::new(with_key("outcome", json!("uncertain")), stock_spec());
+    let read = case.gate();
+    assert_eq!(failed_conditions(&read), [4]);
+    assert_eq!(
+        condition(&read, 4)["failures"][0]["kind"],
+        "uncertain_finding_cannot_be_released"
+    );
+    case.export_refused("conditions failed: 4");
+}
+
+fn hub_finding(hub: &Hub, id: &Digest) -> Digest {
+    hub.state(&tenant("acme")).unwrap().jobs.results[id]
+        .content
+        .findings[0]
+        .id
+        .clone()
+}
+
+#[test]
+fn a_qualification_on_another_shop_machine_does_not_count_and_a_typed_tool_has_no_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, engine, revision) = gate_ready(dir.path());
+    shop_records(&hub, stock_spec());
+    let mill2: harness_core::shop::MachineProfile = serde_json::from_value(json!({
+        "name": "mill-2", "travel_mm": [300.0, 200.0, 150.0], "materials": ["6061-T6"],
+        "tools": [{"diameter_mm": 6.0, "reach_mm": 20.0}]
+    }))
+    .unwrap();
+    ok(hub.execute(
+        &staff("shop"),
+        Command::DeclareMachineProfile { content: mill2 },
+    ));
+    let mut on_mill2 = wrap(
+        set_with(&manifest(&revision), "/job_id", json!("bracket-op2")),
+        json!([]),
+    );
+    on_mill2["machine"] = json!("mill-2");
+    let qualified = released_ready(&hub, &on_mill2);
+    assert_eq!(gate(&hub, &qualified).metadata["passed"], true);
+    ok(import(&hub, &wrap(manifest(&revision), one_tool())));
+    let id = result_id(&ok(run(&hub)));
+    ok(approve(&hub, &staff("acme"), &id));
+    let read = gate(&hub, &id);
+    assert_eq!(failed_conditions(&read), [6]);
+    assert_eq!(condition(&read, 6)["inputs"]["key"]["machine"], "mill-1");
+    assert_eq!(condition(&read, 6)["inputs"]["next_step"], 1);
+    assert_eq!(
+        engine.last_gate().qualification.decoder_suite_evidence,
+        None
+    );
+    export_refused(&hub, &id, "Condition 6 (The machine profile version and post version are qualified): 0 of 4 qualification steps are recorded for shop machine mill-1");
+
+    let typed = set_with(
+        &with_key("job_id", json!("bracket-typed"))(wrap(manifest(&revision), one_tool())),
+        "/manifest/typed_tools",
+        json!([{"record_id": "typed-1", "tool_number": 2}]),
+    );
+    let id = released_ready(&hub, &typed);
+    let read = gate(&hub, &id);
+    assert_eq!(failed_conditions(&read), [7]);
+    assert_eq!(
+        failure_texts(&read, 7),
+        ["Tool typed-1 is typed in the manifest, not taken from the tool library, so it has no shop record. A job with a typed tool cannot be exported."]
+    );
+    export_refused(&hub, &id, "Tool typed-1 is typed in the manifest");
+}
+
+#[test]
+fn with_no_shop_set_the_gate_says_so_and_checks_nothing_it_needs_the_shop_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_hub, engine, revision) = gate_ready(dir.path());
+    let hub = hub_with(dir.path(), &engine).with_geometry(Box::new(Shapes));
+    shop_records(&hub, stock_spec());
+    let id = released_ready(&hub, &wrap(manifest(&revision), one_tool()));
+    let no_shop =
+        Hub::with_clock(dir.path(), Box::new(FixedClock)).with_cam(Box::new(engine.clone()));
+    let read_id = id.clone();
+    let read = ok(no_shop.execute(
+        &staff("acme"),
+        Command::Job(JobCommand::Gate { result: id }),
+    ));
+    assert_eq!(read.metadata["passed"], false);
+    assert_eq!(read.metadata["shop"], Value::Null);
+    assert_eq!(check(&read, "shop")["state"], "failed");
+    assert_eq!(check(&read, "shop")["text"], harness_core::job::NO_SHOP);
+    for name in ["library_unchanged", "shop_machine", "travel", "stock_size"] {
+        assert_eq!(check(&read, name)["state"], "not_checked", "{name}");
+    }
+    assert_eq!(failed_conditions(&read), [7]);
+    assert_eq!(
+        failure_texts(&read, 7),
+        [
+            "The stock record bar-6061 is not checked: no shop is set.",
+            "The fixture record vise-1 is not checked: no shop is set.",
+            "The tool record t1 is not checked: no shop is set.",
+        ]
+    );
+    assert_eq!(
+        allowed(&read, "declare_stock")["reason"],
+        harness_core::job::NO_SHOP
+    );
+    export_refused(
+        &no_shop,
+        &read_id,
+        &format!("Shop set: {}", harness_core::job::NO_SHOP),
+    );
+}
+
+#[test]
+fn a_rerun_after_a_re_measure_is_a_new_manifest_that_the_old_approval_does_not_cover() {
+    let case = Case::sample();
+    ok(measure(&case.hub, 70.02));
+    let rerun = result_id(&ok(run(&case.hub)));
+    let read = gate(&case.hub, &rerun);
+    assert!(checks_not_passed(&read).is_empty(), "{read:#?}");
+    // The qualification is keyed to the profile, not the manifest, so it holds.
+    assert_eq!(failed_conditions(&read), [8]);
+    assert!(case.engine.last_gate().approvals.is_empty());
+    export_refused(
+        &case.hub,
+        &rerun,
+        "Condition 8 (Required approvals are recorded): No named person has approved",
+    );
+    // The old result is refused too: its manifest is not the library's now.
+    case.export_refused("Library unchanged: The tool library changed since this result");
+    ok(approve(&case.hub, &staff("acme"), &rerun));
+    assert_eq!(gate(&case.hub, &rerun).metadata["passed"], true);
+    ok(export(&case.hub, &rerun));
+}
+
+#[test]
+fn a_gate_is_not_run_when_the_profile_cannot_be_read_or_the_program_cannot_be_made_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, engine, revision) = gate_ready(dir.path());
+    shop_records(&hub, stock_spec());
+    ok(import(
+        &hub,
+        &with_key("profile_version", json!("unreadable"))(wrap(manifest(&revision), one_tool())),
+    ));
+    let id = result_id(&ok(run(&hub)));
+    ok(approve(&hub, &staff("acme"), &id));
+    let read = gate(&hub, &id);
+    assert_eq!(read.metadata["passed"], false);
+    let why = "The machine profile of this result's manifest cannot be read, so the gate was not run: job manifest is not valid: its profile cannot be read.";
+    for number in 1..=8 {
+        assert_eq!(condition(&read, number)["state"], "not_run");
+        assert_eq!(condition(&read, number)["text"], why);
+    }
+    assert_eq!(read.metadata["not_run"], why);
+    assert_eq!(
+        allowed(&read, "export")["reason"],
+        format!("The gate did not pass: {}.", why.trim_end_matches('.'))
+    );
+    assert!(engine.0.lock().unwrap().gates.is_empty());
+    export_refused(&hub, &id, why);
+
+    let case = Case::sample();
+    let gates = case.engine.0.lock().unwrap().gates.len();
+    case.engine.0.lock().unwrap().post_fails = true;
+    let read = case.gate();
+    assert_eq!(
+        the_failed_check(&read),
+        (
+            "program_unchanged".to_owned(),
+            "The program could not be made again: program is not valid: the post cannot be run."
+                .to_owned()
+        )
+    );
+    for number in 1..=8 {
+        assert_eq!(
+            condition(&read, number)["text"],
+            "The program could not be made again, so the gate was not run."
+        );
+    }
+    // A program that cannot be made again never reaches the gate.
+    assert_eq!(case.engine.0.lock().unwrap().gates.len(), gates);
+    case.export_refused("Program unchanged: The program could not be made again");
+}
+
+// Step A2, last part, and step C: export.
+
+/// The events tenant acme appended after `after`.
+fn events_after(dir: &Path, after: u64) -> Vec<harness_core::event::Event> {
+    FsEventLog::new(dir)
+        .read(&tenant("acme"))
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.body.seq > after)
+        .collect()
+}
+
+fn header_value(sheet: &Value, label: &str) -> Value {
+    sheet["header"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["label"] == label)
+        .map(|row| row["value"].clone())
+        .unwrap_or(Value::Null)
+}
+
+#[test]
+fn export_stores_the_program_release_evidence_and_sheet_in_one_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _engine, _revision, id) = passing(dir.path());
+    let state = hub.state(&tenant("acme")).unwrap();
+    let content = state.jobs.results[&id].content.clone();
+    let program = content.digests.program.clone().unwrap();
+    // Before release no reader gives the program.
+    assert!(!state.artifacts.contains_key(&program));
+    assert!(hub.artifact(&tenant("acme"), &program).is_err());
+    let before_sheet = ok(sheet(&hub, &id));
+    assert_eq!(before_sheet.metadata["released"], false);
+    // Every job read before release, to search for the text once it is known.
+    let job_name = job_id("bracket-op1");
+    let reads_before = [
+        gate(&hub, &id),
+        ok(job(&hub, JobCommand::List)),
+        ok(job(
+            &hub,
+            JobCommand::Show {
+                job: job_name,
+                version: None,
+            },
+        )),
+        ok(job(&hub, JobCommand::ShowResult { result: id.clone() })),
+        before_sheet.clone(),
+    ];
+    let shop_seq = seq(&hub, "shop");
+    let acme_seq = seq(&hub, "acme");
+
+    let released = ok(export(&hub, &id));
+    let text = released.metadata["text"].as_str().unwrap().to_owned();
+    assert_eq!(Digest::of(text.as_bytes()), program);
+    for answer in &reads_before {
+        assert!(
+            !serde_json::to_string(answer).unwrap().contains(&text),
+            "a read before release held the program: {answer:#?}"
+        );
+    }
+    assert_eq!(released.metadata["program"], json!(program));
+    assert_eq!(released.metadata["released"], true);
+    assert_eq!(released.metadata["released_at"], "2026-12-11T14:40:00.000Z");
+    assert_eq!(released.metadata["by"], "mario");
+    assert_eq!(
+        released.summary,
+        format!(
+            "Released job bracket-op1, result {id}: program {program} (1 lines), release {}, at 2026-12-11T14:40:00.000Z.",
+            released.metadata["release_digest"].as_str().unwrap()
+        )
+    );
+
+    // One commit: four stored files, then job_released, at one time.
+    let appended = events_after(dir.path(), acme_seq);
+    assert_eq!(appended.len(), 5, "{appended:#?}");
+    assert!(appended
+        .iter()
+        .all(|event| event.body.at_ms == 1_797_000_000_000));
+    let EventKind::Job {
+        record:
+            JobEvent::JobReleased {
+                result,
+                release,
+                program: stored_program,
+                evidence,
+                sheet: stored_sheet,
+                shop: released_shop,
+                engine: released_engine,
+            },
+    } = &appended[4].body.kind
+    else {
+        panic!("the last event is not job_released: {appended:#?}");
+    };
+    assert_eq!(result, &id);
+    assert_eq!(stored_program, &program);
+    assert_eq!(seq(&hub, "shop"), shop_seq, "the shop is not written");
+    // The release names the shop its records came from, and the engine.
+    assert_eq!(released_shop, &tenant("shop"));
+    assert_eq!(*released_engine, 1);
+    assert_eq!(released.metadata["shop"], "shop");
+    assert_eq!(released.metadata["engine"], 1);
+
+    // After release the program is readable, exactly as exported.
+    assert_eq!(
+        hub.artifact(&tenant("acme"), &program).unwrap(),
+        text.as_bytes()
+    );
+    let state = hub.state(&tenant("acme")).unwrap();
+    assert_eq!(state.artifacts[&program].media_type, "text/plain");
+    assert_eq!(
+        state.artifacts[&program].name.as_deref(),
+        Some("bracket-op1.nc")
+    );
+    let record = hub.artifact(&tenant("acme"), release).unwrap();
+    assert_eq!(&Digest::of(&record), release);
+    assert_eq!(released.metadata["release_digest"], json!(release));
+    let bundle: Value =
+        serde_json::from_slice(&hub.artifact(&tenant("acme"), evidence).unwrap()).unwrap();
+    assert_eq!(bundle["program_digest"], json!(program));
+
+    // The sheet read returns the stored sheet, released.
+    let after = ok(sheet(&hub, &id));
+    assert_eq!(after.metadata["released"], true);
+    assert_eq!(after.metadata["sheet_digest"], json!(stored_sheet));
+    assert_eq!(after.artifacts, std::slice::from_ref(stored_sheet));
+    let stored: Value =
+        serde_json::from_slice(&hub.artifact(&tenant("acme"), stored_sheet).unwrap()).unwrap();
+    assert_eq!(after.metadata["sheet"], stored);
+    assert_eq!(canonical::digest(&stored).unwrap(), *stored_sheet);
+    assert_eq!(stored["released"], true);
+    assert_eq!(stored["release"]["digest"], json!(release));
+    assert_eq!(stored["release"]["by"], "mario");
+    assert_eq!(stored["release"]["at"], "2026-12-11T14:40:00.000Z");
+    assert_eq!(stored["release"]["approvers"][0]["by"], "mario");
+    // The sheet names the shop tenant and the record digests condition 7 read.
+    let shop_state = hub.state(&tenant("shop")).unwrap();
+    assert_eq!(stored["release"]["shop"], "shop");
+    assert_eq!(header_value(&stored, "Shop records from"), "shop");
+    assert_eq!(
+        stored["release"]["shop_records"]["stock"]["bar-6061"],
+        json!(shop_state.jobs.stock.values().next().unwrap().digest)
+    );
+    assert_eq!(
+        stored["release"]["shop_records"]["fixtures"]["vise-1"],
+        json!(shop_state.jobs.fixtures.values().next().unwrap().digest)
+    );
+    assert_eq!(
+        stored["release"]["shop_records"]["tools"]["t1"],
+        json!(
+            shop_state
+                .tooling
+                .assembly(&ToolAssemblyId::parse("t1").unwrap())
+                .unwrap()
+                .digest
+        )
+    );
+    assert_eq!(
+        stored["release_text"],
+        "Released 2026-12-11T14:40:00.000Z by mario, approved by mario"
+    );
+    assert_eq!(
+        header_value(&stored, "Released at"),
+        "2026-12-11T14:40:00.000Z"
+    );
+    assert_eq!(header_value(&stored, "Released by"), "mario");
+    assert_eq!(
+        header_value(&stored, "Approved by"),
+        "mario (2026-12-11T14:40:00.000Z)"
+    );
+    // Apart from the release, it is the sheet the person read before.
+    let mut unreleased = stored.clone();
+    for key in ["released", "release", "release_text", "header", "footer"] {
+        unreleased[key] = before_sheet.metadata["sheet"][key].clone();
+    }
+    assert_eq!(unreleased, before_sheet.metadata["sheet"]);
+    assert!(!serde_json::to_string(&stored).unwrap().contains(&text));
+
+    // The gate and the job reads say it is released, and hold no program text.
+    let read = gate(&hub, &id);
+    assert_eq!(read.metadata["released"], true);
+    assert_eq!(read.metadata["releases"][0]["release"], json!(release));
+    let listed = ok(job(&hub, JobCommand::List));
+    let row = &listed.metadata["jobs"][0];
+    assert_eq!(row["state"], "released");
+    assert_eq!(row["latest_release"]["release"], json!(release));
+    let shown = ok(job(&hub, JobCommand::ShowResult { result: id.clone() }));
+    assert_eq!(shown.metadata["releases"][0]["program"], json!(program));
+    for answer in [&read, &listed, &shown, &after] {
+        assert!(!serde_json::to_string(answer).unwrap().contains(&text));
+    }
+
+    // The log replays to the same state, and verify re-derives the release.
+    let live = hub.state(&tenant("acme")).unwrap();
+    assert_eq!(live.jobs.releases.len(), 1);
+    assert_eq!(Hub::open(dir.path()).state(&tenant("acme")).unwrap(), live);
+    assert_eq!(hub.verify(&tenant("acme")).unwrap(), live);
+
+    // A second export is recorded too, with its own sheet.
+    let again = ok(export(&hub, &id));
+    assert_eq!(again.metadata["text"], json!(text));
+    let state = hub.state(&tenant("acme")).unwrap();
+    assert_eq!(state.jobs.releases.len(), 2);
+    assert_eq!(
+        state.jobs.latest_release(&id).unwrap().at_ms,
+        1_797_000_000_000
+    );
+    assert_eq!(hub.verify(&tenant("acme")).unwrap(), state);
+}
+
+#[test]
+fn export_is_staff_only_and_refused_to_an_approver_through_the_gateway() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _engine, _revision, id) = passing(dir.path());
+    let before = holdings(&hub);
+    refused(
+        &hub.execute(
+            &customer(),
+            Command::Job(JobCommand::Export { result: id.clone() }),
+        ),
+        "staff-only",
+    );
+    refused(
+        &hub.execute_via_gateway(
+            &staff("acme"),
+            Command::Job(JobCommand::Export { result: id.clone() }),
+        ),
+        "mario is a declared approver of tenant acme",
+    );
+    assert_eq!(holdings(&hub), before);
+    ok(export(&hub, &id));
+}
+
+#[test]
+fn a_hand_written_release_is_refused_on_replay_by_each_rule() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _engine, _revision, id) = passing(dir.path());
+    let state = hub.state(&tenant("acme")).unwrap();
+    let program = state.jobs.results[&id]
+        .content
+        .digests
+        .program
+        .clone()
+        .unwrap();
+    let files: Vec<Digest> = (0..4)
+        .map(|n| stored(&hub, &format!("{{\"file\": {n}}}")))
+        .collect();
+    let release = |result: &Digest, program: &Digest, files: [&Digest; 3]| JobEvent::JobReleased {
+        result: result.clone(),
+        release: files[0].clone(),
+        program: program.clone(),
+        evidence: files[1].clone(),
+        sheet: files[2].clone(),
+        shop: tenant("shop"),
+        engine: 1,
+    };
+    // The program itself is not stored, so a release naming it is refused.
+    let message = replay_check(
+        &hub,
+        &release(&id, &program, [&files[0], &files[1], &files[2]]),
+    );
+    assert!(message.contains(&format!("{program}")), "{message}");
+    for (record, needle) in [
+        (
+            release(&d("none"), &files[3], [&files[0], &files[1], &files[2]]),
+            "job result",
+        ),
+        (
+            release(&id, &files[3], [&files[0], &files[1], &files[2]]),
+            "is not the program of result",
+        ),
+        (
+            release(&id, &program, [&files[0], &files[0], &files[2]]),
+            "must be four different files",
+        ),
+    ] {
+        let message = replay_check(&hub, &record);
+        assert!(message.contains(needle), "{needle:?}: {message}");
+    }
+}
+
+#[test]
+fn a_release_needs_an_approval_and_a_result_with_a_program_on_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _engine, revision) = gate_ready(dir.path());
+    shop_records(&hub, stock_spec());
+    ok(import(&hub, &wrap(manifest(&revision), one_tool())));
+    let id = result_id(&ok(run(&hub)));
+    let program = hub.state(&tenant("acme")).unwrap().jobs.results[&id]
+        .content
+        .digests
+        .program
+        .clone()
+        .unwrap();
+    let files: Vec<Digest> = (0..3)
+        .map(|n| stored(&hub, &format!("{{\"file\": {n}}}")))
+        .collect();
+    let record = JobEvent::JobReleased {
+        result: id.clone(),
+        release: files[0].clone(),
+        program,
+        evidence: files[1].clone(),
+        sheet: files[2].clone(),
+        shop: tenant("shop"),
+        engine: 1,
+    };
+    let message = replay_check(&hub, &record);
+    assert!(
+        message.contains(&format!(
+            "no named person has approved the manifest and program of result {id}"
+        )),
+        "{message}"
+    );
+}
+
+#[test]
+fn verify_finds_a_release_whose_stored_files_do_not_describe_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, engine, _revision, id) = passing(dir.path());
+    let released = ok(export(&hub, &id));
+    let state = hub.state(&tenant("acme")).unwrap();
+    let found = state.jobs.latest_release(&id).unwrap().clone();
+    assert_eq!(released.metadata["sheet"], json!(found.sheet));
+    // A second release names the real program and record, but an evidence
+    // bundle and a sheet of something else. Replay accepts its shape; verify
+    // reads the files and refuses it.
+    let other_evidence = stored(&hub, "{\"tenant\": \"acme\"}");
+    let other_sheet = stored(&hub, "{\"released\": true}");
+    FsEventLog::new(dir.path())
+        .append(
+            &tenant("acme"),
+            &ActorId::parse("mario").unwrap(),
+            1_797_000_000_001,
+            EventKind::Job {
+                record: JobEvent::JobReleased {
+                    result: id.clone(),
+                    release: found.release.clone(),
+                    program: found.program.clone(),
+                    evidence: other_evidence,
+                    sheet: other_sheet,
+                    shop: tenant("shop"),
+                    engine: 1,
+                },
+            },
+        )
+        .unwrap();
+    let reopened = Hub::open(dir.path());
+    assert!(reopened.state(&tenant("acme")).is_ok());
+    let error = reopened.verify(&tenant("acme")).unwrap_err().to_string();
+    assert!(error.contains("evidence bundle"), "{error}");
+    // The sheet read finds the latest release's sheet is not canonical.
+    let read = hub_with(dir.path(), &engine).execute(
+        &staff("acme"),
+        Command::Job(JobCommand::SetupSheet { result: id.clone() }),
+    );
+    assert!(!read.ok);
+    assert!(
+        read.summary.contains("is not in canonical form"),
+        "{read:#?}"
+    );
+}
+
+#[test]
+fn a_release_record_that_does_not_hash_to_its_digest_is_refused_as_an_engine_fault() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, engine, _revision, id) = passing(dir.path());
+    engine.0.lock().unwrap().wrong_release_digest = true;
+    let refusal = export_refused(
+        &hub,
+        &id,
+        "The engine's release record does not hash to its release digest. Nothing was exported or stored.",
+    );
+    assert_eq!(
+        refusal.recovery_hint.as_deref(),
+        Some("This is a fault in the engine. Ask a person to look at it; do not retry.")
+    );
+    engine.0.lock().unwrap().wrong_release_digest = false;
+    ok(export(&hub, &id));
+}
+
+#[test]
+fn verify_posts_the_stored_plan_again_and_finds_a_different_program() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, engine, _revision, id) = passing(dir.path());
+    ok(export(&hub, &id));
+    assert!(hub.verify(&tenant("acme")).is_ok());
+    // The engine now posts other text for the same plan.
+    engine.0.lock().unwrap().repost = Some("G0 X1".into());
+    let error = hub.verify(&tenant("acme")).unwrap_err().to_string();
+    assert!(
+        error.contains("the stored program is not the text the stored plan posts"),
+        "{error}"
+    );
+    // A later engine revision may word the same toolpath differently. The
+    // release was made by revision 1, so revision 2 does not post it again,
+    // and the release still verifies.
+    engine.0.lock().unwrap().revision = 2;
+    assert!(hub.verify(&tenant("acme")).is_ok());
+}
+
+/// A settable clock, for a clock set back between records.
+struct SteppingClock(Arc<std::sync::atomic::AtomicU64>);
+
+impl Clock for SteppingClock {
+    fn now_ms(&self) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[test]
+fn an_export_is_refused_when_the_clock_reads_earlier_than_an_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let start = 1_797_000_000_000;
+    let now = Arc::new(std::sync::atomic::AtomicU64::new(start));
+    let engine = StandIn::default();
+    let hub = Hub::with_clock(dir.path(), Box::new(SteppingClock(now.clone())))
+        .with_shop(tenant("shop"))
+        .with_cam(Box::new(engine.clone()))
+        .with_geometry(Box::new(Shapes));
+    shop_floor(&hub);
+    let revision = workspace(&hub, "bracket");
+    policy(&hub, &["mario"]);
+    inspect(&hub, &revision);
+    shop_records(&hub, stock_spec());
+    let id = released_ready(&hub, &wrap(manifest(&revision), one_tool()));
+    // The clock is set back half a second after the approval.
+    now.store(start - 500, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(gate(&hub, &id).metadata["passed"], true);
+    let refusal = export_refused(
+        &hub,
+        &id,
+        "The hub's clock reads 2026-12-11T14:39:59.500Z, earlier than when mario approved at 2026-12-11T14:40:00.000Z. A release cannot be older than the records it rests on. Nothing was exported or stored.",
+    );
+    assert_eq!(
+        refusal.recovery_hint.as_deref(),
+        Some("Check this computer's clock, then export again.")
+    );
+    // At the approval's time or after, it exports, and the release verifies.
+    now.store(start, std::sync::atomic::Ordering::SeqCst);
+    ok(export(&hub, &id));
+    assert!(hub.verify(&tenant("acme")).is_ok());
+}
+
+#[test]
+fn the_gate_says_its_state_now_and_an_earlier_release_never_makes_a_failing_gate_read_as_good() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _engine, _revision, id) = passing(dir.path());
+    let read = gate(&hub, &id);
+    assert_eq!(read.metadata["state"], "passed");
+    assert_eq!(
+        read.metadata["state_text"],
+        "The gate passes now. Nothing has been exported yet."
+    );
+    assert_eq!(read.metadata["released"], false);
+    ok(export(&hub, &id));
+    let read = gate(&hub, &id);
+    assert_eq!(read.metadata["state"], "passed");
+    assert_eq!(
+        read.metadata["state_text"],
+        "The gate passes now. Last exported 2026-12-11T14:40:00.000Z by mario."
+    );
+    // The tool is taken out of the machine after the release: the gate fails
+    // now, and says so first, though the result was released.
+    ok(tooling(
+        &hub,
+        json!({"kind": "unload", "arguments": {"assembly": "t1"}}),
+    ));
+    let read = job(&hub, JobCommand::Gate { result: id.clone() });
+    assert_eq!(read.metadata["passed"], false);
+    assert_eq!(read.metadata["released"], true);
+    assert_eq!(read.metadata["state"], "failed");
+    assert_eq!(
+        read.metadata["state_text"],
+        "The gate does not pass now. Last exported 2026-12-11T14:40:00.000Z by mario. Something it rests on has changed since: do not export it again until each failure is put right."
+    );
+    assert_eq!(allowed(&read, "export")["allowed"], false);
+}
+
+#[test]
+fn only_the_acceptances_of_this_manifest_reach_the_gate() {
+    let case = Case::sample();
+    // Another job in the workspace, whose blocking finding is accepted.
+    let other = set_with(
+        &set_with(
+            &wrap(manifest(&case.revision), one_tool()),
+            "/manifest/job_id",
+            json!("other-op1"),
+        ),
+        "/manifest/outcome",
+        json!("findings"),
+    );
+    ok(import(&case.hub, &other));
+    let other_id = result_id(&ok(job(
+        &case.hub,
+        JobCommand::Run {
+            job: job_id("other-op1"),
+            version: None,
+        },
+    )));
+    let finding = hub_finding(&case.hub, &other_id);
+    ok(accept(
+        &case.hub,
+        &staff("acme"),
+        &other_id,
+        &finding,
+        "Light passes; checked by hand.",
+    ));
+    // The sample job's gate is given no acceptance of the other manifest,
+    // which the gate would refuse under condition 4.
+    let read = case.gate();
+    assert_eq!(read.metadata["passed"], true, "{read:#?}");
+    assert!(case.engine.last_gate().acceptances.is_empty());
+    assert_eq!(read.metadata["acceptances"], json!([]));
+    ok(export(&case.hub, &case.id));
+}
+
+#[test]
+fn an_approval_counts_only_for_the_program_it_names() {
+    let case = Case::sample();
+    // The same manifest, run by an engine whose post gives another program.
+    case.engine.0.lock().unwrap().salt = "another post".into();
+    let rerun = result_id(&ok(run(&case.hub)));
+    let state = case.hub.state(&tenant("acme")).unwrap();
+    let (first, second) = (
+        &state.jobs.results[&case.id].content,
+        &state.jobs.results[&rerun].content,
+    );
+    assert_eq!(first.manifest, second.manifest);
+    assert_ne!(first.digests.program, second.digests.program);
+    // The approval of the first program does not count for the second.
+    let read = gate(&case.hub, &rerun);
+    assert_eq!(failed_conditions(&read), [8]);
+    assert!(case.engine.last_gate().approvals.is_empty());
+    let message = replay_check(
+        &case.hub,
+        &JobEvent::JobReleased {
+            result: rerun.clone(),
+            release: stored(&case.hub, "{\"forged\": 1}"),
+            program: second.digests.program.clone().unwrap(),
+            evidence: stored(&case.hub, "{\"forged\": 2}"),
+            sheet: stored(&case.hub, "{\"forged\": 3}"),
+            shop: tenant("shop"),
+            engine: 1,
+        },
+    );
+    assert!(
+        message.contains(&format!(
+            "no named person has approved the manifest and program of result {rerun}"
+        )),
+        "{message}"
+    );
+    // So the same person may approve the second program: it is not a repeat.
+    ok(approve(&case.hub, &staff("acme"), &rerun));
+    assert_eq!(gate(&case.hub, &rerun).metadata["passed"], true);
+}
+
+/// A copy of a released result's latest release, appended to the log by
+/// hand with `record` as its release record and `at_ms` as its time, then
+/// verified by a fresh hub.
+fn verify_forged_release(
+    dir: &Path,
+    engine: &StandIn,
+    hub: &Hub,
+    id: &Digest,
+    record: Option<Value>,
+    at_ms: u64,
+    shop: &str,
+) -> Result<TenantState, Error> {
+    let found = hub
+        .state(&tenant("acme"))
+        .unwrap()
+        .jobs
+        .latest_release(id)
+        .unwrap()
+        .clone();
+    let release = match record {
+        Some(record) => stored(
+            hub,
+            std::str::from_utf8(&canonical::to_bytes(&record).unwrap()).unwrap(),
+        ),
+        None => found.release.clone(),
+    };
+    FsEventLog::new(dir)
+        .append(
+            &tenant("acme"),
+            &ActorId::parse("mario").unwrap(),
+            at_ms,
+            EventKind::Job {
+                record: JobEvent::JobReleased {
+                    result: id.clone(),
+                    release,
+                    program: found.program,
+                    evidence: found.evidence,
+                    sheet: found.sheet,
+                    shop: tenant(shop),
+                    engine: found.engine,
+                },
+            },
+        )
+        .unwrap();
+    hub_with(dir, engine).verify(&tenant("acme"))
+}
+
+#[test]
+fn verify_finds_a_release_naming_an_approver_who_had_not_approved_by_then_or_another_shop() {
+    let at = 1_797_000_000_000;
+    let record = |hub: &Hub, id: &Digest| -> Value {
+        let found = hub
+            .state(&tenant("acme"))
+            .unwrap()
+            .jobs
+            .latest_release(id)
+            .unwrap()
+            .clone();
+        serde_json::from_slice(&hub.artifact(&tenant("acme"), &found.release).unwrap()).unwrap()
+    };
+    // The same files again at the same time verify: the check does not misfire.
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, engine, _revision, id) = passing(dir.path());
+    ok(export(&hub, &id));
+    assert!(verify_forged_release(dir.path(), &engine, &hub, &id, None, at, "shop").is_ok());
+
+    for (change, at_ms, shop, needle) in [
+        // eve never approved.
+        (
+            Some(json!(["mario", "eve"])),
+            at,
+            "shop",
+            "release record's approvers",
+        ),
+        // A release record that names no approver.
+        (Some(json!([])), at, "shop", "release record's approvers"),
+        // mario approved a millisecond after the release time.
+        (None, at - 1, "shop", "release record's approvers"),
+        // The release says its records came from another shop than its sheet.
+        (None, at, "other-shop", "setup sheet"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (hub, engine, _revision, id) = passing(dir.path());
+        ok(export(&hub, &id));
+        let forged = change.map(|approvers| {
+            let mut forged = record(&hub, &id);
+            forged["approvers"] = approvers;
+            forged
+        });
+        let error = verify_forged_release(dir.path(), &engine, &hub, &id, forged, at_ms, shop)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(needle), "{needle:?}: {error}");
+    }
 }

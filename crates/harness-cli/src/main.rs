@@ -1228,6 +1228,134 @@ fn research(action: Research) -> Result<Request, Error> {
     Ok(Request::Command(Box::new(Command::Research(command))))
 }
 
+/// Reads an exported program back from the file it was written to and puts
+/// its SHA-256 beside the program digest the hub released. Says whether they
+/// agree, in a finding either way. A pipe or a device cannot be read back,
+/// and is reported as such.
+fn read_back(mut result: harness_core::ToolResult, out: &Path) -> (harness_core::ToolResult, bool) {
+    let program = released_program(&result);
+    if !is_regular(out) {
+        result.findings.push(format!(
+            "{} is not a regular file, so the program was not read back from it.",
+            out.display()
+        ));
+        return (
+            result.meta("read_back_digest", serde_json::Value::Null),
+            true,
+        );
+    }
+    match std::fs::read(out) {
+        Ok(bytes) => {
+            let digest = Digest::of(&bytes);
+            let agrees = digest.as_str() == program;
+            result.findings.push(if agrees {
+                format!(
+                    "Written to {} and read back: SHA-256 {digest} is the released program.",
+                    out.display()
+                )
+            } else {
+                format!(
+                    "The file read back from {} has SHA-256 {digest}, not the released program {program}. Do not run it; export again.",
+                    out.display()
+                )
+            });
+            (result.meta("read_back_digest", digest.as_str()), agrees)
+        }
+        Err(error) => {
+            result.findings.push(format!(
+                "The program was written to {} but could not be read back ({error}). Do not run it; export again.",
+                out.display()
+            ));
+            (
+                result.meta("read_back_digest", serde_json::Value::Null),
+                false,
+            )
+        }
+    }
+}
+
+/// The program digest a job export's answer names.
+fn released_program(result: &harness_core::ToolResult) -> String {
+    result
+        .metadata
+        .get("program")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// Whether `path` is a regular file, not a pipe, a device or missing.
+fn is_regular(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| meta.is_file())
+}
+
+/// Empties a file opened for `--out` when it is a regular file. A pipe or a
+/// device (`/dev/stdout`) cannot be emptied, and need not be.
+fn empty_if_regular(file: &mut std::fs::File) -> io::Result<()> {
+    if file.metadata()?.is_file() {
+        file.set_len(0)
+    } else {
+        Ok(())
+    }
+}
+
+/// Clears a job export's file that is not good, so no partial or wrong
+/// program stays under the name the person chose: removed when this export
+/// created it, emptied when it was there before. Says what was done.
+fn clear_bad_program(out: &Path, existed: bool) -> String {
+    let shown = out.display();
+    if !is_regular(out) {
+        return format!(
+            "{shown} is not a regular file, so it could not be cleared: do not run what it received."
+        );
+    }
+    if !existed && std::fs::remove_file(out).is_ok() {
+        return format!("The partly written file {shown} was removed.");
+    }
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .open(out)
+        .and_then(|file| file.set_len(0))
+    {
+        Ok(()) => format!("{shown} was emptied, so no part of the program is left in it."),
+        Err(error) => {
+            format!("{shown} could not be cleared ({error}): delete it by hand and do not run it.")
+        }
+    }
+}
+
+/// Writes a released program to the file opened for it, then reads it back.
+/// A regular file is emptied first. When the write fails part way, or the
+/// file does not read back as the released program, the file is cleared and
+/// the answer says so. The program text is never put back in the answer: the
+/// release is recorded, and exporting again writes it. Says whether the file
+/// is good.
+fn write_released_program(
+    mut result: harness_core::ToolResult,
+    file: &mut std::fs::File,
+    out: &Path,
+    existed: bool,
+    text: &str,
+    write: impl FnOnce(&mut std::fs::File, &[u8]) -> io::Result<()>,
+) -> (harness_core::ToolResult, bool) {
+    let written = empty_if_regular(file).and_then(|()| write(file, text.as_bytes()));
+    if let Err(error) = written {
+        let cleared = clear_bad_program(out, existed);
+        let program = released_program(&result);
+        result.findings.push(format!(
+            "The release is recorded, but the program could not be written to {} ({error}). {cleared} The program is stored in the hub as artifact {program}: export again to write it.",
+            out.display()
+        ));
+        return (result, false);
+    }
+    let result = result.meta("written_to", out.to_string_lossy().into_owned());
+    let (mut result, agrees) = read_back(result, out);
+    if !agrees {
+        result.findings.push(clear_bad_program(out, existed));
+    }
+    (result, agrees)
+}
+
 /// The command's reply written to `out` when given, or the command alone.
 fn export_or_command(command: Command, out: Option<PathBuf>) -> Request {
     match out {
@@ -2029,6 +2157,7 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
                 .map_err(|error| {
                     Error::invalid("--out", format!("{} cannot be written: {error}", out.display()))
                 })?;
+            let is_job_export = matches!(*command, Command::Job(harness_core::job::JobCommand::Export { .. }));
             let mut result = hub.execute(&context, *command);
             let mut code = if result.ok { 0 } else { REFUSED };
             if !result.ok && !existed {
@@ -2036,11 +2165,24 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
             }
             if result.ok {
                 if let Some(serde_json::Value::String(text)) = result.metadata.remove("text") {
-                    // Only a regular file is emptied first: a pipe or a
-                    // device (`/dev/stdout`) cannot be, and needs not be.
-                    let written = file
-                        .metadata()
-                        .and_then(|meta| if meta.is_file() { file.set_len(0) } else { Ok(()) })
+                    if is_job_export {
+                        // G-code: a partial or wrong file is cleared, and the
+                        // text never goes to the printed answer.
+                        let (written, good) = write_released_program(
+                            result,
+                            &mut file,
+                            &out,
+                            existed,
+                            &text,
+                            |file, bytes| file.write_all(bytes),
+                        );
+                        if !good {
+                            code = REFUSED;
+                        }
+                        return Ok(Some((serde_json::to_value(written)?, code)));
+                    }
+                    // Only a regular file is emptied first.
+                    let written = empty_if_regular(&mut file)
                         .and_then(|()| file.write_all(text.as_bytes()));
                     result = match written {
                         Ok(()) => result.meta("written_to", out.to_string_lossy().into_owned()),
@@ -2167,6 +2309,139 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_exported_program_read_back_with_another_digest_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plate.nc");
+        std::fs::write(&path, b"G0 X0\n").unwrap();
+        let released = |program: &Digest| {
+            harness_core::ToolResult::success("Released.").meta("program", program.as_str())
+        };
+        // The same bytes: agreed, and the digest read back is reported.
+        let (result, agrees) = read_back(released(&Digest::of(b"G0 X0\n")), &path);
+        assert!(agrees);
+        assert_eq!(
+            result.metadata["read_back_digest"],
+            Digest::of(b"G0 X0\n").as_str()
+        );
+        assert_eq!(
+            result.findings,
+            [format!(
+                "Written to {} and read back: SHA-256 {} is the released program.",
+                path.display(),
+                Digest::of(b"G0 X0\n")
+            )]
+        );
+        // Other bytes on disk: not agreed, with a finding that says not to run it.
+        let (result, agrees) = read_back(released(&Digest::of(b"G0 X1\n")), &path);
+        assert!(!agrees);
+        assert!(
+            result.findings[0].contains("not the released program"),
+            "{:?}",
+            result.findings
+        );
+        // A path that is not a regular file is not read back, and says so.
+        let (result, agrees) = read_back(released(&Digest::of(b"")), &dir.path().join("gone"));
+        assert!(agrees, "not a regular file, so nothing to compare");
+        assert!(result.findings[0].contains("not a regular file"));
+    }
+
+    /// A released program written part way, or not as released, is cleared
+    /// from the chosen path, and the answer never holds the program text.
+    #[test]
+    fn a_program_written_part_way_or_wrongly_is_cleared_and_its_text_is_not_printed() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = "G0 X0\nG1 X10 F100\nG1 Y10\nM30\n";
+        let program = Digest::of(text.as_bytes());
+        let released =
+            || harness_core::ToolResult::success("Released.").meta("program", program.as_str());
+        // Writes the first ten bytes, then fails as a full disk does.
+        let part_way = |file: &mut std::fs::File, bytes: &[u8]| {
+            file.write_all(&bytes[..10])?;
+            Err(io::Error::other("No space left on device"))
+        };
+        let open = |path: &Path| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)
+                .unwrap()
+        };
+
+        // A file this export created is removed.
+        let new = dir.path().join("new.nc");
+        let mut file = open(&new);
+        let (result, good) =
+            write_released_program(released(), &mut file, &new, false, text, part_way);
+        assert!(!good);
+        assert!(
+            !new.exists(),
+            "a partly written program is left at the path"
+        );
+        let answer = serde_json::to_string(&result).unwrap();
+        assert!(!answer.contains("G1 X10"), "{answer}");
+        assert!(!result.metadata.contains_key("text"));
+        assert!(
+            result.findings[0]
+                .contains("The release is recorded, but the program could not be written")
+                && result.findings[0].contains("No space left on device")
+                && result.findings[0].contains("was removed")
+                && result.findings[0].contains("export again to write it"),
+            "{:?}",
+            result.findings
+        );
+
+        // A file that was there before is emptied, not left half written.
+        let old = dir.path().join("old.nc");
+        std::fs::write(&old, b"an older program, much longer than ten bytes").unwrap();
+        let mut file = open(&old);
+        let (result, good) =
+            write_released_program(released(), &mut file, &old, true, text, part_way);
+        assert!(!good);
+        assert_eq!(std::fs::read(&old).unwrap(), b"");
+        assert!(
+            result.findings[0].contains("was emptied"),
+            "{:?}",
+            result.findings
+        );
+
+        // Bytes that are not the released program are found on read back and cleared.
+        let wrong = dir.path().join("wrong.nc");
+        let mut file = open(&wrong);
+        let (result, good) =
+            write_released_program(released(), &mut file, &wrong, false, text, |file, bytes| {
+                file.write_all(&bytes[1..])
+            });
+        assert!(!good);
+        assert!(!wrong.exists());
+        assert!(result.findings[0].contains("not the released program"));
+        assert!(
+            result.findings[1].contains("was removed"),
+            "{:?}",
+            result.findings
+        );
+
+        // A good write is kept, and says so.
+        let good_path = dir.path().join("good.nc");
+        let mut file = open(&good_path);
+        let (result, good) = write_released_program(
+            released(),
+            &mut file,
+            &good_path,
+            false,
+            text,
+            |file, bytes| file.write_all(bytes),
+        );
+        assert!(good);
+        assert_eq!(std::fs::read(&good_path).unwrap(), text.as_bytes());
+        assert_eq!(
+            result.metadata["written_to"],
+            good_path.to_string_lossy().as_ref()
+        );
+        assert!(result.findings[0].starts_with("Written to"));
+    }
 
     #[test]
     fn read_bounded_rejects_oversized_files() {

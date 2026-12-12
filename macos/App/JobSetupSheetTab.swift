@@ -28,7 +28,7 @@ struct JobSetupSheetTab: View {
     }
 
     private func strip(_ sheet: JobSetupSheet) -> some View {
-        Panel("Setup sheet", subtitle: "The sheet for the person at the machine, built by the hub from this result. It prints on A4 as shown.") {
+        Panel("Setup sheet", subtitle: sheet.released ? "The released sheet for the person at the machine, as the hub stored it. It prints on A4 as shown." : "The sheet for the person at the machine, built by the hub from this result. It prints on A4 as shown.") {
             HStack(spacing: 8) {
                 Button {
                     SetupSheetPrinter.print(sheet)
@@ -55,8 +55,16 @@ struct JobSetupSheetTab: View {
                 HStack(spacing: 10) {
                     StatusPill(text: sheet.released ? "RELEASED" : "NOT RELEASED", tone: sheet.released ? .positive : .critical)
                     Text(sheet.releaseText).font(Typeface.ui(12.5, .semibold)).foregroundStyle(Palette.text)
+                        .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                     Spacer()
-                    MonoLabel("Sheet \(Format.short(sheet.sheetDigest))")
+                    VStack(alignment: .trailing, spacing: 3) {
+                        MonoLabel("Sheet \(Format.short(sheet.sheetDigest, 16))")
+                        if let release = sheet.releaseDigest { MonoLabel("Release \(Format.short(release, 16))") }
+                    }
+                }
+                if sheet.released {
+                    Text("This is the sheet the hub stored when it released the program. Its digest is the one the release names.")
+                        .font(Typeface.caption).foregroundStyle(Palette.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 ForEach(sheet.findings, id: \.self) { finding in
                     AlertRow(text: finding, tone: .warning)

@@ -141,6 +141,7 @@ pub fn export_release(req: &ReleaseRequest<'_>) -> Result<ExportBundle, ReleaseR
     // Gate 3: Compiled manifest integrity & tenant ownership
     if &manifest.tenant != req.tenant {
         failures.push(GateFailure::TenantMismatch {
+            condition: 3,
             component: "manifest".into(),
             expected: req.tenant.clone(),
             got: manifest.tenant.clone(),
@@ -153,6 +154,7 @@ pub fn export_release(req: &ReleaseRequest<'_>) -> Result<ExportBundle, ReleaseR
     // Gate 1: Revision has no open blocking requirement, open question or conflict
     if &req.revision_clearance.tenant != req.tenant {
         failures.push(GateFailure::TenantMismatch {
+            condition: 1,
             component: "revision_clearance".into(),
             expected: req.tenant.clone(),
             got: req.revision_clearance.tenant.clone(),
@@ -160,6 +162,7 @@ pub fn export_release(req: &ReleaseRequest<'_>) -> Result<ExportBundle, ReleaseR
     }
     if req.revision_clearance.revision != manifest.revision {
         failures.push(GateFailure::StaleOrMismatchedHash {
+            condition: 1,
             component: "revision_clearance.revision".into(),
             expected: manifest.revision.clone(),
             got: req.revision_clearance.revision.clone(),
@@ -182,6 +185,7 @@ pub fn export_release(req: &ReleaseRequest<'_>) -> Result<ExportBundle, ReleaseR
     // Gate 2: Geometry checks passed for this exact revision
     if &req.geometry_check.tenant != req.tenant {
         failures.push(GateFailure::TenantMismatch {
+            condition: 2,
             component: "geometry_check".into(),
             expected: req.tenant.clone(),
             got: req.geometry_check.tenant.clone(),
@@ -189,6 +193,7 @@ pub fn export_release(req: &ReleaseRequest<'_>) -> Result<ExportBundle, ReleaseR
     }
     if req.geometry_check.revision != manifest.revision {
         failures.push(GateFailure::StaleOrMismatchedHash {
+            condition: 2,
             component: "geometry_check.revision".into(),
             expected: manifest.revision.clone(),
             got: req.geometry_check.revision.clone(),
@@ -206,6 +211,7 @@ pub fn export_release(req: &ReleaseRequest<'_>) -> Result<ExportBundle, ReleaseR
     // Plan binding check
     if &req.plan.manifest_digest != manifest_digest {
         failures.push(GateFailure::StaleOrMismatchedHash {
+            condition: 4,
             component: "plan.manifest_digest".into(),
             expected: manifest_digest.clone(),
             got: req.plan.manifest_digest.clone(),
@@ -215,6 +221,7 @@ pub fn export_release(req: &ReleaseRequest<'_>) -> Result<ExportBundle, ReleaseR
     // Gate 4: Stage 5 simulation and verification (no unaccepted finding, no uncertain result)
     if &req.stage5.manifest_digest != manifest_digest {
         failures.push(GateFailure::StaleOrMismatchedHash {
+            condition: 4,
             component: "stage5.manifest_digest".into(),
             expected: manifest_digest.clone(),
             got: req.stage5.manifest_digest.clone(),
@@ -222,6 +229,7 @@ pub fn export_release(req: &ReleaseRequest<'_>) -> Result<ExportBundle, ReleaseR
     }
     if req.stage5.plan_digest != req.plan.plan_digest {
         failures.push(GateFailure::StaleOrMismatchedHash {
+            condition: 4,
             component: "stage5.plan_digest".into(),
             expected: req.plan.plan_digest.clone(),
             got: req.stage5.plan_digest.clone(),
@@ -229,6 +237,7 @@ pub fn export_release(req: &ReleaseRequest<'_>) -> Result<ExportBundle, ReleaseR
     }
     if !req.stage5.simulation_completed {
         failures.push(GateFailure::SimulationIncomplete {
+            condition: 4,
             stage: "stage5".into(),
         });
     }
@@ -247,6 +256,7 @@ pub fn export_release(req: &ReleaseRequest<'_>) -> Result<ExportBundle, ReleaseR
     for acc in req.finding_acceptances {
         if &acc.tenant != req.tenant {
             failures.push(GateFailure::TenantMismatch {
+                condition: 4,
                 component: "finding_acceptance".into(),
                 expected: req.tenant.clone(),
                 got: acc.tenant.clone(),
@@ -255,6 +265,7 @@ pub fn export_release(req: &ReleaseRequest<'_>) -> Result<ExportBundle, ReleaseR
         }
         if &acc.manifest_digest != manifest_digest {
             failures.push(GateFailure::StaleOrMismatchedHash {
+                condition: 4,
                 component: "finding_acceptance.manifest_digest".into(),
                 expected: manifest_digest.clone(),
                 got: acc.manifest_digest.clone(),
@@ -310,6 +321,7 @@ pub fn export_release(req: &ReleaseRequest<'_>) -> Result<ExportBundle, ReleaseR
     let actual_program_digest = Digest::of(req.posted.text.as_bytes());
     if req.posted.program_digest != actual_program_digest {
         failures.push(GateFailure::StaleOrMismatchedHash {
+            condition: 5,
             component: "posted.program_digest".into(),
             expected: actual_program_digest,
             got: req.posted.program_digest.clone(),
@@ -317,6 +329,7 @@ pub fn export_release(req: &ReleaseRequest<'_>) -> Result<ExportBundle, ReleaseR
     }
     if &req.posted.manifest_digest != manifest_digest {
         failures.push(GateFailure::StaleOrMismatchedHash {
+            condition: 5,
             component: "posted.manifest_digest".into(),
             expected: manifest_digest.clone(),
             got: req.posted.manifest_digest.clone(),
@@ -324,6 +337,7 @@ pub fn export_release(req: &ReleaseRequest<'_>) -> Result<ExportBundle, ReleaseR
     }
     if req.posted.plan_digest != req.plan.plan_digest {
         failures.push(GateFailure::StaleOrMismatchedHash {
+            condition: 5,
             component: "posted.plan_digest".into(),
             expected: req.plan.plan_digest.clone(),
             got: req.posted.plan_digest.clone(),
@@ -332,13 +346,14 @@ pub fn export_release(req: &ReleaseRequest<'_>) -> Result<ExportBundle, ReleaseR
     if req.posted.dialect_id != manifest.dialect.dialect_id
         || req.posted.post_version != manifest.dialect.post_version
     {
-        failures.push(GateFailure::UnqualifiedMachineOrPost {
+        failures.push(GateFailure::PostedDialectMismatch {
             detail: "posted program dialect_id or post_version does not match manifest".into(),
         });
     }
 
     if &req.decode_agreement.manifest_digest != manifest_digest {
         failures.push(GateFailure::StaleOrMismatchedHash {
+            condition: 5,
             component: "decode_agreement.manifest_digest".into(),
             expected: manifest_digest.clone(),
             got: req.decode_agreement.manifest_digest.clone(),
@@ -346,6 +361,7 @@ pub fn export_release(req: &ReleaseRequest<'_>) -> Result<ExportBundle, ReleaseR
     }
     if req.decode_agreement.plan_digest != req.plan.plan_digest {
         failures.push(GateFailure::StaleOrMismatchedHash {
+            condition: 5,
             component: "decode_agreement.plan_digest".into(),
             expected: req.plan.plan_digest.clone(),
             got: req.decode_agreement.plan_digest.clone(),
@@ -353,6 +369,7 @@ pub fn export_release(req: &ReleaseRequest<'_>) -> Result<ExportBundle, ReleaseR
     }
     if req.decode_agreement.program_digest != req.posted.program_digest {
         failures.push(GateFailure::StaleOrMismatchedHash {
+            condition: 5,
             component: "decode_agreement.program_digest".into(),
             expected: req.posted.program_digest.clone(),
             got: req.decode_agreement.program_digest.clone(),
@@ -366,6 +383,7 @@ pub fn export_release(req: &ReleaseRequest<'_>) -> Result<ExportBundle, ReleaseR
 
     if &req.stage8.manifest_digest != manifest_digest {
         failures.push(GateFailure::StaleOrMismatchedHash {
+            condition: 5,
             component: "stage8.manifest_digest".into(),
             expected: manifest_digest.clone(),
             got: req.stage8.manifest_digest.clone(),
@@ -373,6 +391,7 @@ pub fn export_release(req: &ReleaseRequest<'_>) -> Result<ExportBundle, ReleaseR
     }
     if req.stage8.program_digest != req.posted.program_digest {
         failures.push(GateFailure::StaleOrMismatchedHash {
+            condition: 5,
             component: "stage8.program_digest".into(),
             expected: req.posted.program_digest.clone(),
             got: req.stage8.program_digest.clone(),
@@ -380,6 +399,7 @@ pub fn export_release(req: &ReleaseRequest<'_>) -> Result<ExportBundle, ReleaseR
     }
     if req.stage8.stage5_verification_digest != req.stage5.verification_digest {
         failures.push(GateFailure::StaleOrMismatchedHash {
+            condition: 5,
             component: "stage8.stage5_verification_digest".into(),
             expected: req.stage5.verification_digest.clone(),
             got: req.stage8.stage5_verification_digest.clone(),
@@ -387,6 +407,7 @@ pub fn export_release(req: &ReleaseRequest<'_>) -> Result<ExportBundle, ReleaseR
     }
     if !req.stage8.simulation_completed {
         failures.push(GateFailure::SimulationIncomplete {
+            condition: 5,
             stage: "stage8".into(),
         });
     }
@@ -399,6 +420,7 @@ pub fn export_release(req: &ReleaseRequest<'_>) -> Result<ExportBundle, ReleaseR
     // Gate 6: Machine profile version and post version are qualified across all 4 steps
     if &req.qualification.tenant != req.tenant {
         failures.push(GateFailure::TenantMismatch {
+            condition: 6,
             component: "qualification".into(),
             expected: req.tenant.clone(),
             got: req.qualification.tenant.clone(),
@@ -419,6 +441,7 @@ pub fn export_release(req: &ReleaseRequest<'_>) -> Result<ExportBundle, ReleaseR
     }
     if &req.qualification.machine_profile_digest != req.compiled.machine_profile_digest() {
         failures.push(GateFailure::StaleOrMismatchedHash {
+            condition: 6,
             component: "qualification.machine_profile_digest".into(),
             expected: req.compiled.machine_profile_digest().clone(),
             got: req.qualification.machine_profile_digest.clone(),
@@ -466,6 +489,7 @@ pub fn export_release(req: &ReleaseRequest<'_>) -> Result<ExportBundle, ReleaseR
     // Gate 7: Tool, stock and fixture records exist in shop inventory
     if &req.shop_records.tenant != req.tenant {
         failures.push(GateFailure::TenantMismatch {
+            condition: 7,
             component: "shop_records".into(),
             expected: req.tenant.clone(),
             got: req.shop_records.tenant.clone(),
@@ -507,6 +531,7 @@ pub fn export_release(req: &ReleaseRequest<'_>) -> Result<ExportBundle, ReleaseR
     for app in req.approvals {
         if &app.tenant != req.tenant {
             failures.push(GateFailure::TenantMismatch {
+                condition: 8,
                 component: "release_approval".into(),
                 expected: req.tenant.clone(),
                 got: app.tenant.clone(),
@@ -515,6 +540,7 @@ pub fn export_release(req: &ReleaseRequest<'_>) -> Result<ExportBundle, ReleaseR
         }
         if &app.manifest_digest != manifest_digest {
             failures.push(GateFailure::StaleOrMismatchedHash {
+                condition: 8,
                 component: "release_approval.manifest_digest".into(),
                 expected: manifest_digest.clone(),
                 got: app.manifest_digest.clone(),
@@ -523,6 +549,7 @@ pub fn export_release(req: &ReleaseRequest<'_>) -> Result<ExportBundle, ReleaseR
         }
         if app.program_digest != req.posted.program_digest {
             failures.push(GateFailure::StaleOrMismatchedHash {
+                condition: 8,
                 component: "release_approval.program_digest".into(),
                 expected: req.posted.program_digest.clone(),
                 got: app.program_digest.clone(),
@@ -606,7 +633,7 @@ pub fn export_release(req: &ReleaseRequest<'_>) -> Result<ExportBundle, ReleaseR
         approvers,
     };
     let release_digest = canonical::digest(&release_record).map_err(|_| ReleaseRefusal {
-        failures: vec![GateFailure::ManifestIntegrityFailed],
+        failures: vec![GateFailure::ReleaseRecordDigestFailed],
     })?;
 
     let mut tools: Vec<SetupToolEntry> = manifest

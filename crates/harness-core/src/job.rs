@@ -20,22 +20,31 @@ use crate::state::TenantState;
 use crate::tooling::JobTool;
 
 pub mod engine;
+pub mod export;
 pub mod reads;
 pub mod records;
 pub mod release;
+pub mod release_gate;
 pub mod reports;
 pub mod sheet;
+pub mod stock;
 
 pub use engine::{
-    AxisSpan, CamEngine, EngineRun, LibraryTool, ManifestSummary, OperationRef, Stage, Stopped,
+    AxisSpan, CamEngine, EngineRun, GateEvidence, GateInput, GateOutcome, LibraryTool,
+    ManifestSummary, OperationRef, ProfileIdentity, Program, Released, Stage, StockSize, Stopped,
     StructuralSection, TypedTool, WorkEstimate,
 };
 pub use records::{
-    library_digest, FindingCounts, JobEnv, JobEvent, JobRecord, JobState, JobVersion, LibraryEntry,
-    LibraryToolRef, MeasurementRef, PipelineResult, ResultRecord, StageRecord, ToolCheck,
-    ToolCheckRow, WorkRecord, MAX_LIBRARY_TOOLS, MAX_RECORDED_FINDINGS,
+    library_digest, Acceptance, Approval, FindingCounts, JobEnv, JobEvent, JobRecord, JobState,
+    JobVersion, LibraryEntry, LibraryToolRef, MeasurementRef, PipelineResult, QualificationKey,
+    QualificationStep, Release, ResultRecord, StageRecord, ToolCheck, ToolCheckRow, WorkRecord,
+    MAX_LIBRARY_TOOLS, MAX_RECORDED_FINDINGS, QUALIFICATION_STEPS, QUALIFY_BEFORE_PHASE_5,
 };
 pub use reports::{Facts, FindingRow, ReportDigests};
+pub use stock::{
+    size_agreement, FixtureKind, FixtureRecord, FixtureSpec, StockRecord, StockShape, StockSpec,
+    STOCK_SIZE_TOLERANCE_MM,
+};
 
 use records::{check_tool_count, check_tool_ref};
 
@@ -78,6 +87,39 @@ pub enum JobCommand {
     ShowResult { result: Digest },
     /// The setup sheet of one pipeline result. Writes nothing.
     SetupSheet { result: Digest },
+    /// The release gate's answer for one pipeline result, condition by
+    /// condition. Writes nothing, and never returns the program text.
+    Gate { result: Digest },
+    /// A named person accepts one blocking finding of a result, with a reason.
+    AcceptFinding {
+        result: Digest,
+        finding: Digest,
+        reason: String,
+    },
+    /// A named person approves a result's manifest and program.
+    Approve { result: Digest },
+    /// A named person records one qualification step for the shop machine
+    /// of a result's job and the machine profile and post of its manifest.
+    Qualify {
+        result: Digest,
+        step: u8,
+        evidence: Digest,
+        note: Option<String>,
+    },
+    /// Declares a blank in the shop.
+    DeclareStock { stock: StockId, spec: StockSpec },
+    /// Declares a piece of workholding in the shop.
+    DeclareFixture {
+        fixture: FixtureId,
+        spec: FixtureSpec,
+    },
+    /// The shop's stock and fixture records. Writes nothing.
+    ShopRecords,
+    /// Runs the release gate under the locks and, only when it passes,
+    /// stores the program, the release record, the evidence bundle and the
+    /// setup sheet with `job_released` in one commit, and returns the program
+    /// text for the file the person chose.
+    Export { result: Digest },
 }
 
 impl JobCommand {
@@ -90,6 +132,14 @@ impl JobCommand {
             Self::Show { .. } => "job.show",
             Self::ShowResult { .. } => "job.result",
             Self::SetupSheet { .. } => "job.setup_sheet",
+            Self::Gate { .. } => "job.gate",
+            Self::AcceptFinding { .. } => "job.accept_finding",
+            Self::Approve { .. } => "job.approve",
+            Self::Qualify { .. } => "job.qualify",
+            Self::DeclareStock { .. } => "job.declare_stock",
+            Self::DeclareFixture { .. } => "job.declare_fixture",
+            Self::ShopRecords => "job.shop_records",
+            Self::Export { .. } => "job.export",
         }
     }
 
@@ -101,6 +151,7 @@ impl JobCommand {
                 | Self::Show { .. }
                 | Self::ShowResult { .. }
                 | Self::SetupSheet { .. }
+                | Self::Gate { .. }
         )
     }
 }
@@ -114,6 +165,14 @@ pub const COMMAND_KINDS: &[&str] = &[
     "job.show",
     "job.result",
     "job.setup_sheet",
+    "job.gate",
+    "job.accept_finding",
+    "job.approve",
+    "job.qualify",
+    "job.declare_stock",
+    "job.declare_fixture",
+    "job.shop_records",
+    "job.export",
 ];
 
 /// The refusal text when no shop tenant is configured.
@@ -373,6 +432,17 @@ pub fn library_changes(before: &[LibraryEntry], now: &[LibraryEntry]) -> Vec<Str
         }
     }
     changes
+}
+
+/// Why a resolution of the library tools no longer gives the recorded
+/// manifest, in words: each change, or that a library tool changed.
+pub fn library_change_text(before: &[LibraryEntry], now: &[LibraryEntry]) -> String {
+    let changes = library_changes(before, now);
+    if changes.is_empty() {
+        "a library tool changed".to_owned()
+    } else {
+        changes.join("; ")
+    }
 }
 
 /// The tool check for a job's library tools on its machine, from the shop's records.

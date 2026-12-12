@@ -26,6 +26,27 @@ pub const ENGINE_REVISIONS: &[(u32, &str)] = &[
         3,
         "b762016b330d71f89f1dac72066adaa9563d923a4e191747aec87c0011a9c605",
     ),
+    // `CamEngine::profile`, the machine profile and post a qualification
+    // step is keyed to, and `JobManifest::machine_profile_digest`, which
+    // compile now calls. No output of a run changed.
+    (
+        4,
+        "d61ef3ebcd46dfb2f8e8c8866bb93bd9cc88e85729f1bf339d97e4643f681f77",
+    ),
+    // Every release gate failure names its condition (`gate.rs`): the
+    // condition field and the posted dialect and release record kinds.
+    // No output of a run changed.
+    (
+        5,
+        "f26d455991683984fb5afe5764d59225d35b1b02566d08458bac734e1e96ecd5",
+    ),
+    // `CamEngine::post` and `CamEngine::release`, which make the program
+    // again in memory and run the gate on it, and the stock size `read`
+    // gives. No output of a run changed.
+    (
+        6,
+        "1a12d6159c6a4db8d69b8404eac02a43b2915ebd6c443839c9381240ba811ded",
+    ),
 ];
 
 /// The engine revision in force: the last entry of [`ENGINE_REVISIONS`].

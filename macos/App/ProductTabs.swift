@@ -20,11 +20,13 @@ struct SheetFailure: View {
 
 /// The foot of a sheet that runs a command: the refusal that kept it open, Cancel, and the action. The action is
 /// off while the command runs; the sheet closes only when the command succeeds, else the refusal is shown here.
-/// `enabled` is the sheet's own condition, without the running state.
+/// `enabled` is the sheet's own condition, without the running state. `showsFindings` shows the refusal in full,
+/// each of the hub's findings on its own line, as the job sheets do.
 struct SheetActions: View {
     let title: String
     let systemImage: String
     var enabled = true
+    var showsFindings = false
     let submit: () async -> Bool
     @EnvironmentObject private var store: WorkspaceStore
     @Environment(\.dismiss) private var dismiss
@@ -32,7 +34,11 @@ struct SheetActions: View {
     @State private var failure: Banner?
 
     var body: some View {
-        SheetFailure(banner: failure)
+        if showsFindings {
+            if let failure { JobRefusal(banner: failure) }
+        } else {
+            SheetFailure(banner: failure)
+        }
         HStack {
             Spacer()
             Button("Cancel") { dismiss() }.buttonStyle(GhostButtonStyle()).keyboardShortcut(.cancelAction)

@@ -17,15 +17,17 @@ use crate::error::{Error, Result};
 use crate::event::EventKind;
 use crate::ids::{Digest, JobId, TenantId};
 use crate::job::reads::{self, ReadEnv};
+use crate::job::release_gate::{self, GateEnv};
 use crate::job::reports::{self, Outputs};
 use crate::job::sheet;
 use crate::job::{
-    bounded_text, library_changes, tool_check, CamEngine, EngineRun, FindingCounts, JobCommand,
+    bounded_text, library_change_text, tool_check, CamEngine, EngineRun, FindingCounts, JobCommand,
     JobEvent, JobFile, ManifestSummary, PipelineResult, Resolution, Stage, StageRecord, Stopped,
     WorkRecord, GRID_CAP, MAX_RECORDED_FINDINGS, NO_SHOP, NO_SHOP_HINT, WORK_CAP,
 };
 use crate::research::Number;
 use crate::result::ToolResult;
+use crate::shop::MachineProfile;
 use crate::state::{TenantState, MAX_STATEMENT_LEN};
 
 /// The refusal when the engine's own summary disagrees with its reports.
@@ -39,7 +41,7 @@ pub(super) fn staff_only() -> ToolResult {
     )
 }
 
-fn no_engine() -> ToolResult {
+pub(super) fn no_engine() -> ToolResult {
     ToolResult::refusal(
         "This hub has no CAM engine, so jobs cannot be read or run.",
         "Run the command with lsh, which has the engine. Nothing was changed.",
@@ -136,8 +138,26 @@ fn check_run(
 }
 
 impl Hub {
-    fn cam(&self) -> Option<&dyn CamEngine> {
+    pub(super) fn cam(&self) -> Option<&dyn CamEngine> {
         self.cam.as_deref()
+    }
+
+    /// The declared record of a shop machine, or none when no shop is set or
+    /// the machine is not declared there.
+    pub(super) fn machine_record(
+        &self,
+        shop: Option<(&TenantId, &TenantState)>,
+        name: &str,
+    ) -> Result<Option<MachineProfile>> {
+        let Some((shop_tenant, shop_state)) = shop else {
+            return Ok(None);
+        };
+        let Some(digest) = shop_state.machine_profiles.get(name) else {
+            return Ok(None);
+        };
+        let profile: MachineProfile = self.read_record(shop_tenant, digest)?;
+        profile.validate()?;
+        Ok(Some(profile))
     }
 
     /// Plans the job commands that do not run the engine.
@@ -154,6 +174,8 @@ impl Hub {
             shop: shop.map(|(_, shop)| shop),
             artifact: &artifact,
             engine: self.cam().map(CamEngine::revision),
+            cam: self.cam(),
+            actor: &context.actor,
         };
         Ok(Plan::new(match command {
             JobCommand::Import { bytes } => {
@@ -166,8 +188,29 @@ impl Hub {
                 Some(cam) => sheet::setup_sheet(&env, cam, &result)?,
                 None => no_engine(),
             },
-            JobCommand::Run { .. } | JobCommand::Recheck { .. } => {
+            JobCommand::Gate { result } => match self.cam() {
+                Some(cam) => {
+                    let machine = |name: &str| self.machine_record(shop, name);
+                    let gate_env = GateEnv {
+                        read: &env,
+                        tenant: &context.tenant,
+                        shop_tenant: shop.map(|(tenant, _)| tenant),
+                        machine: &machine,
+                    };
+                    release_gate::gate(&gate_env, cam, &result)?
+                }
+                None => no_engine(),
+            },
+            JobCommand::Run { .. } | JobCommand::Recheck { .. } | JobCommand::Export { .. } => {
                 return Err(Error::invalid("job command", "it runs on the engine path"));
+            }
+            command @ (JobCommand::AcceptFinding { .. }
+            | JobCommand::Approve { .. }
+            | JobCommand::Qualify { .. }
+            | JobCommand::DeclareStock { .. }
+            | JobCommand::DeclareFixture { .. }
+            | JobCommand::ShopRecords) => {
+                return self.plan_job_record(context, state, command);
             }
         }))
     }
@@ -287,7 +330,7 @@ impl Hub {
         run(cam, state)
     }
 
-    fn checked_link(
+    pub(super) fn checked_link(
         &self,
         context: &Context,
         state: &TenantState,
@@ -376,13 +419,7 @@ impl Hub {
         // Commit: under the locks, against the state as it is now.
         let (writer, _shop_lock) = self.lock_pair(&context.tenant, &shop)?;
         let at_ms = self.clock.now_ms();
-        let shop_now = if shop == context.tenant {
-            None
-        } else {
-            let slot = self.slot(&shop)?;
-            let mut cached = Self::lock(&slot)?;
-            Some(self.loaded(&mut cached, &shop)?.clone())
-        };
+        let shop_now = self.shop_snapshot(&context.tenant, &shop)?;
         let slot = self.slot(&context.tenant)?;
         let mut cached = Self::lock(&slot)?;
         let state_now = self.loaded(&mut cached, &context.tenant)?;
@@ -399,12 +436,10 @@ impl Hub {
             Err(error) => return Ok(changed(error.to_string())),
         };
         if Digest::of(&cam.resolve(&file.manifest, &now.tools)?) != manifest {
-            let changes = library_changes(&resolution.entries, &now.entries);
-            return Ok(changed(if changes.is_empty() {
-                "a library tool changed".to_owned()
-            } else {
-                changes.join("; ")
-            }));
+            return Ok(changed(library_change_text(
+                &resolution.entries,
+                &now.entries,
+            )));
         }
         let check = tool_check(shop_view_now, file.machine.as_deref(), &found.library_tools);
         let counts = FindingCounts::of(&checked.derived.findings);

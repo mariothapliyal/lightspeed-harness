@@ -593,7 +593,12 @@ impl ProcessWorker {
             .duration_since(UNIX_EPOCH)
             .map(|elapsed| elapsed.as_nanos())
             .unwrap_or(0);
-        let area = std::env::temp_dir().join(format!("lsh-worker-{}-{stamp}", std::process::id()));
+        // Two runs in one process can read the same clock value, so each
+        // also takes its own number: the names never collide.
+        static RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let run = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let area =
+            std::env::temp_dir().join(format!("lsh-worker-{}-{stamp}-{run}", std::process::id()));
         // A fresh folder only this user can open: one that is already there
         // (made by someone else on a shared temporary folder) is refused.
         let mut builder = fs::DirBuilder::new();

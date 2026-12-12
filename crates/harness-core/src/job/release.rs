@@ -168,11 +168,29 @@ impl Default for AutonomyPolicy {
     }
 }
 
+/// The eight release gate conditions, in order, with their titles from
+/// `docs/09-safety-and-release.md`. Condition `n` is at index `n - 1`.
+pub const CONDITIONS: [&str; 8] = [
+    "The revision has no open blocking requirement or question",
+    "Geometry checks passed",
+    "The job manifest compiled with no missing values",
+    "Simulation and verification passed with no unaccepted finding and no uncertain result",
+    "The posted program decoded and matched the plan",
+    "The machine profile version and post version are qualified",
+    "Tool, stock and fixture records exist for what the manifest names",
+    "Required approvals are recorded",
+];
+
 /// Structured failure reasons reported when the release gate refuses export.
+///
+/// Every failure belongs to one of the eight conditions: [`Self::condition`].
+/// The kinds pushed for more than one condition carry it as a field, set
+/// where the gate pushes them, so nothing has to read detail text to place it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "gate", rename_all = "snake_case")]
 pub enum GateFailure {
     TenantMismatch {
+        condition: u8,
         component: String,
         expected: TenantId,
         got: TenantId,
@@ -185,11 +203,14 @@ pub enum GateFailure {
     },
     ManifestIntegrityFailed,
     StaleOrMismatchedHash {
+        condition: u8,
         component: String,
         expected: Digest,
         got: Digest,
     },
+    /// Stage 5 (condition 4) or stage 8 (condition 5) did not complete.
     SimulationIncomplete {
+        condition: u8,
         stage: String,
     },
     UncertainFindingCannotBeReleased {
@@ -210,6 +231,10 @@ pub enum GateFailure {
     ReverificationDisagreed {
         detail: String,
     },
+    /// The posted program's dialect or post version is not the manifest's.
+    PostedDialectMismatch {
+        detail: String,
+    },
     UnqualifiedMachineOrPost {
         detail: String,
     },
@@ -221,4 +246,123 @@ pub enum GateFailure {
     MissingApproval {
         detail: String,
     },
+    /// The release record, which the approvals sign, could not be hashed.
+    ReleaseRecordDigestFailed,
+}
+
+impl GateFailure {
+    /// The condition, 1 to 8, this failure belongs to.
+    pub fn condition(&self) -> u8 {
+        match self {
+            Self::TenantMismatch { condition, .. }
+            | Self::StaleOrMismatchedHash { condition, .. }
+            | Self::SimulationIncomplete { condition, .. } => *condition,
+            Self::RevisionNotClear { .. } => 1,
+            Self::GeometryNotPassed { .. } => 2,
+            Self::ManifestIntegrityFailed => 3,
+            Self::UncertainFindingCannotBeReleased { .. }
+            | Self::UnacceptedFinding { .. }
+            | Self::InvalidFindingAcceptance { .. } => 4,
+            Self::DecodeMismatch { .. }
+            | Self::ReverificationDisagreed { .. }
+            | Self::PostedDialectMismatch { .. } => 5,
+            Self::UnqualifiedMachineOrPost { .. } => 6,
+            Self::MissingShopRecord { .. } => 7,
+            Self::AutonomyDraftOnly
+            | Self::MissingApproval { .. }
+            | Self::ReleaseRecordDigestFailed => 8,
+        }
+    }
+
+    /// The kind's word, as it is serialized.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::TenantMismatch { .. } => "tenant_mismatch",
+            Self::RevisionNotClear { .. } => "revision_not_clear",
+            Self::GeometryNotPassed { .. } => "geometry_not_passed",
+            Self::ManifestIntegrityFailed => "manifest_integrity_failed",
+            Self::StaleOrMismatchedHash { .. } => "stale_or_mismatched_hash",
+            Self::SimulationIncomplete { .. } => "simulation_incomplete",
+            Self::UncertainFindingCannotBeReleased { .. } => "uncertain_finding_cannot_be_released",
+            Self::UnacceptedFinding { .. } => "unaccepted_finding",
+            Self::InvalidFindingAcceptance { .. } => "invalid_finding_acceptance",
+            Self::DecodeMismatch { .. } => "decode_mismatch",
+            Self::ReverificationDisagreed { .. } => "reverification_disagreed",
+            Self::PostedDialectMismatch { .. } => "posted_dialect_mismatch",
+            Self::UnqualifiedMachineOrPost { .. } => "unqualified_machine_or_post",
+            Self::MissingShopRecord { .. } => "missing_shop_record",
+            Self::AutonomyDraftOnly => "autonomy_draft_only",
+            Self::MissingApproval { .. } => "missing_approval",
+            Self::ReleaseRecordDigestFailed => "release_record_digest_failed",
+        }
+    }
+
+    /// The failure in plain words, as the hub says it: one or more
+    /// sentences, ending with a full stop.
+    pub fn text(&self) -> String {
+        let text = self.words();
+        let text = text.trim_end();
+        if text.ends_with('.') {
+            text.to_owned()
+        } else {
+            format!("{text}.")
+        }
+    }
+
+    fn words(&self) -> String {
+        match self {
+            Self::TenantMismatch {
+                component,
+                expected,
+                got,
+                ..
+            } => format!("The {component} evidence is for tenant {got}, not {expected}."),
+            Self::RevisionNotClear { detail } => {
+                format!("The revision is not clear of open items: {detail}.")
+            }
+            Self::GeometryNotPassed { detail } => format!("Geometry check: {detail}."),
+            Self::ManifestIntegrityFailed => {
+                "The stored manifest does not compile to the bytes it was stored as.".to_owned()
+            }
+            Self::StaleOrMismatchedHash {
+                component,
+                expected,
+                got,
+                ..
+            } => format!("{component} is {got}, and the gate expected {expected}."),
+            Self::SimulationIncomplete { stage, .. } => {
+                format!("The {stage} simulation did not complete.")
+            }
+            Self::UncertainFindingCannotBeReleased { finding_id, detail } => format!(
+                "Finding {finding_id} is uncertain, and an uncertain finding blocks release: {detail}"
+            ),
+            Self::UnacceptedFinding { finding_id, detail } => format!(
+                "Finding {finding_id} is blocking and no named person has accepted it: {detail}"
+            ),
+            Self::InvalidFindingAcceptance { finding_id, detail } => {
+                format!("The acceptance of finding {finding_id} does not count: {detail}.")
+            }
+            Self::DecodeMismatch { detail } => {
+                format!("The decoded program does not match the plan: {detail}.")
+            }
+            Self::ReverificationDisagreed { detail } => {
+                format!("Re-verification of the decoded program disagrees with stage 5: {detail}.")
+            }
+            Self::PostedDialectMismatch { detail } => format!("The posted program: {detail}."),
+            Self::UnqualifiedMachineOrPost { detail } => {
+                format!("The machine and post are not qualified: {detail}.")
+            }
+            Self::MissingShopRecord { kind, record_id } => {
+                format!("No {kind} record {record_id} counts in the shop.")
+            }
+            Self::AutonomyDraftOnly => {
+                "Autonomy level A0 only drafts; a person does the work, so nothing is released."
+                    .to_owned()
+            }
+            Self::MissingApproval { detail } => format!("No approval counts: {detail}."),
+            Self::ReleaseRecordDigestFailed => {
+                "The release record could not be hashed, so nothing can sign it.".to_owned()
+            }
+        }
+    }
 }

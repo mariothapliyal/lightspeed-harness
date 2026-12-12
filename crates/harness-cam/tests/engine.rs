@@ -170,6 +170,63 @@ fn failing_fixture() -> Value {
     job_file(&manifest)
 }
 
+/// The STEP file of the release fixtures: the geometry tests' block, so the
+/// geometry inspection of the revision passes.
+const STEP: &[u8] = include_bytes!("../../harness-geometry/tests/fixtures/block.step");
+
+/// The revision `lsh` records for part "plate" with that STEP file.
+fn step_revision() -> Digest {
+    RevisionContent {
+        part: PartId::parse("plate").unwrap(),
+        parent: None,
+        artifacts: BTreeMap::from([("geometry".to_owned(), Digest::of(STEP))]),
+        material: Some("6061-T6".into()),
+        quantity: Some(1),
+        units: BTreeMap::new(),
+    }
+    .id()
+    .unwrap()
+}
+
+/// The job a CLI test drives from import to release.
+fn release_fixture() -> Value {
+    let mut manifest = library_manifest(step_revision());
+    manifest.job_id = "job-face-plate-release".into();
+    job_file(&manifest)
+}
+
+/// The same job with its tool typed in the manifest rather than taken from
+/// the library. It runs, but condition 7 always fails for it, so the gate
+/// never passes and export is always refused.
+fn typed_tool_fixture() -> Value {
+    let mut manifest = common::sample_facing_manifest();
+    manifest.revision = step_revision();
+    manifest.job_id = "job-face-plate-typed".into();
+    json!({
+        "format": "lightspeed-job-1",
+        "machine": "mill-1",
+        "manifest": manifest,
+    })
+}
+
+/// The records the release fixtures need besides the tool library: the shop
+/// machine (the sample profile's axes span X 300, Y 300 and Z 240 mm), the
+/// stock and fixtures the manifest names, and a sourcing policy naming the
+/// approver.
+fn release_records() -> Value {
+    json!({
+        "machine_profile": {"name": "mill-1", "travel_mm": [400, 300, 300], "materials": ["6061-T6"],
+                            "tools": [{"diameter_mm": 10, "reach_mm": 30}]},
+        "capacity": {"changer": "automatic", "stations": 6, "spindle_interface": "BT30"},
+        "stock": {"stock-al6061-40x30x12": {"material": "6061-T6",
+                                            "shape": {"kind": "box", "size_mm": [40, 30, 12]}}},
+        "fixtures": {"vise-jaw-front": {"kind": "vise", "description": "Vise jaw, 100 mm machine vise"},
+                     "vise-jaw-rear": {"kind": "vise", "description": "Vise jaw, 100 mm machine vise"}},
+        "policy": {"offer_validity_days": 30, "gst_basis_points": 1500, "approvers": ["mario"],
+                   "fx": {"USD": {"nzd_per_unit": "1.6", "source": "bank rate sheet", "as_of": "2026-12-02"}}}
+    })
+}
+
 #[test]
 fn the_engine_runs_a_library_job_and_the_hub_reads_the_same_findings_and_facts() {
     let (resolved, file) = resolve(&passing_fixture());
@@ -217,6 +274,38 @@ fn a_spindle_too_weak_for_the_cut_gives_a_blocking_finding_the_hub_also_reads() 
     let read = hub_reading(&Digest::of(&resolved), &run);
     assert_eq!(read.findings, run.findings);
     assert_eq!(read.facts, run.facts);
+}
+
+#[test]
+fn the_profile_a_qualification_is_keyed_to_is_the_one_compile_gives() {
+    let (resolved, _) = resolve(&passing_fixture());
+    let manifest: JobManifest = serde_json::from_slice(&resolved).unwrap();
+    let compiled = manifest.compile().unwrap();
+    let profile = LocalCamEngine.profile(&resolved).unwrap();
+    // The release gate compares a qualification's profile digest with the
+    // compiled manifest's, so the two must be the same digest.
+    assert_eq!(
+        &profile.machine_profile_digest,
+        compiled.machine_profile_digest()
+    );
+    assert_eq!(profile.machine_profile_id, manifest.machine_profile_id);
+    assert_eq!(
+        profile.machine_profile_version,
+        manifest.machine_profile_version
+    );
+    assert_eq!(profile.dialect_id, manifest.dialect.dialect_id);
+    assert_eq!(profile.post_version, manifest.dialect.post_version);
+    // Weaker spindle limits are a different profile digest, so a
+    // qualification of one does not count for the other.
+    let (weak, _) = resolve(&failing_fixture());
+    assert_ne!(
+        LocalCamEngine
+            .profile(&weak)
+            .unwrap()
+            .machine_profile_digest,
+        profile.machine_profile_digest
+    );
+    assert!(LocalCamEngine.profile(b"{\"job_id\": 1}").is_err());
 }
 
 #[test]
@@ -374,15 +463,24 @@ fn the_job_fixtures_are_current() {
         ("job-face-plate.json", passing_fixture()),
         ("job-face-plate-weak-spindle.json", failing_fixture()),
         ("job-shop-records.json", fixture_records()),
+        ("job-face-plate-release.json", release_fixture()),
+        ("job-face-plate-typed-tool.json", typed_tool_fixture()),
+        ("job-release-records.json", release_records()),
     ];
     let write = std::env::var_os("LSH_WRITE_FIXTURES").is_some();
-    if write {
-        std::fs::write(dir.join("job-plate-geometry.txt"), GEOMETRY).unwrap();
+    for (name, bytes) in [
+        ("job-plate-geometry.txt", GEOMETRY),
+        ("job-plate.step", STEP),
+    ] {
+        if write {
+            std::fs::write(dir.join(name), bytes).unwrap();
+        }
+        assert_eq!(
+            std::fs::read(dir.join(name)).unwrap(),
+            bytes,
+            "{name} is out of date: run this test with LSH_WRITE_FIXTURES=1"
+        );
     }
-    assert_eq!(
-        std::fs::read(dir.join("job-plate-geometry.txt")).unwrap(),
-        GEOMETRY
-    );
     for (name, value) in files {
         let path = dir.join(name);
         if write {
@@ -633,5 +731,193 @@ fn a_setup_sheet_is_refused_for_a_plan_of_another_manifest() {
             .to_string()
             .contains("the stored plan is not for this manifest"),
         "{error}"
+    );
+}
+
+/// The hub's evidence for the passing fixture's gate, every record in place.
+fn gate_evidence(resolved: &[u8], program: &Digest) -> harness_core::job::GateEvidence {
+    use harness_core::job::release::{
+        AutonomyPolicy, GeometryCheckEvidence, QualificationRecord, ReleaseApproval,
+        RevisionClearanceEvidence, ShopInventoryRecords,
+    };
+    let manifest: JobManifest = serde_json::from_slice(resolved).unwrap();
+    let profile = LocalCamEngine.profile(resolved).unwrap();
+    let tenant = manifest.tenant.clone();
+    let tag = |text: &str| Digest::of(text.as_bytes());
+    let records = |ids: Vec<String>| ids.into_iter().map(|id| (id.clone(), tag(&id))).collect();
+    harness_core::job::GateEvidence {
+        tenant: tenant.clone(),
+        revision_clearance: RevisionClearanceEvidence {
+            tenant: tenant.clone(),
+            revision: manifest.revision.clone(),
+            open_blocking_requirements: 0,
+            open_questions: 0,
+            conflicting_requirements: 0,
+        },
+        geometry_check: GeometryCheckEvidence {
+            tenant: tenant.clone(),
+            revision: manifest.revision.clone(),
+            evidence_digest: tag("geometry"),
+            passed: true,
+        },
+        qualification: QualificationRecord {
+            tenant: tenant.clone(),
+            machine_profile_id: profile.machine_profile_id,
+            machine_profile_version: profile.machine_profile_version,
+            machine_profile_digest: profile.machine_profile_digest,
+            dialect_id: profile.dialect_id,
+            post_version: profile.post_version,
+            decoder_suite_evidence: Some(tag("step 1")),
+            air_cut_dry_run_evidence: Some(tag("step 2")),
+            soft_material_test_cut_evidence: Some(tag("step 3")),
+            test_part_inspection_evidence: Some(tag("step 4")),
+        },
+        shop_records: ShopInventoryRecords {
+            tenant: tenant.clone(),
+            tool_records: records(manifest.tools.iter().map(|t| t.record_id.clone()).collect()),
+            stock_records: records(vec![manifest.stock.record_id.clone()]),
+            fixture_records: records(
+                manifest
+                    .fixtures
+                    .iter()
+                    .map(|f| f.record_id.clone())
+                    .collect(),
+            ),
+        },
+        acceptances: Vec::new(),
+        approvals: vec![ReleaseApproval {
+            tenant,
+            manifest_digest: Digest::of(resolved),
+            program_digest: program.clone(),
+            approver: ActorId::parse("mario").unwrap(),
+            approved_at_utc: "2026-12-12T01:00:00.000Z".into(),
+        }],
+        autonomy: AutonomyPolicy::default(),
+    }
+}
+
+#[test]
+fn post_makes_the_program_the_run_verified_and_release_runs_the_gate_on_it() {
+    use harness_core::job::{GateInput, GateOutcome, Program};
+    let (resolved, _) = resolve(&passing_fixture());
+    let run = LocalCamEngine.run(&resolved).unwrap();
+    let plan = run.plan.clone().unwrap();
+    let program = LocalCamEngine.post(&resolved, &plan).unwrap();
+    // The same text the run posted, hashed, and the same every time.
+    assert_eq!(Some(program.digest()), run.program_digest.as_ref());
+    assert_eq!(
+        LocalCamEngine.post(&resolved, &plan).unwrap().text(),
+        program.text()
+    );
+    // Its Debug shows the digest and never a line of the text.
+    let debug = format!("{program:?}");
+    assert!(debug.contains(program.digest().as_str()));
+    assert!(program
+        .text()
+        .lines()
+        .filter(|line| line.len() > 3)
+        .all(|line| !debug.contains(line)));
+
+    let evidence = gate_evidence(&resolved, program.digest());
+    type Stored<'a> = (&'a [u8], &'a [u8], &'a [u8], &'a [u8], &'a [u8]);
+    fn input<'a>(
+        (resolved, plan, stage5, agreement, stage8): Stored<'a>,
+        program: &'a Program,
+        evidence: &'a harness_core::job::GateEvidence,
+    ) -> GateInput<'a> {
+        GateInput {
+            resolved,
+            plan,
+            stage5,
+            agreement,
+            stage8,
+            program,
+            evidence,
+        }
+    }
+    let stored: Stored = (
+        &resolved,
+        &plan,
+        run.stage5.as_deref().unwrap(),
+        run.agreement.as_deref().unwrap(),
+        run.stage8.as_deref().unwrap(),
+    );
+    let GateOutcome::Passed(released) = LocalCamEngine
+        .release(&input(stored, &program, &evidence))
+        .unwrap()
+    else {
+        panic!("the gate passes with every record in place");
+    };
+    // The release record names the program; the outputs hold no program text.
+    let record: Value = serde_json::from_slice(&released.release_record).unwrap();
+    assert_eq!(record["program_digest"], json!(program.digest()));
+    for bytes in [
+        &released.release_record,
+        &released.evidence_bundle,
+        &released.setup_sheet,
+    ] {
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        assert!(!text.contains(program.text().lines().nth(2).unwrap()));
+    }
+    // The same inputs give the same release digest.
+    let GateOutcome::Passed(again) = LocalCamEngine
+        .release(&input(stored, &program, &evidence))
+        .unwrap()
+    else {
+        panic!("the gate passes again");
+    };
+    assert_eq!(again.release_digest, released.release_digest);
+
+    // With no approval the gate refuses, on condition 8.
+    let mut unapproved = evidence.clone();
+    unapproved.approvals.clear();
+    let GateOutcome::Refused(failures) = LocalCamEngine
+        .release(&input(stored, &program, &unapproved))
+        .unwrap()
+    else {
+        panic!("no approval is refused");
+    };
+    assert_eq!(
+        failures.iter().map(|f| f.condition()).collect::<Vec<_>>(),
+        [8]
+    );
+
+    // A program that is not the one the stored plan posts is not gated.
+    let other = Program::new(format!("{}\n(changed)\n", program.text()));
+    let error = LocalCamEngine
+        .release(&input(stored, &other, &evidence))
+        .unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("not the program the stored plan posts"));
+    // A plan of another manifest is not posted.
+    let (weak, _) = resolve(&failing_fixture());
+    assert!(LocalCamEngine.post(&weak, &plan).is_err());
+}
+
+#[test]
+fn read_gives_the_outer_size_of_the_stock() {
+    use harness_core::job::StockSize;
+    let (_, file) = resolve(&passing_fixture());
+    let summary = LocalCamEngine.read(&file.manifest).unwrap();
+    assert_eq!(
+        summary.stock_size,
+        Some(StockSize::Box {
+            size_mm: [40.0, 30.0, 12.0]
+        })
+    );
+    let mut manifest = library_manifest(fixture_revision());
+    manifest.stock.shape = StockBlankShape::Box {
+        inner: [Vec3(0.0, 0.0, 0.0), Vec3(40.0, 30.0, 12.0)],
+        outer: [Vec3(-0.5, -0.5, 0.0), Vec3(40.5, 30.5, 12.5)],
+    };
+    let summary = LocalCamEngine
+        .read(&serde_json::to_vec(&manifest).unwrap())
+        .unwrap();
+    assert_eq!(
+        summary.stock_size,
+        Some(StockSize::Box {
+            size_mm: [41.0, 31.0, 12.5]
+        })
     );
 }

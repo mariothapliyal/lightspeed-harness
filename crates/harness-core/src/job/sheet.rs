@@ -9,20 +9,94 @@
 //! tie the page to the job. `sheet_digest` is the canonical digest of the
 //! sheet. Nothing on the sheet depends on when it was read.
 //!
-//! The sheet is built live from a result at read time and says "Not
-//! released: do not run". There is no export yet, so there is no stored
-//! released sheet to show instead.
+//! Before release the sheet is built live from a result at read time and
+//! says "Not released: do not run". At release `job.export` builds the full
+//! sheet with the release time, the person who exported it, the approvers
+//! and the release digest, and stores it in canonical JSON, so its artifact
+//! digest is its `sheet_digest`. After release the read returns that stored
+//! sheet.
 
 use serde_json::{json, Value};
 
-use super::engine::{CamEngine, Stage};
+use super::engine::{CamEngine, ManifestSummary, Stage};
 use super::reads::{mm, quantity_text, ReadEnv};
 use super::records::LibraryEntry;
+use super::release::ShopInventoryRecords;
+use super::stock::size_agreement;
 use super::{library_changes, library_entry, NO_SHOP};
 use crate::canonical;
-use crate::error::Result;
-use crate::ids::Digest;
+use crate::error::{Error, Result};
+use crate::ids::{ActorId, Digest, TenantId};
 use crate::result::ToolResult;
+use crate::study::rfc3339;
+
+/// What a released sheet says about its release.
+pub struct ReleaseHeader {
+    /// The release digest.
+    pub digest: Digest,
+    /// When the export was committed.
+    pub at_ms: u64,
+    /// Who exported it.
+    pub by: ActorId,
+    /// Who approved the manifest and program, and when, oldest first.
+    pub approvers: Vec<(ActorId, u64)>,
+    /// The shop tenant the checks and condition 7 read, and the record
+    /// digests the gate was given from it.
+    pub shop: TenantId,
+    pub shop_records: ShopInventoryRecords,
+}
+
+impl ReleaseHeader {
+    fn approved_text(&self) -> String {
+        self.approvers
+            .iter()
+            .map(|(by, at_ms)| format!("{by} ({})", rfc3339(*at_ms)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// The release line every page carries.
+    fn text(&self) -> String {
+        format!(
+            "Released {} by {}, approved by {}",
+            rfc3339(self.at_ms),
+            self.by,
+            self.approvers
+                .iter()
+                .map(|(by, _)| by.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    }
+
+    fn value(&self) -> Value {
+        json!({
+            "digest": self.digest,
+            "at_ms": self.at_ms,
+            "at": rfc3339(self.at_ms),
+            "by": self.by,
+            "approvers": self.approvers.iter().map(|(by, at_ms)| json!({
+                "by": by, "at_ms": at_ms, "at": rfc3339(*at_ms),
+            })).collect::<Vec<_>>(),
+            "shop": self.shop,
+            "shop_records": {
+                "tools": self.shop_records.tool_records,
+                "stock": self.shop_records.stock_records,
+                "fixtures": self.shop_records.fixture_records,
+            },
+        })
+    }
+}
+
+/// A sheet built from a result, with its digest.
+pub struct Built {
+    pub sheet: Value,
+    /// The sheet's canonical bytes, which `digest` is the hash of.
+    pub bytes: Vec<u8>,
+    pub digest: Digest,
+    /// Whether a library tool changed since the run.
+    pub changed: bool,
+}
 
 /// The `format` word of a setup sheet.
 pub const SHEET_FORMAT: &str = "lightspeed-setup-sheet-1";
@@ -150,8 +224,72 @@ fn row(label: &str, value: impl Into<Value>) -> Value {
     json!({"label": label, "value": value.into()})
 }
 
-/// `job.setup_sheet`: the setup sheet of one pipeline result.
+/// `job.setup_sheet`: the setup sheet of one pipeline result. After release,
+/// the sheet stored by the latest export of it; before, one built now.
 pub fn setup_sheet(env: &ReadEnv, cam: &dyn CamEngine, id: &Digest) -> Result<ToolResult> {
+    let content = &env.state.jobs.result(id)?.content;
+    if let Some(release) = env.state.jobs.latest_release(id) {
+        let bytes = (env.artifact)(&release.sheet)?;
+        let sheet: Value = serde_json::from_slice(&bytes)?;
+        // The stored bytes are the sheet's canonical form, so the artifact
+        // the release names is the sheet's digest.
+        let canon = canonical::to_bytes(&sheet)?;
+        let digest = Digest::of(&canon);
+        if digest != release.sheet || canon != bytes {
+            return Err(Error::invalid(
+                "setup sheet",
+                format!(
+                    "the stored sheet of release {} is not in canonical form",
+                    release.release
+                ),
+            ));
+        }
+        return Ok(ToolResult::success(format!(
+            "Setup sheet for job {}, result {id}: released {} by {}.",
+            content.job,
+            rfc3339(release.at_ms),
+            release.by
+        ))
+        .artifact(release.sheet.clone())
+        .meta("result", id.as_str())
+        .meta("job", content.job.as_str())
+        .meta("released", true)
+        .meta("release", sheet["release"].clone())
+        .meta("sheet", sheet)
+        .meta("sheet_digest", digest.as_str()));
+    }
+    let built = match build(env, cam, id, None)? {
+        Ok(built) => built,
+        Err(refusal) => return Ok(refusal),
+    };
+    let summary = format!(
+        "Setup sheet for job {}, result {id}: {}.",
+        content.job,
+        NOT_RELEASED.to_lowercase()
+    );
+    let mut result = ToolResult::success(summary)
+        .meta("result", id.as_str())
+        .meta("job", content.job.as_str())
+        .meta("released", false)
+        .meta("sheet", built.sheet)
+        .meta("sheet_digest", built.digest.as_str());
+    if built.changed {
+        result.findings.push(
+            "A library tool changed since this result was run. The sheet shows both values. Run the job again before it is released."
+                .to_owned(),
+        );
+    }
+    Ok(result)
+}
+
+/// Builds the sheet of one result: marked not released, or with its release.
+/// `Err(refusal)` for a result that stopped before the plan.
+pub fn build(
+    env: &ReadEnv,
+    cam: &dyn CamEngine,
+    id: &Digest,
+    release: Option<&ReleaseHeader>,
+) -> Result<std::result::Result<Built, ToolResult>> {
     let record = env.state.jobs.result(id)?;
     let content = &record.content;
     let Some(plan) = content.output(Stage::Plan) else {
@@ -159,12 +297,12 @@ pub fn setup_sheet(env: &ReadEnv, cam: &dyn CamEngine, id: &Digest) -> Result<To
             .stopped
             .as_ref()
             .map_or("compile", |stopped| stopped.stage.as_str());
-        return Ok(ToolResult::refusal(
+        return Ok(Err(ToolResult::refusal(
             format!(
                 "Result {id} stopped at {stage}, before the toolpaths were planned, so it has no setup sheet."
             ),
             "Fix the job and run it again. Nothing was changed.",
-        ));
+        )));
     };
     let engine = cam.sheet(&(env.artifact)(&content.manifest)?, &(env.artifact)(plan)?)?;
     let job = env.state.jobs.job(&content.job)?;
@@ -172,7 +310,8 @@ pub fn setup_sheet(env: &ReadEnv, cam: &dyn CamEngine, id: &Digest) -> Result<To
     let machine = version.and_then(|version| version.machine.clone());
     let part_name = env.state.parts.get(&job.part).map(|part| part.name.clone());
     let header = &engine["header"];
-    let header_rows = vec![
+    let release_text = release.map_or_else(|| NOT_RELEASED.to_owned(), ReleaseHeader::text);
+    let mut header_rows = vec![
         row("Job", content.job.as_str()),
         row(
             "Part",
@@ -198,31 +337,83 @@ pub fn setup_sheet(env: &ReadEnv, cam: &dyn CamEngine, id: &Digest) -> Result<To
             ),
         ),
         row("Work offset", header["work_coordinate_code"].clone()),
-        row("Release", NOT_RELEASED),
+        row("Release", release_text.as_str()),
     ];
+    if let Some(release) = release {
+        header_rows.push(row("Released at", rfc3339(release.at_ms)));
+        header_rows.push(row("Released by", release.by.as_str()));
+        header_rows.push(row("Approved by", release.approved_text()));
+        header_rows.push(row("Shop records from", release.shop.as_str()));
+    }
     let mut stock = engine["stock"].clone();
-    stock["record"] = Value::Null;
-    stock["record_material"] = Value::Null;
-    stock["record_text"] = json!(format!(
-        "The hub holds no stock records yet, so stock {} is not checked against a record: its material and size are the manifest's only.",
-        stock["record_id"].as_str().unwrap_or_default()
-    ));
+    let stock_id = stock["record_id"].as_str().unwrap_or_default().to_owned();
+    let stock_record = env.shop.and_then(|shop| shop.jobs.stock_named(&stock_id));
+    stock["record"] = stock_record.map_or(Value::Null, |record| {
+        json!({"stock": stock_id, "digest": record.digest, "size_text": record.spec.shape.text()})
+    });
+    stock["record_material"] = json!(stock_record.map(|record| &record.spec.material));
+    stock["record_text"] = json!(match (env.shop, stock_record) {
+        (None, _) => format!(
+            "No shop is set, so stock {stock_id} is not checked against a record: its material and size are the manifest's only."
+        ),
+        (Some(_), None) => format!(
+            "No stock record {stock_id} in the shop: its material and size are the manifest's only. Declare it before the job can be released."
+        ),
+        (Some(_), Some(record)) => format!(
+            "Stock record {stock_id}: {}, {}.",
+            record.spec.material,
+            record.spec.shape.text()
+        ),
+    });
     stock["cutting_material"] = engine["cutting_material"].clone();
     stock["cutting_material_text"] = json!(engine["cutting_material"]
         .as_str()
         .unwrap_or("Not declared in the manifest, so cutting forces were not checked"));
-    stock["agreement"] = Value::Null;
-    stock["agreement_text"] = json!("Not compared: no stock record");
+    // The manifest's stock size as the import recorded it, compared with
+    // the record by the same rule the release gate uses.
+    let size = match version {
+        Some(version) => env.read::<ManifestSummary>(&version.summary)?.stock_size,
+        None => None,
+    };
+    let (agreement, agreement_text) = match (&size, stock_record) {
+        (None, _) => (
+            Value::Null,
+            "Not compared: this job version was imported before stock sizes were recorded. Import the job file again.".to_owned(),
+        ),
+        (Some(_), None) => (Value::Null, "Not compared: no stock record".to_owned()),
+        (Some(size), Some(record)) => match size_agreement(size, &stock_id, &record.spec.shape) {
+            Ok(text) => (json!(true), text),
+            Err(text) => (json!(false), text),
+        },
+    };
+    stock["agreement"] = agreement;
+    stock["agreement_text"] = json!(agreement_text);
     let fixtures: Vec<Value> = engine["fixtures"]
         .as_array()
         .cloned()
         .unwrap_or_default()
         .into_iter()
         .map(|mut fixture| {
-            fixture["record"] = Value::Null;
-            fixture["kind"] = Value::Null;
-            fixture["description"] = Value::Null;
-            fixture["record_text"] = json!("No fixture record: the hub holds none yet");
+            let id = fixture["record_id"].as_str().unwrap_or_default().to_owned();
+            let record = env.shop.and_then(|shop| shop.jobs.fixture_named(&id));
+            fixture["record"] = record.map_or(
+                Value::Null,
+                |record| json!({"fixture": id, "digest": record.digest}),
+            );
+            fixture["kind"] = json!(record.map(|record| record.spec.kind.title()));
+            fixture["description"] = json!(record.map(|record| &record.spec.description));
+            fixture["record_text"] = json!(match (env.shop, record) {
+                (None, _) =>
+                    format!("No shop is set, so fixture {id} is not checked against a record"),
+                (Some(_), None) => format!(
+                    "No fixture record {id} in the shop. Declare it before the job can be released."
+                ),
+                (Some(_), Some(record)) => format!(
+                    "Fixture record {id}: {}, {}.",
+                    record.spec.kind.title(),
+                    record.spec.description
+                ),
+            });
             fixture
         })
         .collect();
@@ -252,13 +443,16 @@ pub fn setup_sheet(env: &ReadEnv, cam: &dyn CamEngine, id: &Digest) -> Result<To
         ),
         row("Result", id.as_str()),
         row("Engine revision", content.engine),
-        row("Release", "Not released"),
+        row(
+            "Release",
+            release.map_or_else(|| "Not released".to_owned(), |r| r.digest.to_string()),
+        ),
     ];
     let sheet = json!({
         "format": SHEET_FORMAT,
-        "released": false,
-        "release": Value::Null,
-        "release_text": NOT_RELEASED,
+        "released": release.is_some(),
+        "release": release.map_or(Value::Null, ReleaseHeader::value),
+        "release_text": release_text,
         "job": content.job,
         "part": job.part,
         "part_name": part_name,
@@ -280,23 +474,12 @@ pub fn setup_sheet(env: &ReadEnv, cam: &dyn CamEngine, id: &Digest) -> Result<To
         "engine": content.engine,
         "sheet_engine": cam.revision(),
     });
-    let digest = canonical::digest(&sheet)?;
-    let summary = format!(
-        "Setup sheet for job {}, result {id}: {}.",
-        content.job,
-        NOT_RELEASED.to_lowercase()
-    );
-    let mut result = ToolResult::success(summary)
-        .meta("result", id.as_str())
-        .meta("job", content.job.as_str())
-        .meta("released", false)
-        .meta("sheet", sheet)
-        .meta("sheet_digest", digest.as_str());
-    if changed {
-        result.findings.push(
-            "A library tool changed since this result was run. The sheet shows both values. Run the job again before it is released."
-                .to_owned(),
-        );
-    }
-    Ok(result)
+    let bytes = canonical::to_bytes(&sheet)?;
+    let digest = Digest::of(&bytes);
+    Ok(Ok(Built {
+        sheet,
+        bytes,
+        digest,
+        changed,
+    }))
 }

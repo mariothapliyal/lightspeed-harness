@@ -214,7 +214,7 @@ fn positive(what: &'static str, value: Number) -> Result<f64> {
     }
 }
 
-fn optional_text(what: &'static str, value: &Option<String>) -> Result<()> {
+pub(crate) fn optional_text(what: &'static str, value: &Option<String>) -> Result<()> {
     value.as_deref().map_or(Ok(()), |text| nonblank(what, text))
 }
 

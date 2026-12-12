@@ -342,6 +342,23 @@ fn spent(candidates: &[Candidate], pick: fn(&Spend) -> u64) -> Option<u64> {
 /// "2026-11-30 00:53:20 UTC". Days to a civil date by Howard Hinnant's
 /// algorithm, for the proleptic Gregorian calendar.
 fn utc_text(at_ms: u64) -> String {
+    let (year, month, day, hour, minute, second) = civil_utc(at_ms);
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} UTC")
+}
+
+/// Milliseconds since the Unix epoch in RFC 3339 form, to the millisecond:
+/// "2026-11-30T00:53:20.000Z".
+pub(crate) fn rfc3339(at_ms: u64) -> String {
+    let (year, month, day, hour, minute, second) = civil_utc(at_ms);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{:03}Z",
+        at_ms % 1000
+    )
+}
+
+/// Year, month, day, hour, minute and second of a UTC time in milliseconds
+/// since the Unix epoch.
+fn civil_utc(at_ms: u64) -> (u64, u64, u64, u64, u64, u64) {
     let seconds = at_ms / 1000;
     let (days, second_of_day) = (seconds / 86_400, seconds % 86_400);
     // Shifted to start on 0000-03-01, so a leap day ends its year.
@@ -359,11 +376,13 @@ fn utc_text(at_ms: u64) -> String {
         month_index - 9
     };
     let year = year_of_era + era * 400 + u64::from(month <= 2);
-    format!(
-        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02} UTC",
+    (
+        year,
+        month,
+        day,
         second_of_day / 3600,
         second_of_day % 3600 / 60,
-        second_of_day % 60
+        second_of_day % 60,
     )
 }
 
@@ -1306,5 +1325,15 @@ mod tests {
         assert_eq!(utc_text(1_796_000_000_000), "2026-11-30 00:53:20 UTC");
         assert_eq!(utc_text(951_868_799_999), "2000-02-29 23:59:59 UTC");
         assert_eq!(utc_text(4_102_444_800_000), "2100-01-01 00:00:00 UTC");
+    }
+
+    #[test]
+    fn rfc3339_gives_the_time_to_the_millisecond() {
+        assert_eq!(super::rfc3339(0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(
+            super::rfc3339(1_796_000_000_123),
+            "2026-11-30T00:53:20.123Z"
+        );
+        assert_eq!(super::rfc3339(951_868_799_999), "2000-02-29T23:59:59.999Z");
     }
 }
