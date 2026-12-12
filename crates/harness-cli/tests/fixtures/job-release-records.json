@@ -1,0 +1,61 @@
+{
+  "capacity": {
+    "changer": "automatic",
+    "spindle_interface": "BT30",
+    "stations": 6
+  },
+  "fixtures": {
+    "vise-jaw-front": {
+      "description": "Vise jaw, 100 mm machine vise",
+      "kind": "vise"
+    },
+    "vise-jaw-rear": {
+      "description": "Vise jaw, 100 mm machine vise",
+      "kind": "vise"
+    }
+  },
+  "machine_profile": {
+    "materials": [
+      "6061-T6"
+    ],
+    "name": "mill-1",
+    "tools": [
+      {
+        "diameter_mm": 10,
+        "reach_mm": 30
+      }
+    ],
+    "travel_mm": [
+      400,
+      300,
+      300
+    ]
+  },
+  "policy": {
+    "approvers": [
+      "mario"
+    ],
+    "fx": {
+      "USD": {
+        "as_of": "2026-12-02",
+        "nzd_per_unit": "1.6",
+        "source": "bank rate sheet"
+      }
+    },
+    "gst_basis_points": 1500,
+    "offer_validity_days": 30
+  },
+  "stock": {
+    "stock-al6061-40x30x12": {
+      "material": "6061-T6",
+      "shape": {
+        "kind": "box",
+        "size_mm": [
+          40,
+          30,
+          12
+        ]
+      }
+    }
+  }
+}

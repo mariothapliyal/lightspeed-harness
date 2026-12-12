@@ -170,6 +170,63 @@ fn failing_fixture() -> Value {
     job_file(&manifest)
 }
 
+/// The STEP file of the release fixtures: the geometry tests' block, so the
+/// geometry inspection of the revision passes.
+const STEP: &[u8] = include_bytes!("../../harness-geometry/tests/fixtures/block.step");
+
+/// The revision `lsh` records for part "plate" with that STEP file.
+fn step_revision() -> Digest {
+    RevisionContent {
+        part: PartId::parse("plate").unwrap(),
+        parent: None,
+        artifacts: BTreeMap::from([("geometry".to_owned(), Digest::of(STEP))]),
+        material: Some("6061-T6".into()),
+        quantity: Some(1),
+        units: BTreeMap::new(),
+    }
+    .id()
+    .unwrap()
+}
+
+/// The job a CLI test drives from import to release.
+fn release_fixture() -> Value {
+    let mut manifest = library_manifest(step_revision());
+    manifest.job_id = "job-face-plate-release".into();
+    job_file(&manifest)
+}
+
+/// The same job with its tool typed in the manifest rather than taken from
+/// the library. It runs, but condition 7 always fails for it, so the gate
+/// never passes and export is always refused.
+fn typed_tool_fixture() -> Value {
+    let mut manifest = common::sample_facing_manifest();
+    manifest.revision = step_revision();
+    manifest.job_id = "job-face-plate-typed".into();
+    json!({
+        "format": "lightspeed-job-1",
+        "machine": "mill-1",
+        "manifest": manifest,
+    })
+}
+
+/// The records the release fixtures need besides the tool library: the shop
+/// machine (the sample profile's axes span X 300, Y 300 and Z 240 mm), the
+/// stock and fixtures the manifest names, and a sourcing policy naming the
+/// approver.
+fn release_records() -> Value {
+    json!({
+        "machine_profile": {"name": "mill-1", "travel_mm": [400, 300, 300], "materials": ["6061-T6"],
+                            "tools": [{"diameter_mm": 10, "reach_mm": 30}]},
+        "capacity": {"changer": "automatic", "stations": 6, "spindle_interface": "BT30"},
+        "stock": {"stock-al6061-40x30x12": {"material": "6061-T6",
+                                            "shape": {"kind": "box", "size_mm": [40, 30, 12]}}},
+        "fixtures": {"vise-jaw-front": {"kind": "vise", "description": "Vise jaw, 100 mm machine vise"},
+                     "vise-jaw-rear": {"kind": "vise", "description": "Vise jaw, 100 mm machine vise"}},
+        "policy": {"offer_validity_days": 30, "gst_basis_points": 1500, "approvers": ["mario"],
+                   "fx": {"USD": {"nzd_per_unit": "1.6", "source": "bank rate sheet", "as_of": "2026-12-02"}}}
+    })
+}
+
 #[test]
 fn the_engine_runs_a_library_job_and_the_hub_reads_the_same_findings_and_facts() {
     let (resolved, file) = resolve(&passing_fixture());
@@ -406,15 +463,24 @@ fn the_job_fixtures_are_current() {
         ("job-face-plate.json", passing_fixture()),
         ("job-face-plate-weak-spindle.json", failing_fixture()),
         ("job-shop-records.json", fixture_records()),
+        ("job-face-plate-release.json", release_fixture()),
+        ("job-face-plate-typed-tool.json", typed_tool_fixture()),
+        ("job-release-records.json", release_records()),
     ];
     let write = std::env::var_os("LSH_WRITE_FIXTURES").is_some();
-    if write {
-        std::fs::write(dir.join("job-plate-geometry.txt"), GEOMETRY).unwrap();
+    for (name, bytes) in [
+        ("job-plate-geometry.txt", GEOMETRY),
+        ("job-plate.step", STEP),
+    ] {
+        if write {
+            std::fs::write(dir.join(name), bytes).unwrap();
+        }
+        assert_eq!(
+            std::fs::read(dir.join(name)).unwrap(),
+            bytes,
+            "{name} is out of date: run this test with LSH_WRITE_FIXTURES=1"
+        );
     }
-    assert_eq!(
-        std::fs::read(dir.join("job-plate-geometry.txt")).unwrap(),
-        GEOMETRY
-    );
     for (name, value) in files {
         let path = dir.join(name);
         if write {
