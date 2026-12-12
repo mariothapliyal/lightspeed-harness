@@ -5,6 +5,8 @@
 
 #![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -12,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use common::{ok, refused};
 use harness_core::canonical;
 use harness_core::event::{EventKind, FsEventLog};
 use harness_core::hub::Clock;
@@ -33,6 +36,7 @@ use harness_core::{
 };
 use serde_json::{json, Value};
 
+/// Not common's clock: these tests rely on this time.
 struct FixedClock;
 
 impl Clock for FixedClock {
@@ -279,21 +283,6 @@ fn hub_with(root: &Path, engine: &StandIn) -> Hub {
     Hub::with_clock(root, Box::new(FixedClock))
         .with_shop(tenant("shop"))
         .with_cam(Box::new(engine.clone()))
-}
-
-fn ok(result: ToolResult) -> ToolResult {
-    assert!(result.ok, "{result:#?}");
-    result
-}
-
-fn refused(result: &ToolResult, needle: &str) {
-    assert!(!result.ok, "accepted: {result:#?}");
-    assert!(
-        result.summary.contains(needle),
-        "{:?} does not mention {needle:?}",
-        result.summary
-    );
-    assert!(result.recovery_hint.is_some());
 }
 
 fn job(hub: &Hub, command: JobCommand) -> ToolResult {
