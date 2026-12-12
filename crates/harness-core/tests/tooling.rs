@@ -1705,7 +1705,10 @@ fn the_form_facts_the_overview_gives_are_the_rules_the_hub_checks() {
             // A field a kind does not take is refused when sent. A field it
             // takes may be optional (the tip diameter) or required.
             if !takes {
-                assert!(!accepted, "{kind} accepted {key}, which the facts say it does not take");
+                assert!(
+                    !accepted,
+                    "{kind} accepted {key}, which the facts say it does not take"
+                );
             } else if *fact != "tip_diameter" {
                 assert!(!accepted, "{kind} accepted no {key}, which it must declare");
             } else {
