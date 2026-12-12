@@ -1233,14 +1233,8 @@ fn research(action: Research) -> Result<Request, Error> {
 /// agree, in a finding either way. A pipe or a device cannot be read back,
 /// and is reported as such.
 fn read_back(mut result: harness_core::ToolResult, out: &Path) -> (harness_core::ToolResult, bool) {
-    let program = result
-        .metadata
-        .get("program")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    let regular = std::fs::metadata(out).is_ok_and(|meta| meta.is_file());
-    if !regular {
+    let program = released_program(&result);
+    if !is_regular(out) {
         result.findings.push(format!(
             "{} is not a regular file, so the program was not read back from it.",
             out.display()
@@ -1280,12 +1274,37 @@ fn read_back(mut result: harness_core::ToolResult, out: &Path) -> (harness_core:
     }
 }
 
+/// The program digest a job export's answer names.
+fn released_program(result: &harness_core::ToolResult) -> String {
+    result
+        .metadata
+        .get("program")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// Whether `path` is a regular file, not a pipe, a device or missing.
+fn is_regular(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| meta.is_file())
+}
+
+/// Empties a file opened for `--out` when it is a regular file. A pipe or a
+/// device (`/dev/stdout`) cannot be emptied, and need not be.
+fn empty_if_regular(file: &mut std::fs::File) -> io::Result<()> {
+    if file.metadata()?.is_file() {
+        file.set_len(0)
+    } else {
+        Ok(())
+    }
+}
+
 /// Clears a job export's file that is not good, so no partial or wrong
 /// program stays under the name the person chose: removed when this export
 /// created it, emptied when it was there before. Says what was done.
 fn clear_bad_program(out: &Path, existed: bool) -> String {
     let shown = out.display();
-    if !std::fs::metadata(out).is_ok_and(|meta| meta.is_file()) {
+    if !is_regular(out) {
         return format!(
             "{shown} is not a regular file, so it could not be cleared: do not run what it received."
         );
@@ -1319,24 +1338,10 @@ fn write_released_program(
     text: &str,
     write: impl FnOnce(&mut std::fs::File, &[u8]) -> io::Result<()>,
 ) -> (harness_core::ToolResult, bool) {
-    let written = file
-        .metadata()
-        .and_then(|meta| {
-            if meta.is_file() {
-                file.set_len(0)
-            } else {
-                Ok(())
-            }
-        })
-        .and_then(|()| write(file, text.as_bytes()));
+    let written = empty_if_regular(file).and_then(|()| write(file, text.as_bytes()));
     if let Err(error) = written {
         let cleared = clear_bad_program(out, existed);
-        let program = result
-            .metadata
-            .get("program")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
+        let program = released_program(&result);
         result.findings.push(format!(
             "The release is recorded, but the program could not be written to {} ({error}). {cleared} The program is stored in the hub as artifact {program}: export again to write it.",
             out.display()
@@ -2176,11 +2181,8 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
                         }
                         return Ok(Some((serde_json::to_value(written)?, code)));
                     }
-                    // Only a regular file is emptied first: a pipe or a
-                    // device (`/dev/stdout`) cannot be, and needs not be.
-                    let written = file
-                        .metadata()
-                        .and_then(|meta| if meta.is_file() { file.set_len(0) } else { Ok(()) })
+                    // Only a regular file is emptied first.
+                    let written = empty_if_regular(&mut file)
                         .and_then(|()| file.write_all(text.as_bytes()));
                     result = match written {
                         Ok(()) => result.meta("written_to", out.to_string_lossy().into_owned()),
