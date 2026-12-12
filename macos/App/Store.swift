@@ -30,6 +30,9 @@ struct Banner: Identifiable, Equatable {
     var detail: String?
     /// True for the notice that a command was not started because another was still running.
     var isBusyNotice = false
+    /// Each finding of a refusal, in the hub's words, one line each: such as every failed condition
+    /// of a refused export. Empty for anything else.
+    var findings: [String] = []
 }
 
 extension Banner {
@@ -105,6 +108,9 @@ final class WorkspaceStore: ObservableObject {
     /// The engine runs going now, by workspace and job: each has its own cancel token, so Stop ends
     /// only that run, and a job with the same id in another workspace is not shown as running.
     @Published var jobRuns: [String: JobRun] = [:]
+    /// What the last export of each result answered, by workspace and result: the hub's refusal word
+    /// for word, or the release and the file. Shown on the Gate tab until the next export.
+    @Published var jobExports: [String: Banner] = [:]
     @Published private(set) var loaded = false
     /// Why the last read of the workspace or shop failed. It stays until a read succeeds.
     @Published private(set) var readError: String?
@@ -479,7 +485,8 @@ final class WorkspaceStore: ObservableObject {
             failure = nil
         case .failure(let error):
             let hint = (error as? HarnessError)?.recoveryHint
-            let shown = Banner(kind: .failure, title: error.localizedDescription, detail: hint)
+            let shown = Banner(kind: .failure, title: error.localizedDescription, detail: hint,
+                               findings: (error as? HarnessError)?.refusalFindings ?? [])
             banner = shown
             value = nil
             failure = shown

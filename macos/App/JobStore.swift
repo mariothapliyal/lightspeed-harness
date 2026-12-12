@@ -37,10 +37,118 @@ extension WorkspaceStore {
         return hubInfo("job-result:\(tenant):\(result)") { try $0.jobResult(result) }
     }
 
-    /// The setup sheet of one result, built by the hub. The hub marks it "Not released: do not run".
+    /// The setup sheet of one result, as the hub gives it: built now and marked "Not released: do not
+    /// run" before release, the stored released sheet after.
     func jobSetupSheetAnswer(_ result: String) -> JSON? {
         let tenant = tenant
         return hubInfo("job-sheet:\(tenant):\(result)") { try $0.jobSetupSheet(result) }
+    }
+
+    /// The release gate of one result, condition by condition, with what the hub would accept now.
+    func jobGateAnswer(_ result: String) -> JSON? {
+        let tenant = tenant
+        return hubInfo("job-gate:\(tenant):\(result)") { try $0.jobGate(result) }
+    }
+
+    /// The shop's stock and fixture records, with the hub's facts for their forms. Read as the shop.
+    var jobShopRecordsAnswer: JSON? {
+        let shop = shopTenant
+        return hubInfo("job-shop-records:\(shop)") { try $0.with(tenant: shop).jobShopRecords() }
+    }
+
+    /// The hub's facts for the stock and fixture forms, once the shop has answered.
+    var jobRecordFormFacts: JobRecordFormFacts? {
+        guard let answer = jobShopRecordsAnswer, answer["ok"]?.bool == true else { return nil }
+        return JobRecordFormFacts(json: answer["metadata"]?["forms"])
+    }
+
+    // MARK: The named person's acts and the shop's records
+
+    /// Runs one job record command. The banner carries the hub's summary and findings; a refusal
+    /// stays in the sheet that sent it, word for word.
+    private func jobRecord(_ message: String, as identity: HarnessClient? = nil,
+                           _ work: @escaping @Sendable (HarnessClient) throws -> Reply) async -> Bool {
+        let reply: Reply? = await perform("job-record", message, as: identity, work)
+        guard let reply else { return false }
+        banner = Banner(reply: reply)
+        return true
+    }
+
+    func acceptJobFinding(result: String, finding: String, reason: String) async -> Bool {
+        await jobRecord("Accepting the finding…") { try $0.jobAcceptFinding(result, finding: finding, reason: reason) }
+    }
+
+    func approveJob(result: String) async -> Bool {
+        await jobRecord("Approving the result…") { try $0.jobApprove(result) }
+    }
+
+    /// Stores the evidence file in the workspace, then records the step naming its digest, in this one action.
+    func qualifyJob(result: String, step: Int, evidence: URL, note: String) async -> Bool {
+        let note = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        return await jobRecord("Storing the evidence and recording qualification step \(step)…") {
+            try $0.jobQualify(result, step: step, evidenceFile: evidence, note: note.isEmpty ? nil : note)
+        }
+    }
+
+    /// Declares a blank in the shop from the form's specification, written to a file the hub reads.
+    func declareStock(_ draft: StockDraft) async -> Bool {
+        await declareRecord(draft.spec, name: "stock", "Declaring stock \(draft.id)…") { [id = draft.id] in
+            try $0.jobDeclareStock(id, spec: $1)
+        }
+    }
+
+    func declareFixture(_ draft: FixtureDraft) async -> Bool {
+        await declareRecord(draft.spec, name: "fixture", "Declaring fixture \(draft.id)…") { [id = draft.id] in
+            try $0.jobDeclareFixture(id, spec: $1)
+        }
+    }
+
+    private func declareRecord(_ spec: JSON?, name: String, _ message: String,
+                               _ work: @escaping @Sendable (HarnessClient, URL) throws -> Reply) async -> Bool {
+        guard let shopClient else {
+            banner = Banner(kind: .failure, title: "This copy of the app is missing its bundled harness.")
+            return false
+        }
+        guard let spec, let file = writeDeclaration(spec, name: name) else { return false }
+        defer { try? FileManager.default.removeItem(at: file) }
+        return await jobRecord(message, as: shopClient) { try work($0, file) }
+    }
+
+    // MARK: Export
+
+    private func exportKey(_ result: String) -> String { "\(workspaceKey)\n\(result)" }
+
+    /// What the last export of this result answered in the workspace shown, if one was made.
+    func jobExport(_ result: String) -> Banner? { jobExports[exportKey(result)] }
+
+    /// Asks where to save the program, then asks the hub to export it there. The hub runs the gate
+    /// again under its locks; `lsh` writes the file only when it passes, and reads it back. The app
+    /// never writes or holds the program. A refusal is kept on the Gate tab in the hub's words.
+    func exportJob(job: String, result: String) async {
+        let panel = NSSavePanel()
+        panel.message = "Choose where to write the released program. The hub runs the release gate again first; nothing is written unless it passes."
+        panel.nameFieldStringValue = "\(job).nc"
+        guard panel.runModal() == .OK, let file = panel.url else { return }
+        let key = exportKey(result)
+        jobExports[key] = nil
+        let reply: Reply? = await perform("job-export:\(key)", "Exporting \(job)…") { try $0.jobExport(result, to: file) }
+        guard let reply else {
+            // The refusal, as perform worded it from the hub's answer: summary, each failure, the hint.
+            if let failure = commandFailure { jobExports[key] = failure }
+            return
+        }
+        let exported = JobExported(reply: reply)
+        let shown: Banner
+        if exported.fileGood {
+            shown = Banner(kind: .success, title: exported.summary,
+                           detail: "Written to \(exported.writtenTo ?? file.path). Read back with SHA-256 \(exported.readBack ?? "not read"), the released program \(exported.program).",
+                           findings: exported.findings)
+        } else {
+            // The hub recorded the release, but lsh says the file is not good: its findings say why.
+            shown = Banner(kind: .failure, title: exported.summary, detail: nil, findings: exported.findings)
+        }
+        jobExports[key] = shown
+        banner = shown
     }
 
     /// Asks for a job file and imports it. A new version of a job is imported the same way:

@@ -402,9 +402,11 @@ struct CuttingDataSheet: View {
 /// The evidence chooser in the Measure sheet: a file stored in the shop when the measurement is recorded.
 struct EvidenceChooser: View {
     @Binding var file: URL?
+    var label = "Evidence file · optional"
+    var message = "Choose the evidence for this measurement, such as a presetter printout."
 
     var body: some View {
-        LabeledField(label: "Evidence file · optional") {
+        LabeledField(label: label) {
             HStack(spacing: 8) {
                 if let file {
                     Image(systemName: "doc").font(.system(size: 11)).foregroundStyle(Palette.secondary)
@@ -421,7 +423,7 @@ struct EvidenceChooser: View {
 
     private func choose() {
         let panel = NSOpenPanel()
-        panel.message = "Choose the evidence for this measurement, such as a presetter printout."
+        panel.message = message
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
         if panel.runModal() == .OK, let url = panel.url { file = url }

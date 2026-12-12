@@ -1,10 +1,11 @@
 import SwiftUI
 
-// One job: its declaration, the pipeline results the hub recorded for it, the tool check and its
-// history. Run starts the engine on the hub with a client of its own, so Stop ends only that run.
-// Every word and number shown is the hub's.
+// One job: its declaration, the pipeline results the hub recorded for it, the tool check, the
+// release gate, the setup sheet and its history. Run starts the engine on the hub with a client of
+// its own, so Stop ends only that run. Every word and number shown is the hub's, and every action
+// is offered from the hub's `allowed` list.
 
-enum JobTab: Hashable { case declaration, run, tools, sheet, history }
+enum JobTab: Hashable { case declaration, run, tools, gate, sheet, history }
 
 struct JobPage: View {
     let jobID: String
@@ -12,6 +13,7 @@ struct JobPage: View {
     @State private var version: String?
     @State private var chosenResult: String?
     @State private var tab = JobTab.run
+    @State private var sheet: JobSheet?
 
     var body: some View {
         let answer = store.jobAnswer(jobID, version: version)
@@ -29,18 +31,20 @@ struct JobPage: View {
                     if let run = store.jobRun(jobID) { RunningStrip(jobID: jobID, run: run) }
                     pickers(shown, resultID: resultID)
                     Segmented(options: [(JobTab.declaration, "DECLARATION"), (.run, "RUN"), (.tools, "TOOLS"),
-                                         (.sheet, "SETUP SHEET"), (.history, "HISTORY")],
+                                         (.gate, "GATE"), (.sheet, "SETUP SHEET"), (.history, "HISTORY")],
                               selection: $tab)
                     switch tab {
                     case .declaration: JobDeclarationTab(declaration: shown)
-                    case .run: JobRunTab(resultID: resultID, declaration: shown)
+                    case .run: JobRunTab(resultID: resultID, declaration: shown, sheet: $sheet)
                     case .tools: JobToolsTab(resultID: resultID, declaration: shown)
+                    case .gate: JobGateTab(resultID: resultID, sheet: $sheet, tab: $tab)
                     case .sheet: JobSetupSheetTab(resultID: resultID)
                     case .history: JobHistoryTab(declaration: shown, result: result, chosen: $chosenResult, tab: $tab)
                     }
                 }
             }
         }
+        .sheet(item: $sheet) { sheet in JobSheetView(sheet: sheet).environmentObject(store) }
     }
 
     private func subtitle(_ declaration: JobDeclaration?) -> String {
@@ -277,12 +281,13 @@ private struct JobDeclarationTab: View {
 private struct JobRunTab: View {
     let resultID: String?
     let declaration: JobDeclaration
+    @Binding var sheet: JobSheet?
     @EnvironmentObject private var store: WorkspaceStore
 
     var body: some View {
         if let resultID {
             HubAnswer(answer: store.jobResultAnswer(resultID)) { metadata in
-                JobResultView(result: JobResult(metadata: metadata))
+                JobResultView(result: JobResult(metadata: metadata), sheet: $sheet)
             }
         } else {
             Panel("Not run yet") {
@@ -299,6 +304,7 @@ private struct JobRunTab: View {
 
 private struct JobResultView: View {
     let result: JobResult
+    @Binding var sheet: JobSheet?
 
     var body: some View {
         VStack(alignment: .leading, spacing: Metric.gutter) {
@@ -378,12 +384,38 @@ private struct JobResultView: View {
                                 if let text = finding.cannotAcceptText {
                                     Text(text).font(Typeface.caption).foregroundStyle(Palette.secondary)
                                 }
+                                acceptance(finding)
                             }
                             .padding(.vertical, 8)
                             if finding.id != result.findings.last?.id { Divided() }
                         }
                     }
                 }
+            }
+        }
+    }
+
+    /// Who accepted a finding and why; or Accept, offered only where the hub's `allowed` list names
+    /// `accept_finding`, enabled when the hub allows it and leaves this finding open, with its reason.
+    @ViewBuilder private func acceptance(_ finding: JobFinding) -> some View {
+        if let by = finding.acceptedBy {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                StatusPill(text: "ACCEPTED", tone: .positive)
+                Text("By \(by), \(ToolText.date(finding.acceptedAt)): \(finding.acceptedReason ?? "")")
+                    .font(Typeface.caption).foregroundStyle(Palette.text)
+                    .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+            }
+        } else if let entry = result.allows("accept_finding"), !finding.cannotAccept {
+            HStack {
+                Button("Accept…") { sheet = .accept(result: result.id, finding: finding) }
+                    .buttonStyle(GhostButtonStyle(compact: true))
+                    .disabled(!(entry.allowed && finding.acceptable))
+                    .help(!finding.acceptable ? (finding.acceptableText ?? "") : (entry.reason ?? "Accept this blocking finding as a named person, with a reason"))
+                if !(entry.allowed && finding.acceptable), let why = finding.acceptable ? entry.reason : finding.acceptableText {
+                    Text(why).font(Typeface.caption).foregroundStyle(Palette.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer()
             }
         }
     }

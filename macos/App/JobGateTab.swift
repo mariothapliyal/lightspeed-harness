@@ -1,0 +1,314 @@
+import SwiftUI
+
+// The Gate tab of a job: the release gate for one result as the hub answers it. The checks before
+// the gate, then conditions 1 to 8 in order, each with the hub's text and its failures word for word,
+// and what is still needed. Every button comes from the hub's `allowed` list, with its reason as help.
+// Export asks the hub, which runs the gate again; `lsh` writes the file only when it passes.
+
+extension Tone {
+    /// The colour for a gate check or condition state word from the hub.
+    static func forGateState(_ state: String) -> Tone {
+        switch state {
+        case "passed": .positive
+        case "failed": .critical
+        default: .neutral
+        }
+    }
+}
+
+struct JobGateTab: View {
+    let resultID: String?
+    @Binding var sheet: JobSheet?
+    @Binding var tab: JobTab
+    @EnvironmentObject private var store: WorkspaceStore
+
+    var body: some View {
+        if let resultID {
+            let answer = store.jobGateAnswer(resultID)
+            HubAnswer(answer: answer) { metadata in
+                let gate = JobGate(metadata: metadata, summary: answer?["summary"]?.string ?? "")
+                VStack(alignment: .leading, spacing: Metric.gutter) {
+                    headline(gate)
+                    if let outcome = store.jobExport(resultID) {
+                        Panel("Last export", subtitle: "What the hub answered when this result was last exported") {
+                            if outcome.kind == .failure {
+                                JobRefusal(banner: outcome)
+                            } else {
+                                AlertRow(text: outcome.title, tone: .positive, detail: nil)
+                                ForEach(outcome.findings, id: \.self) { finding in
+                                    Text(finding).font(Typeface.caption).foregroundStyle(Palette.text)
+                                        .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                                }
+                                if let detail = outcome.detail {
+                                    Text(detail).font(Typeface.caption).foregroundStyle(Palette.secondary)
+                                        .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                                }
+                            }
+                        }
+                    }
+                    needed(gate)
+                    checks(gate)
+                    conditions(gate)
+                    ViewThatFits(in: .horizontal) {
+                        HStack(alignment: .top, spacing: Metric.gutter) {
+                            qualification(gate)
+                            people(gate)
+                        }
+                        VStack(alignment: .leading, spacing: Metric.gutter) {
+                            qualification(gate)
+                            people(gate)
+                        }
+                    }
+                    if !gate.releases.isEmpty { releases(gate) }
+                }
+            }
+        } else {
+            Panel("Not run yet") {
+                EmptyState(icon: "checkmark.shield", title: "No gate to read yet",
+                           message: "The release gate reads a result: run the job first. The program can leave the hub only when every condition passes, and only through Export.")
+            }
+        }
+    }
+
+    // MARK: Headline and export
+
+    private func headline(_ gate: JobGate) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                StatusPill(text: gate.released ? "RELEASED" : (gate.passed ? "GATE PASSED" : "GATE NOT PASSED"),
+                           tone: gate.passed || gate.released ? .positive : .critical)
+                Spacer(minLength: 8)
+                if let export = gate.allows("export") {
+                    Button {
+                        Task { await store.exportJob(job: gate.job, result: gate.result) }
+                    } label: { Label("Export G-code…", systemImage: "square.and.arrow.up") }
+                    .buttonStyle(AccentButtonStyle())
+                    .disabled(!export.allowed || store.isBusy("job-export:\(store.workspaceKey)\n\(gate.result)"))
+                    .help(export.reason ?? "Write the released program to a file. The hub runs the gate again first and stores the release; nothing is written unless it passes.")
+                }
+            }
+            Text(gate.summary).font(Typeface.ui(12.5, .semibold)).foregroundStyle(Palette.text)
+                .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+            if let export = gate.allows("export"), !export.allowed, let reason = export.reason {
+                Text(reason).font(Typeface.caption).foregroundStyle(Palette.secondary)
+                    .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+            }
+            HStack(spacing: 14) {
+                if let program = gate.program { MonoLabel("Program \(Format.short(program, 16))") }
+                if let release = gate.releaseDigest { MonoLabel("Release \(Format.short(release, 16))") }
+                Spacer()
+            }
+        }
+        .card(padding: 14)
+    }
+
+    // MARK: Still needed, and the actions the hub accepts
+
+    @ViewBuilder private func needed(_ gate: JobGate) -> some View {
+        let actions = gate.allowed.filter { $0.action != "export" }
+        if !gate.needed.isEmpty || !actions.isEmpty {
+            Panel("Still needed", subtitle: gate.needed.isEmpty ? "Nothing: the gate passes as the records stand" : "Each failure, in the hub's words, then what the hub would accept now") {
+                VStack(alignment: .leading, spacing: 12) {
+                    ForEach(gate.needed, id: \.self) { line in
+                        AlertRow(text: line, tone: .critical)
+                    }
+                    if !actions.isEmpty {
+                        if !gate.needed.isEmpty { Divided() }
+                        FlowButtons(actions: actions) { entry in button(entry, gate) }
+                    }
+                }
+            }
+            .onAppear { _ = store.jobShopRecordsAnswer }
+        }
+    }
+
+    /// One action from the hub's list: enabled when allowed, with the hub's reason as help when not.
+    @ViewBuilder private func button(_ entry: JobAllowed, _ gate: JobGate) -> some View {
+        let label: (String, String)? = switch entry.action {
+        case "accept_finding": ("Accept a finding…", "checkmark.circle")
+        case "approve": ("Approve…", "checkmark.seal")
+        case "qualify": ("Record qualification step\(entry.step.map { " \($0)" } ?? "")…", "list.number")
+        case "declare_stock": ("Declare stock \(entry.recordID ?? "")…", "shippingbox")
+        case "declare_fixture": ("Declare fixture \(entry.recordID ?? "")…", "square.stack.3d.up")
+        default: nil
+        }
+        if let label {
+            Button { open(entry, gate) } label: { Label(label.0, systemImage: label.1) }
+                .buttonStyle(GhostButtonStyle())
+                .disabled(!entry.allowed)
+                .help(entry.reason ?? help(entry))
+        }
+    }
+
+    private func help(_ entry: JobAllowed) -> String {
+        switch entry.action {
+        case "accept_finding": "Opens the Run tab, where each blocking finding the hub leaves open has Accept"
+        case "approve": "Approve this manifest and program as a named person"
+        case "qualify": "Record the next qualification step for this shop machine, profile and post, with its evidence file"
+        case "declare_stock": "Declare this blank in the shop, \(entry.tenant ?? store.shopTenant)"
+        case "declare_fixture": "Declare this workholding in the shop, \(entry.tenant ?? store.shopTenant)"
+        default: ""
+        }
+    }
+
+    private func open(_ entry: JobAllowed, _ gate: JobGate) {
+        switch entry.action {
+        case "accept_finding": tab = .run
+        case "approve": sheet = .approve(result: gate.result, manifest: gate.manifest, program: gate.program)
+        case "qualify":
+            if let step = entry.step { sheet = .qualify(result: gate.result, step: step, qualification: gate.qualification) }
+        case "declare_stock": if let id = entry.recordID { sheet = .declareStock(id: id) }
+        case "declare_fixture": if let id = entry.recordID { sheet = .declareFixture(id: id) }
+        default: break
+        }
+    }
+
+    // MARK: Checks and conditions
+
+    private func checks(_ gate: JobGate) -> some View {
+        Panel("Checks before the gate", subtitle: "The hub's own checks; export is refused when any fails") {
+            VStack(spacing: 0) {
+                ForEach(gate.beforeGate) { check in
+                    StateLine(title: check.title, state: check.state, text: check.text)
+                    if check.id != gate.beforeGate.last?.id { Divided() }
+                }
+            }
+        }
+    }
+
+    private func conditions(_ gate: JobGate) -> some View {
+        Panel("Release gate", subtitle: "Conditions 1 to 8, each answered by the gate from the hub's records") {
+            VStack(spacing: 0) {
+                if let why = gate.notRun {
+                    AlertRow(text: why, tone: .warning).padding(.bottom, 8)
+                }
+                ForEach(gate.conditions) { condition in
+                    VStack(alignment: .leading, spacing: 6) {
+                        StateLine(number: condition.id, title: condition.title, state: condition.state,
+                                  text: condition.state == "failed" ? nil : condition.text)
+                        ForEach(Array(condition.failures.enumerated()), id: \.offset) { _, failure in
+                            AlertRow(text: failure.text, tone: .critical).padding(.leading, 30)
+                        }
+                    }
+                    .padding(.bottom, condition.failures.isEmpty ? 0 : 8)
+                    if condition.id != gate.conditions.last?.id { Divided() }
+                }
+            }
+        }
+    }
+
+    // MARK: Qualification, approvals and releases
+
+    private func qualification(_ gate: JobGate) -> some View {
+        let qualification = gate.qualification
+        return Panel("Qualification", subtitle: qualification.statusText) {
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(qualification.key, id: \.label) { row in
+                    KeyValueRow(key: row.label, value: row.label == "Profile digest" ? Format.short(row.value, 16) : row.value)
+                }
+                if !qualification.steps.isEmpty { Divided() }
+                ForEach(qualification.steps) { step in
+                    HStack(alignment: .firstTextBaseline, spacing: 10) {
+                        Text("\(step.id)").font(Typeface.mono(11.5)).foregroundStyle(Palette.tertiary).frame(width: 14, alignment: .leading)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(step.title).font(Typeface.ui(12.5)).foregroundStyle(Palette.text)
+                                .fixedSize(horizontal: false, vertical: true)
+                            if step.recorded {
+                                Text("\(ToolText.date(step.at)), by \(step.by ?? "—")\(step.note.map { ". \($0)" } ?? "")")
+                                    .font(Typeface.caption).foregroundStyle(Palette.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                if let evidence = step.evidence { MonoLabel("Evidence \(Format.short(evidence, 16))") }
+                            }
+                        }
+                        Spacer(minLength: 8)
+                        StatusPill(text: step.recorded ? "RECORDED" : "NOT RECORDED", tone: step.recorded ? .positive : .neutral)
+                    }
+                }
+            }
+        }
+    }
+
+    private func people(_ gate: JobGate) -> some View {
+        Panel("Approvals and acceptances", subtitle: "A named person's acts on this manifest and program") {
+            VStack(alignment: .leading, spacing: 8) {
+                if gate.approvals.isEmpty {
+                    Text("No approval yet.").font(Typeface.caption).foregroundStyle(Palette.secondary)
+                }
+                ForEach(Array(gate.approvals.enumerated()), id: \.offset) { _, approval in
+                    KeyValueRow(key: "Approved by \(approval["by"]?.string ?? "—")", value: ToolText.date(approval["at_ms"]))
+                }
+                Divided()
+                if gate.acceptances.isEmpty {
+                    Text("No finding accepted.").font(Typeface.caption).foregroundStyle(Palette.secondary)
+                }
+                ForEach(Array(gate.acceptances.enumerated()), id: \.offset) { _, acceptance in
+                    VStack(alignment: .leading, spacing: 2) {
+                        KeyValueRow(key: "Finding \(Format.short(acceptance["finding"]?.string ?? ""))",
+                                    value: "\(acceptance["by"]?.string ?? "—") · \(ToolText.date(acceptance["at_ms"]))")
+                        Text(acceptance["reason"]?.string ?? "").font(Typeface.caption).foregroundStyle(Palette.text)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+        }
+    }
+
+    private func releases(_ gate: JobGate) -> some View {
+        Panel("Releases", subtitle: "Every export of this result, oldest first; each stored the program, the release record, the evidence and the sheet") {
+            VStack(spacing: 0) {
+                ForEach(gate.releases) { release in
+                    HStack(alignment: .firstTextBaseline, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("\(release.at), by \(release.by)").font(Typeface.ui(12.5)).foregroundStyle(Palette.text)
+                            MonoLabel("Release \(Format.short(release.id, 16)) · program \(Format.short(release.program, 16))")
+                        }
+                        Spacer()
+                        MonoLabel("Sheet \(Format.short(release.sheet, 16))")
+                    }
+                    .padding(.vertical, 7)
+                    if release.id != gate.releases.last?.id { Divided() }
+                }
+            }
+        }
+    }
+}
+
+/// One check or condition: its number, title, the hub's state as a pill and the hub's text.
+private struct StateLine: View {
+    var number: Int?
+    let title: String
+    let state: String
+    let text: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                if let number {
+                    Text("\(number)").font(Typeface.mono(11.5)).foregroundStyle(Palette.tertiary).frame(width: 18, alignment: .leading)
+                }
+                Text(title).font(Typeface.ui(12.5, .semibold)).foregroundStyle(Palette.text)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 8)
+                StatusPill(text: readable(state).uppercased(), tone: .forGateState(state))
+            }
+            if let text, !text.isEmpty {
+                Text(text).font(Typeface.caption).foregroundStyle(Palette.secondary)
+                    .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                    .padding(.leading, number == nil ? 0 : 30)
+            }
+        }
+        .padding(.vertical, 7)
+    }
+}
+
+/// Buttons that wrap onto more lines when the row is narrow.
+private struct FlowButtons<Item: View>: View {
+    let actions: [JobAllowed]
+    @ViewBuilder var item: (JobAllowed) -> Item
+
+    var body: some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 230), spacing: 8, alignment: .leading)], alignment: .leading, spacing: 8) {
+            ForEach(Array(actions.enumerated()), id: \.offset) { _, entry in item(entry) }
+        }
+    }
+}

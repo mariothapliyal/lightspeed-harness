@@ -680,6 +680,10 @@ private struct BannerView: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text(banner.title).font(Typeface.ui(12.5, .semibold)).foregroundStyle(Palette.text)
                     .fixedSize(horizontal: false, vertical: true)
+                ForEach(banner.findings, id: \.self) { finding in
+                    Text(finding).font(Typeface.caption).foregroundStyle(Palette.text)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 if let detail = banner.detail {
                     Text(detail).font(Typeface.caption).foregroundStyle(Palette.secondary)
                         .fixedSize(horizontal: false, vertical: true)
