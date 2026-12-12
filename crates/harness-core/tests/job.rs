@@ -15,7 +15,7 @@ use std::time::Duration;
 use harness_core::canonical;
 use harness_core::event::{EventKind, FsEventLog};
 use harness_core::hub::Clock;
-use harness_core::job::reports::{self, Outputs};
+use harness_core::job::reports;
 use harness_core::job::{
     CamEngine, EngineRun, JobCommand, JobEnv, JobEvent, LibraryTool, LibraryToolRef,
     ManifestSummary, OperationRef, Stage, Stopped, ToolCheck, TypedTool, WorkEstimate,
@@ -203,16 +203,7 @@ impl CamEngine for StandIn {
                 ..EngineRun::default()
             }
         };
-        let derived = reports::derive(
-            &m,
-            run.program_digest.as_ref(),
-            &Outputs {
-                plan: run.plan.as_deref(),
-                stage5: run.stage5.as_deref(),
-                agreement: run.agreement.as_deref(),
-                stage8: run.stage8.as_deref(),
-            },
-        )?;
+        let derived = reports::derive(&m, run.program_digest.as_ref(), &run.outputs())?;
         run.findings = derived.findings;
         run.facts = derived.facts;
         match lie {

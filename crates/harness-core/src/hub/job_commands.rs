@@ -8,6 +8,8 @@
 //! only the job version, the revision and artifacts, none of which can be
 //! removed.
 
+use std::collections::BTreeMap;
+
 use serde_json::json;
 
 use super::{Command, Context, Hub, Plan, Role};
@@ -57,20 +59,13 @@ struct Checked {
     summary: Vec<u8>,
 }
 
-fn stage_index(stage: Stage) -> usize {
-    Stage::ALL.iter().position(|&s| s == stage).unwrap_or(0)
-}
-
 /// Checks an engine run against its own reports. `Err(refusal)` when it does not hold.
 fn check_run(
     manifest: &Digest,
-    run: EngineRun,
+    mut run: EngineRun,
 ) -> Result<std::result::Result<Checked, ToolResult>> {
-    let reached = run
-        .stopped
-        .as_ref()
-        .map_or(Stage::ALL.len(), |stopped| stage_index(stopped.stage));
-    let done = |stage: Stage| stage_index(stage) < reached;
+    let stopped_at = run.stopped.as_ref().map(|stopped| stopped.stage);
+    let done = |stage: Stage| stopped_at.is_none_or(|at| stage < at);
     let consistent = run.plan.is_some() == done(Stage::Plan)
         && run.stage5.is_some() == done(Stage::Verify)
         && run.program_digest.is_some() == done(Stage::Post)
@@ -82,16 +77,7 @@ fn check_run(
             "This is a fault in the engine. Ask a person to look at it; do not retry.",
         )));
     }
-    let derived = match reports::derive(
-        manifest,
-        run.program_digest.as_ref(),
-        &Outputs {
-            plan: run.plan.as_deref(),
-            stage5: run.stage5.as_deref(),
-            agreement: run.agreement.as_deref(),
-            stage8: run.stage8.as_deref(),
-        },
-    ) {
+    let derived = match reports::derive(manifest, run.program_digest.as_ref(), &run.outputs()) {
         Ok(derived) => derived,
         Err(error) => {
             return Ok(Err(ToolResult::refusal(
@@ -111,23 +97,13 @@ fn check_run(
     let mut outputs = Vec::new();
     let mut stages = Vec::new();
     for stage in Stage::ALL {
-        let stored = match stage {
-            Stage::Plan => run.plan.clone().map(|bytes| (bytes, "job-plan.json")),
-            Stage::Verify => run.stage5.clone().map(|bytes| (bytes, "job-stage5.json")),
-            Stage::Compare => run
-                .agreement
-                .clone()
-                .map(|bytes| (bytes, "job-decode-agreement.json")),
-            Stage::Reverify => run.stage8.clone().map(|bytes| (bytes, "job-stage8.json")),
-            Stage::Compile | Stage::Post | Stage::Decode => None,
+        let output = match stage {
+            Stage::Compile if done(stage) => Some(manifest.clone()),
+            _ => run.output(stage).map(Digest::of),
         };
-        let output = match (stage, &stored) {
-            (Stage::Compile, _) if done(stage) => Some(manifest.clone()),
-            (_, Some((bytes, _))) => Some(Digest::of(bytes)),
-            _ => None,
-        };
-        if let Some(stored) = stored {
-            outputs.push(stored);
+        // The bytes move into the commit; nothing is copied.
+        if let (Some(name), Some(bytes)) = (stage.stored_name(), run.take_output(stage)) {
+            outputs.push((bytes, name));
         }
         stages.push(StageRecord {
             stage,
@@ -613,27 +589,16 @@ impl Hub {
         id: &Digest,
         content: &PipelineResult,
     ) -> Result<()> {
-        let read = |stage: Stage| -> Result<Option<Vec<u8>>> {
-            content
-                .output(stage)
-                .map(|digest| self.artifacts.get(tenant, digest))
-                .transpose()
-        };
-        let (plan, stage5, agreement, stage8) = (
-            read(Stage::Plan)?,
-            read(Stage::Verify)?,
-            read(Stage::Compare)?,
-            read(Stage::Reverify)?,
-        );
+        let mut stored = BTreeMap::new();
+        for stage in Stage::ALL {
+            if let (Some(_), Some(digest)) = (stage.stored_name(), content.output(stage)) {
+                stored.insert(stage, self.artifacts.get(tenant, digest)?);
+            }
+        }
         let derived = reports::derive(
             &content.manifest,
             content.digests.program.as_ref(),
-            &Outputs {
-                plan: plan.as_deref(),
-                stage5: stage5.as_deref(),
-                agreement: agreement.as_deref(),
-                stage8: stage8.as_deref(),
-            },
+            &Outputs::from_fn(|stage| stored.get(&stage).map(Vec::as_slice)),
         )?;
         let listed: Vec<_> = derived
             .findings

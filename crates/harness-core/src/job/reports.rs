@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use super::engine::Stage;
 use crate::error::{Error, Result};
 use crate::ids::Digest;
 use crate::research::Number;
@@ -157,6 +158,18 @@ pub struct Outputs<'a> {
     pub stage5: Option<&'a [u8]>,
     pub agreement: Option<&'a [u8]>,
     pub stage8: Option<&'a [u8]>,
+}
+
+impl<'a> Outputs<'a> {
+    /// The outputs from the stored report of each stage.
+    pub fn from_fn(report: impl Fn(Stage) -> Option<&'a [u8]>) -> Self {
+        Self {
+            plan: report(Stage::Plan),
+            stage5: report(Stage::Verify),
+            agreement: report(Stage::Compare),
+            stage8: report(Stage::Reverify),
+        }
+    }
 }
 
 /// What the hub reads from the reports.

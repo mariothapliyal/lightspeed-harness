@@ -7,7 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::reports::{Facts, FindingRow};
+use super::reports::{Facts, FindingRow, Outputs};
 use crate::error::Result;
 use crate::ids::{Digest, TenantId};
 use crate::research::Number;
@@ -59,6 +59,18 @@ impl Stage {
             Self::Decode => "Decode the program",
             Self::Compare => "Compare with the plan",
             Self::Reverify => "Re-verify the decoded program (stage 8)",
+        }
+    }
+
+    /// The file name the hub stores this stage's report under, for the
+    /// stages whose report it stores.
+    pub fn stored_name(self) -> Option<&'static str> {
+        match self {
+            Self::Plan => Some("job-plan.json"),
+            Self::Verify => Some("job-stage5.json"),
+            Self::Compare => Some("job-decode-agreement.json"),
+            Self::Reverify => Some("job-stage8.json"),
+            Self::Compile | Self::Post | Self::Decode => None,
         }
     }
 }
@@ -176,6 +188,35 @@ pub struct EngineRun {
     pub facts: Facts,
     /// Time and cutting numbers per operation, for display.
     pub operations: serde_json::Value,
+}
+
+impl EngineRun {
+    /// The stored report of `stage`, when the stage ran and has one.
+    pub fn output(&self, stage: Stage) -> Option<&[u8]> {
+        match stage {
+            Stage::Plan => self.plan.as_deref(),
+            Stage::Verify => self.stage5.as_deref(),
+            Stage::Compare => self.agreement.as_deref(),
+            Stage::Reverify => self.stage8.as_deref(),
+            Stage::Compile | Stage::Post | Stage::Decode => None,
+        }
+    }
+
+    /// Takes the stored report of `stage` out of the run.
+    pub fn take_output(&mut self, stage: Stage) -> Option<Vec<u8>> {
+        match stage {
+            Stage::Plan => self.plan.take(),
+            Stage::Verify => self.stage5.take(),
+            Stage::Compare => self.agreement.take(),
+            Stage::Reverify => self.stage8.take(),
+            Stage::Compile | Stage::Post | Stage::Decode => None,
+        }
+    }
+
+    /// The stored reports, as [`reports::derive`](super::reports::derive) reads them.
+    pub fn outputs(&self) -> Outputs<'_> {
+        Outputs::from_fn(|stage| self.output(stage))
+    }
 }
 
 /// The CAM pipeline, called by the hub.

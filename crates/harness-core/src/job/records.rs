@@ -564,12 +564,10 @@ impl JobState {
                 "it must list the seven stages in order",
             ));
         }
-        let stopped_at = content
-            .stopped
-            .as_ref()
-            .and_then(|stopped| Stage::ALL.iter().position(|&s| s == stopped.stage));
-        for (index, record) in content.stages.iter().enumerate() {
-            let done = stopped_at.is_none_or(|at| index < at);
+        // The stages are in order, so a stage is done when it comes before the stopped one.
+        let stopped_at = content.stopped.as_ref().map(|stopped| stopped.stage);
+        for record in &content.stages {
+            let done = stopped_at.is_none_or(|at| record.stage < at);
             if record.done != done {
                 return Err(Error::invalid(
                     "job result",

@@ -16,7 +16,7 @@ use harness_cam::engine_revision::{is_current, source_digest};
 use harness_cam::{JobManifest, LocalCamEngine, StockBlankShape, ENGINE_REVISION};
 use harness_core::canonical;
 use harness_core::ids::{ActorId, Digest, PartId};
-use harness_core::job::reports::{derive, Outputs};
+use harness_core::job::reports::derive;
 use harness_core::job::{CamEngine, EngineRun, JobFile, LibraryTool, Stage};
 use harness_core::research::ResearchState;
 use harness_core::revision::RevisionContent;
@@ -155,17 +155,7 @@ fn resolve(file: &Value) -> (Vec<u8>, JobFile) {
 }
 
 fn hub_reading(manifest: &Digest, run: &EngineRun) -> harness_core::job::reports::Derived {
-    derive(
-        manifest,
-        run.program_digest.as_ref(),
-        &Outputs {
-            plan: run.plan.as_deref(),
-            stage5: run.stage5.as_deref(),
-            agreement: run.agreement.as_deref(),
-            stage8: run.stage8.as_deref(),
-        },
-    )
-    .unwrap()
+    derive(manifest, run.program_digest.as_ref(), &run.outputs()).unwrap()
 }
 
 fn passing_fixture() -> Value {
