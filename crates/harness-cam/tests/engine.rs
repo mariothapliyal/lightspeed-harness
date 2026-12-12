@@ -667,3 +667,191 @@ fn a_setup_sheet_is_refused_for_a_plan_of_another_manifest() {
         "{error}"
     );
 }
+
+/// The hub's evidence for the passing fixture's gate, every record in place.
+fn gate_evidence(resolved: &[u8], program: &Digest) -> harness_core::job::GateEvidence {
+    use harness_core::job::release::{
+        AutonomyPolicy, GeometryCheckEvidence, QualificationRecord, ReleaseApproval,
+        RevisionClearanceEvidence, ShopInventoryRecords,
+    };
+    let manifest: JobManifest = serde_json::from_slice(resolved).unwrap();
+    let profile = LocalCamEngine.profile(resolved).unwrap();
+    let tenant = manifest.tenant.clone();
+    let tag = |text: &str| Digest::of(text.as_bytes());
+    let records = |ids: Vec<String>| ids.into_iter().map(|id| (id.clone(), tag(&id))).collect();
+    harness_core::job::GateEvidence {
+        tenant: tenant.clone(),
+        revision_clearance: RevisionClearanceEvidence {
+            tenant: tenant.clone(),
+            revision: manifest.revision.clone(),
+            open_blocking_requirements: 0,
+            open_questions: 0,
+            conflicting_requirements: 0,
+        },
+        geometry_check: GeometryCheckEvidence {
+            tenant: tenant.clone(),
+            revision: manifest.revision.clone(),
+            evidence_digest: tag("geometry"),
+            passed: true,
+        },
+        qualification: QualificationRecord {
+            tenant: tenant.clone(),
+            machine_profile_id: profile.machine_profile_id,
+            machine_profile_version: profile.machine_profile_version,
+            machine_profile_digest: profile.machine_profile_digest,
+            dialect_id: profile.dialect_id,
+            post_version: profile.post_version,
+            decoder_suite_evidence: Some(tag("step 1")),
+            air_cut_dry_run_evidence: Some(tag("step 2")),
+            soft_material_test_cut_evidence: Some(tag("step 3")),
+            test_part_inspection_evidence: Some(tag("step 4")),
+        },
+        shop_records: ShopInventoryRecords {
+            tenant: tenant.clone(),
+            tool_records: records(manifest.tools.iter().map(|t| t.record_id.clone()).collect()),
+            stock_records: records(vec![manifest.stock.record_id.clone()]),
+            fixture_records: records(
+                manifest
+                    .fixtures
+                    .iter()
+                    .map(|f| f.record_id.clone())
+                    .collect(),
+            ),
+        },
+        acceptances: Vec::new(),
+        approvals: vec![ReleaseApproval {
+            tenant,
+            manifest_digest: Digest::of(resolved),
+            program_digest: program.clone(),
+            approver: ActorId::parse("mario").unwrap(),
+            approved_at_utc: "2026-12-12T01:00:00.000Z".into(),
+        }],
+        autonomy: AutonomyPolicy::default(),
+    }
+}
+
+#[test]
+fn post_makes_the_program_the_run_verified_and_release_runs_the_gate_on_it() {
+    use harness_core::job::{GateInput, GateOutcome, Program};
+    let (resolved, _) = resolve(&passing_fixture());
+    let run = LocalCamEngine.run(&resolved).unwrap();
+    let plan = run.plan.clone().unwrap();
+    let program = LocalCamEngine.post(&resolved, &plan).unwrap();
+    // The same text the run posted, hashed, and the same every time.
+    assert_eq!(Some(program.digest()), run.program_digest.as_ref());
+    assert_eq!(
+        LocalCamEngine.post(&resolved, &plan).unwrap().text(),
+        program.text()
+    );
+    // Its Debug shows the digest and never a line of the text.
+    let debug = format!("{program:?}");
+    assert!(debug.contains(program.digest().as_str()));
+    assert!(program
+        .text()
+        .lines()
+        .filter(|line| line.len() > 3)
+        .all(|line| !debug.contains(line)));
+
+    let evidence = gate_evidence(&resolved, program.digest());
+    type Stored<'a> = (&'a [u8], &'a [u8], &'a [u8], &'a [u8], &'a [u8]);
+    fn input<'a>(
+        (resolved, plan, stage5, agreement, stage8): Stored<'a>,
+        program: &'a Program,
+        evidence: &'a harness_core::job::GateEvidence,
+    ) -> GateInput<'a> {
+        GateInput {
+            resolved,
+            plan,
+            stage5,
+            agreement,
+            stage8,
+            program,
+            evidence,
+        }
+    }
+    let stored: Stored = (
+        &resolved,
+        &plan,
+        run.stage5.as_deref().unwrap(),
+        run.agreement.as_deref().unwrap(),
+        run.stage8.as_deref().unwrap(),
+    );
+    let GateOutcome::Passed(released) = LocalCamEngine
+        .release(&input(stored, &program, &evidence))
+        .unwrap()
+    else {
+        panic!("the gate passes with every record in place");
+    };
+    // The release record names the program; the outputs hold no program text.
+    let record: Value = serde_json::from_slice(&released.release_record).unwrap();
+    assert_eq!(record["program_digest"], json!(program.digest()));
+    for bytes in [
+        &released.release_record,
+        &released.evidence_bundle,
+        &released.setup_sheet,
+    ] {
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        assert!(!text.contains(program.text().lines().nth(2).unwrap()));
+    }
+    // The same inputs give the same release digest.
+    let GateOutcome::Passed(again) = LocalCamEngine
+        .release(&input(stored, &program, &evidence))
+        .unwrap()
+    else {
+        panic!("the gate passes again");
+    };
+    assert_eq!(again.release_digest, released.release_digest);
+
+    // With no approval the gate refuses, on condition 8.
+    let mut unapproved = evidence.clone();
+    unapproved.approvals.clear();
+    let GateOutcome::Refused(failures) = LocalCamEngine
+        .release(&input(stored, &program, &unapproved))
+        .unwrap()
+    else {
+        panic!("no approval is refused");
+    };
+    assert_eq!(
+        failures.iter().map(|f| f.condition()).collect::<Vec<_>>(),
+        [8]
+    );
+
+    // A program that is not the one the stored plan posts is not gated.
+    let other = Program::new(format!("{}\n(changed)\n", program.text()));
+    let error = LocalCamEngine
+        .release(&input(stored, &other, &evidence))
+        .unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("not the program the stored plan posts"));
+    // A plan of another manifest is not posted.
+    let (weak, _) = resolve(&failing_fixture());
+    assert!(LocalCamEngine.post(&weak, &plan).is_err());
+}
+
+#[test]
+fn read_gives_the_outer_size_of_the_stock() {
+    use harness_core::job::StockSize;
+    let (_, file) = resolve(&passing_fixture());
+    let summary = LocalCamEngine.read(&file.manifest).unwrap();
+    assert_eq!(
+        summary.stock_size,
+        Some(StockSize::Box {
+            size_mm: [40.0, 30.0, 12.0]
+        })
+    );
+    let mut manifest = library_manifest(fixture_revision());
+    manifest.stock.shape = StockBlankShape::Box {
+        inner: [Vec3(0.0, 0.0, 0.0), Vec3(40.0, 30.0, 12.0)],
+        outer: [Vec3(-0.5, -0.5, 0.0), Vec3(40.5, 30.5, 12.5)],
+    };
+    let summary = LocalCamEngine
+        .read(&serde_json::to_vec(&manifest).unwrap())
+        .unwrap();
+    assert_eq!(
+        summary.stock_size,
+        Some(StockSize::Box {
+            size_mm: [41.0, 31.0, 12.5]
+        })
+    );
+}

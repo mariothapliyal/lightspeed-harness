@@ -7,6 +7,10 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::release::{
+    AutonomyPolicy, FindingAcceptance, GateFailure, GeometryCheckEvidence, QualificationRecord,
+    ReleaseApproval, RevisionClearanceEvidence, ShopInventoryRecords,
+};
 use super::reports::{Facts, FindingRow, Outputs};
 use crate::error::Result;
 use crate::ids::{Digest, TenantId};
@@ -136,10 +140,108 @@ pub struct ManifestSummary {
     pub operations: Vec<OperationRef>,
     /// The `material_cutting` name, if the manifest gives one.
     pub material: Option<String>,
+    /// The outer size of the stock blank. None in a summary stored before
+    /// sizes were recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stock_size: Option<StockSize>,
     pub verification_subdivisions: u32,
     /// Label and value rows for the declaration: `header`, `stock`,
     /// `fixtures`, `tools` and `operations`, formatted by the engine.
     pub display: serde_json::Value,
+}
+
+/// The outer size of a manifest's stock blank, as the hub compares it with
+/// the stock record.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StockSize {
+    /// A box, X by Y by Z.
+    Box {
+        size_mm: [f64; 3],
+    },
+    RoundBar {
+        diameter_mm: f64,
+        length_mm: f64,
+    },
+}
+
+/// The program text of a result, made again in memory by [`CamEngine::post`].
+///
+/// It has no `Serialize`, and its `Debug` shows only its digest and line
+/// count, so it cannot reach an answer, a record or a log by accident. The
+/// hub drops it once the gate has read it; nothing stores it before release.
+pub struct Program {
+    text: String,
+    digest: Digest,
+}
+
+impl Program {
+    pub fn new(text: String) -> Self {
+        let digest = Digest::of(text.as_bytes());
+        Self { text, digest }
+    }
+
+    /// SHA-256 of the text.
+    pub fn digest(&self) -> &Digest {
+        &self.digest
+    }
+
+    /// The text, for the engine's gate and, after release, the exported file.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+}
+
+impl std::fmt::Debug for Program {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Program")
+            .field("digest", &self.digest)
+            .field("lines", &self.text.lines().count())
+            .finish_non_exhaustive()
+    }
+}
+
+/// The evidence the hub builds from its own records for the release gate.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct GateEvidence {
+    pub tenant: TenantId,
+    pub revision_clearance: RevisionClearanceEvidence,
+    pub geometry_check: GeometryCheckEvidence,
+    pub qualification: QualificationRecord,
+    pub shop_records: ShopInventoryRecords,
+    pub acceptances: Vec<FindingAcceptance>,
+    pub approvals: Vec<ReleaseApproval>,
+    pub autonomy: AutonomyPolicy,
+}
+
+/// What [`CamEngine::release`] runs the gate on: a result's stored outputs,
+/// the program text made again from them, and the hub's evidence.
+pub struct GateInput<'a> {
+    pub resolved: &'a [u8],
+    pub plan: &'a [u8],
+    pub stage5: &'a [u8],
+    pub agreement: &'a [u8],
+    pub stage8: &'a [u8],
+    pub program: &'a Program,
+    pub evidence: &'a GateEvidence,
+}
+
+/// What a gate that passed gives, as JSON bytes. The program text is not
+/// here: the hub already holds it, from [`CamEngine::post`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Released {
+    pub release_digest: Digest,
+    pub release_record: Vec<u8>,
+    pub evidence_bundle: Vec<u8>,
+    pub setup_sheet: Vec<u8>,
+}
+
+/// The release gate's answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GateOutcome {
+    Passed(Released),
+    /// Every failure, each with its condition.
+    Refused(Vec<GateFailure>),
 }
 
 /// The machine profile and post of a resolved manifest, as the release gate
@@ -262,4 +364,14 @@ pub trait CamEngine: Send + Sync {
     /// declared frames, and the operations in order with their key settings
     /// and times. Worded and formatted for people. Writes nothing.
     fn sheet(&self, resolved: &[u8], plan: &[u8]) -> Result<serde_json::Value>;
+
+    /// Posts the stored plan of a resolved manifest again, in memory, and
+    /// returns the program text. The hub compares its digest with the one
+    /// the run recorded, uses it, and drops it. Writes nothing.
+    fn post(&self, resolved: &[u8], plan: &[u8]) -> Result<Program>;
+
+    /// Runs the release gate on a result's stored outputs, the program text
+    /// from [`Self::post`] and the hub's evidence. Refuses a program that is
+    /// not the one the stored plan posts. Writes nothing.
+    fn release(&self, input: &GateInput<'_>) -> Result<GateOutcome>;
 }

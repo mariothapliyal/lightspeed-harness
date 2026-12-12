@@ -10,8 +10,9 @@ use harness_core::canonical;
 use harness_core::error::{Error, Result};
 use harness_core::job::reads::quantity;
 use harness_core::job::{
-    AxisSpan, CamEngine, EngineRun, FindingRow, LibraryTool, ManifestSummary, OperationRef,
-    ProfileIdentity, Stage, Stopped, TypedTool, WorkEstimate, WORK_CAP,
+    AxisSpan, CamEngine, EngineRun, FindingRow, GateInput, GateOutcome, LibraryTool,
+    ManifestSummary, OperationRef, ProfileIdentity, Program, Released, Stage, StockSize, Stopped,
+    TypedTool, WorkEstimate, WORK_CAP,
 };
 use harness_core::research::Number;
 use harness_cutting::MaterialToolSection;
@@ -23,7 +24,10 @@ use crate::manifest::{
 };
 use crate::plan::{move_bound, plan_job, PlannedJob};
 use crate::verify::CamFinding;
-use crate::{compare_decoded_to_plan, decode_program, post_program, reverify_decoded, verify_plan};
+use crate::{
+    compare_decoded_to_plan, decode_program, export_release, post_program, reverify_decoded,
+    verify_plan, DecodeAgreementReport, ReleaseRequest, ReverificationReport, VerificationBundle,
+};
 
 /// The most cells the stock grid code accepts (`harness-kinematics`).
 const MAX_GRID_CELLS: u64 = 1 << 22;
@@ -38,6 +42,42 @@ fn invalid(what: &'static str, error: impl std::fmt::Display) -> Error {
 
 fn parse(bytes: &[u8]) -> Result<JobManifest> {
     serde_json::from_slice(bytes).map_err(|error| invalid("job manifest", error))
+}
+
+/// Compiles a stored resolved manifest, requires its canonical bytes to be
+/// the stored ones, and reads its stored plan.
+fn compiled_with_plan(resolved: &[u8], plan: &[u8]) -> Result<(CompiledManifest, PlannedJob)> {
+    let compiled = parse(resolved)?
+        .compile()
+        .map_err(|error| invalid("stored manifest", error))?;
+    if compiled.canonical_bytes() != resolved {
+        return Err(Error::invalid(
+            "stored manifest",
+            "it is not in canonical form, so its digest would not name it",
+        ));
+    }
+    let plan: PlannedJob =
+        serde_json::from_slice(plan).map_err(|error| invalid("stored plan", error))?;
+    Ok((compiled, plan))
+}
+
+fn report<T: serde::de::DeserializeOwned>(what: &'static str, bytes: &[u8]) -> Result<T> {
+    serde_json::from_slice(bytes).map_err(|error| invalid(what, error))
+}
+
+fn stock_size(shape: &StockBlankShape) -> StockSize {
+    match shape {
+        StockBlankShape::Box { outer, .. } => {
+            let [min, max] = outer;
+            StockSize::Box {
+                size_mm: [max.0 - min.0, max.1 - min.1, max.2 - min.2],
+            }
+        }
+        StockBlankShape::RoundBar { outer, .. } => StockSize::RoundBar {
+            diameter_mm: 2.0 * outer.radius_mm,
+            length_mm: outer.max_axial_mm - outer.min_axial_mm,
+        },
+    }
 }
 
 fn word<T: serde::Serialize>(value: &T) -> String {
@@ -284,6 +324,7 @@ impl CamEngine for LocalCamEngine {
                 .material_cutting
                 .as_ref()
                 .map(|material| material.name.clone()),
+            stock_size: Some(stock_size(&manifest.stock.shape)),
             verification_subdivisions: manifest.verification_subdivisions,
             display: display(&manifest),
         })
@@ -423,5 +464,53 @@ impl CamEngine for LocalCamEngine {
         let plan: PlannedJob =
             serde_json::from_slice(plan).map_err(|error| invalid("stored plan", error))?;
         crate::sheet::sheet(resolved, &manifest, &plan)
+    }
+
+    fn post(&self, resolved: &[u8], plan: &[u8]) -> Result<Program> {
+        let (compiled, plan) = compiled_with_plan(resolved, plan)?;
+        let posted = post_program(&compiled, &plan).map_err(|error| invalid("program", error))?;
+        Ok(Program::new(posted.text))
+    }
+
+    fn release(&self, input: &GateInput<'_>) -> Result<GateOutcome> {
+        let (compiled, plan) = compiled_with_plan(input.resolved, input.plan)?;
+        let stage5: VerificationBundle = report("stored stage 5 report", input.stage5)?;
+        let agreement: DecodeAgreementReport = report("stored agreement report", input.agreement)?;
+        let stage8: ReverificationReport = report("stored stage 8 report", input.stage8)?;
+        // The gate runs on the program the stored plan posts, and on no other.
+        let posted = post_program(&compiled, &plan).map_err(|error| invalid("program", error))?;
+        if posted.text != input.program.text() {
+            return Err(Error::invalid(
+                "program",
+                "it is not the program the stored plan posts",
+            ));
+        }
+        let evidence = input.evidence;
+        let request = ReleaseRequest {
+            tenant: &evidence.tenant,
+            compiled: &compiled,
+            plan: &plan,
+            stage5: &stage5,
+            posted: &posted,
+            decode_agreement: &agreement,
+            stage8: &stage8,
+            revision_clearance: &evidence.revision_clearance,
+            geometry_check: &evidence.geometry_check,
+            qualification: &evidence.qualification,
+            shop_records: &evidence.shop_records,
+            finding_acceptances: &evidence.acceptances,
+            approvals: &evidence.approvals,
+            autonomy: &evidence.autonomy,
+        };
+        match export_release(&request) {
+            Err(refusal) => Ok(GateOutcome::Refused(refusal.failures)),
+            // The bundle's copy of the program text is dropped here.
+            Ok(bundle) => Ok(GateOutcome::Passed(Released {
+                release_digest: bundle.release_digest,
+                release_record: canonical::to_bytes(&bundle.release_record)?,
+                evidence_bundle: bytes(&bundle.evidence_bundle)?,
+                setup_sheet: bytes(&bundle.setup_sheet)?,
+            })),
+        }
     }
 }

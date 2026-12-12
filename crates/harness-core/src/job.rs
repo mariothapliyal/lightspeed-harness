@@ -28,8 +28,9 @@ pub mod sheet;
 pub mod stock;
 
 pub use engine::{
-    AxisSpan, CamEngine, EngineRun, LibraryTool, ManifestSummary, OperationRef, ProfileIdentity,
-    Stage, Stopped, StructuralSection, TypedTool, WorkEstimate,
+    AxisSpan, CamEngine, EngineRun, GateEvidence, GateInput, GateOutcome, LibraryTool,
+    ManifestSummary, OperationRef, ProfileIdentity, Program, Released, Stage, StockSize, Stopped,
+    StructuralSection, TypedTool, WorkEstimate,
 };
 pub use records::{
     library_digest, Acceptance, Approval, FindingCounts, JobEnv, JobEvent, JobRecord, JobState,

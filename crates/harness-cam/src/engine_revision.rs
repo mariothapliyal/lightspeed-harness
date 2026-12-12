@@ -40,6 +40,13 @@ pub const ENGINE_REVISIONS: &[(u32, &str)] = &[
         5,
         "f26d455991683984fb5afe5764d59225d35b1b02566d08458bac734e1e96ecd5",
     ),
+    // `CamEngine::post` and `CamEngine::release`, which make the program
+    // again in memory and run the gate on it, and the stock size `read`
+    // gives. No output of a run changed.
+    (
+        6,
+        "1a12d6159c6a4db8d69b8404eac02a43b2915ebd6c443839c9381240ba811ded",
+    ),
 ];
 
 /// The engine revision in force: the last entry of [`ENGINE_REVISIONS`].

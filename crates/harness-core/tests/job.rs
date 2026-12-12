@@ -18,11 +18,12 @@ use common::{ok, refused};
 use harness_core::canonical;
 use harness_core::event::{EventKind, FsEventLog};
 use harness_core::hub::Clock;
+use harness_core::job::release::GateFailure;
 use harness_core::job::reports;
 use harness_core::job::{
-    CamEngine, EngineRun, JobCommand, JobEnv, JobEvent, LibraryTool, LibraryToolRef,
-    ManifestSummary, OperationRef, ProfileIdentity, Stage, Stopped, ToolCheck, TypedTool,
-    WorkEstimate,
+    AxisSpan, CamEngine, EngineRun, GateEvidence, GateInput, GateOutcome, JobCommand, JobEnv,
+    JobEvent, LibraryTool, LibraryToolRef, ManifestSummary, OperationRef, ProfileIdentity, Program,
+    Released, Stage, StockSize, Stopped, ToolCheck, TypedTool, WorkEstimate,
 };
 use harness_core::ledger::{
     ApprovalDecision, AttemptOutcome, ProcedureContent, ProcedureStep, RunEnvironmentInput,
@@ -60,6 +61,10 @@ struct Script {
     /// Signals when a run starts, then waits for the go-ahead.
     pause: Option<(Sender<()>, Receiver<()>)>,
     runs: u32,
+    /// Replaces the text `post` gives, as a changed post would.
+    repost: Option<String>,
+    /// The evidence each gate run was given, oldest first.
+    gates: Vec<GateEvidence>,
 }
 
 #[derive(Clone, Default)]
@@ -85,7 +90,17 @@ impl CamEngine for StandIn {
             revision: Digest::parse(&field("revision"))?,
             machine_profile_id: "mill-1-profile".into(),
             machine_profile_version: "1".into(),
-            linear_axes: Vec::new(),
+            // X 300, Y 200 and Z 150 unless the manifest names its `axes`.
+            linear_axes: match value.get("axes") {
+                Some(axes) => serde_json::from_value(axes.clone())
+                    .map_err(|error| Error::invalid("job manifest", error.to_string()))?,
+                None => [("X", 300.0), ("Y", 200.0), ("Z", 150.0)]
+                    .map(|(name, span_mm)| AxisSpan {
+                        name: name.into(),
+                        span_mm,
+                    })
+                    .to_vec(),
+            },
             dialect_id: "iso".into(),
             post_version: "1".into(),
             work_coordinate_code: "G54".into(),
@@ -98,7 +113,20 @@ impl CamEngine for StandIn {
                 id: "op1".into(),
                 tool_record_id: "t1".into(),
             }],
-            material: Some("6061-T6".into()),
+            material: match value.get("material") {
+                Some(material) => material.as_str().map(str::to_owned),
+                None => Some("6061-T6".into()),
+            },
+            stock_size: match value.get("stock_size") {
+                Some(Value::Null) => None,
+                Some(size) => Some(
+                    serde_json::from_value(size.clone())
+                        .map_err(|error| Error::invalid("job manifest", error.to_string()))?,
+                ),
+                None => Some(StockSize::Box {
+                    size_mm: [40.0, 30.0, 12.0],
+                }),
+            },
             verification_subdivisions: 4,
             display: json!({"header": [{"label": "Material", "value": "6061-T6"}]}),
         })
@@ -278,6 +306,133 @@ impl CamEngine for StandIn {
             "time": {"total": {"value": plan["estimated_cycle_time_s"], "unit": "s"}},
         }))
     }
+
+    fn post(&self, resolved: &[u8], plan: &[u8]) -> Result<Program, Error> {
+        let plan: Value = serde_json::from_slice(plan)?;
+        if plan["manifest_digest"] != json!(Digest::of(resolved)) {
+            return Err(Error::invalid(
+                "program",
+                "the stored plan is not for this manifest",
+            ));
+        }
+        Ok(Program::new(self.program_text(resolved)))
+    }
+
+    fn release(&self, input: &GateInput<'_>) -> Result<GateOutcome, Error> {
+        if input.program.text() != self.program_text(input.resolved) {
+            return Err(Error::invalid(
+                "program",
+                "it is not the program the stored plan posts",
+            ));
+        }
+        self.0.lock().unwrap().gates.push(input.evidence.clone());
+        stand_in_gate(input)
+    }
+}
+
+impl StandIn {
+    /// The program text: the run hashes exactly this, so its digest is the
+    /// result's program digest unless `repost` changes it.
+    fn program_text(&self, resolved: &[u8]) -> String {
+        let script = self.0.lock().unwrap();
+        match &script.repost {
+            Some(text) => text.clone(),
+            None => format!("program/{}/{}", Digest::of(resolved), script.salt),
+        }
+    }
+}
+
+/// The stand-in's gate: a few of the real gate's rules, enough to see the
+/// hub place each failure under its condition. The real gate is proved in
+/// `harness-cam` and through `lsh`.
+fn stand_in_gate(input: &GateInput<'_>) -> Result<GateOutcome, Error> {
+    let resolved: Value = serde_json::from_slice(input.resolved)?;
+    let manifest = &resolved["manifest"];
+    let m = Digest::of(input.resolved);
+    let stage5: Value = serde_json::from_slice(input.stage5)?;
+    let stage8: Value = serde_json::from_slice(input.stage8)?;
+    let e = input.evidence;
+    let mut failures = Vec::new();
+    let clearance = &e.revision_clearance;
+    if clearance.open_blocking_requirements + clearance.open_questions > 0 {
+        failures.push(GateFailure::RevisionNotClear {
+            detail: "open items".into(),
+        });
+    }
+    if !e.geometry_check.passed {
+        failures.push(GateFailure::GeometryNotPassed {
+            detail: "not passed".into(),
+        });
+    }
+    for finding in stage5["findings"].as_array().unwrap() {
+        let id = Digest::parse(finding["id"].as_str().unwrap()).unwrap();
+        if finding["severity"] == "uncertain" {
+            failures.push(GateFailure::UncertainFindingCannotBeReleased {
+                finding_id: id,
+                detail: "uncertain".into(),
+            });
+        } else if !e
+            .acceptances
+            .iter()
+            .any(|a| a.finding_id == id && a.manifest_digest == m)
+        {
+            failures.push(GateFailure::UnacceptedFinding {
+                finding_id: id,
+                detail: "blocking".into(),
+            });
+        }
+    }
+    if stage8["program_digest"] != json!(input.program.digest()) {
+        failures.push(GateFailure::StaleOrMismatchedHash {
+            condition: 5,
+            component: "stage8.program_digest".into(),
+            expected: input.program.digest().clone(),
+            got: Digest::parse(stage8["program_digest"].as_str().unwrap()).unwrap(),
+        });
+    }
+    if e.qualification.check_order_and_completeness() != Ok(true) {
+        failures.push(GateFailure::UnqualifiedMachineOrPost {
+            detail: "all four ordered qualification steps must be completed".into(),
+        });
+    }
+    let shop = &e.shop_records;
+    let mut wanted = vec![("stock", manifest["stock"].as_str().unwrap().to_owned())];
+    for fixture in manifest["fixtures"].as_array().unwrap() {
+        wanted.push(("fixture", fixture.as_str().unwrap().to_owned()));
+    }
+    for tool in manifest["typed_tools"].as_array().unwrap() {
+        wanted.push(("tool", tool["record_id"].as_str().unwrap().to_owned()));
+    }
+    for tool in resolved["library"].as_array().unwrap() {
+        wanted.push(("tool", tool["id"].as_str().unwrap().to_owned()));
+    }
+    for (kind, record_id) in wanted {
+        let records = match kind {
+            "stock" => &shop.stock_records,
+            "fixture" => &shop.fixture_records,
+            _ => &shop.tool_records,
+        };
+        if !records.contains_key(&record_id) {
+            failures.push(GateFailure::MissingShopRecord {
+                kind: kind.into(),
+                record_id,
+            });
+        }
+    }
+    if e.approvals.is_empty() {
+        failures.push(GateFailure::MissingApproval {
+            detail: "no approval".into(),
+        });
+    }
+    if !failures.is_empty() {
+        return Ok(GateOutcome::Refused(failures));
+    }
+    Ok(GateOutcome::Passed(Released {
+        release_digest: d(&format!("release/{m}")),
+        release_record: b"{}".to_vec(),
+        evidence_bundle: b"{}".to_vec(),
+        setup_sheet: b"{}".to_vec(),
+    }))
 }
 
 fn tenant(name: &str) -> TenantId {
