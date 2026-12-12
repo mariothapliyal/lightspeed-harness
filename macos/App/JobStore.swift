@@ -37,6 +37,12 @@ extension WorkspaceStore {
         return hubInfo("job-result:\(tenant):\(result)") { try $0.jobResult(result) }
     }
 
+    /// The setup sheet of one result, built by the hub. The hub marks it "Not released: do not run".
+    func jobSetupSheetAnswer(_ result: String) -> JSON? {
+        let tenant = tenant
+        return hubInfo("job-sheet:\(tenant):\(result)") { try $0.jobSetupSheet(result) }
+    }
+
     /// Asks for a job file and imports it. A new version of a job is imported the same way:
     /// the hub files it under the job id the file names.
     func importJob() async {

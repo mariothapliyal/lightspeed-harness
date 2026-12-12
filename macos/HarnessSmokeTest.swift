@@ -1028,8 +1028,9 @@ struct HarnessSmokeTest {
     }
 
     /// The Jobs section's client calls against the real hub: the shop's tool library and a part
-    /// revision as the job fixtures name them, then import, list, show, run, result and recheck,
-    /// a refused import, and a run stopped by its own cancel token while a read on another client goes on.
+    /// revision as the job fixtures name them, then import, list, show, run, result, recheck and the
+    /// setup sheet, a refused import, a re-measure the sheet flags, and a run stopped by its own
+    /// cancel token while a read on another client goes on.
     static func jobFlow(app: URL, root: URL, fixtures: URL) throws {
         let workspace = HarnessClient(
             executable: app.appendingPathComponent("Contents/MacOS/lsh"),
@@ -1131,6 +1132,35 @@ struct HarnessSmokeTest {
                      && jobs.first { $0.id == "job-face-plate-weak" }?.latestResult?.blocking == 1,
                      "The list shows each job's latest result in the hub's words: \(jobs)")
 
+        // The setup sheet of the clean result, built by the hub and read through the client. There
+        // is no export yet, so it is the live sheet, marked not released.
+        let sheetReply = try workspace.jobSetupSheet(passedID)
+        let sheet = JobSetupSheet(metadata: sheetReply.metadata, findings: sheetReply.findings)
+        precondition(sheetReply.ok && !sheet.released && sheet.releaseText == "Not released: do not run"
+                     && sheet.result == passedID && sheet.job == "job-face-plate-01"
+                     && sheet.header.contains { $0.label == "Release" && $0.value == "Not released: do not run" }
+                     && sheet.stockRows.contains { $0.label == "Size" && $0.value == "40 by 30 by 12 mm" }
+                     && sheet.stockRows.contains { $0.label == "Cutting material" && $0.value == "6061-T6" }
+                     && sheet.workZeroRows.contains { $0.label == "Planned origin" && $0.value == "X 0 Y 0 Z 0 mm, in machine coordinates" }
+                     && sheet.workZeroRule.hasPrefix("Probe G54")
+                     && sheet.fixtures.map(\.id) == ["vise-jaw-front", "vise-jaw-rear"]
+                     && sheet.fixtures.first?.minText == "X -5 Y -12 Z -5 mm"
+                     && sheet.tools.count == 1 && sheet.tools[0].station == "T1" && sheet.tools[0].id == "em10-a"
+                     && sheet.tools[0].holder == "bt30-er" && sheet.tools[0].stickOut == "35 mm"
+                     && sheet.tools[0].declaredGauge == "75 mm" && sheet.tools[0].measuredAtRun == "75.01 mm (measurement 1)"
+                     && sheet.tools[0].statusAtRun == "In service" && sheet.tools[0].changed == false
+                     && sheet.operations.count == 1 && sheet.operations[0].id == "op1-face-top" && sheet.operations[0].station == "T1"
+                     && sheet.operations[0].settings.contains { $0.label == "Step-down" && $0.value == "1 mm in 2 passes (at most 1 mm)" }
+                     && sheet.atTheMachine.count == 5 && sheet.footer.contains { $0.label == "Result" && $0.value == passedID }
+                     && sheet.sheetDigest.count == 64 && sheet.findings.isEmpty,
+                     "The setup sheet is the hub's, worded and numbered by it: \(sheetReply.metadata.prettyText)")
+        let sheetAgain = JobSetupSheet(metadata: try workspace.jobSetupSheet(passedID).metadata)
+        precondition(sheetAgain.sheetDigest == sheet.sheetDigest, "The same inputs give the same sheet digest")
+        let noSheet = try refusal("A setup sheet of an unknown result is refused") {
+            try workspace.jobSetupSheet(String(repeating: "0", count: 64))
+        }
+        precondition(noSheet.hasPrefix("Refused:") && noSheet.contains("job result"), "The refusal is the hub's: \(noSheet)")
+
         // A run that takes seconds, stopped by its own token, records nothing. A read on the
         // workspace client meanwhile shares no token, so it is not stopped.
         guard case .object(var slow) = passingJob, case .object(var manifest) = slow["manifest"] ?? .null else {
@@ -1167,6 +1197,18 @@ struct HarnessSmokeTest {
         precondition(stopped.results.isEmpty, "A stopped run records nothing")
         let after = try workspace.jobList()
         precondition(after.ok, "The workspace client still works after the run was stopped")
+
+        // Measured again: the sheet keeps the length the program was verified with, shows the new
+        // one beside it and says the tool changed since the run.
+        _ = try shop.measureTool("em10-a", ToolMeasureDraft(gauge: "75.03", diameter: "9.995", method: "presetter", instrument: "presetter PS-1"))
+        let remeasured = try workspace.jobSetupSheet(passedID)
+        let changedSheet = JobSetupSheet(metadata: remeasured.metadata, findings: remeasured.findings)
+        precondition(changedSheet.tools.first?.measuredAtRun == "75.01 mm (measurement 1)"
+                     && changedSheet.tools.first?.measuredNow == "75.03 mm (measurement 2)"
+                     && changedSheet.tools.first?.changed == true && changedSheet.toolsChanged
+                     && changedSheet.tools.first?.changedText == "Changed since the run: em10-a was measured again. Run the job again before it is released."
+                     && changedSheet.findings.count == 1 && changedSheet.sheetDigest != sheet.sheetDigest,
+                     "A re-measure is flagged on the sheet in the hub's words: \(remeasured.metadata.prettyText)")
 
         let replayed = try workspace.verify()
         let shopReplayed = try shop.verify()

@@ -4,7 +4,7 @@ import SwiftUI
 // history. Run starts the engine on the hub with a client of its own, so Stop ends only that run.
 // Every word and number shown is the hub's.
 
-enum JobTab: Hashable { case declaration, run, tools, history }
+enum JobTab: Hashable { case declaration, run, tools, sheet, history }
 
 struct JobPage: View {
     let jobID: String
@@ -28,12 +28,14 @@ struct JobPage: View {
                 VStack(alignment: .leading, spacing: Metric.gutter) {
                     if let run = store.jobRuns[jobID] { RunningStrip(jobID: jobID, run: run) }
                     pickers(shown, resultID: resultID)
-                    Segmented(options: [(JobTab.declaration, "DECLARATION"), (.run, "RUN"), (.tools, "TOOLS"), (.history, "HISTORY")],
+                    Segmented(options: [(JobTab.declaration, "DECLARATION"), (.run, "RUN"), (.tools, "TOOLS"),
+                                         (.sheet, "SETUP SHEET"), (.history, "HISTORY")],
                               selection: $tab)
                     switch tab {
                     case .declaration: JobDeclarationTab(declaration: shown)
                     case .run: JobRunTab(resultID: resultID, declaration: shown)
                     case .tools: JobToolsTab(resultID: resultID, declaration: shown)
+                    case .sheet: JobSetupSheetTab(resultID: resultID)
                     case .history: JobHistoryTab(declaration: shown, result: result, chosen: $chosenResult, tab: $tab)
                     }
                 }

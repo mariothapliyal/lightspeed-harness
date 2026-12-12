@@ -2546,3 +2546,164 @@ struct JobResult: Sendable, Equatable {
 
     func allows(_ action: String) -> JobAllowed? { JobAllowed.find(action, in: allowed) }
 }
+
+// MARK: - Setup sheet
+
+/// A label and the hub's text for it, as one line of the setup sheet.
+struct SheetRow: Sendable, Equatable {
+    let label: String
+    let value: String
+
+    static func rows(_ json: JSON?) -> [SheetRow] {
+        (json?.array ?? []).map { SheetRow(label: $0["label"]?.string ?? "", value: JobText.of($0["value"])) }
+    }
+}
+
+/// One fixture on the setup sheet: its box in the frame it names, and in the work offset's frame
+/// where the hub converted it.
+struct SheetFixture: Sendable, Equatable {
+    let id: String
+    let frameText: String
+    let minText: String
+    let maxText: String
+    let contactText: String
+    let convertedFrameText: String?
+    let convertedMinText: String?
+    let convertedMaxText: String?
+    let convertedText: String
+    let recordText: String
+
+    init(json: JSON) {
+        id = json["record_id"]?.string ?? ""
+        frameText = JobText.of(json["frame_text"])
+        minText = JobText.of(json["min_text"])
+        maxText = JobText.of(json["max_text"])
+        contactText = JobText.of(json["contact_text"])
+        let converted = json["converted"].flatMap { $0.isNull ? nil : $0 }
+        convertedFrameText = converted?["frame_text"]?.string
+        convertedMinText = converted?["min_text"]?.string
+        convertedMaxText = converted?["max_text"]?.string
+        convertedText = JobText.of(json["converted_text"])
+        recordText = JobText.of(json["record_text"])
+    }
+}
+
+/// One tool on the setup sheet: as the program was verified with it, and as the shop has it now.
+struct SheetTool: Sendable, Equatable {
+    let station: String
+    let id: String
+    let sourceText: String
+    let cutterText: String
+    let holder: String
+    let stickOut: String
+    let declaredGauge: String
+    let measuredAtRun: String
+    let statusAtRun: String
+    let measuredNow: String
+    let statusNow: String
+    /// True, false, or nil when there is nothing to compare with.
+    let changed: Bool?
+    let changedText: String
+
+    init(json: JSON) {
+        station = json["station"]?.int.map { "T\($0)" } ?? "—"
+        id = json["record_id"]?.string ?? ""
+        sourceText = JobText.of(json["source_text"])
+        cutterText = json["cutter_text"]?.string ?? JobText.of(json["diameter"])
+        holder = JobText.of(json["holder"])
+        stickOut = JobText.of(json["stick_out"])
+        declaredGauge = JobText.of(json["declared_gauge_length"])
+        measuredAtRun = JobText.of(json["at_run"]?["measured_text"])
+        statusAtRun = JobText.of(json["at_run"]?["status_text"])
+        let now = json["now"].flatMap { $0.isNull ? nil : $0 }
+        measuredNow = JobText.of(now?["measured_text"])
+        statusNow = JobText.of(now?["status_text"])
+        changed = json["changed"]?.bool
+        changedText = JobText.of(json["changed_text"])
+    }
+}
+
+/// One operation on the setup sheet, in the order it runs, with the hub's key settings.
+struct SheetOperation: Sendable, Equatable {
+    let number: Int
+    let id: String
+    let station: String
+    let strategyText: String
+    let time: String
+    let settings: [SheetRow]
+
+    init(json: JSON) {
+        number = json["number"]?.int ?? 0
+        id = json["id"]?.string ?? ""
+        station = json["station"]?.int.map { "T\($0)" } ?? "—"
+        strategyText = JobText.of(json["strategy_text"])
+        time = JobText.of(json["time"])
+        settings = SheetRow.rows(json["settings"])
+    }
+}
+
+/// The setup sheet of one result, as `lsh job setup-sheet` gives it. The app lays it out and prints
+/// it; every word and number is the hub's. Labels in `stockRows` and `workZeroRows` are layout only.
+struct JobSetupSheet: Sendable, Equatable {
+    let result: String
+    let job: String
+    let released: Bool
+    let releaseText: String
+    let resultStateText: String
+    let header: [SheetRow]
+    let stockRows: [SheetRow]
+    let workZeroRows: [SheetRow]
+    let workZeroRule: String
+    let fixtures: [SheetFixture]
+    let tools: [SheetTool]
+    let toolsChanged: Bool
+    let operations: [SheetOperation]
+    let totalTime: String
+    let timeNote: String
+    let atTheMachine: [String]
+    let footer: [SheetRow]
+    let sheetDigest: String
+    /// What the hub says beside the sheet, such as a tool that changed since the run.
+    let findings: [String]
+
+    init(metadata: JSON, findings: [String] = []) {
+        let sheet = metadata["sheet"] ?? .null
+        result = sheet["result"]?.string ?? ""
+        job = sheet["job"]?.string ?? ""
+        released = sheet["released"]?.bool ?? false
+        releaseText = JobText.of(sheet["release_text"])
+        resultStateText = JobText.of(sheet["result_state_text"])
+        header = SheetRow.rows(sheet["header"])
+        let stock = sheet["stock"] ?? .null
+        var stockRows = [
+            SheetRow(label: "Record", value: JobText.of(stock["record_id"])),
+            SheetRow(label: "Record material", value: stock["record_material"]?.string ?? JobText.of(stock["record_text"])),
+            SheetRow(label: "Cutting material", value: JobText.of(stock["cutting_material_text"])),
+            SheetRow(label: "Shape", value: JobText.of(stock["shape_text"])),
+            SheetRow(label: "Size", value: JobText.of(stock["size_text"])),
+            SheetRow(label: "Record agrees", value: JobText.of(stock["agreement_text"])),
+        ]
+        if let inner = stock["inner_text"]?.string { stockRows.append(SheetRow(label: "Certain stock", value: inner)) }
+        self.stockRows = stockRows
+        let zero = sheet["work_zero"] ?? .null
+        let frame = zero["frame_text"]?.string
+        workZeroRows = [
+            SheetRow(label: "Work offset", value: JobText.of(zero["code"])),
+            SheetRow(label: "Planned origin", value: JobText.of(zero["origin_text"]) + (frame.map { ", in \($0)" } ?? "")),
+            SheetRow(label: "Part X axis", value: JobText.of(zero["x_axis_text"])),
+            SheetRow(label: "Part Z axis", value: JobText.of(zero["z_axis_text"])),
+            SheetRow(label: "Part origin", value: JobText.of(zero["part_origin"]?["text"])),
+        ]
+        workZeroRule = JobText.of(zero["rule"])
+        fixtures = (sheet["fixtures"]?.array ?? []).map(SheetFixture.init(json:))
+        tools = (sheet["tools"]?.array ?? []).map(SheetTool.init(json:))
+        toolsChanged = sheet["tools_changed"]?.bool ?? false
+        operations = (sheet["operations"]?.array ?? []).map(SheetOperation.init(json:))
+        totalTime = JobText.of(sheet["time"]?["total"])
+        timeNote = JobText.of(sheet["time"]?["note"])
+        atTheMachine = sheet["at_the_machine"]?.strings ?? []
+        footer = SheetRow.rows(sheet["footer"])
+        sheetDigest = metadata["sheet_digest"]?.string ?? ""
+        self.findings = findings
+    }
+}

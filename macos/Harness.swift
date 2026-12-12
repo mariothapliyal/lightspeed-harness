@@ -762,4 +762,9 @@ extension HarnessClient {
     func jobResult(_ result: String) throws -> Reply {
         try command(["job", "result"], positionals: [result], allowFailedCheck: true)
     }
+
+    /// The setup sheet of one result, for the person at the machine, built by the hub. Writes nothing.
+    func jobSetupSheet(_ result: String) throws -> Reply {
+        try command(["job", "setup-sheet"], positionals: [result])
+    }
 }
