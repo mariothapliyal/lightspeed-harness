@@ -391,4 +391,11 @@ impl CamEngine for LocalCamEngine {
         run.findings.extend(stage8.findings.iter().map(finding_row));
         Ok(run)
     }
+
+    fn sheet(&self, resolved: &[u8], plan: &[u8]) -> Result<Value> {
+        let manifest = parse(resolved)?;
+        let plan: PlannedJob =
+            serde_json::from_slice(plan).map_err(|error| invalid("stored plan", error))?;
+        crate::sheet::sheet(resolved, &manifest, &plan)
+    }
 }

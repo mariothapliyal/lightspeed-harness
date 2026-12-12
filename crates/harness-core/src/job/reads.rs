@@ -39,6 +39,23 @@ pub fn quantity(value: f64, unit: &str) -> Value {
     json!({ "value": value, "unit": unit, "text": format!("{text} {unit}") })
 }
 
+/// A time in seconds with the hub's text for it, in hours, minutes and seconds.
+pub fn duration(seconds: f64) -> Value {
+    let tenths = (seconds * 10.0).round().max(0.0);
+    let text = if tenths < 600.0 {
+        format!("{:.1} s", tenths / 10.0)
+    } else {
+        let whole = (tenths / 10.0).round() as u64;
+        let (hours, minutes, secs) = (whole / 3600, (whole % 3600) / 60, whole % 60);
+        if hours > 0 {
+            format!("{hours} h {minutes} min {secs} s")
+        } else {
+            format!("{minutes} min {secs} s")
+        }
+    };
+    json!({ "value": seconds, "unit": "s", "text": text })
+}
+
 /// A result's state word and its text.
 pub fn state_text(content: &PipelineResult) -> (&'static str, String) {
     let word = content.state();

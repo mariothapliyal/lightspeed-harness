@@ -310,3 +310,138 @@ fn sample_jobs_are_imported_run_rechecked_and_read_and_lsh_verify_passes() {
     assert_eq!(results[&result]["recordings"].as_array().unwrap().len(), 2);
     assert_eq!(results[&result]["rechecks"].as_array().unwrap().len(), 1);
 }
+
+fn row<'a>(rows: &'a Value, label: &str) -> &'a Value {
+    &rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["label"] == label)
+        .unwrap_or_else(|| panic!("no {label} row in {rows:#}"))["value"]
+}
+
+/// Step C: the setup sheet of the sample job, read through `lsh`, against
+/// values worked out by hand from the job file and the shop records.
+#[test]
+fn the_setup_sheet_of_the_sample_job_has_the_hand_checked_values_and_flags_a_re_measure() {
+    let lsh = Lsh {
+        root: tempfile::tempdir().unwrap(),
+    };
+    shop(&lsh);
+    revision(&lsh);
+    lsh.ok(
+        "acme",
+        &[
+            "job",
+            "import",
+            fixture("job-face-plate.json").to_str().unwrap(),
+        ],
+    );
+    let ran = lsh.ok("acme", &["job", "run", "job-face-plate-01"]);
+    let result = ran["metadata"]["result"].as_str().unwrap().to_owned();
+    let read = lsh.ok("acme", &["job", "result", &result]);
+
+    let got = lsh.ok("acme", &["job", "setup-sheet", &result]);
+    let sheet = &got["metadata"]["sheet"];
+    let digest = got["metadata"]["sheet_digest"].as_str().unwrap().to_owned();
+    assert_eq!(sheet["release_text"], "Not released: do not run");
+    assert_eq!(row(&sheet["header"], "Job"), "job-face-plate-01");
+    assert_eq!(row(&sheet["header"], "Part"), "plate (Plate)");
+    assert_eq!(row(&sheet["header"], "Shop machine"), "mill-1");
+    assert_eq!(row(&sheet["header"], "Work offset"), "G54");
+    assert_eq!(row(&sheet["header"], "Release"), "Not released: do not run");
+
+    // Stock 40 by 30 by 12 mm with the cutting material beside it.
+    assert_eq!(sheet["stock"]["record_id"], "stock-al6061-40x30x12");
+    assert_eq!(sheet["stock"]["size_text"], "40 by 30 by 12 mm");
+    assert_eq!(sheet["stock"]["cutting_material"], "6061-T6");
+    // G54 at the machine origin, and the part origin on the stock's lower corner.
+    let zero = &sheet["work_zero"];
+    assert_eq!(zero["origin_text"], "X 0 Y 0 Z 0 mm");
+    assert_eq!(zero["part_origin"]["at_lower_corner"], true);
+    assert!(zero["rule"].as_str().unwrap().starts_with("Probe G54"));
+    // The vise jaws in the part frame.
+    assert_eq!(sheet["fixtures"][0]["record_id"], "vise-jaw-front");
+    assert_eq!(
+        sheet["fixtures"][0]["frame_text"],
+        "Part (from the part origin)"
+    );
+    assert_eq!(sheet["fixtures"][1]["max_text"], "X 45 Y 42 Z 7 mm");
+
+    // em10-a: station 1, 35 mm stick-out in bt30-er, declared 75 mm (35 +
+    // the holder's 40 mm projection), measured 75.01 mm, in service.
+    let tool = &sheet["tools"][0];
+    assert_eq!(tool["station"], 1);
+    assert_eq!(tool["assembly"], "em10-a");
+    assert_eq!(tool["holder"], "bt30-er");
+    assert_eq!(tool["stick_out"]["text"], "35 mm");
+    assert_eq!(tool["declared_gauge_length"]["text"], "75 mm");
+    assert_eq!(tool["at_run"]["measured_text"], "75.01 mm (measurement 1)");
+    assert_eq!(tool["at_run"]["status_text"], "In service");
+    assert_eq!(tool["cutter_text"], "em10: flat, 10 mm diameter, 3 flutes");
+    assert_eq!(tool["changed"], false);
+
+    // The face pass: two 1 mm passes from Z 12 to Z 10.
+    let op = &sheet["operations"][0];
+    assert_eq!(op["id"], "op1-face-top");
+    assert_eq!(op["station"], 1);
+    assert_eq!(row(&op["settings"], "Depth"), "2 mm");
+    assert_eq!(
+        row(&op["settings"], "Step-down"),
+        "1 mm in 2 passes (at most 1 mm)"
+    );
+    assert_eq!(row(&op["settings"], "Spindle speed"), "10000 rpm");
+    assert_eq!(row(&op["settings"], "Feed"), "1200 mm/min");
+
+    // The total time is the result's estimated cycle time.
+    assert_eq!(
+        sheet["time"]["total"]["value"],
+        read["metadata"]["facts"]["cycle_time_s"]
+    );
+    assert_eq!(
+        op["time"]["value"],
+        read["metadata"]["operations"][0]["time"]["value"]
+    );
+
+    // The footer ties the page to the result.
+    assert_eq!(row(&sheet["footer"], "Result"), result.as_str());
+    assert_eq!(
+        row(&sheet["footer"], "Program"),
+        &read["metadata"]["digests"]["program"]
+    );
+    assert_eq!(
+        row(&sheet["footer"], "Resolved manifest"),
+        &read["metadata"]["manifest"]
+    );
+
+    // The same inputs give the same sheet digest.
+    let again = lsh.ok("acme", &["job", "setup-sheet", &result]);
+    assert_eq!(again["metadata"]["sheet_digest"], digest.as_str());
+
+    // Measured again: the sheet keeps the run-time length and flags the change.
+    lsh.ok(
+        "shop",
+        &[
+            "tooling",
+            "measure",
+            "em10-a",
+            "--gauge-length",
+            "75.03",
+            "--diameter",
+            "9.995",
+            "--method",
+            "presetter",
+            "--instrument",
+            "presetter PS-1",
+        ],
+    );
+    let after = lsh.ok("acme", &["job", "setup-sheet", &result]);
+    let tool = &after["metadata"]["sheet"]["tools"][0];
+    assert_eq!(tool["at_run"]["measured_text"], "75.01 mm (measurement 1)");
+    assert_eq!(tool["now"]["measured_text"], "75.03 mm (measurement 2)");
+    assert_eq!(tool["changed"], true);
+    assert_ne!(after["metadata"]["sheet_digest"], digest.as_str());
+
+    // A sheet read writes nothing, so verify still replays.
+    lsh.ok("acme", &["verify"]);
+}

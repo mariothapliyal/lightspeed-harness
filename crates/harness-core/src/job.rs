@@ -24,6 +24,7 @@ pub mod reads;
 pub mod records;
 pub mod release;
 pub mod reports;
+pub mod sheet;
 
 pub use engine::{
     AxisSpan, CamEngine, EngineRun, LibraryTool, ManifestSummary, OperationRef, Stage, Stopped,
@@ -65,6 +66,8 @@ pub enum JobCommand {
     Show { job: JobId, version: Option<Digest> },
     /// One pipeline result. Writes nothing.
     ShowResult { result: Digest },
+    /// The setup sheet of one pipeline result. Writes nothing.
+    SetupSheet { result: Digest },
 }
 
 impl JobCommand {
@@ -76,6 +79,7 @@ impl JobCommand {
             Self::List => "job.list",
             Self::Show { .. } => "job.show",
             Self::ShowResult { .. } => "job.result",
+            Self::SetupSheet { .. } => "job.setup_sheet",
         }
     }
 
@@ -88,7 +92,10 @@ impl JobCommand {
     pub fn reads_shop(&self) -> bool {
         matches!(
             self,
-            Self::Import { .. } | Self::Show { .. } | Self::ShowResult { .. }
+            Self::Import { .. }
+                | Self::Show { .. }
+                | Self::ShowResult { .. }
+                | Self::SetupSheet { .. }
         )
     }
 }
@@ -101,6 +108,7 @@ pub const COMMAND_KINDS: &[&str] = &[
     "job.list",
     "job.show",
     "job.result",
+    "job.setup_sheet",
 ];
 
 /// The refusal text when no shop tenant is configured.
@@ -305,37 +313,10 @@ impl JobFile {
                 "library tools need spindle_nose_mm, the spindle nose profile from the gauge line",
             ));
         };
-        let tooling = &shop.tooling;
         for spec in &self.library_tools {
-            let record = tooling.assembly(&spec.assembly)?;
-            if let Some(closed) = &record.dismantled {
-                return Err(Error::invalid(
-                    "tool assembly",
-                    format!("{} is dismantled: {}", spec.assembly, closed.reason),
-                ));
-            }
-            let tool = tooling.engine_tool(&spec.assembly, nose)?;
-            let cutter = tooling.cutter(&record.spec.cutter)?;
-            let holder = tooling.holder(&record.spec.holder)?;
-            let status = tooling.serial(&record.spec.serial)?.status();
-            resolution.entries.push(LibraryEntry {
-                assembly: spec.assembly.clone(),
-                station: spec.station,
-                assembly_digest: record.digest.clone(),
-                cutter: record.spec.cutter.clone(),
-                cutter_digest: cutter.digest.clone(),
-                holder: record.spec.holder.clone(),
-                holder_digest: holder.digest.clone(),
-                stick_out_mm: record.spec.stick_out_mm,
-                declared_gauge_mm: record.declared_gauge_mm,
-                measurement: record.latest().map(|latest| MeasurementRef {
-                    number: record.measurements.len() as u32,
-                    by: latest.by.clone(),
-                    at_ms: latest.at_ms,
-                    gauge_length_mm: latest.input.gauge_length_mm,
-                }),
-                status: status.as_str().to_owned(),
-            });
+            let entry = library_entry(shop, &spec.assembly, spec.station)?;
+            let tool = shop.tooling.engine_tool(&spec.assembly, nose)?;
+            resolution.entries.push(entry);
             resolution.tools.push(LibraryTool {
                 record_id: spec.assembly.to_string(),
                 station: spec.station,
@@ -345,6 +326,44 @@ impl JobFile {
         }
         Ok(resolution)
     }
+}
+
+/// One library tool as the shop's records give it now. Refuses an unknown or
+/// dismantled assembly.
+pub fn library_entry(
+    shop: &TenantState,
+    assembly: &ToolAssemblyId,
+    station: u32,
+) -> Result<LibraryEntry> {
+    let tooling = &shop.tooling;
+    let record = tooling.assembly(assembly)?;
+    if let Some(closed) = &record.dismantled {
+        return Err(Error::invalid(
+            "tool assembly",
+            format!("{assembly} is dismantled: {}", closed.reason),
+        ));
+    }
+    let cutter = tooling.cutter(&record.spec.cutter)?;
+    let holder = tooling.holder(&record.spec.holder)?;
+    let status = tooling.serial(&record.spec.serial)?.status();
+    Ok(LibraryEntry {
+        assembly: assembly.clone(),
+        station,
+        assembly_digest: record.digest.clone(),
+        cutter: record.spec.cutter.clone(),
+        cutter_digest: cutter.digest.clone(),
+        holder: record.spec.holder.clone(),
+        holder_digest: holder.digest.clone(),
+        stick_out_mm: record.spec.stick_out_mm,
+        declared_gauge_mm: record.declared_gauge_mm,
+        measurement: record.latest().map(|latest| MeasurementRef {
+            number: record.measurements.len() as u32,
+            by: latest.by.clone(),
+            at_ms: latest.at_ms,
+            gauge_length_mm: latest.input.gauge_length_mm,
+        }),
+        status: status.as_str().to_owned(),
+    })
 }
 
 /// The library tools of a job, built from the shop.

@@ -186,4 +186,10 @@ pub trait CamEngine: Send + Sync {
 
     /// Runs compile, plan, verify, post, decode, compare and re-verify.
     fn run(&self, resolved: &[u8]) -> Result<EngineRun>;
+
+    /// The engine part of the setup sheet, from a resolved manifest and its
+    /// stored plan: the stock, the planned work offset, the fixtures in their
+    /// declared frames, and the operations in order with their key settings
+    /// and times. Worded and formatted for people. Writes nothing.
+    fn sheet(&self, resolved: &[u8], plan: &[u8]) -> Result<serde_json::Value>;
 }

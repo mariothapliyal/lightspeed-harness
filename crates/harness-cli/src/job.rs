@@ -1,5 +1,5 @@
 //! `lsh job`: machining jobs. Import a job file, run the CAM pipeline on it,
-//! recheck a result, and read jobs and results. Nothing here talks to a machine.
+//! recheck a result, and read jobs, results and setup sheets. Nothing here talks to a machine.
 
 use std::path::PathBuf;
 
@@ -31,6 +31,8 @@ pub(super) enum Action {
     },
     /// Show one pipeline result: stages, findings, numbers and the tool check.
     Result { result: String },
+    /// Show the setup sheet of one pipeline result, for the person at the machine.
+    SetupSheet { result: String },
 }
 
 fn version(text: Option<String>) -> Result<Option<Digest>, Error> {
@@ -55,6 +57,9 @@ pub(super) fn request(action: Action) -> Result<Request, Error> {
             version: version(v)?,
         },
         Action::Result { result } => JobCommand::ShowResult {
+            result: Digest::parse(&result)?,
+        },
+        Action::SetupSheet { result } => JobCommand::SetupSheet {
             result: Digest::parse(&result)?,
         },
     };

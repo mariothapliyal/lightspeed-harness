@@ -396,3 +396,191 @@ fn measure_the_work_cap() {
         );
     }
 }
+
+/// The resolved manifest and its stored plan, as the hub holds them.
+fn planned(file: &Value) -> (Vec<u8>, Vec<u8>, harness_cam::PlannedJob) {
+    let (resolved, _) = resolve(file);
+    let manifest: JobManifest = serde_json::from_slice(&resolved).unwrap();
+    let plan = harness_cam::plan_job(&manifest.compile().unwrap()).unwrap();
+    (resolved, serde_json::to_vec(&plan).unwrap(), plan)
+}
+
+fn setting<'a>(operation: &'a Value, label: &str) -> &'a str {
+    operation["settings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["label"] == label)
+        .unwrap_or_else(|| panic!("no {label} row in {operation:#}"))["value"]
+        .as_str()
+        .unwrap()
+}
+
+#[test]
+fn the_setup_sheet_has_the_fixture_jobs_stock_work_zero_fixtures_tools_and_operations() {
+    let (resolved, plan_bytes, plan) = planned(&passing_fixture());
+    let sheet = LocalCamEngine.sheet(&resolved, &plan_bytes).unwrap();
+
+    // Stock: the 40 by 30 by 12 mm box, beside the manifest's cutting material.
+    let stock = &sheet["stock"];
+    assert_eq!(stock["record_id"], "stock-al6061-40x30x12");
+    assert_eq!(stock["shape"], "box");
+    let size: Vec<f64> = stock["size"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|q| q["value"].as_f64().unwrap())
+        .collect();
+    assert_eq!(size, [40.0, 30.0, 12.0]);
+    assert_eq!(stock["size_text"], "40 by 30 by 12 mm");
+    assert_eq!(stock["inner_text"], Value::Null);
+    assert_eq!(sheet["cutting_material"], "6061-T6");
+
+    // Work zero: G54 at the identity offset, in machine coordinates, and
+    // the part origin on the stock's lower corner.
+    let zero = &sheet["work_zero"];
+    assert_eq!(zero["code"], "G54");
+    assert_eq!(zero["frame"], "machine");
+    assert_eq!(zero["frame_text"], "machine coordinates");
+    assert_eq!(zero["origin_text"], "X 0 Y 0 Z 0 mm");
+    assert_eq!(zero["x_axis_text"], "(1, 0, 0)");
+    assert_eq!(zero["z_axis_text"], "(0, 0, 1)");
+    assert!(
+        zero["rule"].as_str().unwrap().starts_with(
+            "Probe G54 and compare it with the planned offset above. If they differ, do not run"
+        ),
+        "{zero:#}"
+    );
+    let origin = &zero["part_origin"];
+    assert_eq!(origin["at_lower_corner"], true);
+    assert_eq!(
+        origin["text"],
+        "The part origin (X0 Y0 Z0) is at the stock's lower corner: minimum X, minimum Y and minimum Z."
+    );
+    assert_eq!(origin["from_stock_min"][2]["value"], 0.0);
+
+    // Fixtures: the two vise jaws in the part frame, named, and converted
+    // through the identity offset to the same corners.
+    let fixtures = sheet["fixtures"].as_array().unwrap();
+    assert_eq!(fixtures.len(), 2);
+    assert_eq!(fixtures[0]["record_id"], "vise-jaw-front");
+    assert_eq!(fixtures[0]["frame"], "part");
+    assert_eq!(fixtures[0]["frame_text"], "Part (from the part origin)");
+    assert_eq!(fixtures[0]["min_text"], "X -5 Y -12 Z -5 mm");
+    assert_eq!(fixtures[0]["max_text"], "X 45 Y 0 Z 7 mm");
+    assert_eq!(fixtures[1]["min_text"], "X -5 Y 30 Z -5 mm");
+    assert_eq!(fixtures[1]["max_text"], "X 45 Y 42 Z 7 mm");
+    assert_eq!(fixtures[0]["converted"]["frame"], "machine");
+    assert_eq!(fixtures[0]["converted"]["min_text"], "X -5 Y -12 Z -5 mm");
+    assert_eq!(fixtures[0]["contact_text"], "May touch the stock");
+
+    // Tools: em10-a on station 1: declared gauge length 35 mm stick-out plus
+    // the 40 mm holder projection, and the 75.01 mm it was measured at.
+    let tools = sheet["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["record_id"], "em10-a");
+    assert_eq!(tools[0]["station"], 1);
+    assert_eq!(tools[0]["gauge_length"]["value"], 75.0);
+    assert_eq!(tools[0]["measured_gauge_length"]["value"], 75.01);
+    assert_eq!(tools[0]["diameter"]["text"], "10 mm");
+
+    // Operations: the one face pass, worked out by hand from the manifest:
+    // top 12, bottom 10, at most 1 mm a pass, so two passes of 1 mm.
+    let operations = sheet["operations"].as_array().unwrap();
+    assert_eq!(operations.len(), 1);
+    let op = &operations[0];
+    assert_eq!(op["number"], 1);
+    assert_eq!(op["id"], "op1-face-top");
+    assert_eq!(op["station"], 1);
+    assert_eq!(op["strategy_text"], "Face");
+    assert_eq!(setting(op, "Area"), "X 0 to 40, Y 0 to 30 mm");
+    assert_eq!(setting(op, "Top"), "Z 12 mm");
+    assert_eq!(setting(op, "Bottom"), "Z 10 mm");
+    assert_eq!(setting(op, "Depth"), "2 mm");
+    assert_eq!(setting(op, "Step-down"), "1 mm in 2 passes (at most 1 mm)");
+    assert_eq!(setting(op, "Step-over"), "5 mm");
+    assert_eq!(setting(op, "Overhang"), "6 mm");
+    assert_eq!(setting(op, "Spindle speed"), "10000 rpm");
+    assert_eq!(setting(op, "Feed"), "1200 mm/min");
+    assert_eq!(setting(op, "Plunge feed"), "300 mm/min");
+    assert_eq!(setting(op, "Clearance height"), "Z 20 mm");
+    assert_eq!(setting(op, "Retract height"), "Z 14 mm");
+    assert_eq!(setting(op, "Cutting data"), "Maker data");
+    assert_eq!(setting(op, "Deflection limit"), "0.02 mm");
+
+    // Time: the total is the plan's estimated cycle time, and the sum of the
+    // operation times.
+    let total = sheet["time"]["total"]["value"].as_f64().unwrap();
+    assert_eq!(total, plan.estimated_cycle_time_s);
+    let per_op: f64 = plan.operations[0].moves.iter().map(|m| m.duration_s).sum();
+    assert_eq!(op["time"]["value"].as_f64().unwrap(), per_op);
+    assert!((sheet["time"]["operations_sum"]["value"].as_f64().unwrap() - total).abs() < 1e-9);
+    assert!(total > 0.0);
+    assert!(sheet["time"]["note"]
+        .as_str()
+        .unwrap()
+        .contains("tool changes"));
+
+    // The same inputs give the same sheet.
+    assert_eq!(LocalCamEngine.sheet(&resolved, &plan_bytes).unwrap(), sheet);
+}
+
+#[test]
+fn a_part_frame_fixture_is_converted_through_the_work_offset_and_others_are_named_only() {
+    let mut manifest = library_manifest(fixture_revision());
+    // Part X along machine Y, so part Y = Z cross X runs along machine -X.
+    manifest.work_offset.origin_mm = Vec3(20.0, 10.0, -5.0);
+    manifest.work_offset.x_axis = Vec3(0.0, 1.0, 0.0);
+    let mut machine_fixture = manifest.fixtures[0].clone();
+    machine_fixture.record_id = "table-stop".into();
+    machine_fixture.frame = harness_cam::DeclaredBodyFrame::Machine;
+    let mut moving = manifest.fixtures[0].clone();
+    moving.record_id = "head-guard".into();
+    moving.frame = harness_cam::DeclaredBodyFrame::HeadLinear;
+    manifest.fixtures.push(machine_fixture);
+    manifest.fixtures.push(moving);
+    let (resolved, plan_bytes, _) = planned(&job_file(&manifest));
+    let sheet = LocalCamEngine.sheet(&resolved, &plan_bytes).unwrap();
+    let fixtures = sheet["fixtures"].as_array().unwrap();
+
+    // The front jaw, part X -5 to 45, Y -12 to 0, Z -5 to 7, worked by hand:
+    // machine X = 20 - part Y, machine Y = 10 + part X, machine Z = -5 + part Z.
+    let jaw = &fixtures[0];
+    assert_eq!(jaw["min_text"], "X -5 Y -12 Z -5 mm");
+    assert_eq!(jaw["converted"]["min_text"], "X 20 Y 5 Z -10 mm");
+    assert_eq!(jaw["converted"]["max_text"], "X 32 Y 55 Z 2 mm");
+    assert!(jaw["converted_text"]
+        .as_str()
+        .unwrap()
+        .starts_with("In machine coordinates through the planned work offset"));
+    assert_eq!(sheet["work_zero"]["origin_text"], "X 20 Y 10 Z -5 mm");
+    assert_eq!(sheet["work_zero"]["x_axis_text"], "(0, 1, 0)");
+
+    let stop = &fixtures[2];
+    assert_eq!(stop["frame"], "machine");
+    assert_eq!(stop["converted"], Value::Null);
+    assert_eq!(
+        stop["converted_text"],
+        "Given in machine coordinates. Not converted."
+    );
+    let guard = &fixtures[3];
+    assert_eq!(guard["frame_text"], "Head, on the linear axes");
+    assert_eq!(guard["converted"], Value::Null);
+    assert!(guard["converted_text"]
+        .as_str()
+        .unwrap()
+        .starts_with("Not converted: this frame moves with a machine axis"));
+}
+
+#[test]
+fn a_setup_sheet_is_refused_for_a_plan_of_another_manifest() {
+    let (resolved, _, _) = planned(&passing_fixture());
+    let (_, other_plan, _) = planned(&failing_fixture());
+    let error = LocalCamEngine.sheet(&resolved, &other_plan).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("the stored plan is not for this manifest"),
+        "{error}"
+    );
+}

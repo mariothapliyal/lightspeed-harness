@@ -10,13 +10,20 @@
 use harness_core::ids::Digest;
 
 /// Each engine revision and the digest of its source, oldest first.
-pub const ENGINE_REVISIONS: &[(u32, &str)] = &[(
-    1,
-    "ed24568d4d43aace2a61added1cd036a284c95354f648243e7fe09ba6554971a",
-)];
+pub const ENGINE_REVISIONS: &[(u32, &str)] = &[
+    (
+        1,
+        "ed24568d4d43aace2a61added1cd036a284c95354f648243e7fe09ba6554971a",
+    ),
+    // The setup sheet (`sheet.rs`, `CamEngine::sheet`).
+    (
+        2,
+        "d09074649300fab4e134a833cf2199fed84d29c6f9d5ef26904575044f56077e",
+    ),
+];
 
 /// The engine revision in force: the last entry of [`ENGINE_REVISIONS`].
-pub const ENGINE_REVISION: u32 = 1;
+pub const ENGINE_REVISION: u32 = 2;
 
 /// The source digest of the engine: each file's path, length and bytes, in
 /// path order. Paths are relative and use forward slashes, and this file is

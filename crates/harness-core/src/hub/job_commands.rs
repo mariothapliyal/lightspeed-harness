@@ -16,6 +16,7 @@ use crate::event::{EventKind, TenantLock};
 use crate::ids::{Digest, JobId, TenantId};
 use crate::job::reads::{self, ReadEnv};
 use crate::job::reports::{self, Outputs};
+use crate::job::sheet;
 use crate::job::{
     bounded_text, library_changes, tool_check, CamEngine, EngineRun, FindingCounts, JobCommand,
     JobEvent, JobFile, ManifestSummary, PipelineResult, Resolution, Stage, StageRecord, Stopped,
@@ -201,6 +202,10 @@ impl Hub {
             JobCommand::List => reads::list(&env)?,
             JobCommand::Show { job, version } => reads::show(&env, &job, version.as_ref())?,
             JobCommand::ShowResult { result } => reads::result(&env, &result)?,
+            JobCommand::SetupSheet { result } => match self.cam() {
+                Some(cam) => sheet::setup_sheet(&env, cam, &result)?,
+                None => no_engine(),
+            },
             JobCommand::Run { .. } | JobCommand::Recheck { .. } => {
                 return Err(Error::invalid("job command", "it runs on the engine path"));
             }

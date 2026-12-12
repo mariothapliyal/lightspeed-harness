@@ -162,7 +162,15 @@ impl CamEngine for StandIn {
             "reverification_digest": key("stage8"), "simulation_completed": true,
             "agreed_with_stage5": true, "findings": [], "disagreements": []});
         let bytes = |value: &Value| serde_json::to_vec(value).unwrap();
-        let mut run = if outcome == "stop" {
+        let mut run = if outcome == "compile" {
+            EngineRun {
+                stopped: Some(Stopped {
+                    stage: Stage::Compile,
+                    error: "the stock box is empty".into(),
+                }),
+                ..EngineRun::default()
+            }
+        } else if outcome == "stop" {
             EngineRun {
                 stopped: Some(Stopped {
                     stage: Stage::Verify,
@@ -201,6 +209,38 @@ impl CamEngine for StandIn {
         run.operations =
             json!([{"id": "op1", "time": {"value": 42.5, "unit": "s", "text": "42.5 s"}}]);
         Ok(run)
+    }
+
+    fn sheet(&self, resolved: &[u8], plan: &[u8]) -> Result<Value, Error> {
+        let value: Value = serde_json::from_slice(resolved)?;
+        let plan: Value = serde_json::from_slice(plan)?;
+        if plan["manifest_digest"] != json!(Digest::of(resolved)) {
+            return Err(Error::invalid(
+                "setup sheet",
+                "the stored plan is not for this manifest",
+            ));
+        }
+        let tools: Vec<Value> = value["library"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| {
+                json!({"record_id": tool["id"], "station": tool["station"],
+                       "diameter": {"value": 6.0, "unit": "mm", "text": "6 mm"}, "flutes": 3,
+                       "gauge_length": {"value": 70.0, "unit": "mm", "text": "70 mm"}})
+            })
+            .collect();
+        Ok(json!({
+            "header": {"machine_profile": "mill-1-profile version 1", "dialect": "iso",
+                       "post_version": "1", "work_coordinate_code": "G54"},
+            "stock": {"record_id": value["manifest"]["stock"], "size_text": "40 by 30 by 12 mm"},
+            "cutting_material": "6061-T6",
+            "work_zero": {"code": "G54"},
+            "fixtures": [{"record_id": "vise-1", "frame": "part"}],
+            "tools": tools,
+            "operations": [{"id": "op1", "time": {"value": 42.5, "unit": "s", "text": "42.5 s"}}],
+            "time": {"total": {"value": plan["estimated_cycle_time_s"], "unit": "s"}},
+        }))
     }
 }
 
@@ -1156,4 +1196,156 @@ fn a_tampered_report_is_found_by_verify_and_another_tenant_sees_no_job() {
     bytes.push(b' ');
     std::fs::write(&path, bytes).unwrap();
     assert!(Hub::open(dir.path()).verify(&tenant("acme")).is_err());
+}
+
+fn sheet(hub: &Hub, id: &Digest) -> ToolResult {
+    job(hub, JobCommand::SetupSheet { result: id.clone() })
+}
+
+#[test]
+fn the_setup_sheet_is_not_released_and_flags_a_tool_measured_again_since_the_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _engine, revision) = ready(dir.path());
+    ok(import(&hub, &wrap(manifest(&revision), one_tool())));
+    let id = result_id(&ok(run(&hub)));
+    let before = seq(&hub, "acme");
+
+    let first = ok(sheet(&hub, &id));
+    assert_eq!(seq(&hub, "acme"), before, "a read writes nothing");
+    let page = &first.metadata["sheet"];
+    assert_eq!(first.metadata["released"], false);
+    assert_eq!(page["released"], false);
+    assert_eq!(page["release"], Value::Null);
+    assert_eq!(page["release_text"], "Not released: do not run");
+    assert_eq!(page["format"], "lightspeed-setup-sheet-1");
+    assert_eq!(page["job"], "bracket-op1");
+    assert_eq!(page["result"], json!(id));
+    // The stock: the manifest's cutting material beside the stock record,
+    // which the hub does not hold yet.
+    assert_eq!(page["stock"]["cutting_material"], "6061-T6");
+    assert_eq!(page["stock"]["record"], Value::Null);
+    assert!(page["stock"]["record_text"]
+        .as_str()
+        .unwrap()
+        .contains("no stock records yet"));
+    // Tool t1 as it was at the run: station, stick-out, holder, declared
+    // and measured gauge length and status.
+    let tool = &page["tools"][0];
+    assert_eq!(tool["source"], "library");
+    assert_eq!(tool["station"], 1);
+    assert_eq!(tool["assembly"], "t1");
+    assert_eq!(tool["holder"], "bt30-er");
+    assert_eq!(tool["stick_out"]["text"], "30 mm");
+    assert_eq!(tool["declared_gauge_length"]["value"], 70.0);
+    assert_eq!(tool["at_run"]["measured_gauge_length"]["value"], 70.0);
+    assert_eq!(tool["at_run"]["measured_text"], "70 mm (measurement 1)");
+    assert_eq!(tool["at_run"]["status"], "in_service");
+    assert_eq!(tool["at_run"]["status_text"], "In service");
+    assert_eq!(tool["now"], tool["at_run"]);
+    assert_eq!(tool["changed"], false);
+    assert_eq!(tool["changed_text"], "Unchanged since the run");
+    assert_eq!(tool["cutter_text"], "em6: flat, 6 mm diameter, 3 flutes");
+    assert_eq!(page["tools_changed"], false);
+    // The footer ties the page to the job and the result.
+    let footer: BTreeMap<String, Value> = page["footer"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row["label"].as_str().unwrap().to_owned(),
+                row["value"].clone(),
+            )
+        })
+        .collect();
+    let record = &hub.state(&tenant("acme")).unwrap().jobs.results[&id].content;
+    assert_eq!(footer["Job version"], json!(record.version));
+    assert_eq!(footer["Resolved manifest"], json!(record.manifest));
+    assert_eq!(footer["Program"], json!(record.digests.program));
+    assert_eq!(footer["Result"], json!(id));
+    assert_eq!(footer["Engine revision"], json!(record.engine));
+    assert_eq!(footer["Release"], "Not released");
+    assert_eq!(page["at_the_machine"].as_array().unwrap().len(), 5);
+    // The digest is the canonical digest of the sheet, and the same inputs
+    // give the same digest.
+    let digest = first.metadata["sheet_digest"].as_str().unwrap();
+    assert_eq!(
+        harness_core::canonical::digest(page).unwrap().as_str(),
+        digest
+    );
+    assert_eq!(ok(sheet(&hub, &id)).metadata["sheet_digest"], digest);
+
+    // Measured again: the run-time values stay, the values now differ, and
+    // the sheet says the tool changed since the run.
+    ok(measure(&hub, 70.02));
+    let after = ok(sheet(&hub, &id));
+    let tool = &after.metadata["sheet"]["tools"][0];
+    assert_eq!(tool["at_run"]["measured_gauge_length"]["value"], 70.0);
+    assert_eq!(tool["now"]["measured_gauge_length"]["value"], 70.02);
+    assert_eq!(tool["now"]["measured_text"], "70.02 mm (measurement 2)");
+    assert_eq!(tool["changed"], true);
+    assert_eq!(
+        tool["changed_text"],
+        "Changed since the run: t1 was measured again. Run the job again before it is released."
+    );
+    assert_eq!(after.metadata["sheet"]["tools_changed"], true);
+    assert_eq!(after.findings.len(), 1, "{after:#?}");
+    assert_ne!(after.metadata["sheet_digest"], json!(digest));
+
+    // Dismantled: the sheet says why it cannot be used now.
+    ok(tooling(
+        &hub,
+        json!({"kind": "unload", "arguments": {"assembly": "t1"}}),
+    ));
+    ok(tooling(
+        &hub,
+        json!({"kind": "dismantle", "arguments": {"assembly": "t1", "reason": "collet worn"}}),
+    ));
+    let gone = ok(sheet(&hub, &id));
+    let tool = &gone.metadata["sheet"]["tools"][0];
+    assert_eq!(tool["changed"], true);
+    assert_eq!(tool["now"], Value::Null);
+    assert!(
+        tool["changed_text"]
+            .as_str()
+            .unwrap()
+            .contains("t1 is dismantled: collet worn"),
+        "{tool:#}"
+    );
+}
+
+#[test]
+fn a_setup_sheet_is_refused_before_a_plan_for_a_customer_and_in_another_tenant() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _engine, revision) = ready(dir.path());
+    let mut stopped = manifest(&revision);
+    stopped["outcome"] = json!("compile");
+    ok(import(&hub, &wrap(stopped, one_tool())));
+    let id = result_id(&run(&hub));
+    refused(
+        &sheet(&hub, &id),
+        "stopped at compile, before the toolpaths were planned, so it has no setup sheet",
+    );
+
+    // A result that stopped after the plan still has a sheet.
+    let mut late = manifest(&revision);
+    late["outcome"] = json!("stop");
+    late["moves"] = json!(11);
+    ok(import(&hub, &wrap(late, one_tool())));
+    let late_id = result_id(&run(&hub));
+    let late_sheet = ok(sheet(&hub, &late_id));
+    assert_eq!(late_sheet.metadata["sheet"]["result_state"], "stopped");
+
+    let customer = hub.execute(
+        &customer(),
+        Command::Job(JobCommand::SetupSheet {
+            result: late_id.clone(),
+        }),
+    );
+    refused(&customer, "staff-only");
+    let other = hub.execute(
+        &staff("other"),
+        Command::Job(JobCommand::SetupSheet { result: late_id }),
+    );
+    assert!(!other.ok, "{other:#?}");
 }
