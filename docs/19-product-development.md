@@ -812,7 +812,7 @@ What a sandboxed worker may run, by exact path only:
 
 Where a sandboxed worker may write:
 
-- Inside the work area, `<temporary folder>/lsh-worker-<process id>-<time>/work`, created with mode 0700. The work folder itself is the exception: the profile denies writes to that path, so a worker cannot remove, rename or change the mode of `work`, or put a link in its place. Creating, writing and renaming inside it work.
+- Inside the work area, `<temporary folder>/lsh-worker-<process id>-<time>-<run number>/work`, created with mode 0700. The work folder itself is the exception: the profile denies writes to that path, so a worker cannot remove, rename or change the mode of `work`, or put a link in its place. Creating, writing and renaming inside it work.
 - `/dev/null`.
 - Nowhere else, and it has no network.
 
