@@ -359,8 +359,10 @@ impl StandIn {
 }
 
 /// The stand-in's gate: a few of the real gate's rules, enough to see the
-/// hub place each failure under its condition. The real gate is proved in
-/// `harness-cam` and through `lsh`.
+/// hub place each failure under its condition. Like the real gate, it fails
+/// any acceptance or approval the hub gives it for another manifest or
+/// program, so a hub that gives the wrong ones is caught here too. The real
+/// gate is proved in `harness-cam` and through `lsh`.
 fn stand_in_gate(input: &GateInput<'_>, wrong_release_digest: bool) -> Result<GateOutcome, Error> {
     let resolved: Value = serde_json::from_slice(input.resolved)?;
     let manifest = &resolved["manifest"];
@@ -379,6 +381,17 @@ fn stand_in_gate(input: &GateInput<'_>, wrong_release_digest: bool) -> Result<Ga
         failures.push(GateFailure::GeometryNotPassed {
             detail: "not passed".into(),
         });
+    }
+    // As the real gate: an acceptance of another manifest fails condition 4.
+    for acceptance in &e.acceptances {
+        if acceptance.manifest_digest != m {
+            failures.push(GateFailure::StaleOrMismatchedHash {
+                condition: 4,
+                component: "finding_acceptance.manifest_digest".into(),
+                expected: m.clone(),
+                got: acceptance.manifest_digest.clone(),
+            });
+        }
     }
     for finding in stage5["findings"].as_array().unwrap() {
         let id = Digest::parse(finding["id"].as_str().unwrap()).unwrap();
@@ -435,7 +448,29 @@ fn stand_in_gate(input: &GateInput<'_>, wrong_release_digest: bool) -> Result<Ga
             });
         }
     }
-    if e.approvals.is_empty() {
+    // As the real gate: an approval of another manifest or program fails
+    // condition 8, and only approvals of this manifest and program count.
+    let mut approvers = Vec::new();
+    for approval in &e.approvals {
+        if approval.manifest_digest != m {
+            failures.push(GateFailure::StaleOrMismatchedHash {
+                condition: 8,
+                component: "release_approval.manifest_digest".into(),
+                expected: m.clone(),
+                got: approval.manifest_digest.clone(),
+            });
+        } else if &approval.program_digest != input.program.digest() {
+            failures.push(GateFailure::StaleOrMismatchedHash {
+                condition: 8,
+                component: "release_approval.program_digest".into(),
+                expected: input.program.digest().clone(),
+                got: approval.program_digest.clone(),
+            });
+        } else {
+            approvers.push(approval.approver.clone());
+        }
+    }
+    if approvers.is_empty() {
         failures.push(GateFailure::MissingApproval {
             detail: "no approval".into(),
         });
@@ -458,7 +493,7 @@ fn stand_in_gate(input: &GateInput<'_>, wrong_release_digest: bool) -> Result<Ga
     });
     let mut record = digests.clone();
     record["autonomy_level"] = json!("a1");
-    record["approvers"] = json!(e.approvals.iter().map(|a| &a.approver).collect::<Vec<_>>());
+    record["approvers"] = json!(approvers);
     let release_record = canonical::to_bytes(&record)?;
     let release_digest = if wrong_release_digest {
         d("not the record")
@@ -3695,6 +3730,35 @@ fn a_bare_manifest_names_no_shop_machine_and_can_never_pass() {
         &id,
         "Shop machine: The job names no shop machine (a bare manifest), so it can never be exported.",
     );
+    // A hand-written release of it is refused on replay, though it is
+    // approved and names four stored, different files.
+    let files: Vec<Digest> = (0..4)
+        .map(|n| stored(&hub, &format!("{{\"bare file\": {n}}}")))
+        .collect();
+    let program = hub.state(&tenant("acme")).unwrap().jobs.results[&id]
+        .content
+        .digests
+        .program
+        .clone()
+        .unwrap();
+    let message = replay_check(
+        &hub,
+        &JobEvent::JobReleased {
+            result: id.clone(),
+            release: files[0].clone(),
+            program,
+            evidence: files[1].clone(),
+            sheet: files[2].clone(),
+            shop: tenant("shop"),
+            engine: 1,
+        },
+    );
+    assert!(
+        message.contains(
+            "job bracket-bare names no shop machine (a bare manifest), so it can never be released"
+        ),
+        "{message}"
+    );
 }
 
 #[test]
@@ -3784,7 +3848,13 @@ fn a_program_that_posts_differently_fails_program_unchanged_and_condition_5_and_
                 .to_owned()
         )
     );
-    assert_eq!(failed_conditions(&read), [5]);
+    // The approval names the recorded program, not the one made again, so
+    // condition 8 fails as well, as it does in the real gate.
+    assert_eq!(failed_conditions(&read), [5, 8]);
+    assert_eq!(
+        condition(&read, 8)["failures"][0]["gate"]["component"],
+        "release_approval.program_digest"
+    );
     assert_eq!(
         condition(&read, 5)["failures"][0]["kind"],
         "stale_or_mismatched_hash"
@@ -4276,6 +4346,8 @@ fn export_stores_the_program_release_evidence_and_sheet_in_one_commit() {
                 program: stored_program,
                 evidence,
                 sheet: stored_sheet,
+                shop: released_shop,
+                engine: released_engine,
             },
     } = &appended[4].body.kind
     else {
@@ -4284,6 +4356,11 @@ fn export_stores_the_program_release_evidence_and_sheet_in_one_commit() {
     assert_eq!(result, &id);
     assert_eq!(stored_program, &program);
     assert_eq!(seq(&hub, "shop"), shop_seq, "the shop is not written");
+    // The release names the shop its records came from, and the engine.
+    assert_eq!(released_shop, &tenant("shop"));
+    assert_eq!(*released_engine, 1);
+    assert_eq!(released.metadata["shop"], "shop");
+    assert_eq!(released.metadata["engine"], 1);
 
     // After release the program is readable, exactly as exported.
     assert_eq!(
@@ -4317,6 +4394,28 @@ fn export_stores_the_program_release_evidence_and_sheet_in_one_commit() {
     assert_eq!(stored["release"]["by"], "mario");
     assert_eq!(stored["release"]["at"], "2026-12-11T14:40:00.000Z");
     assert_eq!(stored["release"]["approvers"][0]["by"], "mario");
+    // The sheet names the shop tenant and the record digests condition 7 read.
+    let shop_state = hub.state(&tenant("shop")).unwrap();
+    assert_eq!(stored["release"]["shop"], "shop");
+    assert_eq!(header_value(&stored, "Shop records from"), "shop");
+    assert_eq!(
+        stored["release"]["shop_records"]["stock"]["bar-6061"],
+        json!(shop_state.jobs.stock.values().next().unwrap().digest)
+    );
+    assert_eq!(
+        stored["release"]["shop_records"]["fixtures"]["vise-1"],
+        json!(shop_state.jobs.fixtures.values().next().unwrap().digest)
+    );
+    assert_eq!(
+        stored["release"]["shop_records"]["tools"]["t1"],
+        json!(
+            shop_state
+                .tooling
+                .assembly(&ToolAssemblyId::parse("t1").unwrap())
+                .unwrap()
+                .digest
+        )
+    );
     assert_eq!(
         stored["release_text"],
         "Released 2026-12-11T14:40:00.000Z by mario, approved by mario"
@@ -4413,6 +4512,8 @@ fn a_hand_written_release_is_refused_on_replay_by_each_rule() {
         program: program.clone(),
         evidence: files[1].clone(),
         sheet: files[2].clone(),
+        shop: tenant("shop"),
+        engine: 1,
     };
     // The program itself is not stored, so a release naming it is refused.
     let message = replay_check(
@@ -4461,6 +4562,8 @@ fn a_release_needs_an_approval_and_a_result_with_a_program_on_replay() {
         program,
         evidence: files[1].clone(),
         sheet: files[2].clone(),
+        shop: tenant("shop"),
+        engine: 1,
     };
     let message = replay_check(&hub, &record);
     assert!(
@@ -4496,6 +4599,8 @@ fn verify_finds_a_release_whose_stored_files_do_not_describe_it() {
                     program: found.program.clone(),
                     evidence: other_evidence,
                     sheet: other_sheet,
+                    shop: tenant("shop"),
+                    engine: 1,
                 },
             },
         )
@@ -4547,4 +4652,261 @@ fn verify_posts_the_stored_plan_again_and_finds_a_different_program() {
         error.contains("the stored program is not the text the stored plan posts"),
         "{error}"
     );
+    // A later engine revision may word the same toolpath differently. The
+    // release was made by revision 1, so revision 2 does not post it again,
+    // and the release still verifies.
+    engine.0.lock().unwrap().revision = 2;
+    assert!(hub.verify(&tenant("acme")).is_ok());
+}
+
+/// A settable clock, for a clock set back between records.
+struct SteppingClock(Arc<std::sync::atomic::AtomicU64>);
+
+impl Clock for SteppingClock {
+    fn now_ms(&self) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[test]
+fn an_export_is_refused_when_the_clock_reads_earlier_than_an_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let start = 1_797_000_000_000;
+    let now = Arc::new(std::sync::atomic::AtomicU64::new(start));
+    let engine = StandIn::default();
+    let hub = Hub::with_clock(dir.path(), Box::new(SteppingClock(now.clone())))
+        .with_shop(tenant("shop"))
+        .with_cam(Box::new(engine.clone()))
+        .with_geometry(Box::new(Shapes));
+    shop_floor(&hub);
+    let revision = workspace(&hub, "bracket");
+    policy(&hub, &["mario"]);
+    inspect(&hub, &revision);
+    shop_records(&hub, stock_spec());
+    let id = released_ready(&hub, &wrap(manifest(&revision), one_tool()));
+    // The clock is set back half a second after the approval.
+    now.store(start - 500, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(gate(&hub, &id).metadata["passed"], true);
+    let refusal = export_refused(
+        &hub,
+        &id,
+        "The hub's clock reads 2026-12-11T14:39:59.500Z, earlier than when mario approved at 2026-12-11T14:40:00.000Z. A release cannot be older than the records it rests on. Nothing was exported or stored.",
+    );
+    assert_eq!(
+        refusal.recovery_hint.as_deref(),
+        Some("Check this computer's clock, then export again.")
+    );
+    // At the approval's time or after, it exports, and the release verifies.
+    now.store(start, std::sync::atomic::Ordering::SeqCst);
+    ok(export(&hub, &id));
+    assert!(hub.verify(&tenant("acme")).is_ok());
+}
+
+#[test]
+fn the_gate_says_its_state_now_and_an_earlier_release_never_makes_a_failing_gate_read_as_good() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _engine, _revision, id) = passing(dir.path());
+    let read = gate(&hub, &id);
+    assert_eq!(read.metadata["state"], "passed");
+    assert_eq!(
+        read.metadata["state_text"],
+        "The gate passes now. Nothing has been exported yet."
+    );
+    assert_eq!(read.metadata["released"], false);
+    ok(export(&hub, &id));
+    let read = gate(&hub, &id);
+    assert_eq!(read.metadata["state"], "passed");
+    assert_eq!(
+        read.metadata["state_text"],
+        "The gate passes now. Last exported 2026-12-11T14:40:00.000Z by mario."
+    );
+    // The tool is taken out of the machine after the release: the gate fails
+    // now, and says so first, though the result was released.
+    ok(tooling(
+        &hub,
+        json!({"kind": "unload", "arguments": {"assembly": "t1"}}),
+    ));
+    let read = job(&hub, JobCommand::Gate { result: id.clone() });
+    assert_eq!(read.metadata["passed"], false);
+    assert_eq!(read.metadata["released"], true);
+    assert_eq!(read.metadata["state"], "failed");
+    assert_eq!(
+        read.metadata["state_text"],
+        "The gate does not pass now. Last exported 2026-12-11T14:40:00.000Z by mario. Something it rests on has changed since: do not export it again until each failure is put right."
+    );
+    assert_eq!(allowed(&read, "export")["allowed"], false);
+}
+
+#[test]
+fn only_the_acceptances_of_this_manifest_reach_the_gate() {
+    let case = Case::sample();
+    // Another job in the workspace, whose blocking finding is accepted.
+    let other = set_with(
+        &set_with(
+            &wrap(manifest(&case.revision), one_tool()),
+            "/manifest/job_id",
+            json!("other-op1"),
+        ),
+        "/manifest/outcome",
+        json!("findings"),
+    );
+    ok(import(&case.hub, &other));
+    let other_id = result_id(&ok(job(
+        &case.hub,
+        JobCommand::Run {
+            job: job_id("other-op1"),
+            version: None,
+        },
+    )));
+    let finding = hub_finding(&case.hub, &other_id);
+    ok(accept(
+        &case.hub,
+        &staff("acme"),
+        &other_id,
+        &finding,
+        "Light passes; checked by hand.",
+    ));
+    // The sample job's gate is given no acceptance of the other manifest,
+    // which the gate would refuse under condition 4.
+    let read = case.gate();
+    assert_eq!(read.metadata["passed"], true, "{read:#?}");
+    assert!(case.engine.last_gate().acceptances.is_empty());
+    assert_eq!(read.metadata["acceptances"], json!([]));
+    ok(export(&case.hub, &case.id));
+}
+
+#[test]
+fn an_approval_counts_only_for_the_program_it_names() {
+    let case = Case::sample();
+    // The same manifest, run by an engine whose post gives another program.
+    case.engine.0.lock().unwrap().salt = "another post".into();
+    let rerun = result_id(&ok(run(&case.hub)));
+    let state = case.hub.state(&tenant("acme")).unwrap();
+    let (first, second) = (
+        &state.jobs.results[&case.id].content,
+        &state.jobs.results[&rerun].content,
+    );
+    assert_eq!(first.manifest, second.manifest);
+    assert_ne!(first.digests.program, second.digests.program);
+    // The approval of the first program does not count for the second.
+    let read = gate(&case.hub, &rerun);
+    assert_eq!(failed_conditions(&read), [8]);
+    assert!(case.engine.last_gate().approvals.is_empty());
+    let message = replay_check(
+        &case.hub,
+        &JobEvent::JobReleased {
+            result: rerun.clone(),
+            release: stored(&case.hub, "{\"forged\": 1}"),
+            program: second.digests.program.clone().unwrap(),
+            evidence: stored(&case.hub, "{\"forged\": 2}"),
+            sheet: stored(&case.hub, "{\"forged\": 3}"),
+            shop: tenant("shop"),
+            engine: 1,
+        },
+    );
+    assert!(
+        message.contains(&format!(
+            "no named person has approved the manifest and program of result {rerun}"
+        )),
+        "{message}"
+    );
+    // So the same person may approve the second program: it is not a repeat.
+    ok(approve(&case.hub, &staff("acme"), &rerun));
+    assert_eq!(gate(&case.hub, &rerun).metadata["passed"], true);
+}
+
+/// A copy of a released result's latest release, appended to the log by
+/// hand with `record` as its release record and `at_ms` as its time, then
+/// verified by a fresh hub.
+fn verify_forged_release(
+    dir: &Path,
+    engine: &StandIn,
+    hub: &Hub,
+    id: &Digest,
+    record: Option<Value>,
+    at_ms: u64,
+    shop: &str,
+) -> Result<TenantState, Error> {
+    let found = hub
+        .state(&tenant("acme"))
+        .unwrap()
+        .jobs
+        .latest_release(id)
+        .unwrap()
+        .clone();
+    let release = match record {
+        Some(record) => stored(
+            hub,
+            std::str::from_utf8(&canonical::to_bytes(&record).unwrap()).unwrap(),
+        ),
+        None => found.release.clone(),
+    };
+    FsEventLog::new(dir)
+        .append(
+            &tenant("acme"),
+            &ActorId::parse("mario").unwrap(),
+            at_ms,
+            EventKind::Job {
+                record: JobEvent::JobReleased {
+                    result: id.clone(),
+                    release,
+                    program: found.program,
+                    evidence: found.evidence,
+                    sheet: found.sheet,
+                    shop: tenant(shop),
+                    engine: found.engine,
+                },
+            },
+        )
+        .unwrap();
+    hub_with(dir, engine).verify(&tenant("acme"))
+}
+
+#[test]
+fn verify_finds_a_release_naming_an_approver_who_had_not_approved_by_then_or_another_shop() {
+    let at = 1_797_000_000_000;
+    let record = |hub: &Hub, id: &Digest| -> Value {
+        let found = hub
+            .state(&tenant("acme"))
+            .unwrap()
+            .jobs
+            .latest_release(id)
+            .unwrap()
+            .clone();
+        serde_json::from_slice(&hub.artifact(&tenant("acme"), &found.release).unwrap()).unwrap()
+    };
+    // The same files again at the same time verify: the check does not misfire.
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, engine, _revision, id) = passing(dir.path());
+    ok(export(&hub, &id));
+    assert!(verify_forged_release(dir.path(), &engine, &hub, &id, None, at, "shop").is_ok());
+
+    for (change, at_ms, shop, needle) in [
+        // eve never approved.
+        (
+            Some(json!(["mario", "eve"])),
+            at,
+            "shop",
+            "release record's approvers",
+        ),
+        // A release record that names no approver.
+        (Some(json!([])), at, "shop", "release record's approvers"),
+        // mario approved a millisecond after the release time.
+        (None, at - 1, "shop", "release record's approvers"),
+        // The release says its records came from another shop than its sheet.
+        (None, at, "other-shop", "setup sheet"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (hub, engine, _revision, id) = passing(dir.path());
+        ok(export(&hub, &id));
+        let forged = change.map(|approvers| {
+            let mut forged = record(&hub, &id);
+            forged["approvers"] = approvers;
+            forged
+        });
+        let error = verify_forged_release(dir.path(), &engine, &hub, &id, forged, at_ms, shop)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(needle), "{needle:?}: {error}");
+    }
 }

@@ -21,11 +21,12 @@ use serde_json::{json, Value};
 use super::engine::{CamEngine, ManifestSummary, Stage};
 use super::reads::{mm, quantity_text, ReadEnv};
 use super::records::LibraryEntry;
+use super::release::ShopInventoryRecords;
 use super::stock::size_agreement;
 use super::{library_changes, library_entry, NO_SHOP};
 use crate::canonical;
 use crate::error::{Error, Result};
-use crate::ids::{ActorId, Digest, FixtureId, StockId};
+use crate::ids::{ActorId, Digest, FixtureId, StockId, TenantId};
 use crate::result::ToolResult;
 use crate::study::rfc3339;
 
@@ -39,6 +40,10 @@ pub struct ReleaseHeader {
     pub by: ActorId,
     /// Who approved the manifest and program, and when, oldest first.
     pub approvers: Vec<(ActorId, u64)>,
+    /// The shop tenant the checks and condition 7 read, and the record
+    /// digests the gate was given from it.
+    pub shop: TenantId,
+    pub shop_records: ShopInventoryRecords,
 }
 
 impl ReleaseHeader {
@@ -73,6 +78,12 @@ impl ReleaseHeader {
             "approvers": self.approvers.iter().map(|(by, at_ms)| json!({
                 "by": by, "at_ms": at_ms, "at": rfc3339(*at_ms),
             })).collect::<Vec<_>>(),
+            "shop": self.shop,
+            "shop_records": {
+                "tools": self.shop_records.tool_records,
+                "stock": self.shop_records.stock_records,
+                "fixtures": self.shop_records.fixture_records,
+            },
         })
     }
 }
@@ -329,6 +340,7 @@ pub fn build(
         header_rows.push(row("Released at", rfc3339(release.at_ms)));
         header_rows.push(row("Released by", release.by.as_str()));
         header_rows.push(row("Approved by", release.approved_text()));
+        header_rows.push(row("Shop records from", release.shop.as_str()));
     }
     let mut stock = engine["stock"].clone();
     let stock_id = stock["record_id"].as_str().unwrap_or_default().to_owned();

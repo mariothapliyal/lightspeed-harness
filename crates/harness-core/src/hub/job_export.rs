@@ -147,10 +147,14 @@ impl Hub {
             }
             return Ok(Err(refusal));
         }
-        let (Some(program), Some(GateOutcome::Passed(released))) = (program, evaluation.outcome)
-        else {
+        let (Some(program), Some(GateOutcome::Passed(released)), Some(evidence), Some(shop)) = (
+            program,
+            evaluation.outcome,
+            evaluation.evidence,
+            env.shop_tenant,
+        ) else {
             return Ok(Err(engine_fault(
-                "The gate passed with no program or no release.",
+                "The gate passed with no program, no release, no evidence or no shop.",
             )));
         };
         // Checked by "Program unchanged" already; checked again where it is used.
@@ -175,11 +179,38 @@ impl Hub {
                 "The gate passed with no approval of this manifest and program.",
             )));
         }
+        // A release cannot be older than an approval or acceptance it rests
+        // on. The log does not order times, so a clock set back is caught here.
+        let later = approvers
+            .iter()
+            .map(|(by, at)| ("approved", by, *at))
+            .chain(
+                state
+                    .jobs
+                    .acceptances
+                    .iter()
+                    .filter(|found| found.manifest == content.manifest)
+                    .map(|found| ("accepted a finding", &found.by, found.at_ms)),
+            )
+            .filter(|(_, _, at)| *at > at_ms)
+            .max_by_key(|(_, _, at)| *at);
+        if let Some((what, by, at)) = later {
+            return Ok(Err(ToolResult::refusal(
+                format!(
+                    "The hub's clock reads {}, earlier than when {by} {what} at {}. A release cannot be older than the records it rests on. Nothing was exported or stored.",
+                    rfc3339(at_ms),
+                    rfc3339(at)
+                ),
+                "Check this computer's clock, then export again.",
+            )));
+        }
         let header = ReleaseHeader {
             digest: released.release_digest.clone(),
             at_ms,
             by: context.actor.clone(),
             approvers,
+            shop: shop.clone(),
+            shop_records: evidence.shop_records,
         };
         let built = match sheet::build(&read, cam, id, Some(&header))? {
             Ok(built) => built,
@@ -243,6 +274,8 @@ impl Hub {
         .meta("released", true)
         .meta("released_at", rfc3339(at_ms))
         .meta("by", context.actor.as_str())
+        .meta("shop", shop.as_str())
+        .meta("engine", cam.revision())
         .next("Print the released setup sheet with job.setup_sheet, and make the checks at the machine before the first run.");
         reply.findings.push(format!(
             "The program is stored in the hub as artifact {}. Run it only on shop machine {} with the setup sheet's checks made.",
@@ -264,6 +297,8 @@ impl Hub {
                 program: program_artifact,
                 evidence,
                 sheet: sheet_artifact,
+                shop: shop.clone(),
+                engine: cam.revision(),
             },
         });
         Ok(Ok(plan))
@@ -272,8 +307,9 @@ impl Hub {
     /// Re-derives one recorded release from its stored files, for `verify`:
     /// the release record, evidence bundle and setup sheet describe the
     /// result and program, every approver had approved them by the release,
-    /// and, with an engine, the stored program is exactly the text the
-    /// stored plan posts.
+    /// and the stored program hashes to its digest. With the engine revision
+    /// that exported it, the stored program is exactly the text the stored
+    /// plan posts; a later engine may word the same toolpath differently.
     pub(super) fn rederive_job_release(
         &self,
         tenant: &TenantId,
@@ -301,10 +337,22 @@ impl Hub {
             },
             &approved,
         )?;
-        if let (Some(cam), Some(plan)) = (self.cam(), content.output(Stage::Plan)) {
+        let stored = self.artifacts.get(tenant, &release.program)?;
+        if Digest::of(&stored) != release.program {
+            return Err(Error::invalid(
+                "job release",
+                format!(
+                    "release {}: the stored program does not hash to its program digest",
+                    release.release
+                ),
+            ));
+        }
+        // The post is made again only by the engine revision that made it at
+        // export: a later engine may word the same toolpath differently.
+        let same_engine = self.cam().filter(|cam| cam.revision() == release.engine);
+        if let (Some(cam), Some(plan)) = (same_engine, content.output(Stage::Plan)) {
             let manifest = self.artifacts.get(tenant, &content.manifest)?;
             let plan = self.artifacts.get(tenant, plan)?;
-            let stored = self.artifacts.get(tenant, &release.program)?;
             if cam.post(&manifest, &plan)?.text().as_bytes() != stored.as_slice() {
                 return Err(Error::invalid(
                     "job release",

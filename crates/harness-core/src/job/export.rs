@@ -122,6 +122,7 @@ pub fn check_files(
         && sheet["release"]["digest"].as_str() == Some(release.release.as_str())
         && sheet["release"]["at_ms"].as_u64() == Some(release.at_ms)
         && sheet["release"]["by"].as_str() == Some(release.by.as_str())
+        && sheet["release"]["shop"].as_str() == Some(release.shop.as_str())
         && footer("Result") == text(&release.result)
         && footer("Resolved manifest") == text(&content.manifest)
         && footer("Program") == text(&release.program)

@@ -10,7 +10,8 @@ use super::stock::{FixtureRecord, FixtureSpec, StockRecord, StockSpec};
 use crate::canonical;
 use crate::error::{Error, Result};
 use crate::ids::{
-    ActorId, CutterId, Digest, FixtureId, HolderId, JobId, PartId, StockId, ToolAssemblyId,
+    ActorId, CutterId, Digest, FixtureId, HolderId, JobId, PartId, StockId, TenantId,
+    ToolAssemblyId,
 };
 use crate::research::Number;
 use crate::revision::RevisionContent;
@@ -333,6 +334,12 @@ pub enum JobEvent {
         /// The full setup sheet as released, in canonical JSON, so its
         /// artifact digest is its `sheet_digest`.
         sheet: Digest,
+        /// The shop tenant whose machine, tools, stock and fixtures the
+        /// checks and condition 7 were judged against. The sheet names it
+        /// too, with the record digests.
+        shop: TenantId,
+        /// The engine revision that made the program again and ran the gate.
+        engine: u32,
     },
 }
 
@@ -460,6 +467,10 @@ pub struct Release {
     pub program: Digest,
     pub evidence: Digest,
     pub sheet: Digest,
+    /// The shop tenant the release was judged against.
+    pub shop: TenantId,
+    /// The engine revision that made the program again at export.
+    pub engine: u32,
     pub by: ActorId,
     pub at_ms: u64,
 }
@@ -939,6 +950,7 @@ impl JobState {
                 program,
                 evidence,
                 sheet,
+                ..
             } => self.check_release(env, result, [release, program, evidence, sheet]),
             JobEvent::StockDeclared {
                 stock,
@@ -1369,12 +1381,16 @@ impl JobState {
                 program,
                 evidence,
                 sheet,
+                shop,
+                engine,
             } => self.releases.push(Release {
                 result: result.clone(),
                 release: release.clone(),
                 program: program.clone(),
                 evidence: evidence.clone(),
                 sheet: sheet.clone(),
+                shop: shop.clone(),
+                engine: *engine,
                 by: actor.clone(),
                 at_ms,
             }),

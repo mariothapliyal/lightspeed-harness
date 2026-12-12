@@ -1065,6 +1065,7 @@ pub fn answer(
     };
     let allowed = allowed(env, id, &facts, &qualification, passed, refusal.as_deref());
     let releases = releases_value(read, id);
+    let (state, state_text) = headline(read, id, evaluation);
     let acceptances: Vec<Value> = read
         .state
         .jobs
@@ -1083,6 +1084,8 @@ pub fn answer(
         .meta("manifest", content.manifest.as_str())
         .meta("program", json!(content.digests.program))
         .meta("passed", passed)
+        .meta("state", state)
+        .meta("state_text", state_text)
         .meta("shop", env.shop_tenant.map(TenantId::as_str))
         .meta("before_gate", checks)
         .meta("conditions", conditions)
@@ -1102,6 +1105,43 @@ pub fn answer(
 }
 
 /// Every export of a result, oldest first.
+/// The gate's state now, one word, and its line in the hub's words. A
+/// release made earlier never makes a gate that fails now read as good:
+/// `released` stays a separate fact.
+fn headline(read: &ReadEnv, id: &Digest, evaluation: &Evaluation) -> (&'static str, String) {
+    let last = read
+        .state
+        .jobs
+        .latest_release(id)
+        .map(|found| format!("Last exported {} by {}.", rfc3339(found.at_ms), found.by));
+    match (&evaluation.outcome, evaluation.passed(), last) {
+        (None, _, last) => (
+            "not_run",
+            match last {
+                Some(last) => format!(
+                    "The gate could not be run now. {last} Do not export it again until the gate passes."
+                ),
+                None => "The gate could not be run now. Nothing can be exported.".to_owned(),
+            },
+        ),
+        (Some(_), true, Some(last)) => ("passed", format!("The gate passes now. {last}")),
+        (Some(_), true, None) => (
+            "passed",
+            "The gate passes now. Nothing has been exported yet.".to_owned(),
+        ),
+        (Some(_), false, Some(last)) => (
+            "failed",
+            format!(
+                "The gate does not pass now. {last} Something it rests on has changed since: do not export it again until each failure is put right."
+            ),
+        ),
+        (Some(_), false, None) => (
+            "failed",
+            "The gate does not pass now. Nothing can be exported.".to_owned(),
+        ),
+    }
+}
+
 pub(crate) fn releases_value(read: &ReadEnv, id: &Digest) -> Vec<Value> {
     read.state
         .jobs
@@ -1115,6 +1155,8 @@ pub(crate) fn releases_value(read: &ReadEnv, id: &Digest) -> Vec<Value> {
                 "by": found.by,
                 "at_ms": found.at_ms,
                 "at": rfc3339(found.at_ms),
+                "shop": found.shop,
+                "engine": found.engine,
             })
         })
         .collect()
