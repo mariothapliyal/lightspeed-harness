@@ -418,7 +418,7 @@ How A1 differs from the plan:
 
 ### Step B, the half that needs only A1
 
-Built on 2026-12-12 on branch `feat/jobs-mac-app`, in three commits after A1. Step A2 is not built, so nothing in this half reads a gate, records an acceptance or exports.
+Built on 2026-12-12 on branch `feat/jobs-mac-app`, in the commits after A1. Step A2 is not built, so nothing in this half reads a gate, records an acceptance or exports.
 
 - **Client and models.** In `macos/Harness.swift`: `jobImport`, `jobRun`, `jobRecheck`, `jobList`, `jobShow` and `jobResult`, and `withOwnCancelToken`, which copies a client's identity with a new `ProcessCancelToken`. `jobRun`, `jobRecheck` and `jobResult` accept exit 3, so a result that did not pass is read, not thrown. In `macos/HarnessModels.swift`: the job list, declaration, result, stage, finding, tool check and `allowed` models, and Activity titles for the three job events. A `job_imported` event counts as design on the Overview chart; a run or recheck counts as evidence.
 - **Store.** `macos/App/JobStore.swift`. Reads go through the hub cache with keys that name the tenant (`jobs:`, `job:` and `job-result:`). Import, Run and Recheck go through `perform`. Each Run or Recheck builds its own client with `withOwnCancelToken`, so Stop ends that run only, and reads on the workspace client go on while it runs. A stopped run shows "Stopped the run of" the job, and says the hub records a run only when it finishes.
