@@ -211,6 +211,7 @@ fn sample_jobs_are_imported_run_rechecked_and_read_and_lsh_verify_passes() {
 
     let read = lsh.ok("acme", &["job", "result", &result]);
     assert_eq!(read["metadata"]["state"], "clean");
+    assert_eq!(read["metadata"]["engine_current"], true);
     assert_eq!(read["metadata"]["findings"], json!([]));
     assert_eq!(read["metadata"]["library"][0]["assembly"], "em10-a");
     assert_eq!(read["metadata"]["tool_check"]["now"]["status"], "passed");

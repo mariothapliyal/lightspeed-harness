@@ -397,7 +397,7 @@ The Activity page gets titles for the job events. The smoke test cannot compile 
 
 ## Built so far
 
-Step A1 was built on 2026-12-12 on branch `feat/jobs-mac-app`, in three commits after the design. What it does:
+Step A1 was built on 2026-12-12 on branch `feat/jobs-mac-app`, in four commits after the design. What it does:
 
 - **Records.** `crates/harness-core/src/job.rs` and `job/`: the `JobId`, `StockId` and `FixtureId` ids; the events `job_imported`, `job_pipeline_recorded` and `job_pipeline_rechecked`; the job state, its checks on write and on replay. The release gate's evidence types and `GateFailure` moved from `harness-cam` to `harness_core::job::release`; `harness-cam` re-exports them, and its release gate tests pass unchanged.
 - **The engine.** `harness_core::job::CamEngine` is the trait; `harness_cam::LocalCamEngine` implements it. It runs the stages one at a time, stops at the first that fails, and returns each report as JSON bytes. It never returns the program text. Its resolved manifest is the canonical bytes, so their SHA-256 is the compiled manifest digest.

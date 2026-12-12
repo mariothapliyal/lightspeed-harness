@@ -541,6 +541,10 @@ fn each_import_rule_is_refused_with_its_reason_and_nothing_is_written() {
             set_with(&good, "/manifest/stock", json!("bad stock")),
             "stock id",
         ),
+        (
+            set_with(&good, "/manifest/fixtures", json!(["Bad Fixture"])),
+            "fixture id",
+        ),
         (set_with(&good, "/machine", json!("mill-9")), "mill-9"),
         (
             {
@@ -644,6 +648,12 @@ fn each_import_rule_is_refused_with_its_reason_and_nothing_is_written() {
         "staff-only",
     );
     assert_eq!(seq(&hub, "acme"), before, "a refused import writes nothing");
+
+    // A tool whose latest measurement is out of tolerance cannot be named.
+    measure(&hub, 70.3);
+    refused(&import(&hub, &good), "tolerance");
+    ok(measure(&hub, 70.0));
+    assert_eq!(seq(&hub, "acme"), before);
 
     // A dismantled tool cannot be named.
     ok(tooling(
