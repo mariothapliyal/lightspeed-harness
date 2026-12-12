@@ -86,8 +86,8 @@ The gate's evidence structs (`RevisionClearanceEvidence`, `GeometryCheckEvidence
 
 The crate version cannot say whether the engine changed. So `harness-cam` gets its own identity:
 
-- A const list `ENGINE_REVISIONS` in `harness-cam`'s `lib.rs`: pairs of a revision number and a source digest, newest last. `ENGINE_REVISION` is the newest number.
-- A `harness-cam` test reads every `src/*.rs` file of `harness-cam`, `harness-cutting` and `harness-kinematics`, in sorted path order, and hashes the paths and bytes with `harness_core` `Digest::of`. It fails unless the digest equals the newest entry's digest, the revision numbers rise strictly, and no digest appears twice. So a code change in any of the three crates cannot pass the tests until a new revision is added. The failure message says what to add.
+- A const list `ENGINE_REVISIONS` in its own file, `crates/harness-cam/src/engine_revision.rs`: pairs of a revision number and a source digest, newest last. `ENGINE_REVISION` is the newest number.
+- A `harness-cam` test reads every `.rs` file under `src/`, recursively, of `harness-cam`, `harness-cutting` and `harness-kinematics` (which has subfolders), in sorted path order, and hashes the paths and bytes with `harness_core` `Digest::of`. It leaves out `engine_revision.rs` by exact path, because adding an entry changes that file. It fails unless the digest equals the newest entry's digest, the revision numbers rise strictly, and no digest appears twice. So a code change in any of the three crates cannot pass the tests until a new revision is added. The failure message says what to add.
 - It adds no dependency: the test reads files from `CARGO_MANIFEST_DIR`.
 - `harness-core` is left out. Including it would change the engine revision on every hub change. The engine uses it for ids, digests, canonical JSON and the tool types that `from_library` reads; a change there that alters output shows as a digest change, which the digest checks catch. A change there that alters nothing visible is not caught ([limits](#limits)).
 - A formatting-only change in the three crates also needs a new revision. That is the price of a rule that needs no judgement.
@@ -264,7 +264,7 @@ These are not in `export_release`. The hub refuses export when any fails, and th
 | Library unchanged | Resolving again gives a different manifest digest |
 | Engine unchanged | The result's engine revision is not the current one, and no `job.recheck` under the current revision agreed: "This result was made by an older engine. Run the job again." |
 | Program unchanged | The SHA-256 of the program made again by `post` is not the recorded program digest: "The program made again does not match the verified program. Nothing was exported." |
-| Travel | The span of one of the manifest profile's three linear axes (max minus min) is longer than the shop machine's `travel_mm` on that axis |
+| Travel | A linear axis of the manifest profile is not named X, Y or Z, or its span (max minus min) is longer than the shop machine's `travel_mm` for the axis of that name. Axes are matched by name, not by their order in the profile |
 | Machine material | The stock record's material is not in the shop machine's `materials` |
 | Cutting material | The manifest gives `material_cutting`, and its `name` is not the stock record's material, compared as text |
 | Stock size | The manifest's outer stock box (or round bar diameter and length) differs from the stock record's size by more than 0.01 mm ([decision 9](#decisions-for-mario)) |
@@ -333,6 +333,8 @@ All values the app shows are in the JSON. Numbers come as `{value, unit, text}`,
 | `job.result` | `stages` (each done, stopped with its text, or not reached, with its digest); `findings` (severity, code, operation, move, detail, accepted by whom and why, or `cannot_accept` for uncertain ones); `operations` (time and cutting numbers: passes, step-down, radial engagement, surface speed, chip load, chip thickness, removal rate, power, torque, forces and deflection where computed, each with the spindle limit beside it); `tool_check` at run time and now; the work estimate; volumes; tolerance floor; engine revision and whether it is current; `recheck` history; `allowed` actions |
 | `job.gate` | `passed`; `before_gate` checks; `conditions` 1 to 8 with number, title, passed, failures and the inputs used (for example the qualification steps present); `approvals`; `acceptances`; `allowed` actions: export, approve, record the next qualification step, and `declare_stock` and `declare_fixture`, each with the record id the gate wants and the reason |
 | `job.setup_sheet` | The sheet ([below](#the-setup-sheet)) |
+
+`job.gate` needs the program text to check "Program unchanged" and to run `release`, whose `ExportBundle` holds the program. It makes the text in memory with `post`, uses it, and drops it. Neither the text nor the bundle is ever put in its JSON, and nothing is stored.
 
 `allowed` lists the actions the hub would accept now, each with the reason when not, as `tooling.show` does for status changes. The app enables buttons from it, and opens a Declare stock or Declare fixture sheet only from a `declare_stock` or `declare_fixture` entry, prefilled with its record id.
 
@@ -432,7 +434,7 @@ Proof:
 9. A command committed in the workspace while a run is planning does not void the run. A tool loaded on an unrelated assembly during a run leaves the run valid. A re-measure of one of the job's tools during a run refuses it with the library-changed reason. A run with the shop equal to the workspace tenant plans without holding the file lock: another write completes while it plans.
 10. Two overlapping runs of one version both record a result; the second is not refused for an artifact the first stored.
 11. `lsh verify` replays every job record; `job recheck` agrees; a tampered stored report is found by `lsh verify`; another tenant sees nothing.
-12. The source digest test fails when a byte in `harness-cam`, `harness-cutting` or `harness-kinematics` `src/` changes without a new `ENGINE_REVISIONS` entry, and when a revision number is reused.
+12. The source digest test fails when a byte in `harness-cam`, `harness-cutting` or `harness-kinematics` `src/` (a subfolder file included) changes without a new `ENGINE_REVISIONS` entry, and when a revision number is reused. A change to `engine_revision.rs` alone does not need a new revision.
 13. The largest result the finding cap allows is recorded, and its event stays under the line limit.
 
 At the end of A1, jobs can be imported, run, rechecked and read through `lsh`. Nothing can be exported.
@@ -457,6 +459,7 @@ Proof:
 7. Qualification refusals: a step out of order, a step recorded twice, an evidence digest that is not stored, a job with no shop machine. A qualification recorded for one shop machine does not count for a job on another.
 8. A stopped result cannot be approved or exported.
 9. Every `GateFailure` push site in `gate.rs` has a test that asserts its condition number. The existing `release_gate.rs` tests pass unchanged.
+10. A `job.gate` answer for a passing result holds no program text: no line of the program appears anywhere in its JSON, and no artifact is stored by the read.
 
 At the end of A, nothing is in the app. An export can pass only through `lsh`.
 
