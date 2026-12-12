@@ -1,13 +1,15 @@
 //! `lsh job`: machining jobs. Import a job file, run the CAM pipeline on it,
-//! recheck a result, and read jobs, results and setup sheets. Nothing here talks to a machine.
+//! recheck a result, and read jobs, results and setup sheets. A named person
+//! accepts findings, approves results and records qualification steps; the
+//! shop declares its stock and fixtures. Nothing here talks to a machine.
 
 use std::path::PathBuf;
 
 use clap::Subcommand;
 use harness_core::job::{JobCommand, MAX_JOB_FILE_BYTES};
-use harness_core::{Command, Digest, Error, JobId};
+use harness_core::{Command, Digest, Error, FixtureId, JobId, StockId};
 
-use super::{read_bounded, Request};
+use super::{read_bounded, spec_file, Request};
 
 #[derive(Subcommand)]
 pub(super) enum Action {
@@ -33,6 +35,33 @@ pub(super) enum Action {
     Result { result: String },
     /// Show the setup sheet of one pipeline result, for the person at the machine.
     SetupSheet { result: String },
+    /// Accept one blocking finding of a result, as a named person, with a reason.
+    AcceptFinding {
+        result: String,
+        finding: String,
+        #[arg(long)]
+        reason: String,
+    },
+    /// Approve a result's manifest and program for release, as a named person.
+    Approve { result: String },
+    /// Record one qualification step (1 to 4, in order) for the shop machine
+    /// of a result's job and the profile and post of its manifest, as a named person.
+    Qualify {
+        result: String,
+        #[arg(long)]
+        step: u8,
+        /// Digest of a stored artifact that shows the step was done.
+        #[arg(long)]
+        evidence: String,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Declare a blank in the shop from a JSON specification.
+    DeclareStock { stock: String, spec: PathBuf },
+    /// Declare a piece of workholding in the shop from a JSON specification.
+    DeclareFixture { fixture: String, spec: PathBuf },
+    /// List the stock and fixture records of this tenant (the shop).
+    ShopRecords,
 }
 
 fn version(text: Option<String>) -> Result<Option<Digest>, Error> {
@@ -62,6 +91,38 @@ pub(super) fn request(action: Action) -> Result<Request, Error> {
         Action::SetupSheet { result } => JobCommand::SetupSheet {
             result: Digest::parse(&result)?,
         },
+        Action::AcceptFinding {
+            result,
+            finding,
+            reason,
+        } => JobCommand::AcceptFinding {
+            result: Digest::parse(&result)?,
+            finding: Digest::parse(&finding)?,
+            reason,
+        },
+        Action::Approve { result } => JobCommand::Approve {
+            result: Digest::parse(&result)?,
+        },
+        Action::Qualify {
+            result,
+            step,
+            evidence,
+            note,
+        } => JobCommand::Qualify {
+            result: Digest::parse(&result)?,
+            step,
+            evidence: Digest::parse(&evidence)?,
+            note,
+        },
+        Action::DeclareStock { stock, spec } => JobCommand::DeclareStock {
+            stock: StockId::parse(&stock)?,
+            spec: spec_file(&spec)?,
+        },
+        Action::DeclareFixture { fixture, spec } => JobCommand::DeclareFixture {
+            fixture: FixtureId::parse(&fixture)?,
+            spec: spec_file(&spec)?,
+        },
+        Action::ShopRecords => JobCommand::ShopRecords,
     };
     Ok(Request::Command(Box::new(Command::Job(command))))
 }

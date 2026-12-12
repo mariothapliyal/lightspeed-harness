@@ -31,17 +31,25 @@ struct Lsh {
 
 impl Lsh {
     fn command(&self, tenant: &str) -> Command {
+        self.command_as(tenant, "mario")
+    }
+
+    fn command_as(&self, tenant: &str, actor: &str) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_lsh"));
         command
             .args(["--root", self.root.path().to_str().unwrap()])
-            .args(["--tenant", tenant, "--actor", "mario", "--shop", "shop"])
+            .args(["--tenant", tenant, "--actor", actor, "--shop", "shop"])
             .env_remove("LSH_DESIGN_WORKER")
             .env_remove("LSH_ASSEMBLY_WORKER");
         command
     }
 
     fn run(&self, tenant: &str, args: &[&str]) -> (i32, Value) {
-        let output = self.command(tenant).args(args).output().unwrap();
+        self.run_as(tenant, "mario", args)
+    }
+
+    fn run_as(&self, tenant: &str, actor: &str, args: &[&str]) -> (i32, Value) {
+        let output = self.command_as(tenant, actor).args(args).output().unwrap();
         let value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
         (output.status.code().unwrap(), value)
     }
@@ -475,4 +483,256 @@ fn the_setup_sheet_of_the_sample_job_has_the_hand_checked_values_and_flags_a_re_
 
     // A sheet read writes nothing, so verify still replays.
     lsh.ok("acme", &["verify"]);
+}
+
+fn refused(lsh: &Lsh, tenant: &str, actor: &str, args: &[&str], needle: &str) {
+    let (code, value) = lsh.run_as(tenant, actor, args);
+    assert_eq!(code, 1, "{args:?}: {value:#}");
+    assert_eq!(value["ok"], false);
+    let summary = value["summary"].as_str().unwrap();
+    assert!(summary.contains(needle), "{needle:?} not in {summary:?}");
+}
+
+/// Step A2, first part: stock and fixtures in the shop, and a named person's
+/// acceptance, approval and qualification steps, all through `lsh`, ending
+/// in `lsh verify` on both tenants.
+#[test]
+fn the_records_the_gate_reads_are_made_and_read_through_lsh_and_lsh_verify_passes() {
+    let lsh = Lsh {
+        root: tempfile::tempdir().unwrap(),
+    };
+    shop(&lsh);
+    revision(&lsh);
+
+    // Stock and fixtures, as the sample job names them, in the shop.
+    let stock = lsh.write(
+        "stock.json",
+        &json!({"material": "6061-T6", "shape": {"kind": "box", "size_mm": [40, 30, 12]}}),
+    );
+    let jaw = lsh.write(
+        "jaw.json",
+        &json!({"kind": "vise", "description": "Vise jaw, 100 mm machine vise"}),
+    );
+    let declared = lsh.ok(
+        "shop",
+        &["job", "declare-stock", "stock-al6061-40x30x12", &stock],
+    );
+    assert_eq!(
+        declared["summary"],
+        "Declared stock stock-al6061-40x30x12: 6061-T6, 40 by 30 by 12 mm."
+    );
+    lsh.ok("shop", &["job", "declare-fixture", "vise-jaw-front", &jaw]);
+    lsh.ok("shop", &["job", "declare-fixture", "vise-jaw-rear", &jaw]);
+    refused(
+        &lsh,
+        "shop",
+        "mario",
+        &["job", "declare-stock", "stock-al6061-40x30x12", &stock],
+        "is already declared; a changed blank needs a new id",
+    );
+    refused(
+        &lsh,
+        "acme",
+        "mario",
+        &["job", "declare-fixture", "vise-1", &jaw],
+        "A fixture is declared in the shop tenant, shop, not in acme.",
+    );
+    let zero = lsh.write(
+        "zero.json",
+        &json!({"material": "6061-T6", "shape": {"kind": "round_bar", "diameter_mm": 0, "length_mm": 50}}),
+    );
+    refused(
+        &lsh,
+        "shop",
+        "mario",
+        &["job", "declare-stock", "rod-1", &zero],
+        "stock diameter is not valid: it must be more than zero",
+    );
+    let records = lsh.ok("shop", &["job", "shop-records"]);
+    assert_eq!(
+        records["metadata"]["stock"][0]["size_text"],
+        "40 by 30 by 12 mm"
+    );
+    assert_eq!(records["metadata"]["fixtures"].as_array().unwrap().len(), 2);
+
+    // The jobs: one clean, one with a blocking finding.
+    for name in ["job-face-plate.json", "job-face-plate-weak-spindle.json"] {
+        lsh.ok("acme", &["job", "import", fixture(name).to_str().unwrap()]);
+    }
+    let clean = lsh.ok("acme", &["job", "run", "job-face-plate-01"]);
+    let clean = clean["metadata"]["result"].as_str().unwrap().to_owned();
+    let (_, weak) = lsh.run("acme", &["job", "run", "job-face-plate-weak"]);
+    let weak = weak["metadata"]["result"].as_str().unwrap().to_owned();
+    let (_, read) = lsh.run("acme", &["job", "result", &weak]);
+    let finding = read["metadata"]["findings"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // The setup sheet now finds the stock and fixture records.
+    let sheet = lsh.ok("acme", &["job", "setup-sheet", &clean]);
+    let page = &sheet["metadata"]["sheet"];
+    assert_eq!(page["stock"]["record_material"], "6061-T6");
+    assert_eq!(page["fixtures"][0]["kind"], "Vise");
+
+    // Named persons: no policy yet, so nobody is one.
+    let accept = [
+        "job",
+        "accept-finding",
+        &weak,
+        &finding,
+        "--reason",
+        "A finishing pass at low load; checked by hand.",
+    ];
+    refused(
+        &lsh,
+        "acme",
+        "mario",
+        &accept,
+        "mario is not a declared approver",
+    );
+    let policy = lsh.write(
+        "policy.json",
+        &json!({"offer_validity_days": 30, "gst_basis_points": 1500, "approvers": ["mario"],
+                "fx": {"USD": {"nzd_per_unit": "1.6", "source": "bank rate sheet", "as_of": "2026-12-02"}}}),
+    );
+    lsh.ok("acme", &["offer", "policy", &policy]);
+    refused(
+        &lsh,
+        "acme",
+        "ana",
+        &accept,
+        "ana is not a declared approver",
+    );
+    refused(
+        &lsh,
+        "acme",
+        "mario",
+        &["job", "accept-finding", &weak, &finding, "--reason", " "],
+        "acceptance reason is not valid: it is empty",
+    );
+    let accepted = lsh.ok("acme", &accept);
+    assert!(accepted["summary"]
+        .as_str()
+        .unwrap()
+        .contains("blocking spindle_power_exceeded"));
+    let (_, read) = lsh.run("acme", &["job", "result", &weak]);
+    assert_eq!(read["metadata"]["findings"][0]["acceptance"]["by"], "mario");
+    refused(
+        &lsh,
+        "acme",
+        "mario",
+        &accept,
+        "is already accepted, by mario",
+    );
+
+    // Approval of the clean result's manifest and program.
+    refused(
+        &lsh,
+        "acme",
+        "ana",
+        &["job", "approve", &clean],
+        "ana is not a declared approver",
+    );
+    let approved = lsh.ok("acme", &["job", "approve", &clean]);
+    let read = lsh.ok("acme", &["job", "result", &clean]);
+    assert_eq!(
+        approved["metadata"]["program"],
+        read["metadata"]["digests"]["program"]
+    );
+    assert_eq!(read["metadata"]["approvals"][0]["by"], "mario");
+    refused(
+        &lsh,
+        "acme",
+        "mario",
+        &["job", "approve", &clean],
+        "mario has already approved",
+    );
+
+    // The four qualification steps, each with a stored evidence file.
+    let mut evidence = Vec::new();
+    for step in 1..=4 {
+        let path = lsh.write(
+            &format!("step-{step}.json"),
+            &json!({"step": step, "passed": true}),
+        );
+        let added = lsh.ok(
+            "acme",
+            &["add-artifact", &path, "--media-type", "application/json"],
+        );
+        evidence.push(added["artifacts"][0].as_str().unwrap().to_owned());
+    }
+    refused(
+        &lsh,
+        "acme",
+        "mario",
+        &[
+            "job",
+            "qualify",
+            &clean,
+            "--step",
+            "2",
+            "--evidence",
+            &evidence[1],
+        ],
+        "step 2 cannot be recorded before step 1",
+    );
+    refused(
+        &lsh,
+        "acme",
+        "ana",
+        &[
+            "job",
+            "qualify",
+            &clean,
+            "--step",
+            "1",
+            "--evidence",
+            &evidence[0],
+        ],
+        "ana is not a declared approver",
+    );
+    for step in 1..=4usize {
+        let qualified = lsh.ok(
+            "acme",
+            &[
+                "job",
+                "qualify",
+                &clean,
+                "--step",
+                &step.to_string(),
+                "--evidence",
+                &evidence[step - 1],
+                "--note",
+                "witnessed",
+            ],
+        );
+        assert_eq!(qualified["metadata"]["key"]["machine"], "mill-1");
+        assert_eq!(
+            qualified["metadata"]["key"]["machine_profile_id"],
+            "mill-3x-v1"
+        );
+        assert_eq!(qualified["metadata"]["key"]["dialect_id"], "iso-rs274-g54");
+    }
+    let read = lsh.ok("acme", &["job", "result", &clean]);
+    assert_eq!(read["metadata"]["qualification"]["status"], "qualified");
+    // The weak job's manifest has other spindle limits, so another profile digest.
+    let (_, weak_read) = lsh.run("acme", &["job", "result", &weak]);
+    assert_eq!(weak_read["metadata"]["qualification"]["next_step"], 1);
+
+    // Nothing here stored a program: its digest is still not an artifact.
+    let program = read["metadata"]["digests"]["program"].as_str().unwrap();
+    let (code, _) = lsh.run("acme", &["get-artifact", program]);
+    assert_eq!(code, 1);
+
+    let verified = lsh.ok("acme", &["verify"]);
+    assert_eq!(verified["jobs"]["acceptances"].as_array().unwrap().len(), 1);
+    assert_eq!(verified["jobs"]["approvals"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        verified["jobs"]["qualifications"].as_array().unwrap().len(),
+        4
+    );
+    let verified = lsh.ok("shop", &["verify"]);
+    assert_eq!(verified["jobs"]["stock"].as_object().unwrap().len(), 1);
+    assert_eq!(verified["jobs"]["fixtures"].as_object().unwrap().len(), 2);
 }
