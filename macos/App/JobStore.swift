@@ -61,7 +61,13 @@ extension WorkspaceStore {
                         detail: reply.findings.isEmpty ? nil : reply.findings.joined(separator: " "))
     }
 
-    func isRunning(_ job: String) -> Bool { jobRuns[job] != nil }
+    /// Runs are kept per workspace: a job id names a job in one data folder and tenant only.
+    private func runKey(_ job: String) -> String { "\(workspaceKey)\n\(job)" }
+
+    /// The run or recheck of this job going now in the workspace shown, if any.
+    func jobRun(_ job: String) -> JobRun? { jobRuns[runKey(job)] }
+
+    func isRunning(_ job: String) -> Bool { jobRun(job) != nil }
 
     /// Runs the pipeline on a job version. The run gets a client of its own with its own cancel
     /// token, so Stop ends this run and nothing else.
@@ -75,16 +81,25 @@ extension WorkspaceStore {
     }
 
     func stopJob(_ job: String) {
-        jobRuns[job]?.token.cancel()
+        jobRun(job)?.token.cancel()
     }
 
     private func engineCall(_ job: String, kind: String, message: String,
                             _ work: @escaping @Sendable (HarnessClient) throws -> Reply) async {
-        guard let client, jobRuns[job] == nil else { return }
+        let key = runKey(job)
+        let workspace = workspaceKey
+        let runTenant = tenant
+        guard let client, jobRuns[key] == nil else { return }
         let token = ProcessCancelToken()
-        jobRuns[job] = JobRun(kind: kind, started: Date(), token: token)
-        defer { jobRuns[job] = nil }
-        let reply: Reply? = await perform("job-run:\(job)", message, as: client.withOwnCancelToken(token), work)
+        jobRuns[key] = JobRun(kind: kind, started: Date(), token: token)
+        defer { jobRuns[key] = nil }
+        let reply: Reply? = await perform("job-run:\(key)", message, as: client.withOwnCancelToken(token), work)
+        if workspaceKey != workspace {
+            // The person moved to another workspace while it ran: say which workspace it was in.
+            banner = Banner(kind: .info, title: "The \(kind) of job \(job) in workspace \(runTenant) ended.",
+                            detail: reply?.summary ?? "It was stopped or refused. Open workspace \(runTenant) to see what the hub holds.")
+            return
+        }
         if let reply {
             banner = Banner(kind: reply.checkPassed ? .success : .info, title: reply.summary,
                             detail: reply.findings.isEmpty ? nil : reply.findings.joined(separator: " "))

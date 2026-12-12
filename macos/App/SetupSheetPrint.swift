@@ -306,9 +306,12 @@ enum SetupSheetPrinter {
         operation.run()
     }
 
-    /// Writes the sheet as a PDF at `url` through the print system. True when it was written.
+    /// Writes the sheet as a PDF at `url` through the print system. True when the print system says
+    /// it ran and the file is there, newly written: a file it replaced must have changed.
     @discardableResult
     static func savePDF(_ sheet: JobSetupSheet, to url: URL) -> Bool {
+        let written = { try? FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate] as? Date }
+        let before = written()
         let info = printInfo()
         info.jobDisposition = .save
         info.dictionary().setValue(url, forKey: NSPrintInfo.AttributeKey.jobSavingURL.rawValue)
@@ -316,16 +319,25 @@ enum SetupSheetPrinter {
         operation.jobTitle = "Setup sheet \(sheet.job)"
         operation.showsPrintPanel = false
         operation.showsProgressPanel = false
-        return operation.run()
+        guard operation.run(), let after = written() else { return false }
+        return before.map { after > $0 } ?? true
     }
 
-    /// Asks where to save, then writes the PDF. Returns the file written, if any.
-    static func askAndSavePDF(_ sheet: JobSetupSheet) -> URL? {
+    /// What Save as PDF did.
+    enum Saved {
+        case written(URL)
+        case cancelled
+        /// The print system did not write the file, for example to a folder that cannot be written.
+        case failed(URL)
+    }
+
+    /// Asks where to save, then writes the PDF.
+    static func askAndSavePDF(_ sheet: JobSetupSheet) -> Saved {
         let panel = NSSavePanel()
         panel.message = "Save the setup sheet as a PDF. The macOS print system writes it."
         panel.allowedContentTypes = [.pdf]
         panel.nameFieldStringValue = "\(sheet.job)-setup-sheet.pdf"
-        guard panel.runModal() == .OK, let url = panel.url else { return nil }
-        return savePDF(sheet, to: url) ? url : nil
+        guard panel.runModal() == .OK, let url = panel.url else { return .cancelled }
+        return savePDF(sheet, to: url) ? .written(url) : .failed(url)
     }
 }

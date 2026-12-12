@@ -93,7 +93,8 @@ final class WorkspaceStore: ObservableObject {
     @Published private(set) var quoteStatus: [String: String] = [:]
     @Published private(set) var options: [String: [DesignOption]] = [:]
     @Published private(set) var busy: [String: String] = [:]
-    /// The engine runs going now, by job: each has its own cancel token, so Stop ends only that run.
+    /// The engine runs going now, by workspace and job: each has its own cancel token, so Stop ends
+    /// only that run, and a job with the same id in another workspace is not shown as running.
     @Published var jobRuns: [String: JobRun] = [:]
     @Published private(set) var loaded = false
     /// Why the last read of the workspace or shop failed. It stays until a read succeeds.

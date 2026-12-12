@@ -26,7 +26,7 @@ struct JobPage: View {
             HubAnswer(answer: answer) { metadata in
                 let shown = JobDeclaration(metadata: metadata)
                 VStack(alignment: .leading, spacing: Metric.gutter) {
-                    if let run = store.jobRuns[jobID] { RunningStrip(jobID: jobID, run: run) }
+                    if let run = store.jobRun(jobID) { RunningStrip(jobID: jobID, run: run) }
                     pickers(shown, resultID: resultID)
                     Segmented(options: [(JobTab.declaration, "DECLARATION"), (.run, "RUN"), (.tools, "TOOLS"),
                                          (.sheet, "SETUP SHEET"), (.history, "HISTORY")],
@@ -74,7 +74,7 @@ struct JobPage: View {
                 .disabled(!recheck.allowed || store.isRunning(jobID))
                 .help(recheck.reason ?? "Run the engine again on this result's stored manifest and record whether every digest agrees")
             }
-            if let run = store.jobRuns[jobID] {
+            if let run = store.jobRun(jobID) {
                 Button { store.stopJob(jobID) } label: {
                     HStack(spacing: 6) {
                         Spinner(size: 11)
@@ -88,6 +88,8 @@ struct JobPage: View {
             } else {
                 let runAllowed = result?.allows("run")
                 Button {
+                    // The page then shows the result this run records, not one picked earlier.
+                    chosenResult = nil
                     Task { await store.runJob(jobID, version: declaration?.version) }
                 } label: { Label("Run", systemImage: "play.fill") }
                 .buttonStyle(AccentButtonStyle())
@@ -189,11 +191,6 @@ private struct Indexed: Identifiable {
     static func rows(_ items: [JSON]) -> [Indexed] { items.enumerated().map { Indexed(id: $0.offset, json: $0.element) } }
 }
 
-/// Three numbers the hub sent as a plain list, such as a fixture corner, with no rounding of its own.
-private func triple(_ value: JSON?) -> String {
-    let numbers = value?.doubles ?? []
-    return numbers.isEmpty ? "—" : numbers.map { Format.mm($0) }.joined(separator: ", ")
-}
 
 // MARK: - Declaration
 
@@ -221,8 +218,8 @@ private struct JobDeclarationTab: View {
                              rows: Indexed.rows(declaration.fixtures)) { row in
                         Text(row.json["record_id"]?.string ?? "—").frame(maxWidth: .infinity, alignment: .leading)
                         Text(JobText.of(row.json["frame"])).frame(width: 110, alignment: .leading)
-                        Text(triple(row.json["min_mm"])).frame(width: 150, alignment: .leading)
-                        Text(triple(row.json["max_mm"])).frame(width: 150, alignment: .leading)
+                        Text(JobText.numbers(row.json["min_mm"])).frame(width: 150, alignment: .leading)
+                        Text(JobText.numbers(row.json["max_mm"])).frame(width: 150, alignment: .leading)
                         Text(JobText.of(row.json["allow_stock_contact"])).frame(width: 100, alignment: .trailing)
                     }
                 }
@@ -431,7 +428,7 @@ private struct JobResultView: View {
         let floor = stage5["tolerance_floor"] ?? .null
         let volume = { (value: JSON?) -> String in
             guard let value, value != .null else { return "—" }
-            return "\(Format.mm(value["certain_mm3"]?.double)) certain · \(Format.mm(value["possible_mm3"]?.double)) possible mm³"
+            return "\(JobText.of(value["certain_mm3"])) certain · \(JobText.of(value["possible_mm3"])) possible mm³"
         }
         return Panel("Verification", subtitle: "From the stored stage 5 and stage 8 reports") {
             VStack(spacing: 8) {
@@ -440,8 +437,8 @@ private struct JobResultView: View {
                 KeyValueRow(key: "Stock volume after, stage 8", value: volume(stage8["final_stock_volume"]))
                 KeyValueRow(key: "Decoded program matches the plan", value: JobText.of(result.facts["decode_matched"]))
                 KeyValueRow(key: "Stage 8 agrees with stage 5", value: JobText.of(result.facts["reverify_agreed"]))
-                KeyValueRow(key: "Program mismatches", value: "\(result.reports["mismatches"]?.array?.count ?? 0)")
-                KeyValueRow(key: "Stage 8 disagreements", value: "\(stage8["disagreements"]?.array?.count ?? 0)")
+                KeyValueRow(key: "Program mismatches", value: result.mismatchesText)
+                KeyValueRow(key: "Stage 8 disagreements", value: result.disagreementsText)
                 KeyValueRow(key: "Grid scope", value: readable(stage5["scope"]?.string ?? "—"))
                 KeyValueRow(key: "Stock cell edge, largest", value: JobText.mm(floor["max_stock_cell_edge_mm"]))
                 KeyValueRow(key: "Target band cell edge", value: JobText.mm(floor["target_band_cell_edge_mm"]))
@@ -500,6 +497,9 @@ private struct JobToolsTab: View {
         } content: {
             VStack(alignment: .leading, spacing: 10) {
                 Text(check.statusText).font(Typeface.ui(12.5)).foregroundStyle(Palette.text)
+                ForEach(check.reasons, id: \.self) { reason in
+                    AlertRow(text: reason, tone: .warning)
+                }
                 if !check.tools.isEmpty {
                     JobTable(columns: [Column(title: "Tool"), Column(title: "Expected station", width: 120, alignment: .trailing),
                                        Column(title: "Station now", width: 100, alignment: .trailing),
@@ -638,7 +638,15 @@ private struct JobHistoryTab: View {
                                            Column(title: "Engine changed", width: 120, alignment: .trailing),
                                            Column(title: "Agreed", width: 110, alignment: .trailing)],
                                  rows: Indexed.rows(result.rechecks)) { row in
-                            Text("\(JobText.date(row.json["at_ms"])) · \(row.json["by"]?.string ?? "—")").frame(maxWidth: .infinity, alignment: .leading)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("\(JobText.date(row.json["at_ms"])) · \(row.json["by"]?.string ?? "—")")
+                                if let differed = row.json["differed"]?.strings, !differed.isEmpty {
+                                    Text("Differed: \(differed.joined(separator: ", "))")
+                                        .font(Typeface.caption).foregroundStyle(Palette.warning)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
                             Text(JobText.of(row.json["engine"])).frame(width: 120, alignment: .trailing)
                             Text(JobText.of(row.json["engine_changed"])).frame(width: 120, alignment: .trailing)
                             HStack {

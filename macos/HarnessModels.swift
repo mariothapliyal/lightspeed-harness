@@ -2589,23 +2589,36 @@ struct PracticeChoice: Identifiable, Sendable, Equatable {
 
 // MARK: - Jobs
 
-/// Text the hub gave for one value: a quantity's own `text`, a string as it is, a whole number as digits.
-/// Nothing is worked out here; a value the hub sent without text that is not one of those shows as "—".
+/// Text the hub gave for one value: a quantity's own `text`, a string as it is, a plain number exactly as
+/// sent, with no rounding or grouping. Nothing is worked out here; any other value shows as "—".
 enum JobText {
     static func of(_ value: JSON?) -> String {
         guard let value else { return "—" }
         if let text = value["text"]?.string { return text }
         if let text = value.string { return text.isEmpty ? "—" : text }
         if let whole = value.int { return "\(whole)" }
-        if let number = value.double { return Format.mm(number) }
+        if let number = value.double { return Format.exact(number) }
         if let flag = value.bool { return flag ? "Yes" : "No" }
         return "—"
     }
 
-    /// A raw millimetre figure the hub sent as a plain number, such as a library tool's stick-out.
+    /// A raw millimetre figure the hub sent as a plain number, such as a library tool's stick-out,
+    /// printed exactly as sent.
     static func mm(_ value: JSON?) -> String {
         guard let number = value?.double else { return "—" }
-        return "\(Format.mm(number)) mm"
+        return "\(Format.exact(number)) mm"
+    }
+
+    /// Plain numbers the hub sent as a list, such as a fixture corner, printed exactly and joined.
+    static func numbers(_ value: JSON?) -> String {
+        let numbers = value?.doubles ?? []
+        return numbers.isEmpty ? "—" : numbers.map { Format.exact($0) }.joined(separator: ", ")
+    }
+
+    /// The length of a list the hub sent; "—" when it sent none, so a check that did not run never reads as zero.
+    static func count(_ value: JSON?) -> String {
+        guard let items = value?.array else { return "—" }
+        return "\(items.count)"
     }
 
     static func date(_ ms: JSON?) -> String {
@@ -2812,12 +2825,15 @@ struct JobToolCheck: Sendable, Equatable {
     let status: String
     let statusText: String
     let machine: String?
+    /// Why the hub could not check the machine as a whole, such as a machine with no tool capacity.
+    let reasons: [String]
     let tools: [JobToolCheckRow]
 
     init(json: JSON) {
         status = json["status"]?.string ?? ""
         statusText = json["status_text"]?.string ?? ""
         machine = json["machine"]?.string
+        reasons = json["reasons"]?.strings ?? []
         tools = (json["tools"]?.array ?? []).map(JobToolCheckRow.init(json:))
     }
 }
@@ -2877,6 +2893,13 @@ struct JobResult: Sendable, Equatable {
     }
 
     func allows(_ action: String) -> JobAllowed? { JobAllowed.find(action, in: allowed) }
+
+    /// How many program mismatches the stored decode agreement lists; "—" when the hub sent none,
+    /// because the run stopped before the comparison.
+    var mismatchesText: String { JobText.count(reports["mismatches"]) }
+
+    /// How many disagreements the stored stage 8 report lists; "—" when stage 8 did not run.
+    var disagreementsText: String { JobText.count(reports["stage8"]?["disagreements"]) }
 }
 
 // MARK: - Setup sheet

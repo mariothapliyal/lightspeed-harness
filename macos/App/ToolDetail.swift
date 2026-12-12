@@ -220,9 +220,12 @@ struct ToolPage: View {
                 HStack(spacing: 6) {
                     MonoLabel("Evidence")
                     DigestLabel(digest: evidence, length: 16)
+                        .help("The stored file's digest")
+                    Button { revealEvidence(evidence) } label: { Label("Show in Finder", systemImage: "folder") }
+                        .buttonStyle(GhostButtonStyle(compact: true))
+                        .help("Show the stored evidence file in the shop's folder in Finder")
                 }
                 .padding(.leading, 38)
-                .help("The stored file's digest; copy it to fetch the file from the shop")
             }
             ForEach(entry["deviations"]?.strings ?? [], id: \.self) { deviation in
                 Text(deviation).font(Typeface.caption).foregroundStyle(Palette.warning).padding(.leading, 38)
@@ -232,6 +235,17 @@ struct ToolPage: View {
         }
         .font(Typeface.mono(11.5)).foregroundStyle(Palette.text)
         .padding(.horizontal, 12).padding(.vertical, 8)
+    }
+
+    /// Evidence is stored in the shop, where the tool records are, not in the workspace.
+    private func revealEvidence(_ digest: String) {
+        let url = HarnessClient.artifactURL(root: store.dataRoot, tenant: store.shopTenant, digest: digest)
+        if FileManager.default.fileExists(atPath: url.path) {
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        } else {
+            store.banner = Banner(kind: .failure, title: "The evidence file is not in the shop's folder.",
+                                  detail: "Expected at \(url.path).")
+        }
     }
 
     private func statusHistory(_ changes: [JSON]) -> some View {

@@ -1215,6 +1215,48 @@ struct HarnessSmokeTest {
         precondition(LedgerEvent(line: ran)?.title == "Ran job face-01" && LedgerEvent(line: ran)?.category == .evidence,
                      "A pipeline result reads as a sentence and files under Evidence")
         precondition(LedgerEvent(line: rechecked)?.title == "Rechecked job result abcdef01: a digest differed", "A recheck says whether it agreed")
+
+        // Plain numbers are printed exactly as the hub sent them: no rounding, no grouping.
+        precondition(JobText.mm(.number(0.0125)) == "0.0125 mm" && JobText.of(.number(12.0004)) == "12.0004"
+                     && JobText.numbers(.array([.number(12.0004), .number(0), .number(-5)])) == "12.0004, 0, -5"
+                     && JobText.of(.number(12345.5)) == "12345.5" && JobText.numbers(nil) == "—",
+                     "Tolerance figures and corners are the hub's numbers, exactly")
+        precondition(JobText.count(.array([.string("a"), .string("b")])) == "2" && JobText.count(.array([])) == "0"
+                     && JobText.count(nil) == "—" && JobText.count(.null) == "—", "A list the hub did not send is a dash, not zero")
+
+        // A result that stopped part way, in the shape `lsh job result` gives it.
+        let stage = { (id: String, state: String, text: String?) -> JSON in
+            .object(["stage": .string(id), "title": .string(id.capitalized), "state": .string(state),
+                     "text": text.map { .string($0) } ?? .null, "digest": .null])
+        }
+        let stopped = JobResult(metadata: .object([
+            "result": .string("r1"), "state": .string("stopped"), "passed": .bool(false),
+            "stages": .array([stage("compile", "done", nil), stage("plan", "stopped", "the tool cannot reach the floor"),
+                              stage("verify", "not_reached", nil)]),
+            "findings": .array([.object(["id": .string("f1"), "stage": .string("stage5_plan"), "severity": .string("uncertain"),
+                                         "code": .string("target_leftover"), "cannot_accept": .bool(true),
+                                         "cannot_accept_text": .string("An uncertain finding cannot be accepted. Change the job so it does not arise.")])]),
+            "findings_truncated": .bool(true), "finding_counts": .object(["blocking": .number(1000), "uncertain": .number(1)]),
+            "reports": .object(["stage5": .object(["scope": .string("whole_stock")])]),
+            "tool_check": .object(["at_run": .object(["status": .string("failed"), "status_text": .string("Not every library tool is ready on m1"),
+                                                      "machine": .string("m1"), "reasons": .array([.string("machine m1 has no tool capacity declared")]),
+                                                      "tools": .array([])]),
+                                   "now": .object(["status": .string("unknown"), "status_text": .string("No shop is set.")])]),
+            "engine": .number(2), "engine_current": .bool(false)
+        ]))
+        precondition(stopped.stages.map(\.state) == ["done", "stopped", "not_reached"]
+                     && stopped.stages[1].text == "the tool cannot reach the floor" && stopped.stages[2].text == nil,
+                     "A stopped stage keeps the hub's reason; the ones after it are not reached")
+        precondition(stopped.findingsTruncated && stopped.blocking == 1000 && stopped.uncertain == 1
+                     && stopped.findings.first?.cannotAccept == true
+                     && stopped.findings.first?.cannotAcceptText == "An uncertain finding cannot be accepted. Change the job so it does not arise.",
+                     "A cut finding list and an uncertain finding read as the hub sent them")
+        precondition(stopped.engine == 2 && stopped.engineCurrent == false, "An older engine's result reads as not current")
+        precondition(stopped.mismatchesText == "—" && stopped.disagreementsText == "—",
+                     "A comparison that never ran reads as a dash, not as zero mismatches")
+        precondition(stopped.toolCheckAtRun.reasons == ["machine m1 has no tool capacity declared"] && stopped.toolCheckAtRun.tools.isEmpty
+                     && stopped.toolCheckNow.reasons.isEmpty && stopped.toolCheckNow.status == "unknown",
+                     "A tool check that failed as a whole keeps the hub's reason")
     }
 
     /// The Jobs section's client calls against the real hub: the shop's tool library and a part
@@ -1310,6 +1352,56 @@ struct HarnessSmokeTest {
                      && failed.findings.first?.cannotAccept == false,
                      "The finding is the hub's, with its detail: \(failed.findings)")
 
+        precondition(passed.mismatchesText == "0" && passed.disagreementsText == "0",
+                     "A run that compared the program counts its mismatches: \(passed.reports)")
+
+        // A job that stops at compile: the stage that stopped carries the hub's reason, the rest are
+        // not reached, and the checks that never ran read as dashes.
+        guard case .object(var stopping) = passingJob, case .object(var stoppingManifest) = stopping["manifest"] ?? .null,
+              case .object(var limits) = stoppingManifest["spindle_limits"] ?? .null else {
+            preconditionFailure("The fixture is a wrapped job file with spindle limits")
+        }
+        stoppingManifest["job_id"] = .string("job-face-plate-stops")
+        limits["min_rpm"] = .number(50000)
+        stoppingManifest["spindle_limits"] = .object(limits)
+        stopping["manifest"] = .object(stoppingManifest)
+        _ = try workspace.jobImport(write("stops", .object(stopping)))
+        let stoppedRun = try workspace.jobRun("job-face-plate-stops")
+        precondition(!stoppedRun.checkPassed && stoppedRun.metadata["state"]?.string == "stopped", "A run that stops is recorded and not passed")
+        guard let stoppedID = stoppedRun.metadata["result"]?.string else { preconditionFailure("A run names its result") }
+        let stoppedResult = JobResult(metadata: try workspace.jobResult(stoppedID).metadata)
+        precondition(stoppedResult.stages.first?.state == "stopped" && stoppedResult.stages.first?.text?.contains("spindle") == true
+                     && stoppedResult.stages.dropFirst().allSatisfy { $0.state == "not_reached" && $0.text == nil && $0.digest == nil }
+                     && stoppedResult.operations.isEmpty && stoppedResult.mismatchesText == "—" && stoppedResult.disagreementsText == "—",
+                     "A stopped result reads as the hub recorded it: \(stoppedResult.stages)")
+
+        // The grid cap and the work cap refuse before the engine runs, in the hub's words.
+        guard case .object(var coarse) = passingJob, case .object(var coarseManifest) = coarse["manifest"] ?? .null,
+              case .object(var stock) = coarseManifest["stock"] ?? .null else {
+            preconditionFailure("The fixture is a wrapped job file with a stock")
+        }
+        coarseManifest["job_id"] = .string("job-face-plate-grid")
+        stock["divisions"] = .array([.number(200), .number(200), .number(200)])
+        coarseManifest["stock"] = .object(stock)
+        coarse["manifest"] = .object(coarseManifest)
+        _ = try workspace.jobImport(write("grid", .object(coarse)))
+        let gridCap = try refusal("A grid over the cap is refused") { try workspace.jobRun("job-face-plate-grid") }
+        precondition(gridCap.contains("over the cap of 2000000") && gridCap.contains("200 by 200 by 200"), "The grid cap refusal: \(gridCap)")
+        guard case .object(var fine) = passingJob, case .object(var fineManifest) = fine["manifest"] ?? .null,
+              case .array(var operations) = fineManifest["operations"] ?? .null, case .object(var face) = operations.first ?? .null,
+              case .object(var strategy) = face["strategy"] ?? .null else {
+            preconditionFailure("The fixture is a wrapped job file with a face operation")
+        }
+        fineManifest["job_id"] = .string("job-face-plate-fine")
+        strategy["stepover_mm"] = .number(0.00001)
+        face["strategy"] = .object(strategy)
+        operations[0] = .object(face)
+        fineManifest["operations"] = .array(operations)
+        fine["manifest"] = .object(fineManifest)
+        _ = try workspace.jobImport(write("fine", .object(fine)))
+        let workCap = try refusal("A job too large to plan is refused on the work cap") { try workspace.jobRun("job-face-plate-fine") }
+        precondition(workCap.contains("Work estimate") && workCap.contains("Nothing was run"), "The work cap refusal: \(workCap)")
+
         let rechecked = try workspace.jobRecheck(passedID)
         precondition(rechecked.checkPassed && rechecked.metadata["agreed"]?.bool == true && rechecked.metadata["engine_changed"]?.bool == false,
                      "A recheck under the same engine agrees")
@@ -1379,7 +1471,7 @@ struct HarnessSmokeTest {
         Thread.sleep(forTimeInterval: 1.0)
         precondition(outcome.get() == nil, "The slow run should still be running after a second")
         let during = JobRow.list(try workspace.jobList().metadata)
-        precondition(during.count == 3 && outcome.get() == nil, "A read on another client works while the run goes on")
+        precondition(during.count == 6 && outcome.get() == nil, "A read on another client works while the run goes on")
         token.cancel()
         finished.wait()
         precondition(outcome.get() == "cancelled", "Stop ends the run: \(outcome.get() ?? "nothing")")

@@ -36,9 +36,15 @@ struct JobSetupSheetTab: View {
                 .buttonStyle(GhostButtonStyle())
                 .help("Print the setup sheet on A4, black on white")
                 Button {
-                    if let url = SetupSheetPrinter.askAndSavePDF(sheet) {
+                    switch SetupSheetPrinter.askAndSavePDF(sheet) {
+                    case .written(let url):
                         store.banner = Banner(kind: .success, title: "Saved the setup sheet as \(url.lastPathComponent).",
                                               detail: "\(url.path). Its sheet digest is \(Format.short(sheet.sheetDigest)).")
+                    case .failed(let url):
+                        store.banner = Banner(kind: .failure, title: "The setup sheet was not saved.",
+                                              detail: "The macOS print system did not write \(url.path). Check that the folder can be written to, then save again.")
+                    case .cancelled:
+                        break
                     }
                 } label: { Label("Save as PDF…", systemImage: "arrow.down.doc") }
                 .buttonStyle(GhostButtonStyle())
