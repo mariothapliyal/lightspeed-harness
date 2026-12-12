@@ -748,9 +748,16 @@ final class WorkspaceStore: ObservableObject {
             try encoder.encode(value).write(to: file)
             return file
         } catch {
-            banner = Banner(kind: .failure, title: "Could not prepare the request", detail: error.localizedDescription)
+            noteFailure(Banner(kind: .failure, title: "Could not prepare the request", detail: error.localizedDescription))
             return nil
         }
+    }
+
+    /// Shows a failure that stopped a command before it reached the hub, and keeps it as that
+    /// command's refusal, so a sheet that stays open shows this and not an earlier command's.
+    func noteFailure(_ failure: Banner) {
+        banner = failure
+        commandFailure = failure
     }
 
     // MARK: Research and ledger

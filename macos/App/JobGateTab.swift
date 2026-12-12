@@ -75,8 +75,9 @@ struct JobGateTab: View {
     private func headline(_ gate: JobGate) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .firstTextBaseline, spacing: 12) {
-                StatusPill(text: gate.released ? "RELEASED" : (gate.passed ? "GATE PASSED" : "GATE NOT PASSED"),
-                           tone: gate.passed || gate.released ? .positive : .critical)
+                // The gate's state now, as the hub words it; an earlier release is a separate fact.
+                StatusPill(text: "GATE \(readable(gate.state).uppercased())", tone: .forGateState(gate.state))
+                if gate.released { StatusPill(text: "RELEASED", tone: .neutral) }
                 Spacer(minLength: 8)
                 if let export = gate.allows("export") {
                     Button {
@@ -87,15 +88,17 @@ struct JobGateTab: View {
                     .help(export.reason ?? "Write the released program to a file. The hub runs the gate again first and stores the release; nothing is written unless it passes.")
                 }
             }
-            Text(gate.summary).font(Typeface.ui(12.5, .semibold)).foregroundStyle(Palette.text)
+            Text(gate.stateText).font(Typeface.ui(12.5, .semibold)).foregroundStyle(Palette.text)
+                .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+            Text(gate.summary).font(Typeface.caption).foregroundStyle(Palette.secondary)
                 .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
             if let export = gate.allows("export"), !export.allowed, let reason = export.reason {
                 Text(reason).font(Typeface.caption).foregroundStyle(Palette.secondary)
                     .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
             }
+            // Stored releases, with their digests, are in the Releases panel below.
             HStack(spacing: 14) {
                 if let program = gate.program { MonoLabel("Program \(Format.short(program, 16))") }
-                if let release = gate.releaseDigest { MonoLabel("Release \(Format.short(release, 16))") }
                 Spacer()
             }
         }
@@ -279,7 +282,10 @@ struct JobGateTab: View {
                     HStack(alignment: .firstTextBaseline, spacing: 12) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("\(ToolText.date(release.atMs)), by \(release.by)").font(Typeface.ui(12.5)).foregroundStyle(Palette.text)
-                            MonoLabel("Release \(Format.short(release.id, 16)) · program \(Format.short(release.program, 16))")
+                            MonoLabel("Release \(Format.short(release.release, 16)) · program \(Format.short(release.program, 16))")
+                            if !release.shop.isEmpty {
+                                Text("Shop records from \(release.shop)").font(Typeface.caption).foregroundStyle(Palette.secondary)
+                            }
                         }
                         Spacer()
                         MonoLabel("Sheet \(Format.short(release.sheet, 16))")

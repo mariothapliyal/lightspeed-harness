@@ -3175,18 +3175,25 @@ struct JobQualification: Sendable, Equatable {
     }
 }
 
-/// One export of a result: the release and the files it stored, who and when.
+/// One export of a result: the release and the files it stored, who and when. The release digest is
+/// not unique: two exports of one result with the same approvers have the same one. So the identity is
+/// the export's place in the hub's list, oldest first.
 struct JobRelease: Identifiable, Sendable, Equatable {
-    let id: String
+    let id: Int
+    let release: String
     let program: String
     let evidence: String
     let sheet: String
+    /// The shop tenant the release was judged against.
+    let shop: String
     let by: String
     let at: String
     let atMs: JSON
 
-    init(json: JSON) {
-        id = json["release"]?.string ?? ""
+    init(json: JSON, position: Int) {
+        id = position
+        release = json["release"]?.string ?? ""
+        shop = json["shop"]?.string ?? ""
         atMs = json["at_ms"] ?? .null
         program = json["program"]?.string ?? ""
         evidence = json["evidence"]?.string ?? ""
@@ -3204,9 +3211,16 @@ struct JobGate: Sendable, Equatable {
     let manifest: String
     let summary: String
     let passed: Bool
+    /// The gate's state now, a hub word (`passed`, `failed`, `not_run`), and its line in the hub's words.
+    /// An earlier release does not change it.
+    let state: String
+    let stateText: String
+    /// Whether this result was ever exported: a separate fact from the gate's state now.
     let released: Bool
     let program: String?
-    let releaseDigest: String?
+    /// The release digest an export now would record, when the gate passes. Not a stored release:
+    /// those are in `releases`.
+    let releaseIfExported: String?
     /// Why the gate was not run, when it was not.
     let notRun: String?
     let beforeGate: [JobGateCheck]
@@ -3225,9 +3239,11 @@ struct JobGate: Sendable, Equatable {
         manifest = metadata["manifest"]?.string ?? ""
         self.summary = summary
         passed = metadata["passed"]?.bool ?? false
+        state = metadata["state"]?.string ?? "unknown"
+        stateText = metadata["state_text"]?.string ?? ""
         released = metadata["released"]?.bool ?? false
         program = metadata["program"]?.string
-        releaseDigest = metadata["release_digest"]?.string
+        releaseIfExported = metadata["release_digest"]?.string
         notRun = metadata["not_run"]?.string
         beforeGate = (metadata["before_gate"]?.array ?? []).map(JobGateCheck.init(json:))
         conditions = (metadata["conditions"]?.array ?? []).map(JobGateCondition.init(json:))
@@ -3236,7 +3252,7 @@ struct JobGate: Sendable, Equatable {
         acceptances = metadata["acceptances"]?.array ?? []
         qualification = JobQualification(json: metadata["qualification"] ?? .null)
         allowed = (metadata["allowed"]?.array ?? []).map(JobAllowed.init(json:))
-        releases = (metadata["releases"]?.array ?? []).map(JobRelease.init(json:))
+        releases = (metadata["releases"]?.array ?? []).enumerated().map { JobRelease(json: $1, position: $0) }
     }
 
     func allows(_ action: String) -> JobAllowed? { JobAllowed.find(action, in: allowed) }
@@ -3246,7 +3262,8 @@ struct JobGate: Sendable, Equatable {
 }
 
 /// What an export answered: the release the hub recorded, the file `lsh` wrote and the digest it read
-/// back. `fileGood` is `lsh`'s own verdict (its exit code), not worked out here.
+/// back. `fileGood` is `lsh`'s own verdict (its exit code), not worked out here. What the file holds is
+/// said in `lsh`'s findings, which the app shows word for word.
 struct JobExported: Sendable, Equatable {
     let summary: String
     let findings: [String]

@@ -1307,6 +1307,27 @@ struct HarnessSmokeTest {
                      && gate.qualification.key.first == SheetRow(label: "Shop machine", value: "mill-1") && gate.qualification.nextStep == 1,
                      "The gate reads every word and entry as the hub sent it: \(gate)")
 
+        // The gate's state now is the hub's word, whatever was released before; and two exports with the
+        // same release digest (the same approvers) are two rows, each with its own identity.
+        let exportedTwice = JobGate(metadata: .object([
+            "passed": .bool(false), "state": .string("failed"), "released": .bool(true),
+            "state_text": .string("The gate does not pass now. Last exported 2026-12-11T14:40:00.000Z by mario."),
+            "releases": .array([.object(["release": .string("r"), "sheet": .string("s1"), "at_ms": .number(1), "shop": .string("shop")]),
+                                .object(["release": .string("r"), "sheet": .string("s2"), "at_ms": .number(2), "shop": .string("shop")])])
+        ]))
+        precondition(exportedTwice.state == "failed" && exportedTwice.released
+                     && exportedTwice.stateText.hasPrefix("The gate does not pass now.")
+                     && exportedTwice.releases.map(\.id) == [0, 1] && Set(exportedTwice.releases.map(\.id)).count == 2
+                     && exportedTwice.releases.map(\.release) == ["r", "r"] && exportedTwice.releases.map(\.sheet) == ["s1", "s2"],
+                     "A failing gate reads as failing after a release, and every export is its own row: \(exportedTwice)")
+        // An export whose file lsh cleared: the reply is shown as lsh worded it, with no text of the app's.
+        let cleared = JobExported(reply: try! Reply(json: .object([
+            "ok": .bool(true), "summary": .string("Released job j1."),
+            "findings": .array([.string("The release is recorded, but the program could not be written to /x.nc (disk full). The partly written file /x.nc was removed. The program is stored in the hub as artifact ab: export again to write it.")]),
+            "metadata": .object(["program": .string("ab")])]), exitCode: 1))
+        precondition(!cleared.fileGood && cleared.readBack == nil && cleared.findings.first?.hasSuffix("export again to write it.") == true,
+                     "A file lsh could not write is a failure, in lsh's words")
+
         // A finding's acceptance and whether the hub leaves it open.
         let accepted = JobFinding(json: .object(["id": .string("f1"), "acceptable": .bool(false),
                                                  "acceptable_text": .string("finding is not valid: f1 of this manifest is already accepted, by mario"),
@@ -1767,7 +1788,8 @@ struct HarnessSmokeTest {
         gate = JobGate(metadata: passing.metadata, summary: passing.summary)
         precondition(passing.checkPassed && gate.passed && !gate.released && gate.needed.isEmpty
                      && gate.conditions.allSatisfy { $0.state == "passed" } && gate.beforeGate.allSatisfy { $0.state == "passed" }
-                     && gate.allows("export")?.allowed == true && gate.allows("export")?.reason == nil && gate.releaseDigest != nil
+                     && gate.allows("export")?.allowed == true && gate.allows("export")?.reason == nil && gate.releaseIfExported != nil
+                     && gate.state == "passed" && gate.stateText == "The gate passes now. Nothing has been exported yet."
                      && gate.approvals.first?["by"]?.string == "mario",
                      "With every record the gate passes and export is allowed: \(passing.metadata.prettyText)")
         let readsBefore = [passing.metadata, try workspace.jobResult(result).metadata, try workspace.jobSetupSheet(result).metadata,
@@ -1781,8 +1803,9 @@ struct HarnessSmokeTest {
         let digest = SHA256.hash(data: written).map { String(format: "%02x", $0) }.joined()
         precondition(release.fileGood && exported.metadata["text"] == nil && release.program == gate.program
                      && release.readBack == release.program && digest == release.program && release.writtenTo == out.path
-                     && release.by == "mario" && !release.releaseDigest.isEmpty,
-                     "The written file is the released program, read back: \(exported.metadata.prettyText)")
+                     && release.by == "mario" && !release.releaseDigest.isEmpty
+                     && release.findings.contains("Written to \(out.path) and read back: SHA-256 \(digest) is the released program."),
+                     "The written file is the released program, read back, in lsh's words: \(exported.metadata.prettyText) \(release.findings)")
         let lines = String(decoding: written, as: UTF8.self).split(separator: "\n").map(String.init).filter { $0.count > 8 }
         precondition(lines.count > 10, "The program has lines to look for")
         for read in readsBefore {
@@ -1796,7 +1819,9 @@ struct HarnessSmokeTest {
         let after = JobGate(metadata: try workspace.jobGate(result).metadata)
         precondition(sheet.released && sheet.releaseText.hasPrefix("Released ") && sheet.releaseText.hasSuffix("by mario, approved by mario")
                      && sheet.releaseDigest == release.releaseDigest && sheet.sheetDigest == release.sheetDigest
-                     && after.released && after.releases.first?.sheet == sheet.sheetDigest && after.releases.first?.id == release.releaseDigest
+                     && after.released && after.releases.first?.sheet == sheet.sheetDigest && after.releases.first?.release == release.releaseDigest
+                     && after.releases.first?.shop == "shop" && after.state == "passed" && after.stateText.hasPrefix("The gate passes now. Last exported ")
+                     && sheet.header.contains { $0.label == "Shop records from" && $0.value == "shop" }
                      && after.releases.first?.program == release.program
                      && sheet.header.contains { $0.label == "Released by" && $0.value == "mario" }
                      && sheet.header.contains { $0.label == "Released at" && $0.value == release.releasedAt }

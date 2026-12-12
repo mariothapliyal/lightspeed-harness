@@ -103,13 +103,19 @@ extension WorkspaceStore {
         }
     }
 
+    /// Every way this returns false leaves its own reason in `commandFailure`, so the sheet that sent
+    /// it shows that reason and never an earlier command's refusal.
     private func declareRecord(_ spec: JSON?, name: String, _ message: String,
                                _ work: @escaping @Sendable (HarnessClient, URL) throws -> Reply) async -> Bool {
         guard let shopClient else {
-            banner = Banner(kind: .failure, title: "This copy of the app is missing its bundled harness.")
+            noteFailure(Banner(kind: .failure, title: "This copy of the app is missing its bundled harness."))
             return false
         }
-        guard let spec, let file = writeDeclaration(spec, name: name) else { return false }
+        guard let spec else {
+            noteFailure(Banner(kind: .failure, title: "Nothing was sent: the form is not complete."))
+            return false
+        }
+        guard let file = writeDeclaration(spec, name: name) else { return false }
         defer { try? FileManager.default.removeItem(at: file) }
         return await jobRecord(message, as: shopClient) { try work($0, file) }
     }
@@ -142,15 +148,10 @@ extension WorkspaceStore {
             return
         }
         let exported = JobExported(reply: reply)
-        let shown: Banner
-        if exported.fileGood {
-            shown = Banner(kind: .success, title: exported.summary,
-                           detail: "Written to \(exported.writtenTo ?? file.path). Read back with SHA-256 \(exported.readBack ?? "not read"), the released program \(exported.program).",
-                           findings: exported.findings)
-        } else {
-            // The hub recorded the release, but lsh says the file is not good: its findings say why.
-            shown = Banner(kind: .failure, title: exported.summary, detail: nil, findings: exported.findings)
-        }
+        // The hub's summary and lsh's findings, word for word: lsh says what it wrote, what it read
+        // back, and, when the file is not good, that it cleared it and to export again.
+        let shown = Banner(kind: exported.fileGood ? .success : .failure, title: exported.summary,
+                           detail: nil, findings: exported.findings)
         // Shown on the Gate tab under Last export, where the Export button is.
         jobExports[key] = shown
     }
