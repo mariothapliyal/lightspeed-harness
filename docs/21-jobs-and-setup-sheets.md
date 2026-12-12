@@ -1,6 +1,6 @@
 ---
 title: "Harness: jobs and setup sheets"
-status: "Step A1 built; A2, B, C and D not built; decisions pending"
+status: "Step A1 and the A1 half of step B built; A2, the rest of B, C and D not built; decisions pending"
 last_updated_utc: "2026-12-12"
 ---
 
@@ -8,7 +8,7 @@ last_updated_utc: "2026-12-12"
 
 A job is one machining job file: the `harness-cam` job manifest for one part revision, written by an agent or exported from elsewhere. This page plans how jobs become hub records, how the hub runs the CAM pipeline on them, how the release gate decides whether G-code may leave, and how the person sees and acts on all of it in the Mac app. It also plans the setup sheet for the person at the machine, and the Mac app forms for the tool records that are `lsh` only today.
 
-**Status: step A1 is built (see [built so far](#built-so-far)). Steps A2, B, C and D are not built.** Nothing can be exported yet, and nothing is in the Mac app. This page was written on 2026-12-12 from the documents and code on `main` at `d85ba19` (the merge of the tool management work), read in the worktree for branch `feat/jobs-mac-app`. It was revised the same day after a review. Each review point was checked against the code at that commit before the design changed. The `harness-cam` and `harness-cutting` tests (14 and 20 passed) and the run times quoted below come from a mapping pass on 2026-12-12 at that commit: the times were measured in a throwaway probe crate outside the repository, which called the `harness-cam` stages directly. Neither was repeated by the writer of this page. No design decision here is final until Mario approves it. Each [decision below](#decisions-for-mario) has a default that holds until Mario says otherwise.
+**Status: step A1 and the half of step B that needs only A1 are built (see [built so far](#built-so-far)). Step A2, the rest of B, and steps C and D are not built.** Nothing can be exported yet. The Mac app has a Jobs section that imports, runs, stops, rechecks and reads jobs, with no gate and no export. This page was written on 2026-12-12 from the documents and code on `main` at `d85ba19` (the merge of the tool management work), read in the worktree for branch `feat/jobs-mac-app`. It was revised the same day after a review. Each review point was checked against the code at that commit before the design changed. The `harness-cam` and `harness-cutting` tests (14 and 20 passed) and the run times quoted below come from a mapping pass on 2026-12-12 at that commit: the times were measured in a throwaway probe crate outside the repository, which called the `harness-cam` stages directly. Neither was repeated by the writer of this page. No design decision here is final until Mario approves it. Each [decision below](#decisions-for-mario) has a default that holds until Mario says otherwise.
 
 Mario works only through the Mac app. `lsh` is the engine the app calls and the surface for agents and tests. So every action a person takes on this page has a place in the app, and the app decides nothing: every verdict, reason, number and allowed action comes from the hub as JSON.
 
@@ -416,6 +416,37 @@ How A1 differs from the plan:
 - The engine's `estimate` compiles and plans. Compile builds the stock grid, which the grid code itself bounds at 4,194,304 cells. The cell bound is computed from the declaration, as planned, and is capped at that number.
 - A tool check with no machine-level answer (for example a machine with no declared capacity) records a failed check with the hub's reason, not a refusal.
 
+### Step B, the half that needs only A1
+
+Built on 2026-12-12 on branch `feat/jobs-mac-app`, in three commits after A1. Step A2 is not built, so nothing in this half reads a gate, records an acceptance or exports.
+
+- **Client and models.** In `macos/Harness.swift`: `jobImport`, `jobRun`, `jobRecheck`, `jobList`, `jobShow` and `jobResult`, and `withOwnCancelToken`, which copies a client's identity with a new `ProcessCancelToken`. `jobRun`, `jobRecheck` and `jobResult` accept exit 3, so a result that did not pass is read, not thrown. In `macos/HarnessModels.swift`: the job list, declaration, result, stage, finding, tool check and `allowed` models, and Activity titles for the three job events. A `job_imported` event counts as design on the Overview chart; a run or recheck counts as evidence.
+- **Store.** `macos/App/JobStore.swift`. Reads go through the hub cache with keys that name the tenant (`jobs:`, `job:` and `job-result:`). Import, Run and Recheck go through `perform`. Each Run or Recheck builds its own client with `withOwnCancelToken`, so Stop ends that run only, and reads on the workspace client go on while it runs. A stopped run shows "Stopped the run of" the job, and says the hub records a run only when it finishes.
+- **Navigation.** Jobs after Tools in the sidebar, the top tabs, the rail and the View menu, Command-9. The `.job(id)` route is in the breadcrumb, status bar, file watcher and settings reset, as `.tool(id)` is.
+- **List.** `macos/App/JobPages.swift`: four tiles (jobs, clean, with findings, stopped or not run), then a row per job with part and revision, machine, versions, the latest result's time and actor, its finding counts, and the hub's state and state text. Import job opens an open panel for a JSON file. With no jobs, an empty state says what a job file is.
+- **Job page.** `macos/App/JobDetail.swift`. The header has Import new version, Recheck (shown when the result's `allowed` list has a `recheck` entry, and disabled with the hub's reason when it is not allowed) and Run (disabled when `allowed` says no, with the hub's reason as its help). While a run goes on, Run becomes Stop with a spinner and the time so far, and a strip says the engine gives no progress. Pickers choose the version and the result. Four tabs:
+  - **Declaration:** the hub's header rows, the stock, the fixtures, the tools and the operations from `job show`.
+  - **Run:** the headline with the hub's state text, result id, time, actor and engine revision; the seven stages with state and output digest; the findings in the hub's words, with severity, code, operation, stage, move and why one cannot be accepted; the cutting numbers per operation; the stage 5 and stage 8 volumes and checks; the tolerance floor; and the work estimate against the cap.
+  - **Tools:** the tool check now and at run time, each with the hub's status and reasons per tool and a link to the tool's page, and the library tools as run.
+  - **History:** versions, results (each with Show) and the shown result's rechecks.
+- **Smoke test.** `scripts/test_mac_app.sh` passes the fixtures folder to `macos/HarnessSmokeTest.swift`. Its job flow seeds a shop as `crates/harness-cli/tests/job.rs` does, then drives every client call against the packaged `lsh`: an empty list; import; the exact re-import refusal; another tenant refused; the weak job imported; list and show checked; the clean run and its result (seven stages done, tool check passed, engine current, `allowed` run and recheck); the weak run (exit 3, one blocking `spindle_power_exceeded` finding with its detail); a recheck that agrees and is listed; an unknown job refused. Then a slow copy of the job (512 subdivisions, about 9 s in release) runs on its own client on a background queue. After 1 s a read on the workspace client returns while the run goes on; the run is stopped by its token, answers "cancelled", records no result, and the client still works. `lsh verify` passes on both tenants at the end. Pure model checks cover the text rules and the `allowed` lookup.
+
+How this half differs from the plan:
+
+- There is no `JobSheets.swift`. Import uses an open panel, as planned, and every other sheet (accept finding, approve, qualify, declare stock, declare fixture, export) needs A2.
+- The Gate tab, Export G-code and the refusals for each sheet are not built, and the smoke test has no gate, export or refused export, because there are no `lsh job gate` or `lsh job export` commands to drive.
+- The Declaration tab shows a fixture's frame as "—", because A1's `job show` returns an empty `frame`. Operations show strategy, tool and deflection limit only: A1 returns no key settings for them.
+- Some numbers come from the hub without text (library lengths, stock volumes, the tolerance floor and fixture corners). The app prints them with its existing millimetre format, as the Tools section does. It works nothing out from them.
+
+Looked at on screen, on 2026-12-12. The screenshots were taken with `screencapture -l` of the app's own window, in a separately signed test copy (bundle id `com.lightspeedmetal.harness.test`) on a copy of a workspace seeded with a passing job, a failing job, a slow job and the shop's tools. **No real button was clicked.** Clicks sent by the computer-use tool were refused three times, so the test copy was given a scratch hook, never committed, that opens a route, a tab, a scroll offset or a run from its settings when it starts. What was seen:
+
+- Studio light: the empty list, the filled list, the Declaration tab (top and lower), a job before a run, the same job after a clean run, a failed run (top, findings and cutting numbers, and the verification and work panels), the Tools tab, and a running job with Stop, the time so far and the strip.
+- Studio dark: the filled list, a job before a run, a clean run, a failed run, and the History tab.
+- Drawing light (top tabs) and Report light (rail): the list, and a failed run in Drawing. All nine navigation items fit in both shells at the 1440 by 864 window used.
+- Fixed from the screenshots: the list's finding counts were cut off, so they are now two lines; the tool table's gauge columns were cut off and are renamed; power and torque with their limits wrapped, and are now four rows; dates with the actor were cut off in History and the library table, so the actor is a second line.
+
+Not looked at: the other three themes; the 1080 by 680 minimum size; an import through the open panel, a refusal banner and the success banner; Stop pressed by hand; the Recheck banner. The Stop path is proven by the smoke test, not on screen.
+
 ## Build order
 
 Four steps, each one or more commits, each ending in a proof. Step A is built in two halves, A1 and A2, each with its own proof. Every step's tests include its refusals, each with a useful message, and fail without the change.
@@ -548,7 +579,9 @@ These would hold for what is designed here.
 
 | Piece | Depends on |
 |---|---|
-| Steps A2, B, C and D: stock and fixture records, acceptances, approvals, qualification, the gate, export, the Mac app Jobs section, the setup sheet and the tool forms | Mario's approval of this design; A2 next |
+| Steps A2, C and D: stock and fixture records, acceptances, approvals, qualification, the gate, export, the setup sheet and the tool forms | Mario's approval of this design; A2 next |
+| The rest of step B: the Gate tab, Accept finding, Approve, Record qualification step, Declare stock and Declare fixture sheets, Export G-code, and their smoke test steps and screenshots | A2 |
+| Key settings per operation and a fixture's frame on the Declaration tab | A small change to `job show` and the tab |
 | A form-based job editor, a 3D viewer, feed optimisation | Out of scope |
 | Sending a program to a machine | Phase 5 and the device ladder |
 | MCP and HTTP job tools | A decision to expose jobs to agents through the gateway |
