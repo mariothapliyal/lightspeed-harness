@@ -65,6 +65,8 @@ struct Script {
     repost: Option<String>,
     /// The evidence each gate run was given, oldest first.
     gates: Vec<GateEvidence>,
+    /// Makes `post` fail, as an engine that cannot post the plan again.
+    post_fails: bool,
 }
 
 #[derive(Clone, Default)]
@@ -308,6 +310,9 @@ impl CamEngine for StandIn {
     }
 
     fn post(&self, resolved: &[u8], plan: &[u8]) -> Result<Program, Error> {
+        if self.0.lock().unwrap().post_fails {
+            return Err(Error::invalid("program", "the post cannot be run"));
+        }
         let plan: Value = serde_json::from_slice(plan)?;
         if plan["manifest_digest"] != json!(Digest::of(resolved)) {
             return Err(Error::invalid(
@@ -3925,4 +3930,51 @@ fn a_rerun_after_a_re_measure_is_a_new_manifest_that_the_old_approval_does_not_c
     assert!(case.engine.last_gate().approvals.is_empty());
     ok(approve(&case.hub, &staff("acme"), &rerun));
     assert_eq!(gate(&case.hub, &rerun).metadata["passed"], true);
+}
+
+#[test]
+fn a_gate_is_not_run_when_the_profile_cannot_be_read_or_the_program_cannot_be_made_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, engine, revision) = gate_ready(dir.path());
+    shop_records(&hub, stock_spec());
+    ok(import(
+        &hub,
+        &with_key("profile_version", json!("unreadable"))(wrap(manifest(&revision), one_tool())),
+    ));
+    let id = result_id(&ok(run(&hub)));
+    ok(approve(&hub, &staff("acme"), &id));
+    let read = gate(&hub, &id);
+    assert_eq!(read.metadata["passed"], false);
+    let why = "The machine profile of this result's manifest cannot be read, so the gate was not run: job manifest is not valid: its profile cannot be read.";
+    for number in 1..=8 {
+        assert_eq!(condition(&read, number)["state"], "not_run");
+        assert_eq!(condition(&read, number)["text"], why);
+    }
+    assert_eq!(read.metadata["not_run"], why);
+    assert_eq!(
+        allowed(&read, "export")["reason"],
+        format!("The gate did not pass: {}.", why.trim_end_matches('.'))
+    );
+    assert!(engine.0.lock().unwrap().gates.is_empty());
+
+    let case = Case::sample();
+    let gates = case.engine.0.lock().unwrap().gates.len();
+    case.engine.0.lock().unwrap().post_fails = true;
+    let read = case.gate();
+    assert_eq!(
+        the_failed_check(&read),
+        (
+            "program_unchanged".to_owned(),
+            "The program could not be made again: program is not valid: the post cannot be run."
+                .to_owned()
+        )
+    );
+    for number in 1..=8 {
+        assert_eq!(
+            condition(&read, number)["text"],
+            "The program could not be made again, so the gate was not run."
+        );
+    }
+    // A program that cannot be made again never reaches the gate.
+    assert_eq!(case.engine.0.lock().unwrap().gates.len(), gates);
 }
