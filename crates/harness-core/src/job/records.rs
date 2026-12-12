@@ -4,14 +4,18 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use super::engine::{Stage, Stopped};
+use super::engine::{ProfileIdentity, Stage, Stopped};
 use super::reports::{Facts, FindingRow, ReportDigests, CODES, FINDING_STAGES, SEVERITIES};
+use super::stock::{FixtureRecord, FixtureSpec, StockRecord, StockSpec};
 use crate::canonical;
 use crate::error::{Error, Result};
-use crate::ids::{ActorId, CutterId, Digest, HolderId, JobId, PartId, ToolAssemblyId};
+use crate::ids::{
+    ActorId, CutterId, Digest, FixtureId, HolderId, JobId, PartId, StockId, ToolAssemblyId,
+};
 use crate::research::Number;
 use crate::revision::RevisionContent;
-use crate::state::{check_text, ArtifactInfo, MAX_STATEMENT_LEN};
+use crate::sourcing::SourcingState;
+use crate::state::{check_text, ArtifactInfo, MAX_FIELD_LEN, MAX_STATEMENT_LEN};
 
 /// Most library tools one job file may name. Keeps the import and result
 /// events well under the event line limit.
@@ -275,6 +279,45 @@ pub enum JobEvent {
         differed: Vec<String>,
         engine_changed: bool,
     },
+    /// A named person accepts one blocking finding of one resolved manifest.
+    /// The person and time are the event's.
+    JobFindingAccepted {
+        /// The result the finding was read from.
+        result: Digest,
+        manifest: Digest,
+        finding: Digest,
+        reason: String,
+    },
+    /// A named person approves one resolved manifest and its program.
+    JobApproved {
+        result: Digest,
+        manifest: Digest,
+        program: Digest,
+    },
+    /// A named person attests one step of the qualification of a shop
+    /// machine with a machine profile and post, with a stored evidence file.
+    JobQualificationRecorded {
+        /// The result whose manifest the profile and post were read from.
+        result: Digest,
+        key: QualificationKey,
+        /// 1 to 4, in strict order.
+        step: u8,
+        evidence: Digest,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
+    /// A blank declared in the shop. Never changed: a changed blank is a new id.
+    StockDeclared {
+        stock: StockId,
+        digest: Digest,
+        spec: StockSpec,
+    },
+    /// A piece of workholding declared in the shop. Never changed.
+    FixtureDeclared {
+        fixture: FixtureId,
+        digest: Digest,
+        spec: FixtureSpec,
+    },
 }
 
 impl JobEvent {
@@ -285,9 +328,115 @@ impl JobEvent {
                 version, summary, ..
             } => vec![version, summary],
             Self::JobPipelineRecorded { content, .. } => content.artifacts().collect(),
-            Self::JobPipelineRechecked { .. } => Vec::new(),
+            Self::JobQualificationRecorded { evidence, .. } => vec![evidence],
+            Self::JobPipelineRechecked { .. }
+            | Self::JobFindingAccepted { .. }
+            | Self::JobApproved { .. }
+            | Self::StockDeclared { .. }
+            | Self::FixtureDeclared { .. } => Vec::new(),
         }
     }
+
+    /// What a named person does by this record, for the records only a
+    /// named person may make.
+    pub fn named_action(&self) -> Option<&'static str> {
+        match self {
+            Self::JobFindingAccepted { .. } => Some("accept a finding"),
+            Self::JobApproved { .. } => Some("approve a job for release"),
+            Self::JobQualificationRecorded { .. } => Some("record a qualification step"),
+            _ => None,
+        }
+    }
+}
+
+/// What a qualification step is for: one shop machine with one machine
+/// profile (id, version and digest), dialect and post version. A step counts
+/// only for exactly this key.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct QualificationKey {
+    /// The shop machine, as the job version names it.
+    pub machine: String,
+    pub machine_profile_id: String,
+    pub machine_profile_version: String,
+    pub machine_profile_digest: Digest,
+    pub dialect_id: String,
+    pub post_version: String,
+}
+
+impl QualificationKey {
+    pub fn new(machine: String, profile: ProfileIdentity) -> Self {
+        Self {
+            machine,
+            machine_profile_id: profile.machine_profile_id,
+            machine_profile_version: profile.machine_profile_version,
+            machine_profile_digest: profile.machine_profile_digest,
+            dialect_id: profile.dialect_id,
+            post_version: profile.post_version,
+        }
+    }
+
+    fn texts(&self) -> [(&'static str, &str); 5] {
+        [
+            ("shop machine", &self.machine),
+            ("machine profile id", &self.machine_profile_id),
+            ("machine profile version", &self.machine_profile_version),
+            ("dialect id", &self.dialect_id),
+            ("post version", &self.post_version),
+        ]
+    }
+}
+
+/// The four qualification steps, in order, with their names for people
+/// (`docs/06-cam-and-verification.md`, "Qualifying a machine and post").
+pub const QUALIFICATION_STEPS: [&str; 4] = [
+    "Decoder agreement on the fixed test suite",
+    "Supervised dry run in air at the machine",
+    "Standard test part cut in soft material",
+    "Measured inspection of the cut test part",
+];
+
+/// The refusal text for the actor who is not a named person.
+pub fn not_named(actor: &ActorId, action: &str) -> Error {
+    Error::invalid(
+        "approver",
+        format!(
+            "{actor} is not a declared approver in this tenant's sourcing policy, so cannot {action}; ask a person named in the policy"
+        ),
+    )
+}
+
+/// One accepted finding.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Acceptance {
+    pub result: Digest,
+    pub manifest: Digest,
+    pub finding: Digest,
+    pub reason: String,
+    pub by: ActorId,
+    pub at_ms: u64,
+}
+
+/// One approval of a manifest and program.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Approval {
+    pub result: Digest,
+    pub manifest: Digest,
+    pub program: Digest,
+    pub by: ActorId,
+    pub at_ms: u64,
+}
+
+/// One recorded qualification step.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QualificationStep {
+    pub result: Digest,
+    pub key: QualificationKey,
+    pub step: u8,
+    pub evidence: Digest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    pub by: ActorId,
+    pub at_ms: u64,
 }
 
 /// One imported job file.
@@ -374,6 +523,21 @@ pub struct JobState {
     pub jobs: BTreeMap<JobId, JobRecord>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub results: BTreeMap<Digest, ResultRecord>,
+    /// Accepted findings, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub acceptances: Vec<Acceptance>,
+    /// Approvals, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub approvals: Vec<Approval>,
+    /// Qualification steps, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub qualifications: Vec<QualificationStep>,
+    /// Blanks, in the shop tenant.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub stock: BTreeMap<StockId, StockRecord>,
+    /// Workholding, in the shop tenant.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fixtures: BTreeMap<FixtureId, FixtureRecord>,
 }
 
 fn recorded(env: &JobEnv, artifact: &Digest) -> Result<()> {
@@ -386,7 +550,91 @@ fn recorded(env: &JobEnv, artifact: &Digest) -> Result<()> {
 
 impl JobState {
     pub fn is_empty(&self) -> bool {
-        self.jobs.is_empty() && self.results.is_empty()
+        self.jobs.is_empty()
+            && self.results.is_empty()
+            && self.acceptances.is_empty()
+            && self.approvals.is_empty()
+            && self.qualifications.is_empty()
+            && self.stock.is_empty()
+            && self.fixtures.is_empty()
+    }
+
+    /// The acceptance of one finding of one manifest, if any.
+    pub fn acceptance(&self, manifest: &Digest, finding: &Digest) -> Option<&Acceptance> {
+        self.acceptances
+            .iter()
+            .find(|found| &found.manifest == manifest && &found.finding == finding)
+    }
+
+    /// Every approval of one manifest and program, oldest first.
+    pub fn approvals_of<'a>(
+        &'a self,
+        manifest: &'a Digest,
+        program: &'a Digest,
+    ) -> impl Iterator<Item = &'a Approval> {
+        self.approvals
+            .iter()
+            .filter(move |found| &found.manifest == manifest && &found.program == program)
+    }
+
+    /// The qualification steps recorded for one key, in step order.
+    pub fn qualification_steps<'a>(
+        &'a self,
+        key: &'a QualificationKey,
+    ) -> impl Iterator<Item = &'a QualificationStep> {
+        self.qualifications
+            .iter()
+            .filter(move |found| &found.key == key)
+    }
+
+    /// The next qualification step for a key, or none when all four are recorded.
+    pub fn next_step(&self, key: &QualificationKey) -> Option<u8> {
+        let done = self.qualification_steps(key).count();
+        (done < QUALIFICATION_STEPS.len()).then_some(done as u8 + 1)
+    }
+
+    pub fn stock_record(&self, stock: &StockId) -> Result<&StockRecord> {
+        self.stock
+            .get(stock)
+            .ok_or_else(|| Error::not_found("stock", stock))
+    }
+
+    pub fn fixture_record(&self, fixture: &FixtureId) -> Result<&FixtureRecord> {
+        self.fixtures
+            .get(fixture)
+            .ok_or_else(|| Error::not_found("fixture", fixture))
+    }
+
+    /// Checks who made a record, for the records only a named person may
+    /// make. Used before a record is written and again when it is replayed,
+    /// against the sourcing policy in force at that point.
+    pub fn check_actor(
+        &self,
+        record: &JobEvent,
+        actor: &ActorId,
+        sourcing: &SourcingState,
+    ) -> Result<()> {
+        let Some(action) = record.named_action() else {
+            return Ok(());
+        };
+        if !sourcing.is_approver(actor) {
+            return Err(not_named(actor, action));
+        }
+        if let JobEvent::JobApproved {
+            manifest, program, ..
+        } = record
+        {
+            if self
+                .approvals_of(manifest, program)
+                .any(|found| &found.by == actor)
+            {
+                return Err(Error::invalid(
+                    "approval",
+                    format!("{actor} has already approved this manifest and program"),
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub fn job(&self, job: &JobId) -> Result<&JobRecord> {
@@ -434,6 +682,20 @@ impl JobState {
                     return Err(Error::invalid("recheck", "it lists too many digests"));
                 }
             }
+            JobEvent::JobFindingAccepted { reason, .. } => {
+                check_text("acceptance reason", reason, MAX_STATEMENT_LEN)?;
+            }
+            JobEvent::JobQualificationRecorded { key, note, .. } => {
+                for (what, text) in key.texts() {
+                    check_text(what, text, MAX_FIELD_LEN)?;
+                }
+                if let Some(note) = note {
+                    check_text("qualification note", note, MAX_STATEMENT_LEN)?;
+                }
+            }
+            JobEvent::JobApproved { .. }
+            | JobEvent::StockDeclared { .. }
+            | JobEvent::FixtureDeclared { .. } => {}
         }
         Ok(())
     }
@@ -571,6 +833,221 @@ impl JobState {
                 }
                 Ok(())
             }
+            JobEvent::JobFindingAccepted {
+                result,
+                manifest,
+                finding,
+                reason,
+            } => self.check_acceptance(result, manifest, finding, reason),
+            JobEvent::JobApproved {
+                result,
+                manifest,
+                program,
+            } => {
+                let content = &self.result(result)?.content;
+                if &content.manifest != manifest {
+                    return Err(Error::invalid(
+                        "approval",
+                        format!("manifest {manifest} is not the manifest of result {result}"),
+                    ));
+                }
+                if let Some(stopped) = &content.stopped {
+                    return Err(Error::invalid(
+                        "approval",
+                        format!(
+                            "result {result} stopped at {}, so it has no program to approve",
+                            stopped.stage.as_str()
+                        ),
+                    ));
+                }
+                if content.digests.program.as_ref() != Some(program) {
+                    return Err(Error::invalid(
+                        "approval",
+                        format!("program {program} is not the program of result {result}"),
+                    ));
+                }
+                Ok(())
+            }
+            JobEvent::JobQualificationRecorded {
+                result,
+                key,
+                step,
+                evidence,
+                note,
+            } => self.check_qualification(env, result, key, *step, evidence, note.as_deref()),
+            JobEvent::StockDeclared {
+                stock,
+                digest,
+                spec,
+            } => {
+                if self.stock.contains_key(stock) {
+                    return Err(Error::invalid(
+                        "stock id",
+                        format!(
+                            "stock {stock} is already declared; a changed blank needs a new id"
+                        ),
+                    ));
+                }
+                if &canonical::digest(spec)? != digest {
+                    return Err(Error::invalid(
+                        "stock",
+                        "its digest is not the hash of its specification",
+                    ));
+                }
+                spec.validate()
+            }
+            JobEvent::FixtureDeclared {
+                fixture,
+                digest,
+                spec,
+            } => {
+                if self.fixtures.contains_key(fixture) {
+                    return Err(Error::invalid(
+                        "fixture id",
+                        format!(
+                            "fixture {fixture} is already declared; a changed fixture needs a new id"
+                        ),
+                    ));
+                }
+                if &canonical::digest(spec)? != digest {
+                    return Err(Error::invalid(
+                        "fixture",
+                        "its digest is not the hash of its specification",
+                    ));
+                }
+                spec.validate()
+            }
+        }
+    }
+
+    /// Why a finding of a result cannot be accepted, or `Ok` when it can.
+    /// The reason is checked by the caller.
+    pub fn acceptable(&self, result: &Digest, finding: &Digest) -> Result<&FindingRow> {
+        let content = &self.result(result)?.content;
+        if content.finding_counts.total() > content.findings.len() as u64 {
+            return Err(Error::invalid(
+                "finding",
+                format!(
+                    "result {result} has {} findings and records only the first {MAX_RECORDED_FINDINGS}, so they cannot be accepted one by one and it cannot be released; change the job so it has fewer findings",
+                    content.finding_counts.total()
+                ),
+            ));
+        }
+        let row = content
+            .findings
+            .iter()
+            .find(|row| &row.id == finding)
+            .ok_or_else(|| Error::not_found("finding", format!("{finding} of result {result}")))?;
+        if row.severity == "uncertain" {
+            return Err(Error::invalid(
+                "finding",
+                format!(
+                    "{finding} is uncertain, and an uncertain finding cannot be accepted; change the job so it does not arise"
+                ),
+            ));
+        }
+        if let Some(found) = self.acceptance(&content.manifest, finding) {
+            return Err(Error::invalid(
+                "finding",
+                format!(
+                    "{finding} of this manifest is already accepted, by {}",
+                    found.by
+                ),
+            ));
+        }
+        Ok(row)
+    }
+
+    fn check_acceptance(
+        &self,
+        result: &Digest,
+        manifest: &Digest,
+        finding: &Digest,
+        reason: &str,
+    ) -> Result<()> {
+        let content = &self.result(result)?.content;
+        if &content.manifest != manifest {
+            return Err(Error::invalid(
+                "acceptance",
+                format!("manifest {manifest} is not the manifest of result {result}"),
+            ));
+        }
+        check_text("acceptance reason", reason, MAX_STATEMENT_LEN)?;
+        self.acceptable(result, finding).map(|_| ())
+    }
+
+    fn check_qualification(
+        &self,
+        env: &JobEnv,
+        result: &Digest,
+        key: &QualificationKey,
+        step: u8,
+        evidence: &Digest,
+        note: Option<&str>,
+    ) -> Result<()> {
+        let content = &self.result(result)?.content;
+        let machine = self
+            .job(&content.job)?
+            .version(&content.version)
+            .and_then(|version| version.machine.as_ref());
+        match machine {
+            None => {
+                return Err(Error::invalid(
+                    "qualification",
+                    format!(
+                        "job {} names no shop machine (a bare manifest), so there is no machine to qualify",
+                        content.job
+                    ),
+                ))
+            }
+            Some(machine) if machine != &key.machine => {
+                return Err(Error::invalid(
+                    "qualification",
+                    format!(
+                        "it names shop machine {}, and the job of result {result} is on {machine}",
+                        key.machine
+                    ),
+                ))
+            }
+            Some(_) => {}
+        }
+        for (what, text) in key.texts() {
+            check_text(what, text, MAX_FIELD_LEN)?;
+        }
+        if let Some(note) = note {
+            check_text("qualification note", note, MAX_STATEMENT_LEN)?;
+        }
+        recorded(env, evidence)?;
+        if !(1..=QUALIFICATION_STEPS.len()).contains(&usize::from(step)) {
+            return Err(Error::invalid(
+                "qualification step",
+                format!("step {step} is not one of 1 to 4"),
+            ));
+        }
+        if self
+            .qualification_steps(key)
+            .any(|found| found.step == step)
+        {
+            return Err(Error::invalid(
+                "qualification step",
+                format!(
+                    "step {step} is already recorded for {} with this profile and post",
+                    key.machine
+                ),
+            ));
+        }
+        match self.next_step(key) {
+            Some(next) if next == step => Ok(()),
+            Some(next) => Err(Error::invalid(
+                "qualification step",
+                format!(
+                    "step {step} cannot be recorded before step {next}; the steps are recorded in order, 1 to 4"
+                ),
+            )),
+            None => Err(Error::invalid(
+                "qualification step",
+                "all four steps are already recorded",
+            )),
         }
     }
 
@@ -719,6 +1196,75 @@ impl JobState {
                         at_ms,
                     });
                 }
+            }
+            JobEvent::JobFindingAccepted {
+                result,
+                manifest,
+                finding,
+                reason,
+            } => self.acceptances.push(Acceptance {
+                result: result.clone(),
+                manifest: manifest.clone(),
+                finding: finding.clone(),
+                reason: reason.clone(),
+                by: actor.clone(),
+                at_ms,
+            }),
+            JobEvent::JobApproved {
+                result,
+                manifest,
+                program,
+            } => self.approvals.push(Approval {
+                result: result.clone(),
+                manifest: manifest.clone(),
+                program: program.clone(),
+                by: actor.clone(),
+                at_ms,
+            }),
+            JobEvent::JobQualificationRecorded {
+                result,
+                key,
+                step,
+                evidence,
+                note,
+            } => self.qualifications.push(QualificationStep {
+                result: result.clone(),
+                key: key.clone(),
+                step: *step,
+                evidence: evidence.clone(),
+                note: note.clone(),
+                by: actor.clone(),
+                at_ms,
+            }),
+            JobEvent::StockDeclared {
+                stock,
+                digest,
+                spec,
+            } => {
+                self.stock.insert(
+                    stock.clone(),
+                    StockRecord {
+                        digest: digest.clone(),
+                        spec: spec.clone(),
+                        by: actor.clone(),
+                        at_ms,
+                    },
+                );
+            }
+            JobEvent::FixtureDeclared {
+                fixture,
+                digest,
+                spec,
+            } => {
+                self.fixtures.insert(
+                    fixture.clone(),
+                    FixtureRecord {
+                        digest: digest.clone(),
+                        spec: spec.clone(),
+                        by: actor.clone(),
+                        at_ms,
+                    },
+                );
             }
         }
         Ok(())

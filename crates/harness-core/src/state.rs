@@ -583,6 +583,11 @@ impl TenantState {
             // Who signed it decides what an agent may do: design autonomy.
             self.products.check_actor(record, actor, self)?;
         }
+        if let EventKind::Job { record } = kind {
+            // Accept, approve and qualify are a named person's acts.
+            self.jobs
+                .check_actor(record, actor, &self.products.sourcing)?;
+        }
         self.check(kind)?;
         if let EventKind::Product { record } = kind {
             // Checks that need the event's own time (study wall time, gate pass time).

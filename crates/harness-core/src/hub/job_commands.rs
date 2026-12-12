@@ -39,7 +39,7 @@ pub(super) fn staff_only() -> ToolResult {
     )
 }
 
-fn no_engine() -> ToolResult {
+pub(super) fn no_engine() -> ToolResult {
     ToolResult::refusal(
         "This hub has no CAM engine, so jobs cannot be read or run.",
         "Run the command with lsh, which has the engine. Nothing was changed.",
@@ -154,6 +154,8 @@ impl Hub {
             shop: shop.map(|(_, shop)| shop),
             artifact: &artifact,
             engine: self.cam().map(CamEngine::revision),
+            cam: self.cam(),
+            actor: &context.actor,
         };
         Ok(Plan::new(match command {
             JobCommand::Import { bytes } => {
@@ -168,6 +170,14 @@ impl Hub {
             },
             JobCommand::Run { .. } | JobCommand::Recheck { .. } => {
                 return Err(Error::invalid("job command", "it runs on the engine path"));
+            }
+            command @ (JobCommand::AcceptFinding { .. }
+            | JobCommand::Approve { .. }
+            | JobCommand::Qualify { .. }
+            | JobCommand::DeclareStock { .. }
+            | JobCommand::DeclareFixture { .. }
+            | JobCommand::ShopRecords) => {
+                return self.plan_job_record(context, state, command);
             }
         }))
     }

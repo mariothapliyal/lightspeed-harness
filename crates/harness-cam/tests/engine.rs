@@ -220,6 +220,38 @@ fn a_spindle_too_weak_for_the_cut_gives_a_blocking_finding_the_hub_also_reads() 
 }
 
 #[test]
+fn the_profile_a_qualification_is_keyed_to_is_the_one_compile_gives() {
+    let (resolved, _) = resolve(&passing_fixture());
+    let manifest: JobManifest = serde_json::from_slice(&resolved).unwrap();
+    let compiled = manifest.compile().unwrap();
+    let profile = LocalCamEngine.profile(&resolved).unwrap();
+    // The release gate compares a qualification's profile digest with the
+    // compiled manifest's, so the two must be the same digest.
+    assert_eq!(
+        &profile.machine_profile_digest,
+        compiled.machine_profile_digest()
+    );
+    assert_eq!(profile.machine_profile_id, manifest.machine_profile_id);
+    assert_eq!(
+        profile.machine_profile_version,
+        manifest.machine_profile_version
+    );
+    assert_eq!(profile.dialect_id, manifest.dialect.dialect_id);
+    assert_eq!(profile.post_version, manifest.dialect.post_version);
+    // Weaker spindle limits are a different profile digest, so a
+    // qualification of one does not count for the other.
+    let (weak, _) = resolve(&failing_fixture());
+    assert_ne!(
+        LocalCamEngine
+            .profile(&weak)
+            .unwrap()
+            .machine_profile_digest,
+        profile.machine_profile_digest
+    );
+    assert!(LocalCamEngine.profile(b"{\"job_id\": 1}").is_err());
+}
+
+#[test]
 fn a_manifest_that_does_not_compile_stops_at_compile_with_its_reason() {
     let mut manifest = library_manifest(fixture_revision());
     manifest.spindle_limits.min_rpm = 50_000.0;

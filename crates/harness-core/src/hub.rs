@@ -43,6 +43,7 @@ use crate::verification::VerificationCommand;
 mod assembly_commands;
 mod design_commands;
 mod job_commands;
+mod job_record_commands;
 mod shop_commands;
 
 /// The media type the hub stores STEP geometry under.

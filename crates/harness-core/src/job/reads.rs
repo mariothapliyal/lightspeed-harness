@@ -5,11 +5,11 @@
 use serde::de::DeserializeOwned;
 use serde_json::{json, Map, Value};
 
-use super::engine::{ManifestSummary, Stage};
+use super::engine::{CamEngine, ManifestSummary, Stage};
 use super::records::{JobRecord, PipelineResult, ResultRecord, ToolCheck};
-use super::{tool_check, JobFile, MAX_RECORDED_FINDINGS};
+use super::{tool_check, JobFile, MAX_RECORDED_FINDINGS, QUALIFICATION_STEPS};
 use crate::error::Result;
-use crate::ids::{Digest, JobId};
+use crate::ids::{ActorId, Digest, JobId};
 use crate::result::ToolResult;
 use crate::state::TenantState;
 
@@ -21,6 +21,10 @@ pub struct ReadEnv<'a> {
     pub artifact: &'a dyn Fn(&Digest) -> Result<Vec<u8>>,
     /// The engine revision in force, if the hub has an engine.
     pub engine: Option<u32>,
+    /// The engine, if the hub has one.
+    pub cam: Option<&'a dyn CamEngine>,
+    /// Who reads, for the actions the answer says they may take.
+    pub actor: &'a ActorId,
 }
 
 impl ReadEnv<'_> {
@@ -367,7 +371,12 @@ pub fn result(env: &ReadEnv, id: &Digest) -> Result<ToolResult> {
                 "operation": finding.operation,
                 "move_index": finding.move_index,
                 "detail": details.get(finding.id.as_str()).cloned().unwrap_or(Value::Null),
-                "acceptance": Value::Null,
+                "acceptance": env.state.jobs.acceptance(&content.manifest, &finding.id).map(|found| json!({
+                    "by": found.by,
+                    "at_ms": found.at_ms,
+                    "reason": found.reason,
+                    "result": found.result,
+                })),
                 "cannot_accept": finding.severity == "uncertain",
                 "cannot_accept_text": (finding.severity == "uncertain").then_some(
                     "An uncertain finding cannot be accepted. Change the job so it does not arise."
@@ -410,6 +419,8 @@ pub fn result(env: &ReadEnv, id: &Digest) -> Result<ToolResult> {
         .iter()
         .map(|recheck| serde_json::to_value(recheck).unwrap_or(Value::Null))
         .collect();
+    let qualification = qualification_value(env, content)?;
+    let allowed = allowed_actions(env, id, content, &qualification);
     let mut result = ToolResult::success(format!("Result {id} of job {}: {text}.", content.job))
         .meta("result", id.as_str())
         .meta("job", content.job.as_str())
@@ -444,17 +455,155 @@ pub fn result(env: &ReadEnv, id: &Digest) -> Result<ToolResult> {
         .meta("engine_current", engine_current)
         .meta("rechecks", rechecks)
         .meta("recordings", serde_json::to_value(&record.recordings)?)
-        .meta(
-            "allowed",
-            json!([
-                {"action": "run", "allowed": true, "reason": Value::Null},
-                {"action": "recheck", "allowed": true, "reason": Value::Null},
-            ]),
-        );
+        .meta("approvals", approvals_value(env, content))
+        .meta("qualification", qualification)
+        .meta("allowed", allowed);
     for artifact in content.artifacts() {
         if !result.artifacts.contains(artifact) {
             result.artifacts.push(artifact.clone());
         }
     }
     Ok(result)
+}
+
+/// Every approval of a result's manifest and program, oldest first.
+fn approvals_value(env: &ReadEnv, content: &PipelineResult) -> Value {
+    let Some(program) = &content.digests.program else {
+        return json!([]);
+    };
+    Value::Array(
+        env.state
+            .jobs
+            .approvals_of(&content.manifest, program)
+            .map(|found| json!({"by": found.by, "at_ms": found.at_ms, "result": found.result}))
+            .collect(),
+    )
+}
+
+/// The qualification steps recorded for a result's shop machine, machine
+/// profile and post: what they are keyed to, each step, and the next.
+fn qualification_value(env: &ReadEnv, content: &PipelineResult) -> Result<Value> {
+    let machine = env
+        .state
+        .jobs
+        .job(&content.job)?
+        .version(&content.version)
+        .and_then(|version| version.machine.clone());
+    let Some(machine) = machine else {
+        return Ok(json!({
+            "status": "no_machine",
+            "status_text": "The job names no shop machine (a bare manifest), so there is no machine to qualify",
+        }));
+    };
+    let Some(cam) = env.cam else {
+        return Ok(json!({
+            "status": "unknown",
+            "status_text": "This hub has no CAM engine, so the machine profile cannot be read",
+        }));
+    };
+    let key =
+        super::QualificationKey::new(machine, cam.profile(&(env.artifact)(&content.manifest)?)?);
+    let recorded: Vec<_> = env.state.jobs.qualification_steps(&key).collect();
+    let steps: Vec<Value> = QUALIFICATION_STEPS
+        .iter()
+        .enumerate()
+        .map(|(index, title)| {
+            let number = index as u8 + 1;
+            let found = recorded.iter().find(|step| step.step == number);
+            json!({
+                "step": number,
+                "title": title,
+                "recorded": found.is_some(),
+                "by": found.map(|step| &step.by),
+                "at_ms": found.map(|step| step.at_ms),
+                "evidence": found.map(|step| &step.evidence),
+                "note": found.and_then(|step| step.note.as_ref()),
+            })
+        })
+        .collect();
+    let next = env.state.jobs.next_step(&key);
+    Ok(json!({
+        "status": if next.is_none() { "qualified" } else { "incomplete" },
+        "status_text": match next {
+            None => "All four steps are recorded for this shop machine, profile and post".to_owned(),
+            Some(step) => format!("{} of 4 steps recorded; step {step} is next", step - 1),
+        },
+        "key": key,
+        "steps": steps,
+        "next_step": next,
+    }))
+}
+
+fn action(name: &str, refusal: Option<String>) -> Value {
+    json!({"action": name, "allowed": refusal.is_none(), "reason": refusal})
+}
+
+/// The actions the hub would accept now from this reader, each with the
+/// reason when not.
+fn allowed_actions(
+    env: &ReadEnv,
+    id: &Digest,
+    content: &PipelineResult,
+    qualification: &Value,
+) -> Value {
+    let named = env.state.products.sourcing.is_approver(env.actor);
+    let person = |act: &str| {
+        (!named).then(|| {
+            format!(
+                "{} is not a declared approver in this tenant's sourcing policy, so cannot {act}",
+                env.actor
+            )
+        })
+    };
+    let accept = person("accept a finding").or_else(|| {
+        let total = content.finding_counts.total();
+        if total > content.findings.len() as u64 {
+            Some(format!(
+                "The result has {total} findings and records only the first {MAX_RECORDED_FINDINGS}, so they cannot be accepted one by one"
+            ))
+        } else if content
+            .findings
+            .iter()
+            .any(|row| env.state.jobs.acceptable(id, &row.id).is_ok())
+        {
+            None
+        } else {
+            Some("No finding of this result is open to acceptance: there are none, or each is accepted already or uncertain".to_owned())
+        }
+    });
+    let approve = person("approve a job for release").or_else(|| {
+        match (&content.stopped, &content.digests.program) {
+            (Some(stopped), _) => Some(format!(
+                "The result stopped at {}, so it has no program to approve",
+                stopped.stage.as_str()
+            )),
+            (None, None) => Some("The result has no program to approve".to_owned()),
+            (None, Some(program)) => env
+                .state
+                .jobs
+                .approvals_of(&content.manifest, program)
+                .any(|found| &found.by == env.actor)
+                .then(|| {
+                    format!(
+                        "{} has already approved this manifest and program",
+                        env.actor
+                    )
+                }),
+        }
+    });
+    let qualify =
+        person("record a qualification step").or_else(|| match qualification["status"].as_str() {
+            Some("incomplete") => None,
+            Some("qualified") => Some("All four steps are recorded".to_owned()),
+            _ => qualification["status_text"].as_str().map(str::to_owned),
+        });
+    let mut qualify = action("qualify", qualify);
+    qualify["step"] = qualification["next_step"].clone();
+    json!([
+        action("run", None),
+        action("recheck", None),
+        action("accept_finding", accept),
+        action("approve", approve),
+        qualify,
+    ])
 }

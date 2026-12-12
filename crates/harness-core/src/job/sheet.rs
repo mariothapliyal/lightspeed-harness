@@ -21,7 +21,7 @@ use super::records::LibraryEntry;
 use super::{library_changes, library_entry, NO_SHOP};
 use crate::canonical;
 use crate::error::Result;
-use crate::ids::Digest;
+use crate::ids::{Digest, FixtureId, StockId};
 use crate::result::ToolResult;
 
 /// The `format` word of a setup sheet.
@@ -201,28 +201,69 @@ pub fn setup_sheet(env: &ReadEnv, cam: &dyn CamEngine, id: &Digest) -> Result<To
         row("Release", NOT_RELEASED),
     ];
     let mut stock = engine["stock"].clone();
-    stock["record"] = Value::Null;
-    stock["record_material"] = Value::Null;
-    stock["record_text"] = json!(format!(
-        "The hub holds no stock records yet, so stock {} is not checked against a record: its material and size are the manifest's only.",
-        stock["record_id"].as_str().unwrap_or_default()
-    ));
+    let stock_id = stock["record_id"].as_str().unwrap_or_default().to_owned();
+    let stock_record = env.shop.and_then(|shop| {
+        StockId::parse(&stock_id)
+            .ok()
+            .and_then(|id| shop.jobs.stock.get(&id))
+    });
+    stock["record"] = stock_record.map_or(Value::Null, |record| {
+        json!({"stock": stock_id, "digest": record.digest, "size_text": record.spec.shape.text()})
+    });
+    stock["record_material"] = json!(stock_record.map(|record| &record.spec.material));
+    stock["record_text"] = json!(match (env.shop, stock_record) {
+        (None, _) => format!(
+            "No shop is set, so stock {stock_id} is not checked against a record: its material and size are the manifest's only."
+        ),
+        (Some(_), None) => format!(
+            "No stock record {stock_id} in the shop: its material and size are the manifest's only. Declare it before the job can be released."
+        ),
+        (Some(_), Some(record)) => format!(
+            "Stock record {stock_id}: {}, {}.",
+            record.spec.material,
+            record.spec.shape.text()
+        ),
+    });
     stock["cutting_material"] = engine["cutting_material"].clone();
     stock["cutting_material_text"] = json!(engine["cutting_material"]
         .as_str()
         .unwrap_or("Not declared in the manifest, so cutting forces were not checked"));
     stock["agreement"] = Value::Null;
-    stock["agreement_text"] = json!("Not compared: no stock record");
+    stock["agreement_text"] = json!(if stock_record.is_some() {
+        "Not compared on this sheet"
+    } else {
+        "Not compared: no stock record"
+    });
     let fixtures: Vec<Value> = engine["fixtures"]
         .as_array()
         .cloned()
         .unwrap_or_default()
         .into_iter()
         .map(|mut fixture| {
-            fixture["record"] = Value::Null;
-            fixture["kind"] = Value::Null;
-            fixture["description"] = Value::Null;
-            fixture["record_text"] = json!("No fixture record: the hub holds none yet");
+            let id = fixture["record_id"].as_str().unwrap_or_default().to_owned();
+            let record = env.shop.and_then(|shop| {
+                FixtureId::parse(&id)
+                    .ok()
+                    .and_then(|found| shop.jobs.fixtures.get(&found))
+            });
+            fixture["record"] = record.map_or(
+                Value::Null,
+                |record| json!({"fixture": id, "digest": record.digest}),
+            );
+            fixture["kind"] = json!(record.map(|record| record.spec.kind.title()));
+            fixture["description"] = json!(record.map(|record| &record.spec.description));
+            fixture["record_text"] = json!(match (env.shop, record) {
+                (None, _) =>
+                    format!("No shop is set, so fixture {id} is not checked against a record"),
+                (Some(_), None) => format!(
+                    "No fixture record {id} in the shop. Declare it before the job can be released."
+                ),
+                (Some(_), Some(record)) => format!(
+                    "Fixture record {id}: {}, {}.",
+                    record.spec.kind.title(),
+                    record.spec.description
+                ),
+            });
             fixture
         })
         .collect();

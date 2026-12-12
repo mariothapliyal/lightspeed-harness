@@ -10,8 +10,8 @@ use harness_core::canonical;
 use harness_core::error::{Error, Result};
 use harness_core::job::reads::quantity;
 use harness_core::job::{
-    AxisSpan, CamEngine, EngineRun, FindingRow, LibraryTool, ManifestSummary, OperationRef, Stage,
-    Stopped, TypedTool, WorkEstimate, WORK_CAP,
+    AxisSpan, CamEngine, EngineRun, FindingRow, LibraryTool, ManifestSummary, OperationRef,
+    ProfileIdentity, Stage, Stopped, TypedTool, WorkEstimate, WORK_CAP,
 };
 use harness_core::research::Number;
 use harness_cutting::MaterialToolSection;
@@ -286,6 +286,19 @@ impl CamEngine for LocalCamEngine {
                 .map(|material| material.name.clone()),
             verification_subdivisions: manifest.verification_subdivisions,
             display: display(&manifest),
+        })
+    }
+
+    fn profile(&self, manifest: &[u8]) -> Result<ProfileIdentity> {
+        let manifest = parse(manifest)?;
+        Ok(ProfileIdentity {
+            machine_profile_digest: manifest
+                .machine_profile_digest()
+                .map_err(|error| invalid("job manifest", error))?,
+            machine_profile_id: manifest.machine_profile_id,
+            machine_profile_version: manifest.machine_profile_version,
+            dialect_id: manifest.dialect.dialect_id,
+            post_version: manifest.dialect.post_version,
         })
     }
 

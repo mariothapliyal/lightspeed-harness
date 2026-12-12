@@ -25,17 +25,20 @@ pub mod records;
 pub mod release;
 pub mod reports;
 pub mod sheet;
+pub mod stock;
 
 pub use engine::{
-    AxisSpan, CamEngine, EngineRun, LibraryTool, ManifestSummary, OperationRef, Stage, Stopped,
-    StructuralSection, TypedTool, WorkEstimate,
+    AxisSpan, CamEngine, EngineRun, LibraryTool, ManifestSummary, OperationRef, ProfileIdentity,
+    Stage, Stopped, StructuralSection, TypedTool, WorkEstimate,
 };
 pub use records::{
-    library_digest, FindingCounts, JobEnv, JobEvent, JobRecord, JobState, JobVersion, LibraryEntry,
-    LibraryToolRef, MeasurementRef, PipelineResult, ResultRecord, StageRecord, ToolCheck,
-    ToolCheckRow, WorkRecord, MAX_LIBRARY_TOOLS, MAX_RECORDED_FINDINGS,
+    library_digest, Acceptance, Approval, FindingCounts, JobEnv, JobEvent, JobRecord, JobState,
+    JobVersion, LibraryEntry, LibraryToolRef, MeasurementRef, PipelineResult, QualificationKey,
+    QualificationStep, ResultRecord, StageRecord, ToolCheck, ToolCheckRow, WorkRecord,
+    MAX_LIBRARY_TOOLS, MAX_RECORDED_FINDINGS, QUALIFICATION_STEPS,
 };
 pub use reports::{Facts, FindingRow, ReportDigests};
+pub use stock::{FixtureKind, FixtureRecord, FixtureSpec, StockRecord, StockShape, StockSpec};
 
 use records::{check_tool_count, check_tool_ref};
 
@@ -78,6 +81,31 @@ pub enum JobCommand {
     ShowResult { result: Digest },
     /// The setup sheet of one pipeline result. Writes nothing.
     SetupSheet { result: Digest },
+    /// A named person accepts one blocking finding of a result, with a reason.
+    AcceptFinding {
+        result: Digest,
+        finding: Digest,
+        reason: String,
+    },
+    /// A named person approves a result's manifest and program.
+    Approve { result: Digest },
+    /// A named person records one qualification step for the shop machine
+    /// of a result's job and the machine profile and post of its manifest.
+    Qualify {
+        result: Digest,
+        step: u8,
+        evidence: Digest,
+        note: Option<String>,
+    },
+    /// Declares a blank in the shop.
+    DeclareStock { stock: StockId, spec: StockSpec },
+    /// Declares a piece of workholding in the shop.
+    DeclareFixture {
+        fixture: FixtureId,
+        spec: FixtureSpec,
+    },
+    /// The shop's stock and fixture records. Writes nothing.
+    ShopRecords,
 }
 
 impl JobCommand {
@@ -90,6 +118,12 @@ impl JobCommand {
             Self::Show { .. } => "job.show",
             Self::ShowResult { .. } => "job.result",
             Self::SetupSheet { .. } => "job.setup_sheet",
+            Self::AcceptFinding { .. } => "job.accept_finding",
+            Self::Approve { .. } => "job.approve",
+            Self::Qualify { .. } => "job.qualify",
+            Self::DeclareStock { .. } => "job.declare_stock",
+            Self::DeclareFixture { .. } => "job.declare_fixture",
+            Self::ShopRecords => "job.shop_records",
         }
     }
 
@@ -114,6 +148,12 @@ pub const COMMAND_KINDS: &[&str] = &[
     "job.show",
     "job.result",
     "job.setup_sheet",
+    "job.accept_finding",
+    "job.approve",
+    "job.qualify",
+    "job.declare_stock",
+    "job.declare_fixture",
+    "job.shop_records",
 ];
 
 /// The refusal text when no shop tenant is configured.

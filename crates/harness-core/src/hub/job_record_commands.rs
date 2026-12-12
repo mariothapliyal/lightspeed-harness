@@ -1,0 +1,325 @@
+//! The records the release gate reads: acceptances, approvals and
+//! qualification steps in the workspace, and stock and fixtures in the shop.
+//!
+//! Accept, approve and qualify are a named person's acts: an approver in the
+//! tenant's sourcing policy. The rule is checked here, so the refusal comes
+//! first, and again by `TenantState::apply_entry` on write and on replay.
+//! None of these records holds or makes program text.
+
+use serde_json::Value;
+
+use super::{Context, Hub, Plan};
+use crate::canonical;
+use crate::error::{Error, Result};
+use crate::event::EventKind;
+use crate::ids::{ActorId, TenantId};
+use crate::job::records::not_named;
+use crate::job::{
+    CamEngine, FindingCounts, JobCommand, JobEvent, PipelineResult, QualificationKey,
+    QUALIFICATION_STEPS,
+};
+use crate::result::ToolResult;
+use crate::state::TenantState;
+
+/// The refusal when stock or a fixture is declared outside the shop.
+fn not_the_shop(what: &str, shop: Option<&TenantId>, tenant: &TenantId) -> ToolResult {
+    match shop {
+        None => ToolResult::refusal(
+            format!("{what} is declared in the shop tenant, and no shop is set. Nothing was recorded."),
+            "Set the shop tenant in the app's Settings, or pass --shop to lsh, then declare it as the shop.",
+        ),
+        Some(shop) => ToolResult::refusal(
+            format!("{what} is declared in the shop tenant, {shop}, not in {tenant}. Nothing was recorded."),
+            format!("Declare it as tenant {shop}, where the tools and machines are."),
+        ),
+    }
+}
+
+fn named(state: &TenantState, actor: &ActorId, action: &str) -> Result<()> {
+    if state.products.sourcing.is_approver(actor) {
+        Ok(())
+    } else {
+        Err(not_named(actor, action))
+    }
+}
+
+/// The shop machine of a result's job version, or the refusal.
+pub(crate) fn shop_machine<'a>(
+    state: &'a TenantState,
+    content: &PipelineResult,
+) -> Result<&'a str> {
+    state
+        .jobs
+        .job(&content.job)?
+        .version(&content.version)
+        .and_then(|version| version.machine.as_deref())
+        .ok_or_else(|| {
+            Error::invalid(
+                "qualification",
+                format!(
+                    "job {} names no shop machine (a bare manifest), so there is no machine to qualify",
+                    content.job
+                ),
+            )
+        })
+}
+
+/// The qualification key of a result: its job's shop machine, and the
+/// machine profile and post its stored manifest gives.
+pub(crate) fn qualification_key(
+    cam: &dyn CamEngine,
+    state: &TenantState,
+    content: &PipelineResult,
+    manifest: &[u8],
+) -> Result<QualificationKey> {
+    let machine = shop_machine(state, content)?.to_owned();
+    Ok(QualificationKey::new(machine, cam.profile(manifest)?))
+}
+
+/// What is still open on a result, in words, from its open finding counts.
+fn still_open(open: FindingCounts) -> Vec<String> {
+    let mut words = Vec::new();
+    if open.blocking > 0 {
+        words.push(format!(
+            "{} blocking finding(s) of this manifest are not accepted.",
+            open.blocking
+        ));
+    }
+    if open.uncertain > 0 {
+        words.push(format!(
+            "{} uncertain finding(s) cannot be accepted, so this manifest cannot be released.",
+            open.uncertain
+        ));
+    }
+    words
+}
+
+/// The finding counts of a result not yet accepted for its manifest.
+pub(crate) fn open_counts(state: &TenantState, content: &PipelineResult) -> FindingCounts {
+    let accepted = content
+        .findings
+        .iter()
+        .filter(|row| state.jobs.acceptance(&content.manifest, &row.id).is_some())
+        .count() as u64;
+    FindingCounts {
+        blocking: content.finding_counts.blocking.saturating_sub(accepted),
+        uncertain: content.finding_counts.uncertain,
+    }
+}
+
+impl Hub {
+    pub(super) fn plan_job_record(
+        &self,
+        context: &Context,
+        state: &TenantState,
+        command: JobCommand,
+    ) -> Result<Plan> {
+        let actor = &context.actor;
+        match command {
+            JobCommand::AcceptFinding {
+                result,
+                finding,
+                reason,
+            } => {
+                named(state, actor, "accept a finding")?;
+                let content = &state.jobs.result(&result)?.content;
+                let row = state.jobs.acceptable(&result, &finding)?;
+                let record = JobEvent::JobFindingAccepted {
+                    result: result.clone(),
+                    manifest: content.manifest.clone(),
+                    finding: finding.clone(),
+                    reason: reason.clone(),
+                };
+                let mut reply = ToolResult::success(format!(
+                    "Accepted finding {finding} ({} {}) of job {} for manifest {}, as {actor}: {}",
+                    row.severity,
+                    row.code,
+                    content.job,
+                    content.manifest,
+                    reason.trim()
+                ))
+                .meta("result", result.as_str())
+                .meta("manifest", content.manifest.as_str())
+                .meta("finding", finding.as_str())
+                .meta("by", actor.as_str())
+                .next("The acceptance holds for this manifest only. A new run with a changed manifest needs its findings accepted again.");
+                // Counted with this acceptance, which is not recorded yet.
+                let mut open = open_counts(state, content);
+                open.blocking = open.blocking.saturating_sub(1);
+                reply.findings = still_open(open);
+                Ok(Plan::new(reply).event(EventKind::Job { record }))
+            }
+            JobCommand::Approve { result } => {
+                named(state, actor, "approve a job for release")?;
+                let content = &state.jobs.result(&result)?.content;
+                let Some(program) = content
+                    .digests
+                    .program
+                    .clone()
+                    .filter(|_| content.stopped.is_none())
+                else {
+                    return Err(Error::invalid(
+                        "approval",
+                        format!(
+                            "result {result} stopped at {}, so it has no program to approve",
+                            content
+                                .stopped
+                                .as_ref()
+                                .map_or("post", |stopped| stopped.stage.as_str())
+                        ),
+                    ));
+                };
+                let record = JobEvent::JobApproved {
+                    result: result.clone(),
+                    manifest: content.manifest.clone(),
+                    program: program.clone(),
+                };
+                let mut reply = ToolResult::success(format!(
+                    "Approved job {}: manifest {} and program {}, as {actor}.",
+                    content.job, content.manifest, program
+                ))
+                .meta("result", result.as_str())
+                .meta("manifest", content.manifest.as_str())
+                .meta("program", program.as_str())
+                .meta("by", actor.as_str())
+                .next("The approval holds for this manifest and program only. A new run with a changed manifest needs approving again.");
+                reply.findings = still_open(open_counts(state, content));
+                Ok(Plan::new(reply).event(EventKind::Job { record }))
+            }
+            JobCommand::Qualify {
+                result,
+                step,
+                evidence,
+                note,
+            } => {
+                named(state, actor, "record a qualification step")?;
+                let Some(cam) = self.cam.as_deref() else {
+                    return Ok(Plan::new(super::job_commands::no_engine()));
+                };
+                let content = &state.jobs.result(&result)?.content;
+                let manifest = self.stored_report(context, state, &content.manifest)?;
+                let key = qualification_key(cam, state, content, &manifest)?;
+                let title = usize::from(step)
+                    .checked_sub(1)
+                    .and_then(|index| QUALIFICATION_STEPS.get(index))
+                    .copied()
+                    .unwrap_or("not a step");
+                let next = match step {
+                    1..=3 => format!(
+                        "Record step {} next: {}.",
+                        step + 1,
+                        QUALIFICATION_STEPS[usize::from(step)]
+                    ),
+                    _ => {
+                        "All four steps are recorded for this machine, profile and post.".to_owned()
+                    }
+                };
+                let reply = ToolResult::success(format!(
+                    "Recorded qualification step {step} of 4 ({title}) for shop machine {} with profile {} version {} and post {} {}, as {actor}.",
+                    key.machine,
+                    key.machine_profile_id,
+                    key.machine_profile_version,
+                    key.dialect_id,
+                    key.post_version
+                ))
+                .artifact(evidence.clone())
+                .meta("result", result.as_str())
+                .meta("step", step)
+                .meta("evidence", evidence.as_str())
+                .meta("key", serde_json::to_value(&key)?)
+                .meta("by", actor.as_str())
+                .next(next);
+                let record = JobEvent::JobQualificationRecorded {
+                    result,
+                    key,
+                    step,
+                    evidence,
+                    note,
+                };
+                Ok(Plan::new(reply).event(EventKind::Job { record }))
+            }
+            JobCommand::DeclareStock { stock, spec } => {
+                if self.shop.as_ref() != Some(&context.tenant) {
+                    return Ok(Plan::new(not_the_shop(
+                        "Stock",
+                        self.shop.as_ref(),
+                        &context.tenant,
+                    )));
+                }
+                spec.validate()?;
+                let digest = canonical::digest(&spec)?;
+                let reply = ToolResult::success(format!(
+                    "Declared stock {stock}: {}, {}.",
+                    spec.material,
+                    spec.shape.text()
+                ))
+                .meta("stock", stock.as_str())
+                .meta("digest", digest.as_str())
+                .next("A job names it by this id as its stock record_id.");
+                Ok(Plan::new(reply).event(EventKind::Job {
+                    record: JobEvent::StockDeclared {
+                        stock,
+                        digest,
+                        spec,
+                    },
+                }))
+            }
+            JobCommand::DeclareFixture { fixture, spec } => {
+                if self.shop.as_ref() != Some(&context.tenant) {
+                    return Ok(Plan::new(not_the_shop(
+                        "A fixture",
+                        self.shop.as_ref(),
+                        &context.tenant,
+                    )));
+                }
+                spec.validate()?;
+                let digest = canonical::digest(&spec)?;
+                let reply = ToolResult::success(format!(
+                    "Declared fixture {fixture}: {}, {}.",
+                    spec.kind.title(),
+                    spec.description
+                ))
+                .meta("fixture", fixture.as_str())
+                .meta("digest", digest.as_str())
+                .next("A job names it by this id as a fixture record_id.");
+                Ok(Plan::new(reply).event(EventKind::Job {
+                    record: JobEvent::FixtureDeclared {
+                        fixture,
+                        digest,
+                        spec,
+                    },
+                }))
+            }
+            JobCommand::ShopRecords => {
+                let stock: Vec<Value> = state
+                    .jobs
+                    .stock
+                    .iter()
+                    .map(|(id, record)| record.view(id.as_str()))
+                    .collect();
+                let fixtures: Vec<Value> = state
+                    .jobs
+                    .fixtures
+                    .iter()
+                    .map(|(id, record)| record.view(id.as_str()))
+                    .collect();
+                Ok(Plan::new(
+                    ToolResult::success(format!(
+                        "{} stock record(s) and {} fixture record(s) in {}.",
+                        stock.len(),
+                        fixtures.len(),
+                        context.tenant
+                    ))
+                    .meta("tenant", context.tenant.as_str())
+                    .meta("is_shop", self.shop.as_ref() == Some(&context.tenant))
+                    .meta("stock", stock)
+                    .meta("fixtures", fixtures),
+                ))
+            }
+            other => Err(Error::invalid(
+                "job command",
+                format!("{} is not a record command", other.kind()),
+            )),
+        }
+    }
+}

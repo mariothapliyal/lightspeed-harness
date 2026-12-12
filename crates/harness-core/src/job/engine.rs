@@ -142,6 +142,19 @@ pub struct ManifestSummary {
     pub display: serde_json::Value,
 }
 
+/// The machine profile and post of a resolved manifest, as the release gate
+/// compares them with a qualification record (condition 6).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileIdentity {
+    pub machine_profile_id: String,
+    pub machine_profile_version: String,
+    /// The digest the compiled manifest gives its machine profile and
+    /// spindle limits.
+    pub machine_profile_digest: Digest,
+    pub dialect_id: String,
+    pub post_version: String,
+}
+
 /// The size of a run, worked out after compile and before verify.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkEstimate {
@@ -226,6 +239,10 @@ pub trait CamEngine: Send + Sync {
 
     /// Parses a manifest and summarises it. Does not compile it.
     fn read(&self, manifest: &[u8]) -> Result<ManifestSummary>;
+
+    /// The machine profile and post of a manifest, with the profile digest
+    /// exactly as compile gives it. Does not compile the manifest.
+    fn profile(&self, manifest: &[u8]) -> Result<ProfileIdentity>;
 
     /// Adds the library tools to a manifest and returns its canonical bytes,
     /// whose SHA-256 is the manifest digest.

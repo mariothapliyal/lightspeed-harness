@@ -471,6 +471,12 @@ fn canonical_digest<T: Serialize>(value: &T) -> Result<Digest, CompileError> {
 }
 
 impl JobManifest {
+    /// The digest of the machine profile and spindle limits, as compile
+    /// gives it to the compiled manifest. A qualification record names it.
+    pub fn machine_profile_digest(&self) -> Result<Digest, CompileError> {
+        canonical_digest(&(&self.machine_profile, &self.spindle_limits))
+    }
+
     /// Validates every declaration with zero defaults and produces a deterministic [`CompiledManifest`].
     pub fn compile(&self) -> Result<CompiledManifest, CompileError> {
         check_identifier("job_id", &self.job_id)?;
@@ -800,8 +806,7 @@ impl JobManifest {
         let canonical_bytes =
             canonical::to_bytes(self).map_err(|e| CompileError::Canonical(e.to_string()))?;
         let manifest_digest = Digest::of(&canonical_bytes);
-        let machine_profile_digest =
-            canonical_digest(&(&self.machine_profile, &self.spindle_limits))?;
+        let machine_profile_digest = self.machine_profile_digest()?;
         let tools_digest = canonical_digest(&self.tools)?;
         let stock_digest = canonical_digest(&self.stock)?;
         let fixtures_digest = canonical_digest(&(&self.fixtures, &self.allowed_body_contacts))?;
