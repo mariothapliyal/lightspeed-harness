@@ -1,7 +1,7 @@
 ---
 title: "Harness: open questions"
 status: Current
-last_updated_utc: "2026-12-10"
+last_updated_utc: "2026-12-12"
 ---
 
 # Open questions
@@ -69,6 +69,8 @@ Items that need Mario's decision, outside advice or more evidence. Nothing here 
 | 3ap | Should the Mac app's offer sheet require a GST basis when no price is typed? ([limits of the Mac app](19-product-development.md#limits-of-the-mac-app)) | Today it requires one only when a price is typed, because the app records offers with the price not stated |
 | 3aq | Should the choices the core fixes of the final review made be overruled? ([limits of gates](19-product-development.md#limits-of-gates)) | Today a `pilot` finding with no result binds its acceptance to the requirement digest; an acceptance with no `about` replays and counts for nothing; a duplicate structural report is refused; an import row for an item already on a parent line is refused; the packet's cost column keeps the stored measure name |
 | 3ar | The eight [tool management decisions](20-tool-management.md#decisions-for-mario): where tool capacity lives, tool number versus pocket, life on the serial, measurement before use, life limits before use, DFM reading the library, loading a worn tool, who returns a tool to service | Each has a default, and the built code follows it |
+| 3as | The fourteen [jobs and setup sheet decisions](21-jobs-and-setup-sheets.md#decisions-for-mario): where jobs and qualification live, who records qualification, typed tools, failed runs, who accepts and approves, autonomy level, older versions, stock size, the run cap, the sheet before release, spindle nose and stiffness, bare manifests, staff only | Each has a default. Nothing is built yet |
+| 3at | May machine qualification steps be recorded from the Mac app before phase 5 qualifies a real machine? ([jobs and setup sheets](21-jobs-and-setup-sheets.md#decisions-for-mario), decision 3) | The four recorded steps are what lets the release gate pass condition 6. The design's default lets a named person record them, each with a stored evidence file and in strict order, but the hub cannot tell whether the evidence shows a real dry run, test cut and inspection |
 
 ## Needs evidence
 

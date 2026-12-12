@@ -1,7 +1,7 @@
 ---
 title: "Lightspeed engineering harness"
 status: Current
-last_updated_utc: "2026-12-11"
+last_updated_utc: "2026-12-12"
 ---
 
 # Design documentation
@@ -10,7 +10,7 @@ Want to run the harness? Start with [Getting started](getting-started.md).
 
 These documents plan the engineering-agent harness for Lightspeed OS: the software that lets AI agents design, check, quote, plan and release machined parts, and develop whole products, for our own R&D and for customers' agents.
 
-**Status: phases 0–2, multi-axis engine steps 1–3 (`crates/harness-kinematics`), the phase 4 / step 4 3-axis CAM, ISO post/decode and release-gate library (`crates/harness-cam`), cutting maths, the R&D harness records, run ledger steps 1–7 (plus step 8 tooling), FieldCraft steps 1–3, the Python runner and workers, and product development steps 1–10, 3b and 11 (the gateway tools and the Mac app Products screens) are built. Product development steps 12 and 13 are not started. [Tool management](20-tool-management.md) steps 1 to 9 and a Mac app Tools section are built on a branch, with its decisions pending. No real model and no real FieldCraft run has been used ([limits of proof](19-product-development.md#limits-of-proof)).** No design decision here is final until Mario approves it.
+**Status: phases 0–2, multi-axis engine steps 1–3 (`crates/harness-kinematics`), the phase 4 / step 4 3-axis CAM, ISO post/decode and release-gate library (`crates/harness-cam`), cutting maths, the R&D harness records, run ledger steps 1–7 (plus step 8 tooling), FieldCraft steps 1–3, the Python runner and workers, and product development steps 1–10, 3b and 11 (the gateway tools and the Mac app Products screens) are built. Product development steps 12 and 13 are not started. [Tool management](20-tool-management.md) steps 1 to 9 and a Mac app Tools section are built on a branch, with its decisions pending. [Jobs and setup sheets](21-jobs-and-setup-sheets.md), which puts `harness-cam` jobs, the release gate and setup sheets into the hub and the Mac app, is design only. No real model and no real FieldCraft run has been used ([limits of proof](19-product-development.md#limits-of-proof)).** No design decision here is final until Mario approves it.
 
 ## What a harness is
 
@@ -40,6 +40,7 @@ A model on its own only produces text. A harness is everything around it that tu
 | 18 | [FieldCraft analysis](18-fieldcraft.md) | How does part and fixture analysis feed R&D, DFM, workholding and planning? |
 | 19 | [Product development](19-product-development.md) | How does a whole product go from an idea, through text-to-CAD, sourcing and cost, to a built and tested unit? |
 | 20 | [Tool management](20-tool-management.md) | Which cutting tools does the shop hold, how are they measured, loaded and worn, and how does the engine get them? |
+| 21 | [Jobs and setup sheets](21-jobs-and-setup-sheets.md) | How does a job file become a checked, released program and a setup sheet, from the Mac app? |
 
 ## Research behind the design
 
