@@ -45,7 +45,7 @@ pub const MAX_JOB_FILE_BYTES: usize = 1024 * 1024;
 pub const GRID_CAP: u64 = 2_000_000;
 /// The largest work estimate a run may have: cells times moves times
 /// verification subdivisions, twice for stage 8. Set by measurement: see page 21.
-pub const WORK_CAP: f64 = 2.0e11;
+pub const WORK_CAP: f64 = 1.5e11;
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "kind", content = "arguments", rename_all = "snake_case")]

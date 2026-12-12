@@ -1,0 +1,394 @@
+//! The CAM engine the hub calls in process ([`harness_core::job::CamEngine`]).
+//!
+//! It runs the stages one at a time, stops at the first that fails, and
+//! hands back each stored report as JSON bytes. It never hands back the
+//! program text: there is no program before release. Its findings and facts
+//! are read from the stage outputs directly, so the hub's own reading of the
+//! stored reports is a second, independent one.
+
+use harness_core::canonical;
+use harness_core::error::{Error, Result};
+use harness_core::job::reads::quantity;
+use harness_core::job::{
+    AxisSpan, CamEngine, EngineRun, FindingRow, LibraryTool, ManifestSummary, OperationRef, Stage,
+    Stopped, TypedTool, WorkEstimate,
+};
+use harness_core::research::Number;
+use harness_cutting::MaterialToolSection;
+use serde_json::{json, Value};
+
+use crate::engine_revision::ENGINE_REVISION;
+use crate::manifest::{
+    CompiledManifest, JobManifest, StockBlankShape, Strategy3Axis, ToolDeclaration,
+};
+use crate::plan::{plan_job, PlannedJob};
+use crate::verify::CamFinding;
+use crate::{compare_decoded_to_plan, decode_program, post_program, reverify_decoded, verify_plan};
+
+/// The most cells the stock grid code accepts (`harness-kinematics`).
+const MAX_GRID_CELLS: u64 = 1 << 22;
+
+/// The engine `lsh` gives the hub.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LocalCamEngine;
+
+fn invalid(what: &'static str, error: impl std::fmt::Display) -> Error {
+    Error::invalid(what, error.to_string())
+}
+
+fn parse(bytes: &[u8]) -> Result<JobManifest> {
+    serde_json::from_slice(bytes).map_err(|error| invalid("job manifest", error))
+}
+
+fn word<T: serde::Serialize>(value: &T) -> String {
+    match serde_json::to_value(value) {
+        Ok(Value::String(text)) => text,
+        _ => String::new(),
+    }
+}
+
+fn mm(value: f64) -> Value {
+    quantity(value, "mm")
+}
+
+fn strategy_word(strategy: &Strategy3Axis) -> &'static str {
+    match strategy {
+        Strategy3Axis::Face { .. } => "Face",
+        Strategy3Axis::PocketRect { .. } => "Rectangular pocket",
+        Strategy3Axis::ContourRect { .. } => "Rectangular contour",
+        Strategy3Axis::Drill { .. } => "Drill",
+    }
+}
+
+fn display(manifest: &JobManifest) -> Value {
+    let limits = &manifest.spindle_limits;
+    let header = json!([
+        {"label": "Machine profile", "value": format!("{} version {}", manifest.machine_profile_id, manifest.machine_profile_version)},
+        {"label": "Controller", "value": format!("{} (post {})", manifest.dialect.dialect_id, manifest.dialect.post_version)},
+        {"label": "Work offset", "value": manifest.dialect.work_coordinate_code},
+        {"label": "Material", "value": manifest.material_cutting.as_ref().map_or("Not declared, so cutting forces are not checked", |m| m.name.as_str())},
+        {"label": "Spindle", "value": format!("{} to {} rpm, {} kW, {} N·m", limits.min_rpm, limits.max_rpm, limits.max_power_kw, limits.max_torque_nm)},
+        {"label": "Verification subdivisions", "value": manifest.verification_subdivisions},
+    ]);
+    let stock = &manifest.stock;
+    let shape = match &stock.shape {
+        StockBlankShape::Box { outer, .. } => {
+            let [min, max] = outer;
+            json!({"kind": "box", "text": format!(
+                "Box {} by {} by {} mm",
+                max.0 - min.0, max.1 - min.1, max.2 - min.2
+            )})
+        }
+        StockBlankShape::RoundBar { .. } => json!({"kind": "round_bar", "text": "Round bar"}),
+    };
+    let stock = json!({
+        "record_id": stock.record_id,
+        "shape": shape,
+        "divisions": stock.divisions,
+        "cells": stock.divisions.iter().map(|&n| u64::from(n)).product::<u64>(),
+        "refinement": stock.refinement.map(|r| json!({"band": mm(r.band_mm), "max_cell": mm(r.max_cell_mm)})),
+    });
+    let fixtures: Vec<Value> = manifest
+        .fixtures
+        .iter()
+        .map(|fixture| {
+            json!({
+                "record_id": fixture.record_id,
+                "frame": word(&fixture.frame),
+                "min_mm": [fixture.min_mm.0, fixture.min_mm.1, fixture.min_mm.2],
+                "max_mm": [fixture.max_mm.0, fixture.max_mm.1, fixture.max_mm.2],
+                "allow_stock_contact": fixture.allow_stock_contact,
+            })
+        })
+        .collect();
+    let tools: Vec<Value> = manifest
+        .tools
+        .iter()
+        .map(|tool| {
+            json!({
+                "record_id": tool.record_id,
+                "source": "typed",
+                "station": tool.tool_number,
+                "diameter": mm(tool.nominal_diameter_mm),
+                "flutes": tool.flutes,
+                "gauge_length": mm(tool.gauge_length_mm),
+                "cutting_length": mm(tool.cutter.cutting_length_mm),
+                "structural_sections": tool.structural_sections.len(),
+            })
+        })
+        .collect();
+    let operations: Vec<Value> = manifest
+        .operations
+        .iter()
+        .map(|op| {
+            json!({
+                "id": op.id,
+                "tool_record_id": op.tool_record_id,
+                "strategy": serde_json::to_value(&op.strategy).ok().and_then(|v| v.get("kind").cloned()),
+                "strategy_text": strategy_word(&op.strategy),
+                "max_deflection": op.cutting.max_deflection_mm.map(mm),
+            })
+        })
+        .collect();
+    json!({
+        "header": header,
+        "stock": stock,
+        "fixtures": fixtures,
+        "tools": tools,
+        "operations": operations,
+    })
+}
+
+fn section(section: &harness_core::job::StructuralSection) -> MaterialToolSection {
+    MaterialToolSection {
+        length_mm: section.length_mm.get(),
+        diameter_mm: section.diameter_mm.get(),
+        youngs_modulus_gpa: section.youngs_modulus_gpa.get(),
+        poissons_ratio: section.poissons_ratio.get(),
+    }
+}
+
+/// An upper bound on the stock grid cells, from the declaration alone.
+fn cell_bound(manifest: &JobManifest) -> u64 {
+    let stock = &manifest.stock;
+    let divisions = stock.divisions.map(u64::from);
+    let per_axis: [u64; 3] = match (&stock.shape, stock.refinement) {
+        (StockBlankShape::Box { outer, .. }, Some(refinement)) if refinement.max_cell_mm > 0.0 => {
+            let [min, max] = outer;
+            let extent = [max.0 - min.0, max.1 - min.1, max.2 - min.2];
+            std::array::from_fn(|i| {
+                let band = (8.0 * refinement.band_mm).min(extent[i]).max(0.0);
+                let fine = (2.0 * band / refinement.max_cell_mm).ceil();
+                // Saturating: a silly declaration gives the largest bound, which is refused.
+                2 * (divisions[i] + 12)
+                    + if fine.is_finite() {
+                        fine as u64
+                    } else {
+                        u64::MAX / 8
+                    }
+            })
+        }
+        _ => divisions,
+    };
+    per_axis
+        .iter()
+        .fold(1u64, |cells, &n| cells.saturating_mul(n))
+        .min(MAX_GRID_CELLS)
+}
+
+fn finding_row(finding: &CamFinding) -> FindingRow {
+    FindingRow {
+        id: finding.id.clone(),
+        stage: word(&finding.stage),
+        severity: word(&finding.severity),
+        code: word(&finding.code),
+        operation: finding.operation_id.clone(),
+        move_index: finding.move_index.map(|index| index as u64),
+    }
+}
+
+fn operations(compiled: &CompiledManifest, plan: &PlannedJob) -> Value {
+    let limits = &compiled.manifest().spindle_limits;
+    let rows: Vec<Value> = plan
+        .operations
+        .iter()
+        .map(|op| {
+            let time: f64 = op.moves.iter().map(|m| m.duration_s).sum();
+            let summary = &op.cutting_summary;
+            json!({
+                "id": op.operation_id,
+                "tool_record_id": op.tool_record_id,
+                "tool_number": op.tool_number,
+                "moves": op.moves.len(),
+                "time": quantity(time, "s"),
+                "spindle_speed": quantity(op.spindle_rpm, "rpm"),
+                "max_feed": quantity(op.max_feed_mm_min, "mm/min"),
+                "plunge_feed": quantity(op.max_plunge_feed_mm_min, "mm/min"),
+                "axial_passes": summary.axial_passes,
+                "stepdown": mm(summary.actual_stepdown_mm),
+                "radial_engagement": summary.max_radial_engagement_mm.map(mm),
+                "power": summary.cutting_power_kw.map(|kw| quantity(kw, "kW")),
+                "power_limit": quantity(limits.max_power_kw, "kW"),
+                "torque": summary.spindle_torque_nm.map(|nm| quantity(nm, "N·m")),
+                "torque_limit": quantity(limits.max_torque_nm, "N·m"),
+                "tip_deflection": summary.tip_deflection_mm.map(mm),
+                "material_removal_rate": summary.metrics.as_ref().map(|m| quantity(m.material_removal_rate_cm3_min, "cm³/min")),
+            })
+        })
+        .collect();
+    json!(rows)
+}
+
+fn bytes<T: serde::Serialize>(value: &T) -> Result<Vec<u8>> {
+    Ok(serde_json::to_vec(value)?)
+}
+
+fn stop(run: &mut EngineRun, stage: Stage, error: impl std::fmt::Display) {
+    run.stopped = Some(Stopped {
+        stage,
+        error: error.to_string(),
+    });
+}
+
+impl CamEngine for LocalCamEngine {
+    fn revision(&self) -> u32 {
+        ENGINE_REVISION
+    }
+
+    fn read(&self, manifest: &[u8]) -> Result<ManifestSummary> {
+        let manifest = parse(manifest)?;
+        let linear_axes = manifest
+            .machine_profile
+            .linear
+            .iter()
+            .map(|axis| AxisSpan {
+                name: axis.name.clone(),
+                span_mm: axis.travel_mm.max - axis.travel_mm.min,
+            })
+            .collect();
+        Ok(ManifestSummary {
+            tenant: manifest.tenant.clone(),
+            job_id: manifest.job_id.clone(),
+            revision: manifest.revision.clone(),
+            machine_profile_id: manifest.machine_profile_id.clone(),
+            machine_profile_version: manifest.machine_profile_version.clone(),
+            linear_axes,
+            dialect_id: manifest.dialect.dialect_id.clone(),
+            post_version: manifest.dialect.post_version.clone(),
+            work_coordinate_code: manifest.dialect.work_coordinate_code.clone(),
+            stock_record_id: manifest.stock.record_id.clone(),
+            divisions: manifest.stock.divisions,
+            fixture_record_ids: manifest
+                .fixtures
+                .iter()
+                .map(|fixture| fixture.record_id.clone())
+                .collect(),
+            typed_tools: manifest
+                .tools
+                .iter()
+                .map(|tool| TypedTool {
+                    record_id: tool.record_id.clone(),
+                    tool_number: tool.tool_number,
+                })
+                .collect(),
+            operations: manifest
+                .operations
+                .iter()
+                .map(|op| OperationRef {
+                    id: op.id.clone(),
+                    tool_record_id: op.tool_record_id.clone(),
+                })
+                .collect(),
+            material: manifest
+                .material_cutting
+                .as_ref()
+                .map(|material| material.name.clone()),
+            verification_subdivisions: manifest.verification_subdivisions,
+            display: display(&manifest),
+        })
+    }
+
+    fn resolve(&self, manifest: &[u8], library: &[LibraryTool]) -> Result<Vec<u8>> {
+        let mut manifest = parse(manifest)?;
+        for tool in library {
+            let mut declared =
+                ToolDeclaration::from_library(&tool.record_id, tool.station, &tool.tool);
+            declared.structural_sections = tool.structural_sections.iter().map(section).collect();
+            manifest.tools.push(declared);
+        }
+        // Canonical bytes, so their plain hash is the compiled manifest digest.
+        canonical::to_bytes(&manifest)
+    }
+
+    fn estimate(&self, resolved: &[u8]) -> Result<Option<WorkEstimate>> {
+        let manifest = parse(resolved)?;
+        let cells = cell_bound(&manifest);
+        // Compile and plan only: the stock grid is bounded by the grid code itself.
+        let Ok(compiled) = manifest.compile() else {
+            return Ok(None);
+        };
+        let Ok(plan) = plan_job(&compiled) else {
+            return Ok(None);
+        };
+        let moves = plan.operations.iter().map(|op| op.moves.len() as u64).sum();
+        Ok(Some(WorkEstimate {
+            cells,
+            moves,
+            subdivisions: manifest.verification_subdivisions,
+        }))
+    }
+
+    fn run(&self, resolved: &[u8]) -> Result<EngineRun> {
+        let mut run = EngineRun::default();
+        let manifest = parse(resolved)?;
+        let compiled = match manifest.compile() {
+            Ok(compiled) => compiled,
+            Err(error) => {
+                stop(&mut run, Stage::Compile, error);
+                return Ok(run);
+            }
+        };
+        if compiled.canonical_bytes() != resolved {
+            return Err(Error::invalid(
+                "resolved manifest",
+                "it is not in canonical form, so its digest would not name it",
+            ));
+        }
+        let plan = match plan_job(&compiled) {
+            Ok(plan) => plan,
+            Err(error) => {
+                stop(&mut run, Stage::Plan, error);
+                return Ok(run);
+            }
+        };
+        run.plan = Some(bytes(&plan)?);
+        run.facts.cycle_time_s = Some(Number::new(plan.estimated_cycle_time_s)?);
+        run.operations = operations(&compiled, &plan);
+        let stage5 = match verify_plan(&compiled, &plan) {
+            Ok(stage5) => stage5,
+            Err(error) => {
+                stop(&mut run, Stage::Verify, error);
+                return Ok(run);
+            }
+        };
+        run.stage5 = Some(bytes(&stage5)?);
+        run.facts.stage5_completed = Some(stage5.simulation_completed);
+        run.findings.extend(stage5.findings.iter().map(finding_row));
+        let posted = match post_program(&compiled, &plan) {
+            Ok(posted) => posted,
+            Err(error) => {
+                stop(&mut run, Stage::Post, error);
+                return Ok(run);
+            }
+        };
+        run.program_digest = Some(posted.program_digest.clone());
+        let decoded = match decode_program(&compiled, &posted.text) {
+            Ok(decoded) => decoded,
+            Err(error) => {
+                stop(&mut run, Stage::Decode, error);
+                return Ok(run);
+            }
+        };
+        let agreement = match compare_decoded_to_plan(&compiled, &plan, &decoded) {
+            Ok(agreement) => agreement,
+            Err(error) => {
+                stop(&mut run, Stage::Compare, error);
+                return Ok(run);
+            }
+        };
+        run.agreement = Some(bytes(&agreement)?);
+        run.facts.decode_matched = Some(agreement.matched);
+        let stage8 = match reverify_decoded(&compiled, &plan, &decoded, &stage5) {
+            Ok(stage8) => stage8,
+            Err(error) => {
+                stop(&mut run, Stage::Reverify, error);
+                return Ok(run);
+            }
+        };
+        run.stage8 = Some(bytes(&stage8)?);
+        run.facts.stage8_completed = Some(stage8.simulation_completed);
+        run.facts.reverify_agreed = Some(stage8.agreed_with_stage5);
+        run.findings.extend(stage8.findings.iter().map(finding_row));
+        Ok(run)
+    }
+}

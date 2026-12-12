@@ -221,6 +221,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "clap",
+ "harness-cam",
  "harness-core",
  "harness-gateway",
  "harness-geometry",

@@ -1,5 +1,6 @@
 //! `lsh`: a command-line client for the harness hub. Prints each result as JSON.
 
+mod job;
 mod run_ledger;
 mod tooling;
 mod worker;
@@ -11,6 +12,7 @@ use std::process::ExitCode;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use clap::{Args, Parser, Subcommand};
+use harness_cam::LocalCamEngine;
 use harness_core::artifact::MAX_ARTIFACT_BYTES;
 use harness_core::assembly::AssemblyCommand;
 use harness_core::autonomy::{AutonomyCommand, ClassContent, DesignLevel, Versions};
@@ -152,6 +154,9 @@ enum Action {
     /// Keep the tool library, machine loading, tool life and cutting data.
     #[command(subcommand)]
     Tooling(tooling::Action),
+    /// Import machining jobs, run the CAM pipeline on them and read the results.
+    #[command(subcommand)]
+    Job(job::Action),
     /// Record and inspect as-run workflows.
     #[command(subcommand)]
     Run(run_ledger::Action),
@@ -1873,6 +1878,7 @@ fn request(action: Action, actor: &ActorId) -> Result<Request, Error> {
         }
         Action::Research(action) => return research(action),
         Action::Tooling(action) => return tooling::request(action),
+        Action::Job(action) => return job::request(action),
         Action::Run(action) => return run_ledger::request(action),
         Action::Product(action) => return product(action),
         Action::Build(action) => return build(action),
@@ -1913,7 +1919,9 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
         .root
         .as_deref()
         .ok_or_else(|| Error::invalid("root", "set --root or LSH_ROOT"))?;
-    let hub = Hub::open(root).with_geometry(Box::new(LocalGeometryWorker));
+    let hub = Hub::open(root)
+        .with_geometry(Box::new(LocalGeometryWorker))
+        .with_cam(Box::new(LocalCamEngine));
     let hub = match cli.shop {
         Some(shop) => hub.with_shop(TenantId::parse(&shop)?),
         None => hub,

@@ -444,6 +444,10 @@ pub fn result(env: &ReadEnv, id: &Digest) -> Result<ToolResult> {
                 {"action": "recheck", "allowed": true, "reason": Value::Null},
             ]),
         );
-    result.artifacts = content.artifacts().cloned().collect();
+    for artifact in content.artifacts() {
+        if !result.artifacts.contains(artifact) {
+            result.artifacts.push(artifact.clone());
+        }
+    }
     Ok(result)
 }
