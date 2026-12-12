@@ -29,7 +29,7 @@ pub const ENGINE_REVISIONS: &[(u32, &str)] = &[
 ];
 
 /// The engine revision in force: the last entry of [`ENGINE_REVISIONS`].
-pub const ENGINE_REVISION: u32 = 3;
+pub const ENGINE_REVISION: u32 = ENGINE_REVISIONS[ENGINE_REVISIONS.len() - 1].0;
 
 /// The source digest of the engine: each file's path, length and bytes, in
 /// path order. Paths are relative and use forward slashes, and this file is
@@ -54,5 +54,5 @@ pub fn source_digest(files: &[(String, Vec<u8>)]) -> Digest {
 pub fn is_current(digest: &Digest) -> bool {
     ENGINE_REVISIONS
         .last()
-        .is_some_and(|&(number, recorded)| number == ENGINE_REVISION && recorded == digest.as_str())
+        .is_some_and(|&(_, recorded)| recorded == digest.as_str())
 }

@@ -337,8 +337,7 @@ fn engine_revision_names_the_source() {
     assert!(
         is_current(&digest),
         "The engine source changed. Add revision {} to ENGINE_REVISIONS in \
-         crates/harness-cam/src/engine_revision.rs with digest {digest}, and set \
-         ENGINE_REVISION to it.",
+         crates/harness-cam/src/engine_revision.rs with digest {digest}.",
         ENGINE_REVISION + 1
     );
     // Revision numbers rise strictly and no digest appears twice.
