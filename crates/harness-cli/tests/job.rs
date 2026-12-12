@@ -31,10 +31,6 @@ struct Lsh {
 }
 
 impl Lsh {
-    fn command(&self, tenant: &str) -> Command {
-        self.command_as(tenant, "mario")
-    }
-
     fn command_as(&self, tenant: &str, actor: &str) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_lsh"));
         command
