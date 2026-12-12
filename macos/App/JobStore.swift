@@ -1,0 +1,90 @@
+import AppKit
+import Foundation
+import UniformTypeIdentifiers
+
+// Jobs are the workspace's records: a job file imported as versions, and the pipeline results
+// the hub records when it runs the engine. The hub reads the shop for the tool library. The app
+// shows the hub's answer as it is and decides nothing.
+
+/// One engine run or recheck going now, with the token that stops it.
+struct JobRun: Equatable {
+    /// "run" or "recheck".
+    let kind: String
+    let started: Date
+    let token: ProcessCancelToken
+
+    static func == (lhs: JobRun, rhs: JobRun) -> Bool {
+        lhs.kind == rhs.kind && lhs.started == rhs.started && lhs.token === rhs.token
+    }
+}
+
+extension WorkspaceStore {
+    /// Every job with the state the hub gives it.
+    var jobsAnswer: JSON? {
+        let tenant = tenant
+        return hubInfo("jobs:\(tenant)") { try $0.jobList() }
+    }
+
+    /// One job version's declaration, versions and results; the latest version when none is named.
+    func jobAnswer(_ job: String, version: String?) -> JSON? {
+        let tenant = tenant
+        return hubInfo("job:\(tenant):\(job):\(version ?? "latest")") { try $0.jobShow(job, version: version) }
+    }
+
+    /// One pipeline result, worded by the hub.
+    func jobResultAnswer(_ result: String) -> JSON? {
+        let tenant = tenant
+        return hubInfo("job-result:\(tenant):\(result)") { try $0.jobResult(result) }
+    }
+
+    /// Asks for a job file and imports it. A new version of a job is imported the same way:
+    /// the hub files it under the job id the file names.
+    func importJob() async {
+        let panel = NSOpenPanel()
+        panel.message = "Choose a job file: a lightspeed-job-1 file or a bare job manifest, as JSON."
+        panel.allowedContentTypes = [.json]
+        guard panel.runModal() == .OK, let file = panel.url else { return }
+        await importJob(file)
+    }
+
+    func importJob(_ file: URL) async {
+        let reply: Reply? = await perform("jobs", "Importing \(file.lastPathComponent)…") { try $0.jobImport(file) }
+        guard let reply else { return }
+        if let job = reply.metadata["job"]?.string { route = .job(job) }
+        banner = Banner(kind: reply.findings.isEmpty ? .success : .info, title: reply.summary,
+                        detail: reply.findings.isEmpty ? nil : reply.findings.joined(separator: " "))
+    }
+
+    func isRunning(_ job: String) -> Bool { jobRuns[job] != nil }
+
+    /// Runs the pipeline on a job version. The run gets a client of its own with its own cancel
+    /// token, so Stop ends this run and nothing else.
+    func runJob(_ job: String, version: String?) async {
+        await engineCall(job, kind: "run", message: "Running \(job)…") { try $0.jobRun(job, version: version) }
+    }
+
+    /// Runs the engine again on a result's stored manifest and records whether every digest agreed.
+    func recheckJob(_ job: String, result: String) async {
+        await engineCall(job, kind: "recheck", message: "Rechecking a result of \(job)…") { try $0.jobRecheck(result) }
+    }
+
+    func stopJob(_ job: String) {
+        jobRuns[job]?.token.cancel()
+    }
+
+    private func engineCall(_ job: String, kind: String, message: String,
+                            _ work: @escaping @Sendable (HarnessClient) throws -> Reply) async {
+        guard let client, jobRuns[job] == nil else { return }
+        let token = ProcessCancelToken()
+        jobRuns[job] = JobRun(kind: kind, started: Date(), token: token)
+        defer { jobRuns[job] = nil }
+        let reply: Reply? = await perform("job-run:\(job)", message, as: client.withOwnCancelToken(token), work)
+        if let reply {
+            banner = Banner(kind: reply.checkPassed ? .success : .info, title: reply.summary,
+                            detail: reply.findings.isEmpty ? nil : reply.findings.joined(separator: " "))
+        } else if token.isCancelled {
+            banner = Banner(kind: .info, title: kind == "run" ? "Stopped the run of \(job)." : "Stopped the recheck.",
+                            detail: "The hub records a run only when it finishes. The page shows what it holds now.")
+        }
+    }
+}
