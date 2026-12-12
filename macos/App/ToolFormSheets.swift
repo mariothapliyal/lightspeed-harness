@@ -90,7 +90,6 @@ struct DefineCutterSheet: View {
     @State private var touched = false
 
     var body: some View {
-        let taken = store.toolsOverview?.cutters.contains { $0["cutter"]?.string == draft.id } ?? false
         ToolFormFrame(title: "Define a cutter",
                       message: "A kind of cutter, by its nominal sizes. A definition is never edited: a changed cutter is a new identifier. Physical cutters of this kind are then put in holders with New assembly.") {
             FormGroup(title: "Identity") {
@@ -98,7 +97,6 @@ struct DefineCutterSheet: View {
                     FormField(label: "Cutter identifier", example: "em6", text: $draft.id)
                     LabeledField(label: "Kind") { ChoicePicker(options: CutterDraft.kinds, selection: $draft.kind) }
                 }
-                if taken { Text("A cutter with this identifier is defined.").font(Typeface.caption).foregroundStyle(Palette.critical) }
             }
             FormGroup(title: "Size") {
                 HStack(spacing: 12) {
@@ -147,7 +145,7 @@ struct DefineCutterSheet: View {
             }
         } foot: {
             if touched { Problems(problems: draft.problems) }
-            SheetActions(title: "Define cutter", systemImage: "plus", enabled: draft.spec != nil && !taken) {
+            SheetActions(title: "Define cutter", systemImage: "plus", enabled: draft.spec != nil) {
                 await store.defineCutter(draft)
             }
         }
@@ -172,7 +170,6 @@ struct DefineHolderSheet: View {
     @State private var touched = false
 
     var body: some View {
-        let taken = store.toolsOverview?.holders.contains { $0["holder"]?.string == draft.id } ?? false
         ToolFormFrame(title: "Define a holder",
                       message: "A kind of holder. Its body runs from the face, where the cutter comes out, up to the gauge line. A definition is never edited: a changed holder is a new identifier.") {
             FormGroup(title: "Identity") {
@@ -181,7 +178,6 @@ struct DefineHolderSheet: View {
                     LabeledField(label: "Kind") { ChoicePicker(options: HolderDraft.kinds, selection: $draft.kind) }
                     FormField(label: "Spindle interface", example: "BT30", text: $draft.interface)
                 }
-                if taken { Text("A holder with this identifier is defined.").font(Typeface.caption).foregroundStyle(Palette.critical) }
             }
             FormGroup(title: "Clamping") {
                 HStack(spacing: 12) {
@@ -229,7 +225,7 @@ struct DefineHolderSheet: View {
             }
         } foot: {
             if touched { Problems(problems: draft.problems) }
-            SheetActions(title: "Define holder", systemImage: "plus", enabled: draft.spec != nil && !taken) {
+            SheetActions(title: "Define holder", systemImage: "plus", enabled: draft.spec != nil) {
                 await store.defineHolder(draft)
             }
         }

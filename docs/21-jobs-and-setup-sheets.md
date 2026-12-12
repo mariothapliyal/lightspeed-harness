@@ -505,12 +505,12 @@ How D differs from the plan:
 
 - Record cutting data is on the Library tab too, with a cutter picker, not only on a tool's page.
 - The capacity sheet starts from the capacity in force, when there is one.
-- Define cutter and Define holder are disabled while the identifier is already in the library, with a line that says so, as the new assembly and product sheets do. The hub still refuses a second definition, and the smoke test shows it.
+- Define cutter and Define holder do not check whether the identifier is already defined, though the new assembly and product sheets do. A second definition goes to the hub, which refuses it; the smoke test shows the refusal, and so does `tool-form-define-cutter-redefined`.
 
 Looked at on 2026-12-12, by the same scratch hook in a separately signed test copy as steps B and C, on a seeded review workspace (machine `mill-1` with a capacity, cutter `em10`, holder `bt30-er`, and tool `em10-a`, measured and loaded in T1). The hook opens the route, the tab and the sheet and fills the fields; for the refusal and the results it also presses the sheet's action itself. No real button was clicked. The screen was in use, so the app drew its windows offscreen (`cacheDisplay`) and each sheet was placed over its window afterwards. The screenshots are under `.claude/review/jobs-section/` in the worktree and are not committed. Each is in Studio light and dark (`-studio-light.png` and `-studio-dark.png`) unless one is named:
 
 - Each sheet: `tool-form-define-cutter`, `tool-form-define-holder`, `tool-form-capacity`, `tool-form-cutting-data` and `tool-form-measure-evidence`.
-- A refusal in a sheet: `tool-form-define-cutter-refusal`, with the hub's corner radius refusal under the form.
+- A refusal in a sheet: `tool-form-define-cutter-refusal`, with the hub's corner radius refusal under the form, and `tool-form-define-cutter-redefined`, with the hub's refusal of `em6` defined a second time.
 - After sending: `tools-library-cutter-defined-studio-light.png` (the banner "Defined cutter em6: flat 6 mm, 3 flute(s)." and `em6` in the table); `tool-page-evidence-recorded` (measurement 2 with "Evidence 3daa993be4bb8ebf", the first 16 characters of the file's SHA-256); `tool-page-cutting-data-studio-dark.png` (the recorded entry, labelled declared, on the tool page).
 - The tabs after the fixes: `tools-tab`, `tools-library`, `tools-machines`, and `tools-machines-lower-studio-light.png`.
 
