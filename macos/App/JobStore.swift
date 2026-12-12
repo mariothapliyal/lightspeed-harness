@@ -57,8 +57,7 @@ extension WorkspaceStore {
         let reply: Reply? = await perform("jobs", "Importing \(file.lastPathComponent)…") { try $0.jobImport(file) }
         guard let reply else { return }
         if let job = reply.metadata["job"]?.string { route = .job(job) }
-        banner = Banner(kind: reply.findings.isEmpty ? .success : .info, title: reply.summary,
-                        detail: reply.findings.isEmpty ? nil : reply.findings.joined(separator: " "))
+        banner = Banner(reply: reply)
     }
 
     /// Runs are kept per workspace: a job id names a job in one data folder and tenant only.
@@ -101,8 +100,7 @@ extension WorkspaceStore {
             return
         }
         if let reply {
-            banner = Banner(kind: reply.checkPassed ? .success : .info, title: reply.summary,
-                            detail: reply.findings.isEmpty ? nil : reply.findings.joined(separator: " "))
+            banner = Banner(reply: reply, passed: reply.checkPassed)
         } else if token.isCancelled {
             banner = Banner(kind: .info, title: kind == "run" ? "Stopped the run of \(job)." : "Stopped the recheck.",
                             detail: "The hub records a run only when it finishes. The page shows what it holds now.")

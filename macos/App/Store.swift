@@ -32,6 +32,15 @@ struct Banner: Identifiable, Equatable {
     var isBusyNotice = false
 }
 
+extension Banner {
+    /// The hub's summary, with each finding as the detail. Success when `passed`, or when it is not
+    /// given and the hub found nothing.
+    init(reply: Reply, passed: Bool? = nil) {
+        self.init(kind: (passed ?? reply.findings.isEmpty) ? .success : .info, title: reply.summary,
+                  detail: reply.findings.isEmpty ? nil : reply.findings.joined(separator: " "))
+    }
+}
+
 /// Keys for settings shared between the store and the Settings window.
 enum SettingsKey {
     static let dataRoot = "dataRoot"

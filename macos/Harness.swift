@@ -768,8 +768,9 @@ extension HarnessClient {
     /// The same identity with a cancel token of its own, for one long call. Stop on that token ends
     /// only the call made with this client; no other client is made from it.
     func withOwnCancelToken(_ token: ProcessCancelToken) -> HarnessClient {
-        HarnessClient(executable: executable, root: root, tenant: tenant, actor: actor, shop: shop,
-                      timeoutSeconds: timeoutSeconds, cancelToken: token)
+        var copy = self
+        copy.cancelToken = token
+        return copy
     }
 
     /// Records a job file (a wrapped or bare job manifest) as a new version of its job.

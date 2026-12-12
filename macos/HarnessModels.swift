@@ -2620,11 +2620,6 @@ enum JobText {
         guard let items = value?.array else { return "—" }
         return "\(items.count)"
     }
-
-    static func date(_ ms: JSON?) -> String {
-        guard let ms = ms?.double else { return "—" }
-        return Date(timeIntervalSince1970: ms / 1000).formatted(date: .abbreviated, time: .shortened)
-    }
 }
 
 /// One action the hub says it would accept now, with its reason when not.

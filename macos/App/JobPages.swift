@@ -126,7 +126,7 @@ struct JobsPage: View {
                     .lineLimit(1).frame(width: 70, alignment: .leading)
                 Text("\(job.versions)").frame(width: 60, alignment: .trailing)
                 VStack(alignment: .trailing, spacing: 2) {
-                    Text(job.latestResult.map { JobText.date($0.at) } ?? "Not run").lineLimit(1)
+                    Text(job.latestResult.map { ToolText.date($0.at) } ?? "Not run").lineLimit(1)
                         .foregroundStyle(job.latestResult == nil ? Palette.tertiary : Palette.text)
                     if let by = job.latestResult?.by { MonoLabel("by \(by)") }
                 }

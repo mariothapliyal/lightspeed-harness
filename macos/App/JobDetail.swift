@@ -118,7 +118,7 @@ struct JobPage: View {
             if results.count > 1, let resultID {
                 Picker("Result", selection: Binding(get: { resultID }, set: { chosenResult = $0 })) {
                     ForEach(results) { brief in
-                        Text("\(JobText.date(brief.at)) · \(brief.stateText)").tag(brief.id)
+                        Text("\(ToolText.date(brief.at)) · \(brief.stateText)").tag(brief.id)
                     }
                 }
                 .fixedSize()
@@ -319,7 +319,7 @@ private struct JobResultView: View {
             JobStatePill(state: result.state)
             Text(result.stateText).font(Typeface.ui(13, .semibold)).foregroundStyle(Palette.text)
             Spacer()
-            MonoLabel("Result \(Format.short(result.id)) · \(JobText.date(recorded?["at_ms"])) · by \(recorded?["by"]?.string ?? "—")")
+            MonoLabel("Result \(Format.short(result.id)) · \(ToolText.date(recorded?["at_ms"])) · by \(recorded?["by"]?.string ?? "—")")
             MonoLabel("Engine revision \(result.engine.map { "\($0)" } ?? "—")\(result.engineCurrent == false ? " · not current" : "")",
                       color: result.engineCurrent == false ? Palette.warning : Palette.tertiary)
         }
@@ -545,7 +545,7 @@ private struct JobToolsTab: View {
                     VStack(alignment: .trailing, spacing: 2) {
                         Text(tool["measurement"]?["gauge_length_mm"] == nil ? "not measured" : JobText.mm(tool["measurement"]?["gauge_length_mm"]))
                         if let measurement = tool["measurement"] {
-                            Text("\(JobText.date(measurement["at_ms"])), by \(measurement["by"]?.string ?? "—")")
+                            Text("\(ToolText.date(measurement["at_ms"])), by \(measurement["by"]?.string ?? "—")")
                                 .font(Typeface.caption).foregroundStyle(Palette.secondary)
                                 .lineLimit(2).multilineTextAlignment(.trailing)
                         }
@@ -589,7 +589,7 @@ private struct JobHistoryTab: View {
                     Text(version.machine ?? "None").frame(width: 90, alignment: .leading)
                     Text("\(version.libraryTools.count)").frame(width: 100, alignment: .trailing)
                     VStack(alignment: .trailing, spacing: 2) {
-                        Text(JobText.date(version.at)).lineLimit(1)
+                        Text(ToolText.date(version.at)).lineLimit(1)
                         MonoLabel("by \(version.by)")
                     }
                     .frame(width: 170, alignment: .trailing)
@@ -621,7 +621,7 @@ private struct JobHistoryTab: View {
                         }
                         .foregroundStyle(Palette.secondary).frame(width: 100, alignment: .trailing)
                         VStack(alignment: .trailing, spacing: 2) {
-                            Text(JobText.date(brief.at)).lineLimit(1)
+                            Text(ToolText.date(brief.at)).lineLimit(1)
                             MonoLabel("by \(brief.by ?? "—")")
                         }
                         .frame(width: 170, alignment: .trailing)
@@ -639,7 +639,7 @@ private struct JobHistoryTab: View {
                                            Column(title: "Agreed", width: 110, alignment: .trailing)],
                                  rows: Indexed.rows(result.rechecks)) { row in
                             VStack(alignment: .leading, spacing: 3) {
-                                Text("\(JobText.date(row.json["at_ms"])) · \(row.json["by"]?.string ?? "—")")
+                                Text("\(ToolText.date(row.json["at_ms"])) · \(row.json["by"]?.string ?? "—")")
                                 if let differed = row.json["differed"]?.strings, !differed.isEmpty {
                                     Text("Differed: \(differed.joined(separator: ", "))")
                                         .font(Typeface.caption).foregroundStyle(Palette.warning)

@@ -32,10 +32,7 @@ extension WorkspaceStore {
             return nil
         }
         let reply: Reply? = await perform("tools", message, as: shopClient, work)
-        if let reply {
-            banner = Banner(kind: reply.findings.isEmpty ? .success : .info, title: reply.summary,
-                            detail: reply.findings.isEmpty ? nil : reply.findings.joined(separator: " "))
-        }
+        if let reply { banner = Banner(reply: reply) }
         return reply
     }
 
