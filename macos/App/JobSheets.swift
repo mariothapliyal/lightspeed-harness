@@ -237,7 +237,7 @@ private struct QualifySheet: View {
     var body: some View {
         let title = qualification.steps.first { $0.id == step }?.title
         JobSheetFrame(title: "Record qualification step \(step) of 4",
-                      message: "\(title.map { "\($0). " } ?? "")A step is your statement, with a stored file that shows it was done. The hub checks only the order and that the file is stored, not what it shows. Do not record a step for real work before the machine is qualified.") {
+                      message: "\(title.map { "\($0). " } ?? "")A step is your statement, with a stored file that shows it was done. The hub checks only the order and that the file is stored, not what it shows.") {
             VStack(spacing: 8) {
                 ForEach(qualification.key, id: \.label) { row in
                     if row.label == "Profile digest" {
@@ -271,6 +271,8 @@ private struct DeclareStockSheet: View {
     @State private var touched = false
 
     var body: some View {
+        // The hub's shapes, read now: the shop records read may land after the sheet opened.
+        let shown = withFacts
         JobSheetFrame(title: "Declare stock \(draft.id)",
                       message: "A blank in the shop, \(store.shopTenant), under the identifier the job names. Give what the shop holds: the gate compares its material and size with the job. A record is never changed; a different blank needs a new identifier in the job.",
                       width: 560) {
@@ -279,7 +281,7 @@ private struct DeclareStockSheet: View {
                 LabeledField(label: "Shape") {
                     Picker("", selection: $draft.shape) {
                         Text("Choose…").tag("")
-                        ForEach(draft.facts?.stockShapes ?? [], id: \.0) { Text($0.1).tag($0.0) }
+                        ForEach(shown.facts?.stockShapes ?? [], id: \.0) { Text($0.1).tag($0.0) }
                     }
                     .labelsHidden().fixedSize()
                 }
@@ -300,12 +302,18 @@ private struct DeclareStockSheet: View {
                 JobField(label: "Supplier · optional", example: "Metal merchant", text: $draft.supplier)
                 JobField(label: "Note · optional", example: "Sawn to length", text: $draft.note)
             }
-            if touched { Problems(problems: draft.problems) }
-            JobSheetActions(title: "Declare stock", systemImage: "shippingbox", enabled: draft.spec != nil) {
-                await store.declareStock(draft)
+            if touched { Problems(problems: shown.problems) }
+            JobSheetActions(title: "Declare stock", systemImage: "shippingbox", enabled: shown.spec != nil) {
+                await store.declareStock(shown)
             }
         }
         .onChange(of: draft) { _ in touched = true }
+    }
+
+    private var withFacts: StockDraft {
+        var shown = draft
+        shown.facts = draft.facts ?? store.jobRecordFormFacts
+        return shown
     }
 }
 
@@ -317,22 +325,30 @@ private struct DeclareFixtureSheet: View {
     @State private var touched = false
 
     var body: some View {
+        // The hub's kinds, read now: the shop records read may land after the sheet opened.
+        let shown = withFacts
         JobSheetFrame(title: "Declare fixture \(draft.id)",
                       message: "A piece of workholding in the shop, \(store.shopTenant), under the identifier the job names. A record is never changed; different workholding needs a new identifier in the job.") {
             LabeledField(label: "Kind") {
                 Picker("", selection: $draft.kind) {
                     Text("Choose…").tag("")
-                    ForEach(draft.facts?.fixtureKinds ?? [], id: \.0) { Text($0.1).tag($0.0) }
+                    ForEach(shown.facts?.fixtureKinds ?? [], id: \.0) { Text($0.1).tag($0.0) }
                 }
                 .labelsHidden().fixedSize()
             }
             JobField(label: "Description", example: "Vise jaw, 100 mm machine vise", text: $draft.description)
             JobField(label: "Note · optional", example: "Soft jaws", text: $draft.note)
-            if touched { Problems(problems: draft.problems) }
-            JobSheetActions(title: "Declare fixture", systemImage: "square.stack.3d.up", enabled: draft.spec != nil) {
-                await store.declareFixture(draft)
+            if touched { Problems(problems: shown.problems) }
+            JobSheetActions(title: "Declare fixture", systemImage: "square.stack.3d.up", enabled: shown.spec != nil) {
+                await store.declareFixture(shown)
             }
         }
         .onChange(of: draft) { _ in touched = true }
+    }
+
+    private var withFacts: FixtureDraft {
+        var shown = draft
+        shown.facts = draft.facts ?? store.jobRecordFormFacts
+        return shown
     }
 }
