@@ -1320,6 +1320,13 @@ struct LedgerEvent: Identifiable, Sendable, Equatable {
         case "job_pipeline_recorded": return "Ran job \(job ?? "")"
         case "job_pipeline_rechecked":
             return "Rechecked job result \(Format.short(record["result"]?.string ?? "")): \(record["agreed"]?.bool == true ? "every digest agreed" : "a digest differed")"
+        case "job_finding_accepted":
+            return "Accepted finding \(Format.short(record["finding"]?.string ?? "")) of job result \(Format.short(record["result"]?.string ?? ""))"
+        case "job_approved": return "Approved job result \(Format.short(record["result"]?.string ?? "")) for release"
+        case "job_qualification_recorded":
+            return "Recorded qualification step \(record["step"]?.int.map(String.init) ?? "") for shop machine \(record["key"]?["machine"]?.string ?? "")"
+        case "job_released":
+            return "Released job result \(Format.short(record["result"]?.string ?? "")), program \(Format.short(record["program"]?.string ?? ""))"
         default: return "Job record"
         }
     }
@@ -2627,11 +2634,19 @@ struct JobAllowed: Sendable, Equatable {
     let action: String
     let allowed: Bool
     let reason: String?
+    /// For `declare_stock` and `declare_fixture`: the record id the gate wants, and the shop tenant.
+    let recordID: String?
+    let tenant: String?
+    /// For `qualify`: the step the hub records next.
+    let step: Int?
 
     init(json: JSON) {
         action = json["action"]?.string ?? ""
         allowed = json["allowed"]?.bool ?? false
         reason = json["reason"]?.string
+        recordID = json["record_id"]?.string
+        tenant = json["tenant"]?.string
+        step = json["step"]?.int
     }
 
     /// The entry for one action, or nil when the hub did not list it (so the app does not offer it).
@@ -2783,6 +2798,14 @@ struct JobFinding: Identifiable, Sendable, Equatable {
     let detail: String?
     let cannotAccept: Bool
     let cannotAcceptText: String?
+    /// Whether the hub's record leaves this finding open to acceptance, and why not when it does not.
+    /// Who may accept is the `accept_finding` entry of the result's `allowed` list.
+    let acceptable: Bool
+    let acceptableText: String?
+    /// Who accepted it, when and why; nil while it is not accepted.
+    let acceptedBy: String?
+    let acceptedAt: JSON
+    let acceptedReason: String?
 
     init(json: JSON) {
         id = json["id"]?.string ?? ""
@@ -2794,6 +2817,12 @@ struct JobFinding: Identifiable, Sendable, Equatable {
         detail = json["detail"]?.string
         cannotAccept = json["cannot_accept"]?.bool ?? false
         cannotAcceptText = json["cannot_accept_text"]?.string
+        acceptable = json["acceptable"]?.bool ?? false
+        acceptableText = json["acceptable_text"]?.string
+        let acceptance = json["acceptance"].flatMap { $0.isNull ? nil : $0 }
+        acceptedBy = acceptance?["by"]?.string
+        acceptedAt = acceptance?["at_ms"] ?? .null
+        acceptedReason = acceptance?["reason"]?.string
     }
 }
 
@@ -3013,6 +3042,8 @@ struct JobSetupSheet: Sendable, Equatable {
     let atTheMachine: [String]
     let footer: [SheetRow]
     let sheetDigest: String
+    /// The release digest after release; nil before.
+    let releaseDigest: String?
     /// What the hub says beside the sheet, such as a tool that changed since the run.
     let findings: [String]
 
@@ -3054,6 +3085,302 @@ struct JobSetupSheet: Sendable, Equatable {
         atTheMachine = sheet["at_the_machine"]?.strings ?? []
         footer = SheetRow.rows(sheet["footer"])
         sheetDigest = metadata["sheet_digest"]?.string ?? ""
+        releaseDigest = sheet["release"]?["digest"]?.string
         self.findings = findings
     }
+}
+
+// MARK: - Release gate
+
+/// One of the hub's checks before the gate: passed, failed or not_checked, with the hub's text.
+struct JobGateCheck: Identifiable, Sendable, Equatable {
+    let id: String
+    let title: String
+    let state: String
+    let text: String
+
+    init(json: JSON) {
+        id = json["check"]?.string ?? ""
+        title = json["title"]?.string ?? ""
+        state = json["state"]?.string ?? ""
+        text = json["text"]?.string ?? ""
+    }
+}
+
+/// One of the gate's eight conditions: passed, failed or not_run, with each failure in the hub's words.
+struct JobGateCondition: Identifiable, Sendable, Equatable {
+    struct Failure: Sendable, Equatable {
+        let kind: String
+        let text: String
+    }
+
+    let id: Int
+    let title: String
+    let state: String
+    let text: String
+    let failures: [Failure]
+
+    init(json: JSON) {
+        id = json["number"]?.int ?? 0
+        title = json["title"]?.string ?? ""
+        state = json["state"]?.string ?? ""
+        text = json["text"]?.string ?? ""
+        failures = (json["failures"]?.array ?? []).map {
+            Failure(kind: $0["kind"]?.string ?? "", text: $0["text"]?.string ?? "")
+        }
+    }
+}
+
+/// One of the four qualification steps for a shop machine, profile and post.
+struct JobQualificationStep: Identifiable, Sendable, Equatable {
+    let id: Int
+    let title: String
+    let recorded: Bool
+    let by: String?
+    let at: JSON
+    let evidence: String?
+    let note: String?
+
+    init(json: JSON) {
+        id = json["step"]?.int ?? 0
+        title = json["title"]?.string ?? ""
+        recorded = json["recorded"]?.bool ?? false
+        by = json["by"]?.string
+        at = json["at_ms"] ?? .null
+        evidence = json["evidence"]?.string
+        note = json["note"]?.string
+    }
+}
+
+/// The qualification the hub reads for a result: what it is keyed to, each step and the next.
+struct JobQualification: Sendable, Equatable {
+    /// incomplete, qualified, no_machine or unknown.
+    let status: String
+    let statusText: String
+    /// The key's fields as label and the hub's value, in a fixed order.
+    let key: [SheetRow]
+    let steps: [JobQualificationStep]
+    let nextStep: Int?
+
+    init(json: JSON) {
+        status = json["status"]?.string ?? ""
+        statusText = json["status_text"]?.string ?? ""
+        let key = json["key"] ?? .null
+        self.key = key == .null ? [] : [
+            ("Shop machine", "machine"), ("Machine profile", "machine_profile_id"), ("Profile version", "machine_profile_version"),
+            ("Profile digest", "machine_profile_digest"), ("Dialect", "dialect_id"), ("Post version", "post_version")
+        ].map { SheetRow(label: $0.0, value: JobText.of(key[$0.1])) }
+        steps = (json["steps"]?.array ?? []).map(JobQualificationStep.init(json:))
+        nextStep = json["next_step"]?.int
+    }
+}
+
+/// One export of a result: the release and the files it stored, who and when.
+struct JobRelease: Identifiable, Sendable, Equatable {
+    let id: String
+    let program: String
+    let evidence: String
+    let sheet: String
+    let by: String
+    let at: String
+
+    init(json: JSON) {
+        id = json["release"]?.string ?? ""
+        program = json["program"]?.string ?? ""
+        evidence = json["evidence"]?.string ?? ""
+        sheet = json["sheet"]?.string ?? ""
+        by = json["by"]?.string ?? ""
+        at = json["at"]?.string ?? ""
+    }
+}
+
+/// The release gate for one result, as `lsh job gate` gives it. Every word is the hub's; the app
+/// shows each check and condition in order and offers only the actions in `allowed`.
+struct JobGate: Sendable, Equatable {
+    let result: String
+    let job: String
+    let manifest: String
+    let summary: String
+    let passed: Bool
+    let released: Bool
+    let program: String?
+    let releaseDigest: String?
+    /// Why the gate was not run, when it was not.
+    let notRun: String?
+    let beforeGate: [JobGateCheck]
+    let conditions: [JobGateCondition]
+    /// What is still needed before export, one line each in the hub's words.
+    let needed: [String]
+    let approvals: [JSON]
+    let acceptances: [JSON]
+    let qualification: JobQualification
+    let allowed: [JobAllowed]
+    let releases: [JobRelease]
+
+    init(metadata: JSON, summary: String = "") {
+        result = metadata["result"]?.string ?? ""
+        job = metadata["job"]?.string ?? ""
+        manifest = metadata["manifest"]?.string ?? ""
+        self.summary = summary
+        passed = metadata["passed"]?.bool ?? false
+        released = metadata["released"]?.bool ?? false
+        program = metadata["program"]?.string
+        releaseDigest = metadata["release_digest"]?.string
+        notRun = metadata["not_run"]?.string
+        beforeGate = (metadata["before_gate"]?.array ?? []).map(JobGateCheck.init(json:))
+        conditions = (metadata["conditions"]?.array ?? []).map(JobGateCondition.init(json:))
+        needed = metadata["needed"]?.strings ?? []
+        approvals = metadata["approvals"]?.array ?? []
+        acceptances = metadata["acceptances"]?.array ?? []
+        qualification = JobQualification(json: metadata["qualification"] ?? .null)
+        allowed = (metadata["allowed"]?.array ?? []).map(JobAllowed.init(json:))
+        releases = (metadata["releases"]?.array ?? []).map(JobRelease.init(json:))
+    }
+
+    func allows(_ action: String) -> JobAllowed? { JobAllowed.find(action, in: allowed) }
+
+    /// The stock and fixture records the gate asks for, each with the id the hub gave, in its order.
+    var declarations: [JobAllowed] { allowed.filter { $0.action == "declare_stock" || $0.action == "declare_fixture" } }
+}
+
+/// What an export answered: the release the hub recorded, the file `lsh` wrote and the digest it read
+/// back. `fileGood` is `lsh`'s own verdict (its exit code), not worked out here.
+struct JobExported: Sendable, Equatable {
+    let summary: String
+    let findings: [String]
+    let program: String
+    let readBack: String?
+    let writtenTo: String?
+    let releaseDigest: String
+    let sheetDigest: String
+    let releasedAt: String
+    let by: String
+    let fileGood: Bool
+
+    init(reply: Reply) {
+        summary = reply.summary
+        findings = reply.findings
+        program = reply.metadata["program"]?.string ?? ""
+        readBack = reply.metadata["read_back_digest"]?.string
+        writtenTo = reply.metadata["written_to"]?.string
+        releaseDigest = reply.metadata["release_digest"]?.string ?? ""
+        sheetDigest = reply.metadata["sheet_digest"]?.string ?? ""
+        releasedAt = reply.metadata["released_at"]?.string ?? ""
+        by = reply.metadata["by"]?.string ?? ""
+        fileGood = reply.exitCode == 0
+    }
+}
+
+// MARK: - Stock and fixture forms
+
+/// What the hub says the stock and fixture forms may send, from `lsh job shop-records`: the stock
+/// shapes and fixture kinds it reads, each with its name. The app keeps no copy of these lists.
+struct JobRecordFormFacts: Sendable, Equatable {
+    let stockShapes: [(String, String)]
+    let fixtureKinds: [(String, String)]
+
+    /// Nil when the hub gave no facts, or gave them in a shape the app does not read.
+    init?(json: JSON?) {
+        func pairs(_ list: JSON?) -> [(String, String)]? {
+            guard let items = list?.array, !items.isEmpty else { return nil }
+            let read = items.compactMap { item -> (String, String)? in
+                guard let kind = item["kind"]?.string, let title = item["title"]?.string else { return nil }
+                return (kind, title)
+            }
+            return read.count == items.count ? read : nil
+        }
+        guard let json, let shapes = pairs(json["stock_shapes"]), let kinds = pairs(json["fixture_kinds"]) else { return nil }
+        stockShapes = shapes
+        fixtureKinds = kinds
+    }
+
+    static func == (lhs: JobRecordFormFacts, rhs: JobRecordFormFacts) -> Bool {
+        lhs.stockShapes.map(\.0) == rhs.stockShapes.map(\.0) && lhs.stockShapes.map(\.1) == rhs.stockShapes.map(\.1)
+            && lhs.fixtureKinds.map(\.0) == rhs.fixtureKinds.map(\.0) && lhs.fixtureKinds.map(\.1) == rhs.fixtureKinds.map(\.1)
+    }
+}
+
+/// The refusal before sending when the app has not read the hub's facts for the stock and fixture forms.
+let noRecordFormFacts = "The app has not read the hub's rules for this form from the shop. Close it, check that the shop is set in Settings, and open it again."
+
+/// The declare-stock form. The id is the one the gate asked for and is not typed. Nothing is filled in
+/// from the job: the material and size are what the shop has, and the gate compares them with the job.
+struct StockDraft: Sendable, Equatable {
+    var facts: JobRecordFormFacts?
+    let id: String
+    var material = ""
+    /// box or round_bar, as the hub lists them; nothing until the person chooses.
+    var shape = ""
+    var x = ""
+    var y = ""
+    var z = ""
+    var diameter = ""
+    var length = ""
+    var supplier = ""
+    var note = ""
+
+    init(id: String, facts: JobRecordFormFacts?) {
+        self.id = id
+        self.facts = facts
+    }
+
+    private var built: SpecFields {
+        var out = SpecFields()
+        if facts == nil { out.problem(noRecordFormFacts) }
+        out.text("material", material, "Name the stock's material, such as 6061-T6.")
+        var shapeFields = SpecFields()
+        shapeFields.choice("kind", shape, in: facts?.stockShapes ?? [], "Choose the stock's shape.")
+        switch shape {
+        case "box":
+            var sizes = SpecFields()
+            sizes.number("x", x, "Type the size in X in millimetres, digits only.")
+            sizes.number("y", y, "Type the size in Y in millimetres, digits only.")
+            sizes.number("z", z, "Type the size in Z in millimetres, digits only.")
+            sizes.problems.forEach { shapeFields.problem($0) }
+            if let spec = sizes.spec {
+                shapeFields.set("size_mm", .array(["x", "y", "z"].map { spec[$0] ?? .null }))
+            }
+        case "round_bar":
+            shapeFields.number("diameter_mm", diameter, "Type the bar's diameter in millimetres, digits only.")
+            shapeFields.number("length_mm", length, "Type the bar's length in millimetres, digits only.")
+        default:
+            break
+        }
+        shapeFields.problems.forEach { out.problem($0) }
+        if let shapeSpec = shapeFields.spec { out.set("shape", shapeSpec) }
+        out.optionalText("supplier", supplier)
+        out.optionalText("note", note)
+        return out
+    }
+
+    var problems: [String] { built.problems }
+    /// The specification file `lsh job declare-stock` reads; nil until the form reads.
+    var spec: JSON? { built.spec }
+}
+
+/// The declare-fixture form. The id is the one the gate asked for and is not typed.
+struct FixtureDraft: Sendable, Equatable {
+    var facts: JobRecordFormFacts?
+    let id: String
+    var kind = ""
+    var description = ""
+    var note = ""
+
+    init(id: String, facts: JobRecordFormFacts?) {
+        self.id = id
+        self.facts = facts
+    }
+
+    private var built: SpecFields {
+        var out = SpecFields()
+        if facts == nil { out.problem(noRecordFormFacts) }
+        out.choice("kind", kind, in: facts?.fixtureKinds ?? [], "Choose the kind of workholding.")
+        out.text("description", description, "Describe the workholding, such as the vise and its jaws.")
+        out.optionalText("note", note)
+        return out
+    }
+
+    var problems: [String] { built.problems }
+    /// The specification file `lsh job declare-fixture` reads; nil until the form reads.
+    var spec: JSON? { built.spec }
 }

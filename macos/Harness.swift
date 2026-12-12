@@ -68,21 +68,29 @@ struct Inspection: Decodable, Sendable {
 
 enum HarnessError: LocalizedError, Sendable {
     case message(String)
-    case refused(summary: String, hint: String?)
+    /// The hub's refusal: its summary, what it says to do next, and each finding it gave, such as
+    /// every failed condition of a refused export.
+    case refused(summary: String, hint: String?, findings: [String])
     case cancelled
 
     var errorDescription: String? {
         switch self {
         case .message(let text): text
-        case .refused(let summary, _): summary
+        case .refused(let summary, _, _): summary
         case .cancelled: "Inspection cancelled."
         }
     }
 
     /// What the harness says to do next, when it said anything.
     var recoveryHint: String? {
-        if case .refused(_, let hint) = self { return hint }
+        if case .refused(_, let hint, _) = self { return hint }
         return nil
+    }
+
+    /// The findings of a refusal, in the hub's words; none for any other error.
+    var refusalFindings: [String] {
+        if case .refused(_, _, let findings) = self { return findings }
+        return []
     }
 }
 
@@ -532,14 +540,14 @@ struct HarnessClient: Sendable {
         } catch {
             throw HarnessError.message(Lsh.stoppedMessage(stderr))
         }
-        guard reply.ok else { throw HarnessError.refused(summary: reply.summary, hint: reply.recoveryHint) }
+        guard reply.ok else { throw HarnessError.refused(summary: reply.summary, hint: reply.recoveryHint, findings: reply.findings) }
         guard status == 0 || (allowFailedCheck && status == 3) else { throw incomplete }
         return reply
     }
 
     private func refusal(from json: JSON, status: Int32) -> HarnessError {
         if let reply = try? Reply(json: json, exitCode: status) {
-            return .refused(summary: reply.summary, hint: reply.recoveryHint)
+            return .refused(summary: reply.summary, hint: reply.recoveryHint, findings: reply.findings)
         }
         return incomplete
     }
@@ -802,8 +810,84 @@ extension HarnessClient {
         try command(["job", "result"], positionals: [result], allowFailedCheck: true)
     }
 
-    /// The setup sheet of one result, for the person at the machine, built by the hub. Writes nothing.
+    /// The setup sheet of one result, for the person at the machine, built by the hub. Before release
+    /// it is built now and marked "Not released: do not run"; after release it is the stored sheet.
+    /// Writes nothing.
     func jobSetupSheet(_ result: String) throws -> Reply {
         try command(["job", "setup-sheet"], positionals: [result])
+    }
+
+    /// The release gate for one result, condition by condition, with the checks before it and what the
+    /// hub would accept now. Exit code 3 means the gate did not pass. Writes nothing, and never holds
+    /// the program.
+    func jobGate(_ result: String) throws -> Reply {
+        try command(["job", "gate"], positionals: [result], allowFailedCheck: true)
+    }
+
+    /// A named person accepts one blocking finding of a result, with a reason.
+    func jobAcceptFinding(_ result: String, finding: String, reason: String) throws -> Reply {
+        try command(["job", "accept-finding"], [.value("reason", reason)], positionals: [result, finding])
+    }
+
+    /// A named person approves a result's manifest and program for release.
+    func jobApprove(_ result: String) throws -> Reply {
+        try command(["job", "approve"], positionals: [result])
+    }
+
+    /// A named person records one qualification step, naming a file already stored in this tenant.
+    func jobQualify(_ result: String, step: Int, evidence: String, note: String?) throws -> Reply {
+        var options: [LshOption] = [.value("step", "\(step)"), .value("evidence", evidence)]
+        if let note { options.append(.value("note", note)) }
+        return try command(["job", "qualify"], options, positionals: [result])
+    }
+
+    /// Stores the evidence file in this tenant (the job's), then records the qualification step naming
+    /// its digest. Two hub commands: a refused step leaves the stored file behind, which changes nothing else.
+    func jobQualify(_ result: String, step: Int, evidenceFile file: URL, note: String?) throws -> Reply {
+        let evidence = try addArtifact(file, mediaType: ToolMeasureDraft.evidenceMediaType(file))
+        return try jobQualify(result, step: step, evidence: evidence, note: note)
+    }
+
+    /// Exports a released program to `file`. The hub runs the gate again under its locks; only when it
+    /// passes does it store the release and give the text, which `lsh` writes to the file and reads back.
+    /// The app never writes or holds the program: the text is dropped here if `lsh` sent it back (when the
+    /// file could not be written). A refusal throws with each failure the hub named. A reply with a
+    /// non-zero exit code is a release the hub recorded whose file is not good; its findings say why.
+    func jobExport(_ result: String, to file: URL) throws -> Reply {
+        let (json, status, stderr) = try execute(Lsh.arguments(["job", "export"], options: [.value("out", file.path)],
+                                                               positionals: [result]))
+        let reply: Reply
+        do {
+            reply = try Reply(json: Self.withoutProgramText(json), exitCode: status)
+        } catch {
+            throw HarnessError.message(Lsh.stoppedMessage(stderr))
+        }
+        guard reply.ok else { throw HarnessError.refused(summary: reply.summary, hint: reply.recoveryHint, findings: reply.findings) }
+        return reply
+    }
+
+    /// An answer with `metadata.text` taken out, so no program text goes further than this client.
+    static func withoutProgramText(_ json: JSON) -> JSON {
+        guard case .object(var fields) = json, case .object(var metadata) = fields["metadata"] ?? .null else { return json }
+        metadata["text"] = nil
+        fields["metadata"] = .object(metadata)
+        return .object(fields)
+    }
+
+    // Stock and fixtures are shop records: these run as the shop.
+
+    /// Declares a blank in the shop, from a specification file the app wrote.
+    func jobDeclareStock(_ stock: String, spec: URL) throws -> Reply {
+        try command(["job", "declare-stock"], positionals: [stock, spec.path])
+    }
+
+    /// Declares a piece of workholding in the shop, from a specification file the app wrote.
+    func jobDeclareFixture(_ fixture: String, spec: URL) throws -> Reply {
+        try command(["job", "declare-fixture"], positionals: [fixture, spec.path])
+    }
+
+    /// The stock and fixture records of this tenant, with the hub's facts for their forms.
+    func jobShopRecords() throws -> Reply {
+        try command(["job", "shop-records"])
     }
 }
