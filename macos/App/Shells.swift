@@ -15,6 +15,7 @@ struct NavItem: Identifiable {
         NavItem(route: .quotes, title: "Quotes", icon: "doc.text"),
         NavItem(route: .shop, title: "Shop", icon: "gearshape.2"),
         NavItem(route: .tools, title: "Tools", icon: "wrench.and.screwdriver"),
+        NavItem(route: .jobs, title: "Jobs", icon: "list.bullet.clipboard"),
         NavItem(route: .research, title: "Research", icon: "flask"),
         NavItem(route: .activity, title: "Log", icon: "list.bullet.rectangle")
     ]
@@ -24,6 +25,7 @@ struct NavItem: Identifiable {
         if case .part = store.route { return route == .parts }
         if case .product = store.route { return route == .products }
         if case .tool = store.route { return route == .tools }
+        if case .job = store.route { return route == .jobs }
         return store.route == route
     }
 }
@@ -394,6 +396,7 @@ struct StatusBar: View {
             if case .part(let id) = store.route { Text("part \(id)") }
             if case .product(let id) = store.route { Text("product \(id)") }
             if case .tool(let id) = store.route { Text("tool \(id)") }
+            if case .job(let id) = store.route { Text("job \(id)") }
             Text("units mm")
             Text(store.harnessVersion.isEmpty ? "lsh" : store.harnessVersion)
         }
