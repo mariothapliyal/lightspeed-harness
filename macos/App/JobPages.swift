@@ -97,9 +97,9 @@ struct JobsPage: View {
     }
 
     private var columns: [Column] {
-        [Column(title: "Job"), Column(title: "Machine", width: 100), Column(title: "Versions", width: 70, alignment: .trailing),
-         Column(title: "Last result", width: 170, alignment: .trailing), Column(title: "Findings", width: 110, alignment: .trailing),
-         Column(title: "State", width: 210, alignment: .trailing)]
+        [Column(title: "Job"), Column(title: "Machine", width: 70), Column(title: "Versions", width: 60, alignment: .trailing),
+         Column(title: "Last result", width: 166, alignment: .trailing), Column(title: "Findings", width: 100, alignment: .trailing),
+         Column(title: "State", width: 160, alignment: .trailing)]
     }
 
     private func table(_ jobs: [JobRow]) -> some View {
@@ -123,24 +123,25 @@ struct JobsPage: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 Text(job.machine ?? "None").foregroundStyle(job.machine == nil ? Palette.tertiary : Palette.text)
-                    .lineLimit(1).frame(width: 100, alignment: .leading)
-                Text("\(job.versions)").frame(width: 70, alignment: .trailing)
+                    .lineLimit(1).frame(width: 70, alignment: .leading)
+                Text("\(job.versions)").frame(width: 60, alignment: .trailing)
                 VStack(alignment: .trailing, spacing: 2) {
                     Text(job.latestResult.map { JobText.date($0.at) } ?? "Not run").lineLimit(1)
                         .foregroundStyle(job.latestResult == nil ? Palette.tertiary : Palette.text)
                     if let by = job.latestResult?.by { MonoLabel("by \(by)") }
                 }
-                .frame(width: 170, alignment: .trailing)
+                .frame(width: 166, alignment: .trailing)
                 VStack(alignment: .trailing, spacing: 2) {
                     Text(job.latestResult.map { "\($0.blocking) blocking" } ?? "—").lineLimit(1)
                     if let uncertain = job.latestResult?.uncertain { MonoLabel("\(uncertain) uncertain") }
                 }
-                .foregroundStyle(Palette.secondary).frame(width: 110, alignment: .trailing)
+                .foregroundStyle(Palette.secondary).frame(width: 100, alignment: .trailing)
                 VStack(alignment: .trailing, spacing: 3) {
                     JobStatePill(state: job.state)
-                    Text(job.stateText).font(Typeface.caption).foregroundStyle(Palette.secondary).lineLimit(1)
+                    Text(job.stateText).font(Typeface.caption).foregroundStyle(Palette.secondary)
+                        .lineLimit(2).multilineTextAlignment(.trailing)
                 }
-                .frame(width: 210, alignment: .trailing)
+                .frame(width: 160, alignment: .trailing)
             }
             .font(Typeface.mono(11.5))
             .foregroundStyle(Palette.text)

@@ -528,26 +528,27 @@ private struct JobToolsTab: View {
             if rows.isEmpty {
                 Text("The job names no library tools.").font(Typeface.caption).foregroundStyle(Palette.secondary)
             } else {
-                JobTable(columns: [Column(title: "Station", width: 58), Column(title: "Assembly"), Column(title: "Cutter · holder", width: 150),
-                                   Column(title: "Stick-out", width: 74, alignment: .trailing),
-                                   Column(title: "Gauge length", width: 110, alignment: .trailing),
-                                   Column(title: "Measured", width: 90, alignment: .trailing),
-                                   Column(title: "Measured on", width: 170, alignment: .trailing),
+                JobTable(columns: [Column(title: "Station", width: 58), Column(title: "Assembly"), Column(title: "Cutter · holder", width: 130),
+                                   Column(title: "Stick-out", width: 70, alignment: .trailing),
+                                   Column(title: "Gauge length", width: 90, alignment: .trailing),
+                                   Column(title: "Measured", width: 160, alignment: .trailing),
                                    Column(title: "Status", width: 104, alignment: .trailing)],
                          rows: Indexed.rows(rows)) { row in
                     let tool = row.json
                     Text(tool["station"]?.int.map { "T\($0)" } ?? "—").font(Typeface.mono(12, .semibold)).frame(width: 58, alignment: .leading)
                     Text(tool["assembly"]?.string ?? "—").frame(maxWidth: .infinity, alignment: .leading)
-                    Text("\(tool["cutter"]?.string ?? "—") · \(tool["holder"]?.string ?? "—")").lineLimit(1).frame(width: 150, alignment: .leading)
-                    Text(JobText.mm(tool["stick_out_mm"])).frame(width: 74, alignment: .trailing)
-                    Text(JobText.mm(tool["declared_gauge_mm"])).frame(width: 110, alignment: .trailing)
-                    Text(tool["measurement"]?["gauge_length_mm"] == nil ? "not measured" : JobText.mm(tool["measurement"]?["gauge_length_mm"]))
-                        .frame(width: 90, alignment: .trailing)
+                    Text("\(tool["cutter"]?.string ?? "—") · \(tool["holder"]?.string ?? "—")").lineLimit(1).frame(width: 130, alignment: .leading)
+                    Text(JobText.mm(tool["stick_out_mm"])).frame(width: 70, alignment: .trailing)
+                    Text(JobText.mm(tool["declared_gauge_mm"])).frame(width: 90, alignment: .trailing)
                     VStack(alignment: .trailing, spacing: 2) {
-                        Text(JobText.date(tool["measurement"]?["at_ms"])).lineLimit(1)
-                        if let by = tool["measurement"]?["by"]?.string { MonoLabel("by \(by)") }
+                        Text(tool["measurement"]?["gauge_length_mm"] == nil ? "not measured" : JobText.mm(tool["measurement"]?["gauge_length_mm"]))
+                        if let measurement = tool["measurement"] {
+                            Text("\(JobText.date(measurement["at_ms"])), by \(measurement["by"]?.string ?? "—")")
+                                .font(Typeface.caption).foregroundStyle(Palette.secondary)
+                                .lineLimit(2).multilineTextAlignment(.trailing)
+                        }
                     }
-                    .frame(width: 170, alignment: .trailing)
+                    .frame(width: 160, alignment: .trailing)
                     HStack {
                         Spacer()
                         StatusPill(text: ToolText.status(tool["status"]?.string ?? ""), tone: .forToolStatus(tool["status"]?.string ?? ""))
@@ -572,7 +573,7 @@ private struct JobHistoryTab: View {
             Panel("Versions", subtitle: "Each imported job file, oldest first. A new file with the same job id is a new version.") {
                 JobTable(columns: [Column(title: "#", width: 28), Column(title: "Version"), Column(title: "Revision", width: 100),
                                    Column(title: "Machine", width: 90), Column(title: "Library tools", width: 100, alignment: .trailing),
-                                   Column(title: "Imported", width: 210, alignment: .trailing)],
+                                   Column(title: "Imported", width: 170, alignment: .trailing)],
                          rows: declaration.versions) { version in
                     let number = (declaration.versions.firstIndex { $0.id == version.id } ?? 0) + 1
                     Text("\(number)").foregroundStyle(Palette.secondary).frame(width: 28, alignment: .leading)
@@ -589,15 +590,15 @@ private struct JobHistoryTab: View {
                         Text(JobText.date(version.at)).lineLimit(1)
                         MonoLabel("by \(version.by)")
                     }
-                    .frame(width: 210, alignment: .trailing)
+                    .frame(width: 170, alignment: .trailing)
                 }
             }
             Panel("Results", subtitle: "Every pipeline result of this job, newest first") {
                 if declaration.results.isEmpty {
                     Text("No result yet.").font(Typeface.caption).foregroundStyle(Palette.secondary)
                 } else {
-                    JobTable(columns: [Column(title: "Result"), Column(title: "Version", width: 90), Column(title: "Findings", width: 140, alignment: .trailing),
-                                       Column(title: "Recorded", width: 210, alignment: .trailing), Column(title: "State", width: 110, alignment: .trailing)],
+                    JobTable(columns: [Column(title: "Result"), Column(title: "Version", width: 90), Column(title: "Findings", width: 100, alignment: .trailing),
+                                       Column(title: "Recorded", width: 170, alignment: .trailing), Column(title: "State", width: 110, alignment: .trailing)],
                              rows: declaration.results) { brief in
                         HStack(spacing: 8) {
                             DigestLabel(digest: brief.id, length: 12)
@@ -612,12 +613,16 @@ private struct JobHistoryTab: View {
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                         Text(Format.short(brief.version)).frame(width: 90, alignment: .leading)
-                        Text("\(brief.blocking) blocking · \(brief.uncertain) uncertain").foregroundStyle(Palette.secondary).frame(width: 140, alignment: .trailing)
+                        VStack(alignment: .trailing, spacing: 2) {
+                            Text("\(brief.blocking) blocking").lineLimit(1)
+                            MonoLabel("\(brief.uncertain) uncertain")
+                        }
+                        .foregroundStyle(Palette.secondary).frame(width: 100, alignment: .trailing)
                         VStack(alignment: .trailing, spacing: 2) {
                             Text(JobText.date(brief.at)).lineLimit(1)
                             MonoLabel("by \(brief.by ?? "—")")
                         }
-                        .frame(width: 210, alignment: .trailing)
+                        .frame(width: 170, alignment: .trailing)
                         HStack { Spacer(); JobStatePill(state: brief.state) }.frame(width: 110)
                     }
                 }
