@@ -16,7 +16,7 @@ use crate::ids::{ActorId, TenantId};
 use crate::job::records::not_named;
 use crate::job::{
     CamEngine, FindingCounts, JobCommand, JobEvent, PipelineResult, QualificationKey,
-    QUALIFICATION_STEPS,
+    QUALIFICATION_STEPS, QUALIFY_BEFORE_PHASE_5,
 };
 use crate::result::ToolResult;
 use crate::state::TenantState;
@@ -214,7 +214,7 @@ impl Hub {
                         "All four steps are recorded for this machine, profile and post.".to_owned()
                     }
                 };
-                let reply = ToolResult::success(format!(
+                let mut reply = ToolResult::success(format!(
                     "Recorded qualification step {step} of 4 ({title}) for shop machine {} with profile {} version {} and post {} {}, as {actor}.",
                     key.machine,
                     key.machine_profile_id,
@@ -229,6 +229,7 @@ impl Hub {
                 .meta("key", serde_json::to_value(&key)?)
                 .meta("by", actor.as_str())
                 .next(next);
+                reply.findings.push(QUALIFY_BEFORE_PHASE_5.to_owned());
                 let record = JobEvent::JobQualificationRecorded {
                     result,
                     key,

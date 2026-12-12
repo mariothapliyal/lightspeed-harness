@@ -112,6 +112,9 @@ impl CamEngine for StandIn {
             .as_str()
             .unwrap_or("1")
             .to_owned();
+        if version == "unreadable" {
+            return Err(Error::invalid("job manifest", "its profile cannot be read"));
+        }
         Ok(ProfileIdentity {
             machine_profile_id: "mill-1-profile".into(),
             machine_profile_digest: d(&format!("profile mill-1-profile {version}")),
@@ -2544,6 +2547,8 @@ fn a_named_person_records_the_four_qualification_steps_in_order_for_one_machine_
         first.next_actions,
         ["Record step 2 next: Supervised dry run in air at the machine."]
     );
+    // Decision 3: each step is an attestation, not for real work before phase 5.
+    assert_eq!(first.findings, [harness_core::job::QUALIFY_BEFORE_PHASE_5]);
     refused(
         &qualify(&hub, &mario, &id, 1, &evidence[0]),
         "step 1 is already recorded for mill-1 with this profile and post",
@@ -2733,4 +2738,106 @@ fn a_hand_written_qualification_step_is_refused_on_replay_by_each_rule() {
         message.contains("bob is not a declared approver"),
         "{message}"
     );
+}
+
+#[test]
+fn record_text_over_its_limit_a_blank_optional_field_and_qualify_with_no_engine_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _engine, id, finding) = with_finding(dir.path());
+    let mario = staff("acme");
+    let shop = staff("shop");
+    let evidence = stored(&hub, "decoder agreement report");
+    let (before, before_shop) = (seq(&hub, "acme"), seq(&hub, "shop"));
+    let long = "x".repeat(1025);
+    refused(
+        &accept(&hub, &mario, &id, &finding, &long),
+        "acceptance reason is not valid: exceeds maximum length of 1024 bytes",
+    );
+    refused(
+        &hub.execute(
+            &mario,
+            Command::Job(JobCommand::Qualify {
+                result: id.clone(),
+                step: 1,
+                evidence: evidence.clone(),
+                note: Some(long.clone()),
+            }),
+        ),
+        "qualification note is not valid: exceeds maximum length of 1024 bytes",
+    );
+    refused(
+        &hub.execute(
+            &mario,
+            Command::Job(JobCommand::Qualify {
+                result: id.clone(),
+                step: 1,
+                evidence: evidence.clone(),
+                note: Some(" ".into()),
+            }),
+        ),
+        "qualification note is not valid: it is empty",
+    );
+    let mut supplier = stock_spec();
+    supplier["supplier"] = json!(" ");
+    let mut stock_note = stock_spec();
+    stock_note["note"] = json!("");
+    let mut fixture_note = fixture_spec();
+    fixture_note["note"] = json!("  ");
+    let mut long_material = stock_spec();
+    long_material["material"] = json!("x".repeat(257));
+    refused(
+        &declare_stock(&hub, &shop, "bar-1", supplier),
+        "stock supplier is not valid: it is empty",
+    );
+    refused(
+        &declare_stock(&hub, &shop, "bar-1", stock_note),
+        "stock note is not valid: it is empty",
+    );
+    refused(
+        &declare_stock(&hub, &shop, "bar-1", long_material),
+        "stock material is not valid: exceeds maximum length of 256 bytes",
+    );
+    refused(
+        &declare_fixture(&hub, &shop, "vise-1", fixture_note),
+        "fixture note is not valid: it is empty",
+    );
+    // A hub with no engine cannot read the profile a step is keyed to.
+    let no_engine = Hub::with_clock(dir.path(), Box::new(FixedClock)).with_shop(tenant("shop"));
+    refused(
+        &qualify(&no_engine, &mario, &id, 1, &evidence),
+        "This hub has no CAM engine",
+    );
+    assert_eq!(seq(&hub, "acme"), before);
+    assert_eq!(seq(&hub, "shop"), before_shop);
+}
+
+#[test]
+fn a_manifest_whose_profile_cannot_be_read_leaves_the_result_read_standing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _engine, revision) = ready(dir.path());
+    policy(&hub, &["mario"]);
+    let mut unreadable = manifest(&revision);
+    unreadable["profile_version"] = json!("unreadable");
+    ok(import(&hub, &wrap(unreadable, one_tool())));
+    let id = result_id(&ok(run(&hub)));
+    let read = read_result(&hub, &id);
+    assert_eq!(read.metadata["state"], "clean");
+    assert_eq!(read.metadata["qualification"]["status"], "unknown");
+    assert_eq!(
+        read.metadata["qualification"]["status_text"],
+        "The machine profile of this result's manifest cannot be read: job manifest is not valid: its profile cannot be read"
+    );
+    let entry = allowed(&read, "qualify");
+    assert_eq!(entry["allowed"], false);
+    assert_eq!(
+        entry["reason"],
+        read.metadata["qualification"]["status_text"]
+    );
+    let evidence = stored(&hub, "decoder agreement report");
+    let before = seq(&hub, "acme");
+    refused(
+        &qualify(&hub, &staff("acme"), &id, 1, &evidence),
+        "its profile cannot be read",
+    );
+    assert_eq!(seq(&hub, "acme"), before);
 }

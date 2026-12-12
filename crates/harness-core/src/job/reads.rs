@@ -501,8 +501,17 @@ fn qualification_value(env: &ReadEnv, content: &PipelineResult) -> Result<Value>
             "status_text": "This hub has no CAM engine, so the machine profile cannot be read",
         }));
     };
-    let key =
-        super::QualificationKey::new(machine, cam.profile(&(env.artifact)(&content.manifest)?)?);
+    // A manifest the engine cannot read leaves the rest of the read standing.
+    let profile = match (env.artifact)(&content.manifest).and_then(|bytes| cam.profile(&bytes)) {
+        Ok(profile) => profile,
+        Err(error) => {
+            return Ok(json!({
+                "status": "unknown",
+                "status_text": format!("The machine profile of this result's manifest cannot be read: {error}"),
+            }))
+        }
+    };
+    let key = super::QualificationKey::new(machine, profile);
     let recorded: Vec<_> = env.state.jobs.qualification_steps(&key).collect();
     let steps: Vec<Value> = QUALIFICATION_STEPS
         .iter()

@@ -395,6 +395,9 @@ pub const QUALIFICATION_STEPS: [&str; 4] = [
     "Measured inspection of the cut test part",
 ];
 
+/// Said with every qualification step (page 21, decision 3).
+pub const QUALIFY_BEFORE_PHASE_5: &str = "Each step is your attestation, backed by its evidence file; the hub checks only the order and that the file is stored. Until a machine is qualified at the machine (phase 5), do not record steps for real work.";
+
 /// The refusal text for the actor who is not a named person.
 pub fn not_named(actor: &ActorId, action: &str) -> Error {
     Error::invalid(

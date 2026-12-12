@@ -35,7 +35,7 @@ pub use records::{
     library_digest, Acceptance, Approval, FindingCounts, JobEnv, JobEvent, JobRecord, JobState,
     JobVersion, LibraryEntry, LibraryToolRef, MeasurementRef, PipelineResult, QualificationKey,
     QualificationStep, ResultRecord, StageRecord, ToolCheck, ToolCheckRow, WorkRecord,
-    MAX_LIBRARY_TOOLS, MAX_RECORDED_FINDINGS, QUALIFICATION_STEPS,
+    MAX_LIBRARY_TOOLS, MAX_RECORDED_FINDINGS, QUALIFICATION_STEPS, QUALIFY_BEFORE_PHASE_5,
 };
 pub use reports::{Facts, FindingRow, ReportDigests};
 pub use stock::{FixtureKind, FixtureRecord, FixtureSpec, StockRecord, StockShape, StockSpec};
