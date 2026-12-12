@@ -1,7 +1,8 @@
-//! `lsh job` end to end (docs/21-jobs-and-setup-sheets.md, step A1): the
-//! shop's tool library, a part revision, the sample job files imported and
-//! run on the real engine, a recheck, a stored report read back through
-//! `serve-mcp`, the release gate read, and `lsh verify` at the end.
+//! `lsh job` end to end (docs/21-jobs-and-setup-sheets.md, steps A1 and A2):
+//! the shop's tool library, a part revision, the sample job files imported
+//! and run on the real engine, a recheck, a stored report read back through
+//! `serve-mcp`, the release gate read, export to a file, and `lsh verify` at
+//! the end.
 
 #![allow(clippy::unwrap_used, clippy::panic)]
 
@@ -74,16 +75,20 @@ fn shop(lsh: &Lsh) {
 
 /// The same, with mill-1's travel in millimetres.
 fn shop_with_travel(lsh: &Lsh, travel: [u32; 3]) {
-    let records = read_fixture("job-shop-records.json");
-    let profile = lsh.write(
-        "mill.json",
+    shop_with_machine(
+        lsh,
         &json!({"name": "mill-1", "travel_mm": travel, "materials": ["6061-T6"],
                 "tools": [{"diameter_mm": 10, "reach_mm": 30}]}),
-    );
-    let capacity = lsh.write(
-        "capacity.json",
         &json!({"changer": "automatic", "stations": 6, "spindle_interface": "BT30"}),
     );
+}
+
+/// The tool library from `job-shop-records.json` on a shop machine with
+/// this profile and tool capacity.
+fn shop_with_machine(lsh: &Lsh, profile: &Value, capacity: &Value) {
+    let records = read_fixture("job-shop-records.json");
+    let profile = lsh.write("mill.json", profile);
+    let capacity = lsh.write("capacity.json", capacity);
     let cutter = lsh.write("em10.json", &records["cutter"]);
     let holder = lsh.write("holder.json", &records["holder"]);
     let assembly = lsh.write("em10-a.json", &records["assembly"]);
@@ -157,8 +162,13 @@ fn revision(lsh: &Lsh) -> String {
 
 /// Reads one artifact through `lsh serve-mcp --staff`'s `artifact.get`.
 fn mcp_artifact(lsh: &Lsh, digest: &str) -> Value {
+    mcp_artifact_as(lsh, "mario", digest)
+}
+
+/// The same, as `actor`.
+fn mcp_artifact_as(lsh: &Lsh, actor: &str, digest: &str) -> Value {
     let mut mcp = lsh
-        .command("acme")
+        .command_as("acme", actor)
         .args(["serve-mcp", "--staff"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -885,10 +895,10 @@ fn lsh_job_gate_answers_condition_by_condition_and_passes_once_every_record_is_i
         assert_eq!(check["state"], "passed", "{check:#}");
     }
     assert!(gate["metadata"]["release_digest"].is_string());
-    assert_eq!(
-        allowed(&gate, "export", None)["reason"],
-        "The gate passed. Export is not built in this hub yet."
-    );
+    let export = allowed(&gate, "export", None);
+    assert_eq!(export["allowed"], true);
+    assert_eq!(export["reason"], Value::Null);
+    assert_eq!(gate["metadata"]["released"], false);
 
     // The program the gate read is not in its answer.
     let hub = harness_core::Hub::open(lsh.root.path());
@@ -923,4 +933,254 @@ fn lsh_job_gate_answers_condition_by_condition_and_passes_once_every_record_is_i
     assert_eq!(code, 1);
     assert_eq!(lsh.ok("acme", &["verify"]), before);
     lsh.ok("shop", &["verify"]);
+}
+
+/// Writes the release records from `job-release-records.json`, other than
+/// the shop machine, through `lsh`: the stock and the fixtures in the shop,
+/// and the sourcing policy that names the approver.
+fn release_records(lsh: &Lsh) {
+    let records = read_fixture("job-release-records.json");
+    for (id, spec) in records["stock"].as_object().unwrap() {
+        let path = lsh.write(&format!("{id}.json"), spec);
+        lsh.ok("shop", &["job", "declare-stock", id, &path]);
+    }
+    for (id, spec) in records["fixtures"].as_object().unwrap() {
+        let path = lsh.write(&format!("{id}.json"), spec);
+        lsh.ok("shop", &["job", "declare-fixture", id, &path]);
+    }
+    let policy = lsh.write("policy.json", &records["policy"]);
+    lsh.ok("acme", &["offer", "policy", &policy]);
+}
+
+/// The four qualification steps, each with a stored evidence file.
+fn qualify(lsh: &Lsh, result: &str) {
+    for step in 1..=4 {
+        let path = lsh.write(
+            &format!("step-{step}.json"),
+            &json!({"step": step, "passed": true}),
+        );
+        let added = lsh.ok(
+            "acme",
+            &["add-artifact", &path, "--media-type", "application/json"],
+        );
+        lsh.ok(
+            "acme",
+            &[
+                "job",
+                "qualify",
+                result,
+                "--step",
+                &step.to_string(),
+                "--evidence",
+                added["artifacts"][0].as_str().unwrap(),
+            ],
+        );
+    }
+}
+
+/// Imports a job fixture and runs it; gives the result.
+fn import_and_run(lsh: &Lsh, name: &str) -> String {
+    let file = read_fixture(name);
+    lsh.ok("acme", &["job", "import", fixture(name).to_str().unwrap()]);
+    let job = file["manifest"]["job_id"].as_str().unwrap();
+    let run = lsh.ok("acme", &["job", "run", job]);
+    run["metadata"]["result"].as_str().unwrap().to_owned()
+}
+
+/// Exports `result` to `out` and requires a refusal that names `needle`,
+/// with no program written to the file and no program stored.
+fn export_refused(lsh: &Lsh, result: &str, out: &Path, needle: &str) -> Value {
+    let before = std::fs::read(out).ok();
+    let (code, refusal) = lsh.run(
+        "acme",
+        &["job", "export", result, "--out", out.to_str().unwrap()],
+    );
+    assert_eq!(code, 1, "{refusal:#}");
+    assert_eq!(refusal["ok"], false);
+    assert!(refusal["metadata"].get("text").is_none());
+    let words = format!("{refusal}");
+    assert!(words.contains(needle), "{needle:?} not in {refusal:#}");
+    // A file it created is removed; one that was there is unchanged.
+    assert_eq!(std::fs::read(out).ok(), before);
+    let program = refusal["metadata"]["program"].as_str().unwrap();
+    let (code, _) = lsh.run("acme", &["get-artifact", program]);
+    assert_eq!(code, 1, "a refused export stores no program");
+    refusal
+}
+
+/// Step A2, last part, and step C: the release fixtures from import to
+/// release through `lsh`, with every reader refusing the program before.
+#[test]
+fn a_job_goes_from_import_to_release_and_lsh_job_export_writes_the_program() {
+    let lsh = Lsh {
+        root: tempfile::tempdir().unwrap(),
+    };
+    let records = read_fixture("job-release-records.json");
+    shop_with_machine(&lsh, &records["machine_profile"], &records["capacity"]);
+    lsh.ok("acme", &["create-part", "plate", "Plate"]);
+    let added = lsh.ok(
+        "acme",
+        &[
+            "add-artifact",
+            fixture("job-plate.step").to_str().unwrap(),
+            "--media-type",
+            "model/step",
+        ],
+    );
+    let created = lsh.ok(
+        "acme",
+        &[
+            "create-revision",
+            "plate",
+            "--artifact",
+            &format!("geometry={}", added["artifacts"][0].as_str().unwrap()),
+            "--material",
+            "6061-T6",
+            "--quantity",
+            "1",
+        ],
+    );
+    let revision = created["metadata"]["revision"].as_str().unwrap().to_owned();
+    assert_eq!(
+        read_fixture("job-face-plate-release.json")["manifest"]["revision"],
+        json!(revision),
+        "the release fixture names the revision of job-plate.step"
+    );
+    let result = import_and_run(&lsh, "job-face-plate-release.json");
+    let out = lsh.root.path().join("plate.nc");
+
+    // Before any record: the gate fails, and export is refused with the
+    // same conditions. A new file is not left behind.
+    let (code, gate) = lsh.run("acme", &["job", "gate", &result]);
+    assert_eq!(code, NOT_PASSED, "{gate:#}");
+    assert_eq!(failed_conditions(&gate), [2, 6, 7, 8]);
+    let refusal = export_refused(&lsh, &result, &out, "conditions failed: 2, 6, 7, 8");
+    assert_eq!(
+        refusal["metadata"]["conditions"],
+        gate["metadata"]["conditions"]
+    );
+    assert!(!out.exists());
+    // An existing file is left exactly as it was.
+    std::fs::write(&out, b"the person's own file\n").unwrap();
+    export_refused(&lsh, &result, &out, "Condition 2 (Geometry checks passed)");
+    assert_eq!(std::fs::read(&out).unwrap(), b"the person's own file\n");
+
+    // The records, one at a time: export is refused until the last.
+    lsh.ok("acme", &["inspect-geometry", &revision]);
+    release_records(&lsh);
+    export_refused(&lsh, &result, &out, "conditions failed: 6, 8");
+    qualify(&lsh, &result);
+    export_refused(
+        &lsh,
+        &result,
+        &out,
+        "No named person has approved this manifest and program.",
+    );
+    lsh.ok("acme", &["job", "approve", &result]);
+
+    // Every reader refuses the program before release.
+    let gate = lsh.ok("acme", &["job", "gate", &result]);
+    let program = gate["metadata"]["program"].as_str().unwrap().to_owned();
+    let (code, _) = lsh.run("acme", &["get-artifact", &program]);
+    assert_eq!(code, 1);
+    // Through the gateway as a staff member who is not a named approver, so
+    // the refusal is for the program, not for the identity.
+    let missing = mcp_artifact_as(&lsh, "reader", &program);
+    assert_eq!(missing["ok"], false, "{missing:#}");
+    assert!(
+        missing["summary"].as_str().unwrap().contains("artifact"),
+        "{missing:#}"
+    );
+    let sheet = lsh.ok("acme", &["job", "setup-sheet", &result]);
+    assert_eq!(sheet["metadata"]["released"], false);
+
+    // Export: the file holds the released program, read back and checked.
+    let released = lsh.ok(
+        "acme",
+        &["job", "export", &result, "--out", out.to_str().unwrap()],
+    );
+    assert_eq!(released["metadata"]["program"], json!(program));
+    assert!(
+        released["metadata"].get("text").is_none(),
+        "the text is in the file"
+    );
+    assert_eq!(released["metadata"]["read_back_digest"], json!(program));
+    assert_eq!(
+        released["metadata"]["written_to"],
+        json!(out.to_str().unwrap())
+    );
+    let written = std::fs::read(&out).unwrap();
+    assert_eq!(
+        harness_core::Digest::of(&written).as_str(),
+        program,
+        "the file's SHA-256 is the result's program digest"
+    );
+    let text = String::from_utf8(written.clone()).unwrap();
+    assert!(text.contains("M30"), "{text}");
+
+    // After release the program is readable through lsh and the gateway.
+    let got = lsh.ok("acme", &["get-artifact", &program]);
+    assert_eq!(
+        STANDARD
+            .decode(got["bytes_base64"].as_str().unwrap())
+            .unwrap(),
+        written
+    );
+    assert_eq!(got["media_type"], "text/plain");
+    let got = mcp_artifact_as(&lsh, "reader", &program);
+    assert_eq!(got["ok"], true, "{got:#}");
+    assert_eq!(
+        STANDARD
+            .decode(got["metadata"]["bytes_base64"].as_str().unwrap())
+            .unwrap(),
+        written
+    );
+
+    // The released sheet: stored, with the release in its header.
+    let sheet = lsh.ok("acme", &["job", "setup-sheet", &result]);
+    assert_eq!(sheet["metadata"]["released"], true);
+    let gate = lsh.ok("acme", &["job", "gate", &result]);
+    assert_eq!(gate["metadata"]["released"], true);
+    let release = &gate["metadata"]["releases"][0];
+    assert_eq!(sheet["metadata"]["sheet_digest"], release["sheet"]);
+    assert_eq!(released["metadata"]["sheet"], release["sheet"]);
+    let header = &sheet["metadata"]["sheet"]["header"];
+    assert_eq!(row(header, "Released by"), "mario");
+    assert_eq!(
+        row(header, "Approved by")
+            .as_str()
+            .map(|v| v.starts_with("mario (")),
+        Some(true)
+    );
+    assert_eq!(row(header, "Released at"), &release["at"]);
+    let stored = lsh.ok(
+        "acme",
+        &["get-artifact", release["sheet"].as_str().unwrap()],
+    );
+    let stored: Value = serde_json::from_slice(
+        &STANDARD
+            .decode(stored["bytes_base64"].as_str().unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(stored, sheet["metadata"]["sheet"]);
+    let listed = lsh.ok("acme", &["job", "list"]);
+    assert_eq!(listed["metadata"]["jobs"][0]["state"], "released");
+
+    // verify re-derives the release, posting the stored plan again.
+    let verified = lsh.ok("acme", &["verify"]);
+    assert_eq!(verified["jobs"]["releases"].as_array().unwrap().len(), 1);
+    lsh.ok("shop", &["verify"]);
+
+    // The fixture that fails the gate: a typed tool, with every other record
+    // in place, is refused, and no file is left.
+    let typed = import_and_run(&lsh, "job-face-plate-typed-tool.json");
+    lsh.ok("acme", &["job", "approve", &typed]);
+    let (code, gate) = lsh.run("acme", &["job", "gate", &typed]);
+    assert_eq!(code, NOT_PASSED, "{gate:#}");
+    assert_eq!(failed_conditions(&gate), [7]);
+    let typed_out = lsh.root.path().join("typed.nc");
+    export_refused(&lsh, &typed, &typed_out, "is typed in the manifest");
+    assert!(!typed_out.exists());
+    lsh.ok("acme", &["verify"]);
 }

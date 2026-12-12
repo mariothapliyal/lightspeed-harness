@@ -38,6 +38,16 @@ pub(super) enum Action {
     /// Read the release gate for one pipeline result, condition by condition.
     /// Exits 3 when the gate does not pass. Never prints the program.
     Gate { result: String },
+    /// Export the released program of one pipeline result to a file. The hub
+    /// runs the release gate again under its locks; only when it passes does
+    /// it store the program, release record, evidence bundle and setup sheet
+    /// and give the text, which is written to `--out`. A refusal writes
+    /// nothing: a file it created is removed, an existing one is unchanged.
+    Export {
+        result: String,
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Accept one blocking finding of a result, as a named person, with a reason.
     AcceptFinding {
         result: String,
@@ -129,6 +139,12 @@ pub(super) fn request(action: Action) -> Result<Request, Error> {
             spec: spec_file(&spec)?,
         },
         Action::ShopRecords => JobCommand::ShopRecords,
+        Action::Export { result, out } => {
+            let command = JobCommand::Export {
+                result: Digest::parse(&result)?,
+            };
+            return Ok(Request::Export(Box::new(Command::Job(command)), out));
+        }
     };
     Ok(Request::Command(Box::new(Command::Job(command))))
 }

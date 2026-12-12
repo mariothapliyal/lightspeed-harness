@@ -1229,6 +1229,52 @@ fn research(action: Research) -> Result<Request, Error> {
 }
 
 /// The command's reply written to `out` when given, or the command alone.
+/// Reads an exported program back from the file it was written to and puts
+/// its SHA-256 beside the program digest the hub released. Says whether they
+/// agree. A pipe or a device cannot be read back, and is reported as such.
+fn read_back(mut result: harness_core::ToolResult, out: &Path) -> (harness_core::ToolResult, bool) {
+    let program = result
+        .metadata
+        .get("program")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let regular = std::fs::metadata(out).is_ok_and(|meta| meta.is_file());
+    if !regular {
+        result.findings.push(format!(
+            "{} is not a regular file, so the program was not read back from it.",
+            out.display()
+        ));
+        return (
+            result.meta("read_back_digest", serde_json::Value::Null),
+            true,
+        );
+    }
+    match std::fs::read(out) {
+        Ok(bytes) => {
+            let digest = Digest::of(&bytes);
+            let agrees = digest.as_str() == program;
+            if !agrees {
+                result.findings.push(format!(
+                    "The file read back from {} has SHA-256 {digest}, not the released program {program}. Do not run it; export again.",
+                    out.display()
+                ));
+            }
+            (result.meta("read_back_digest", digest.as_str()), agrees)
+        }
+        Err(error) => {
+            result.findings.push(format!(
+                "The program was written to {} but could not be read back ({error}). Do not run it; export again.",
+                out.display()
+            ));
+            (
+                result.meta("read_back_digest", serde_json::Value::Null),
+                false,
+            )
+        }
+    }
+}
+
 fn export_or_command(command: Command, out: Option<PathBuf>) -> Request {
     match out {
         Some(out) => Request::Export(Box::new(command), out),
@@ -2029,6 +2075,7 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
                 .map_err(|error| {
                     Error::invalid("--out", format!("{} cannot be written: {error}", out.display()))
                 })?;
+            let is_job_export = matches!(*command, Command::Job(harness_core::job::JobCommand::Export { .. }));
             let mut result = hub.execute(&context, *command);
             let mut code = if result.ok { 0 } else { REFUSED };
             if !result.ok && !existed {
@@ -2043,6 +2090,15 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
                         .and_then(|meta| if meta.is_file() { file.set_len(0) } else { Ok(()) })
                         .and_then(|()| file.write_all(text.as_bytes()));
                     result = match written {
+                        Ok(()) if is_job_export => {
+                            let result =
+                                result.meta("written_to", out.to_string_lossy().into_owned());
+                            let (result, agrees) = read_back(result, &out);
+                            if !agrees {
+                                code = REFUSED;
+                            }
+                            result
+                        }
                         Ok(()) => result.meta("written_to", out.to_string_lossy().into_owned()),
                         // The hub has applied the command: say so, and keep the text.
                         Err(error) => {
@@ -2167,6 +2223,36 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_exported_program_read_back_with_another_digest_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plate.nc");
+        std::fs::write(&path, b"G0 X0\n").unwrap();
+        let released = |program: &Digest| {
+            harness_core::ToolResult::success("Released.").meta("program", program.as_str())
+        };
+        // The same bytes: agreed, and the digest read back is reported.
+        let (result, agrees) = read_back(released(&Digest::of(b"G0 X0\n")), &path);
+        assert!(agrees);
+        assert_eq!(
+            result.metadata["read_back_digest"],
+            Digest::of(b"G0 X0\n").as_str()
+        );
+        assert!(result.findings.is_empty());
+        // Other bytes on disk: not agreed, with a finding that says not to run it.
+        let (result, agrees) = read_back(released(&Digest::of(b"G0 X1\n")), &path);
+        assert!(!agrees);
+        assert!(
+            result.findings[0].contains("not the released program"),
+            "{:?}",
+            result.findings
+        );
+        // A path that is not a regular file is not read back, and says so.
+        let (result, agrees) = read_back(released(&Digest::of(b"")), &dir.path().join("gone"));
+        assert!(agrees, "not a regular file, so nothing to compare");
+        assert!(result.findings[0].contains("not a regular file"));
+    }
 
     #[test]
     fn read_bounded_rejects_oversized_files() {
