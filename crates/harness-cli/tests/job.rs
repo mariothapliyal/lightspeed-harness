@@ -1,7 +1,7 @@
 //! `lsh job` end to end (docs/21-jobs-and-setup-sheets.md, step A1): the
 //! shop's tool library, a part revision, the sample job files imported and
 //! run on the real engine, a recheck, a stored report read back through
-//! `serve-mcp`, and `lsh verify` at the end.
+//! `serve-mcp`, the release gate read, and `lsh verify` at the end.
 
 #![allow(clippy::unwrap_used, clippy::panic)]
 
@@ -69,10 +69,15 @@ impl Lsh {
 
 /// The shop records the job fixtures name, from `job-shop-records.json`.
 fn shop(lsh: &Lsh) {
+    shop_with_travel(lsh, [300, 200, 150]);
+}
+
+/// The same, with mill-1's travel in millimetres.
+fn shop_with_travel(lsh: &Lsh, travel: [u32; 3]) {
     let records = read_fixture("job-shop-records.json");
     let profile = lsh.write(
         "mill.json",
-        &json!({"name": "mill-1", "travel_mm": [300, 200, 150], "materials": ["6061-T6"],
+        &json!({"name": "mill-1", "travel_mm": travel, "materials": ["6061-T6"],
                 "tools": [{"diameter_mm": 10, "reach_mm": 30}]}),
     );
     let capacity = lsh.write(
@@ -735,4 +740,187 @@ fn the_records_the_gate_reads_are_made_and_read_through_lsh_and_lsh_verify_passe
     let verified = lsh.ok("shop", &["verify"]);
     assert_eq!(verified["jobs"]["stock"].as_object().unwrap().len(), 1);
     assert_eq!(verified["jobs"]["fixtures"].as_object().unwrap().len(), 2);
+}
+
+/// The numbers of the gate's conditions that failed.
+fn failed_conditions(gate: &Value) -> Vec<u64> {
+    gate["metadata"]["conditions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|found| found["state"] == "failed")
+        .map(|found| found["number"].as_u64().unwrap())
+        .collect()
+}
+
+fn allowed<'a>(gate: &'a Value, action: &str, record: Option<&str>) -> &'a Value {
+    gate["metadata"]["allowed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| {
+            entry["action"] == action && record.is_none_or(|record| entry["record_id"] == record)
+        })
+        .unwrap_or_else(|| panic!("no {action} entry"))
+}
+
+/// Step A2, second part: `lsh job gate` on the real engine. It exits 3 and
+/// names each failing condition until every record is in place, then
+/// passes; it never prints the program, and writes nothing.
+#[test]
+fn lsh_job_gate_answers_condition_by_condition_and_passes_once_every_record_is_in_place() {
+    let lsh = Lsh {
+        root: tempfile::tempdir().unwrap(),
+    };
+    // The sample profile's axes span X 300, Y 300 and Z 240 mm.
+    shop_with_travel(&lsh, [400, 300, 300]);
+    // A STEP revision, so the geometry inspection can pass.
+    lsh.ok("acme", &["create-part", "plate", "Plate"]);
+    let step =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../harness-geometry/tests/fixtures/block.step");
+    let added = lsh.ok(
+        "acme",
+        &[
+            "add-artifact",
+            step.to_str().unwrap(),
+            "--media-type",
+            "model/step",
+        ],
+    );
+    let created = lsh.ok(
+        "acme",
+        &[
+            "create-revision",
+            "plate",
+            "--artifact",
+            &format!("geometry={}", added["artifacts"][0].as_str().unwrap()),
+            "--material",
+            "6061-T6",
+            "--quantity",
+            "1",
+        ],
+    );
+    let revision = created["metadata"]["revision"].as_str().unwrap().to_owned();
+    let mut file = read_fixture("job-face-plate.json");
+    file["manifest"]["revision"] = json!(revision);
+    let file = lsh.write("job.json", &file);
+    lsh.ok("acme", &["job", "import", &file]);
+    let run = lsh.ok("acme", &["job", "run", "job-face-plate-01"]);
+    let result = run["metadata"]["result"].as_str().unwrap().to_owned();
+
+    // Nothing recorded yet: exit 3, each failing condition with its number.
+    let (code, gate) = lsh.run("acme", &["job", "gate", &result]);
+    assert_eq!(code, NOT_PASSED, "{gate:#}");
+    assert_eq!(gate["ok"], true);
+    assert_eq!(gate["metadata"]["passed"], false);
+    assert_eq!(failed_conditions(&gate), [2, 6, 7, 8]);
+    let stock = allowed(&gate, "declare_stock", None);
+    assert_eq!(stock["allowed"], true);
+    assert_eq!(stock["record_id"], "stock-al6061-40x30x12");
+    assert_eq!(stock["tenant"], "shop");
+    for fixture in ["vise-jaw-front", "vise-jaw-rear"] {
+        assert_eq!(
+            allowed(&gate, "declare_fixture", Some(fixture))["allowed"],
+            true
+        );
+    }
+    assert_eq!(allowed(&gate, "export", None)["allowed"], false);
+
+    // The records, then the gate again.
+    lsh.ok("acme", &["inspect-geometry", &revision]);
+    let blank = lsh.write(
+        "stock.json",
+        &json!({"material": "6061-T6", "shape": {"kind": "box", "size_mm": [40, 30, 12]}}),
+    );
+    lsh.ok(
+        "shop",
+        &["job", "declare-stock", "stock-al6061-40x30x12", &blank],
+    );
+    let jaw = lsh.write(
+        "jaw.json",
+        &json!({"kind": "vise", "description": "Vise jaw, 100 mm machine vise"}),
+    );
+    for fixture in ["vise-jaw-front", "vise-jaw-rear"] {
+        lsh.ok("shop", &["job", "declare-fixture", fixture, &jaw]);
+    }
+    let policy = lsh.write(
+        "policy.json",
+        &json!({"offer_validity_days": 30, "gst_basis_points": 1500, "approvers": ["mario"],
+                "fx": {"USD": {"nzd_per_unit": "1.6", "source": "bank rate sheet", "as_of": "2026-12-02"}}}),
+    );
+    lsh.ok("acme", &["offer", "policy", &policy]);
+    let (code, gate) = lsh.run("acme", &["job", "gate", &result]);
+    assert_eq!(code, NOT_PASSED);
+    assert_eq!(failed_conditions(&gate), [6, 8]);
+    for step in 1..=4 {
+        let path = lsh.write(
+            &format!("step-{step}.json"),
+            &json!({"step": step, "passed": true}),
+        );
+        let added = lsh.ok(
+            "acme",
+            &["add-artifact", &path, "--media-type", "application/json"],
+        );
+        lsh.ok(
+            "acme",
+            &[
+                "job",
+                "qualify",
+                &result,
+                "--step",
+                &step.to_string(),
+                "--evidence",
+                added["artifacts"][0].as_str().unwrap(),
+            ],
+        );
+    }
+    lsh.ok("acme", &["job", "approve", &result]);
+
+    // Every record in place: the gate passes, and exits 0.
+    let before = lsh.ok("acme", &["verify"]);
+    let gate = lsh.ok("acme", &["job", "gate", &result]);
+    assert_eq!(gate["metadata"]["passed"], true, "{gate:#}");
+    assert!(failed_conditions(&gate).is_empty());
+    for check in gate["metadata"]["before_gate"].as_array().unwrap() {
+        assert_eq!(check["state"], "passed", "{check:#}");
+    }
+    assert!(gate["metadata"]["release_digest"].is_string());
+    assert_eq!(
+        allowed(&gate, "export", None)["reason"],
+        "The gate passed. Export is not built in this hub yet."
+    );
+
+    // The program the gate read is not in its answer.
+    let hub = harness_core::Hub::open(lsh.root.path());
+    let acme = harness_core::TenantId::parse("acme").unwrap();
+    let state = hub.state(&acme).unwrap();
+    let digest = harness_core::Digest::parse(&result).unwrap();
+    let content = &state.jobs.results[&digest].content;
+    let manifest = hub.artifact(&acme, &content.manifest).unwrap();
+    let plan = content
+        .output(harness_core::job::Stage::Plan)
+        .map(|plan| hub.artifact(&acme, plan).unwrap())
+        .unwrap();
+    use harness_core::job::CamEngine;
+    let program = harness_cam::LocalCamEngine.post(&manifest, &plan).unwrap();
+    assert_eq!(
+        gate["metadata"]["program"],
+        json!(program.digest()),
+        "the gate read the program the run verified"
+    );
+    let answer = gate.to_string();
+    let lines: Vec<&str> = program
+        .text()
+        .lines()
+        .filter(|line| line.len() > 8)
+        .collect();
+    assert!(lines.len() > 10);
+    for line in lines {
+        assert!(!answer.contains(line), "{line} is in the gate's answer");
+    }
+    // The read wrote nothing: the program is still not an artifact.
+    let (code, _) = lsh.run("acme", &["get-artifact", program.digest().as_str()]);
+    assert_eq!(code, 1);
+    assert_eq!(lsh.ok("acme", &["verify"]), before);
+    lsh.ok("shop", &["verify"]);
 }

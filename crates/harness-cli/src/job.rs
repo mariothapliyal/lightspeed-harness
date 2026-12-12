@@ -1,5 +1,5 @@
 //! `lsh job`: machining jobs. Import a job file, run the CAM pipeline on it,
-//! recheck a result, and read jobs, results and setup sheets. A named person
+//! recheck a result, and read jobs, results, the release gate and setup sheets. A named person
 //! accepts findings, approves results and records qualification steps; the
 //! shop declares its stock and fixtures. Nothing here talks to a machine.
 
@@ -35,6 +35,9 @@ pub(super) enum Action {
     Result { result: String },
     /// Show the setup sheet of one pipeline result, for the person at the machine.
     SetupSheet { result: String },
+    /// Read the release gate for one pipeline result, condition by condition.
+    /// Exits 3 when the gate does not pass. Never prints the program.
+    Gate { result: String },
     /// Accept one blocking finding of a result, as a named person, with a reason.
     AcceptFinding {
         result: String,
@@ -89,6 +92,9 @@ pub(super) fn request(action: Action) -> Result<Request, Error> {
             result: Digest::parse(&result)?,
         },
         Action::SetupSheet { result } => JobCommand::SetupSheet {
+            result: Digest::parse(&result)?,
+        },
+        Action::Gate { result } => JobCommand::Gate {
             result: Digest::parse(&result)?,
         },
         Action::AcceptFinding {
