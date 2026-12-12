@@ -353,29 +353,39 @@ private struct MachinesTab: View {
                 .help(machine.stale ? "Declare the capacity again against the profile in force" : "Declare what the machine can hold")
             }
         } content: {
-            HStack(alignment: .top, spacing: Metric.gutter) {
-                VStack(alignment: .leading, spacing: 8) {
-                    KeyValueRow(key: "Tool change", value: machine.changer.map { readable($0).capitalized } ?? "—")
-                    KeyValueRow(key: "Stations", value: machine.stationCount.map { "\($0)" } ?? "—")
-                    KeyValueRow(key: "Longest gauge length", value: limit(machine, machine.maxGauge, "mm"))
-                    KeyValueRow(key: "Largest tool diameter", value: limit(machine, machine.maxDiameter, "mm"))
-                    KeyValueRow(key: "Heaviest tool", value: limit(machine, machine.maxMass, "g"))
-                    KeyValueRow(key: "Spindle interface", value: machine.hasCapacity ? (machine.interface ?? "Not declared") : "—")
-                    if machine.hasCapacity {
-                        Divided()
-                        KeyValueRow(key: "Declared by", value: machine.declaredBy ?? "—")
-                        KeyValueRow(key: "Declared", value: machine.declaredAt?.formatted(date: .abbreviated, time: .shortened) ?? "—")
-                        KeyValueRow(key: "Declarations", value: "\(machine.declarations)")
-                    }
-                    if !machine.findings.isEmpty {
-                        Divided()
-                        ForEach(machine.findings, id: \.self) { finding in
-                            AlertRow(text: finding, tone: machine.stale && finding == machine.findings.first ? .critical : .neutral)
-                        }
-                    }
+            // Side by side when the stations table has room; otherwise the table goes below.
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .top, spacing: Metric.gutter) {
+                    details(machine).frame(width: 300)
+                    stations(machine).frame(minWidth: 520, maxWidth: .infinity)
                 }
-                .frame(width: 300)
-                stations(machine).frame(maxWidth: .infinity)
+                VStack(alignment: .leading, spacing: Metric.gutter) {
+                    details(machine).frame(maxWidth: 520)
+                    stations(machine).frame(maxWidth: .infinity)
+                }
+            }
+        }
+    }
+
+    private func details(_ machine: ToolMachine) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            KeyValueRow(key: "Tool change", value: machine.changer.map { readable($0).capitalized } ?? "—")
+            KeyValueRow(key: "Stations", value: machine.stationCount.map { "\($0)" } ?? "—")
+            KeyValueRow(key: "Longest gauge length", value: limit(machine, machine.maxGauge, "mm"))
+            KeyValueRow(key: "Largest tool diameter", value: limit(machine, machine.maxDiameter, "mm"))
+            KeyValueRow(key: "Heaviest tool", value: limit(machine, machine.maxMass, "g"))
+            KeyValueRow(key: "Spindle interface", value: machine.hasCapacity ? (machine.interface ?? "Not declared") : "—")
+            if machine.hasCapacity {
+                Divided()
+                KeyValueRow(key: "Declared by", value: machine.declaredBy ?? "—")
+                KeyValueRow(key: "Declared", value: machine.declaredAt?.formatted(date: .abbreviated, time: .shortened) ?? "—")
+                KeyValueRow(key: "Declarations", value: "\(machine.declarations)")
+            }
+            if !machine.findings.isEmpty {
+                Divided()
+                ForEach(machine.findings, id: \.self) { finding in
+                    AlertRow(text: finding, tone: machine.stale && finding == machine.findings.first ? .critical : .neutral)
+                }
             }
         }
     }
@@ -436,7 +446,8 @@ private struct MachinesTab: View {
                 }
                 .frame(width: 100)
             } else {
-                Text("Empty").font(Typeface.caption).foregroundStyle(Palette.tertiary).frame(maxWidth: .infinity, alignment: .leading)
+                Text("Empty").font(Typeface.caption).foregroundStyle(Palette.tertiary).lineLimit(1).fixedSize()
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 HStack {
                     Spacer()
                     CommandButton("Load…", systemImage: "arrow.down.to.line", key: "tools", enabled: !machine.stale) {
@@ -446,7 +457,7 @@ private struct MachinesTab: View {
                     .fixedSize()
                     .help(machine.stale ? "The hub refuses to load into a machine whose profile was declared again after its tool capacity; declare the capacity again first" : "Load a tool into station \(station.number)")
                 }
-                .frame(width: 104 + 112 + 100 + 24)
+                .frame(maxWidth: 104 + 112 + 100 + 24)
             }
         }
         .font(Typeface.mono(11.5)).foregroundStyle(Palette.text)
@@ -511,7 +522,7 @@ private struct LibraryTab: View {
         VStack(spacing: 0) {
             TableHeader(columns: [Column(title: "Cutter"), Column(title: "Kind", width: 92), Column(title: "⌀ · shank", width: 96, alignment: .trailing),
                                   Column(title: "Flutes", width: 50, alignment: .trailing), Column(title: "Cut · reach · OAL", width: 130, alignment: .trailing),
-                                  Column(title: "Material", width: 150), Column(title: "Serials", width: 56, alignment: .trailing),
+                                  Column(title: "Material", width: 110), Column(title: "Serials", width: 56, alignment: .trailing),
                                   Column(title: "Data", width: 46, alignment: .trailing)])
             Divided()
             ForEach(overview.cutters.indices, id: \.self) { index in
@@ -519,8 +530,8 @@ private struct LibraryTab: View {
                 let spec = entry["spec"]
                 HStack(spacing: 12) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(entry["cutter"]?.string ?? "").font(Typeface.ui(12.5, .semibold))
-                        MonoLabel([spec?["maker"]?.string, spec?["part_number"]?.string].compactMap { $0 }.joined(separator: " · "))
+                        Text(entry["cutter"]?.string ?? "").font(Typeface.ui(12.5, .semibold)).lineLimit(1)
+                        MonoLabel([spec?["maker"]?.string, spec?["part_number"]?.string].compactMap { $0 }.joined(separator: " · ")).lineLimit(1)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     Text(readable(spec?["kind"]?.string ?? "")).frame(width: 92, alignment: .leading)
@@ -529,7 +540,7 @@ private struct LibraryTab: View {
                     Text("\(ToolText.number(spec?["cutting_length_mm"])) · \(ToolText.number(spec?["reach_mm"])) · \(ToolText.number(spec?["overall_length_mm"]))")
                         .frame(width: 130, alignment: .trailing)
                     Text([spec?["substrate"]?.string, spec?["coating"]?.string].compactMap { $0 }.joined(separator: " · ")).lineLimit(1)
-                        .frame(width: 150, alignment: .leading)
+                        .frame(width: 110, alignment: .leading)
                     Text("\(entry["serials"]?.array?.count ?? 0)").frame(width: 56, alignment: .trailing)
                     Text("\(entry["cutting_data"]?.int ?? 0)").frame(width: 46, alignment: .trailing)
                 }

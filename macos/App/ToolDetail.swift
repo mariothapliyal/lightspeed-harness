@@ -87,21 +87,34 @@ struct ToolPage: View {
         return VStack(alignment: .leading, spacing: Metric.gutter) {
             standing(shown, record: record)
             tiles(shown, record: record)
-            HStack(alignment: .top, spacing: Metric.gutter) {
-                VStack(alignment: .leading, spacing: Metric.gutter) {
-                    measurements(shown["measurements"]?.array ?? [], record: record)
-                    statusHistory(serial["statuses"]?.array ?? [])
-                    lifeAndUse(shown, serial: serial)
-                    cuttingData(shown["cutting_data"]?.array ?? [], cutter: shown["assembly"]?["spec"]?["cutter"]?.string ?? "")
+            // Two columns when the records have room beside the definitions; otherwise one below the other.
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .top, spacing: Metric.gutter) {
+                    records(shown, record: record, serial: serial).frame(minWidth: 600, maxWidth: .infinity)
+                    definitions(shown, record: record).frame(width: 340)
                 }
-                .frame(maxWidth: .infinity)
                 VStack(alignment: .leading, spacing: Metric.gutter) {
-                    assemblyPanel(record)
-                    cutterPanel(shown["cutter"] ?? .null)
-                    holderPanel(shown["holder"] ?? .null)
+                    records(shown, record: record, serial: serial)
+                    definitions(shown, record: record).frame(maxWidth: 520)
                 }
-                .frame(width: 340)
             }
+        }
+    }
+
+    private func records(_ shown: JSON, record: JSON, serial: JSON) -> some View {
+        VStack(alignment: .leading, spacing: Metric.gutter) {
+            measurements(shown["measurements"]?.array ?? [], record: record)
+            statusHistory(serial["statuses"]?.array ?? [])
+            lifeAndUse(shown, serial: serial)
+            cuttingData(shown["cutting_data"]?.array ?? [], cutter: shown["assembly"]?["spec"]?["cutter"]?.string ?? "")
+        }
+    }
+
+    private func definitions(_ shown: JSON, record: JSON) -> some View {
+        VStack(alignment: .leading, spacing: Metric.gutter) {
+            assemblyPanel(record)
+            cutterPanel(shown["cutter"] ?? .null)
+            holderPanel(shown["holder"] ?? .null)
         }
     }
 
@@ -193,7 +206,6 @@ struct ToolPage: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(how).lineLimit(1)
                     if let note = entry["note"]?.string { MonoLabel(note) }
-                    if let evidence = entry["evidence"]?.string { DigestLabel(digest: evidence) }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 Text(ToolText.number(entry["gauge_length_mm"])).frame(width: 66, alignment: .trailing)
@@ -203,6 +215,14 @@ struct ToolPage: View {
                     StatusPill(text: within ? "IN TOL" : "OUT OF TOL", tone: within ? .positive : .warning)
                 }
                 .frame(width: 92)
+            }
+            if let evidence = entry["evidence"]?.string {
+                HStack(spacing: 6) {
+                    MonoLabel("Evidence")
+                    DigestLabel(digest: evidence, length: 16)
+                }
+                .padding(.leading, 38)
+                .help("The stored file's digest; copy it to fetch the file from the shop")
             }
             ForEach(entry["deviations"]?.strings ?? [], id: \.self) { deviation in
                 Text(deviation).font(Typeface.caption).foregroundStyle(Palette.warning).padding(.leading, 38)

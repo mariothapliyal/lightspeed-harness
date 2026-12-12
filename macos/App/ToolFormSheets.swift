@@ -53,7 +53,8 @@ private struct FormGroup<Content: View>: View {
     }
 }
 
-/// A number or short text field with its label (which carries the unit) and an example as placeholder.
+/// A number or short text field with its label (which carries the unit) and an example as
+/// placeholder. The example starts with "e.g." so it never reads as a value already typed.
 private struct FormField: View {
     let label: String
     let example: String
@@ -62,7 +63,7 @@ private struct FormField: View {
 
     var body: some View {
         LabeledField(label: label) {
-            TextField(example, text: $text).textFieldStyle(.plain).fieldStyle().font(mono ? Typeface.mono(12) : Typeface.ui(12.5))
+            TextField("e.g. \(example)", text: $text).textFieldStyle(.plain).fieldStyle().font(mono ? Typeface.mono(12) : Typeface.ui(12.5))
         }
     }
 }
@@ -186,6 +187,8 @@ struct DefineHolderSheet: View {
                 HStack(spacing: 12) {
                     FormField(label: "Smallest shank · mm", example: "1", text: $draft.clampMin)
                     FormField(label: "Largest shank · mm", example: "13", text: $draft.clampMax)
+                }
+                HStack(spacing: 12) {
                     FormField(label: "Projection to gauge line · mm", example: "45", text: $draft.projection)
                     FormField(label: "Least grip · mm · optional", example: "20", text: $draft.minGrip)
                 }
@@ -203,8 +206,8 @@ struct DefineHolderSheet: View {
                         let index = draft.body.firstIndex { $0.id == row.id } ?? 0
                         HStack(spacing: 8) {
                             Text("\(index + 1)").font(Typeface.mono(11)).foregroundStyle(Palette.tertiary).frame(width: 22, alignment: .leading)
-                            TextField(index == 0 ? "0" : "45", text: field(row.id, \.z)).textFieldStyle(.plain).fieldStyle().font(Typeface.mono(12))
-                            TextField(index == 0 ? "10" : "16", text: field(row.id, \.radius)).textFieldStyle(.plain).fieldStyle().font(Typeface.mono(12))
+                            TextField(index == 0 ? "e.g. 0" : "e.g. 45", text: field(row.id, \.z)).textFieldStyle(.plain).fieldStyle().font(Typeface.mono(12))
+                            TextField(index == 0 ? "e.g. 10" : "e.g. 16", text: field(row.id, \.radius)).textFieldStyle(.plain).fieldStyle().font(Typeface.mono(12))
                             IconButton(systemImage: "minus", label: "Remove body row \(index + 1)") {
                                 draft.body.removeAll { $0.id == row.id }
                             }
