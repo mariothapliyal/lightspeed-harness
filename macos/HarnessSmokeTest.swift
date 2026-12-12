@@ -932,19 +932,42 @@ struct HarnessSmokeTest {
 
     /// The define-cutter, define-holder, declare-capacity and cutting data forms: the exact
     /// specification each sends, and the exact problems that keep it from sending.
+    /// The form facts in the shape `lsh tooling overview` gives them. `toolingFlow` checks that the
+    /// real hub gives these same facts, so the rules below are tested against the hub's own.
+    static let hubFormFacts: JSON = .object([
+        "cutter_kinds": .array([
+            ("flat", false, false, false), ("ball", false, false, false), ("bull_nose", true, false, false),
+            ("drill", false, true, false), ("spot_drill", false, true, false), ("chamfer", false, true, true),
+            ("engraving", false, true, true)
+        ].map { kind, corner, point, tip in
+            .object(["kind": .string(kind), "corner_radius": .bool(corner), "point_angle": .bool(point), "tip_diameter": .bool(tip)])
+        }),
+        "holder_body_points": .object(["fewest": .number(2), "most": .number(64)])
+    ])
+
     static func toolDefinitionRules() {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         func text(_ json: JSON?) -> String { json.flatMap { try? encoder.encode($0) }.map { String(decoding: $0, as: UTF8.self) } ?? "nil" }
 
-        var cutter = CutterDraft()
+        precondition(ToolFormFacts(json: nil) == nil && ToolFormFacts(json: .object([:])) == nil
+                     && ToolFormFacts(json: .object(["cutter_kinds": .array([]), "holder_body_points": .object(["fewest": .number(2), "most": .number(64)])])) == nil,
+                     "No facts, or none the app reads, are no facts")
+        guard let facts = ToolFormFacts(json: hubFormFacts) else { preconditionFailure("The hub's form facts read") }
+        precondition(facts.cutterKinds.count == 7 && facts.fewestBodyRows == 2 && facts.mostBodyRows == 64, "Every kind and the row limits are read")
+        let blind = CutterDraft(id: "em6", kind: "flat", diameter: "6", shank: "6", flutes: "3", cuttingLength: "15", overallLength: "50",
+                                substrate: "carbide")
+        precondition(blind.spec == nil && blind.problems == [noFormFacts] && !blind.takesCornerRadius && !blind.takesPointAngle,
+                     "Without the hub's facts the form sends nothing and shows no tip field: \(blind.problems)")
+
+        var cutter = CutterDraft(facts: facts)
         precondition(cutter.spec == nil && cutter.problems == [
             "Name the cutter with 1 to 64 characters from a to z, 0 to 9, - and _.", "Choose the kind of cutter.",
             "Type the cutting diameter in millimetres, digits only.", "Type the shank diameter in millimetres, digits only.",
             "Type the number of flutes as a whole number.", "Type the cutting length in millimetres, digits only.",
             "Type the overall length in millimetres, digits only.", "Name the cutter's material, such as carbide or HSS."
         ], "An empty cutter form names every required field and no kind is chosen: \(cutter.problems)")
-        cutter = CutterDraft(id: "em6", kind: "flat", diameter: "6", shank: "6", flutes: "3", cuttingLength: "15", overallLength: " 50 ",
+        cutter = CutterDraft(facts: facts, id: "em6", kind: "flat", diameter: "6", shank: "6", flutes: "3", cuttingLength: "15", overallLength: " 50 ",
                              pointAngle: "118", substrate: " carbide ", coating: "  ")
         precondition(text(cutter.spec) == #"{"cutting_length_mm":15,"diameter_mm":6,"flutes":3,"kind":"flat","overall_length_mm":50,"shank_diameter_mm":6,"substrate":"carbide"}"#,
                      "A flat cutter sends its fields trimmed, leaves out blank optionals and the point angle it does not take: \(text(cutter.spec))")
@@ -967,7 +990,11 @@ struct HarnessSmokeTest {
                                                                "Type the mass in grams, digits only, or leave it empty."],
                      "Only syntax is checked: reach without a neck goes to the hub: \(cutter.problems)")
 
-        var holder = HolderDraft()
+        let blindHolder = HolderDraft(id: "er20", kind: "collet_chuck", interface: "ISO20", clampMin: "1", clampMax: "13", projection: "40",
+                                      body: [HolderBodyRow(z: "0", radius: "10"), HolderBodyRow(z: "40", radius: "16")])
+        precondition(blindHolder.spec == nil && blindHolder.problems == [noFormFacts] && !blindHolder.canAddRow && !blindHolder.canRemoveRow,
+                     "Without the hub's facts the holder form sends nothing and changes no rows: \(blindHolder.problems)")
+        var holder = HolderDraft(facts: facts)
         precondition(holder.body.count == 2 && holder.spec == nil && holder.problems == [
             "Name the holder with 1 to 64 characters from a to z, 0 to 9, - and _.", "Choose the kind of holder.",
             "Name the spindle interface, such as BT30.", "Type the smallest shank it clamps in millimetres, digits only.",
@@ -975,7 +1002,7 @@ struct HarnessSmokeTest {
             "Body row 1: type z and radius in millimetres, digits only.", "Body row 2: type z and radius in millimetres, digits only."
         ], "An empty holder form starts with two empty body rows: \(holder.problems)")
         precondition(!holder.canRemoveRow && holder.canAddRow, "A holder body keeps at least two rows")
-        holder = HolderDraft(id: "er20", kind: "collet_chuck", interface: "ISO20", clampMin: "1", clampMax: "13", projection: "40",
+        holder = HolderDraft(facts: facts, id: "er20", kind: "collet_chuck", interface: "ISO20", clampMin: "1", clampMax: "13", projection: "40",
                              body: [HolderBodyRow(z: "40", radius: "16"), HolderBodyRow(z: "0", radius: "10")])
         precondition(text(holder.spec) == #"{"body":[{"radius_mm":16,"z_mm":40},{"radius_mm":10,"z_mm":0}],"clamp_max_mm":13,"clamp_min_mm":1,"interface":"ISO20","kind":"collet_chuck","projection_mm":40}"#,
                      "Body rows go in the order typed, never sorted: \(text(holder.spec))")
@@ -987,8 +1014,8 @@ struct HarnessSmokeTest {
         holder.body.append(HolderBodyRow(z: "50", radius: "x"))
         precondition(holder.canRemoveRow && holder.problems == ["Body row 3: type z and radius in millimetres, digits only."],
                      "A row that does not read is named by its number")
-        holder.body = Array(repeating: HolderBodyRow(z: "1", radius: "1"), count: HolderDraft.mostRows)
-        precondition(!holder.canAddRow, "A holder body has at most 64 rows")
+        holder.body = Array(repeating: HolderBodyRow(z: "1", radius: "1"), count: facts.mostBodyRows)
+        precondition(!holder.canAddRow && facts.mostBodyRows == 64, "A holder body has at most 64 rows, as the hub says")
 
         var capacity = CapacityDraft()
         precondition(capacity.spec == nil && capacity.problems == ["Say how tools reach the spindle.", "Type the number of stations as a whole number."],
@@ -1032,6 +1059,8 @@ struct HarnessSmokeTest {
     /// The Tools section's commands, run as the shop against the real hub.
     static func toolingFlow(shop: HarnessClient, root: URL) throws {
         var overview = ToolsOverview(metadata: try shop.toolingOverview().metadata)
+        precondition(overview.forms != nil && overview.forms == ToolFormFacts(json: hubFormFacts),
+                     "The hub gives the form facts the form rules were checked with: \(String(describing: overview.forms))")
         precondition(overview.tools.isEmpty && overview.machine("example-mill")?.hasCapacity == false
                      && overview.machine("example-mill")?.findings.first?.contains("No tool capacity") == true,
                      "An empty library lists the declared machine with no capacity: \(overview)")
@@ -1045,7 +1074,8 @@ struct HarnessSmokeTest {
             return URL(fileURLWithPath: try write(name, spec))
         }
         // Each form's command, as the app sends it, with one refusal from the hub each.
-        var bullNose = CutterDraft(id: "bn6", kind: "bull_nose", diameter: "6", shank: "6", flutes: "4", cuttingLength: "15",
+        let facts = overview.forms
+        var bullNose = CutterDraft(facts: facts, id: "bn6", kind: "bull_nose", diameter: "6", shank: "6", flutes: "4", cuttingLength: "15",
                                    overallLength: "50", substrate: "carbide")
         let noCorner = try refusal("A bull-nose with no corner radius is refused by the hub") {
             try shop.defineCutter(bullNose.id, spec: specFile("bn6", bullNose.spec))
@@ -1055,13 +1085,13 @@ struct HarnessSmokeTest {
         bullNose.cornerRadius = "0.5"
         let definedBullNose = try shop.defineCutter(bullNose.id, spec: specFile("bn6", bullNose.spec))
         precondition(definedBullNose.metadata["cutter"]?.string == "bn6", "A bull-nose with its corner radius is defined")
-        let em6 = CutterDraft(id: "em6", kind: "flat", diameter: "6", shank: "6", flutes: "3", cuttingLength: "15",
+        let em6 = CutterDraft(facts: facts, id: "em6", kind: "flat", diameter: "6", shank: "6", flutes: "3", cuttingLength: "15",
                               overallLength: "50", substrate: "carbide")
         let defined = try shop.defineCutter(em6.id, spec: specFile("em6", em6.spec))
         precondition(defined.summary == "Defined cutter em6: flat 6 mm, 3 flute(s).", "The hub's summary: \(defined.summary)")
         let redefined = try refusal("A cutter id cannot be defined twice") { try shop.defineCutter(em6.id, spec: specFile("em6", em6.spec)) }
         precondition(redefined.contains("cutter em6 is already defined; a changed definition needs a new id"), "Refused: \(redefined)")
-        var er20 = HolderDraft(id: "er20", kind: "collet_chuck", interface: "ISO20", clampMin: "1", clampMax: "13", projection: "40",
+        var er20 = HolderDraft(facts: facts, id: "er20", kind: "collet_chuck", interface: "ISO20", clampMin: "1", clampMax: "13", projection: "40",
                                body: [HolderBodyRow(z: "0", radius: "10"), HolderBodyRow(z: "35", radius: "16")])
         let short = try refusal("A body that does not reach the gauge line is refused") {
             try shop.defineHolder(er20.id, spec: specFile("er20", er20.spec))

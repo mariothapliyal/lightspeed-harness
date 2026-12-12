@@ -16,8 +16,8 @@ struct ToolSheetView: View {
         case .status(let serial, let current, let allowed): StatusSheet(serial: serial, current: current, allowed: allowed)
         case .use(let serial): AmountSheet(serial: serial, life: false)
         case .life(let serial): AmountSheet(serial: serial, life: true)
-        case .defineCutter: DefineCutterSheet()
-        case .defineHolder: DefineHolderSheet()
+        case .defineCutter: DefineCutterSheet(facts: store.toolsOverview?.forms)
+        case .defineHolder: DefineHolderSheet(facts: store.toolsOverview?.forms)
         case .capacity(let machine): CapacitySheet(machine: machine)
         case .cuttingData(let cutter): CuttingDataSheet(fixedCutter: cutter)
         case .dismantle(let id):

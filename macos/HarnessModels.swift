@@ -2014,6 +2014,8 @@ struct ToolsOverview: Sendable, Equatable {
     let cutters: [JSON]
     let holders: [JSON]
     let serials: [JSON]
+    /// What the define forms may send, as the hub's rules say; nil when the hub gave none.
+    let forms: ToolFormFacts?
 
     init(metadata: JSON) {
         tools = (metadata["assemblies"]?.array ?? []).map(ToolRow.init(json:))
@@ -2021,6 +2023,7 @@ struct ToolsOverview: Sendable, Equatable {
         cutters = metadata["cutters"]?.array ?? []
         holders = metadata["holders"]?.array ?? []
         serials = metadata["serials"]?.array ?? []
+        forms = ToolFormFacts(json: metadata["forms"])
     }
 
     func tool(_ id: String) -> ToolRow? { tools.first { $0.id == id } }
@@ -2310,18 +2313,57 @@ struct SpecFields {
     var spec: JSON? { problems.isEmpty ? .object(fields) : nil }
 }
 
-/// The define-cutter form. The kind picker shows the fields a kind takes; a field hidden for the
-/// kind chosen keeps what was typed but is not sent. Whether a kind needs it is still the hub's rule.
+/// What the hub says each tool form may send, from `lsh tooling overview`: the tip fields each
+/// cutter kind takes and how many body rows a holder has. The app keeps no copy of these rules.
+struct ToolFormFacts: Sendable, Equatable {
+    struct CutterKind: Sendable, Equatable {
+        let cornerRadius: Bool
+        let pointAngle: Bool
+        let tipDiameter: Bool
+    }
+
+    let cutterKinds: [String: CutterKind]
+    let fewestBodyRows: Int
+    let mostBodyRows: Int
+
+    /// Nil when the hub gave no facts, or gave them in a shape the app does not read.
+    init?(json: JSON?) {
+        guard let json, let kinds = json["cutter_kinds"]?.array, !kinds.isEmpty,
+              let fewest = json["holder_body_points"]?["fewest"]?.int,
+              let most = json["holder_body_points"]?["most"]?.int else { return nil }
+        var read: [String: CutterKind] = [:]
+        for kind in kinds {
+            guard let name = kind["kind"]?.string, let corner = kind["corner_radius"]?.bool,
+                  let point = kind["point_angle"]?.bool, let tip = kind["tip_diameter"]?.bool else { return nil }
+            read[name] = CutterKind(cornerRadius: corner, pointAngle: point, tipDiameter: tip)
+        }
+        cutterKinds = read
+        fewestBodyRows = fewest
+        mostBodyRows = most
+    }
+
+    func cutter(_ kind: String) -> CutterKind? { cutterKinds[kind] }
+}
+
+/// The refusal before sending when the app has not read the hub's form facts.
+let noFormFacts = "The app has not read the hub's rules for this form. Close it, let the Tools section load, and open it again."
+
+/// The define-cutter form. The kind picker shows the fields the hub says a kind takes; a field
+/// hidden for the kind chosen keeps what was typed but is not sent. The rules are the hub's.
 struct CutterDraft: Sendable, Equatable {
     static let kinds: [(String, String)] = [
         ("flat", "FLAT"), ("ball", "BALL"), ("bull_nose", "BULL-NOSE"), ("drill", "DRILL"),
         ("spot_drill", "SPOT DRILL"), ("chamfer", "CHAMFER"), ("engraving", "ENGRAVING")
     ]
 
-    static func takesCornerRadius(_ kind: String) -> Bool { kind == "bull_nose" }
-    static func takesPointAngle(_ kind: String) -> Bool { ["drill", "spot_drill", "chamfer", "engraving"].contains(kind) }
-    static func takesTipDiameter(_ kind: String) -> Bool { ["chamfer", "engraving"].contains(kind) }
+    /// The hub's facts for the kind chosen; nil until a kind is chosen and the facts are read.
+    private var kindFacts: ToolFormFacts.CutterKind? { facts?.cutter(kind) }
+    var takesCornerRadius: Bool { kindFacts?.cornerRadius ?? false }
+    var takesPointAngle: Bool { kindFacts?.pointAngle ?? false }
+    var takesTipDiameter: Bool { kindFacts?.tipDiameter ?? false }
 
+    /// From the hub's overview; without it the form sends nothing.
+    var facts: ToolFormFacts?
     var id = ""
     var kind = ""
     var diameter = ""
@@ -2352,13 +2394,18 @@ struct CutterDraft: Sendable, Equatable {
         out.number("overall_length_mm", overallLength, "Type the overall length in millimetres, digits only.")
         out.optionalNumber("reach_mm", reach, "Type the reach in millimetres, digits only, or leave it empty.")
         out.optionalNumber("neck_diameter_mm", neck, "Type the neck diameter in millimetres, digits only, or leave it empty.")
-        if Self.takesCornerRadius(kind) {
+        if facts == nil {
+            out.problem(noFormFacts)
+        } else if !kind.isEmpty && kindFacts == nil {
+            out.problem("The hub does not list the kind \(kind). Choose another kind.")
+        }
+        if takesCornerRadius {
             out.optionalNumber("corner_radius_mm", cornerRadius, "Type the corner radius in millimetres, digits only.")
         }
-        if Self.takesPointAngle(kind) {
+        if takesPointAngle {
             out.optionalNumber("point_angle_deg", pointAngle, "Type the point angle in degrees, digits only.")
         }
-        if Self.takesTipDiameter(kind) {
+        if takesTipDiameter {
             out.optionalNumber("tip_diameter_mm", tipDiameter, "Type the tip diameter in millimetres, digits only, or leave it empty.")
         }
         out.text("substrate", substrate, "Name the cutter's material, such as carbide or HSS.")
@@ -2394,10 +2441,8 @@ struct HolderDraft: Sendable, Equatable {
         ("collet_chuck", "COLLET"), ("side_lock", "SIDE LOCK"), ("shrink_fit", "SHRINK FIT"),
         ("hydraulic", "HYDRAULIC"), ("milling_chuck", "MILLING CHUCK"), ("other", "OTHER")
     ]
-    /// The rows the form allows, as the hub does.
-    static let fewestRows = 2
-    static let mostRows = 64
-
+    /// From the hub's overview: how many body rows a holder has. Without it the form sends nothing.
+    var facts: ToolFormFacts?
     var id = ""
     var kind = ""
     var interface = ""
@@ -2410,8 +2455,8 @@ struct HolderDraft: Sendable, Equatable {
     var partNumber = ""
     var mass = ""
 
-    var canAddRow: Bool { body.count < Self.mostRows }
-    var canRemoveRow: Bool { body.count > Self.fewestRows }
+    var canAddRow: Bool { facts.map { body.count < $0.mostBodyRows } ?? false }
+    var canRemoveRow: Bool { facts.map { body.count > $0.fewestBodyRows } ?? false }
 
     private var built: SpecFields {
         var out = SpecFields()
@@ -2434,6 +2479,7 @@ struct HolderDraft: Sendable, Equatable {
         out.optionalText("maker", maker)
         out.optionalText("part_number", partNumber)
         out.optionalNumber("mass_g", mass, "Type the mass in grams, digits only, or leave it empty.")
+        if facts == nil { out.problem(noFormFacts) }
         return out
     }
 

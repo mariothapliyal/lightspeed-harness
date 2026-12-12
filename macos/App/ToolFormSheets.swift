@@ -86,8 +86,13 @@ private struct ChoicePicker: View {
 
 struct DefineCutterSheet: View {
     @EnvironmentObject private var store: WorkspaceStore
-    @State private var draft = CutterDraft()
+    @State private var draft: CutterDraft
     @State private var touched = false
+
+    /// `facts` are the hub's rules for the form, from the Tools overview.
+    init(facts: ToolFormFacts?) {
+        _draft = State(initialValue: CutterDraft(facts: facts))
+    }
 
     var body: some View {
         ToolFormFrame(title: "Define a cutter",
@@ -117,15 +122,15 @@ struct DefineCutterSheet: View {
                 }
             }
             FormGroup(title: "Tip", note: tipNote) {
-                if CutterDraft.takesCornerRadius(draft.kind) || CutterDraft.takesPointAngle(draft.kind) || CutterDraft.takesTipDiameter(draft.kind) {
+                if draft.takesCornerRadius || draft.takesPointAngle || draft.takesTipDiameter {
                     HStack(spacing: 12) {
-                        if CutterDraft.takesCornerRadius(draft.kind) {
+                        if draft.takesCornerRadius {
                             FormField(label: "Corner radius · mm", example: "0.5", text: $draft.cornerRadius)
                         }
-                        if CutterDraft.takesPointAngle(draft.kind) {
+                        if draft.takesPointAngle {
                             FormField(label: "Point angle · °", example: "118", text: $draft.pointAngle)
                         }
-                        if CutterDraft.takesTipDiameter(draft.kind) {
+                        if draft.takesTipDiameter {
                             FormField(label: "Tip diameter · mm · optional", example: "0.1", text: $draft.tipDiameter)
                         }
                     }
@@ -152,13 +157,14 @@ struct DefineCutterSheet: View {
         .onChange(of: draft) { _ in touched = true }
     }
 
+    /// Which tip fields show, in words, from the hub's facts for the kind chosen.
     private var tipNote: String {
-        switch draft.kind {
-        case "": "Choose a kind to see the tip fields it takes."
-        case "flat", "ball": "A \(readable(draft.kind)) cutter declares no tip fields."
-        case "bull_nose": "A bull-nose declares its corner radius."
-        default: "A pointed cutter declares the included angle of its point."
+        if draft.facts == nil { return noFormFacts }
+        if draft.kind.isEmpty { return "Choose a kind to see the tip fields the hub says it takes." }
+        if !(draft.takesCornerRadius || draft.takesPointAngle || draft.takesTipDiameter) {
+            return "The hub takes no tip fields for a \(readable(draft.kind)) cutter."
         }
+        return "The tip fields the hub takes for a \(readable(draft.kind)) cutter."
     }
 }
 
@@ -166,8 +172,13 @@ struct DefineCutterSheet: View {
 
 struct DefineHolderSheet: View {
     @EnvironmentObject private var store: WorkspaceStore
-    @State private var draft = HolderDraft()
+    @State private var draft: HolderDraft
     @State private var touched = false
+
+    /// `facts` are the hub's rules for the form, from the Tools overview.
+    init(facts: ToolFormFacts?) {
+        _draft = State(initialValue: HolderDraft(facts: facts))
+    }
 
     var body: some View {
         ToolFormFrame(title: "Define a holder",
@@ -190,7 +201,7 @@ struct DefineHolderSheet: View {
                 }
             }
             FormGroup(title: "Body profile · mm",
-                      note: "Rows from the face (z 0) up to the gauge line (z equal to the projection), each with the body's radius there. \(HolderDraft.fewestRows) to \(HolderDraft.mostRows) rows, sent in the order typed.") {
+                      note: bodyNote) {
                 VStack(spacing: 6) {
                     HStack(spacing: 8) {
                         MonoLabel("#").frame(width: 22, alignment: .leading)
@@ -230,6 +241,11 @@ struct DefineHolderSheet: View {
             }
         }
         .onChange(of: draft) { _ in touched = true }
+    }
+
+    private var bodyNote: String {
+        let rows = draft.facts.map { "\($0.fewestBodyRows) to \($0.mostBodyRows) rows, as the hub allows, " } ?? ""
+        return "Rows from the face (z 0) up to the gauge line (z equal to the projection), each with the body's radius there. \(rows)sent in the order typed."
     }
 
     /// One cell of a body row, found by the row's identity so a removed row never leaves a stale index.

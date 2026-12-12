@@ -36,6 +36,8 @@ pub use overview::{
     ToolSummary,
 };
 
+/// Fewest points in a holder body profile: the face and the gauge line.
+pub const MIN_BODY_POINTS: usize = 2;
 /// Most points in a holder body profile.
 pub const MAX_BODY_POINTS: usize = 64;
 /// Most flutes a cutter may declare, as the CAM compiler accepts.
@@ -55,6 +57,17 @@ pub enum CutterKind {
 }
 
 impl CutterKind {
+    /// Every kind, in the order the forms list them.
+    pub const ALL: [CutterKind; 7] = [
+        Self::Flat,
+        Self::Ball,
+        Self::BullNose,
+        Self::Drill,
+        Self::SpotDrill,
+        Self::Chamfer,
+        Self::Engraving,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Flat => "flat",
@@ -74,6 +87,38 @@ impl CutterKind {
             Self::Drill | Self::SpotDrill | Self::Chamfer | Self::Engraving
         )
     }
+
+    /// The one kind that declares a corner radius, which it must.
+    pub fn takes_corner_radius(self) -> bool {
+        self == Self::BullNose
+    }
+
+    /// Kinds that may declare a flat tip diameter at the point.
+    pub fn takes_tip_diameter(self) -> bool {
+        matches!(self, Self::Chamfer | Self::Engraving)
+    }
+}
+
+/// What each tool form may send, from the rules [`CutterSpec`] and
+/// [`HolderSpec`] check: the tip fields each cutter kind takes, and the
+/// number of holder body points. The Mac app reads these, so it holds no
+/// copy of the rules.
+pub fn form_facts() -> serde_json::Value {
+    let kinds: Vec<serde_json::Value> = CutterKind::ALL
+        .iter()
+        .map(|&kind| {
+            serde_json::json!({
+                "kind": kind.as_str(),
+                "corner_radius": kind.takes_corner_radius(),
+                "point_angle": kind.is_pointed(),
+                "tip_diameter": kind.takes_tip_diameter(),
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "cutter_kinds": kinds,
+        "holder_body_points": {"fewest": MIN_BODY_POINTS, "most": MAX_BODY_POINTS},
+    })
 }
 
 /// A kind of cutter, with nominal sizes in millimetres.
@@ -238,8 +283,8 @@ impl CutterSpec {
                 "must be longer than the reach (or the cutting length when no neck is declared)",
             ));
         }
-        match (self.kind, self.corner_radius_mm) {
-            (CutterKind::BullNose, Some(corner)) => {
+        match (self.kind.takes_corner_radius(), self.corner_radius_mm) {
+            (true, Some(corner)) => {
                 let corner = positive("cutter corner_radius_mm", corner)?;
                 if corner >= radius {
                     return Err(Error::invalid(
@@ -254,19 +299,19 @@ impl CutterSpec {
                     ));
                 }
             }
-            (CutterKind::BullNose, None) => {
+            (true, None) => {
                 return Err(Error::invalid(
                     "cutter corner_radius_mm",
                     "a bull-nose must declare its corner radius",
                 ))
             }
-            (kind, Some(_)) => {
+            (false, Some(_)) => {
                 return Err(Error::invalid(
                     "cutter corner_radius_mm",
-                    format!("is only for a bull-nose, not a {}", kind.as_str()),
+                    format!("is only for a bull-nose, not a {}", self.kind.as_str()),
                 ))
             }
-            (_, None) => {}
+            (false, None) => {}
         }
         if self.kind == CutterKind::Ball && cutting < radius {
             return Err(Error::invalid(
@@ -299,7 +344,7 @@ impl CutterSpec {
             (false, None) => {}
         }
         if let Some(tip) = self.tip_diameter_mm {
-            if !matches!(self.kind, CutterKind::Chamfer | CutterKind::Engraving) {
+            if !self.kind.takes_tip_diameter() {
                 return Err(Error::invalid(
                     "cutter tip_diameter_mm",
                     "is only for a chamfer or engraving cutter",
@@ -347,11 +392,11 @@ impl HolderSpec {
             ));
         }
         let projection = positive("holder projection_mm", self.projection_mm)?;
-        if self.body.len() < 2 || self.body.len() > MAX_BODY_POINTS {
+        if self.body.len() < MIN_BODY_POINTS || self.body.len() > MAX_BODY_POINTS {
             return Err(Error::invalid(
                 "holder body",
                 format!(
-                    "declare 2 to {MAX_BODY_POINTS} points from the face (z 0) to the gauge line"
+                    "declare {MIN_BODY_POINTS} to {MAX_BODY_POINTS} points from the face (z 0) to the gauge line"
                 ),
             ));
         }
@@ -1113,7 +1158,8 @@ impl ToolingState {
                 .meta("machines", serde_json::to_value(&overview.machines)?)
                 .meta("cutters", serde_json::to_value(&overview.cutters)?)
                 .meta("holders", serde_json::to_value(&overview.holders)?)
-                .meta("serials", serde_json::to_value(&overview.serials)?);
+                .meta("serials", serde_json::to_value(&overview.serials)?)
+                .meta("forms", form_facts());
                 (Vec::new(), result)
             }
         })
