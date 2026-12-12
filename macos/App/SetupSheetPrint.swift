@@ -6,6 +6,13 @@ import UniformTypeIdentifiers
 // what prints. Every word and number is the hub's (`lsh job setup-sheet`); this file only lays
 // them out. Meaning is never carried by colour: a changed tool says CHANGED in words.
 
+extension JobSetupSheet {
+    /// The release state as the sheet shows it: in capitals when not released, so it reads first.
+    var releaseLine: String { released ? releaseText : releaseText.uppercased() }
+    /// The hashes that tie the page to the job, with the sheet's own digest last.
+    var hashRows: [SheetRow] { footer + [SheetRow(label: "Sheet digest", value: sheetDigest)] }
+}
+
 @MainActor
 enum SetupSheetLayout {
     /// A4 in points.
@@ -100,7 +107,7 @@ struct SetupSheetDocument {
         paragraph("Job \(sheet.job). For the person at the machine. Result: \(sheet.resultStateText).",
                   font: SetupSheetLayout.font(9.5), after: 6)
         // The release state, boxed so it reads first.
-        table(widths: [99], rows: [[sheet.released ? sheet.releaseText : sheet.releaseText.uppercased()]],
+        table(widths: [99], rows: [[sheet.releaseLine]],
               strong: { _, _ in true }, size: 12)
 
         heading("Job")
@@ -176,7 +183,7 @@ struct SetupSheetDocument {
         paragraph("Checked by ______________________   Date ____________", font: SetupSheetLayout.font(9.5), before: 6)
 
         heading("Hashes")
-        rows(sheet.footer + [SheetRow(label: "Sheet digest", value: sheet.sheetDigest)], monoValues: true)
+        rows(sheet.hashRows, monoValues: true)
     }
 }
 
@@ -207,8 +214,8 @@ final class SetupSheetTextView: NSTextView {
         view.isVerticallyResizable = false
         view.isHorizontallyResizable = false
         view.appearance = NSAppearance(named: .aqua)
-        view.headLine = "Setup sheet, job \(sheet.job). \(sheet.released ? sheet.releaseText : sheet.releaseText.uppercased())"
-        view.footRows = sheet.footer + [SheetRow(label: "Sheet digest", value: sheet.sheetDigest)]
+        view.headLine = "Setup sheet, job \(sheet.job). \(sheet.releaseLine)"
+        view.footRows = sheet.hashRows
         view.setAccessibilityLabel("Setup sheet for job \(sheet.job)")
         return view
     }

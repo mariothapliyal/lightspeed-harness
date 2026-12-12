@@ -24,7 +24,7 @@ struct JobPage: View {
             actions(declaration: declaration, result: result)
         } content: {
             HubAnswer(answer: answer) { metadata in
-                let shown = JobDeclaration(metadata: metadata)
+                let shown = declaration ?? JobDeclaration(metadata: metadata)
                 VStack(alignment: .leading, spacing: Metric.gutter) {
                     if let run = store.jobRun(jobID) { RunningStrip(jobID: jobID, run: run) }
                     pickers(shown, resultID: resultID)

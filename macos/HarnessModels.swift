@@ -2721,7 +2721,7 @@ struct JobDeclaration: Sendable, Equatable {
     let revision: String
     let machine: String?
     /// Label and the hub's text for each header row.
-    let header: [(label: String, value: String)]
+    let header: [SheetRow]
     let stock: JSON
     let fixtures: [JSON]
     let tools: [JSON]
@@ -2736,7 +2736,7 @@ struct JobDeclaration: Sendable, Equatable {
         version = metadata["version"]?.string ?? ""
         revision = metadata["revision"]?.string ?? ""
         machine = metadata["machine"]?.string
-        header = (metadata["header"]?.array ?? []).map { ($0["label"]?.string ?? "", JobText.of($0["value"])) }
+        header = SheetRow.rows(metadata["header"])
         stock = metadata["stock"] ?? .null
         fixtures = metadata["fixtures"]?.array ?? []
         tools = metadata["tools"]?.array ?? []
@@ -2747,7 +2747,7 @@ struct JobDeclaration: Sendable, Equatable {
 
     static func == (lhs: JobDeclaration, rhs: JobDeclaration) -> Bool {
         lhs.job == rhs.job && lhs.version == rhs.version && lhs.results == rhs.results && lhs.versions == rhs.versions
-            && lhs.header.map(\.label) == rhs.header.map(\.label) && lhs.header.map(\.value) == rhs.header.map(\.value)
+            && lhs.header == rhs.header
     }
 
     /// The newest result of this version, as the hub lists them.
