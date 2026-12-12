@@ -16,7 +16,7 @@
 use serde_json::{json, Value};
 
 use super::engine::{CamEngine, Stage};
-use super::reads::{quantity, ReadEnv};
+use super::reads::{mm, quantity_text, ReadEnv};
 use super::records::LibraryEntry;
 use super::{library_changes, library_entry, NO_SHOP};
 use crate::canonical;
@@ -48,10 +48,6 @@ fn people(word: &str) -> String {
     }
 }
 
-fn mm(value: f64) -> Value {
-    quantity(value, "mm")
-}
-
 /// The measured length and status of one library tool, as one moment saw them.
 fn measured(entry: &LibraryEntry) -> Value {
     let (length, text) = match &entry.measurement {
@@ -59,9 +55,7 @@ fn measured(entry: &LibraryEntry) -> Value {
             mm(measurement.gauge_length_mm.get()),
             format!(
                 "{} (measurement {})",
-                quantity(measurement.gauge_length_mm.get(), "mm")["text"]
-                    .as_str()
-                    .unwrap_or_default(),
+                quantity_text(measurement.gauge_length_mm.get(), "mm"),
                 measurement.number
             ),
         ),
@@ -112,9 +106,7 @@ fn tool_row(env: &ReadEnv, engine: &Value, at_run: Option<&LibraryEntry>) -> Val
             "{}: {}, {} diameter, {} flutes",
             entry.cutter,
             cutter.spec.kind.as_str().replace('_', " "),
-            quantity(cutter.spec.diameter_mm.get(), "mm")["text"]
-                .as_str()
-                .unwrap_or_default(),
+            quantity_text(cutter.spec.diameter_mm.get(), "mm"),
             cutter.spec.flutes
         ),
         None => entry.cutter.to_string(),

@@ -30,11 +30,22 @@ impl ReadEnv<'_> {
     }
 }
 
-/// A number with its unit and the hub's text for it.
-pub fn quantity(value: f64, unit: &str) -> Value {
+/// The hub's text for a number and its unit: three decimals at most, with
+/// trailing zeros dropped.
+pub fn quantity_text(value: f64, unit: &str) -> String {
     let text = format!("{value:.3}");
     let text = text.trim_end_matches('0').trim_end_matches('.');
-    json!({ "value": value, "unit": unit, "text": format!("{text} {unit}") })
+    format!("{text} {unit}")
+}
+
+/// A number with its unit and the hub's text for it.
+pub fn quantity(value: f64, unit: &str) -> Value {
+    json!({ "value": value, "unit": unit, "text": quantity_text(value, unit) })
+}
+
+/// A length in millimetres, as [`quantity`] gives it.
+pub fn mm(value: f64) -> Value {
+    quantity(value, "mm")
 }
 
 /// A time in seconds with the hub's text for it, in hours, minutes and seconds.
@@ -310,11 +321,10 @@ fn tool_check_value(check: &ToolCheck) -> Value {
 pub fn result(env: &ReadEnv, id: &Digest) -> Result<ToolResult> {
     let record = env.state.jobs.result(id)?;
     let content = &record.content;
-    let summary: Value = env.read(&content.summary)?;
+    let mut summary: Value = env.read(&content.summary)?;
     let details = summary
         .pointer("/reports/finding_details")
-        .cloned()
-        .unwrap_or(Value::Null);
+        .unwrap_or(&Value::Null);
     let stopped_at = content.stopped.as_ref().map(|stopped| stopped.stage);
     let stages: Vec<Value> = content
         .stages
@@ -365,6 +375,9 @@ pub fn result(env: &ReadEnv, id: &Digest) -> Result<ToolResult> {
             })
         })
         .collect();
+    // The summary is not needed after this, so its parts move into the answer.
+    let operations = summary.get_mut("operations").map_or(json!([]), Value::take);
+    let reports = summary.get_mut("reports").map_or(Value::Null, Value::take);
     let job_record = env.state.jobs.job(&content.job)?;
     let version = job_record.version(&content.version);
     let now = match (env.shop, version) {
@@ -419,14 +432,8 @@ pub fn result(env: &ReadEnv, id: &Digest) -> Result<ToolResult> {
         )
         .meta("facts", serde_json::to_value(content.facts)?)
         .meta("digests", serde_json::to_value(&content.digests)?)
-        .meta(
-            "operations",
-            summary.get("operations").cloned().unwrap_or(json!([])),
-        )
-        .meta(
-            "reports",
-            summary.get("reports").cloned().unwrap_or(Value::Null),
-        )
+        .meta("operations", operations)
+        .meta("reports", reports)
         .meta("library", serde_json::to_value(&content.library)?)
         .meta(
             "tool_check",
