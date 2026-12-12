@@ -437,15 +437,20 @@ How this half differs from the plan:
 - The Gate tab, Export G-code and the refusals for each sheet are not built, and the smoke test has no gate, export or refused export, because there are no `lsh job gate` or `lsh job export` commands to drive.
 - The Declaration tab shows a fixture's frame as "—", because A1's `job show` returns an empty `frame`. Operations show strategy, tool and deflection limit only: A1 returns no key settings for them.
 - Some numbers come from the hub without text (library lengths, stock volumes, the tolerance floor and fixture corners). The app prints them with its existing millimetre format, as the Tools section does. It works nothing out from them.
+- The top tabs bar changed for every page. Nine tabs did not fit in the top tabs shell (Drawing) at 1080 by 680: every tab was cut to a letter and "…". `TopTabsBar` in `macos/App/Shells.swift` now drops the "Lightspeed Harness" name first, then the tenant label, before it cuts any tab. This changes the bar on every page in that theme, not only Jobs.
 
-Looked at on screen, on 2026-12-12. The screenshots were taken with `screencapture -l` of the app's own window, in a separately signed test copy (bundle id `com.lightspeedmetal.harness.test`) on a copy of a workspace seeded with a passing job, a failing job, a slow job and the shop's tools. **No real button was clicked.** Clicks sent by the computer-use tool were refused three times, so the test copy was given a scratch hook, never committed, that opens a route, a tab, a scroll offset or a run from its settings when it starts. What was seen:
+Looked at on screen, on 2026-12-12. The screenshots were taken with `screencapture -l` of the app's own window, in a separately signed test copy (bundle id `com.lightspeedmetal.harness.test`) on a copy of a workspace seeded with a passing job, a failing job, a slow job and the shop's tools. **No real button was clicked.** Each click sent by the computer-use tool came back "Click aborted (user interrupt)", three times, and its View menu item was disabled. So the test copy was given a scratch hook, never committed, that opens a route, a tab, a scroll offset, a window size or a run from its settings when it starts. The screenshots are under `.claude/review/jobs-section/` in the worktree and are not committed.
 
-- Studio light: the empty list, the filled list, the Declaration tab (top and lower), a job before a run, the same job after a clean run, a failed run (top, findings and cutting numbers, and the verification and work panels), the Tools tab, and a running job with Stop, the time so far and the strip.
-- Studio dark: the filled list, a job before a run, a clean run, a failed run, and the History tab.
-- Drawing light (top tabs) and Report light (rail): the list, and a failed run in Drawing. All nine navigation items fit in both shells at the 1440 by 864 window used.
-- Fixed from the screenshots: the list's finding counts were cut off, so they are now two lines; the tool table's gauge columns were cut off and are renamed; power and torque with their limits wrapped, and are now four rows; dates with the actor were cut off in History and the library table, so the actor is a second line.
+Opened after the last change to the screen they show:
 
-Not looked at: the other three themes; the 1080 by 680 minimum size; an import through the open panel, a refusal banner and the success banner; Stop pressed by hand; the Recheck banner. The Stop path is proven by the smoke test, not on screen.
+- At 1440 by 864: the list in Studio dark; a job before a run in Studio dark; a clean run and the History tab in Studio dark; the findings, cutting numbers, verification and work panels of a failed run in Studio light; the list in Drawing light (all nine tabs, the name and the tenant label).
+- At 1080 by 680, the minimum: the list in Studio light and Drawing light (the bar without the name and tenant label); the Tools tab top and lower, the Declaration tab's tools and operations, and the History tab, in Studio light.
+
+Opened from an earlier build of the same screen, before the list's and tables' column widths were changed: the empty list, the list, the Declaration tab, a job before and after a run, a failed run (top), the Tools tab and a running job with Stop, the time so far and the strip, in Studio light; a failed run in Studio dark; a failed run in Drawing light; the list in Report light (rail) at both sizes.
+
+Fixed from the screenshots: the list's finding counts were cut off and are now two lines; the job column was squeezed to a few letters at the minimum size, so the other list columns are narrower and the state text may wrap; the tool table's gauge columns were cut off and are renamed; power and torque with their limits wrapped, and are now four rows; dates with the actor were cut off in History and the library table, so the actor is a second line; the top tabs fix above.
+
+Not looked at: the other three themes; an import through the open panel; a refusal banner and the success banner; Stop pressed by hand; the Recheck banner. The Stop path is proven by the smoke test, not on screen. At the minimum size, a result's summary in the History table and the Assembly header in the library table are cut short, and the list's tile captions are cut off, as on other pages.
 
 ## Build order
 
@@ -571,6 +576,7 @@ These would hold for what is designed here.
 - **Findings per result are capped** by the event line limit. A result with more than the cap has counts only, cannot be accepted finding by finding, and so cannot be released.
 - **Time is a model estimate.** It leaves out tool changes, spindle ramp, probing and operator steps, and was never checked against a machine.
 - **No progress.** A run shows elapsed time only. Stop ends it and records nothing.
+- **Only Stop cancels a run.** If the app process ends during a run, the `lsh` child goes on and the hub records the run when it finishes. This was seen when the test copy was killed with `kill` during a run: `pgrep` showed the `lsh job run` process still running, and the job later showed a clean result. Quitting with Command-Q was not tried.
 - **Phase 4 limits of `harness-cam` stand:** the tool axis is +Z, four 3-axis strategies, ISO dialect only, no coolant, canned cycles, arcs or dwell, no check against a real controller.
 - **Compile stops at the first problem**, so an imported job with several mistakes shows one at a time.
 - **Every edit means a full run.** Any change gives a new manifest digest, and verification is most of the cost.
