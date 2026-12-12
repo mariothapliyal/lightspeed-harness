@@ -1096,7 +1096,9 @@ pub fn answer(
     if let Some(GateOutcome::Passed(released)) = &evaluation.outcome {
         answer = answer.meta("release_digest", released.release_digest.as_str());
     }
-    Ok((answer, refusal))
+    // What is still needed before export, one line each in the hub's words.
+    let needed = failure_lines(&answer);
+    Ok((answer.meta("needed", needed), refusal))
 }
 
 /// Every export of a result, oldest first.

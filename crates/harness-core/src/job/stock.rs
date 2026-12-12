@@ -207,6 +207,15 @@ pub enum FixtureKind {
 }
 
 impl FixtureKind {
+    /// Every kind, in the order a form lists them.
+    pub const ALL: [Self; 5] = [
+        Self::Vise,
+        Self::Clamps,
+        Self::FixturePlate,
+        Self::Chuck,
+        Self::Other,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Vise => "vise",
@@ -246,6 +255,21 @@ impl FixtureSpec {
             .as_ref()
             .map_or(Ok(()), |note| statement("fixture note", note))
     }
+}
+
+/// What the stock and fixture forms offer, so a form lists only what the hub
+/// reads: each stock shape and each fixture kind, with its name for people.
+pub fn form_facts() -> Value {
+    json!({
+        "stock_shapes": [
+            {"kind": "box", "title": "Box"},
+            {"kind": "round_bar", "title": "Round bar"},
+        ],
+        "fixture_kinds": FixtureKind::ALL
+            .iter()
+            .map(|kind| json!({"kind": kind.as_str(), "title": kind.title()}))
+            .collect::<Vec<_>>(),
+    })
 }
 
 /// A declared blank.

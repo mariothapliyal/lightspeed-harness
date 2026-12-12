@@ -1614,6 +1614,11 @@ fn an_uncertain_finding_is_read_as_one_that_cannot_be_accepted() {
         finding["cannot_accept_text"],
         "An uncertain finding cannot be accepted. Change the job so it does not arise."
     );
+    assert_eq!(finding["acceptable"], false);
+    assert!(finding["acceptable_text"]
+        .as_str()
+        .unwrap()
+        .ends_with("is uncertain, and an uncertain finding cannot be accepted; change the job so it does not arise"));
     // A blocking finding can be accepted in time, so it says nothing of the kind.
     let blocking = set_with(
         &set_with(&manifest(&revision), "/outcome", json!("findings")),
@@ -2156,6 +2161,24 @@ fn stock_and_fixtures_are_declared_in_the_shop_read_and_replayed() {
     assert_eq!(read.metadata["fixtures"][0]["kind"], "vise");
     assert_eq!(read.metadata["fixtures"][0]["kind_text"], "Vise");
     assert_eq!(read.metadata["fixtures"][0]["by"], "mario");
+    // The forms list only the shapes and kinds the hub reads.
+    let forms = &read.metadata["forms"];
+    assert_eq!(
+        forms["stock_shapes"],
+        json!([{"kind": "box", "title": "Box"}, {"kind": "round_bar", "title": "Round bar"}])
+    );
+    let kinds: Vec<&str> = forms["fixture_kinds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|kind| kind["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["vise", "clamps", "fixture_plate", "chuck", "other"]);
+    for kind in &kinds {
+        let spec = json!({"kind": kind, "description": "Any"});
+        serde_json::from_value::<harness_core::job::FixtureSpec>(spec).unwrap();
+    }
+    assert_eq!(forms["fixture_kinds"][2]["title"], "Fixture plate");
 
     // The setup sheet names the records it finds in the shop.
     ok(import(&hub, &wrap(manifest(&revision), one_tool())));
@@ -2359,6 +2382,12 @@ fn a_named_person_accepts_a_blocking_finding_and_the_result_says_who_and_why() {
     let before = read_result(&hub, &id);
     assert_eq!(allowed(&before, "accept_finding")["allowed"], true);
     assert_eq!(before.metadata["findings"][0]["acceptance"], Value::Null);
+    // The read says, finding by finding, whether it is open to acceptance.
+    assert_eq!(before.metadata["findings"][0]["acceptable"], true);
+    assert_eq!(
+        before.metadata["findings"][0]["acceptable_text"],
+        Value::Null
+    );
 
     let accepted = ok(accept(
         &hub,
@@ -2386,6 +2415,11 @@ fn a_named_person_accepts_a_blocking_finding_and_the_result_says_who_and_why() {
         .as_str()
         .unwrap()
         .starts_with("No finding of this result is open to acceptance"));
+    assert_eq!(read.metadata["findings"][0]["acceptable"], false);
+    assert_eq!(
+        read.metadata["findings"][0]["acceptable_text"],
+        format!("finding is not valid: {finding} of this manifest is already accepted, by mario")
+    );
 
     // The same manifest run again gives the same finding, already accepted.
     let again = result_id(&ok(run(&hub)));
@@ -3267,6 +3301,7 @@ fn with_every_record_in_place_the_gate_passes_and_the_read_writes_nothing() {
     );
     assert!(read.metadata["release_digest"].is_string());
     assert_eq!(read.metadata["released"], false);
+    assert_eq!(read.metadata["needed"], json!([]));
     // The read writes nothing, in either tenant.
     assert_eq!((seq(&hub, "acme"), seq(&hub, "shop")), before);
     assert_eq!(
@@ -3415,6 +3450,22 @@ fn with_no_records_the_gate_names_each_missing_one_and_offers_to_declare_it() {
         format!("The release gate did not pass for result {id} of job bracket-op1: conditions failed: 6, 7, 8.")
     );
     assert!(read.ok);
+    // What is still needed, one line per failure, in the gate's words.
+    let needed: Vec<&str> = read.metadata["needed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|line| line.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        needed,
+        [
+            "Condition 6 (The machine profile version and post version are qualified): 0 of 4 qualification steps are recorded for shop machine mill-1 with profile mill-1-profile version 1 and post iso 1; step 1 is next.",
+            "Condition 7 (Tool, stock and fixture records exist for what the manifest names): There is no stock record bar-6061 in the shop. Declare it there.",
+            "Condition 7 (Tool, stock and fixture records exist for what the manifest names): There is no fixture record vise-1 in the shop. Declare it there.",
+            "Condition 8 (Required approvals are recorded): No named person has approved this manifest and program. A person named in the sourcing policy approves it.",
+        ]
+    );
     // Export is refused with every failure, in the gate's words.
     let refusal = export_refused(&hub, &id, "conditions failed: 6, 7, 8");
     assert_eq!(

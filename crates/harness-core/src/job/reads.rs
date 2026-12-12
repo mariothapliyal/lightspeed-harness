@@ -381,7 +381,12 @@ pub fn result(env: &ReadEnv, id: &Digest) -> Result<ToolResult> {
         .findings
         .iter()
         .map(|finding| {
+            // Whether this finding is open to acceptance on the record alone;
+            // who may accept is the `accept_finding` entry of `allowed`.
+            let acceptable = env.state.jobs.acceptable(id, &finding.id);
             json!({
+                "acceptable": acceptable.is_ok(),
+                "acceptable_text": acceptable.err().map(|error| error.to_string()),
                 "id": finding.id,
                 "stage": finding.stage,
                 "severity": finding.severity,

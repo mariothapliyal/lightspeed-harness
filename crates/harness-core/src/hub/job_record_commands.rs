@@ -314,7 +314,8 @@ impl Hub {
                     .meta("tenant", context.tenant.as_str())
                     .meta("is_shop", self.shop.as_ref() == Some(&context.tenant))
                     .meta("stock", stock)
-                    .meta("fixtures", fixtures),
+                    .meta("fixtures", fixtures)
+                    .meta("forms", crate::job::stock::form_facts()),
                 ))
             }
             other => Err(Error::invalid(
