@@ -21,6 +21,48 @@ pub const MAX_RECORDED_FINDINGS: usize = 200;
 /// Most digest names a recheck lists as differing.
 const MAX_DIFFERED: usize = 16;
 
+/// Refuses a job file that names more library tools than allowed.
+pub(crate) fn check_tool_count(count: usize) -> Result<()> {
+    if count > MAX_LIBRARY_TOOLS {
+        return Err(Error::invalid(
+            "job file",
+            format!("it names {count} library tools; at most {MAX_LIBRARY_TOOLS} are allowed"),
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses a library tool on station 0, or named twice. `named` holds the
+/// tools seen so far.
+pub(crate) fn check_tool_ref<'a>(
+    assembly: &'a ToolAssemblyId,
+    station: u32,
+    named: &mut BTreeSet<&'a ToolAssemblyId>,
+) -> Result<()> {
+    if station == 0 {
+        return Err(Error::invalid(
+            "library tool station",
+            format!("{assembly} names station 0; stations start at 1"),
+        ));
+    }
+    if !named.insert(assembly) {
+        return Err(Error::invalid(
+            "library tools",
+            format!("{assembly} is named twice"),
+        ));
+    }
+    Ok(())
+}
+
+/// The digest of a library list; none when the list is empty.
+pub fn library_digest(entries: &[LibraryEntry]) -> Result<Option<Digest>> {
+    if entries.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(canonical::digest(&entries)?))
+    }
+}
+
 /// A library tool a job file names, and the station it expects.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LibraryToolRef {
@@ -372,15 +414,7 @@ impl JobState {
     pub fn check_limits(record: &JobEvent) -> Result<()> {
         match record {
             JobEvent::JobImported { library_tools, .. } => {
-                if library_tools.len() > MAX_LIBRARY_TOOLS {
-                    return Err(Error::invalid(
-                        "job file",
-                        format!(
-                            "it names {} library tools; at most {MAX_LIBRARY_TOOLS} are allowed",
-                            library_tools.len()
-                        ),
-                    ));
-                }
+                check_tool_count(library_tools.len())?;
             }
             JobEvent::JobPipelineRecorded { content, .. } => {
                 if content.findings.len() > MAX_RECORDED_FINDINGS
@@ -454,18 +488,7 @@ impl JobState {
                 let mut assemblies = BTreeSet::new();
                 let mut stations = BTreeSet::new();
                 for tool in library_tools {
-                    if tool.station == 0 {
-                        return Err(Error::invalid(
-                            "library tool station",
-                            format!("{} names station 0; stations start at 1", tool.assembly),
-                        ));
-                    }
-                    if !assemblies.insert(&tool.assembly) {
-                        return Err(Error::invalid(
-                            "library tools",
-                            format!("{} is named twice", tool.assembly),
-                        ));
-                    }
+                    check_tool_ref(&tool.assembly, tool.station, &mut assemblies)?;
                     if !stations.insert(tool.station) {
                         return Err(Error::invalid(
                             "library tools",
@@ -510,12 +533,7 @@ impl JobState {
                     ));
                 }
                 Self::check_findings(content)?;
-                let library_digest = if content.library.is_empty() {
-                    None
-                } else {
-                    Some(canonical::digest(&content.library)?)
-                };
-                if library_digest != content.library_digest {
+                if library_digest(&content.library)? != content.library_digest {
                     return Err(Error::invalid(
                         "job result",
                         "its library digest is not the hash of its library list",

@@ -31,11 +31,21 @@ pub use engine::{
     StructuralSection, TypedTool, WorkEstimate,
 };
 pub use records::{
-    FindingCounts, JobEnv, JobEvent, JobRecord, JobState, JobVersion, LibraryEntry, LibraryToolRef,
-    MeasurementRef, PipelineResult, ResultRecord, StageRecord, ToolCheck, ToolCheckRow, WorkRecord,
-    MAX_LIBRARY_TOOLS, MAX_RECORDED_FINDINGS,
+    library_digest, FindingCounts, JobEnv, JobEvent, JobRecord, JobState, JobVersion, LibraryEntry,
+    LibraryToolRef, MeasurementRef, PipelineResult, ResultRecord, StageRecord, ToolCheck,
+    ToolCheckRow, WorkRecord, MAX_LIBRARY_TOOLS, MAX_RECORDED_FINDINGS,
 };
 pub use reports::{Facts, FindingRow, ReportDigests};
+
+use records::{check_tool_count, check_tool_ref};
+
+/// The refusal when library tools are named with no spindle nose profile.
+fn nose_required() -> Error {
+    Error::invalid(
+        "job file",
+        "library tools need spindle_nose_mm, the spindle nose profile from the gauge line",
+    )
+}
 
 /// The `format` word of a wrapped job file.
 pub const JOB_FILE_FORMAT: &str = "lightspeed-job-1";
@@ -222,21 +232,10 @@ impl JobFile {
         for fixture in &summary.fixture_record_ids {
             FixtureId::parse(fixture)?;
         }
-        if self.library_tools.len() > MAX_LIBRARY_TOOLS {
-            return Err(Error::invalid(
-                "job file",
-                format!(
-                    "it names {} library tools; at most {MAX_LIBRARY_TOOLS} are allowed",
-                    self.library_tools.len()
-                ),
-            ));
-        }
+        check_tool_count(self.library_tools.len())?;
         if !self.library_tools.is_empty() {
             let Some(nose) = &self.spindle_nose else {
-                return Err(Error::invalid(
-                    "job file",
-                    "library tools need spindle_nose_mm, the spindle nose profile from the gauge line",
-                ));
+                return Err(nose_required());
             };
             if nose.profile.first().map(|point| point.z_mm) != Some(0.0) {
                 return Err(Error::invalid(
@@ -265,18 +264,7 @@ impl JobFile {
                     ),
                 ));
             }
-            if tool.station == 0 {
-                return Err(Error::invalid(
-                    "library tool station",
-                    format!("{} names station 0; stations start at 1", tool.assembly),
-                ));
-            }
-            if !assemblies.insert(&tool.assembly) {
-                return Err(Error::invalid(
-                    "library tools",
-                    format!("{} is named twice", tool.assembly),
-                ));
-            }
+            check_tool_ref(&tool.assembly, tool.station, &mut assemblies)?;
             if !stations.insert(tool.station) {
                 return Err(Error::invalid(
                     "library tools",
@@ -303,10 +291,7 @@ impl JobFile {
             return Ok(resolution);
         }
         let Some(nose) = &self.spindle_nose else {
-            return Err(Error::invalid(
-                "job file",
-                "library tools need spindle_nose_mm, the spindle nose profile from the gauge line",
-            ));
+            return Err(nose_required());
         };
         for spec in &self.library_tools {
             let entry = library_entry(shop, &spec.assembly, spec.station)?;
@@ -370,11 +355,7 @@ pub struct Resolution {
 
 impl Resolution {
     pub fn digest(&self) -> Result<Option<Digest>> {
-        if self.entries.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(canonical::digest(&self.entries)?))
-        }
+        library_digest(&self.entries)
     }
 }
 
