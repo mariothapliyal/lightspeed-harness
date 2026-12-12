@@ -8,7 +8,7 @@ last_updated_utc: "2026-12-12"
 
 A job is one machining job file: the `harness-cam` job manifest for one part revision, written by an agent or exported from elsewhere. This page plans how jobs become hub records, how the hub runs the CAM pipeline on them, how the release gate decides whether G-code may leave, and how the person sees and acts on all of it in the Mac app. It also plans the setup sheet for the person at the machine, and the Mac app forms for the tool records that are `lsh` only today.
 
-**Status: design only. Nothing on this page is built.** It was written on 2026-12-12 from the documents and code on `main` at `d85ba19` (the merge of the tool management work), read in the worktree for branch `feat/jobs-mac-app`. The `harness-cam` and `harness-cutting` tests were run at that commit (14 and 20 passed). The run times quoted below were measured on 2026-12-12 in a throwaway probe crate outside the repository, which called the `harness-cam` stages directly; they were not repeated for this page. No design decision here is final until Mario approves it. Each [decision below](#decisions-for-mario) has a default that holds until Mario says otherwise.
+**Status: design only. Nothing on this page is built.** It was written on 2026-12-12 from the documents and code on `main` at `d85ba19` (the merge of the tool management work), read in the worktree for branch `feat/jobs-mac-app`. The `harness-cam` and `harness-cutting` tests (14 and 20 passed) and the run times quoted below come from a mapping pass on 2026-12-12 at that commit: the times were measured in a throwaway probe crate outside the repository, which called the `harness-cam` stages directly. Neither was repeated by the writer of this page. No design decision here is final until Mario approves it. Each [decision below](#decisions-for-mario) has a default that holds until Mario says otherwise.
 
 Mario works only through the Mac app. `lsh` is the engine the app calls and the surface for agents and tests. So every action a person takes on this page has a place in the app, and the app decides nothing: every verdict, reason, number and allowed action comes from the hub as JSON.
 
@@ -151,7 +151,7 @@ Event `job_pipeline_recorded`. Its content, hashed to give the result id:
 | `stopped` | The stage that stopped and its error text, or none |
 | `digests` | Plan, verification, program, agreement and re-verification digests, each where its stage ran |
 | `facts` | Stage 5 and stage 8 simulation completed, decode matched, re-verification agreed, estimated cycle time |
-| `findings` | Every finding from stage 5 and stage 8: id, stage, severity, code, operation and move. At most 1,000; beyond that, counts only ([limits](#limits)) |
+| `findings` | Every finding from stage 5 and stage 8: id, stage, severity, code, operation and move, up to a cap; beyond it, counts only ([limits](#limits)). Step A sets the cap so that the largest possible event, with the library list and stages, stays well under the 256 KiB event line limit |
 | `summary` | An artifact with finding detail text, cutting numbers and time per operation, volumes and the tolerance floor |
 
 Artifacts stored with it: the resolved manifest (canonical JSON), the plan, the stage 5 bundle, the posted program text (its artifact digest equals the program digest, which is SHA-256 of the text), the decoded program, the agreement report, the stage 8 report and the summary.
@@ -269,6 +269,8 @@ All are staff only. Customers are refused, like tooling. None is on the gateway.
 | `job.gate` | `lsh job gate <result>` | Workspace | Staff |
 | `job.setup_sheet` | `lsh job setup-sheet <result>` | Workspace | Staff |
 
+Which commands see the shop: `job.run` and `job.export` take the shop-bound path (`records_shop_bindings`), so the shop cannot change between the hub's checks and the commit; `job.export` re-resolves the tools, runs `check_job` and reads the stock and fixture records. `job.result` (the tool check now), `job.gate` and `job.setup_sheet` read a shop snapshot (`reads_shop`). The shop comparison at commit covers tooling, stock and fixtures as well as the price book and machine profiles.
+
 A named person is an approver in the tenant's sourcing policy, the only list of named persons the hub has. The app can declare that policy in Settings. `job.qualify` takes the machine profile id, version and digest, dialect and post version from the result's manifest, so nobody types a digest. Its evidence is an artifact already stored in the workspace.
 
 `job.run` exits 3 when the result did not pass (a stage stopped, a finding, no match or no agreement). `job.gate` exits 3 when the gate did not pass. The reads write nothing.
@@ -342,7 +344,14 @@ The Activity page gets titles for the job events. The smoke test cannot compile 
 
 ## Build order
 
-Four steps, each one or more commits, each ending in a proof. Every step's tests include its refusals, each with a useful message, and fail without the change. Steps C and D depend on A only, and can be built beside B.
+Four steps, each one or more commits, each ending in a proof. Every step's tests include its refusals, each with a useful message, and fail without the change.
+
+| Step | Depends on |
+|---|---|
+| A | Nothing new. Start first |
+| B | A |
+| C | A for its Rust half; B for its Mac half, which adds a tab and sheets to B's job page |
+| D | Nothing new: it sends existing `tooling` commands and `add-artifact`. It can start now, beside A |
 
 ### Step A: Rust records, the run and the JSON reads
 
@@ -365,8 +374,9 @@ Proof:
 5. Each import refusal: wrong format, wrong tenant, unknown revision, bad ids, unknown machine, unknown or out-of-tolerance assembly, file too large. A grid over the cap is refused before running. A customer is refused.
 6. A stopped stage is recorded with its text, and its result cannot be approved or exported.
 7. `lsh verify` replays every job record; `job recheck` agrees; a tampered stored report is found by `lsh verify`; another tenant sees nothing.
-8. A command committed in the workspace while a run is planning does not void the run.
+8. A command committed in the workspace while a run is planning does not void the run. A change to the shop's tooling during a run or an export refuses it.
 9. `GateFailure::condition()` covers every kind and component, tested exhaustively.
+10. The largest result the finding cap allows is recorded, and its event stays under the line limit.
 
 At the end of A, nothing is in the app. An export can pass only through `lsh`.
 
@@ -379,7 +389,7 @@ Proof:
 1. `bash scripts/build_mac_app.sh` and `bash scripts/test_mac_app.sh` pass. The smoke test's job flow drives every job client call against the packaged `lsh`: import, run, result, accept, approve, qualify with an evidence file, gate, export to a scratch file whose digest matches; a refusal for each sheet, shown as the hub's text; a run stopped by its cancel token records nothing.
 2. Looked at on screen, by clicking the real buttons in a foreground window: the list (empty and filled), each tab, each sheet, a refusal in a sheet, the success banner, in Studio light and dark; the list and a job page in the other five themes; the nine navigation items at the 1080 by 680 minimum in the top tabs and rail shells. Each look is listed in the docs with what was seen and what was not.
 
-At the end of B, an export can pass from the app if the stock and fixture records were declared with `lsh`.
+At the end of B, an export can pass from the app only if the stock and fixture records, and the cutters, holders and tool capacity the tools need, were made with `lsh`.
 
 ### Step C: the setup sheet
 
@@ -391,7 +401,7 @@ Proof:
 2. The smoke test reads the sheet through the client and declares stock and a fixture through the new drafts, with a refusal each.
 3. Looked at on screen: the tab in Studio light and dark, and a PDF saved from it, which prints black on white from both.
 
-At the end of C, an export can pass from the app alone.
+At the end of C, cutters, holders and tool capacity still need `lsh` unless D is in.
 
 ### Step D: the tool forms
 
@@ -402,7 +412,7 @@ Proof:
 1. The smoke test checks each draft's spec JSON and problems exactly, then sends each form's command against a real hub with one refusal each, and a measurement with evidence whose digest the tool's page then shows.
 2. Looked at on screen: each sheet, and a refusal in one, in Studio light and dark.
 
-At the end of D, every tooling record can be made from the app.
+At the end of D, with A to C in, a person can go from an empty tool library to an exported program in the app alone.
 
 ## Limits
 
@@ -416,7 +426,7 @@ These would hold for what is designed here.
 - **The spindle nose comes from the job file.** No machine record holds it.
 - **No stiffness in the library.** Deflection is checked only where the job file gives structural sections.
 - **Only the first tool's assembly is used for the gouge and leftover comparison** in `harness-cam` today.
-- **At most 1,000 findings per result** are recorded by id. A result with more cannot be accepted finding by finding, so it cannot be released.
+- **Findings per result are capped** by the event line limit. A result with more than the cap has counts only, cannot be accepted finding by finding, and so cannot be released.
 - **Time is a model estimate.** It leaves out tool changes, spindle ramp, probing and operator steps, and was never checked against a machine.
 - **No progress.** A run shows elapsed time only. Stop ends it and records nothing.
 - **The work cap is a guess until measured.** Only facing jobs were timed.
@@ -453,7 +463,8 @@ Each has a default that holds until Mario says otherwise. They are also listed i
 | 8 | May an older job version, or a job for a superseded revision, be exported? | No |
 | 9 | Must the manifest's stock size match the stock record? | Yes, within 0.01 mm, or export is refused |
 | 10 | How long may a run take, and how is it stopped? | A grid cap set so the largest allowed job takes at most 10 minutes in a release build; a Stop button that ends `lsh` |
-| 11 | Must every operation be in the setup sheet before release? | The sheet is available before release, marked "Not released: do not run" on every page |
+| 11 | May the setup sheet be shown and printed before release? | The sheet is available before release, marked "Not released: do not run" on every page |
 | 12 | Where does a library tool's spindle nose and stiffness come from? | The job file, until a machine record holds them |
 | 13 | Is a bare manifest, with no wrapper, accepted? | Yes. It can run, but never export |
 | 14 | Should job commands be staff only and off the gateway? | Yes |
+| 15 | Does a part requirement nobody has confirmed block release (condition 1)? | Yes, it counts as open. Intake creates unconfirmed requirements, so a part read from a request cannot be released until a person confirms every one |
