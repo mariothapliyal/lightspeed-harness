@@ -18,6 +18,7 @@
 //! - [`gate`]: maturity gates and change impact.
 //! - [`autonomy`]: design classes, design autonomy levels and product task suite results.
 //! - [`tooling`]: cutting tool definitions, assemblies, measurements, loading and wear.
+//! - [`job`]: machining job files, pipeline results and the release gate's inputs.
 //! - [`hub`]: the only way to change anything, through typed commands.
 //! - [`units`]: lengths that always carry their unit.
 //! - [`requirement`]: requirements and open questions, each with its source.
@@ -42,6 +43,7 @@ pub mod geometry;
 pub mod hub;
 pub mod ids;
 pub mod intake;
+pub mod job;
 pub mod ledger;
 pub mod lots;
 pub mod product;
