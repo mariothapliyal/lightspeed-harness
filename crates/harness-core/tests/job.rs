@@ -12,18 +12,24 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use harness_core::canonical;
 use harness_core::event::{EventKind, FsEventLog};
 use harness_core::hub::Clock;
 use harness_core::job::reports::{self, Outputs};
 use harness_core::job::{
-    CamEngine, EngineRun, JobCommand, JobEvent, LibraryTool, ManifestSummary, OperationRef, Stage,
-    Stopped, TypedTool, WorkEstimate,
+    CamEngine, EngineRun, JobCommand, JobEnv, JobEvent, LibraryTool, LibraryToolRef,
+    ManifestSummary, OperationRef, Stage, Stopped, ToolCheck, TypedTool, WorkEstimate,
 };
+use harness_core::ledger::{
+    ApprovalDecision, AttemptOutcome, ProcedureContent, ProcedureStep, RunEnvironmentInput,
+};
+use harness_core::product::ProductCommand;
+use harness_core::sourcing::SourcingCommand;
 use harness_core::state::TenantState;
 use harness_core::tooling::ToolingCommand;
 use harness_core::{
-    ActorId, Command, Context, Digest, Error, Hub, JobId, PartId, Role, TenantId, ToolAssemblyId,
-    ToolResult,
+    ActorId, Command, Context, Digest, Error, Hub, JobId, LedgerCommand, PartId, ProcedureId, Role,
+    RunId, RunLink, StepId, TenantId, ToolAssemblyId, ToolResult,
 };
 use serde_json::{json, Value};
 
@@ -40,6 +46,8 @@ impl Clock for FixedClock {
 struct Script {
     /// Breaks the engine's own summary, so it disagrees with its reports:
     /// "findings" drops its findings, "matched" says the decode did not match.
+    /// "outputs" leaves out the stage 8 report with no stop, and "reports"
+    /// stores a stage 5 report that names another plan.
     lie: Option<&'static str>,
     /// Changes every digest, as a different engine build would.
     salt: String,
@@ -141,6 +149,12 @@ impl CamEngine for StandIn {
         };
         let findings: Vec<Value> = match outcome {
             "findings" => vec![finding("stage5_plan")],
+            "uncertain" => vec![{
+                let mut f = finding("stage5_plan");
+                f["severity"] = json!("uncertain");
+                f["code"] = json!("target_leftover");
+                f
+            }],
             "many" => (0..value["manifest"]["findings"].as_u64().unwrap_or(0))
                 .map(|n| finding(&format!("stage5_plan-{n}")))
                 .map(|mut f| {
@@ -204,6 +218,12 @@ impl CamEngine for StandIn {
         match lie {
             Some("findings") => run.findings.clear(),
             Some("matched") => run.facts.decode_matched = Some(false),
+            Some("outputs") => run.stage8 = None,
+            Some("reports") => {
+                let mut broken = stage5.clone();
+                broken["plan_digest"] = json!(key("another plan"));
+                run.stage5 = Some(bytes(&broken));
+            }
             _ => {}
         }
         run.operations =
@@ -1348,4 +1368,444 @@ fn a_setup_sheet_is_refused_before_a_plan_for_a_customer_and_in_another_tenant()
         Command::Job(JobCommand::SetupSheet { result: late_id }),
     );
     assert!(!other.ok, "{other:#?}");
+}
+
+#[test]
+fn an_engine_whose_outputs_or_reports_do_not_hold_together_records_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, engine, revision) = ready(dir.path());
+    ok(import(&hub, &manifest(&revision)));
+    // No stop, but no stage 8 report: the outputs do not match the stage.
+    engine.0.lock().unwrap().lie = Some("outputs");
+    let before = seq(&hub, "acme");
+    let refusal = run(&hub);
+    refused(
+        &refusal,
+        "The engine's outputs do not match the stage it stopped at. Nothing was recorded.",
+    );
+    assert!(refusal.recovery_hint.unwrap().contains("do not retry"));
+    // A stage 5 report that names another plan: the reports do not hold together.
+    engine.0.lock().unwrap().lie = Some("reports");
+    let refusal = run(&hub);
+    refused(&refusal, "The engine's reports do not hold together: ");
+    assert!(refusal.summary.contains("Nothing was recorded"));
+    assert_eq!(seq(&hub, "acme"), before, "a refused run writes nothing");
+    assert!(hub.state(&tenant("acme")).unwrap().jobs.results.is_empty());
+}
+
+#[test]
+fn an_uncertain_finding_is_read_as_one_that_cannot_be_accepted() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _engine, revision) = ready(dir.path());
+    ok(import(
+        &hub,
+        &set_with(&manifest(&revision), "/outcome", json!("uncertain")),
+    ));
+    let found = ok(run(&hub));
+    assert_eq!(found.metadata["passed"], false);
+    let read = ok(job(
+        &hub,
+        JobCommand::ShowResult {
+            result: result_id(&found),
+        },
+    ));
+    assert_eq!(read.metadata["finding_counts"]["uncertain"], 1);
+    let finding = &read.metadata["findings"][0];
+    assert_eq!(finding["severity"], "uncertain");
+    assert_eq!(finding["cannot_accept"], true);
+    assert_eq!(
+        finding["cannot_accept_text"],
+        "An uncertain finding cannot be accepted. Change the job so it does not arise."
+    );
+    // A blocking finding can be accepted in time, so it says nothing of the kind.
+    let blocking = set_with(
+        &set_with(&manifest(&revision), "/outcome", json!("findings")),
+        "/job_id",
+        json!("bracket-op2"),
+    );
+    ok(import(&hub, &blocking));
+    let found = ok(job(
+        &hub,
+        JobCommand::Run {
+            job: job_id("bracket-op2"),
+            version: None,
+        },
+    ));
+    let read = ok(job(
+        &hub,
+        JobCommand::ShowResult {
+            result: result_id(&found),
+        },
+    ));
+    let finding = &read.metadata["findings"][0];
+    assert_eq!(finding["severity"], "blocking");
+    assert_eq!(finding["cannot_accept"], false);
+    assert_eq!(finding["cannot_accept_text"], Value::Null);
+}
+
+#[test]
+fn a_result_made_by_another_engine_revision_reads_as_not_current() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, engine, revision) = ready(dir.path());
+    ok(import(&hub, &wrap(manifest(&revision), one_tool())));
+    let id = result_id(&ok(run(&hub)));
+    let read = || ok(job(&hub, JobCommand::ShowResult { result: id.clone() }));
+    assert_eq!(read().metadata["engine_current"], true);
+    engine.0.lock().unwrap().revision = 2;
+    let older = read();
+    assert_eq!(older.metadata["engine"], 1);
+    assert_eq!(older.metadata["engine_current"], false);
+    engine.0.lock().unwrap().revision = 1;
+    assert_eq!(read().metadata["engine_current"], true);
+    // A hub with no engine cannot say.
+    let no_engine = Hub::with_clock(dir.path(), Box::new(FixedClock)).with_shop(tenant("shop"));
+    let unknown = ok(no_engine.execute(
+        &staff("acme"),
+        Command::Job(JobCommand::ShowResult { result: id.clone() }),
+    ));
+    assert_eq!(unknown.metadata["engine_current"], Value::Null);
+}
+
+/// The replay check of the live state, as `TenantState::replay` runs it.
+fn replay_check(hub: &Hub, record: &JobEvent) -> String {
+    let state = hub.state(&tenant("acme")).unwrap();
+    let env = JobEnv {
+        revisions: &state.revisions,
+        artifacts: &state.artifacts,
+    };
+    match state.jobs.check(record, &env) {
+        Ok(()) => "accepted".to_owned(),
+        Err(error) => error.to_string(),
+    }
+}
+
+/// A new stored file in tenant acme, to name as a forged version or summary.
+fn stored(hub: &Hub, text: &str) -> Digest {
+    let added = ok(hub.execute(
+        &staff("acme"),
+        Command::AddArtifact {
+            bytes: text.as_bytes().to_vec(),
+            media_type: "application/json".into(),
+            name: None,
+        },
+    ));
+    added.artifacts[0].clone()
+}
+
+#[test]
+fn a_hand_written_import_is_refused_on_replay_by_each_rule() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _engine, revision) = ready(dir.path());
+    ok(import(&hub, &wrap(manifest(&revision), one_tool())));
+    let tool = |assembly: &str, station: u32| LibraryToolRef {
+        assembly: ToolAssemblyId::parse(assembly).unwrap(),
+        station,
+    };
+    let forged = |n: u32, machine: Option<&str>, tools: Vec<LibraryToolRef>| {
+        let version = stored(&hub, &format!("forged version {n}"));
+        let summary = stored(&hub, &format!("forged summary {n}"));
+        JobEvent::JobImported {
+            job: job_id("bracket-op1"),
+            version,
+            revision: revision.clone(),
+            machine: machine.map(str::to_owned),
+            library_tools: tools,
+            summary,
+        }
+    };
+    // The same record with good values is accepted, so each refusal below
+    // is its own rule's.
+    assert_eq!(
+        replay_check(&hub, &forged(0, Some("mill-1"), vec![tool("t1", 1)])),
+        "accepted"
+    );
+    for (n, machine, tools, needle) in [
+        (1, Some(" "), vec![], "machine is not valid: it is empty"),
+        (
+            2,
+            None,
+            vec![tool("t1", 1)],
+            "library tools need a shop machine",
+        ),
+        (
+            3,
+            Some("mill-1"),
+            vec![tool("t1", 0)],
+            "t1 names station 0; stations start at 1",
+        ),
+        (
+            4,
+            Some("mill-1"),
+            vec![tool("t1", 1), tool("t1", 2)],
+            "t1 is named twice",
+        ),
+        (
+            5,
+            Some("mill-1"),
+            vec![tool("t1", 1), tool("t2", 1)],
+            "two library tools are on station 1",
+        ),
+    ] {
+        let message = replay_check(&hub, &forged(n, machine, tools));
+        assert!(message.contains(needle), "{needle:?}: {message}");
+    }
+}
+
+#[test]
+fn a_hand_written_result_is_refused_on_replay_by_each_rule() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _engine, revision) = ready(dir.path());
+    ok(import(&hub, &wrap(manifest(&revision), one_tool())));
+    let id = result_id(&ok(run(&hub)));
+    let recorded = hub.state(&tenant("acme")).unwrap().jobs.results[&id]
+        .content
+        .clone();
+    let event = |content: harness_core::job::PipelineResult| JobEvent::JobPipelineRecorded {
+        result: content.id().unwrap(),
+        content: Box::new(content),
+    };
+    assert_eq!(replay_check(&hub, &event(recorded.clone())), "accepted");
+
+    let mut content = recorded.clone();
+    content.stages[0].output = content.stages[1].output.clone();
+    let message = replay_check(&hub, &event(content));
+    assert!(
+        message.contains("its compile stage must name the resolved manifest"),
+        "{message}"
+    );
+
+    let mut content = recorded.clone();
+    content.library_digest = Some(d("another library"));
+    let message = replay_check(&hub, &event(content));
+    assert!(
+        message.contains("its library digest is not the hash of its library list"),
+        "{message}"
+    );
+
+    let mut content = recorded.clone();
+    content.library[0].station = 2;
+    content.library_digest = Some(canonical::digest(&content.library).unwrap());
+    let message = replay_check(&hub, &event(content));
+    assert!(
+        message.contains("its library list is not the job version's library tools"),
+        "{message}"
+    );
+
+    let mut content = recorded.clone();
+    content.tool_check = ToolCheck::NotApplicable;
+    let message = replay_check(&hub, &event(content));
+    assert!(
+        message.contains(
+            "its tool check is not applicable exactly when the job names no library tools"
+        ),
+        "{message}"
+    );
+
+    // A bare manifest's result must not claim a tool check.
+    let bare = set_with(&manifest(&revision), "/job_id", json!("bracket-bare"));
+    ok(import(&hub, &bare));
+    let bare_id = result_id(&ok(job(
+        &hub,
+        JobCommand::Run {
+            job: job_id("bracket-bare"),
+            version: None,
+        },
+    )));
+    let mut content = hub.state(&tenant("acme")).unwrap().jobs.results[&bare_id]
+        .content
+        .clone();
+    assert_eq!(replay_check(&hub, &event(content.clone())), "accepted");
+    content.tool_check = recorded.tool_check.clone();
+    let message = replay_check(&hub, &event(content));
+    assert!(
+        message.contains(
+            "its tool check is not applicable exactly when the job names no library tools"
+        ),
+        "{message}"
+    );
+}
+
+/// A ledger run in tenant acme whose step expects `job.run`, with its
+/// attempt open. Returns the link a job run names.
+fn ledger_run(hub: &Hub) -> RunLink {
+    let ctx = staff("acme");
+    let run = RunId::parse("run-1").unwrap();
+    let step = StepId::parse("run-job").unwrap();
+    let content = ProcedureContent {
+        name: ProcedureId::parse("machining").unwrap(),
+        parent: None,
+        steps: vec![ProcedureStep {
+            id: step.clone(),
+            title: "Run the job".into(),
+            expects: vec!["job.run".into()],
+            required: true,
+        }],
+    };
+    let procedure = content.id().unwrap();
+    for command in [
+        LedgerCommand::RegisterProcedure { content },
+        LedgerCommand::StartRun {
+            run: run.clone(),
+            procedure,
+            environment: RunEnvironmentInput::default(),
+            resumes: None,
+        },
+        LedgerCommand::StartAttempt {
+            run: run.clone(),
+            step: step.clone(),
+        },
+    ] {
+        ok(hub.execute(&ctx, Command::Ledger(command)));
+    }
+    RunLink {
+        run,
+        step,
+        attempt: 1,
+    }
+}
+
+#[test]
+fn a_run_whose_ledger_attempt_closes_or_whose_action_is_rejected_while_it_works_records_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, engine, revision) = ready(dir.path());
+    ok(import(&hub, &wrap(manifest(&revision), one_tool())));
+    let link = ledger_run(&hub);
+    let linked = Context {
+        run: Some(link.clone()),
+        ..staff("acme")
+    };
+    // With the attempt open, a linked run records against it.
+    let recorded = hub.execute(
+        &linked,
+        Command::Job(JobCommand::Run {
+            job: job_id("bracket-op1"),
+            version: None,
+        }),
+    );
+    assert!(recorded.ok, "{recorded:#?}");
+
+    // The attempt is finished by another hub while the engine works.
+    let (started_tx, started_rx) = channel();
+    let (go_tx, go_rx) = channel();
+    engine.0.lock().unwrap().pause = Some((started_tx, go_rx));
+    let runner = hub_with(dir.path(), &engine);
+    let context = linked.clone();
+    let handle = thread::spawn(move || {
+        runner.execute(
+            &context,
+            Command::Job(JobCommand::Run {
+                job: job_id("bracket-op1"),
+                version: None,
+            }),
+        )
+    });
+    started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    let other = hub_with(dir.path(), &StandIn::default());
+    ok(other.execute(
+        &staff("acme"),
+        Command::Ledger(LedgerCommand::FinishAttempt {
+            run: link.run.clone(),
+            step: link.step.clone(),
+            outcome: AttemptOutcome::Completed,
+            reason: None,
+            result: None,
+        }),
+    ));
+    let before = seq(&other, "acme");
+    go_tx.send(()).unwrap();
+    let refusal = handle.join().unwrap();
+    refused(&refusal, "step run-job has no open attempt");
+    assert_eq!(
+        seq(&hub_with(dir.path(), &StandIn::default()), "acme"),
+        before
+    );
+    let state = Hub::open(dir.path()).state(&tenant("acme")).unwrap();
+    assert_eq!(
+        state
+            .jobs
+            .results
+            .values()
+            .map(|r| r.recordings.len())
+            .sum::<usize>(),
+        1,
+        "only the run made while the attempt was open is recorded"
+    );
+
+    // A new attempt, and the run's action rejected while the engine works:
+    // the commit checks the link's run again and refuses.
+    ok(other.execute(
+        &staff("acme"),
+        Command::Ledger(LedgerCommand::StartAttempt {
+            run: link.run.clone(),
+            step: link.step.clone(),
+        }),
+    ));
+    let second = Context {
+        run: Some(RunLink {
+            attempt: 2,
+            ..link.clone()
+        }),
+        ..staff("acme")
+    };
+    let command = Command::Job(JobCommand::Run {
+        job: job_id("bracket-op1"),
+        version: None,
+    });
+    let (started_tx, started_rx) = channel();
+    let (go_tx, go_rx) = channel();
+    engine.0.lock().unwrap().pause = Some((started_tx, go_rx));
+    let runner = hub_with(dir.path(), &engine);
+    let (context, sent) = (second.clone(), command.clone());
+    let handle = thread::spawn(move || runner.execute(&context, sent));
+    started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    let seen = other.state(&tenant("acme")).unwrap().ledger.runs[&link.run].last_event_seq;
+    ok(other.execute(
+        &staff("acme"),
+        Command::Ledger(LedgerCommand::DecideApproval {
+            run: link.run.clone(),
+            action: command.digest().unwrap(),
+            seen,
+            decision: ApprovalDecision::Reject,
+            reason: "Not this version.".into(),
+        }),
+    ));
+    let before = seq(&other, "acme");
+    go_tx.send(()).unwrap();
+    refused(&handle.join().unwrap(), "was rejected");
+    assert_eq!(
+        seq(&hub_with(dir.path(), &StandIn::default()), "acme"),
+        before
+    );
+}
+
+#[test]
+fn a_declared_approver_cannot_run_or_recheck_a_job_through_the_gateway() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _engine, revision) = ready(dir.path());
+    ok(import(&hub, &wrap(manifest(&revision), one_tool())));
+    let id = result_id(&ok(run(&hub)));
+    let policy = json!({
+        "offer_validity_days": 30, "gst_basis_points": 1500, "approvers": ["mario"],
+        "fx": {"USD": {"nzd_per_unit": "1.6", "source": "bank rate sheet", "as_of": "2026-12-02"}}
+    });
+    ok(hub.execute(
+        &staff("acme"),
+        Command::Product(ProductCommand::Sourcing(SourcingCommand::DeclarePolicy {
+            content: serde_json::from_value(policy).unwrap(),
+        })),
+    ));
+    let before = seq(&hub, "acme");
+    for command in [
+        JobCommand::Run {
+            job: job_id("bracket-op1"),
+            version: None,
+        },
+        JobCommand::Recheck { result: id.clone() },
+    ] {
+        let refusal = hub.execute_via_gateway(&staff("acme"), Command::Job(command));
+        refused(&refusal, "mario is a declared approver of tenant acme");
+    }
+    assert_eq!(seq(&hub, "acme"), before);
+    // The same person through lsh on the hub is not refused.
+    ok(run(&hub));
 }
