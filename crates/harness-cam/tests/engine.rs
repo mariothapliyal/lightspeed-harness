@@ -289,6 +289,12 @@ fn engine_revision_names_the_source() {
          ENGINE_REVISION to it.",
         ENGINE_REVISION + 1
     );
+    // Revision numbers rise strictly and no digest appears twice.
+    let revisions = harness_cam::engine_revision::ENGINE_REVISIONS;
+    assert!(revisions.windows(2).all(|pair| pair[0].0 < pair[1].0));
+    let digests: std::collections::BTreeSet<&str> = revisions.iter().map(|r| r.1).collect();
+    assert_eq!(digests.len(), revisions.len());
+    assert_eq!(revisions.last().map(|r| r.0), Some(ENGINE_REVISION));
     // The checker itself: order does not matter, and the revision file is left out.
     let mut shuffled = files.clone();
     shuffled.reverse();
@@ -299,6 +305,13 @@ fn engine_revision_names_the_source() {
     assert_eq!(source_digest(&shuffled), digest);
     shuffled[0].1.push(b' ');
     assert_ne!(source_digest(&shuffled), digest);
+    let nested = files
+        .iter()
+        .position(|(path, _)| path.starts_with("harness-kinematics/src/stock/"))
+        .expect("a file in a subfolder is hashed");
+    let mut changed = files.clone();
+    changed[nested].1.push(b'\n');
+    assert_ne!(source_digest(&changed), digest);
 }
 
 /// Writes the job fixtures when LSH_WRITE_FIXTURES is set; otherwise checks

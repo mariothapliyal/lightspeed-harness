@@ -38,8 +38,9 @@ impl Clock for FixedClock {
 /// What the stand-in engine does on its next runs.
 #[derive(Default)]
 struct Script {
-    /// Breaks the engine's own summary, so it disagrees with its reports.
-    lie: bool,
+    /// Breaks the engine's own summary, so it disagrees with its reports:
+    /// "findings" drops its findings, "matched" says the decode did not match.
+    lie: Option<&'static str>,
     /// Changes every digest, as a different engine build would.
     salt: String,
     revision: u32,
@@ -138,10 +139,16 @@ impl CamEngine for StandIn {
                    "operation_id": "op1", "move_index": 3,
                    "detail": "Needs 4.1 kW; the spindle gives 2.2 kW."})
         };
-        let findings = if outcome == "findings" {
-            vec![finding("stage5_plan")]
-        } else {
-            Vec::new()
+        let findings: Vec<Value> = match outcome {
+            "findings" => vec![finding("stage5_plan")],
+            "many" => (0..value["manifest"]["findings"].as_u64().unwrap_or(0))
+                .map(|n| finding(&format!("stage5_plan-{n}")))
+                .map(|mut f| {
+                    f["stage"] = json!("stage5_plan");
+                    f
+                })
+                .collect(),
+            _ => Vec::new(),
         };
         let stage5 = json!({"manifest_digest": m, "plan_digest": key("plan"),
             "verification_digest": key("stage5"), "simulation_completed": true,
@@ -186,9 +193,10 @@ impl CamEngine for StandIn {
         )?;
         run.findings = derived.findings;
         run.facts = derived.facts;
-        if lie {
-            run.findings.clear();
-            run.facts.decode_matched = Some(true);
+        match lie {
+            Some("findings") => run.findings.clear(),
+            Some("matched") => run.facts.decode_matched = Some(false),
+            _ => {}
         }
         run.operations =
             json!([{"id": "op1", "time": {"value": 42.5, "unit": "s", "text": "42.5 s"}}]);
@@ -241,8 +249,12 @@ fn job(hub: &Hub, command: JobCommand) -> ToolResult {
     hub.execute(&staff("acme"), Command::Job(command))
 }
 
-/// Builds a tooling command from its JSON form, `{"kind", "arguments"}`.
 fn tooling(hub: &Hub, command: Value) -> ToolResult {
+    tooling_in(hub, "shop", command)
+}
+
+/// Builds a tooling command from its JSON form, `{"kind", "arguments"}`.
+fn tooling_in(hub: &Hub, tenant: &str, command: Value) -> ToolResult {
     fn get<T: serde::de::DeserializeOwned>(args: &Value, key: &str) -> T {
         serde_json::from_value(args[key].clone()).unwrap()
     }
@@ -283,7 +295,7 @@ fn tooling(hub: &Hub, command: Value) -> ToolResult {
         },
         other => panic!("no tooling command {other}"),
     };
-    hub.execute(&staff("shop"), Command::Tooling(command))
+    hub.execute(&staff(tenant), Command::Tooling(command))
 }
 
 fn job_id(text: &str) -> JobId {
@@ -297,13 +309,18 @@ fn seq(hub: &Hub, name: &str) -> u64 {
 /// The shop: mill-1 with tool t1 loaded at station 1 and measured, and t2
 /// assembled but not loaded.
 fn shop_floor(hub: &Hub) {
+    shop_floor_in(hub, "shop");
+}
+
+fn shop_floor_in(hub: &Hub, shop: &str) {
+    let tooling = |hub: &Hub, command: Value| tooling_in(hub, shop, command);
     let machine: harness_core::shop::MachineProfile = serde_json::from_value(json!({
         "name": "mill-1", "travel_mm": [300.0, 200.0, 150.0], "materials": ["6061-T6"],
         "tools": [{"diameter_mm": 6.0, "reach_mm": 20.0}]
     }))
     .unwrap();
     ok(hub.execute(
-        &staff("shop"),
+        &staff(shop),
         Command::DeclareMachineProfile { content: machine },
     ));
     for command in [
@@ -333,12 +350,17 @@ fn shop_floor(hub: &Hub) {
         hub,
         json!({"kind": "load", "arguments": {"assembly": "t1", "machine": "mill-1", "station": 1}}),
     ));
-    measure(hub, 70.0);
+    ok(measure_in(hub, shop, 70.0));
 }
 
 fn measure(hub: &Hub, gauge: f64) -> ToolResult {
-    tooling(
+    measure_in(hub, "shop", gauge)
+}
+
+fn measure_in(hub: &Hub, shop: &str, gauge: f64) -> ToolResult {
+    tooling_in(
         hub,
+        shop,
         json!({"kind": "measure", "arguments": {"assembly": "t1", "measurement": {
             "gauge_length_mm": gauge, "diameter_mm": 5.995, "method": "presetter",
             "instrument": "presetter PS-1"}}}),
@@ -708,9 +730,25 @@ fn an_engine_whose_summary_disagrees_with_its_reports_records_nothing() {
         &hub,
         &set_with(&manifest(&revision), "/outcome", json!("findings")),
     ));
-    engine.0.lock().unwrap().lie = true;
+    engine.0.lock().unwrap().lie = Some("findings");
     let before = seq(&hub, "acme");
     refused(&run(&hub), "does not match its own reports");
+    assert_eq!(seq(&hub, "acme"), before);
+    // A clean run whose summary says the decode did not match.
+    let clean = set_with(&manifest(&revision), "/job_id", json!("bracket-op2"));
+    ok(import(&hub, &clean));
+    engine.0.lock().unwrap().lie = Some("matched");
+    let before = seq(&hub, "acme");
+    refused(
+        &job(
+            &hub,
+            JobCommand::Run {
+                job: job_id("bracket-op2"),
+                version: None,
+            },
+        ),
+        "does not match its own reports",
+    );
     assert_eq!(seq(&hub, "acme"), before);
 }
 
@@ -978,4 +1016,134 @@ fn a_bare_manifest_runs_with_no_tool_check_and_its_import_says_it_cannot_export(
         .tooling
         .assemblies
         .contains_key(&id));
+}
+
+#[test]
+fn a_maximum_size_job_file_imports_and_its_event_stays_small() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _engine, revision) = ready(dir.path());
+    let mut file = wrap(manifest(&revision), one_tool());
+    let base = serde_json::to_vec(&file).unwrap().len();
+    file["manifest"]["padding"] = json!("x".repeat(1024 * 1024 - base - 20));
+    let bytes = serde_json::to_vec(&file).unwrap();
+    assert!(
+        bytes.len() <= 1024 * 1024 && bytes.len() > 1024 * 1024 - 64,
+        "{}",
+        bytes.len()
+    );
+    ok(job(&hub, JobCommand::Import { bytes }));
+    let log = std::fs::read_to_string(dir.path().join("acme/events.jsonl")).unwrap();
+    let longest = log.lines().map(str::len).max().unwrap();
+    assert!(longest < 4096, "the import event is {longest} bytes");
+}
+
+#[test]
+fn the_largest_result_the_finding_cap_allows_is_recorded_and_says_it_is_cut() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _engine, revision) = ready(dir.path());
+    let mut many = set_with(&manifest(&revision), "/outcome", json!("many"));
+    many["findings"] = json!(250);
+    ok(import(&hub, &many));
+    let result = ok(run(&hub));
+    assert!(
+        result.findings.join("\n").contains("250 findings"),
+        "{result:#?}"
+    );
+    let read = ok(job(
+        &hub,
+        JobCommand::ShowResult {
+            result: result_id(&result),
+        },
+    ));
+    assert_eq!(read.metadata["findings"].as_array().unwrap().len(), 200);
+    assert_eq!(read.metadata["finding_counts"]["blocking"], 250);
+    assert_eq!(read.metadata["findings_truncated"], true);
+    let log = std::fs::read_to_string(dir.path().join("acme/events.jsonl")).unwrap();
+    let longest = log.lines().map(str::len).max().unwrap();
+    assert!(
+        longest < harness_core::event::MAX_EVENT_LINE_BYTES / 2,
+        "the result event is {longest} bytes"
+    );
+    hub.verify(&tenant("acme")).unwrap();
+}
+
+#[test]
+fn with_the_shop_as_the_workspace_a_run_holds_no_lock_while_it_plans() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = StandIn::default();
+    let one = |engine: &StandIn| {
+        Hub::with_clock(dir.path(), Box::new(FixedClock))
+            .with_shop(tenant("acme"))
+            .with_cam(Box::new(engine.clone()))
+    };
+    let hub = one(&engine);
+    shop_floor_in(&hub, "acme");
+    let revision = workspace(&hub, "bracket");
+    ok(import(&hub, &wrap(manifest(&revision), one_tool())));
+    let (started_tx, started_rx) = channel();
+    let (go_tx, go_rx) = channel();
+    engine.0.lock().unwrap().pause = Some((started_tx, go_rx));
+    let runner = one(&engine);
+    let handle = thread::spawn(move || run(&runner));
+    started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    // Another hub writes the same tenant while the engine runs.
+    let other = one(&StandIn::default());
+    workspace(&other, "lid");
+    go_tx.send(()).unwrap();
+    let recorded = handle.join().unwrap();
+    assert!(recorded.ok, "{recorded:#?}");
+    assert_eq!(recorded.metadata["tool_check"], "passed");
+}
+
+#[test]
+fn two_overlapping_runs_of_one_version_both_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _engine, revision) = ready(dir.path());
+    ok(import(&hub, &wrap(manifest(&revision), one_tool())));
+    let first = StandIn::default();
+    let second = StandIn::default();
+    let (a, go_a) = paused_run(dir.path(), &first);
+    let (b, go_b) = paused_run(dir.path(), &second);
+    go_a.send(()).unwrap();
+    let a = a.join().unwrap();
+    go_b.send(()).unwrap();
+    let b = b.join().unwrap();
+    assert!(a.ok && b.ok, "{a:#?} {b:#?}");
+    assert_eq!(result_id(&a), result_id(&b));
+    let live = hub.state(&tenant("acme")).unwrap();
+    assert_eq!(live.jobs.results[&result_id(&a)].recordings.len(), 2);
+    assert_eq!(Hub::open(dir.path()).state(&tenant("acme")).unwrap(), live);
+}
+
+#[test]
+fn a_tampered_report_is_found_by_verify_and_another_tenant_sees_no_job() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _engine, revision) = ready(dir.path());
+    ok(import(&hub, &wrap(manifest(&revision), one_tool())));
+    let id = result_id(&ok(run(&hub)));
+    let elsewhere = hub.execute(&staff("other"), Command::Job(JobCommand::List));
+    assert_eq!(ok(elsewhere).metadata["jobs"], json!([]));
+    refused(
+        &hub.execute(
+            &staff("other"),
+            Command::Job(JobCommand::ShowResult { result: id.clone() }),
+        ),
+        "job result",
+    );
+    let state = hub.verify(&tenant("acme")).unwrap();
+    let stage5 = state.jobs.results[&id]
+        .content
+        .output(Stage::Verify)
+        .unwrap()
+        .clone();
+    let text = stage5.as_str();
+    let path = dir
+        .path()
+        .join("acme/artifacts")
+        .join(&text[..2])
+        .join(text);
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes.push(b' ');
+    std::fs::write(&path, bytes).unwrap();
+    assert!(Hub::open(dir.path()).verify(&tenant("acme")).is_err());
 }

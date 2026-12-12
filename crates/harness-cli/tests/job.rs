@@ -289,6 +289,13 @@ fn sample_jobs_are_imported_run_rechecked_and_read_and_lsh_verify_passes() {
         );
     }
 
+    // The program itself was never stored: its digest is not an artifact.
+    let program = read["metadata"]["digests"]["program"].as_str().unwrap();
+    let missing = mcp_artifact(&lsh, program);
+    assert_eq!(missing["ok"], false, "{missing:#}");
+    let (code, missing) = lsh.run("acme", &["get-artifact", program]);
+    assert_eq!(code, 1, "{missing:#}");
+
     // A refused run says why, and changes nothing.
     let (code, refused) = lsh.run("acme", &["job", "run", "no-such-job"]);
     assert_eq!(code, 1, "{refused:#}");

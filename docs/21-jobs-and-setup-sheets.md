@@ -1,6 +1,6 @@
 ---
 title: "Harness: jobs and setup sheets"
-status: Design only; decisions pending
+status: "Step A1 built; A2, B, C and D not built; decisions pending"
 last_updated_utc: "2026-12-12"
 ---
 
@@ -8,7 +8,7 @@ last_updated_utc: "2026-12-12"
 
 A job is one machining job file: the `harness-cam` job manifest for one part revision, written by an agent or exported from elsewhere. This page plans how jobs become hub records, how the hub runs the CAM pipeline on them, how the release gate decides whether G-code may leave, and how the person sees and acts on all of it in the Mac app. It also plans the setup sheet for the person at the machine, and the Mac app forms for the tool records that are `lsh` only today.
 
-**Status: design only. Nothing on this page is built.** It was written on 2026-12-12 from the documents and code on `main` at `d85ba19` (the merge of the tool management work), read in the worktree for branch `feat/jobs-mac-app`. It was revised the same day after a review. Each review point was checked against the code at that commit before the design changed. The `harness-cam` and `harness-cutting` tests (14 and 20 passed) and the run times quoted below come from a mapping pass on 2026-12-12 at that commit: the times were measured in a throwaway probe crate outside the repository, which called the `harness-cam` stages directly. Neither was repeated by the writer of this page. No design decision here is final until Mario approves it. Each [decision below](#decisions-for-mario) has a default that holds until Mario says otherwise.
+**Status: step A1 is built (see [built so far](#built-so-far)). Steps A2, B, C and D are not built.** Nothing can be exported yet, and nothing is in the Mac app. This page was written on 2026-12-12 from the documents and code on `main` at `d85ba19` (the merge of the tool management work), read in the worktree for branch `feat/jobs-mac-app`. It was revised the same day after a review. Each review point was checked against the code at that commit before the design changed. The `harness-cam` and `harness-cutting` tests (14 and 20 passed) and the run times quoted below come from a mapping pass on 2026-12-12 at that commit: the times were measured in a throwaway probe crate outside the repository, which called the `harness-cam` stages directly. Neither was repeated by the writer of this page. No design decision here is final until Mario approves it. Each [decision below](#decisions-for-mario) has a default that holds until Mario says otherwise.
 
 Mario works only through the Mac app. `lsh` is the engine the app calls and the surface for agents and tests. So every action a person takes on this page has a place in the app, and the app decides nothing: every verdict, reason, number and allowed action comes from the hub as JSON.
 
@@ -395,6 +395,27 @@ Print and PDF use `NSPrintOperation` on a print layout of the sheet, drawn in a 
 
 The Activity page gets titles for the job events. The smoke test cannot compile `macos/App`, so every draft, argument builder and JSON model the forms and pages use lives in `macos/Harness.swift` or `macos/HarnessModels.swift`, where the smoke test reaches it.
 
+## Built so far
+
+Step A1 was built on 2026-12-12 on branch `feat/jobs-mac-app`, in three commits after the design. What it does:
+
+- **Records.** `crates/harness-core/src/job.rs` and `job/`: the `JobId`, `StockId` and `FixtureId` ids; the events `job_imported`, `job_pipeline_recorded` and `job_pipeline_rechecked`; the job state, its checks on write and on replay. The release gate's evidence types and `GateFailure` moved from `harness-cam` to `harness_core::job::release`; `harness-cam` re-exports them, and its release gate tests pass unchanged.
+- **The engine.** `harness_core::job::CamEngine` is the trait; `harness_cam::LocalCamEngine` implements it. It runs the stages one at a time, stops at the first that fails, and returns each report as JSON bytes. It never returns the program text. Its resolved manifest is the canonical bytes, so their SHA-256 is the compiled manifest digest.
+- **The engine revision.** `crates/harness-cam/src/engine_revision.rs` holds revision 1. The test `engine_revision_names_the_source` hashes the `src/` folders of the three engine crates and fails until a new revision is added.
+- **The hub.** `Hub::with_cam`. `job.import`, `job.run`, `job.recheck`, `job.list`, `job.show` and `job.result`, all staff-only. `job.run` and `job.recheck` run the engine with no file lock held, then take the locks in tenant order (one lock when the shop is the workspace) and commit. At commit the run resolves the library tools again and refuses if the resolved manifest changed. The hub reads findings and facts from the stored reports itself, refuses a run whose engine summary disagrees, and `lsh verify` derives every result again.
+- **The caps.** The grid cap is 2,000,000 cells (the product of the divisions). The work cap is 1.2e11. It was set from release-build face jobs on this Mac. The worst rate measured was about 3.9 ns per unit of work: 1.68e11 took 649 s, with the workspace tests running at the same time. So the cap gives about 8 minutes at that rate. Pocket, contour and drill jobs were not measured. The timing test is `measure_the_work_cap` in `crates/harness-cam/tests/engine.rs`. It is ignored by default; run it by hand in release.
+- **`lsh job`.** `import`, `run`, `recheck`, `list`, `show` and `result`. A run or read of a result that did not pass exits 3, like every check.
+- **Sample files.** In `crates/harness-cli/tests/fixtures/`: `job-face-plate.json` (runs clean), `job-face-plate-weak-spindle.json` (the same job on a 0.05 kW spindle: a blocking `spindle_power_exceeded` finding), `job-shop-records.json` (the cutter, holder, assembly and measurement they name) and `job-plate-geometry.txt` (the stand-in geometry of the revision they name). Part `plate` with that file, material `6061-T6` and quantity 1 gives the revision in the fixtures, because a revision id is the hash of its content. `the_job_fixtures_are_current` checks the files. To write them again, run it with `LSH_WRITE_FIXTURES=1`.
+
+What was checked, on 2026-12-12: `crates/harness-core/tests/job.rs` (17 tests, a stand-in engine), `crates/harness-cam/tests/engine.rs` (6 tests and the ignored timing test, the real engine) and `crates/harness-cli/tests/job.rs` (one end-to-end test through `lsh`, ending in `lsh verify`).
+
+How A1 differs from the plan:
+
+- The JSON read of a result is `job result` (`job.result` on the hub), as planned. The hub command for it is `JobCommand::ShowResult` in Rust.
+- Proof 4 is covered with the stand-in engine: a divisions product over the grid cap, and a work estimate over the cap, are refused before the engine runs. No refined-grid job was built to show the work cap catching what the grid cap misses.
+- The engine's `estimate` compiles and plans. Compile builds the stock grid, which the grid code itself bounds at 4,194,304 cells. The cell bound is computed from the declaration, as planned, and is capped at that number.
+- A tool check with no machine-level answer (for example a machine with no declared capacity) records a failed check with the hub's reason, not a refusal.
+
 ## Build order
 
 Four steps, each one or more commits, each ending in a proof. Step A is built in two halves, A1 and A2, each with its own proof. Every step's tests include its refusals, each with a useful message, and fail without the change.
@@ -505,7 +526,7 @@ These would hold for what is designed here.
 
 - **The gate governs the hub's interfaces, not the disk.** Files under the data root are outside it. The stored plan is a full toolpath, and anyone with the data root and the engine could post it themselves. After release the program is an ordinary artifact.
 - **The engine revision covers three crates.** It does not cover `harness-core`. A change there that alters the engine's output without changing a digest is not caught.
-- **The work estimate is a proxy.** It bounds cells, moves and subdivisions, not seconds. The cap comes from measured runs on one Mac.
+- **The work estimate is a proxy.** It bounds cells, moves and subdivisions, not seconds. The cap comes from measured runs of face jobs on one Mac, one of them while other tests ran. Pocket, contour and drill jobs were not measured. A debug build is about 13 times slower.
 - **No conflict record.** Condition 1 counts conflicts as 0, because the hub records no conflict between part requirements.
 - **Unconfirmed requirements block release.** A requirement nobody confirmed counts as open.
 - **Shop records are stamped with the job's tenant.** The gate requires one tenant; the evidence bundle names the shop tenant and the record digests.
@@ -527,7 +548,7 @@ These would hold for what is designed here.
 
 | Piece | Depends on |
 |---|---|
-| Everything on this page | Mario's approval of this design |
+| Steps A2, B, C and D: stock and fixture records, acceptances, approvals, qualification, the gate, export, the Mac app Jobs section, the setup sheet and the tool forms | Mario's approval of this design; A2 next |
 | A form-based job editor, a 3D viewer, feed optimisation | Out of scope |
 | Sending a program to a machine | Phase 5 and the device ladder |
 | MCP and HTTP job tools | A decision to expose jobs to agents through the gateway |
