@@ -3183,9 +3183,11 @@ struct JobRelease: Identifiable, Sendable, Equatable {
     let sheet: String
     let by: String
     let at: String
+    let atMs: JSON
 
     init(json: JSON) {
         id = json["release"]?.string ?? ""
+        atMs = json["at_ms"] ?? .null
         program = json["program"]?.string ?? ""
         evidence = json["evidence"]?.string ?? ""
         sheet = json["sheet"]?.string ?? ""

@@ -134,7 +134,11 @@ extension WorkspaceStore {
         let reply: Reply? = await perform("job-export:\(key)", "Exporting \(job)…") { try $0.jobExport(result, to: file) }
         guard let reply else {
             // The refusal, as perform worded it from the hub's answer: summary, each failure, the hint.
-            if let failure = commandFailure { jobExports[key] = failure }
+            // The Gate tab shows it in full under Last export, so it is not repeated over the page.
+            if let failure = commandFailure {
+                jobExports[key] = failure
+                if banner == failure { banner = nil }
+            }
             return
         }
         let exported = JobExported(reply: reply)
@@ -147,8 +151,8 @@ extension WorkspaceStore {
             // The hub recorded the release, but lsh says the file is not good: its findings say why.
             shown = Banner(kind: .failure, title: exported.summary, detail: nil, findings: exported.findings)
         }
+        // Shown on the Gate tab under Last export, where the Export button is.
         jobExports[key] = shown
-        banner = shown
     }
 
     /// Asks for a job file and imports it. A new version of a job is imported the same way:

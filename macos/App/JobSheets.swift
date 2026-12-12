@@ -135,6 +135,21 @@ private struct JobField: View {
     }
 }
 
+/// A full digest on its own line under its label, so it is read whole and not broken mid-word.
+private struct DigestRow: View {
+    let label: String
+    let digest: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label).font(Typeface.caption).foregroundStyle(Palette.secondary)
+            Text(digest).font(Typeface.mono(11)).foregroundStyle(Palette.text)
+                .lineLimit(1).minimumScaleFactor(0.8).textSelection(.enabled)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
 /// The person the hub will record, from Settings.
 private struct ActingAs: View {
     @EnvironmentObject private var store: WorkspaceStore
@@ -195,9 +210,9 @@ private struct ApproveSheet: View {
         JobSheetFrame(title: "Approve this result for release",
                       message: "A named person approves this manifest and its program. The approval names both digests: a run on a changed manifest needs approving again. Approving releases nothing; the gate still decides at export.") {
             VStack(spacing: 8) {
-                KeyValueRow(key: "Result", value: result)
-                KeyValueRow(key: "Manifest", value: manifest)
-                KeyValueRow(key: "Program", value: program ?? "—")
+                DigestRow(label: "Result", digest: result)
+                DigestRow(label: "Manifest", digest: manifest)
+                DigestRow(label: "Program", digest: program ?? "—")
                 ActingAs()
             }
             .padding(12)
@@ -225,7 +240,11 @@ private struct QualifySheet: View {
                       message: "\(title.map { "\($0). " } ?? "")A step is your statement, with a stored file that shows it was done. The hub checks only the order and that the file is stored, not what it shows. Do not record a step for real work before the machine is qualified.") {
             VStack(spacing: 8) {
                 ForEach(qualification.key, id: \.label) { row in
-                    KeyValueRow(key: row.label, value: row.value)
+                    if row.label == "Profile digest" {
+                        DigestRow(label: row.label, digest: row.value)
+                    } else {
+                        KeyValueRow(key: row.label, value: row.value)
+                    }
                 }
                 ActingAs()
             }

@@ -106,15 +106,22 @@ struct JobGateTab: View {
 
     @ViewBuilder private func needed(_ gate: JobGate) -> some View {
         let actions = gate.allowed.filter { $0.action != "export" }
-        if !gate.needed.isEmpty || !actions.isEmpty {
-            Panel("Still needed", subtitle: gate.needed.isEmpty ? "Nothing: the gate passes as the records stand" : "Each failure, in the hub's words, then what the hub would accept now") {
+        if !gate.needed.isEmpty {
+            Panel("Still needed", subtitle: "Each failure, in the hub's words, then what the hub would accept now") {
                 VStack(alignment: .leading, spacing: 12) {
                     ForEach(gate.needed, id: \.self) { line in
                         AlertRow(text: line, tone: .critical)
                     }
                     if !actions.isEmpty {
-                        if !gate.needed.isEmpty { Divided() }
-                        FlowButtons(actions: actions) { entry in button(entry, gate) }
+                        Divided()
+                        FlowRow(spacing: 8) {
+                            ForEach(Array(actions.enumerated()), id: \.offset) { _, entry in button(entry, gate) }
+                        }
+                        // Why the hub would refuse each action it does not allow now, in its words.
+                        ForEach(Array(actions.filter { !$0.allowed && $0.reason != nil }.enumerated()), id: \.offset) { _, entry in
+                            Text("\(title(entry)): \(entry.reason ?? "")").font(Typeface.caption).foregroundStyle(Palette.secondary)
+                                .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                        }
                     }
                 }
             }
@@ -124,19 +131,31 @@ struct JobGateTab: View {
 
     /// One action from the hub's list: enabled when allowed, with the hub's reason as help when not.
     @ViewBuilder private func button(_ entry: JobAllowed, _ gate: JobGate) -> some View {
-        let label: (String, String)? = switch entry.action {
-        case "accept_finding": ("Accept a finding…", "checkmark.circle")
-        case "approve": ("Approve…", "checkmark.seal")
-        case "qualify": ("Record qualification step\(entry.step.map { " \($0)" } ?? "")…", "list.number")
-        case "declare_stock": ("Declare stock \(entry.recordID ?? "")…", "shippingbox")
-        case "declare_fixture": ("Declare fixture \(entry.recordID ?? "")…", "square.stack.3d.up")
+        let icon: String? = switch entry.action {
+        case "accept_finding": "checkmark.circle"
+        case "approve": "checkmark.seal"
+        case "qualify": "list.number"
+        case "declare_stock": "shippingbox"
+        case "declare_fixture": "square.stack.3d.up"
         default: nil
         }
-        if let label {
-            Button { open(entry, gate) } label: { Label(label.0, systemImage: label.1) }
+        if let icon {
+            Button { open(entry, gate) } label: { Label("\(title(entry))…", systemImage: icon).lineLimit(1) }
                 .buttonStyle(GhostButtonStyle())
+                .fixedSize()
                 .disabled(!entry.allowed)
                 .help(entry.reason ?? help(entry))
+        }
+    }
+
+    private func title(_ entry: JobAllowed) -> String {
+        switch entry.action {
+        case "accept_finding": "Accept a finding"
+        case "approve": "Approve"
+        case "qualify": "Record qualification step\(entry.step.map { " \($0)" } ?? "")"
+        case "declare_stock": "Declare stock \(entry.recordID ?? "")"
+        case "declare_fixture": "Declare fixture \(entry.recordID ?? "")"
+        default: readable(entry.action)
         }
     }
 
@@ -259,7 +278,7 @@ struct JobGateTab: View {
                 ForEach(gate.releases) { release in
                     HStack(alignment: .firstTextBaseline, spacing: 12) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("\(release.at), by \(release.by)").font(Typeface.ui(12.5)).foregroundStyle(Palette.text)
+                            Text("\(ToolText.date(release.atMs)), by \(release.by)").font(Typeface.ui(12.5)).foregroundStyle(Palette.text)
                             MonoLabel("Release \(Format.short(release.id, 16)) · program \(Format.short(release.program, 16))")
                         }
                         Spacer()
@@ -301,14 +320,31 @@ private struct StateLine: View {
     }
 }
 
-/// Buttons that wrap onto more lines when the row is narrow.
-private struct FlowButtons<Item: View>: View {
-    let actions: [JobAllowed]
-    @ViewBuilder var item: (JobAllowed) -> Item
+/// Views in a row that wraps onto more lines when it is narrow, each at its own width.
+private struct FlowRow: Layout {
+    var spacing: CGFloat = 8
 
-    var body: some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 230), spacing: 8, alignment: .leading)], alignment: .leading, spacing: 8) {
-            ForEach(Array(actions.enumerated()), id: \.offset) { _, entry in item(entry) }
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = proposal.width ?? .infinity
+        var x: CGFloat = 0, y: CGFloat = 0, line: CGFloat = 0, widest: CGFloat = 0
+        for view in subviews {
+            let size = view.sizeThatFits(.unspecified)
+            if x > 0 && x + size.width > width { y += line + spacing; x = 0; line = 0 }
+            x += size.width + spacing
+            line = max(line, size.height)
+            widest = max(widest, x - spacing)
+        }
+        return CGSize(width: proposal.width ?? widest, height: y + line)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX, y = bounds.minY, line: CGFloat = 0
+        for view in subviews {
+            let size = view.sizeThatFits(.unspecified)
+            if x > bounds.minX && x + size.width > bounds.maxX { y += line + spacing; x = bounds.minX; line = 0 }
+            view.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
+            x += size.width + spacing
+            line = max(line, size.height)
         }
     }
 }
