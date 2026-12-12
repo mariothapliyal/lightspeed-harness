@@ -11,8 +11,8 @@ enum SetupSheetLayout {
     /// A4 in points.
     static let paper = NSSize(width: 595.28, height: 841.89)
     static let sideMargin: CGFloat = 36
-    /// The same at the top and the foot: the print system placed the text with the two margins
-    /// swapped when they differed, so the page head and the digests at the foot each get this much.
+    /// The same at the top and the foot. With a 54 pt top and a 96 pt foot the text ran over the
+    /// footer digests on the first page; with both equal it does not. The cause was not found.
     static let topMargin: CGFloat = 92
     static let bottomMargin: CGFloat = 92
     static var textWidth: CGFloat { (paper.width - 2 * sideMargin).rounded(.down) }
