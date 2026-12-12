@@ -2,12 +2,13 @@
 //! formatted by the hub: state words and their text, stage titles, finding
 //! text and numbers with their units.
 
+use serde::de::DeserializeOwned;
 use serde_json::{json, Map, Value};
 
 use super::engine::{ManifestSummary, Stage};
 use super::records::{JobRecord, PipelineResult, ResultRecord, ToolCheck};
 use super::{tool_check, JobFile, MAX_RECORDED_FINDINGS};
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::ids::{Digest, JobId};
 use crate::result::ToolResult;
 use crate::state::TenantState;
@@ -23,11 +24,8 @@ pub struct ReadEnv<'a> {
 }
 
 impl ReadEnv<'_> {
-    fn json(&self, digest: &Digest) -> Result<Value> {
-        Ok(serde_json::from_slice(&(self.artifact)(digest)?)?)
-    }
-
-    fn summary(&self, digest: &Digest) -> Result<ManifestSummary> {
+    /// Reads a stored JSON artifact of this tenant.
+    fn read<T: DeserializeOwned>(&self, digest: &Digest) -> Result<T> {
         Ok(serde_json::from_slice(&(self.artifact)(digest)?)?)
     }
 }
@@ -171,26 +169,11 @@ pub fn list(env: &ReadEnv) -> Result<ToolResult> {
     Ok(ToolResult::success(format!("{} job(s).", jobs.len())).meta("jobs", jobs))
 }
 
-fn chosen<'a>(
-    record: &'a JobRecord,
-    job: &JobId,
-    version: Option<&Digest>,
-) -> Result<&'a super::JobVersion> {
-    match version {
-        Some(version) => record
-            .version(version)
-            .ok_or_else(|| Error::not_found("job version", format!("{version} of {job}"))),
-        None => record
-            .latest()
-            .ok_or_else(|| Error::not_found("job version", job)),
-    }
-}
-
 /// `job.show`: the declaration of one version, its versions and its results.
 pub fn show(env: &ReadEnv, job: &JobId, version: Option<&Digest>) -> Result<ToolResult> {
     let record = env.state.jobs.job(job)?;
-    let found = chosen(record, job, version)?;
-    let summary = env.summary(&found.summary)?;
+    let found = record.chosen(job, version)?;
+    let summary: ManifestSummary = env.read(&found.summary)?;
     let file = JobFile::parse(&(env.artifact)(&found.version)?)?;
     let display = &summary.display;
     let mut tools: Vec<Value> = display
@@ -327,7 +310,7 @@ fn tool_check_value(check: &ToolCheck) -> Value {
 pub fn result(env: &ReadEnv, id: &Digest) -> Result<ToolResult> {
     let record = env.state.jobs.result(id)?;
     let content = &record.content;
-    let summary = env.json(&content.summary)?;
+    let summary: Value = env.read(&content.summary)?;
     let details = summary
         .pointer("/reports/finding_details")
         .cloned()

@@ -164,22 +164,6 @@ impl Hub {
         self.cam.as_deref()
     }
 
-    fn read_env<'a>(
-        &'a self,
-        context: &'a Context,
-        state: &'a TenantState,
-        shop: Option<(&TenantId, &'a TenantState)>,
-        artifact: &'a dyn Fn(&Digest) -> Result<Vec<u8>>,
-    ) -> ReadEnv<'a> {
-        let _ = context;
-        ReadEnv {
-            state,
-            shop: shop.map(|(_, shop)| shop),
-            artifact,
-            engine: self.cam().map(CamEngine::revision),
-        }
-    }
-
     /// Plans the job commands that do not run the engine.
     pub(super) fn plan_job(
         &self,
@@ -188,13 +172,13 @@ impl Hub {
         shop: Option<(&TenantId, &TenantState)>,
         command: JobCommand,
     ) -> Result<Plan> {
-        let artifact = |digest: &Digest| -> Result<Vec<u8>> {
-            if !state.artifacts.contains_key(digest) {
-                return Err(Error::not_found("artifact", digest));
-            }
-            self.artifacts.get(&context.tenant, digest)
+        let artifact = |digest: &Digest| self.stored_report(context, state, digest);
+        let env = ReadEnv {
+            state,
+            shop: shop.map(|(_, shop)| shop),
+            artifact: &artifact,
+            engine: self.cam().map(CamEngine::revision),
         };
-        let env = self.read_env(context, state, shop, &artifact);
         Ok(Plan::new(match command {
             JobCommand::Import { bytes } => {
                 return self.plan_job_import(context, state, shop, bytes);
@@ -303,12 +287,13 @@ impl Hub {
         Ok(plan)
     }
 
-    /// `job.run` and `job.recheck`: plan with no lock, then commit under the locks.
+    /// `job.run` and `job.recheck`: the checks before the engine runs, then
+    /// `run`, which plans with no lock and commits under the locks.
     pub(super) fn run_job_engine(
         &self,
         context: &Context,
-        command: JobCommand,
         via_gateway: bool,
+        run: impl FnOnce(&dyn CamEngine, TenantState) -> Result<ToolResult>,
     ) -> Result<ToolResult> {
         if context.role != Role::Staff {
             return Ok(staff_only());
@@ -323,11 +308,7 @@ impl Hub {
                 &context.actor,
             ));
         }
-        match command {
-            JobCommand::Run { job, version } => self.job_run(context, cam, state, job, version),
-            JobCommand::Recheck { result } => self.job_recheck(context, cam, &state, result),
-            other => self.run_planned(context, Command::Job(other), via_gateway),
-        }
+        run(cam, state)
     }
 
     /// Takes the file locks of the workspace and the shop in tenant order,
@@ -361,7 +342,7 @@ impl Hub {
         Ok(())
     }
 
-    fn job_run(
+    pub(super) fn job_run(
         &self,
         context: &Context,
         cam: &dyn CamEngine,
@@ -384,15 +365,7 @@ impl Hub {
         };
         let shop_view = shop_snapshot.as_ref().unwrap_or(&state);
         let record = state.jobs.job(&job)?;
-        let found = match &version {
-            Some(version) => record
-                .version(version)
-                .ok_or_else(|| Error::not_found("job version", format!("{version} of {job}")))?,
-            None => record
-                .latest()
-                .ok_or_else(|| Error::not_found("job version", &job))?,
-        }
-        .clone();
+        let found = record.chosen(&job, version.as_ref())?.clone();
         if !state.revisions.contains_key(&found.revision) {
             return Err(Error::not_found("revision", &found.revision));
         }
@@ -552,7 +525,7 @@ impl Hub {
         self.commit_plan(&mut cached, context, &writer, at_ms, plan)
     }
 
-    fn job_recheck(
+    pub(super) fn job_recheck(
         &self,
         context: &Context,
         cam: &dyn CamEngine,

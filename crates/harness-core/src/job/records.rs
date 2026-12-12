@@ -280,6 +280,18 @@ impl JobRecord {
     pub fn version(&self, version: &Digest) -> Option<&JobVersion> {
         self.versions.iter().find(|found| &found.version == version)
     }
+
+    /// The version named, or the latest when none is named.
+    pub fn chosen(&self, job: &JobId, version: Option<&Digest>) -> Result<&JobVersion> {
+        match version {
+            Some(version) => self
+                .version(version)
+                .ok_or_else(|| Error::not_found("job version", format!("{version} of {job}"))),
+            None => self
+                .latest()
+                .ok_or_else(|| Error::not_found("job version", job)),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

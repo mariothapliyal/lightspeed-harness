@@ -674,14 +674,20 @@ impl Hub {
     }
 
     fn run(&self, context: &Context, command: Command, via_gateway: bool) -> Result<ToolResult> {
-        if let Command::Job(job) = command {
-            if job.runs_engine() {
-                // Plans with no file lock held: see job_commands.
-                return self.run_job_engine(context, job, via_gateway);
+        // A job run plans with no file lock held: see job_commands.
+        match command {
+            Command::Job(JobCommand::Run { job, version }) => {
+                self.run_job_engine(context, via_gateway, |cam, state| {
+                    self.job_run(context, cam, state, job, version)
+                })
             }
-            return self.run_planned(context, Command::Job(job), via_gateway);
+            Command::Job(JobCommand::Recheck { result }) => {
+                self.run_job_engine(context, via_gateway, |cam, state| {
+                    self.job_recheck(context, cam, &state, result)
+                })
+            }
+            command => self.run_planned(context, command, via_gateway),
         }
-        self.run_planned(context, command, via_gateway)
     }
 
     fn run_planned(

@@ -83,11 +83,6 @@ impl JobCommand {
         }
     }
 
-    /// Whether the command runs the engine's stages, so it plans with no file lock.
-    pub fn runs_engine(&self) -> bool {
-        matches!(self, Self::Run { .. } | Self::Recheck { .. })
-    }
-
     /// Whether the command reads the shop's records.
     pub fn reads_shop(&self) -> bool {
         matches!(
