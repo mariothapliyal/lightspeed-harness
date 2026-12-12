@@ -1089,6 +1089,14 @@ fn a_job_goes_from_import_to_release_and_lsh_job_export_writes_the_program() {
     );
     let sheet = lsh.ok("acme", &["job", "setup-sheet", &result]);
     assert_eq!(sheet["metadata"]["released"], false);
+    let reads_before = [
+        gate.clone(),
+        sheet,
+        lsh.ok("acme", &["job", "list"]),
+        lsh.ok("acme", &["job", "show", "job-face-plate-release"]),
+        lsh.ok("acme", &["job", "result", &result]),
+        lsh.ok("acme", &["state"]),
+    ];
 
     // Export: the file holds the released program, read back and checked.
     let released = lsh.ok(
@@ -1113,6 +1121,15 @@ fn a_job_goes_from_import_to_release_and_lsh_job_export_writes_the_program() {
     );
     let text = String::from_utf8(written.clone()).unwrap();
     assert!(text.contains("M30"), "{text}");
+    // No line of the program was in any job read before release.
+    let lines: Vec<&str> = text.lines().filter(|line| line.len() > 8).collect();
+    assert!(lines.len() > 10);
+    for answer in &reads_before {
+        let answer = answer.to_string();
+        for line in &lines {
+            assert!(!answer.contains(line), "{line} was read before release");
+        }
+    }
 
     // After release the program is readable through lsh and the gateway.
     let got = lsh.ok("acme", &["get-artifact", &program]);

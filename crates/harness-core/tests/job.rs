@@ -67,6 +67,8 @@ struct Script {
     gates: Vec<GateEvidence>,
     /// Makes `post` fail, as an engine that cannot post the plan again.
     post_fails: bool,
+    /// Makes `release` name a release digest its record does not hash to.
+    wrong_release_digest: bool,
 }
 
 #[derive(Clone, Default)]
@@ -330,8 +332,12 @@ impl CamEngine for StandIn {
                 "it is not the program the stored plan posts",
             ));
         }
-        self.0.lock().unwrap().gates.push(input.evidence.clone());
-        stand_in_gate(input)
+        let wrong_release_digest = {
+            let mut script = self.0.lock().unwrap();
+            script.gates.push(input.evidence.clone());
+            script.wrong_release_digest
+        };
+        stand_in_gate(input, wrong_release_digest)
     }
 }
 
@@ -355,7 +361,7 @@ impl StandIn {
 /// The stand-in's gate: a few of the real gate's rules, enough to see the
 /// hub place each failure under its condition. The real gate is proved in
 /// `harness-cam` and through `lsh`.
-fn stand_in_gate(input: &GateInput<'_>) -> Result<GateOutcome, Error> {
+fn stand_in_gate(input: &GateInput<'_>, wrong_release_digest: bool) -> Result<GateOutcome, Error> {
     let resolved: Value = serde_json::from_slice(input.resolved)?;
     let manifest = &resolved["manifest"];
     let m = Digest::of(input.resolved);
@@ -454,11 +460,16 @@ fn stand_in_gate(input: &GateInput<'_>) -> Result<GateOutcome, Error> {
     record["autonomy_level"] = json!("a1");
     record["approvers"] = json!(e.approvals.iter().map(|a| &a.approver).collect::<Vec<_>>());
     let release_record = canonical::to_bytes(&record)?;
+    let release_digest = if wrong_release_digest {
+        d("not the record")
+    } else {
+        Digest::of(&release_record)
+    };
     let mut evidence = digests;
     evidence["plan_digest"] = plan["plan_digest"].clone();
     evidence["approvals"] = json!(e.approvals.len());
     Ok(GateOutcome::Passed(Released {
-        release_digest: Digest::of(&release_record),
+        release_digest,
         release_record,
         evidence_bundle: serde_json::to_vec(&evidence)?,
         setup_sheet: b"{\"sheet\": \"the gate's own\"}".to_vec(),
@@ -3680,6 +3691,17 @@ fn a_result_of_an_older_engine_passes_only_after_a_recheck_under_the_new_one_agr
         )
     );
     case.export_refused("Engine unchanged: This result was made by an older engine (revision 1; revision 2 is in force).");
+    // A recheck under the new engine that does not agree is no help.
+    case.engine.0.lock().unwrap().salt = "build-2".into();
+    let differed = ok(job(
+        &case.hub,
+        JobCommand::Recheck {
+            result: case.id.clone(),
+        },
+    ));
+    assert_eq!(differed.metadata["agreed"], false);
+    case.export_refused("Engine unchanged: This result was made by an older engine (revision 1; revision 2 is in force).");
+    case.engine.0.lock().unwrap().salt = String::new();
     ok(job(
         &case.hub,
         JobCommand::Recheck {
@@ -4150,12 +4172,33 @@ fn export_stores_the_program_release_evidence_and_sheet_in_one_commit() {
     assert!(hub.artifact(&tenant("acme"), &program).is_err());
     let before_sheet = ok(sheet(&hub, &id));
     assert_eq!(before_sheet.metadata["released"], false);
+    // Every job read before release, to search for the text once it is known.
+    let job_name = job_id("bracket-op1");
+    let reads_before = [
+        gate(&hub, &id),
+        ok(job(&hub, JobCommand::List)),
+        ok(job(
+            &hub,
+            JobCommand::Show {
+                job: job_name,
+                version: None,
+            },
+        )),
+        ok(job(&hub, JobCommand::ShowResult { result: id.clone() })),
+        before_sheet.clone(),
+    ];
     let shop_seq = seq(&hub, "shop");
     let acme_seq = seq(&hub, "acme");
 
     let released = ok(export(&hub, &id));
     let text = released.metadata["text"].as_str().unwrap().to_owned();
     assert_eq!(Digest::of(text.as_bytes()), program);
+    for answer in &reads_before {
+        assert!(
+            !serde_json::to_string(answer).unwrap().contains(&text),
+            "a read before release held the program: {answer:#?}"
+        );
+    }
     assert_eq!(released.metadata["program"], json!(program));
     assert_eq!(released.metadata["released"], true);
     assert_eq!(released.metadata["released_at"], "2026-12-11T14:40:00.000Z");
@@ -4380,7 +4423,7 @@ fn a_release_needs_an_approval_and_a_result_with_a_program_on_replay() {
 #[test]
 fn verify_finds_a_release_whose_stored_files_do_not_describe_it() {
     let dir = tempfile::tempdir().unwrap();
-    let (hub, _engine, _revision, id) = passing(dir.path());
+    let (hub, engine, _revision, id) = passing(dir.path());
     let released = ok(export(&hub, &id));
     let state = hub.state(&tenant("acme")).unwrap();
     let found = state.jobs.latest_release(&id).unwrap().clone();
@@ -4410,6 +4453,34 @@ fn verify_finds_a_release_whose_stored_files_do_not_describe_it() {
     assert!(reopened.state(&tenant("acme")).is_ok());
     let error = reopened.verify(&tenant("acme")).unwrap_err().to_string();
     assert!(error.contains("evidence bundle"), "{error}");
+    // The sheet read finds the latest release's sheet is not canonical.
+    let read = hub_with(dir.path(), &engine).execute(
+        &staff("acme"),
+        Command::Job(JobCommand::SetupSheet { result: id.clone() }),
+    );
+    assert!(!read.ok);
+    assert!(
+        read.summary.contains("is not in canonical form"),
+        "{read:#?}"
+    );
+}
+
+#[test]
+fn a_release_record_that_does_not_hash_to_its_digest_is_refused_as_an_engine_fault() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, engine, _revision, id) = passing(dir.path());
+    engine.0.lock().unwrap().wrong_release_digest = true;
+    let refusal = export_refused(
+        &hub,
+        &id,
+        "The engine's release record does not hash to its release digest. Nothing was exported or stored.",
+    );
+    assert_eq!(
+        refusal.recovery_hint.as_deref(),
+        Some("This is a fault in the engine. Ask a person to look at it; do not retry.")
+    );
+    engine.0.lock().unwrap().wrong_release_digest = false;
+    ok(export(&hub, &id));
 }
 
 #[test]
