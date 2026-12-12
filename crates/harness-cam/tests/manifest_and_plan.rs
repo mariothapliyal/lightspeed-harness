@@ -243,3 +243,113 @@ fn verifier_flags_spindle_power_torque_and_tool_deflection_exceedances() {
         );
     }
 }
+
+/// `move_bound` must never undercount, or a job too large to plan could still
+/// be planned; this sweeps each strategy's step sizes, depths, passes, holes
+/// and directions, plans each case alone and compares.
+#[test]
+fn the_move_bound_is_never_below_the_planned_moves_for_any_strategy() {
+    let base = sample_facing_manifest();
+    let mut cases: Vec<(String, Strategy3Axis)> = Vec::new();
+    for stepover in [0.3, 1.0, 2.7, 4.0, 6.0] {
+        for stepdown in [0.25, 0.7, 1.5, 4.0] {
+            cases.push((
+                format!("face {stepover} {stepdown}"),
+                Strategy3Axis::Face {
+                    min_xy_mm: [0.0, 0.0],
+                    max_xy_mm: [40.0, 30.0],
+                    bottom_z_mm: 9.0,
+                    max_stepdown_mm: stepdown,
+                    stepover_mm: stepover,
+                    overhang_mm: 3.0,
+                },
+            ));
+            for (direction, max_xy) in [
+                (MillingDirection::Climb, [34.0, 24.0]),
+                (MillingDirection::Conventional, [24.0, 34.0]),
+                (MillingDirection::Climb, [20.0, 20.0]),
+            ] {
+                cases.push((
+                    format!("pocket {stepover} {stepdown} {direction:?} {max_xy:?}"),
+                    Strategy3Axis::PocketRect {
+                        min_xy_mm: [6.0, 6.0],
+                        max_xy_mm: max_xy,
+                        bottom_z_mm: 7.0,
+                        max_stepdown_mm: stepdown,
+                        stepover_mm: stepover,
+                        radial_stock_to_leave_mm: 0.2,
+                        axial_stock_to_leave_mm: 0.1,
+                        direction,
+                    },
+                ));
+            }
+            for passes in [1, 2, 5] {
+                for direction in [MillingDirection::Climb, MillingDirection::Conventional] {
+                    cases.push((
+                        format!("contour {stepover} {stepdown} {passes} {direction:?}"),
+                        Strategy3Axis::ContourRect {
+                            boss_min_xy_mm: [10.0, 8.0],
+                            boss_max_xy_mm: [30.0, 22.0],
+                            bottom_z_mm: 6.5,
+                            max_stepdown_mm: stepdown,
+                            radial_offset_passes: passes,
+                            stepover_mm: stepover,
+                            radial_stock_to_leave_mm: 0.1,
+                            axial_stock_to_leave_mm: 0.0,
+                            direction,
+                        },
+                    ));
+                }
+            }
+        }
+    }
+    for peck in [None, Some(0.4), Some(1.0), Some(2.5), Some(7.0)] {
+        for retract in [
+            DrillRetract::Rapid,
+            DrillRetract::Feed { feed_mm_min: 200.0 },
+        ] {
+            for holes in [1, 3] {
+                cases.push((
+                    format!("drill {peck:?} {retract:?} {holes}"),
+                    Strategy3Axis::Drill {
+                        holes_xy_mm: (0..holes)
+                            .map(|i| [12.0 + 6.0 * f64::from(i), 15.0])
+                            .collect(),
+                        bottom_z_mm: 5.0,
+                        peck_depth_mm: peck,
+                        retract,
+                    },
+                ));
+            }
+        }
+    }
+    let (mut planned_cases, mut worst) = (0, (0.0_f64, String::new()));
+    for (name, strategy) in cases {
+        let mut manifest = base.clone();
+        manifest.target.check_leftover = false;
+        manifest.operations[0].heights.top_z_mm = 10.0;
+        manifest.operations[0].strategy = strategy;
+        let Ok(compiled) = manifest.compile() else {
+            continue;
+        };
+        let Ok(plan) = plan_job(&compiled) else {
+            continue;
+        };
+        planned_cases += 1;
+        let planned: usize = plan.operations.iter().map(|op| op.moves.len()).sum();
+        let bound = harness_cam::move_bound(&compiled);
+        assert!(
+            bound >= planned as f64,
+            "{name}: bound {bound} < planned {planned}"
+        );
+        let ratio = bound / planned as f64;
+        if ratio > worst.0 {
+            worst = (ratio, name);
+        }
+    }
+    println!(
+        "{planned_cases} cases planned; largest bound to plan ratio {:.2} ({})",
+        worst.0, worst.1
+    );
+    assert!(planned_cases > 100, "only {planned_cases} cases planned");
+}
