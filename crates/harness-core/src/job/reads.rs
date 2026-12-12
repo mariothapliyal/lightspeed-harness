@@ -12,6 +12,7 @@ use crate::error::Result;
 use crate::ids::{ActorId, Digest, JobId};
 use crate::result::ToolResult;
 use crate::state::TenantState;
+use crate::study::rfc3339;
 
 /// What a read may use.
 pub struct ReadEnv<'a> {
@@ -160,13 +161,30 @@ pub fn list(env: &ReadEnv) -> Result<ToolResult> {
             .get(&record.part)
             .map(|part| part.name.as_str());
         let result = latest_result(env.state, record, &latest.version);
-        let (state, state_text) = match result {
-            Some((_, found)) => {
+        let released = result.and_then(|(id, _)| env.state.jobs.latest_release(id));
+        let (state, state_text) = match (result, released) {
+            (Some(_), Some(release)) => (
+                "released",
+                format!("Released {} by {}", rfc3339(release.at_ms), release.by),
+            ),
+            (Some((_, found)), None) => {
                 let (word, text) = state_text(&found.content);
                 (word, text)
             }
-            None => ("imported", "Imported; not run yet".to_owned()),
+            (None, _) => ("imported", "Imported; not run yet".to_owned()),
         };
+        // The latest export of any result of this job.
+        let latest_release = env
+            .state
+            .jobs
+            .releases
+            .iter()
+            .rev()
+            .find(|found| record.results.contains(&found.result))
+            .map(|found| {
+                json!({"result": found.result, "release": found.release,
+                       "at_ms": found.at_ms, "at": rfc3339(found.at_ms), "by": found.by})
+            });
         jobs.push(json!({
             "job": job,
             "part": record.part,
@@ -178,7 +196,7 @@ pub fn list(env: &ReadEnv) -> Result<ToolResult> {
             "state": state,
             "state_text": state_text,
             "latest_result": result.map(|(id, found)| result_brief(id, found)),
-            "latest_release": Value::Null,
+            "latest_release": latest_release,
         }));
     }
     Ok(ToolResult::success(format!("{} job(s).", jobs.len())).meta("jobs", jobs))
@@ -457,6 +475,7 @@ pub fn result(env: &ReadEnv, id: &Digest) -> Result<ToolResult> {
         .meta("recordings", serde_json::to_value(&record.recordings)?)
         .meta("approvals", approvals_value(env, content))
         .meta("qualification", qualification)
+        .meta("releases", super::release_gate::releases_value(env, id))
         .meta("allowed", allowed);
     for artifact in content.artifacts() {
         if !result.artifacts.contains(artifact) {

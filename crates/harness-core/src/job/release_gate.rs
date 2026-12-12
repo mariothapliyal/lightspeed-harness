@@ -953,6 +953,18 @@ pub fn gate(env: &GateEnv, cam: &dyn CamEngine, id: &Digest) -> Result<ToolResul
         .program
         .take()
         .map(|program| program.digest().clone());
+    Ok(answer(env, id, &evaluation, made_again.as_ref())?.0)
+}
+
+/// The gate's answer for an evaluation whose program text was taken out,
+/// with the refusal text when it did not pass. `job.gate` returns it, and a
+/// refused `job.export` gives the same checks and conditions.
+pub fn answer(
+    env: &GateEnv,
+    id: &Digest,
+    evaluation: &Evaluation,
+    made_again: Option<&Digest>,
+) -> Result<(ToolResult, Option<String>)> {
     let read = env.read;
     let record = read.state.jobs.result(id)?;
     let content = &record.content;
@@ -1010,7 +1022,7 @@ pub fn gate(env: &GateEnv, cam: &dyn CamEngine, id: &Digest) -> Result<ToolResul
                 _ => format!("{} failure(s).", mine.len()),
             },
             "failures": mine,
-            "inputs": condition_inputs(number, env, &facts, evaluation.evidence.as_ref(), &qualification, made_again.as_ref()),
+            "inputs": condition_inputs(number, env, &facts, evaluation.evidence.as_ref(), &qualification, made_again),
         }));
     }
     let checks: Vec<Value> = evaluation.checks.iter().map(Check::view).collect();
@@ -1052,6 +1064,7 @@ pub fn gate(env: &GateEnv, cam: &dyn CamEngine, id: &Digest) -> Result<ToolResul
         ),
     };
     let allowed = allowed(env, id, &facts, &qualification, passed, refusal.as_deref());
+    let releases = releases_value(read, id);
     let acceptances: Vec<Value> = read
         .state
         .jobs
@@ -1078,11 +1091,68 @@ pub fn gate(env: &GateEnv, cam: &dyn CamEngine, id: &Digest) -> Result<ToolResul
         .meta("acceptances", acceptances)
         .meta("qualification", qualification)
         .meta("allowed", allowed)
-        .meta("released", false);
+        .meta("released", !releases.is_empty())
+        .meta("releases", releases);
     if let Some(GateOutcome::Passed(released)) = &evaluation.outcome {
         answer = answer.meta("release_digest", released.release_digest.as_str());
     }
-    Ok(answer)
+    Ok((answer, refusal))
+}
+
+/// Every export of a result, oldest first.
+pub(crate) fn releases_value(read: &ReadEnv, id: &Digest) -> Vec<Value> {
+    read.state
+        .jobs
+        .releases_of(id)
+        .map(|found| {
+            json!({
+                "release": found.release,
+                "program": found.program,
+                "evidence": found.evidence,
+                "sheet": found.sheet,
+                "by": found.by,
+                "at_ms": found.at_ms,
+                "at": rfc3339(found.at_ms),
+            })
+        })
+        .collect()
+}
+
+/// Each failed check and each failure of a failed condition, in the hub's
+/// words, one line each, for a refused export.
+pub fn failure_lines(answer: &ToolResult) -> Vec<String> {
+    let mut lines = Vec::new();
+    let list = |key: &str| {
+        answer
+            .metadata
+            .get(key)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    for check in list("before_gate") {
+        if check["state"] == "failed" {
+            lines.push(format!(
+                "{}: {}",
+                check["title"].as_str().unwrap_or_default(),
+                check["text"].as_str().unwrap_or_default()
+            ));
+        }
+    }
+    for condition in list("conditions") {
+        for failure in condition["failures"].as_array().into_iter().flatten() {
+            lines.push(format!(
+                "Condition {} ({}): {}",
+                condition["number"],
+                condition["title"].as_str().unwrap_or_default(),
+                failure["text"].as_str().unwrap_or_default()
+            ));
+        }
+    }
+    if let Some(why) = answer.metadata.get("not_run").and_then(Value::as_str) {
+        lines.push(why.to_owned());
+    }
+    lines
 }
 
 /// The actions the hub would accept now from this reader, each with the
@@ -1144,11 +1214,11 @@ fn allowed(
     }
     actions.push(reads::action(
         "export",
-        Some(match (passed, refusal) {
-            (true, _) => "The gate passed. Export is not built in this hub yet.".to_owned(),
-            (false, Some(why)) => format!("The gate did not pass: {why}."),
-            (false, None) => "The gate did not pass.".to_owned(),
-        }),
+        match (passed, refusal) {
+            (true, _) => None,
+            (false, Some(why)) => Some(format!("The gate did not pass: {why}.")),
+            (false, None) => Some("The gate did not pass.".to_owned()),
+        },
     ));
     Value::Array(actions)
 }

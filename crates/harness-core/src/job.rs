@@ -20,6 +20,7 @@ use crate::state::TenantState;
 use crate::tooling::JobTool;
 
 pub mod engine;
+pub mod export;
 pub mod reads;
 pub mod records;
 pub mod release;
@@ -36,7 +37,7 @@ pub use engine::{
 pub use records::{
     library_digest, Acceptance, Approval, FindingCounts, JobEnv, JobEvent, JobRecord, JobState,
     JobVersion, LibraryEntry, LibraryToolRef, MeasurementRef, PipelineResult, QualificationKey,
-    QualificationStep, ResultRecord, StageRecord, ToolCheck, ToolCheckRow, WorkRecord,
+    QualificationStep, Release, ResultRecord, StageRecord, ToolCheck, ToolCheckRow, WorkRecord,
     MAX_LIBRARY_TOOLS, MAX_RECORDED_FINDINGS, QUALIFICATION_STEPS, QUALIFY_BEFORE_PHASE_5,
 };
 pub use reports::{Facts, FindingRow, ReportDigests};
@@ -114,6 +115,11 @@ pub enum JobCommand {
     },
     /// The shop's stock and fixture records. Writes nothing.
     ShopRecords,
+    /// Runs the release gate under the locks and, only when it passes,
+    /// stores the program, the release record, the evidence bundle and the
+    /// setup sheet with `job_released` in one commit, and returns the program
+    /// text for the file the person chose.
+    Export { result: Digest },
 }
 
 impl JobCommand {
@@ -133,6 +139,7 @@ impl JobCommand {
             Self::DeclareStock { .. } => "job.declare_stock",
             Self::DeclareFixture { .. } => "job.declare_fixture",
             Self::ShopRecords => "job.shop_records",
+            Self::Export { .. } => "job.export",
         }
     }
 
@@ -165,6 +172,7 @@ pub const COMMAND_KINDS: &[&str] = &[
     "job.declare_stock",
     "job.declare_fixture",
     "job.shop_records",
+    "job.export",
 ];
 
 /// The refusal text when no shop tenant is configured.

@@ -318,6 +318,22 @@ pub enum JobEvent {
         digest: Digest,
         spec: FixtureSpec,
     },
+    /// The release gate passed and the program was exported. The artifacts
+    /// are stored in the same commit. The store names each by the SHA-256 of
+    /// its bytes, so the program text is the artifact `program` and the
+    /// release record is the artifact `release`. No file path is recorded.
+    JobReleased {
+        result: Digest,
+        /// The release digest: the canonical digest of the release record.
+        release: Digest,
+        /// The program digest, which is the stored program text's artifact.
+        program: Digest,
+        /// The evidence bundle the gate gave.
+        evidence: Digest,
+        /// The full setup sheet as released, in canonical JSON, so its
+        /// artifact digest is its `sheet_digest`.
+        sheet: Digest,
+    },
 }
 
 impl JobEvent {
@@ -329,6 +345,13 @@ impl JobEvent {
             } => vec![version, summary],
             Self::JobPipelineRecorded { content, .. } => content.artifacts().collect(),
             Self::JobQualificationRecorded { evidence, .. } => vec![evidence],
+            Self::JobReleased {
+                release,
+                program,
+                evidence,
+                sheet,
+                ..
+            } => vec![program, release, evidence, sheet],
             Self::JobPipelineRechecked { .. }
             | Self::JobFindingAccepted { .. }
             | Self::JobApproved { .. }
@@ -425,6 +448,18 @@ pub struct Approval {
     pub result: Digest,
     pub manifest: Digest,
     pub program: Digest,
+    pub by: ActorId,
+    pub at_ms: u64,
+}
+
+/// One export of a result whose gate passed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Release {
+    pub result: Digest,
+    pub release: Digest,
+    pub program: Digest,
+    pub evidence: Digest,
+    pub sheet: Digest,
     pub by: ActorId,
     pub at_ms: u64,
 }
@@ -541,6 +576,9 @@ pub struct JobState {
     /// Workholding, in the shop tenant.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub fixtures: BTreeMap<FixtureId, FixtureRecord>,
+    /// Exports, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub releases: Vec<Release>,
 }
 
 fn recorded(env: &JobEnv, artifact: &Digest) -> Result<()> {
@@ -560,6 +598,22 @@ impl JobState {
             && self.qualifications.is_empty()
             && self.stock.is_empty()
             && self.fixtures.is_empty()
+            && self.releases.is_empty()
+    }
+
+    /// Every export of one result, oldest first.
+    pub fn releases_of<'a>(&'a self, result: &'a Digest) -> impl Iterator<Item = &'a Release> {
+        self.releases
+            .iter()
+            .filter(move |found| &found.result == result)
+    }
+
+    /// The latest export of one result, if any.
+    pub fn latest_release(&self, result: &Digest) -> Option<&Release> {
+        self.releases
+            .iter()
+            .rev()
+            .find(|found| &found.result == result)
     }
 
     /// The acceptance of one finding of one manifest, if any.
@@ -697,6 +751,7 @@ impl JobState {
                 }
             }
             JobEvent::JobApproved { .. }
+            | JobEvent::JobReleased { .. }
             | JobEvent::StockDeclared { .. }
             | JobEvent::FixtureDeclared { .. } => {}
         }
@@ -878,6 +933,13 @@ impl JobState {
                 evidence,
                 note,
             } => self.check_qualification(env, result, key, *step, evidence, note.as_deref()),
+            JobEvent::JobReleased {
+                result,
+                release,
+                program,
+                evidence,
+                sheet,
+            } => self.check_release(env, result, [release, program, evidence, sheet]),
             JobEvent::StockDeclared {
                 stock,
                 digest,
@@ -977,6 +1039,68 @@ impl JobState {
         }
         check_text("acceptance reason", reason, MAX_STATEMENT_LEN)?;
         self.acceptable(result, finding).map(|_| ())
+    }
+
+    /// The rules of a release the hub can check without the engine: a
+    /// finished result with a program, a shop machine, an approval of its
+    /// manifest and program, and every artifact stored. `lsh verify`
+    /// re-derives the rest from the stored artifacts.
+    fn check_release(
+        &self,
+        env: &JobEnv,
+        result: &Digest,
+        [release, program, evidence, sheet]: [&Digest; 4],
+    ) -> Result<()> {
+        let content = &self.result(result)?.content;
+        if let Some(stopped) = &content.stopped {
+            return Err(Error::invalid(
+                "release",
+                format!(
+                    "result {result} stopped at {}, so it has no program to release",
+                    stopped.stage.as_str()
+                ),
+            ));
+        }
+        if content.digests.program.as_ref() != Some(program) {
+            return Err(Error::invalid(
+                "release",
+                format!("program {program} is not the program of result {result}"),
+            ));
+        }
+        let machine = self
+            .job(&content.job)?
+            .version(&content.version)
+            .and_then(|version| version.machine.as_ref());
+        if machine.is_none() {
+            return Err(Error::invalid(
+                "release",
+                format!(
+                    "job {} names no shop machine (a bare manifest), so it can never be released",
+                    content.job
+                ),
+            ));
+        }
+        if self
+            .approvals_of(&content.manifest, program)
+            .next()
+            .is_none()
+        {
+            return Err(Error::invalid(
+                "release",
+                format!("no named person has approved the manifest and program of result {result}"),
+            ));
+        }
+        let named = [release, program, evidence, sheet];
+        if named.iter().collect::<BTreeSet<_>>().len() != named.len() {
+            return Err(Error::invalid(
+                "release",
+                "its program, release record, evidence bundle and setup sheet must be four different files",
+            ));
+        }
+        for artifact in named {
+            recorded(env, artifact)?;
+        }
+        Ok(())
     }
 
     fn check_qualification(
@@ -1236,6 +1360,21 @@ impl JobState {
                 step: *step,
                 evidence: evidence.clone(),
                 note: note.clone(),
+                by: actor.clone(),
+                at_ms,
+            }),
+            JobEvent::JobReleased {
+                result,
+                release,
+                program,
+                evidence,
+                sheet,
+            } => self.releases.push(Release {
+                result: result.clone(),
+                release: release.clone(),
+                program: program.clone(),
+                evidence: evidence.clone(),
+                sheet: sheet.clone(),
                 by: actor.clone(),
                 at_ms,
             }),

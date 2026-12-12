@@ -138,8 +138,26 @@ fn check_run(
 }
 
 impl Hub {
-    fn cam(&self) -> Option<&dyn CamEngine> {
+    pub(super) fn cam(&self) -> Option<&dyn CamEngine> {
         self.cam.as_deref()
+    }
+
+    /// The declared record of a shop machine, or none when no shop is set or
+    /// the machine is not declared there.
+    pub(super) fn machine_record(
+        &self,
+        shop: Option<(&TenantId, &TenantState)>,
+        name: &str,
+    ) -> Result<Option<MachineProfile>> {
+        let Some((shop_tenant, shop_state)) = shop else {
+            return Ok(None);
+        };
+        let Some(digest) = shop_state.machine_profiles.get(name) else {
+            return Ok(None);
+        };
+        let profile: MachineProfile = self.read_record(shop_tenant, digest)?;
+        profile.validate()?;
+        Ok(Some(profile))
     }
 
     /// Plans the job commands that do not run the engine.
@@ -172,17 +190,7 @@ impl Hub {
             },
             JobCommand::Gate { result } => match self.cam() {
                 Some(cam) => {
-                    let machine = |name: &str| -> Result<Option<MachineProfile>> {
-                        let Some((shop_tenant, shop_state)) = shop else {
-                            return Ok(None);
-                        };
-                        let Some(digest) = shop_state.machine_profiles.get(name) else {
-                            return Ok(None);
-                        };
-                        let profile: MachineProfile = self.read_record(shop_tenant, digest)?;
-                        profile.validate()?;
-                        Ok(Some(profile))
-                    };
+                    let machine = |name: &str| self.machine_record(shop, name);
                     let gate_env = GateEnv {
                         read: &env,
                         tenant: &context.tenant,
@@ -193,7 +201,7 @@ impl Hub {
                 }
                 None => no_engine(),
             },
-            JobCommand::Run { .. } | JobCommand::Recheck { .. } => {
+            JobCommand::Run { .. } | JobCommand::Recheck { .. } | JobCommand::Export { .. } => {
                 return Err(Error::invalid("job command", "it runs on the engine path"));
             }
             command @ (JobCommand::AcceptFinding { .. }
@@ -322,7 +330,7 @@ impl Hub {
         run(cam, state)
     }
 
-    fn checked_link(
+    pub(super) fn checked_link(
         &self,
         context: &Context,
         state: &TenantState,

@@ -43,6 +43,7 @@ use crate::verification::VerificationCommand;
 mod assembly_commands;
 mod design_commands;
 mod job_commands;
+mod job_export;
 mod job_record_commands;
 mod shop_commands;
 
@@ -643,6 +644,10 @@ impl Hub {
         for (id, record) in &rebuilt.jobs.results {
             self.rederive_job_result(tenant, id, &record.content)?;
         }
+        // A release's stored files must describe its result and program.
+        for release in &rebuilt.jobs.releases {
+            self.rederive_job_release(tenant, &rebuilt, release)?;
+        }
         *cached = Some(rebuilt.clone());
         Ok(rebuilt)
     }
@@ -685,6 +690,12 @@ impl Hub {
             Command::Job(JobCommand::Recheck { result }) => {
                 self.run_job_engine(context, via_gateway, |cam, state| {
                     self.job_recheck(context, cam, &state, result)
+                })
+            }
+            // Export takes the locks before it plans: see job_export.
+            Command::Job(JobCommand::Export { result }) => {
+                self.run_job_engine(context, via_gateway, |cam, _| {
+                    self.job_export(context, cam, result, via_gateway)
                 })
             }
             command => self.run_planned(context, command, via_gateway),
