@@ -24,6 +24,7 @@ use crate::gate::GateCommand;
 use crate::geometry::{GeometryInput, GeometryReport, GeometryWorker};
 use crate::ids::{ActorId, Digest, PartId, TenantId};
 use crate::intake::{self, Proposal};
+use crate::job::{CamEngine, JobCommand};
 use crate::ledger::{LedgerCommand, LedgerEvent, RunMeasureEvents};
 use crate::lots::UnitCommand;
 use crate::product::{ProductCommand, ProductEvent};
@@ -41,6 +42,7 @@ use crate::verification::VerificationCommand;
 
 mod assembly_commands;
 mod design_commands;
+mod job_commands;
 mod shop_commands;
 
 /// The media type the hub stores STEP geometry under.
@@ -189,6 +191,8 @@ pub enum Command {
     GetCapabilities,
     /// A command of tool management.
     Tooling(ToolingCommand),
+    /// A command of machining jobs.
+    Job(JobCommand),
 }
 
 macro_rules! command_kinds {
@@ -197,6 +201,7 @@ macro_rules! command_kinds {
         pub fn kind(&self) -> &'static str {
             match self {
                 Self::Tooling(command) => command.kind(),
+                Self::Job(command) => command.kind(),
                 $($variant => $name,)+
             }
         }
@@ -207,6 +212,7 @@ macro_rules! command_kinds {
                 name,
                 $($name)|+
             ) || crate::tooling::COMMAND_KINDS.contains(&name)
+                || crate::job::COMMAND_KINDS.contains(&name)
         }
 
         #[cfg(test)]
@@ -337,6 +343,7 @@ impl Command {
                     | Self::Product(ProductCommand::Assembly(AssemblyCommand::ImportStep { .. }))
             )
             || matches!(self, Self::Product(command) if command.reads_quotes())
+            || matches!(self, Self::Job(command) if command.reads_shop())
     }
 }
 
@@ -370,6 +377,7 @@ mod tests {
         for &kind in Command::IMPLEMENTED_KINDS
             .iter()
             .chain(crate::tooling::COMMAND_KINDS)
+            .chain(crate::job::COMMAND_KINDS)
         {
             assert!(Command::is_known_kind(kind));
             assert!(seen.insert(kind), "duplicate command kind {kind}");
@@ -477,6 +485,7 @@ pub struct Hub {
     geometry: Option<Box<dyn GeometryWorker>>,
     design: Option<Box<dyn DesignWorker>>,
     assembly: Option<Box<dyn AssemblyWorker>>,
+    cam: Option<Box<dyn CamEngine>>,
     shop: Option<TenantId>,
     /// Each tenant's cached state behind its own lock, so a stalled tenant holds up no other.
     states: Mutex<HashMap<TenantId, Arc<Mutex<Option<TenantState>>>>>,
@@ -496,6 +505,7 @@ impl Hub {
             geometry: None,
             design: None,
             assembly: None,
+            cam: None,
             shop: None,
             states: Mutex::new(HashMap::new()),
         }
@@ -516,6 +526,12 @@ impl Hub {
     /// Gives the hub an assembly worker, which reads exact geometry for assembly checks.
     pub fn with_assembly_worker(mut self, worker: Box<dyn AssemblyWorker>) -> Self {
         self.assembly = Some(worker);
+        self
+    }
+
+    /// Gives the hub a CAM engine, which reads and runs machining jobs.
+    pub fn with_cam(mut self, engine: Box<dyn CamEngine>) -> Self {
+        self.cam = Some(engine);
         self
     }
 
@@ -622,6 +638,10 @@ impl Hub {
                 ));
             }
         }
+        // A job result's findings and facts must follow from its stored reports.
+        for (id, record) in &rebuilt.jobs.results {
+            self.rederive_job_result(tenant, id, &record.content)?;
+        }
         *cached = Some(rebuilt.clone());
         Ok(rebuilt)
     }
@@ -654,6 +674,22 @@ impl Hub {
     }
 
     fn run(&self, context: &Context, command: Command, via_gateway: bool) -> Result<ToolResult> {
+        if let Command::Job(job) = command {
+            if job.runs_engine() {
+                // Plans with no file lock held: see job_commands.
+                return self.run_job_engine(context, job, via_gateway);
+            }
+            return self.run_planned(context, Command::Job(job), via_gateway);
+        }
+        self.run_planned(context, command, via_gateway)
+    }
+
+    fn run_planned(
+        &self,
+        context: &Context,
+        command: Command,
+        via_gateway: bool,
+    ) -> Result<ToolResult> {
         if let Some(shop) = &self.shop {
             if command.records_shop_bindings() && shop != &context.tenant {
                 return self.run_shop_bound(context, shop, command, via_gateway);
@@ -836,6 +872,12 @@ impl Hub {
             if let EventKind::Tooling { record } = kind {
                 // A measurement's evidence must still be readable intact.
                 if let Some(artifact) = record.evidence() {
+                    self.artifacts.verify(&context.tenant, artifact)?;
+                }
+            }
+            if let EventKind::Job { record } = kind {
+                // A job record may only name files that can still be read intact.
+                for artifact in record.artifacts() {
                     self.artifacts.verify(&context.tenant, artifact)?;
                 }
             }
@@ -1225,6 +1267,12 @@ impl Hub {
             Command::GetQuote { quote } => self.plan_get_quote(state, shop, &quote)?,
             Command::CompareQuotes { a, b } => self.plan_compare_quotes(state, shop, &a, &b)?,
             Command::GetCapabilities => self.plan_capabilities(shop)?,
+            Command::Job(command) => {
+                if context.role != Role::Staff {
+                    return Ok(Plan::new(job_commands::staff_only()));
+                }
+                self.plan_job(context, state, shop, command)?
+            }
             Command::Tooling(command) => {
                 // The shop's own records: staff only, like the R&D harness.
                 if context.role != Role::Staff {

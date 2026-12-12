@@ -251,3 +251,18 @@ name_id!(
     "design class id",
     "A design class, declared as data, unique within its tenant."
 );
+name_id!(
+    JobId,
+    "job id",
+    "A machining job: the job id of its manifest, unique within its tenant."
+);
+name_id!(
+    StockId,
+    "stock id",
+    "A stock blank record, unique within the shop tenant."
+);
+name_id!(
+    FixtureId,
+    "fixture id",
+    "A piece of workholding, unique within the shop tenant."
+);
