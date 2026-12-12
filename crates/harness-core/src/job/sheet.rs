@@ -26,7 +26,7 @@ use super::stock::size_agreement;
 use super::{library_changes, library_entry, NO_SHOP};
 use crate::canonical;
 use crate::error::{Error, Result};
-use crate::ids::{ActorId, Digest, FixtureId, StockId, TenantId};
+use crate::ids::{ActorId, Digest, TenantId};
 use crate::result::ToolResult;
 use crate::study::rfc3339;
 
@@ -91,6 +91,8 @@ impl ReleaseHeader {
 /// A sheet built from a result, with its digest.
 pub struct Built {
     pub sheet: Value,
+    /// The sheet's canonical bytes, which `digest` is the hash of.
+    pub bytes: Vec<u8>,
     pub digest: Digest,
     /// Whether a library tool changed since the run.
     pub changed: bool,
@@ -231,8 +233,9 @@ pub fn setup_sheet(env: &ReadEnv, cam: &dyn CamEngine, id: &Digest) -> Result<To
         let sheet: Value = serde_json::from_slice(&bytes)?;
         // The stored bytes are the sheet's canonical form, so the artifact
         // the release names is the sheet's digest.
-        let digest = canonical::digest(&sheet)?;
-        if digest != release.sheet || canonical::to_bytes(&sheet)? != bytes {
+        let canon = canonical::to_bytes(&sheet)?;
+        let digest = Digest::of(&canon);
+        if digest != release.sheet || canon != bytes {
             return Err(Error::invalid(
                 "setup sheet",
                 format!(
@@ -344,11 +347,7 @@ pub fn build(
     }
     let mut stock = engine["stock"].clone();
     let stock_id = stock["record_id"].as_str().unwrap_or_default().to_owned();
-    let stock_record = env.shop.and_then(|shop| {
-        StockId::parse(&stock_id)
-            .ok()
-            .and_then(|id| shop.jobs.stock.get(&id))
-    });
+    let stock_record = env.shop.and_then(|shop| shop.jobs.stock_named(&stock_id));
     stock["record"] = stock_record.map_or(Value::Null, |record| {
         json!({"stock": stock_id, "digest": record.digest, "size_text": record.spec.shape.text()})
     });
@@ -396,11 +395,7 @@ pub fn build(
         .into_iter()
         .map(|mut fixture| {
             let id = fixture["record_id"].as_str().unwrap_or_default().to_owned();
-            let record = env.shop.and_then(|shop| {
-                FixtureId::parse(&id)
-                    .ok()
-                    .and_then(|found| shop.jobs.fixtures.get(&found))
-            });
+            let record = env.shop.and_then(|shop| shop.jobs.fixture_named(&id));
             fixture["record"] = record.map_or(
                 Value::Null,
                 |record| json!({"fixture": id, "digest": record.digest}),
@@ -479,9 +474,11 @@ pub fn build(
         "engine": content.engine,
         "sheet_engine": cam.revision(),
     });
-    let digest = canonical::digest(&sheet)?;
+    let bytes = canonical::to_bytes(&sheet)?;
+    let digest = Digest::of(&bytes);
     Ok(Ok(Built {
         sheet,
+        bytes,
         digest,
         changed,
     }))

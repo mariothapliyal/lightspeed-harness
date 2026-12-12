@@ -13,7 +13,7 @@ use crate::canonical;
 use crate::error::{Error, Result};
 use crate::event::EventKind;
 use crate::ids::{ActorId, TenantId};
-use crate::job::records::not_named;
+use crate::job::records::{not_named, ACCEPT_FINDING, APPROVE_RELEASE, RECORD_QUALIFICATION};
 use crate::job::{
     CamEngine, FindingCounts, JobCommand, JobEvent, PipelineResult, QualificationKey,
     QUALIFICATION_STEPS, QUALIFY_BEFORE_PHASE_5,
@@ -43,27 +43,6 @@ fn named(state: &TenantState, actor: &ActorId, action: &str) -> Result<()> {
     }
 }
 
-/// The shop machine of a result's job version, or the refusal.
-pub(crate) fn shop_machine<'a>(
-    state: &'a TenantState,
-    content: &PipelineResult,
-) -> Result<&'a str> {
-    state
-        .jobs
-        .job(&content.job)?
-        .version(&content.version)
-        .and_then(|version| version.machine.as_deref())
-        .ok_or_else(|| {
-            Error::invalid(
-                "qualification",
-                format!(
-                    "job {} names no shop machine (a bare manifest), so there is no machine to qualify",
-                    content.job
-                ),
-            )
-        })
-}
-
 /// The qualification key of a result: its job's shop machine, and the
 /// machine profile and post its stored manifest gives.
 pub(crate) fn qualification_key(
@@ -72,7 +51,7 @@ pub(crate) fn qualification_key(
     content: &PipelineResult,
     manifest: &[u8],
 ) -> Result<QualificationKey> {
-    let machine = shop_machine(state, content)?.to_owned();
+    let machine = state.jobs.shop_machine(content)?.to_owned();
     Ok(QualificationKey::new(machine, cam.profile(manifest)?))
 }
 
@@ -121,7 +100,7 @@ impl Hub {
                 finding,
                 reason,
             } => {
-                named(state, actor, "accept a finding")?;
+                named(state, actor, ACCEPT_FINDING)?;
                 let content = &state.jobs.result(&result)?.content;
                 let row = state.jobs.acceptable(&result, &finding)?;
                 let record = JobEvent::JobFindingAccepted {
@@ -150,7 +129,7 @@ impl Hub {
                 Ok(Plan::new(reply).event(EventKind::Job { record }))
             }
             JobCommand::Approve { result } => {
-                named(state, actor, "approve a job for release")?;
+                named(state, actor, APPROVE_RELEASE)?;
                 let content = &state.jobs.result(&result)?.content;
                 let Some(program) = content
                     .digests
@@ -192,7 +171,7 @@ impl Hub {
                 evidence,
                 note,
             } => {
-                named(state, actor, "record a qualification step")?;
+                named(state, actor, RECORD_QUALIFICATION)?;
                 let Some(cam) = self.cam.as_deref() else {
                     return Ok(Plan::new(super::job_commands::no_engine()));
                 };

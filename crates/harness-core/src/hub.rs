@@ -815,6 +815,16 @@ impl Hub {
         }
     }
 
+    /// The shop's state, read with its file lock held by the caller (see
+    /// [`Self::lock_pair`]), or none when the shop is `tenant` itself.
+    fn shop_snapshot(&self, tenant: &TenantId, shop: &TenantId) -> Result<Option<TenantState>> {
+        if shop == tenant {
+            Ok(None)
+        } else {
+            self.state(shop).map(Some)
+        }
+    }
+
     /// The bytes of a report the tenant has stored, read by the hub itself.
     fn stored_report(
         &self,

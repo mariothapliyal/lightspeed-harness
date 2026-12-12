@@ -6,7 +6,10 @@ use serde::de::DeserializeOwned;
 use serde_json::{json, Map, Value};
 
 use super::engine::{CamEngine, ManifestSummary, Stage};
-use super::records::{JobRecord, PipelineResult, ResultRecord, ToolCheck};
+use super::records::{
+    not_named_text, JobRecord, PipelineResult, ResultRecord, ToolCheck, ACCEPT_FINDING,
+    APPROVE_RELEASE, RECORD_QUALIFICATION,
+};
 use super::{tool_check, JobFile, MAX_RECORDED_FINDINGS, QUALIFICATION_STEPS};
 use crate::error::Result;
 use crate::ids::{ActorId, Digest, JobId};
@@ -507,13 +510,7 @@ pub(crate) fn approvals_value(env: &ReadEnv, content: &PipelineResult) -> Value 
 /// The qualification steps recorded for a result's shop machine, machine
 /// profile and post: what they are keyed to, each step, and the next.
 pub(crate) fn qualification_value(env: &ReadEnv, content: &PipelineResult) -> Result<Value> {
-    let machine = env
-        .state
-        .jobs
-        .job(&content.job)?
-        .version(&content.version)
-        .and_then(|version| version.machine.clone());
-    let Some(machine) = machine else {
+    let Some(machine) = env.state.jobs.machine_of(content)?.map(str::to_owned) else {
         return Ok(json!({
             "status": "no_machine",
             "status_text": "The job names no shop machine (a bare manifest), so there is no machine to qualify",
@@ -580,15 +577,8 @@ pub(crate) fn allowed_actions(
     qualification: &Value,
 ) -> Value {
     let named = env.state.products.sourcing.is_approver(env.actor);
-    let person = |act: &str| {
-        (!named).then(|| {
-            format!(
-                "{} is not a declared approver in this tenant's sourcing policy, so cannot {act}",
-                env.actor
-            )
-        })
-    };
-    let accept = person("accept a finding").or_else(|| {
+    let person = |act: &str| (!named).then(|| not_named_text(env.actor, act));
+    let accept = person(ACCEPT_FINDING).or_else(|| {
         let total = content.finding_counts.total();
         if total > content.findings.len() as u64 {
             Some(format!(
@@ -604,8 +594,8 @@ pub(crate) fn allowed_actions(
             Some("No finding of this result is open to acceptance: there are none, or each is accepted already or uncertain".to_owned())
         }
     });
-    let approve = person("approve a job for release").or_else(|| {
-        match (&content.stopped, &content.digests.program) {
+    let approve =
+        person(APPROVE_RELEASE).or_else(|| match (&content.stopped, &content.digests.program) {
             (Some(stopped), _) => Some(format!(
                 "The result stopped at {}, so it has no program to approve",
                 stopped.stage.as_str()
@@ -622,14 +612,12 @@ pub(crate) fn allowed_actions(
                         env.actor
                     )
                 }),
-        }
-    });
-    let qualify =
-        person("record a qualification step").or_else(|| match qualification["status"].as_str() {
-            Some("incomplete") => None,
-            Some("qualified") => Some("All four steps are recorded".to_owned()),
-            _ => qualification["status_text"].as_str().map(str::to_owned),
         });
+    let qualify = person(RECORD_QUALIFICATION).or_else(|| match qualification["status"].as_str() {
+        Some("incomplete") => None,
+        Some("qualified") => Some("All four steps are recorded".to_owned()),
+        _ => qualification["status_text"].as_str().map(str::to_owned),
+    });
     let mut qualify = action("qualify", qualify);
     qualify["step"] = qualification["next_step"].clone();
     json!([

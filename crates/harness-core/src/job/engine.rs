@@ -190,6 +190,11 @@ impl Program {
     pub fn text(&self) -> &str {
         &self.text
     }
+
+    /// The text itself, for the release that stores it.
+    pub fn into_text(self) -> String {
+        self.text
+    }
 }
 
 impl std::fmt::Debug for Program {

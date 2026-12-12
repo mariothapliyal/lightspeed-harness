@@ -14,6 +14,7 @@ use crate::error::{Error, Result};
 use crate::ids::{ActorId, Digest};
 use crate::research::Number;
 use crate::state::{nonblank, statement};
+use crate::tooling::optional_text;
 
 fn positive(what: &'static str, value: Number) -> Result<()> {
     if value.get() > 0.0 {
@@ -23,8 +24,11 @@ fn positive(what: &'static str, value: Number) -> Result<()> {
     }
 }
 
-fn optional_text(what: &'static str, value: Option<&String>) -> Result<()> {
-    value.map_or(Ok(()), |text| nonblank(what, text))
+/// A length in millimetres as the hub words it, without the unit.
+fn mm_number(value: f64) -> String {
+    quantity_text(value, "mm")
+        .trim_end_matches(" mm")
+        .to_owned()
 }
 
 /// The shape and size of a blank.
@@ -64,10 +68,7 @@ impl StockShape {
 
     /// The size in words, such as "40 by 30 by 12 mm".
     pub fn text(&self) -> String {
-        let number = |value: Number| {
-            let text = format!("{:.3}", value.get());
-            text.trim_end_matches('0').trim_end_matches('.').to_owned()
-        };
+        let number = |value: Number| mm_number(value.get());
         match self {
             Self::Box { size_mm: [x, y, z] } => {
                 format!("{} by {} by {} mm", number(*x), number(*y), number(*z))
@@ -89,22 +90,22 @@ impl StockShape {
 pub const STOCK_SIZE_TOLERANCE_MM: f64 = 0.01;
 
 fn size_words(size: &StockSize) -> String {
-    let number = |value: f64| {
-        quantity_text(value, "mm")
-            .trim_end_matches(" mm")
-            .to_owned()
-    };
     match size {
         StockSize::Box { size_mm: [x, y, z] } => {
-            format!("{} by {} by {} mm", number(*x), number(*y), number(*z))
+            format!(
+                "{} by {} by {} mm",
+                mm_number(*x),
+                mm_number(*y),
+                mm_number(*z)
+            )
         }
         StockSize::RoundBar {
             diameter_mm,
             length_mm,
         } => format!(
             "a round bar {} mm across, {} mm long",
-            number(*diameter_mm),
-            number(*length_mm)
+            mm_number(*diameter_mm),
+            mm_number(*length_mm)
         ),
     }
 }
@@ -188,7 +189,7 @@ impl StockSpec {
     pub fn validate(&self) -> Result<()> {
         nonblank("stock material", &self.material)?;
         self.shape.validate()?;
-        optional_text("stock supplier", self.supplier.as_ref())?;
+        optional_text("stock supplier", &self.supplier)?;
         self.note
             .as_ref()
             .map_or(Ok(()), |note| statement("stock note", note))

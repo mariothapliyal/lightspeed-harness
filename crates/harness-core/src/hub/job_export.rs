@@ -11,7 +11,6 @@
 //! the person chose. A refusal stores nothing and never holds the text.
 
 use super::{Command, Context, Hub, Plan};
-use crate::canonical;
 use crate::error::{Error, Result};
 use crate::event::EventKind;
 use crate::ids::{ActorId, Digest, TenantId};
@@ -65,12 +64,8 @@ impl Hub {
         // One clock read: the release time on the sheet is the commit's.
         let at_ms = self.clock.now_ms();
         let shop_now = match &shop {
-            Some(shop) if shop != &context.tenant => {
-                let slot = self.slot(shop)?;
-                let mut cached = Self::lock(&slot)?;
-                Some(self.loaded(&mut cached, shop)?.clone())
-            }
-            _ => None,
+            Some(shop) => self.shop_snapshot(&context.tenant, shop)?,
+            None => None,
         };
         let slot = self.slot(&context.tenant)?;
         let mut cached = Self::lock(&slot)?;
@@ -187,9 +182,7 @@ impl Hub {
             .chain(
                 state
                     .jobs
-                    .acceptances
-                    .iter()
-                    .filter(|found| found.manifest == content.manifest)
+                    .acceptances_of(&content.manifest)
                     .map(|found| ("accepted a finding", &found.by, found.at_ms)),
             )
             .filter(|(_, _, at)| *at > at_ms)
@@ -216,10 +209,9 @@ impl Hub {
             Ok(built) => built,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        let sheet_bytes = canonical::to_bytes(&built.sheet)?;
-
         let mut plan = Plan::new(ToolResult::success(""));
-        let text = program.text().to_owned();
+        let digest = program.digest().clone();
+        let text = program.into_text();
         let lines = text.lines().count();
         let program_artifact = plan.add_artifact(
             state,
@@ -241,11 +233,11 @@ impl Hub {
         );
         let sheet_artifact = plan.add_artifact(
             state,
-            sheet_bytes,
+            built.bytes,
             "application/json",
             "job-setup-sheet.json",
         );
-        if &program_artifact != program.digest()
+        if program_artifact != digest
             || release != released.release_digest
             || sheet_artifact != built.digest
         {
@@ -256,7 +248,7 @@ impl Hub {
         let mut reply = ToolResult::success(format!(
             "Released job {}, result {id}: program {} ({lines} lines), release {release}, at {}.",
             content.job,
-            program.digest(),
+            digest,
             rfc3339(at_ms)
         ))
         .artifact(program_artifact.clone())
@@ -265,7 +257,7 @@ impl Hub {
         .meta("job", content.job.as_str())
         .meta("version", content.version.as_str())
         .meta("manifest", content.manifest.as_str())
-        .meta("program", program.digest().as_str())
+        .meta("program", digest.as_str())
         .meta("lines", lines)
         .meta("release_digest", release.as_str())
         .meta("evidence", evidence.as_str())
@@ -279,13 +271,11 @@ impl Hub {
         .next("Print the released setup sheet with job.setup_sheet, and make the checks at the machine before the first run.");
         reply.findings.push(format!(
             "The program is stored in the hub as artifact {}. Run it only on shop machine {} with the setup sheet's checks made.",
-            program.digest(),
+            digest,
             env.read
                 .state
                 .jobs
-                .job(&content.job)?
-                .version(&content.version)
-                .and_then(|version| version.machine.as_deref())
+                .machine_of(content)?
                 .unwrap_or("named on the sheet")
         ));
         // The text is in this answer only for the file the person chose.

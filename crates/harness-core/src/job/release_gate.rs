@@ -20,15 +20,13 @@ use super::release::{
     ReleaseApproval, RevisionClearanceEvidence, ShopInventoryRecords, CONDITIONS,
 };
 use super::stock::{size_agreement, StockRecord};
-use super::{library_changes, tool_check, JobFile, NO_SHOP};
+use super::{library_change_text, tool_check, JobFile, NO_SHOP};
 use crate::error::{Error, Result};
-use crate::ids::{Digest, FixtureId, StockId, TenantId};
+use crate::hub::INSPECT_CHECK;
+use crate::ids::{Digest, TenantId};
 use crate::result::ToolResult;
 use crate::shop::MachineProfile;
 use crate::study::rfc3339;
-
-/// The check the geometry condition reads (`hub::INSPECT_CHECK`).
-const GEOMETRY_CHECK: &str = "geometry.inspect";
 
 /// What the gate may use beside a read's own environment.
 pub struct GateEnv<'a> {
@@ -122,6 +120,10 @@ pub struct Evaluation {
     /// The program text, made again in memory. Export writes it after a
     /// pass; the read drops it.
     pub program: Option<Program>,
+    /// The job version's manifest summary, which the answer words from.
+    summary: ManifestSummary,
+    /// The shop machine the job version names, if any.
+    machine: Option<String>,
 }
 
 impl Evaluation {
@@ -138,15 +140,14 @@ impl Evaluation {
 struct Facts<'a> {
     content: &'a PipelineResult,
     record: &'a ResultRecord,
-    summary: ManifestSummary,
+    summary: &'a ManifestSummary,
     machine: Option<&'a str>,
     profile: Option<MachineProfile>,
     stock: Option<&'a StockRecord>,
 }
 
 fn stock_record<'a>(env: &GateEnv<'a>, id: &str) -> Option<&'a StockRecord> {
-    let shop = env.read.shop?;
-    shop.jobs.stock.get(&StockId::parse(id).ok()?)
+    env.read.shop?.jobs.stock_named(id)
 }
 
 /// Why a check that needs the stock record is not made.
@@ -292,18 +293,21 @@ pub fn evaluate(env: &GateEnv, cam: &dyn CamEngine, id: &Digest) -> Result<Evalu
         content,
         record,
         stock: stock_record(env, &summary.stock_record_id),
-        summary,
+        summary: &summary,
         machine,
         profile,
     };
     checks.push(library_check(env, cam, &facts, &version.library_tools));
     checks.push(engine_check(cam, &facts));
 
-    let mut program = None;
+    // The program made again, with the stored plan it was posted from.
+    let mut posted: Option<(Program, Vec<u8>)> = None;
     checks.push(match (finished, content.output(Stage::Plan)) {
         (true, Some(plan)) => {
-            match (read.artifact)(plan).and_then(|plan| cam.post(&manifest, &plan)) {
-                Ok(made) => {
+            match (read.artifact)(plan)
+                .and_then(|plan| cam.post(&manifest, &plan).map(|made| (made, plan)))
+            {
+                Ok((made, plan)) => {
                     let check = if Some(made.digest()) == content.digests.program.as_ref() {
                         Check::passed(
                             "program_unchanged",
@@ -320,7 +324,7 @@ pub fn evaluate(env: &GateEnv, cam: &dyn CamEngine, id: &Digest) -> Result<Evalu
                             "The program made again does not match the verified program. Nothing was exported.",
                         )
                     };
-                    program = Some(made);
+                    posted = Some((made, plan));
                     check
                 }
                 Err(error) => Check::failed(
@@ -343,9 +347,9 @@ pub fn evaluate(env: &GateEnv, cam: &dyn CamEngine, id: &Digest) -> Result<Evalu
 
     let evidence = cam
         .profile(&manifest)
-        .map(|identity| build_evidence(env, &facts, identity));
+        .map(|identity| build_evidence(env, &facts, &version.library_tools, identity));
     let mut outcome = None;
-    let not_run = match (&evidence, &program) {
+    let not_run = match (&evidence, &posted) {
         (Err(error), _) => Some(format!(
             "The machine profile of this result's manifest cannot be read, so the gate was not run: {error}."
         )),
@@ -355,8 +359,8 @@ pub fn evaluate(env: &GateEnv, cam: &dyn CamEngine, id: &Digest) -> Result<Evalu
         (Ok(_), None) => {
             Some("The program could not be made again, so the gate was not run.".to_owned())
         }
-        (Ok(evidence), Some(made)) => {
-            match run_gate(read, cam, content, &manifest, made, evidence) {
+        (Ok(evidence), Some((made, plan))) => {
+            match run_gate(read, cam, content, &manifest, plan, made, evidence) {
                 Ok(found) => {
                     outcome = Some(found);
                     None
@@ -370,7 +374,9 @@ pub fn evaluate(env: &GateEnv, cam: &dyn CamEngine, id: &Digest) -> Result<Evalu
         evidence: evidence.ok(),
         outcome,
         not_run,
-        program,
+        program: posted.map(|(made, _)| made),
+        summary,
+        machine: machine.map(str::to_owned),
     })
 }
 
@@ -379,6 +385,7 @@ fn run_gate(
     cam: &dyn CamEngine,
     content: &PipelineResult,
     manifest: &[u8],
+    plan: &[u8],
     program: &Program,
     evidence: &GateEvidence,
 ) -> Result<GateOutcome> {
@@ -388,15 +395,14 @@ fn run_gate(
             .ok_or_else(|| Error::not_found("stored report", stage.as_str()))?;
         (read.artifact)(digest)
     };
-    let (plan, stage5, agreement, stage8) = (
-        stored(Stage::Plan)?,
+    let (stage5, agreement, stage8) = (
         stored(Stage::Verify)?,
         stored(Stage::Compare)?,
         stored(Stage::Reverify)?,
     );
     cam.release(&GateInput {
         resolved: manifest,
-        plan: &plan,
+        plan,
         stage5: &stage5,
         agreement: &agreement,
         stage8: &stage8,
@@ -453,14 +459,7 @@ fn library_check(
             TITLE,
             "Resolving the library tools again gives the same manifest.",
         ),
-        Ok(_) => {
-            let changes = library_changes(&content.library, &now.entries);
-            changed(if changes.is_empty() {
-                "a library tool changed".to_owned()
-            } else {
-                changes.join("; ")
-            })
-        }
+        Ok(_) => changed(library_change_text(&content.library, &now.entries)),
         Err(error) => changed(error.to_string()),
     }
 }
@@ -649,7 +648,12 @@ fn stock_size_check(env: &GateEnv, facts: &Facts) -> Check {
 }
 
 /// The gate's evidence, built from the workspace's and the shop's records.
-fn build_evidence(env: &GateEnv, facts: &Facts, identity: super::ProfileIdentity) -> GateEvidence {
+fn build_evidence(
+    env: &GateEnv,
+    facts: &Facts,
+    tools: &[super::LibraryToolRef],
+    identity: super::ProfileIdentity,
+) -> GateEvidence {
     let read = env.read;
     let state = read.state;
     let content = facts.content;
@@ -664,7 +668,7 @@ fn build_evidence(env: &GateEnv, facts: &Facts, identity: super::ProfileIdentity
             state.open_questions(part).count(),
         )
     });
-    let geometry = match state.latest_check_with_id(&content.revision, GEOMETRY_CHECK) {
+    let geometry = match state.latest_check_with_id(&content.revision, INSPECT_CHECK) {
         Some((id, found)) => GeometryCheckEvidence {
             tenant: tenant.clone(),
             revision: content.revision.clone(),
@@ -712,12 +716,6 @@ fn build_evidence(env: &GateEnv, facts: &Facts, identity: super::ProfileIdentity
         fixture_records: Default::default(),
     };
     if let Some(shop) = read.shop {
-        let version = state
-            .jobs
-            .job(&content.job)
-            .ok()
-            .and_then(|job| job.version(&content.version));
-        let tools = version.map_or(&[][..], |version| &version.library_tools[..]);
         // A library tool counts only when the tool check passes for it now.
         if let ToolCheck::Checked { tools: rows, .. } = tool_check(shop, facts.machine, tools) {
             for row in rows.into_iter().filter(|row| row.passed) {
@@ -734,10 +732,7 @@ fn build_evidence(env: &GateEnv, facts: &Facts, identity: super::ProfileIdentity
                 .insert(facts.summary.stock_record_id.clone(), stock.digest.clone());
         }
         for id in &facts.summary.fixture_record_ids {
-            let found = FixtureId::parse(id)
-                .ok()
-                .and_then(|fixture| shop.jobs.fixtures.get(&fixture));
-            if let Some(fixture) = found {
+            if let Some(fixture) = shop.jobs.fixture_named(id) {
                 shop_records
                     .fixture_records
                     .insert(id.clone(), fixture.digest.clone());
@@ -746,9 +741,7 @@ fn build_evidence(env: &GateEnv, facts: &Facts, identity: super::ProfileIdentity
     }
     let acceptances = state
         .jobs
-        .acceptances
-        .iter()
-        .filter(|found| found.manifest == content.manifest)
+        .acceptances_of(&content.manifest)
         .map(|found| FindingAcceptance {
             tenant: tenant.clone(),
             manifest_digest: found.manifest.clone(),
@@ -810,7 +803,7 @@ fn failure_text(
             )
         }
         GateFailure::GeometryNotPassed { .. } => {
-            match state.latest_check_with_id(&content.revision, GEOMETRY_CHECK) {
+            match state.latest_check_with_id(&content.revision, INSPECT_CHECK) {
                 None => format!(
                     "No geometry inspection is recorded for revision {}. Inspect its geometry.",
                     content.revision
@@ -905,7 +898,7 @@ fn condition_inputs(
             let found = env
                 .read
                 .state
-                .latest_check_with_id(&content.revision, GEOMETRY_CHECK);
+                .latest_check_with_id(&content.revision, INSPECT_CHECK);
             json!({
                 "evidence": found.map(|(id, _)| id),
                 "passed": found.map(|(_, e)| e.passed),
@@ -968,19 +961,13 @@ pub fn answer(
     let read = env.read;
     let record = read.state.jobs.result(id)?;
     let content = &record.content;
-    let job = read.state.jobs.job(&content.job)?;
-    let version = job.version(&content.version);
-    let summary: ManifestSummary = match version {
-        Some(version) => read.read(&version.summary)?,
-        None => return Err(Error::not_found("job version", content.version.as_str())),
-    };
-    let machine = version.and_then(|v| v.machine.as_deref());
+    // What `evaluate` read for this result; the answer reads nothing again.
     let facts = Facts {
         content,
         record,
-        stock: stock_record(env, &summary.stock_record_id),
-        summary,
-        machine,
+        stock: stock_record(env, &evaluation.summary.stock_record_id),
+        summary: &evaluation.summary,
+        machine: evaluation.machine.as_deref(),
         profile: None,
     };
     let qualification = reads::qualification_value(read, content)?;
@@ -1069,9 +1056,7 @@ pub fn answer(
     let acceptances: Vec<Value> = read
         .state
         .jobs
-        .acceptances
-        .iter()
-        .filter(|found| found.manifest == content.manifest)
+        .acceptances_of(&content.manifest)
         .map(|found| {
             json!({"finding": found.finding, "by": found.by, "at_ms": found.at_ms,
                    "reason": found.reason, "result": found.result})
@@ -1249,11 +1234,9 @@ fn allowed(
         facts.stock.is_some(),
     ));
     for fixture in &facts.summary.fixture_record_ids {
-        let declared = read.shop.is_some_and(|shop| {
-            FixtureId::parse(fixture)
-                .ok()
-                .is_some_and(|found| shop.jobs.fixtures.contains_key(&found))
-        });
+        let declared = read
+            .shop
+            .is_some_and(|shop| shop.jobs.fixture_named(fixture).is_some());
         actions.push(declare("declare_fixture", "Fixture", fixture, declared));
     }
     actions.push(reads::action(

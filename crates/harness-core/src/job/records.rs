@@ -371,9 +371,9 @@ impl JobEvent {
     /// named person may make.
     pub fn named_action(&self) -> Option<&'static str> {
         match self {
-            Self::JobFindingAccepted { .. } => Some("accept a finding"),
-            Self::JobApproved { .. } => Some("approve a job for release"),
-            Self::JobQualificationRecorded { .. } => Some("record a qualification step"),
+            Self::JobFindingAccepted { .. } => Some(ACCEPT_FINDING),
+            Self::JobApproved { .. } => Some(APPROVE_RELEASE),
+            Self::JobQualificationRecorded { .. } => Some(RECORD_QUALIFICATION),
             _ => None,
         }
     }
@@ -428,12 +428,26 @@ pub const QUALIFICATION_STEPS: [&str; 4] = [
 /// Said with every qualification step (page 21, decision 3).
 pub const QUALIFY_BEFORE_PHASE_5: &str = "Each step is your attestation, backed by its evidence file; the hub checks only the order and that the file is stored. Until a machine is qualified at the machine (phase 5), do not record steps for real work.";
 
+/// What a named person does by each record only a named person may make,
+/// in the words of the refusal and of the reads' reasons.
+pub const ACCEPT_FINDING: &str = "accept a finding";
+pub const APPROVE_RELEASE: &str = "approve a job for release";
+pub const RECORD_QUALIFICATION: &str = "record a qualification step";
+
+/// Why an actor who is not a named person cannot act, as the reads say it.
+pub fn not_named_text(actor: &ActorId, action: &str) -> String {
+    format!(
+        "{actor} is not a declared approver in this tenant's sourcing policy, so cannot {action}"
+    )
+}
+
 /// The refusal text for the actor who is not a named person.
 pub fn not_named(actor: &ActorId, action: &str) -> Error {
     Error::invalid(
         "approver",
         format!(
-            "{actor} is not a declared approver in this tenant's sourcing policy, so cannot {action}; ask a person named in the policy"
+            "{}; ask a person named in the policy",
+            not_named_text(actor, action)
         ),
     )
 }
@@ -600,6 +614,33 @@ fn recorded(env: &JobEnv, artifact: &Digest) -> Result<()> {
     }
 }
 
+/// Checks a stock or fixture declaration: a new id, a digest that is the
+/// hash of the specification, and a valid specification, in that order.
+/// `(field, noun, what)` word the refusals, such as ("stock id", "stock",
+/// "blank").
+fn check_declaration(
+    (field, noun, what): (&'static str, &'static str, &str),
+    id: &str,
+    exists: bool,
+    digest: &Digest,
+    spec_digest: impl FnOnce() -> Result<Digest>,
+    validate: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    if exists {
+        return Err(Error::invalid(
+            field,
+            format!("{noun} {id} is already declared; a changed {what} needs a new id"),
+        ));
+    }
+    if &spec_digest()? != digest {
+        return Err(Error::invalid(
+            noun,
+            "its digest is not the hash of its specification",
+        ));
+    }
+    validate()
+}
+
 impl JobState {
     pub fn is_empty(&self) -> bool {
         self.jobs.is_empty()
@@ -634,6 +675,16 @@ impl JobState {
             .find(|found| &found.manifest == manifest && &found.finding == finding)
     }
 
+    /// Every acceptance of a finding of one manifest, oldest first.
+    pub fn acceptances_of<'a>(
+        &'a self,
+        manifest: &'a Digest,
+    ) -> impl Iterator<Item = &'a Acceptance> {
+        self.acceptances
+            .iter()
+            .filter(move |found| &found.manifest == manifest)
+    }
+
     /// Every approval of one manifest and program, oldest first.
     pub fn approvals_of<'a>(
         &'a self,
@@ -661,16 +712,39 @@ impl JobState {
         (done < QUALIFICATION_STEPS.len()).then_some(done as u8 + 1)
     }
 
-    pub fn stock_record(&self, stock: &StockId) -> Result<&StockRecord> {
-        self.stock
-            .get(stock)
-            .ok_or_else(|| Error::not_found("stock", stock))
+    /// The stock record a manifest names by its id. An id that does not
+    /// parse names no record.
+    pub fn stock_named(&self, id: &str) -> Option<&StockRecord> {
+        self.stock.get(&StockId::parse(id).ok()?)
     }
 
-    pub fn fixture_record(&self, fixture: &FixtureId) -> Result<&FixtureRecord> {
-        self.fixtures
-            .get(fixture)
-            .ok_or_else(|| Error::not_found("fixture", fixture))
+    /// The fixture record a manifest names by its id. An id that does not
+    /// parse names no record.
+    pub fn fixture_named(&self, id: &str) -> Option<&FixtureRecord> {
+        self.fixtures.get(&FixtureId::parse(id).ok()?)
+    }
+
+    /// The shop machine a result's job version names, or none for a bare
+    /// manifest.
+    pub fn machine_of(&self, content: &PipelineResult) -> Result<Option<&str>> {
+        Ok(self
+            .job(&content.job)?
+            .version(&content.version)
+            .and_then(|version| version.machine.as_deref()))
+    }
+
+    /// The shop machine of a result's job version, or the refusal for a bare
+    /// manifest, which has no machine to qualify.
+    pub fn shop_machine(&self, content: &PipelineResult) -> Result<&str> {
+        self.machine_of(content)?.ok_or_else(|| {
+            Error::invalid(
+                "qualification",
+                format!(
+                    "job {} names no shop machine (a bare manifest), so there is no machine to qualify",
+                    content.job
+                ),
+            )
+        })
     }
 
     /// Checks who made a record, for the records only a named person may
@@ -920,22 +994,7 @@ impl JobState {
                         format!("manifest {manifest} is not the manifest of result {result}"),
                     ));
                 }
-                if let Some(stopped) = &content.stopped {
-                    return Err(Error::invalid(
-                        "approval",
-                        format!(
-                            "result {result} stopped at {}, so it has no program to approve",
-                            stopped.stage.as_str()
-                        ),
-                    ));
-                }
-                if content.digests.program.as_ref() != Some(program) {
-                    return Err(Error::invalid(
-                        "approval",
-                        format!("program {program} is not the program of result {result}"),
-                    ));
-                }
-                Ok(())
+                Self::finished_program(content, result, program, "approval", "approve")
             }
             JobEvent::JobQualificationRecorded {
                 result,
@@ -956,44 +1015,26 @@ impl JobState {
                 stock,
                 digest,
                 spec,
-            } => {
-                if self.stock.contains_key(stock) {
-                    return Err(Error::invalid(
-                        "stock id",
-                        format!(
-                            "stock {stock} is already declared; a changed blank needs a new id"
-                        ),
-                    ));
-                }
-                if &canonical::digest(spec)? != digest {
-                    return Err(Error::invalid(
-                        "stock",
-                        "its digest is not the hash of its specification",
-                    ));
-                }
-                spec.validate()
-            }
+            } => check_declaration(
+                ("stock id", "stock", "blank"),
+                stock.as_str(),
+                self.stock.contains_key(stock),
+                digest,
+                || canonical::digest(spec),
+                || spec.validate(),
+            ),
             JobEvent::FixtureDeclared {
                 fixture,
                 digest,
                 spec,
-            } => {
-                if self.fixtures.contains_key(fixture) {
-                    return Err(Error::invalid(
-                        "fixture id",
-                        format!(
-                            "fixture {fixture} is already declared; a changed fixture needs a new id"
-                        ),
-                    ));
-                }
-                if &canonical::digest(spec)? != digest {
-                    return Err(Error::invalid(
-                        "fixture",
-                        "its digest is not the hash of its specification",
-                    ));
-                }
-                spec.validate()
-            }
+            } => check_declaration(
+                ("fixture id", "fixture", "fixture"),
+                fixture.as_str(),
+                self.fixtures.contains_key(fixture),
+                digest,
+                || canonical::digest(spec),
+                || spec.validate(),
+            ),
         }
     }
 
@@ -1053,6 +1094,33 @@ impl JobState {
         self.acceptable(result, finding).map(|_| ())
     }
 
+    /// Checks that a result finished with a program and that `program` is
+    /// it, for a record that names both. `field` and `verb` word the refusal.
+    fn finished_program(
+        content: &PipelineResult,
+        result: &Digest,
+        program: &Digest,
+        field: &'static str,
+        verb: &str,
+    ) -> Result<()> {
+        if let Some(stopped) = &content.stopped {
+            return Err(Error::invalid(
+                field,
+                format!(
+                    "result {result} stopped at {}, so it has no program to {verb}",
+                    stopped.stage.as_str()
+                ),
+            ));
+        }
+        if content.digests.program.as_ref() != Some(program) {
+            return Err(Error::invalid(
+                field,
+                format!("program {program} is not the program of result {result}"),
+            ));
+        }
+        Ok(())
+    }
+
     /// The rules of a release the hub can check without the engine: a
     /// finished result with a program, a shop machine, an approval of its
     /// manifest and program, and every artifact stored. `lsh verify`
@@ -1064,26 +1132,8 @@ impl JobState {
         [release, program, evidence, sheet]: [&Digest; 4],
     ) -> Result<()> {
         let content = &self.result(result)?.content;
-        if let Some(stopped) = &content.stopped {
-            return Err(Error::invalid(
-                "release",
-                format!(
-                    "result {result} stopped at {}, so it has no program to release",
-                    stopped.stage.as_str()
-                ),
-            ));
-        }
-        if content.digests.program.as_ref() != Some(program) {
-            return Err(Error::invalid(
-                "release",
-                format!("program {program} is not the program of result {result}"),
-            ));
-        }
-        let machine = self
-            .job(&content.job)?
-            .version(&content.version)
-            .and_then(|version| version.machine.as_ref());
-        if machine.is_none() {
+        Self::finished_program(content, result, program, "release", "release")?;
+        if self.machine_of(content)?.is_none() {
             return Err(Error::invalid(
                 "release",
                 format!(
@@ -1125,30 +1175,15 @@ impl JobState {
         note: Option<&str>,
     ) -> Result<()> {
         let content = &self.result(result)?.content;
-        let machine = self
-            .job(&content.job)?
-            .version(&content.version)
-            .and_then(|version| version.machine.as_ref());
-        match machine {
-            None => {
-                return Err(Error::invalid(
-                    "qualification",
-                    format!(
-                        "job {} names no shop machine (a bare manifest), so there is no machine to qualify",
-                        content.job
-                    ),
-                ))
-            }
-            Some(machine) if machine != &key.machine => {
-                return Err(Error::invalid(
-                    "qualification",
-                    format!(
-                        "it names shop machine {}, and the job of result {result} is on {machine}",
-                        key.machine
-                    ),
-                ))
-            }
-            Some(_) => {}
+        let machine = self.shop_machine(content)?;
+        if machine != key.machine {
+            return Err(Error::invalid(
+                "qualification",
+                format!(
+                    "it names shop machine {}, and the job of result {result} is on {machine}",
+                    key.machine
+                ),
+            ));
         }
         for (what, text) in key.texts() {
             check_text(what, text, MAX_FIELD_LEN)?;

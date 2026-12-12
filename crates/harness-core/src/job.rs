@@ -434,6 +434,17 @@ pub fn library_changes(before: &[LibraryEntry], now: &[LibraryEntry]) -> Vec<Str
     changes
 }
 
+/// Why a resolution of the library tools no longer gives the recorded
+/// manifest, in words: each change, or that a library tool changed.
+pub fn library_change_text(before: &[LibraryEntry], now: &[LibraryEntry]) -> String {
+    let changes = library_changes(before, now);
+    if changes.is_empty() {
+        "a library tool changed".to_owned()
+    } else {
+        changes.join("; ")
+    }
+}
+
 /// The tool check for a job's library tools on its machine, from the shop's records.
 pub fn tool_check(
     shop: &TenantState,

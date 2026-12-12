@@ -21,7 +21,7 @@ use crate::job::release_gate::{self, GateEnv};
 use crate::job::reports::{self, Outputs};
 use crate::job::sheet;
 use crate::job::{
-    bounded_text, library_changes, tool_check, CamEngine, EngineRun, FindingCounts, JobCommand,
+    bounded_text, library_change_text, tool_check, CamEngine, EngineRun, FindingCounts, JobCommand,
     JobEvent, JobFile, ManifestSummary, PipelineResult, Resolution, Stage, StageRecord, Stopped,
     WorkRecord, GRID_CAP, MAX_RECORDED_FINDINGS, NO_SHOP, NO_SHOP_HINT, WORK_CAP,
 };
@@ -419,13 +419,7 @@ impl Hub {
         // Commit: under the locks, against the state as it is now.
         let (writer, _shop_lock) = self.lock_pair(&context.tenant, &shop)?;
         let at_ms = self.clock.now_ms();
-        let shop_now = if shop == context.tenant {
-            None
-        } else {
-            let slot = self.slot(&shop)?;
-            let mut cached = Self::lock(&slot)?;
-            Some(self.loaded(&mut cached, &shop)?.clone())
-        };
+        let shop_now = self.shop_snapshot(&context.tenant, &shop)?;
         let slot = self.slot(&context.tenant)?;
         let mut cached = Self::lock(&slot)?;
         let state_now = self.loaded(&mut cached, &context.tenant)?;
@@ -442,12 +436,10 @@ impl Hub {
             Err(error) => return Ok(changed(error.to_string())),
         };
         if Digest::of(&cam.resolve(&file.manifest, &now.tools)?) != manifest {
-            let changes = library_changes(&resolution.entries, &now.entries);
-            return Ok(changed(if changes.is_empty() {
-                "a library tool changed".to_owned()
-            } else {
-                changes.join("; ")
-            }));
+            return Ok(changed(library_change_text(
+                &resolution.entries,
+                &now.entries,
+            )));
         }
         let check = tool_check(shop_view_now, file.machine.as_deref(), &found.library_tools);
         let counts = FindingCounts::of(&checked.derived.findings);
