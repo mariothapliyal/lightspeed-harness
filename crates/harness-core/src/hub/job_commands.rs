@@ -12,7 +12,7 @@ use serde_json::json;
 
 use super::{Command, Context, Hub, Plan, Role};
 use crate::error::{Error, Result};
-use crate::event::{EventKind, TenantLock};
+use crate::event::EventKind;
 use crate::ids::{Digest, JobId, TenantId};
 use crate::job::reads::{self, ReadEnv};
 use crate::job::reports::{self, Outputs};
@@ -311,24 +311,6 @@ impl Hub {
         run(cam, state)
     }
 
-    /// Takes the file locks of the workspace and the shop in tenant order,
-    /// or one lock when they are the same tenant.
-    fn lock_job_tenants(
-        &self,
-        tenant: &TenantId,
-        shop: &TenantId,
-    ) -> Result<(TenantLock, Option<TenantLock>)> {
-        if tenant == shop {
-            Ok((self.log.lock_tenant(tenant)?, None))
-        } else if tenant < shop {
-            let writer = self.log.lock_tenant(tenant)?;
-            Ok((writer, Some(self.log.lock_tenant(shop)?)))
-        } else {
-            let reader = self.log.lock_tenant(shop)?;
-            Ok((self.log.lock_tenant(tenant)?, Some(reader)))
-        }
-    }
-
     fn checked_link(
         &self,
         context: &Context,
@@ -416,7 +398,7 @@ impl Hub {
         };
 
         // Commit: under the locks, against the state as it is now.
-        let (writer, _shop_lock) = self.lock_job_tenants(&context.tenant, &shop)?;
+        let (writer, _shop_lock) = self.lock_pair(&context.tenant, &shop)?;
         let at_ms = self.clock.now_ms();
         let shop_now = if shop == context.tenant {
             None

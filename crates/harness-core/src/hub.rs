@@ -755,17 +755,8 @@ impl Hub {
                 return Ok(plan.result);
             }
 
-            // Take both locks in tenant order; another hub can use these tenants
-            // in the opposite roles. Keep the shop locked through the append.
-            let (writer, _shop_reader) = if context.tenant < *shop {
-                (
-                    self.log.lock_tenant(&context.tenant)?,
-                    self.log.lock_tenant(shop)?,
-                )
-            } else {
-                let shop_reader = self.log.lock_tenant(shop)?;
-                (self.log.lock_tenant(&context.tenant)?, shop_reader)
-            };
+            // Keep the shop locked through the append.
+            let (writer, _shop_reader) = self.lock_pair(&context.tenant, shop)?;
             let shop_changed = {
                 let mut cached = Self::lock(&shop_slot)?;
                 let current = self.loaded(&mut cached, shop)?;
@@ -791,6 +782,25 @@ impl Hub {
             "The shop declarations changed again while this command was being planned.",
             "Retry the command against the current shop declarations.",
         ))
+    }
+
+    /// Takes the file locks of `tenant` and `other` in tenant order, since
+    /// another hub can use these tenants in the opposite roles. One lock when
+    /// they are the same tenant.
+    fn lock_pair(
+        &self,
+        tenant: &TenantId,
+        other: &TenantId,
+    ) -> Result<(TenantLock, Option<TenantLock>)> {
+        if tenant == other {
+            Ok((self.log.lock_tenant(tenant)?, None))
+        } else if tenant < other {
+            let writer = self.log.lock_tenant(tenant)?;
+            Ok((writer, Some(self.log.lock_tenant(other)?)))
+        } else {
+            let reader = self.log.lock_tenant(other)?;
+            Ok((self.log.lock_tenant(tenant)?, Some(reader)))
+        }
     }
 
     /// The bytes of a report the tenant has stored, read by the hub itself.
