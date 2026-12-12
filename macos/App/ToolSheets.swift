@@ -16,6 +16,10 @@ struct ToolSheetView: View {
         case .status(let serial, let current, let allowed): StatusSheet(serial: serial, current: current, allowed: allowed)
         case .use(let serial): AmountSheet(serial: serial, life: false)
         case .life(let serial): AmountSheet(serial: serial, life: true)
+        case .defineCutter: DefineCutterSheet()
+        case .defineHolder: DefineHolderSheet()
+        case .capacity(let machine): CapacitySheet(machine: machine)
+        case .cuttingData(let cutter): CuttingDataSheet(fixedCutter: cutter)
         case .dismantle(let id):
             TextPromptSheet(
                 title: "Dismantle \(id)?",
@@ -26,8 +30,8 @@ struct ToolSheetView: View {
     }
 }
 
-/// The frame every Tools sheet shares.
-private struct ToolSheetFrame<Content: View>: View {
+/// The frame every short Tools sheet shares.
+struct ToolSheetFrame<Content: View>: View {
     let title: String
     let message: String
     var width: CGFloat = 500
@@ -45,7 +49,7 @@ private struct ToolSheetFrame<Content: View>: View {
     }
 }
 
-private struct Problems: View {
+struct Problems: View {
     let problems: [String]
 
     var body: some View {
@@ -62,6 +66,7 @@ private struct MeasureSheet: View {
     @EnvironmentObject private var store: WorkspaceStore
     @State private var draft = ToolMeasureDraft()
     @State private var touched = false
+    @State private var evidence: URL?
 
     var body: some View {
         let shown = store.toolAnswer(assembly)?["metadata"]
@@ -93,11 +98,12 @@ private struct MeasureSheet: View {
             LabeledField(label: "Note · optional") {
                 TextField("", text: $draft.note).textFieldStyle(.plain).fieldStyle()
             }
-            Text("Evidence, such as a presetter printout, is attached with lsh tooling measure --evidence once the file is stored in the shop.")
+            EvidenceChooser(file: $evidence)
+            Text("Evidence, such as a presetter printout, is stored in the shop first; the measurement then names its digest, shown on this tool's page. If the hub refuses the measurement, the stored file stays and nothing else changes.")
                 .font(Typeface.caption).foregroundStyle(Palette.tertiary).fixedSize(horizontal: false, vertical: true)
             if touched { Problems(problems: draft.problems) }
             SheetActions(title: "Record measurement", systemImage: "ruler", enabled: draft.options != nil) {
-                await store.measureTool(assembly, draft)
+                await store.measureTool(assembly, draft, evidence: evidence)
             }
         }
         .onChange(of: draft) { _ in touched = true }
@@ -148,7 +154,7 @@ private struct LoadSheet: View {
             HStack(alignment: .top, spacing: 12) {
                 LabeledField(label: "Machine") {
                     if machines.isEmpty {
-                        Text("No machine has a tool capacity. Declare one with lsh tooling declare-capacity.")
+                        Text("No machine has a tool capacity. Declare one on the Machines tab of Tools.")
                             .font(Typeface.caption).foregroundStyle(Palette.warning).fixedSize(horizontal: false, vertical: true)
                     } else {
                         Picker("", selection: Binding(get: { machine }, set: { machine = $0; station = nil })) {

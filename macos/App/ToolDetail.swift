@@ -92,7 +92,7 @@ struct ToolPage: View {
                     measurements(shown["measurements"]?.array ?? [], record: record)
                     statusHistory(serial["statuses"]?.array ?? [])
                     lifeAndUse(shown, serial: serial)
-                    cuttingData(shown["cutting_data"]?.array ?? [])
+                    cuttingData(shown["cutting_data"]?.array ?? [], cutter: shown["assembly"]?["spec"]?["cutter"]?.string ?? "")
                 }
                 .frame(maxWidth: .infinity)
                 VStack(alignment: .leading, spacing: Metric.gutter) {
@@ -283,10 +283,15 @@ struct ToolPage: View {
         }
     }
 
-    private func cuttingData(_ entries: [JSON]) -> some View {
-        Panel("Cutting data", subtitle: "For this cutter definition, newest first. Declared, simulated and measured entries are kept apart and never averaged.") {
+    private func cuttingData(_ entries: [JSON], cutter: String) -> some View {
+        Panel("Cutting data", subtitle: "For cutter definition \(cutter), newest first. Declared, simulated and measured entries are kept apart and never averaged.") {
+            CommandButton("Record…", systemImage: "plus", key: "tools", enabled: !cutter.isEmpty) { sheet = .cuttingData(cutter) }
+                .buttonStyle(GhostButtonStyle(compact: true))
+                .fixedSize()
+                .help("Record speeds and feeds for \(cutter) in one material")
+        } content: {
             if entries.isEmpty {
-                Text("No cutting data is recorded for this cutter; nothing is assumed. Record it with lsh tooling record-cutting-data.")
+                Text("No cutting data is recorded for this cutter; nothing is assumed.")
                     .font(Typeface.caption).foregroundStyle(Palette.secondary).fixedSize(horizontal: false, vertical: true)
             } else {
                 VStack(spacing: 0) {
