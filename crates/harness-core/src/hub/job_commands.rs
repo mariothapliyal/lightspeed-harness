@@ -416,10 +416,7 @@ impl Hub {
         let manifest = Digest::of(&resolved);
         let work = match cam.estimate(&resolved)? {
             Some(estimate) => {
-                let work = estimate.cells as f64
-                    * estimate.moves as f64
-                    * f64::from(estimate.subdivisions)
-                    * 2.0;
+                let work = estimate.work();
                 if work > WORK_CAP {
                     return Ok(ToolResult::refusal(
                         format!(

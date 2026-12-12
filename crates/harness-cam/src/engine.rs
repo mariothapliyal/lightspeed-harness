@@ -11,7 +11,7 @@ use harness_core::error::{Error, Result};
 use harness_core::job::reads::quantity;
 use harness_core::job::{
     AxisSpan, CamEngine, EngineRun, FindingRow, LibraryTool, ManifestSummary, OperationRef, Stage,
-    Stopped, TypedTool, WorkEstimate,
+    Stopped, TypedTool, WorkEstimate, WORK_CAP,
 };
 use harness_core::research::Number;
 use harness_cutting::MaterialToolSection;
@@ -21,7 +21,7 @@ use crate::engine_revision::ENGINE_REVISION;
 use crate::manifest::{
     CompiledManifest, JobManifest, StockBlankShape, Strategy3Axis, ToolDeclaration,
 };
-use crate::plan::{plan_job, PlannedJob};
+use crate::plan::{move_bound, plan_job, PlannedJob};
 use crate::verify::CamFinding;
 use crate::{compare_decoded_to_plan, decode_program, post_program, reverify_decoded, verify_plan};
 
@@ -160,12 +160,13 @@ fn cell_bound(manifest: &JobManifest) -> u64 {
                 let band = (8.0 * refinement.band_mm).min(extent[i]).max(0.0);
                 let fine = (2.0 * band / refinement.max_cell_mm).ceil();
                 // Saturating: a silly declaration gives the largest bound, which is refused.
-                2 * (divisions[i] + 12)
-                    + if fine.is_finite() {
-                        fine as u64
-                    } else {
-                        u64::MAX / 8
-                    }
+                // `as` saturates a finite float at u64::MAX, so the sum must saturate too.
+                let fine = if fine.is_finite() {
+                    fine as u64
+                } else {
+                    u64::MAX
+                };
+                (2 * (divisions[i] + 12)).saturating_add(fine)
             })
         }
         _ => divisions,
@@ -307,6 +308,18 @@ impl CamEngine for LocalCamEngine {
         let Ok(compiled) = manifest.compile() else {
             return Ok(None);
         };
+        // A plan's size follows its declared step sizes, which have no lower
+        // limit. When an upper bound on the moves already puts the run over
+        // the work cap, give that bound and do not plan: the hub refuses it.
+        let bound = WorkEstimate {
+            cells,
+            // `as` saturates, and a saturated count is still over the cap.
+            moves: move_bound(&compiled) as u64,
+            subdivisions: manifest.verification_subdivisions,
+        };
+        if bound.work() > WORK_CAP {
+            return Ok(Some(bound));
+        }
         let Ok(plan) = plan_job(&compiled) else {
             return Ok(None);
         };

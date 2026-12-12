@@ -130,15 +130,25 @@ pub struct ManifestSummary {
     pub display: serde_json::Value,
 }
 
-/// The size of a run, worked out after compile and plan, before verify.
+/// The size of a run, worked out after compile and before verify.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkEstimate {
     /// An upper bound on the stock cells, refined cells included, computed
     /// from the declaration without building the grid.
     pub cells: u64,
-    /// Every planned move.
+    /// Every planned move. When an upper bound on the moves, worked out
+    /// from the declaration before planning, already puts the run over
+    /// [`super::WORK_CAP`], the engine does not plan and gives that bound.
     pub moves: u64,
     pub subdivisions: u32,
+}
+
+impl WorkEstimate {
+    /// Cells times moves times subdivisions, twice for stage 8: the number
+    /// the work cap is set against.
+    pub fn work(&self) -> f64 {
+        self.cells as f64 * self.moves as f64 * f64::from(self.subdivisions) * 2.0
+    }
 }
 
 /// The stage that stopped, with the engine's error text.
@@ -182,6 +192,8 @@ pub trait CamEngine: Send + Sync {
 
     /// Compiles and plans a resolved manifest and returns the size of the
     /// run. `None` when compile or plan stops: the run then records why.
+    /// A run too large to plan by its declared step sizes is not planned:
+    /// the estimate then counts an upper bound on the moves instead.
     fn estimate(&self, resolved: &[u8]) -> Result<Option<WorkEstimate>>;
 
     /// Runs compile, plan, verify, post, decode, compare and re-verify.

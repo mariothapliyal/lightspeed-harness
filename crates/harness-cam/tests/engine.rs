@@ -253,6 +253,68 @@ fn the_estimate_bounds_the_grid_and_counts_the_moves() {
     assert_eq!(estimate.subdivisions, 32);
 }
 
+#[test]
+fn a_refined_cell_too_small_to_count_gives_the_largest_bound_and_no_overflow() {
+    let mut manifest = library_manifest(fixture_revision());
+    // Positive, so it passes the guard, and so small the fine cell count
+    // is finite but past u64::MAX.
+    manifest.stock.refinement = Some(harness_cam::TargetRefinementSpec {
+        band_mm: 1.0,
+        max_cell_mm: 1e-300,
+    });
+    let (resolved, _) = resolve(&job_file(&manifest));
+    // Compile refuses the refined grid, so there is no estimate; the cell
+    // bound before compile must not overflow on the way.
+    assert_eq!(LocalCamEngine.estimate(&resolved).unwrap(), None);
+}
+
+/// Runs the estimate on its own thread, so a run that tries to plan a huge
+/// job fails the test instead of hanging it.
+fn estimate_in_time(resolved: Vec<u8>) -> harness_core::job::WorkEstimate {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(LocalCamEngine.estimate(&resolved));
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(20))
+        .expect("the estimate should not plan a job this large")
+        .unwrap()
+        .expect("the job compiles")
+}
+
+#[test]
+fn a_job_too_large_to_plan_is_estimated_over_the_work_cap_without_planning() {
+    for (stepover, stepdown) in [(1e-5, 1.0), (5.0, 1e-5)] {
+        let mut manifest = library_manifest(fixture_revision());
+        if let harness_cam::Strategy3Axis::Face {
+            stepover_mm,
+            max_stepdown_mm,
+            ..
+        } = &mut manifest.operations[0].strategy
+        {
+            *stepover_mm = stepover;
+            *max_stepdown_mm = stepdown;
+        }
+        let (resolved, _) = resolve(&job_file(&manifest));
+        let estimate = estimate_in_time(resolved);
+        // Millions of moves: the bound, not a plan.
+        assert!(estimate.moves > 1_000_000, "{estimate:?}");
+        assert!(
+            estimate.work() > harness_core::job::WORK_CAP,
+            "{estimate:?}"
+        );
+    }
+    // The sample job is planned as before, and its moves are the plan's.
+    let (resolved, _) = resolve(&passing_fixture());
+    let estimate = estimate_in_time(resolved.clone());
+    let run = LocalCamEngine.run(&resolved).unwrap();
+    let plan: harness_cam::PlannedJob = serde_json::from_slice(&run.plan.unwrap()).unwrap();
+    let planned: usize = plan.operations.iter().map(|op| op.moves.len()).sum();
+    assert_eq!(estimate.moves, planned as u64);
+    let manifest: JobManifest = serde_json::from_slice(&resolved).unwrap();
+    let bound = harness_cam::move_bound(&manifest.compile().unwrap());
+    assert!(bound >= planned as f64, "{bound} < {planned}");
+}
+
 fn source_files(crate_dir: &Path, prefix: &str, out: &mut Vec<(String, Vec<u8>)>) {
     let mut stack = vec![crate_dir.join("src")];
     while let Some(dir) = stack.pop() {

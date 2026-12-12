@@ -311,6 +311,37 @@ fn sample_jobs_are_imported_run_rechecked_and_read_and_lsh_verify_passes() {
     assert_eq!(results[&result]["rechecks"].as_array().unwrap().len(), 1);
 }
 
+#[test]
+fn a_job_too_large_to_plan_is_refused_on_the_work_cap_before_it_is_planned() {
+    let lsh = Lsh {
+        root: tempfile::tempdir().unwrap(),
+    };
+    shop(&lsh);
+    revision(&lsh);
+    // The sample job with a face stepover of 1e-5 mm: millions of passes,
+    // which compile accepts. The grid cap does not see it.
+    let mut file = read_fixture("job-face-plate.json");
+    file["manifest"]["job_id"] = json!("job-face-plate-fine");
+    file["manifest"]["operations"][0]["strategy"]["stepover_mm"] = json!(1e-5);
+    let path = lsh.write("fine.json", &file);
+    lsh.ok("acme", &["job", "import", &path]);
+    let started = std::time::Instant::now();
+    let (code, refused) = lsh.run("acme", &["job", "run", "job-face-plate-fine"]);
+    assert_eq!(code, 1, "{refused:#}");
+    let summary = refused["summary"].as_str().unwrap();
+    assert!(summary.starts_with("Work estimate"), "{summary}");
+    assert!(summary.contains("Nothing was run"), "{summary}");
+    // Refused from the declaration: planning millions of passes would take
+    // far longer than this.
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(30),
+        "{:?}",
+        started.elapsed()
+    );
+    let shown = lsh.ok("acme", &["job", "show", "job-face-plate-fine"]);
+    assert_eq!(shown["metadata"]["results"], json!([]));
+}
+
 fn row<'a>(rows: &'a Value, label: &str) -> &'a Value {
     &rows
         .as_array()

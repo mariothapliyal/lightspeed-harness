@@ -54,8 +54,8 @@ pub use manifest::{
     WorkpieceDeclaration,
 };
 pub use plan::{
-    plan_job, OperationCuttingSummary, PlanError, PlannedJob, PlannedMove, PlannedMoveKind,
-    PlannedOperation,
+    move_bound, plan_job, OperationCuttingSummary, PlanError, PlannedJob, PlannedMove,
+    PlannedMoveKind, PlannedOperation,
 };
 pub use post::{post_program, PostError, PostedProgram};
 pub use verify::{

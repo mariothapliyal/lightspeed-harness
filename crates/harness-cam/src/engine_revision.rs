@@ -20,10 +20,16 @@ pub const ENGINE_REVISIONS: &[(u32, &str)] = &[
         2,
         "d09074649300fab4e134a833cf2199fed84d29c6f9d5ef26904575044f56077e",
     ),
+    // The work estimate bounds the moves before planning, and the cell
+    // bound saturates.
+    (
+        3,
+        "b762016b330d71f89f1dac72066adaa9563d923a4e191747aec87c0011a9c605",
+    ),
 ];
 
 /// The engine revision in force: the last entry of [`ENGINE_REVISIONS`].
-pub const ENGINE_REVISION: u32 = 2;
+pub const ENGINE_REVISION: u32 = 3;
 
 /// The source digest of the engine: each file's path, length and bytes, in
 /// path order. Paths are relative and use forward slashes, and this file is
