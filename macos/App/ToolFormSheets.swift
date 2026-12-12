@@ -55,7 +55,8 @@ private struct FormGroup<Content: View>: View {
 
 /// A number or short text field with its label (which carries the unit) and an example as
 /// placeholder. The example starts with "e.g." so it never reads as a value already typed.
-private struct FormField: View {
+/// The Tools forms and the job record sheets share it.
+struct FormField: View {
     let label: String
     let example: String
     @Binding var text: String

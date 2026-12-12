@@ -124,6 +124,9 @@ extension WorkspaceStore {
 
     private func exportKey(_ result: String) -> String { "\(workspaceKey)\n\(result)" }
 
+    /// Whether an export of this result is running in the workspace shown.
+    func isExporting(_ result: String) -> Bool { isBusy("job-export:\(exportKey(result))") }
+
     /// What the last export of this result answered in the workspace shown, if one was made.
     func jobExport(_ result: String) -> Banner? { jobExports[exportKey(result)] }
 

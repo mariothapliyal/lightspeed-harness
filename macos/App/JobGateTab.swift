@@ -84,7 +84,7 @@ struct JobGateTab: View {
                         Task { await store.exportJob(job: gate.job, result: gate.result) }
                     } label: { Label("Export G-code…", systemImage: "square.and.arrow.up") }
                     .buttonStyle(AccentButtonStyle())
-                    .disabled(!export.allowed || store.isBusy("job-export:\(store.workspaceKey)\n\(gate.result)"))
+                    .disabled(!export.allowed || store.isExporting(gate.result))
                     .help(export.reason ?? "Write the released program to a file. The hub runs the gate again first and stores the release; nothing is written unless it passes.")
                 }
             }
@@ -226,7 +226,7 @@ struct JobGateTab: View {
         return Panel("Qualification", subtitle: qualification.statusText) {
             VStack(alignment: .leading, spacing: 8) {
                 ForEach(qualification.key, id: \.label) { row in
-                    KeyValueRow(key: row.label, value: row.label == "Profile digest" ? Format.short(row.value, 16) : row.value)
+                    KeyValueRow(key: row.label, value: row.label == JobQualification.digestLabel ? Format.short(row.value, 16) : row.value)
                 }
                 if !qualification.steps.isEmpty { Divided() }
                 ForEach(qualification.steps) { step in

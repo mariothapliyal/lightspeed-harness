@@ -3162,13 +3162,16 @@ struct JobQualification: Sendable, Equatable {
     let steps: [JobQualificationStep]
     let nextStep: Int?
 
+    /// The label of the key's one digest row, which the views show as a digest.
+    static let digestLabel = "Profile digest"
+
     init(json: JSON) {
         status = json["status"]?.string ?? ""
         statusText = json["status_text"]?.string ?? ""
         let key = json["key"] ?? .null
         self.key = key == .null ? [] : [
             ("Shop machine", "machine"), ("Machine profile", "machine_profile_id"), ("Profile version", "machine_profile_version"),
-            ("Profile digest", "machine_profile_digest"), ("Dialect", "dialect_id"), ("Post version", "post_version")
+            (Self.digestLabel, "machine_profile_digest"), ("Dialect", "dialect_id"), ("Post version", "post_version")
         ].map { SheetRow(label: $0.0, value: JobText.of(key[$0.1])) }
         steps = (json["steps"]?.array ?? []).map(JobQualificationStep.init(json:))
         nextStep = json["next_step"]?.int

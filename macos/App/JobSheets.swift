@@ -67,74 +67,6 @@ struct JobRefusal: View {
     }
 }
 
-/// The foot of a job sheet: the refusal that kept it open, word for word, Cancel and the action.
-private struct JobSheetActions: View {
-    let title: String
-    let systemImage: String
-    var enabled = true
-    let submit: () async -> Bool
-    @EnvironmentObject private var store: WorkspaceStore
-    @Environment(\.dismiss) private var dismiss
-    @State private var sending = false
-    @State private var failure: Banner?
-
-    var body: some View {
-        if let failure { JobRefusal(banner: failure) }
-        HStack {
-            Spacer()
-            Button("Cancel") { dismiss() }.buttonStyle(GhostButtonStyle()).keyboardShortcut(.cancelAction)
-            Button {
-                Task {
-                    sending = true
-                    failure = nil
-                    let done = await submit()
-                    sending = false
-                    if done { dismiss() } else { failure = store.failureBanner }
-                }
-            } label: {
-                BusyLabel(title: title, systemImage: systemImage, busy: sending)
-            }
-            .buttonStyle(AccentButtonStyle())
-            .keyboardShortcut(.defaultAction)
-            .disabled(!enabled || sending)
-        }
-    }
-}
-
-/// A sheet's title, what it records and its fields.
-private struct JobSheetFrame<Content: View>: View {
-    let title: String
-    let message: String
-    var width: CGFloat = 540
-    @ViewBuilder var content: () -> Content
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text(title).font(Typeface.title).foregroundStyle(Palette.text)
-            Text(message).font(Typeface.caption).foregroundStyle(Palette.secondary).fixedSize(horizontal: false, vertical: true)
-            content()
-        }
-        .padding(24)
-        .frame(width: width)
-        .background(Palette.card)
-    }
-}
-
-/// A short text field with its label and an example that starts "e.g.", never a value already typed.
-private struct JobField: View {
-    let label: String
-    let example: String
-    @Binding var text: String
-    var mono = false
-
-    var body: some View {
-        LabeledField(label: label) {
-            TextField("e.g. \(example)", text: $text).textFieldStyle(.plain).fieldStyle()
-                .font(mono ? Typeface.mono(12) : Typeface.ui(12.5))
-        }
-    }
-}
-
 /// A full digest on its own line under its label, so it is read whole and not broken mid-word.
 private struct DigestRow: View {
     let label: String
@@ -168,8 +100,8 @@ private struct AcceptFindingSheet: View {
     @State private var reason = ""
 
     var body: some View {
-        JobSheetFrame(title: "Accept this finding",
-                      message: "A named person accepts one blocking finding of this manifest, with a reason. The acceptance holds for this manifest only: a re-measured tool or a changed job gives a new manifest, and the finding must be accepted again.") {
+        ToolSheetFrame(title: "Accept this finding",
+                       message: "A named person accepts one blocking finding of this manifest, with a reason. The acceptance holds for this manifest only: a re-measured tool or a changed job gives a new manifest, and the finding must be accepted again.", width: 540) {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 8) {
                     StatusPill(text: finding.severity.uppercased(), tone: .forSeverity(finding.severity))
@@ -189,8 +121,8 @@ private struct AcceptFindingSheet: View {
                 TextField("e.g. Light finishing pass; the spindle copes in trials", text: $reason, axis: .vertical)
                     .lineLimit(2...5).textFieldStyle(.plain).fieldStyle()
             }
-            JobSheetActions(title: "Accept finding", systemImage: "checkmark",
-                            enabled: !reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
+            SheetActions(title: "Accept finding", systemImage: "checkmark",
+                         enabled: !reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, showsFindings: true) {
                 await store.acceptJobFinding(result: result, finding: finding.id,
                                              reason: reason.trimmingCharacters(in: .whitespacesAndNewlines))
             }
@@ -207,8 +139,8 @@ private struct ApproveSheet: View {
     @EnvironmentObject private var store: WorkspaceStore
 
     var body: some View {
-        JobSheetFrame(title: "Approve this result for release",
-                      message: "A named person approves this manifest and its program. The approval names both digests: a run on a changed manifest needs approving again. Approving releases nothing; the gate still decides at export.") {
+        ToolSheetFrame(title: "Approve this result for release",
+                       message: "A named person approves this manifest and its program. The approval names both digests: a run on a changed manifest needs approving again. Approving releases nothing; the gate still decides at export.", width: 540) {
             VStack(spacing: 8) {
                 DigestRow(label: "Result", digest: result)
                 DigestRow(label: "Manifest", digest: manifest)
@@ -217,7 +149,7 @@ private struct ApproveSheet: View {
             }
             .padding(12)
             .background(RoundedRectangle(cornerRadius: Metric.smallRadius, style: .continuous).fill(Palette.well))
-            JobSheetActions(title: "Approve", systemImage: "checkmark.seal") {
+            SheetActions(title: "Approve", systemImage: "checkmark.seal", showsFindings: true) {
                 await store.approveJob(result: result)
             }
         }
@@ -236,11 +168,11 @@ private struct QualifySheet: View {
 
     var body: some View {
         let title = qualification.steps.first { $0.id == step }?.title
-        JobSheetFrame(title: "Record qualification step \(step) of 4",
-                      message: "\(title.map { "\($0). " } ?? "")A step is your statement, with a stored file that shows it was done. The hub checks only the order and that the file is stored, not what it shows.") {
+        ToolSheetFrame(title: "Record qualification step \(step) of 4",
+                       message: "\(title.map { "\($0). " } ?? "")A step is your statement, with a stored file that shows it was done. The hub checks only the order and that the file is stored, not what it shows.", width: 540) {
             VStack(spacing: 8) {
                 ForEach(qualification.key, id: \.label) { row in
-                    if row.label == "Profile digest" {
+                    if row.label == JobQualification.digestLabel {
                         DigestRow(label: row.label, digest: row.value)
                     } else {
                         KeyValueRow(key: row.label, value: row.value)
@@ -252,10 +184,10 @@ private struct QualifySheet: View {
             .background(RoundedRectangle(cornerRadius: Metric.smallRadius, style: .continuous).fill(Palette.well))
             EvidenceChooser(file: $evidence, label: "Evidence file",
                             message: "Choose the file that shows this qualification step was done, such as a decoder report or a test cut record.")
-            JobField(label: "Note · optional", example: "Air cut at 10% rapid, watched by hand", text: $note)
+            FormField(label: "Note · optional", example: "Air cut at 10% rapid, watched by hand", text: $note, mono: false)
             Text("The evidence file is stored in this workspace first, then the step names its digest. If the hub refuses the step, the stored file stays and nothing else changes.")
                 .font(Typeface.caption).foregroundStyle(Palette.tertiary).fixedSize(horizontal: false, vertical: true)
-            JobSheetActions(title: "Record step \(step)", systemImage: "checkmark", enabled: evidence != nil) {
+            SheetActions(title: "Record step \(step)", systemImage: "checkmark", enabled: evidence != nil, showsFindings: true) {
                 guard let evidence else { return false }
                 return await store.qualifyJob(result: result, step: step, evidence: evidence, note: note)
             }
@@ -273,11 +205,11 @@ private struct DeclareStockSheet: View {
     var body: some View {
         // The hub's shapes, read now: the shop records read may land after the sheet opened.
         let shown = withFacts
-        JobSheetFrame(title: "Declare stock \(draft.id)",
-                      message: "A blank in the shop, \(store.shopTenant), under the identifier the job names. Give what the shop holds: the gate compares its material and size with the job. A record is never changed; a different blank needs a new identifier in the job.",
-                      width: 560) {
+        ToolSheetFrame(title: "Declare stock \(draft.id)",
+                       message: "A blank in the shop, \(store.shopTenant), under the identifier the job names. Give what the shop holds: the gate compares its material and size with the job. A record is never changed; a different blank needs a new identifier in the job.",
+                       width: 560) {
             HStack(alignment: .top, spacing: 12) {
-                JobField(label: "Material", example: "6061-T6", text: $draft.material)
+                FormField(label: "Material", example: "6061-T6", text: $draft.material, mono: false)
                 LabeledField(label: "Shape") {
                     Picker("", selection: $draft.shape) {
                         Text("Choose…").tag("")
@@ -288,22 +220,22 @@ private struct DeclareStockSheet: View {
             }
             if draft.shape == "box" {
                 HStack(spacing: 12) {
-                    JobField(label: "X · mm", example: "40", text: $draft.x, mono: true)
-                    JobField(label: "Y · mm", example: "30", text: $draft.y, mono: true)
-                    JobField(label: "Z · mm", example: "12", text: $draft.z, mono: true)
+                    FormField(label: "X · mm", example: "40", text: $draft.x)
+                    FormField(label: "Y · mm", example: "30", text: $draft.y)
+                    FormField(label: "Z · mm", example: "12", text: $draft.z)
                 }
             } else if draft.shape == "round_bar" {
                 HStack(spacing: 12) {
-                    JobField(label: "Diameter · mm", example: "25", text: $draft.diameter, mono: true)
-                    JobField(label: "Length · mm", example: "60", text: $draft.length, mono: true)
+                    FormField(label: "Diameter · mm", example: "25", text: $draft.diameter)
+                    FormField(label: "Length · mm", example: "60", text: $draft.length)
                 }
             }
             HStack(spacing: 12) {
-                JobField(label: "Supplier · optional", example: "Metal merchant", text: $draft.supplier)
-                JobField(label: "Note · optional", example: "Sawn to length", text: $draft.note)
+                FormField(label: "Supplier · optional", example: "Metal merchant", text: $draft.supplier, mono: false)
+                FormField(label: "Note · optional", example: "Sawn to length", text: $draft.note, mono: false)
             }
             if touched { Problems(problems: shown.problems) }
-            JobSheetActions(title: "Declare stock", systemImage: "shippingbox", enabled: shown.spec != nil) {
+            SheetActions(title: "Declare stock", systemImage: "shippingbox", enabled: shown.spec != nil, showsFindings: true) {
                 await store.declareStock(shown)
             }
         }
@@ -327,8 +259,8 @@ private struct DeclareFixtureSheet: View {
     var body: some View {
         // The hub's kinds, read now: the shop records read may land after the sheet opened.
         let shown = withFacts
-        JobSheetFrame(title: "Declare fixture \(draft.id)",
-                      message: "A piece of workholding in the shop, \(store.shopTenant), under the identifier the job names. A record is never changed; different workholding needs a new identifier in the job.") {
+        ToolSheetFrame(title: "Declare fixture \(draft.id)",
+                       message: "A piece of workholding in the shop, \(store.shopTenant), under the identifier the job names. A record is never changed; different workholding needs a new identifier in the job.", width: 540) {
             LabeledField(label: "Kind") {
                 Picker("", selection: $draft.kind) {
                     Text("Choose…").tag("")
@@ -336,10 +268,10 @@ private struct DeclareFixtureSheet: View {
                 }
                 .labelsHidden().fixedSize()
             }
-            JobField(label: "Description", example: "Vise jaw, 100 mm machine vise", text: $draft.description)
-            JobField(label: "Note · optional", example: "Soft jaws", text: $draft.note)
+            FormField(label: "Description", example: "Vise jaw, 100 mm machine vise", text: $draft.description, mono: false)
+            FormField(label: "Note · optional", example: "Soft jaws", text: $draft.note, mono: false)
             if touched { Problems(problems: shown.problems) }
-            JobSheetActions(title: "Declare fixture", systemImage: "square.stack.3d.up", enabled: shown.spec != nil) {
+            SheetActions(title: "Declare fixture", systemImage: "square.stack.3d.up", enabled: shown.spec != nil, showsFindings: true) {
                 await store.declareFixture(shown)
             }
         }
