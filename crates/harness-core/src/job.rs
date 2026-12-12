@@ -23,6 +23,7 @@ pub mod engine;
 pub mod reads;
 pub mod records;
 pub mod release;
+pub mod release_gate;
 pub mod reports;
 pub mod sheet;
 pub mod stock;
@@ -39,7 +40,10 @@ pub use records::{
     MAX_LIBRARY_TOOLS, MAX_RECORDED_FINDINGS, QUALIFICATION_STEPS, QUALIFY_BEFORE_PHASE_5,
 };
 pub use reports::{Facts, FindingRow, ReportDigests};
-pub use stock::{FixtureKind, FixtureRecord, FixtureSpec, StockRecord, StockShape, StockSpec};
+pub use stock::{
+    size_agreement, FixtureKind, FixtureRecord, FixtureSpec, StockRecord, StockShape, StockSpec,
+    STOCK_SIZE_TOLERANCE_MM,
+};
 
 use records::{check_tool_count, check_tool_ref};
 
@@ -82,6 +86,9 @@ pub enum JobCommand {
     ShowResult { result: Digest },
     /// The setup sheet of one pipeline result. Writes nothing.
     SetupSheet { result: Digest },
+    /// The release gate's answer for one pipeline result, condition by
+    /// condition. Writes nothing, and never returns the program text.
+    Gate { result: Digest },
     /// A named person accepts one blocking finding of a result, with a reason.
     AcceptFinding {
         result: Digest,
@@ -119,6 +126,7 @@ impl JobCommand {
             Self::Show { .. } => "job.show",
             Self::ShowResult { .. } => "job.result",
             Self::SetupSheet { .. } => "job.setup_sheet",
+            Self::Gate { .. } => "job.gate",
             Self::AcceptFinding { .. } => "job.accept_finding",
             Self::Approve { .. } => "job.approve",
             Self::Qualify { .. } => "job.qualify",
@@ -136,6 +144,7 @@ impl JobCommand {
                 | Self::Show { .. }
                 | Self::ShowResult { .. }
                 | Self::SetupSheet { .. }
+                | Self::Gate { .. }
         )
     }
 }
@@ -149,6 +158,7 @@ pub const COMMAND_KINDS: &[&str] = &[
     "job.show",
     "job.result",
     "job.setup_sheet",
+    "job.gate",
     "job.accept_finding",
     "job.approve",
     "job.qualify",

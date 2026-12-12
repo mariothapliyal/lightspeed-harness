@@ -15,9 +15,10 @@
 
 use serde_json::{json, Value};
 
-use super::engine::{CamEngine, Stage};
+use super::engine::{CamEngine, ManifestSummary, Stage};
 use super::reads::{mm, quantity_text, ReadEnv};
 use super::records::LibraryEntry;
+use super::stock::size_agreement;
 use super::{library_changes, library_entry, NO_SHOP};
 use crate::canonical;
 use crate::error::Result;
@@ -228,12 +229,25 @@ pub fn setup_sheet(env: &ReadEnv, cam: &dyn CamEngine, id: &Digest) -> Result<To
     stock["cutting_material_text"] = json!(engine["cutting_material"]
         .as_str()
         .unwrap_or("Not declared in the manifest, so cutting forces were not checked"));
-    stock["agreement"] = Value::Null;
-    stock["agreement_text"] = json!(if stock_record.is_some() {
-        "Not compared on this sheet"
-    } else {
-        "Not compared: no stock record"
-    });
+    // The manifest's stock size as the import recorded it, compared with
+    // the record by the same rule the release gate uses.
+    let size = match version {
+        Some(version) => env.read::<ManifestSummary>(&version.summary)?.stock_size,
+        None => None,
+    };
+    let (agreement, agreement_text) = match (&size, stock_record) {
+        (None, _) => (
+            Value::Null,
+            "Not compared: this job version was imported before stock sizes were recorded. Import the job file again.".to_owned(),
+        ),
+        (Some(_), None) => (Value::Null, "Not compared: no stock record".to_owned()),
+        (Some(size), Some(record)) => match size_agreement(size, &stock_id, &record.spec.shape) {
+            Ok(text) => (json!(true), text),
+            Err(text) => (json!(false), text),
+        },
+    };
+    stock["agreement"] = agreement;
+    stock["agreement_text"] = json!(agreement_text);
     let fixtures: Vec<Value> = engine["fixtures"]
         .as_array()
         .cloned()

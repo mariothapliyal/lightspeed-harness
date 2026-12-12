@@ -8,7 +8,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::reads::mm;
+use super::engine::StockSize;
+use super::reads::{mm, quantity_text};
 use crate::error::{Error, Result};
 use crate::ids::{ActorId, Digest};
 use crate::research::Number;
@@ -80,6 +81,94 @@ impl StockShape {
                 number(*length_mm)
             ),
         }
+    }
+}
+
+/// How far the manifest's stock may be from its record's size, per
+/// dimension, and still agree (page 21, decision 9).
+pub const STOCK_SIZE_TOLERANCE_MM: f64 = 0.01;
+
+fn size_words(size: &StockSize) -> String {
+    let number = |value: f64| {
+        quantity_text(value, "mm")
+            .trim_end_matches(" mm")
+            .to_owned()
+    };
+    match size {
+        StockSize::Box { size_mm: [x, y, z] } => {
+            format!("{} by {} by {} mm", number(*x), number(*y), number(*z))
+        }
+        StockSize::RoundBar {
+            diameter_mm,
+            length_mm,
+        } => format!(
+            "a round bar {} mm across, {} mm long",
+            number(*diameter_mm),
+            number(*length_mm)
+        ),
+    }
+}
+
+/// Whether a manifest's stock size agrees with stock record `id`, within
+/// [`STOCK_SIZE_TOLERANCE_MM`] in every dimension. `Ok` and `Err` both hold
+/// the hub's words. Used by the gate and the setup sheet alike.
+pub fn size_agreement(
+    manifest: &StockSize,
+    id: &str,
+    record: &StockShape,
+) -> std::result::Result<String, String> {
+    let pairs: Vec<(&str, f64, f64)> = match (manifest, record) {
+        (StockSize::Box { size_mm }, StockShape::Box { size_mm: declared }) => ["X", "Y", "Z"]
+            .into_iter()
+            .zip(size_mm.iter().zip(declared))
+            .map(|(axis, (m, r))| (axis, *m, r.get()))
+            .collect(),
+        (
+            StockSize::RoundBar {
+                diameter_mm,
+                length_mm,
+            },
+            StockShape::RoundBar {
+                diameter_mm: d,
+                length_mm: l,
+            },
+        ) => vec![
+            ("the diameter", *diameter_mm, d.get()),
+            ("the length", *length_mm, l.get()),
+        ],
+        (StockSize::Box { .. }, StockShape::RoundBar { .. }) => {
+            return Err(format!(
+                "The manifest's stock is a box and stock record {id} is a round bar."
+            ))
+        }
+        (StockSize::RoundBar { .. }, StockShape::Box { .. }) => {
+            return Err(format!(
+                "The manifest's stock is a round bar and stock record {id} is a box."
+            ))
+        }
+    };
+    // A difference that is not a number does not agree either.
+    let within = |difference: f64| difference <= STOCK_SIZE_TOLERANCE_MM;
+    let off: Vec<String> = pairs
+        .iter()
+        .filter(|(_, m, r)| !within((m - r).abs()))
+        .map(|(what, m, r)| format!("{what} differs by {}", quantity_text((m - r).abs(), "mm")))
+        .collect();
+    if off.is_empty() {
+        Ok(format!(
+            "The manifest's stock, {}, agrees with stock record {id}, {}, within {}.",
+            size_words(manifest),
+            record.text(),
+            quantity_text(STOCK_SIZE_TOLERANCE_MM, "mm")
+        ))
+    } else {
+        Err(format!(
+            "The manifest's stock is {} and stock record {id} is {}: {}, more than {}.",
+            size_words(manifest),
+            record.text(),
+            off.join(", "),
+            quantity_text(STOCK_SIZE_TOLERANCE_MM, "mm")
+        ))
     }
 }
 

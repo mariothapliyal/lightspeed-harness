@@ -29,7 +29,7 @@ pub struct ReadEnv<'a> {
 
 impl ReadEnv<'_> {
     /// Reads a stored JSON artifact of this tenant.
-    fn read<T: DeserializeOwned>(&self, digest: &Digest) -> Result<T> {
+    pub(crate) fn read<T: DeserializeOwned>(&self, digest: &Digest) -> Result<T> {
         Ok(serde_json::from_slice(&(self.artifact)(digest)?)?)
     }
 }
@@ -467,7 +467,7 @@ pub fn result(env: &ReadEnv, id: &Digest) -> Result<ToolResult> {
 }
 
 /// Every approval of a result's manifest and program, oldest first.
-fn approvals_value(env: &ReadEnv, content: &PipelineResult) -> Value {
+pub(crate) fn approvals_value(env: &ReadEnv, content: &PipelineResult) -> Value {
     let Some(program) = &content.digests.program else {
         return json!([]);
     };
@@ -482,7 +482,7 @@ fn approvals_value(env: &ReadEnv, content: &PipelineResult) -> Value {
 
 /// The qualification steps recorded for a result's shop machine, machine
 /// profile and post: what they are keyed to, each step, and the next.
-fn qualification_value(env: &ReadEnv, content: &PipelineResult) -> Result<Value> {
+pub(crate) fn qualification_value(env: &ReadEnv, content: &PipelineResult) -> Result<Value> {
     let machine = env
         .state
         .jobs
@@ -543,13 +543,13 @@ fn qualification_value(env: &ReadEnv, content: &PipelineResult) -> Result<Value>
     }))
 }
 
-fn action(name: &str, refusal: Option<String>) -> Value {
+pub(crate) fn action(name: &str, refusal: Option<String>) -> Value {
     json!({"action": name, "allowed": refusal.is_none(), "reason": refusal})
 }
 
 /// The actions the hub would accept now from this reader, each with the
 /// reason when not.
-fn allowed_actions(
+pub(crate) fn allowed_actions(
     env: &ReadEnv,
     id: &Digest,
     content: &PipelineResult,

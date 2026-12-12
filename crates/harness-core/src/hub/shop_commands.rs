@@ -160,7 +160,11 @@ impl Hub {
         Ok(plan)
     }
 
-    fn read_record<T: DeserializeOwned>(&self, tenant: &TenantId, digest: &Digest) -> Result<T> {
+    pub(super) fn read_record<T: DeserializeOwned>(
+        &self,
+        tenant: &TenantId,
+        digest: &Digest,
+    ) -> Result<T> {
         Ok(serde_json::from_slice(
             &self.artifacts.get(tenant, digest)?,
         )?)

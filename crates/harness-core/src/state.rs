@@ -479,7 +479,21 @@ impl TenantState {
     }
 
     pub fn latest_check(&self, revision: &Digest, check: &str) -> Option<&EvidenceContent> {
-        self.latest_evidence(|e| &e.revision == revision && e.check == check)
+        self.latest_check_with_id(revision, check)
+            .map(|(_, content)| content)
+    }
+
+    /// The latest evidence of `check` on `revision`, with its identifier.
+    pub fn latest_check_with_id(
+        &self,
+        revision: &Digest,
+        check: &str,
+    ) -> Option<(&Digest, &EvidenceContent)> {
+        self.evidence_order
+            .iter()
+            .rev()
+            .filter_map(|id| self.evidence.get_key_value(id))
+            .find(|(_, e)| &e.revision == revision && e.check == check)
     }
 
     /// Requirements of a part, in identifier order.

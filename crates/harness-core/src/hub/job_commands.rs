@@ -17,6 +17,7 @@ use crate::error::{Error, Result};
 use crate::event::EventKind;
 use crate::ids::{Digest, JobId, TenantId};
 use crate::job::reads::{self, ReadEnv};
+use crate::job::release_gate::{self, GateEnv};
 use crate::job::reports::{self, Outputs};
 use crate::job::sheet;
 use crate::job::{
@@ -26,6 +27,7 @@ use crate::job::{
 };
 use crate::research::Number;
 use crate::result::ToolResult;
+use crate::shop::MachineProfile;
 use crate::state::{TenantState, MAX_STATEMENT_LEN};
 
 /// The refusal when the engine's own summary disagrees with its reports.
@@ -166,6 +168,29 @@ impl Hub {
             JobCommand::ShowResult { result } => reads::result(&env, &result)?,
             JobCommand::SetupSheet { result } => match self.cam() {
                 Some(cam) => sheet::setup_sheet(&env, cam, &result)?,
+                None => no_engine(),
+            },
+            JobCommand::Gate { result } => match self.cam() {
+                Some(cam) => {
+                    let machine = |name: &str| -> Result<Option<MachineProfile>> {
+                        let Some((shop_tenant, shop_state)) = shop else {
+                            return Ok(None);
+                        };
+                        let Some(digest) = shop_state.machine_profiles.get(name) else {
+                            return Ok(None);
+                        };
+                        let profile: MachineProfile = self.read_record(shop_tenant, digest)?;
+                        profile.validate()?;
+                        Ok(Some(profile))
+                    };
+                    let gate_env = GateEnv {
+                        read: &env,
+                        tenant: &context.tenant,
+                        shop_tenant: shop.map(|(tenant, _)| tenant),
+                        machine: &machine,
+                    };
+                    release_gate::gate(&gate_env, cam, &result)?
+                }
                 None => no_engine(),
             },
             JobCommand::Run { .. } | JobCommand::Recheck { .. } => {
