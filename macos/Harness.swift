@@ -687,6 +687,44 @@ extension HarnessClient {
         return try command(["tooling", "measure"], options, positionals: [assembly])
     }
 
+    /// Stores the evidence file in this tenant, then records the measurement naming its digest. Two hub
+    /// commands: a refused measurement leaves the stored file behind, which changes nothing else.
+    func measureTool(_ assembly: String, _ draft: ToolMeasureDraft, evidence file: URL) throws -> Reply {
+        guard draft.options != nil else { throw HarnessError.message("The measurement is not complete.") }
+        var draft = draft
+        draft.evidence = try addArtifact(file, mediaType: ToolMeasureDraft.evidenceMediaType(file))
+        return try measureTool(assembly, draft)
+    }
+
+    /// Defines a kind of cutter, from a specification file the app wrote.
+    func defineCutter(_ cutter: String, spec: URL) throws -> Reply {
+        try command(["tooling", "define-cutter"], positionals: [cutter, spec.path])
+    }
+
+    /// Defines a kind of holder, from a specification file the app wrote.
+    func defineHolder(_ holder: String, spec: URL) throws -> Reply {
+        try command(["tooling", "define-holder"], positionals: [holder, spec.path])
+    }
+
+    /// Declares a machine's tool capacity, from a specification file the app wrote. A new declaration
+    /// replaces the one in force; the reply's findings name each limit left undeclared.
+    func declareCapacity(machine: String, spec: URL) throws -> Reply {
+        try command(["tooling", "declare-capacity"], positionals: [machine, spec.path])
+    }
+
+    /// Records cutting data for a cutter definition, from a specification file the app wrote.
+    func recordCuttingData(cutter: String, spec: URL) throws -> Reply {
+        try command(["tooling", "record-cutting-data"], positionals: [cutter, spec.path])
+    }
+
+    /// The R&D practices in force in this tenant, as the hub lists them: an object keyed by practice.
+    /// It is a read with no reply envelope, so a refusal is told from it by the exit code.
+    func researchPractices() throws -> JSON {
+        let (json, status, _) = try execute(Lsh.arguments(["research", "practices"], options: [], positionals: []))
+        if status == 0, json.object != nil { return json }
+        throw refusal(from: json, status: status)
+    }
+
     func loadTool(_ assembly: String, machine: String, station: Int) throws -> Reply {
         try command(["tooling", "load"], [.value("machine", machine), .value("station", "\(station)")], positionals: [assembly])
     }

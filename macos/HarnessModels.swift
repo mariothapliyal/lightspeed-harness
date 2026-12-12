@@ -2158,6 +2158,9 @@ struct ToolMeasureDraft: Sendable, Equatable {
     /// Empty when it was not measured on a machine.
     var machine = ""
     var note = ""
+    /// The digest of a file already stored in the shop, such as a presetter printout; empty for none.
+    /// The app sets it from the add-artifact reply, never from typing.
+    var evidence = ""
 
     private func trimmed(_ text: String) -> String { text.trimmingCharacters(in: .whitespaces) }
 
@@ -2175,8 +2178,15 @@ struct ToolMeasureDraft: Sendable, Equatable {
         var options: [LshOption] = [.value("gauge-length", trimmed(gauge)), .value("method", method), .value("instrument", trimmed(instrument))]
         if !trimmed(diameter).isEmpty { options.append(.value("diameter", trimmed(diameter))) }
         if !trimmed(machine).isEmpty { options.append(.value("machine", trimmed(machine))) }
+        if !evidence.isEmpty { options.append(.value("evidence", evidence)) }
         if !trimmed(note).isEmpty { options.append(.value("note", trimmed(note))) }
         return options
+    }
+
+    /// The media type an evidence file is stored under: the type the CLI or the system gives its
+    /// extension, or a plain byte stream when neither knows it. The hub checks only that it is given.
+    static func evidenceMediaType(_ file: URL) -> String {
+        OfferDraft.mediaType(for: file) ?? "application/octet-stream"
     }
 }
 
@@ -2252,6 +2262,282 @@ struct AssemblyDraft: Sendable, Equatable {
         ]
         if let grams = Format.decimal(mass) { fields["mass_g"] = .number(grams) }
         return .object(fields)
+    }
+}
+
+/// Builds a specification object from typed text. It checks syntax only: a required number reads as
+/// a plain decimal, a required text is not blank. A blank optional is left out of the object, never
+/// sent as null or zero. Every other rule is the hub's.
+struct SpecFields {
+    private(set) var fields: [String: JSON] = [:]
+    private(set) var problems: [String] = []
+
+    static func trimmed(_ text: String) -> String { text.trimmingCharacters(in: .whitespaces) }
+
+    mutating func number(_ key: String, _ text: String, _ problem: String) {
+        if let value = Format.decimal(text) { fields[key] = .number(value) } else { problems.append(problem) }
+    }
+
+    mutating func optionalNumber(_ key: String, _ text: String, _ problem: String) {
+        guard !Self.trimmed(text).isEmpty else { return }
+        number(key, text, problem)
+    }
+
+    mutating func whole(_ key: String, _ text: String, _ problem: String) {
+        if let value = Format.wholeCount(text) { fields[key] = .number(Double(value)) } else { problems.append(problem) }
+    }
+
+    mutating func text(_ key: String, _ text: String, _ problem: String) {
+        let typed = Self.trimmed(text)
+        if typed.isEmpty { problems.append(problem) } else { fields[key] = .string(typed) }
+    }
+
+    mutating func optionalText(_ key: String, _ text: String) {
+        let typed = Self.trimmed(text)
+        if !typed.isEmpty { fields[key] = .string(typed) }
+    }
+
+    /// A choice from a fixed list; nothing is chosen until the person chooses.
+    mutating func choice(_ key: String, _ value: String, in options: [(String, String)], _ problem: String) {
+        if options.contains(where: { $0.0 == value }) { fields[key] = .string(value) } else { problems.append(problem) }
+    }
+
+    mutating func problem(_ text: String) { problems.append(text) }
+
+    /// A value built outside the typed fields, such as a holder's body rows.
+    mutating func set(_ key: String, _ value: JSON) { fields[key] = value }
+
+    var spec: JSON? { problems.isEmpty ? .object(fields) : nil }
+}
+
+/// The define-cutter form. The kind picker shows the fields a kind takes; a field hidden for the
+/// kind chosen keeps what was typed but is not sent. Whether a kind needs it is still the hub's rule.
+struct CutterDraft: Sendable, Equatable {
+    static let kinds: [(String, String)] = [
+        ("flat", "FLAT"), ("ball", "BALL"), ("bull_nose", "BULL-NOSE"), ("drill", "DRILL"),
+        ("spot_drill", "SPOT DRILL"), ("chamfer", "CHAMFER"), ("engraving", "ENGRAVING")
+    ]
+
+    static func takesCornerRadius(_ kind: String) -> Bool { kind == "bull_nose" }
+    static func takesPointAngle(_ kind: String) -> Bool { ["drill", "spot_drill", "chamfer", "engraving"].contains(kind) }
+    static func takesTipDiameter(_ kind: String) -> Bool { ["chamfer", "engraving"].contains(kind) }
+
+    var id = ""
+    var kind = ""
+    var diameter = ""
+    var shank = ""
+    var flutes = ""
+    var cuttingLength = ""
+    var overallLength = ""
+    var reach = ""
+    var neck = ""
+    var cornerRadius = ""
+    var pointAngle = ""
+    var tipDiameter = ""
+    var substrate = ""
+    var coating = ""
+    var maker = ""
+    var partNumber = ""
+    var mass = ""
+    var note = ""
+
+    private var built: SpecFields {
+        var out = SpecFields()
+        if !Format.isIdentifier(id) { out.problem("Name the cutter with 1 to 64 characters from a to z, 0 to 9, - and _.") }
+        out.choice("kind", kind, in: Self.kinds, "Choose the kind of cutter.")
+        out.number("diameter_mm", diameter, "Type the cutting diameter in millimetres, digits only.")
+        out.number("shank_diameter_mm", shank, "Type the shank diameter in millimetres, digits only.")
+        out.whole("flutes", flutes, "Type the number of flutes as a whole number.")
+        out.number("cutting_length_mm", cuttingLength, "Type the cutting length in millimetres, digits only.")
+        out.number("overall_length_mm", overallLength, "Type the overall length in millimetres, digits only.")
+        out.optionalNumber("reach_mm", reach, "Type the reach in millimetres, digits only, or leave it empty.")
+        out.optionalNumber("neck_diameter_mm", neck, "Type the neck diameter in millimetres, digits only, or leave it empty.")
+        if Self.takesCornerRadius(kind) {
+            out.optionalNumber("corner_radius_mm", cornerRadius, "Type the corner radius in millimetres, digits only.")
+        }
+        if Self.takesPointAngle(kind) {
+            out.optionalNumber("point_angle_deg", pointAngle, "Type the point angle in degrees, digits only.")
+        }
+        if Self.takesTipDiameter(kind) {
+            out.optionalNumber("tip_diameter_mm", tipDiameter, "Type the tip diameter in millimetres, digits only, or leave it empty.")
+        }
+        out.text("substrate", substrate, "Name the cutter's material, such as carbide or HSS.")
+        out.optionalText("coating", coating)
+        out.optionalText("maker", maker)
+        out.optionalText("part_number", partNumber)
+        out.optionalNumber("mass_g", mass, "Type the mass in grams, digits only, or leave it empty.")
+        out.optionalText("note", note)
+        return out
+    }
+
+    var problems: [String] { built.problems }
+    /// The specification file `lsh tooling define-cutter` reads; nil until the form reads.
+    var spec: JSON? { built.spec }
+}
+
+/// One point of a holder's body profile, as typed.
+struct HolderBodyRow: Identifiable, Sendable, Equatable {
+    let id: UUID
+    var z: String
+    var radius: String
+
+    init(z: String = "", radius: String = "") {
+        id = UUID()
+        self.z = z
+        self.radius = radius
+    }
+}
+
+/// The define-holder form. The body rows go to the hub in the order typed; nothing is sorted or added.
+struct HolderDraft: Sendable, Equatable {
+    static let kinds: [(String, String)] = [
+        ("collet_chuck", "COLLET"), ("side_lock", "SIDE LOCK"), ("shrink_fit", "SHRINK FIT"),
+        ("hydraulic", "HYDRAULIC"), ("milling_chuck", "MILLING CHUCK"), ("other", "OTHER")
+    ]
+    /// The rows the form allows, as the hub does.
+    static let fewestRows = 2
+    static let mostRows = 64
+
+    var id = ""
+    var kind = ""
+    var interface = ""
+    var clampMin = ""
+    var clampMax = ""
+    var projection = ""
+    var body = [HolderBodyRow(), HolderBodyRow()]
+    var minGrip = ""
+    var maker = ""
+    var partNumber = ""
+    var mass = ""
+
+    var canAddRow: Bool { body.count < Self.mostRows }
+    var canRemoveRow: Bool { body.count > Self.fewestRows }
+
+    private var built: SpecFields {
+        var out = SpecFields()
+        if !Format.isIdentifier(id) { out.problem("Name the holder with 1 to 64 characters from a to z, 0 to 9, - and _.") }
+        out.choice("kind", kind, in: Self.kinds, "Choose the kind of holder.")
+        out.text("interface", interface, "Name the spindle interface, such as BT30.")
+        out.number("clamp_min_mm", clampMin, "Type the smallest shank it clamps in millimetres, digits only.")
+        out.number("clamp_max_mm", clampMax, "Type the largest shank it clamps in millimetres, digits only.")
+        out.number("projection_mm", projection, "Type the projection to the gauge line in millimetres, digits only.")
+        var points: [JSON] = []
+        for (index, row) in body.enumerated() {
+            guard let z = Format.decimal(row.z), let radius = Format.decimal(row.radius) else {
+                out.problem("Body row \(index + 1): type z and radius in millimetres, digits only.")
+                continue
+            }
+            points.append(.object(["z_mm": .number(z), "radius_mm": .number(radius)]))
+        }
+        out.set("body", .array(points))
+        out.optionalNumber("min_grip_mm", minGrip, "Type the least grip in millimetres, digits only, or leave it empty.")
+        out.optionalText("maker", maker)
+        out.optionalText("part_number", partNumber)
+        out.optionalNumber("mass_g", mass, "Type the mass in grams, digits only, or leave it empty.")
+        return out
+    }
+
+    var problems: [String] { built.problems }
+    /// The specification file `lsh tooling define-holder` reads; nil until the form reads.
+    var spec: JSON? { built.spec }
+}
+
+/// The declare-capacity form for one machine. Each limit left empty stays undeclared; the hub then
+/// says so in its findings.
+struct CapacityDraft: Sendable, Equatable {
+    static let changers: [(String, String)] = [("automatic", "AUTOMATIC"), ("manual", "MANUAL")]
+
+    var changer = ""
+    var stations = ""
+    var maxGauge = ""
+    var maxDiameter = ""
+    var maxMass = ""
+    var interface = ""
+
+    init(changer: String = "", stations: String = "", maxGauge: String = "", maxDiameter: String = "",
+         maxMass: String = "", interface: String = "") {
+        self.changer = changer
+        self.stations = stations
+        self.maxGauge = maxGauge
+        self.maxDiameter = maxDiameter
+        self.maxMass = maxMass
+        self.interface = interface
+    }
+
+    /// The capacity in force, as the hub lists it, to declare again with changes. Empty when there is none.
+    init(current machine: ToolMachine) {
+        self.init(changer: machine.changer ?? "", stations: machine.stationCount.map { "\($0)" } ?? "",
+                  maxGauge: machine.maxGauge.map(Format.exact) ?? "", maxDiameter: machine.maxDiameter.map(Format.exact) ?? "",
+                  maxMass: machine.maxMass.map(Format.exact) ?? "", interface: machine.interface ?? "")
+    }
+
+    private var built: SpecFields {
+        var out = SpecFields()
+        out.choice("changer", changer, in: Self.changers, "Say how tools reach the spindle.")
+        out.whole("stations", stations, "Type the number of stations as a whole number.")
+        out.optionalNumber("max_gauge_length_mm", maxGauge, "Type the longest gauge length in millimetres, digits only, or leave it empty.")
+        out.optionalNumber("max_tool_diameter_mm", maxDiameter, "Type the largest tool diameter in millimetres, digits only, or leave it empty.")
+        out.optionalNumber("max_mass_g", maxMass, "Type the heaviest tool in grams, digits only, or leave it empty.")
+        out.optionalText("spindle_interface", interface)
+        return out
+    }
+
+    var problems: [String] { built.problems }
+    /// The specification file `lsh tooling declare-capacity` reads; nil until the form reads.
+    var spec: JSON? { built.spec }
+}
+
+/// The record-cutting-data form for one cutter definition.
+struct CuttingDataDraft: Sendable, Equatable {
+    static let truths: [(String, String)] = [("declared", "DECLARED"), ("simulated", "SIMULATED"), ("measured", "MEASURED")]
+
+    var material = ""
+    /// Empty when the data is for any machine.
+    var machine = ""
+    var truth = ""
+    var source = ""
+    /// Empty when no R&D practice is named.
+    var practice = ""
+    var rpm = ""
+    var feed = ""
+    var plunge = ""
+    var stepdown = ""
+    var stepover = ""
+
+    private var built: SpecFields {
+        var out = SpecFields()
+        out.text("material", material, "Name the material, such as 6061-T6.")
+        out.optionalText("machine", machine)
+        out.choice("truth", truth, in: Self.truths, "Say where the data came from: declared, simulated or measured.")
+        out.text("source", source, "Say where it came from in words, such as a catalogue page.")
+        out.optionalText("practice", practice)
+        out.number("spindle_rpm", rpm, "Type the spindle speed in rpm, digits only.")
+        out.number("feed_mm_min", feed, "Type the feed in mm/min, digits only.")
+        out.number("plunge_mm_min", plunge, "Type the plunge feed in mm/min, digits only.")
+        out.optionalNumber("stepdown_mm", stepdown, "Type the depth of cut in millimetres, digits only, or leave it empty.")
+        out.optionalNumber("stepover_mm", stepover, "Type the width of cut in millimetres, digits only, or leave it empty.")
+        return out
+    }
+
+    var problems: [String] { built.problems }
+    /// The specification file `lsh tooling record-cutting-data` reads; nil until the form reads.
+    var spec: JSON? { built.spec }
+}
+
+/// One R&D practice in force in the shop, as `lsh research practices` lists it, for the cutting data picker.
+/// Nothing is filtered: the hub refuses a practice whose evidence does not match the data's label.
+struct PracticeChoice: Identifiable, Sendable, Equatable {
+    let id: String
+    let statement: String
+    let subject: String
+    let evidence: String
+
+    /// Every practice in the hub's answer, in identifier order.
+    static func list(_ answer: JSON) -> [PracticeChoice] {
+        (answer.object ?? [:]).sorted { $0.key < $1.key }.map { id, practice in
+            PracticeChoice(id: id, statement: practice["statement"]?.string ?? "",
+                           subject: practice["subject"]?.string ?? "", evidence: practice["evidence"]?.string ?? "")
+        }
     }
 }
 
