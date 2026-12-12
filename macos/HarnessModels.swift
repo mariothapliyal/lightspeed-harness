@@ -1278,6 +1278,7 @@ struct LedgerEvent: Identifiable, Sendable, Equatable {
         case "requirement_added", "requirement_confirmed", "question_answered", "question_raised": .requirements
         case "quote_recorded": .commercial
         case "product": .design
+        case "job": kind["record"]?["kind"]?.string == "job_imported" ? .design : .evidence
         default: .other
         }
     }
@@ -1305,7 +1306,21 @@ struct LedgerEvent: Identifiable, Sendable, Equatable {
         case "requirement_confirmed": return "Confirmed a requirement"
         case "quote_recorded": return "Recorded a quote on \(kind["content"]?["profile_name"]?.string ?? "the shop")"
         case "product": return productTitle
+        case "job": return jobTitle
         default: return type.replacingOccurrences(of: "_", with: " ").capitalized
+        }
+    }
+
+    /// Job events carry their kind one level down; a result names its job in its content.
+    private var jobTitle: String {
+        let record = kind["record"] ?? .null
+        let job = record["job"]?.string ?? record["content"]?["job"]?.string
+        switch record["kind"]?.string {
+        case "job_imported": return "Imported job \(job ?? "")"
+        case "job_pipeline_recorded": return "Ran job \(job ?? "")"
+        case "job_pipeline_rechecked":
+            return "Rechecked job result \(Format.short(record["result"]?.string ?? "")): \(record["agreed"]?.bool == true ? "every digest agreed" : "a digest differed")"
+        default: return "Job record"
         }
     }
 
@@ -2238,4 +2253,296 @@ struct AssemblyDraft: Sendable, Equatable {
         if let grams = Format.decimal(mass) { fields["mass_g"] = .number(grams) }
         return .object(fields)
     }
+}
+
+// MARK: - Jobs
+
+/// Text the hub gave for one value: a quantity's own `text`, a string as it is, a whole number as digits.
+/// Nothing is worked out here; a value the hub sent without text that is not one of those shows as "—".
+enum JobText {
+    static func of(_ value: JSON?) -> String {
+        guard let value else { return "—" }
+        if let text = value["text"]?.string { return text }
+        if let text = value.string { return text.isEmpty ? "—" : text }
+        if let whole = value.int { return "\(whole)" }
+        if let number = value.double { return Format.mm(number) }
+        if let flag = value.bool { return flag ? "Yes" : "No" }
+        return "—"
+    }
+
+    /// A raw millimetre figure the hub sent as a plain number, such as a library tool's stick-out.
+    static func mm(_ value: JSON?) -> String {
+        guard let number = value?.double else { return "—" }
+        return "\(Format.mm(number)) mm"
+    }
+
+    static func date(_ ms: JSON?) -> String {
+        guard let ms = ms?.double else { return "—" }
+        return Date(timeIntervalSince1970: ms / 1000).formatted(date: .abbreviated, time: .shortened)
+    }
+}
+
+/// One action the hub says it would accept now, with its reason when not.
+struct JobAllowed: Sendable, Equatable {
+    let action: String
+    let allowed: Bool
+    let reason: String?
+
+    init(json: JSON) {
+        action = json["action"]?.string ?? ""
+        allowed = json["allowed"]?.bool ?? false
+        reason = json["reason"]?.string
+    }
+
+    /// The entry for one action, or nil when the hub did not list it (so the app does not offer it).
+    static func find(_ action: String, in list: [JobAllowed]) -> JobAllowed? { list.first { $0.action == action } }
+}
+
+/// A short line about one pipeline result, as `job.list` and `job.show` give it.
+struct JobResultBrief: Identifiable, Sendable, Equatable {
+    let id: String
+    let version: String
+    let state: String
+    let stateText: String
+    let passed: Bool
+    let blocking: Int
+    let uncertain: Int
+    let at: JSON
+    let by: String?
+
+    init(json: JSON) {
+        id = json["result"]?.string ?? ""
+        version = json["version"]?.string ?? ""
+        state = json["state"]?.string ?? ""
+        stateText = json["state_text"]?.string ?? ""
+        passed = json["passed"]?.bool ?? false
+        blocking = json["blocking"]?.int ?? 0
+        uncertain = json["uncertain"]?.int ?? 0
+        at = json["at_ms"] ?? .null
+        by = json["by"]?.string
+    }
+}
+
+/// One job as `lsh job list` gives it.
+struct JobRow: Identifiable, Sendable, Equatable {
+    let id: String
+    let part: String
+    let partName: String?
+    let revision: String
+    let version: String
+    let versions: Int
+    let machine: String?
+    let state: String
+    let stateText: String
+    let latestResult: JobResultBrief?
+
+    init(json: JSON) {
+        id = json["job"]?.string ?? ""
+        part = json["part"]?.string ?? ""
+        partName = json["part_name"]?.string
+        revision = json["revision"]?.string ?? ""
+        version = json["version"]?.string ?? ""
+        versions = json["versions"]?.int ?? 0
+        machine = json["machine"]?.string
+        state = json["state"]?.string ?? ""
+        stateText = json["state_text"]?.string ?? ""
+        latestResult = json["latest_result"].flatMap { $0.isNull ? nil : JobResultBrief(json: $0) }
+    }
+
+    static func list(_ metadata: JSON) -> [JobRow] { (metadata["jobs"]?.array ?? []).map(JobRow.init(json:)) }
+}
+
+/// One imported version of a job, as `lsh job show` lists them, oldest first.
+struct JobVersionRow: Identifiable, Sendable, Equatable {
+    let id: String
+    let revision: String
+    let machine: String?
+    let libraryTools: [JSON]
+    let by: String
+    let at: JSON
+    let latest: Bool
+
+    init(json: JSON) {
+        id = json["version"]?.string ?? ""
+        revision = json["revision"]?.string ?? ""
+        machine = json["machine"]?.string
+        libraryTools = json["library_tools"]?.array ?? []
+        by = json["by"]?.string ?? ""
+        at = json["at_ms"] ?? .null
+        latest = json["latest"]?.bool ?? false
+    }
+}
+
+/// One job version's declaration, versions and results, as `lsh job show` gives them.
+struct JobDeclaration: Sendable, Equatable {
+    let job: String
+    let part: String
+    let version: String
+    let revision: String
+    let machine: String?
+    /// Label and the hub's text for each header row.
+    let header: [(label: String, value: String)]
+    let stock: JSON
+    let fixtures: [JSON]
+    let tools: [JSON]
+    let operations: [JSON]
+    let versions: [JobVersionRow]
+    /// Newest first, as the hub lists them.
+    let results: [JobResultBrief]
+
+    init(metadata: JSON) {
+        job = metadata["job"]?.string ?? ""
+        part = metadata["part"]?.string ?? ""
+        version = metadata["version"]?.string ?? ""
+        revision = metadata["revision"]?.string ?? ""
+        machine = metadata["machine"]?.string
+        header = (metadata["header"]?.array ?? []).map { ($0["label"]?.string ?? "", JobText.of($0["value"])) }
+        stock = metadata["stock"] ?? .null
+        fixtures = metadata["fixtures"]?.array ?? []
+        tools = metadata["tools"]?.array ?? []
+        operations = metadata["operations"]?.array ?? []
+        versions = (metadata["versions"]?.array ?? []).map(JobVersionRow.init(json:))
+        results = (metadata["results"]?.array ?? []).map(JobResultBrief.init(json:))
+    }
+
+    static func == (lhs: JobDeclaration, rhs: JobDeclaration) -> Bool {
+        lhs.job == rhs.job && lhs.version == rhs.version && lhs.results == rhs.results && lhs.versions == rhs.versions
+            && lhs.header.map(\.label) == rhs.header.map(\.label) && lhs.header.map(\.value) == rhs.header.map(\.value)
+    }
+
+    /// The newest result of this version, as the hub lists them.
+    var latestResult: JobResultBrief? { results.first { $0.version == version } }
+}
+
+/// One of the seven stages of a result.
+struct JobStage: Identifiable, Sendable, Equatable {
+    let id: String
+    let title: String
+    /// done, stopped or not_reached.
+    let state: String
+    let text: String?
+    let digest: String?
+
+    init(json: JSON) {
+        id = json["stage"]?.string ?? ""
+        title = json["title"]?.string ?? ""
+        state = json["state"]?.string ?? ""
+        text = json["text"]?.string
+        digest = json["digest"]?.string
+    }
+}
+
+/// One finding of a result, read by the hub from the stored reports.
+struct JobFinding: Identifiable, Sendable, Equatable {
+    let id: String
+    let stage: String
+    let severity: String
+    let code: String
+    let operation: String?
+    let move: Int?
+    let detail: String?
+    let cannotAccept: Bool
+    let cannotAcceptText: String?
+
+    init(json: JSON) {
+        id = json["id"]?.string ?? ""
+        stage = json["stage"]?.string ?? ""
+        severity = json["severity"]?.string ?? ""
+        code = json["code"]?.string ?? ""
+        operation = json["operation"]?.string
+        move = json["move_index"]?.int
+        detail = json["detail"]?.string
+        cannotAccept = json["cannot_accept"]?.bool ?? false
+        cannotAcceptText = json["cannot_accept_text"]?.string
+    }
+}
+
+/// One tool in a tool check: where the job expects it, where it is, and the hub's reasons.
+struct JobToolCheckRow: Identifiable, Sendable, Equatable {
+    let id: String
+    let expectedStation: Int?
+    let station: Int?
+    let passed: Bool
+    let reasons: [String]
+
+    init(json: JSON) {
+        id = json["assembly"]?.string ?? ""
+        expectedStation = json["expected_station"]?.int
+        station = json["station"]?.int
+        passed = json["passed"]?.bool ?? false
+        reasons = json["reasons"]?.strings ?? []
+    }
+}
+
+/// A tool check as the hub recorded it at run time or answers it now.
+struct JobToolCheck: Sendable, Equatable {
+    /// passed, failed, not_applicable or unknown.
+    let status: String
+    let statusText: String
+    let machine: String?
+    let tools: [JobToolCheckRow]
+
+    init(json: JSON) {
+        status = json["status"]?.string ?? ""
+        statusText = json["status_text"]?.string ?? ""
+        machine = json["machine"]?.string
+        tools = (json["tools"]?.array ?? []).map(JobToolCheckRow.init(json:))
+    }
+}
+
+/// One pipeline result, as `lsh job result` gives it.
+struct JobResult: Sendable, Equatable {
+    let id: String
+    let job: String
+    let version: String
+    let manifest: String
+    let state: String
+    let stateText: String
+    let passed: Bool
+    let stages: [JobStage]
+    let findings: [JobFinding]
+    let findingsTruncated: Bool
+    let blocking: Int
+    let uncertain: Int
+    let facts: JSON
+    let operations: [JSON]
+    let reports: JSON
+    let library: [JSON]
+    let toolCheckAtRun: JobToolCheck
+    let toolCheckNow: JobToolCheck
+    let work: JSON
+    let engine: Int?
+    let engineCurrent: Bool?
+    let rechecks: [JSON]
+    let recordings: [JSON]
+    let allowed: [JobAllowed]
+
+    init(metadata: JSON) {
+        id = metadata["result"]?.string ?? ""
+        job = metadata["job"]?.string ?? ""
+        version = metadata["version"]?.string ?? ""
+        manifest = metadata["manifest"]?.string ?? ""
+        state = metadata["state"]?.string ?? ""
+        stateText = metadata["state_text"]?.string ?? ""
+        passed = metadata["passed"]?.bool ?? false
+        stages = (metadata["stages"]?.array ?? []).map(JobStage.init(json:))
+        findings = (metadata["findings"]?.array ?? []).map(JobFinding.init(json:))
+        findingsTruncated = metadata["findings_truncated"]?.bool ?? false
+        blocking = metadata["finding_counts"]?["blocking"]?.int ?? 0
+        uncertain = metadata["finding_counts"]?["uncertain"]?.int ?? 0
+        facts = metadata["facts"] ?? .null
+        operations = metadata["operations"]?.array ?? []
+        reports = metadata["reports"] ?? .null
+        library = metadata["library"]?.array ?? []
+        toolCheckAtRun = JobToolCheck(json: metadata["tool_check"]?["at_run"] ?? .null)
+        toolCheckNow = JobToolCheck(json: metadata["tool_check"]?["now"] ?? .null)
+        work = metadata["work"] ?? .null
+        engine = metadata["engine"]?.int
+        engineCurrent = metadata["engine_current"]?.bool
+        rechecks = metadata["rechecks"]?.array ?? []
+        recordings = metadata["recordings"]?.array ?? []
+        allowed = (metadata["allowed"]?.array ?? []).map(JobAllowed.init(json:))
+    }
+
+    func allows(_ action: String) -> JobAllowed? { JobAllowed.find(action, in: allowed) }
 }

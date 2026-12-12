@@ -723,3 +723,43 @@ extension HarnessClient {
         try command(["tooling", "check-job"], [.value("machine", machine)] + tools.map(\.option), allowFailedCheck: true)
     }
 }
+
+// MARK: - Jobs (run as the workspace; the hub reads the shop for tools)
+
+extension HarnessClient {
+    /// The same identity with a cancel token of its own, for one long call. Stop on that token ends
+    /// only the call made with this client; no other client is made from it.
+    func withOwnCancelToken(_ token: ProcessCancelToken) -> HarnessClient {
+        HarnessClient(executable: executable, root: root, tenant: tenant, actor: actor, shop: shop,
+                      timeoutSeconds: timeoutSeconds, cancelToken: token)
+    }
+
+    /// Records a job file (a wrapped or bare job manifest) as a new version of its job.
+    func jobImport(_ file: URL) throws -> Reply {
+        try command(["job", "import"], positionals: [file.path])
+    }
+
+    /// Runs the CAM pipeline on a job version, the latest when none is named. Exit code 3 means the
+    /// result was recorded and did not pass.
+    func jobRun(_ job: String, version: String? = nil) throws -> Reply {
+        try command(["job", "run"], version.map { [.value("version", $0)] } ?? [], positionals: [job], allowFailedCheck: true)
+    }
+
+    /// Runs the engine again on a result's stored manifest. Exit code 3 means a digest differed.
+    func jobRecheck(_ result: String) throws -> Reply {
+        try command(["job", "recheck"], positionals: [result], allowFailedCheck: true)
+    }
+
+    func jobList() throws -> Reply {
+        try command(["job", "list"])
+    }
+
+    func jobShow(_ job: String, version: String? = nil) throws -> Reply {
+        try command(["job", "show"], version.map { [.value("version", $0)] } ?? [], positionals: [job])
+    }
+
+    /// One result, worded by the hub. Exit code 3 means the result did not pass.
+    func jobResult(_ result: String) throws -> Reply {
+        try command(["job", "result"], positionals: [result], allowFailedCheck: true)
+    }
+}
