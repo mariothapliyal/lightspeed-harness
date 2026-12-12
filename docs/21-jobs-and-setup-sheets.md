@@ -1,14 +1,14 @@
 ---
 title: "Harness: jobs and setup sheets"
-status: "Step A1 and the A1 half of step B built; A2, the rest of B, C and D not built; decisions pending"
+status: "Step A1, the A1 halves of steps B and C, and step D built; A2 and the rest of B and C not built; decisions pending"
 last_updated_utc: "2026-12-12"
 ---
 
 # Jobs and setup sheets: spec and plan
 
-A job is one machining job file: the `harness-cam` job manifest for one part revision, written by an agent or exported from elsewhere. This page plans how jobs become hub records, how the hub runs the CAM pipeline on them, how the release gate decides whether G-code may leave, and how the person sees and acts on all of it in the Mac app. It also plans the setup sheet for the person at the machine, and the Mac app forms for the tool records that are `lsh` only today.
+A job is one machining job file: the `harness-cam` job manifest for one part revision, written by an agent or exported from elsewhere. This page plans how jobs become hub records, how the hub runs the CAM pipeline on them, how the release gate decides whether G-code may leave, and how the person sees and acts on all of it in the Mac app. It also plans the setup sheet for the person at the machine, and the Mac app forms for the tool records that were `lsh` only (built as step D).
 
-**Status: step A1, and the halves of steps B and C that need only A1, are built (see [built so far](#built-so-far)). Step A2, the rest of B and C, and step D are not built.** Nothing can be exported or released yet. The Mac app has a Jobs section that imports, runs, stops, rechecks and reads jobs, and shows, prints and saves a setup sheet marked "Not released: do not run". It has no gate and no export. This page was written on 2026-12-12 from the documents and code on `main` at `d85ba19` (the merge of the tool management work), read in the worktree for branch `feat/jobs-mac-app`. It was revised the same day after a review. Each review point was checked against the code at that commit before the design changed. The `harness-cam` and `harness-cutting` tests (14 and 20 passed) and the run times quoted below come from a mapping pass on 2026-12-12 at that commit: the times were measured in a throwaway probe crate outside the repository, which called the `harness-cam` stages directly. Neither was repeated by the writer of this page. No design decision here is final until Mario approves it. Each [decision below](#decisions-for-mario) has a default that holds until Mario says otherwise.
+**Status: step A1, the halves of steps B and C that need only A1, and step D (the tool forms) are built (see [built so far](#built-so-far)). Step A2 and the rest of B and C are not built.** Nothing can be exported or released yet. The Mac app has a Jobs section that imports, runs, stops, rechecks and reads jobs, and shows, prints and saves a setup sheet marked "Not released: do not run". It has no gate and no export. Its Tools section has forms to define cutters and holders, declare a tool capacity, record cutting data and attach evidence to a measurement. This page was written on 2026-12-12 from the documents and code on `main` at `d85ba19` (the merge of the tool management work), read in the worktree for branch `feat/jobs-mac-app`. It was revised the same day after a review. Each review point was checked against the code at that commit before the design changed. The `harness-cam` and `harness-cutting` tests (14 and 20 passed) and the run times quoted below come from a mapping pass on 2026-12-12 at that commit: the times were measured in a throwaway probe crate outside the repository, which called the `harness-cam` stages directly. Neither was repeated by the writer of this page. No design decision here is final until Mario approves it. Each [decision below](#decisions-for-mario) has a default that holds until Mario says otherwise.
 
 Mario works only through the Mac app. `lsh` is the engine the app calls and the surface for agents and tests. So every action a person takes on this page has a place in the app, and the app decides nothing: every verdict, reason, number and allowed action comes from the hub as JSON.
 
@@ -26,7 +26,7 @@ In this page "tool" means a cutting tool, as in [tool management](20-tool-manage
 6. Read the release gate's answer condition by condition.
 7. Export the G-code to a file with a save panel, only when the gate passed.
 8. Open the setup sheet, print it, or save it as PDF.
-9. Declare stock and fixture records, and use the tool forms that are `lsh` only today: define a cutter, define a holder, declare tool capacity, record cutting data, and attach evidence to a measurement.
+9. Declare stock and fixture records, and use the tool forms that were `lsh` only (built in step D): define a cutter, define a holder, declare tool capacity, record cutting data, and attach evidence to a measurement.
 
 Not in this plan: a form-based job editor, any 3D viewer, feed optimisation, machine connection, and MCP or HTTP tools.
 
@@ -485,6 +485,37 @@ Fixed from the PDFs: the text sat over the footer on the first page while the to
 
 Not looked at: the print panel and the save panel; a printout on paper; the other themes (the paper is the same in all, by design); the minimum window size.
 
+### Step D, the tool forms
+
+Built on 2026-12-12 on branch `feat/jobs-mac-app`, in the commits after step C's half. Mario said the tool forms belong in the Mac app, because he works only through it. That settles the open question on [tool management](20-tool-management.md#the-mac-apps-tools-section). Every form sends one existing hub command. No Rust changed.
+
+- **Drafts.** In `macos/HarnessModels.swift`: `CutterDraft`, `HolderDraft` with its `HolderBodyRow`s, `CapacityDraft` and `CuttingDataDraft`, on a small `SpecFields` helper. Each gives the exact spec JSON, or its problems in plain words. They check syntax only: a number reads, a count is whole, an identifier has 1 to 64 characters from a to z, 0 to 9, - and _, and each required field is filled. A corner radius, point angle or tip diameter is sent only for a kind that takes it; whether that kind needs it is the hub's rule. Body rows are sent in the order typed. `CapacityDraft(current:)` starts from the capacity in force. `ToolMeasureDraft` has an `evidence` digest. `PracticeChoice.list` reads the answer of `lsh research practices`.
+- **Client calls.** In `macos/Harness.swift`: `defineCutter`, `defineHolder`, `declareCapacity`, `recordCuttingData`, `researchPractices`, and `measureTool(_:_:evidence:)`, which stores the file with `add-artifact` and then measures with `--evidence <digest>`. All run as the shop.
+- **The app.** `macos/App/ToolFormSheets.swift` has four sheets. Define a cutter and Define a holder open from the Library tab. Declare tool capacity opens from each machine on the Machines tab ("Declare again…" when one is in force). Record cutting data opens from the cutting data panel of a tool's page, and from the Library tab with a cutter picker. Fields are grouped and units are in the labels. Each example is placeholder text that starts "e.g.", never a value filled in. The cutter sheet shows the tip fields for the kinds that take them. The holder's body is a table of z and radius rows, 2 to 64, with add and remove. The cutting data sheet picks a practice from the shop's practices in force, shown by id, evidence and statement, and says so when there are none or the read was refused. The Measure sheet has an evidence chooser. The store actions are in `macos/App/ToolStore.swift`; each spec goes through a temporary file, as an assembly's does. A sheet shows the hub's refusal word for word, and on success the banner shows the hub's summary and findings. No text in the Tools screens names `lsh` now; `grep lsh macos/App/Tool*.swift` finds code comments only.
+- **Fixed from the screenshots.** At the default window width the holder's clamping labels were cut, the Machines panel squeezed its stations table until tool names and "Empty" wrapped a letter to a line, the tool page cut its right column, and the Library wrapped a cutter identifier. The clamping fields now take two rows. The Machines panel and the tool page put their two columns one above the other when the window is narrow (`ViewThatFits`). The Library's material column is narrower and the identifier stays on one line. A measurement's evidence digest has its own line on the tool page.
+
+What was checked, on 2026-12-12, by the smoke test (`macos/HarnessSmokeTest.swift`, run by `scripts/test_mac_app.sh`):
+
+- `toolDefinitionRules`: each draft's problems and spec JSON exactly, as sorted-key text. A point angle typed for a drill is not sent for a flat cutter, and comes back when the kind is changed back. Holder rows are sent as typed. A capacity starts from the one in force. Cutting data with and without its optional fields. Practices sorted by id. The measure arguments with `--evidence`, and an evidence file's media type (`.pdf` gives `application/pdf`; no extension gives `application/octet-stream`).
+- The tool flow sends each form's command to a real hub through the client, with one refusal each, compared with the hub's words: a bull-nose with no corner radius ("Refused: cutter corner_radius_mm is not valid: a bull-nose must declare its corner radius."), then defined with one; `em6` defined with the hub's summary, then refused when defined again; a holder body that ends short of the gauge line refused, then defined; a manual capacity of 4 stations, with the hub's three findings for the undeclared limits, then the same capacity refused; declared cutting data that names a practice refused, then recorded without one; the shop's practices read (none), and a read as an unknown tenant refused. These replace the raw spec files the tool flow sent before.
+- A measurement with evidence: the digest `add-artifact` gives for the file (the same bytes give the same digest) is the one the measurement names, and `tooling show` lists it on that measurement. A measurement of an unknown tool with evidence is refused.
+- The smoke test calls drafts and client methods that did not exist before, so it does not build without the change.
+
+How D differs from the plan:
+
+- Record cutting data is on the Library tab too, with a cutter picker, not only on a tool's page.
+- The capacity sheet starts from the capacity in force, when there is one.
+- Define cutter and Define holder are disabled while the identifier is already in the library, with a line that says so, as the new assembly and product sheets do. The hub still refuses a second definition, and the smoke test shows it.
+
+Looked at on 2026-12-12, by the same scratch hook in a separately signed test copy as steps B and C, on a seeded review workspace (machine `mill-1` with a capacity, cutter `em10`, holder `bt30-er`, and tool `em10-a`, measured and loaded in T1). The hook opens the route, the tab and the sheet and fills the fields; for the refusal and the results it also presses the sheet's action itself. No real button was clicked. The screen was in use, so the app drew its windows offscreen (`cacheDisplay`) and each sheet was placed over its window afterwards. The screenshots are under `.claude/review/jobs-section/` in the worktree and are not committed. Each is in Studio light and dark (`-studio-light.png` and `-studio-dark.png`) unless one is named:
+
+- Each sheet: `tool-form-define-cutter`, `tool-form-define-holder`, `tool-form-capacity`, `tool-form-cutting-data` and `tool-form-measure-evidence`.
+- A refusal in a sheet: `tool-form-define-cutter-refusal`, with the hub's corner radius refusal under the form.
+- After sending: `tools-library-cutter-defined-studio-light.png` (the banner "Defined cutter em6: flat 6 mm, 3 flute(s)." and `em6` in the table); `tool-page-evidence-recorded` (measurement 2 with "Evidence 3daa993be4bb8ebf", the first 16 characters of the file's SHA-256); `tool-page-cutting-data-studio-dark.png` (the recorded entry, labelled declared, on the tool page).
+- The tabs after the fixes: `tools-tab`, `tools-library`, `tools-machines`, and `tools-machines-lower-studio-light.png`.
+
+Not looked at: the evidence chooser's file panel; the practice picker with a practice in force (the review shop has none); a holder with many rows; the other themes; the minimum window size.
+
 ## Build order
 
 Four steps, each one or more commits, each ending in a proof. Step A is built in two halves, A1 and A2, each with its own proof. Every step's tests include its refusals, each with a useful message, and fail without the change.
@@ -615,12 +646,15 @@ These would hold for what is designed here.
 - **Phase 4 limits of `harness-cam` stand:** the tool axis is +Z, four 3-axis strategies, ISO dialect only, no coolant, canned cycles, arcs or dwell, no check against a real controller.
 - **Compile stops at the first problem**, so an imported job with several mistakes shows one at a time.
 - **Every edit means a full run.** Any change gives a new manifest digest, and verification is most of the cost.
+- **Evidence is two hub commands.** The Measure sheet stores the file, then sends the measurement with its digest. If the hub refuses the measurement, the stored file stays in the shop and nothing names it. Storing the same file again gives the same digest.
+- **The tool forms check syntax only.** Which kinds take a corner radius, point angle or tip diameter is a hint in the form; the hub decides. A tip field hidden for a kind is not sent.
+- **The practice picker is not filtered.** It lists every practice in force in the shop, whatever the cutter, material or machine. The hub checks the one named.
 
 ## Not built
 
 | Piece | Depends on |
 |---|---|
-| Steps A2 and D: stock and fixture records, acceptances, approvals, qualification, the gate, export and the tool forms | Mario's approval of this design; A2 next |
+| Step A2: stock and fixture records, acceptances, approvals, qualification, the gate and export | Mario's approval of this design; A2 next |
 | The rest of step C: the stored sheet at release, `job.setup_sheet` returning it after release, its `sheet_digest` tied to `job_released`, the stock and fixture record facts and the release time and approver on the sheet, and the smoke test's read after release | A2 |
 | The rest of step B: the Gate tab, Accept finding, Approve, Record qualification step, Declare stock and Declare fixture sheets, Export G-code, and their smoke test steps and screenshots | A2 |
 | Key settings per operation and a fixture's frame on the Declaration tab | A small change to `job show` and the tab |
