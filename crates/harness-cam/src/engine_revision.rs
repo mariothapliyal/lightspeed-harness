@@ -33,6 +33,13 @@ pub const ENGINE_REVISIONS: &[(u32, &str)] = &[
         4,
         "d61ef3ebcd46dfb2f8e8c8866bb93bd9cc88e85729f1bf339d97e4643f681f77",
     ),
+    // Every release gate failure names its condition (`gate.rs`): the
+    // condition field and the posted dialect and release record kinds.
+    // No output of a run changed.
+    (
+        5,
+        "f26d455991683984fb5afe5764d59225d35b1b02566d08458bac734e1e96ecd5",
+    ),
 ];
 
 /// The engine revision in force: the last entry of [`ENGINE_REVISIONS`].
