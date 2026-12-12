@@ -882,10 +882,39 @@ fn lsh_job_gate_answers_condition_by_condition_and_passes_once_every_record_is_i
     }
     lsh.ok("acme", &["job", "approve", &result]);
 
+    // A blocking finding of another job in the workspace is accepted. That
+    // acceptance names another manifest, which the real gate refuses under
+    // condition 4, so the hub must not give it to this job's gate.
+    let mut weak = read_fixture("job-face-plate-weak-spindle.json");
+    weak["manifest"]["revision"] = json!(revision);
+    let weak = lsh.write("weak.json", &weak);
+    lsh.ok("acme", &["job", "import", &weak]);
+    let (code, weak) = lsh.run("acme", &["job", "run", "job-face-plate-weak"]);
+    assert_eq!(code, NOT_PASSED, "{weak:#}");
+    let weak = weak["metadata"]["result"].as_str().unwrap().to_owned();
+    let (_, read) = lsh.run("acme", &["job", "result", &weak]);
+    let finding = read["metadata"]["findings"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    lsh.ok(
+        "acme",
+        &[
+            "job",
+            "accept-finding",
+            &weak,
+            &finding,
+            "--reason",
+            "A finishing pass at low load; checked by hand.",
+        ],
+    );
+
     // Every record in place: the gate passes, and exits 0.
     let before = lsh.ok("acme", &["verify"]);
     let gate = lsh.ok("acme", &["job", "gate", &result]);
     assert_eq!(gate["metadata"]["passed"], true, "{gate:#}");
+    assert_eq!(gate["metadata"]["acceptances"], json!([]));
+    assert_eq!(gate["metadata"]["state"], "passed");
     assert!(failed_conditions(&gate).is_empty());
     for check in gate["metadata"]["before_gate"].as_array().unwrap() {
         assert_eq!(check["state"], "passed", "{check:#}");
