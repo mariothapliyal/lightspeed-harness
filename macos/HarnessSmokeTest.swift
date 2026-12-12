@@ -51,10 +51,12 @@ struct HarnessSmokeTest {
         dimensionRules()
         shopDraftRules()
         themeRules()
+        jobModelRules()
 
         let app = URL(fileURLWithPath: CommandLine.arguments[1])
         let root = URL(fileURLWithPath: CommandLine.arguments[2])
         let stlFixture = URL(fileURLWithPath: CommandLine.arguments[3])
+        let jobFixtures = URL(fileURLWithPath: CommandLine.arguments[4], isDirectory: true)
         let harness = Harness(
             executable: app.appendingPathComponent("Contents/MacOS/lsh"),
             storage: root.appendingPathComponent("Lightspeed data")
@@ -136,8 +138,9 @@ struct HarnessSmokeTest {
                      "An open mesh should return a failed inspection report, not a refusal")
 
         try workspaceFlow(app: app, root: root, step: step)
+        try jobFlow(app: app, root: root, fixtures: jobFixtures)
 
-        print("Packaged harness passed STEP, STL, refusal, failed-inspection, workspace, product and tool smoke tests.")
+        print("Packaged harness passed STEP, STL, refusal, failed-inspection, workspace, product, tool and job smoke tests.")
     }
 
     /// Runs a call that the hub must refuse and gives the refusal's summary. Any other error goes on up.
@@ -917,11 +920,147 @@ struct HarnessSmokeTest {
         let row = ToolRow(json: .object(["assembly": .string("t9"), "dismantled": .bool(true), "station": .number(2), "machine": .string("m")]))
         precondition(row.placeText == "Dismantled" && ToolRow(json: .object(["assembly": .string("t8")])).placeText == "Not loaded",
                      "Where a tool is reads from the hub's fields")
+        measure.evidence = "ab12"
+        precondition(measure.options == [.value("gauge-length", "70.01"), .value("method", "presetter"), .value("instrument", "PS-1"),
+                                         .value("evidence", "ab12"), .value("note", "-reset after crash")],
+                     "Evidence goes as the stored file's digest")
+        precondition(ToolMeasureDraft.evidenceMediaType(URL(fileURLWithPath: "/x/print.pdf")) == "application/pdf"
+                     && ToolMeasureDraft.evidenceMediaType(URL(fileURLWithPath: "/x/print")) == "application/octet-stream",
+                     "An evidence file is stored under the type its name gives, or as plain bytes")
+        toolDefinitionRules()
+    }
+
+    /// The define-cutter, define-holder, declare-capacity and cutting data forms: the exact
+    /// specification each sends, and the exact problems that keep it from sending.
+    /// The form facts in the shape `lsh tooling overview` gives them. `toolingFlow` checks that the
+    /// real hub gives these same facts, so the rules below are tested against the hub's own.
+    static let hubFormFacts: JSON = .object([
+        "cutter_kinds": .array([
+            ("flat", false, false, false), ("ball", false, false, false), ("bull_nose", true, false, false),
+            ("drill", false, true, false), ("spot_drill", false, true, false), ("chamfer", false, true, true),
+            ("engraving", false, true, true)
+        ].map { kind, corner, point, tip in
+            .object(["kind": .string(kind), "corner_radius": .bool(corner), "point_angle": .bool(point), "tip_diameter": .bool(tip)])
+        }),
+        "holder_body_points": .object(["fewest": .number(2), "most": .number(64)])
+    ])
+
+    static func toolDefinitionRules() {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        func text(_ json: JSON?) -> String { json.flatMap { try? encoder.encode($0) }.map { String(decoding: $0, as: UTF8.self) } ?? "nil" }
+
+        precondition(ToolFormFacts(json: nil) == nil && ToolFormFacts(json: .object([:])) == nil
+                     && ToolFormFacts(json: .object(["cutter_kinds": .array([]), "holder_body_points": .object(["fewest": .number(2), "most": .number(64)])])) == nil,
+                     "No facts, or none the app reads, are no facts")
+        guard let facts = ToolFormFacts(json: hubFormFacts) else { preconditionFailure("The hub's form facts read") }
+        precondition(facts.cutterKinds.count == 7 && facts.fewestBodyRows == 2 && facts.mostBodyRows == 64, "Every kind and the row limits are read")
+        let blind = CutterDraft(id: "em6", kind: "flat", diameter: "6", shank: "6", flutes: "3", cuttingLength: "15", overallLength: "50",
+                                substrate: "carbide")
+        precondition(blind.spec == nil && blind.problems == [noFormFacts] && !blind.takesCornerRadius && !blind.takesPointAngle,
+                     "Without the hub's facts the form sends nothing and shows no tip field: \(blind.problems)")
+
+        var cutter = CutterDraft(facts: facts)
+        precondition(cutter.spec == nil && cutter.problems == [
+            "Name the cutter with 1 to 64 characters from a to z, 0 to 9, - and _.", "Choose the kind of cutter.",
+            "Type the cutting diameter in millimetres, digits only.", "Type the shank diameter in millimetres, digits only.",
+            "Type the number of flutes as a whole number.", "Type the cutting length in millimetres, digits only.",
+            "Type the overall length in millimetres, digits only.", "Name the cutter's material, such as carbide or HSS."
+        ], "An empty cutter form names every required field and no kind is chosen: \(cutter.problems)")
+        cutter = CutterDraft(facts: facts, id: "em6", kind: "flat", diameter: "6", shank: "6", flutes: "3", cuttingLength: "15", overallLength: " 50 ",
+                             pointAngle: "118", substrate: " carbide ", coating: "  ")
+        precondition(text(cutter.spec) == #"{"cutting_length_mm":15,"diameter_mm":6,"flutes":3,"kind":"flat","overall_length_mm":50,"shank_diameter_mm":6,"substrate":"carbide"}"#,
+                     "A flat cutter sends its fields trimmed, leaves out blank optionals and the point angle it does not take: \(text(cutter.spec))")
+        cutter.kind = "drill"
+        precondition(cutter.spec?["point_angle_deg"] == .number(118) && cutter.spec?["kind"] == .string("drill"),
+                     "A drill sends the point angle typed earlier")
+        cutter.kind = "chamfer"
+        cutter.tipDiameter = "0.2"
+        cutter.cornerRadius = "1"
+        precondition(cutter.spec?["tip_diameter_mm"] == .number(0.2) && cutter.spec?["corner_radius_mm"] == nil,
+                     "A chamfer sends a tip diameter and no corner radius")
+        cutter.kind = "bull_nose"
+        cutter.cornerRadius = ""
+        precondition(cutter.spec != nil && cutter.spec?["corner_radius_mm"] == nil && cutter.spec?["point_angle_deg"] == nil,
+                     "Whether a bull-nose needs its corner radius is the hub's rule, not the form's")
+        cutter.flutes = "2.5"
+        cutter.reach = "20"
+        cutter.mass = "12g"
+        precondition(cutter.spec == nil && cutter.problems == ["Type the number of flutes as a whole number.",
+                                                               "Type the mass in grams, digits only, or leave it empty."],
+                     "Only syntax is checked: reach without a neck goes to the hub: \(cutter.problems)")
+
+        let blindHolder = HolderDraft(id: "er20", kind: "collet_chuck", interface: "ISO20", clampMin: "1", clampMax: "13", projection: "40",
+                                      body: [HolderBodyRow(z: "0", radius: "10"), HolderBodyRow(z: "40", radius: "16")])
+        precondition(blindHolder.spec == nil && blindHolder.problems == [noFormFacts] && !blindHolder.canAddRow && !blindHolder.canRemoveRow,
+                     "Without the hub's facts the holder form sends nothing and changes no rows: \(blindHolder.problems)")
+        var holder = HolderDraft(facts: facts)
+        precondition(holder.body.count == 2 && holder.spec == nil && holder.problems == [
+            "Name the holder with 1 to 64 characters from a to z, 0 to 9, - and _.", "Choose the kind of holder.",
+            "Name the spindle interface, such as BT30.", "Type the smallest shank it clamps in millimetres, digits only.",
+            "Type the largest shank it clamps in millimetres, digits only.", "Type the projection to the gauge line in millimetres, digits only.",
+            "Body row 1: type z and radius in millimetres, digits only.", "Body row 2: type z and radius in millimetres, digits only."
+        ], "An empty holder form starts with two empty body rows: \(holder.problems)")
+        precondition(!holder.canRemoveRow && holder.canAddRow, "A holder body keeps at least two rows")
+        holder = HolderDraft(facts: facts, id: "er20", kind: "collet_chuck", interface: "ISO20", clampMin: "1", clampMax: "13", projection: "40",
+                             body: [HolderBodyRow(z: "40", radius: "16"), HolderBodyRow(z: "0", radius: "10")])
+        precondition(text(holder.spec) == #"{"body":[{"radius_mm":16,"z_mm":40},{"radius_mm":10,"z_mm":0}],"clamp_max_mm":13,"clamp_min_mm":1,"interface":"ISO20","kind":"collet_chuck","projection_mm":40}"#,
+                     "Body rows go in the order typed, never sorted: \(text(holder.spec))")
+        holder.body.swapAt(0, 1)
+        holder.minGrip = "12"
+        precondition(holder.spec?["body"] == .array([.object(["z_mm": .number(0), "radius_mm": .number(10)]),
+                                                     .object(["z_mm": .number(40), "radius_mm": .number(16)])])
+                     && holder.spec?["min_grip_mm"] == .number(12), "The least grip is sent when typed")
+        holder.body.append(HolderBodyRow(z: "50", radius: "x"))
+        precondition(holder.canRemoveRow && holder.problems == ["Body row 3: type z and radius in millimetres, digits only."],
+                     "A row that does not read is named by its number")
+        holder.body = Array(repeating: HolderBodyRow(z: "1", radius: "1"), count: facts.mostBodyRows)
+        precondition(!holder.canAddRow && facts.mostBodyRows == 64, "A holder body has at most 64 rows, as the hub says")
+
+        var capacity = CapacityDraft()
+        precondition(capacity.spec == nil && capacity.problems == ["Say how tools reach the spindle.", "Type the number of stations as a whole number."],
+                     "No changer is chosen until the person chooses: \(capacity.problems)")
+        capacity = CapacityDraft(changer: "manual", stations: "4", interface: " ")
+        precondition(text(capacity.spec) == #"{"changer":"manual","stations":4}"#, "Each limit left empty stays undeclared: \(text(capacity.spec))")
+        capacity.maxGauge = "120.5"
+        capacity.maxMass = "heavy"
+        precondition(capacity.problems == ["Type the heaviest tool in grams, digits only, or leave it empty."], "A limit that does not read is refused before sending")
+        let declared = ToolMachine(json: .object(["machine": .string("m"), "capacity": .object(["spec": .object([
+            "changer": .string("automatic"), "stations": .number(12), "max_gauge_length_mm": .number(120.5), "spindle_interface": .string("BT30")
+        ])])]))
+        let again = CapacityDraft(current: declared)
+        precondition(text(again.spec) == #"{"changer":"automatic","max_gauge_length_mm":120.5,"spindle_interface":"BT30","stations":12}"#,
+                     "Declaring again starts from the capacity in force, as the hub lists it: \(text(again.spec))")
+        precondition(CapacityDraft(current: ToolMachine(json: .object(["machine": .string("m"), "capacity": .null]))) == CapacityDraft(),
+                     "A machine with no capacity starts from an empty form")
+
+        var data = CuttingDataDraft()
+        precondition(data.spec == nil && data.problems == [
+            "Name the material, such as 6061-T6.", "Say where the data came from: declared, simulated or measured.",
+            "Say where it came from in words, such as a catalogue page.", "Type the spindle speed in rpm, digits only.",
+            "Type the feed in mm/min, digits only.", "Type the plunge feed in mm/min, digits only."
+        ], "An empty cutting data form names every required field: \(data.problems)")
+        data = CuttingDataDraft(material: "6061-T6", truth: "declared", source: "Maker catalogue p. 12", rpm: "18000", feed: "1200", plunge: "300", stepdown: "0.5")
+        precondition(text(data.spec) == #"{"feed_mm_min":1200,"material":"6061-T6","plunge_mm_min":300,"source":"Maker catalogue p. 12","spindle_rpm":18000,"stepdown_mm":0.5,"truth":"declared"}"#,
+                     "Cutting data for any machine names no machine and no practice: \(text(data.spec))")
+        data.machine = "mill-1"
+        data.practice = "p-face"
+        precondition(data.spec?["machine"] == .string("mill-1") && data.spec?["practice"] == .string("p-face"),
+                     "A machine and a practice are sent when chosen; whether a declared entry may name a practice is the hub's rule")
+
+        let practices = PracticeChoice.list(.object([
+            "p2": .object(["statement": .string("Climb mill"), "subject": .string("strategy"), "evidence": .string("simulated")]),
+            "p1": .object(["statement": .string("Use 3 flutes"), "subject": .string("tool"), "evidence": .string("measured")])
+        ]))
+        precondition(practices.map(\.id) == ["p1", "p2"] && practices[0].evidence == "measured" && practices[1].statement == "Climb mill",
+                     "Practices are listed in identifier order, none left out")
     }
 
     /// The Tools section's commands, run as the shop against the real hub.
     static func toolingFlow(shop: HarnessClient, root: URL) throws {
         var overview = ToolsOverview(metadata: try shop.toolingOverview().metadata)
+        precondition(overview.forms != nil && overview.forms == ToolFormFacts(json: hubFormFacts),
+                     "The hub gives the form facts the form rules were checked with: \(String(describing: overview.forms))")
         precondition(overview.tools.isEmpty && overview.machine("example-mill")?.hasCapacity == false
                      && overview.machine("example-mill")?.findings.first?.contains("No tool capacity") == true,
                      "An empty library lists the declared machine with no capacity: \(overview)")
@@ -930,18 +1069,59 @@ struct HarnessSmokeTest {
             try JSONEncoder().encode(json).write(to: file)
             return file.path
         }
-        _ = try shop.command(["tooling", "define-cutter"], positionals: ["em6", try write("em6", .object([
-            "kind": .string("flat"), "diameter_mm": .number(6), "shank_diameter_mm": .number(6), "flutes": .number(3),
-            "cutting_length_mm": .number(15), "overall_length_mm": .number(50), "substrate": .string("carbide")
-        ]))])
-        _ = try shop.command(["tooling", "define-holder"], positionals: ["er20", try write("er20", .object([
-            "kind": .string("collet_chuck"), "interface": .string("ISO20"), "clamp_min_mm": .number(1), "clamp_max_mm": .number(13),
-            "projection_mm": .number(40), "body": .array([.object(["z_mm": .number(0), "radius_mm": .number(10)]),
-                                                         .object(["z_mm": .number(40), "radius_mm": .number(16)])])
-        ]))])
-        _ = try shop.command(["tooling", "declare-capacity"], positionals: ["example-mill", try write("capacity", .object([
-            "changer": .string("manual"), "stations": .number(4)
-        ]))])
+        let specFile = { (name: String, spec: JSON?) -> URL in
+            guard let spec else { preconditionFailure("The \(name) form should read") }
+            return URL(fileURLWithPath: try write(name, spec))
+        }
+        // Each form's command, as the app sends it, with one refusal from the hub each.
+        let facts = overview.forms
+        var bullNose = CutterDraft(facts: facts, id: "bn6", kind: "bull_nose", diameter: "6", shank: "6", flutes: "4", cuttingLength: "15",
+                                   overallLength: "50", substrate: "carbide")
+        let noCorner = try refusal("A bull-nose with no corner radius is refused by the hub") {
+            try shop.defineCutter(bullNose.id, spec: specFile("bn6", bullNose.spec))
+        }
+        precondition(noCorner == "Refused: cutter corner_radius_mm is not valid: a bull-nose must declare its corner radius.",
+                     "The hub's refusal is given word for word: \(noCorner)")
+        bullNose.cornerRadius = "0.5"
+        let definedBullNose = try shop.defineCutter(bullNose.id, spec: specFile("bn6", bullNose.spec))
+        precondition(definedBullNose.metadata["cutter"]?.string == "bn6", "A bull-nose with its corner radius is defined")
+        let em6 = CutterDraft(facts: facts, id: "em6", kind: "flat", diameter: "6", shank: "6", flutes: "3", cuttingLength: "15",
+                              overallLength: "50", substrate: "carbide")
+        let defined = try shop.defineCutter(em6.id, spec: specFile("em6", em6.spec))
+        precondition(defined.summary == "Defined cutter em6: flat 6 mm, 3 flute(s).", "The hub's summary: \(defined.summary)")
+        let redefined = try refusal("A cutter id cannot be defined twice") { try shop.defineCutter(em6.id, spec: specFile("em6", em6.spec)) }
+        precondition(redefined.contains("cutter em6 is already defined; a changed definition needs a new id"), "Refused: \(redefined)")
+        var er20 = HolderDraft(facts: facts, id: "er20", kind: "collet_chuck", interface: "ISO20", clampMin: "1", clampMax: "13", projection: "40",
+                               body: [HolderBodyRow(z: "0", radius: "10"), HolderBodyRow(z: "35", radius: "16")])
+        let short = try refusal("A body that does not reach the gauge line is refused") {
+            try shop.defineHolder(er20.id, spec: specFile("er20", er20.spec))
+        }
+        precondition(short.contains("must start at z 0 (the face) and end at z equal to projection_mm (the gauge line)"), "Refused: \(short)")
+        er20.body[1].z = "40"
+        _ = try shop.defineHolder(er20.id, spec: specFile("er20", er20.spec))
+        let manual = CapacityDraft(changer: "manual", stations: "4")
+        let declaredCapacity = try shop.declareCapacity(machine: "example-mill", spec: specFile("capacity", manual.spec))
+        precondition(declaredCapacity.findings.count == 3 && declaredCapacity.findings.allSatisfy { $0.hasPrefix("No ") && $0.hasSuffix(" limit is declared, so none is checked.") },
+                     "Each limit left undeclared comes back as a finding of the hub's: \(declaredCapacity.findings)")
+        let same = try refusal("The same capacity twice is refused") {
+            try shop.declareCapacity(machine: "example-mill", spec: specFile("capacity", manual.spec))
+        }
+        precondition(same.contains("the same capacity for example-mill is already current"), "Refused: \(same)")
+        var data = CuttingDataDraft(material: "6061-T6", machine: "example-mill", truth: "declared", source: "Maker catalogue p. 12",
+                                    practice: "p-face", rpm: "18000", feed: "1200", plunge: "300")
+        let named = try refusal("Declared data cannot name a practice") {
+            try shop.recordCuttingData(cutter: "em6", spec: specFile("data", data.spec))
+        }
+        precondition(named.contains("declared data cannot name practice p-face"), "Refused: \(named)")
+        data.practice = ""
+        _ = try shop.recordCuttingData(cutter: "em6", spec: specFile("data", data.spec))
+        let practices = PracticeChoice.list(try shop.researchPractices())
+        precondition(practices.isEmpty, "The shop has no practice in force, and the read says so")
+        let otherTenant = try refusal("Practices are read only with a known identity") {
+            _ = try shop.with(tenant: "Bad Tenant").researchPractices()
+            return try shop.toolingOverview()
+        }
+        precondition(otherTenant.hasPrefix("Refused:"), "A refused read is given as the hub's refusal: \(otherTenant)")
         let draft = AssemblyDraft(id: "t1", cutter: "em6", serial: "em6-001", holder: "er20", stickOut: "30",
                                   gaugeTolerance: "0.05", diameterTolerance: "0.02")
         guard let spec = draft.spec else { preconditionFailure("The assembly draft should read: \(draft.problems)") }
@@ -975,6 +1155,19 @@ struct HarnessSmokeTest {
         precondition(history.count == 2 && history[0]["within_tolerance"]?.bool == false && history[1]["note"]?.string == "-after reset"
                      && shown["standing"]?["usable"]?.bool == true && shown["may_become"]?.strings == ["worn", "broken", "retired"],
                      "Show gives each measurement's verdict and the statuses the cutter may take: \(shown.prettyText)")
+        // The Measure sheet's evidence: the file is stored in the shop, then the measurement names it.
+        let printout = root.appendingPathComponent("presetter-t1.pdf")
+        try Data("%PDF-1.4\npresetter PS-1, t1, gauge 70.012 mm\n".utf8).write(to: printout)
+        let evidenced = try shop.measureTool("t1", ToolMeasureDraft(gauge: "70.012", method: "presetter", instrument: "PS-1"), evidence: printout)
+        let digest = try shop.addArtifact(printout, mediaType: "application/pdf")
+        precondition(evidenced.artifacts == [digest], "The measurement names the stored file's digest: \(evidenced.artifacts)")
+        let withEvidence = try shop.toolingShow("t1").metadata["measurements"]?.array ?? []
+        precondition(withEvidence.count == 3 && withEvidence[2]["evidence"]?.string == digest && withEvidence[2]["within_tolerance"]?.bool == true,
+                     "The tool's page shows the evidence digest on the measurement: \(withEvidence.last?.prettyText ?? "")")
+        let unknown = try refusal("A measurement of an unknown tool is refused, evidence or not") {
+            try shop.measureTool("t404", ToolMeasureDraft(gauge: "70", method: "manual", instrument: "rule"), evidence: printout)
+        }
+        precondition(unknown.contains("t404"), "The refusal names the tool: \(unknown)")
         let twice = try refusal("A loaded tool cannot be loaded again") { try shop.loadTool("t1", machine: "example-mill", station: 3) }
         precondition(twice.contains("already in station 2"), "The refusal says where it is: \(twice)")
         let used = try shop.recordToolUse(serial: "em6-001", ToolAmountDraft(minutes: "12.5", count: "3", text: "-first job"))
@@ -1000,5 +1193,325 @@ struct HarnessSmokeTest {
                      "A dismantled tool frees its station and its cutter")
         let replayed = try shop.verify()
         precondition(replayed.ok, "The shop log replays with the tool records")
+    }
+
+    /// What the job models read from the hub's JSON, before any hub is asked.
+    static func jobModelRules() {
+        precondition(JobText.of(.object(["value": .number(75.01), "unit": .string("mm"), "text": .string("75.01 mm")])) == "75.01 mm",
+                     "A quantity shows the hub's own text")
+        precondition(JobText.of(.number(32)) == "32" && JobText.of(.string("G54")) == "G54" && JobText.of(.string("")) == "—"
+                     && JobText.of(nil) == "—" && JobText.of(.null) == "—", "Plain values show as they are; an empty one as a dash")
+        let allowed = [JobAllowed(json: .object(["action": .string("run"), "allowed": .bool(true), "reason": .null])),
+                       JobAllowed(json: .object(["action": .string("recheck"), "allowed": .bool(false), "reason": .string("No.")]))]
+        precondition(JobAllowed.find("run", in: allowed)?.allowed == true && JobAllowed.find("recheck", in: allowed)?.reason == "No."
+                     && JobAllowed.find("export", in: allowed) == nil, "An action the hub did not list is not offered")
+        let row = JobRow(json: .object(["job": .string("j1"), "latest_result": .null, "versions": .number(2)]))
+        precondition(row.latestResult == nil && row.versions == 2 && row.machine == nil, "A job never run has no latest result")
+        let imported = Data(#"{"seq":5,"kind":{"type":"job","record":{"kind":"job_imported","job":"face-01"}}}"#.utf8)
+        let ran = Data(#"{"seq":6,"kind":{"type":"job","record":{"kind":"job_pipeline_recorded","result":"ab","content":{"job":"face-01"}}}}"#.utf8)
+        let rechecked = Data(#"{"seq":7,"kind":{"type":"job","record":{"kind":"job_pipeline_rechecked","result":"abcdef0123456789","agreed":false}}}"#.utf8)
+        precondition(LedgerEvent(line: imported)?.title == "Imported job face-01" && LedgerEvent(line: imported)?.category == .design,
+                     "A job import reads as a sentence and files under Design")
+        precondition(LedgerEvent(line: ran)?.title == "Ran job face-01" && LedgerEvent(line: ran)?.category == .evidence,
+                     "A pipeline result reads as a sentence and files under Evidence")
+        precondition(LedgerEvent(line: rechecked)?.title == "Rechecked job result abcdef01: a digest differed", "A recheck says whether it agreed")
+
+        // Plain numbers are printed exactly as the hub sent them: no rounding, no grouping.
+        precondition(JobText.mm(.number(0.0125)) == "0.0125 mm" && JobText.of(.number(12.0004)) == "12.0004"
+                     && JobText.numbers(.array([.number(12.0004), .number(0), .number(-5)])) == "12.0004, 0, -5"
+                     && JobText.of(.number(12345.5)) == "12345.5" && JobText.numbers(nil) == "—",
+                     "Tolerance figures and corners are the hub's numbers, exactly")
+        precondition(JobText.count(.array([.string("a"), .string("b")])) == "2" && JobText.count(.array([])) == "0"
+                     && JobText.count(nil) == "—" && JobText.count(.null) == "—", "A list the hub did not send is a dash, not zero")
+
+        // A result that stopped part way, in the shape `lsh job result` gives it.
+        let stage = { (id: String, state: String, text: String?) -> JSON in
+            .object(["stage": .string(id), "title": .string(id.capitalized), "state": .string(state),
+                     "text": text.map { .string($0) } ?? .null, "digest": .null])
+        }
+        let stopped = JobResult(metadata: .object([
+            "result": .string("r1"), "state": .string("stopped"), "passed": .bool(false),
+            "stages": .array([stage("compile", "done", nil), stage("plan", "stopped", "the tool cannot reach the floor"),
+                              stage("verify", "not_reached", nil)]),
+            "findings": .array([.object(["id": .string("f1"), "stage": .string("stage5_plan"), "severity": .string("uncertain"),
+                                         "code": .string("target_leftover"), "cannot_accept": .bool(true),
+                                         "cannot_accept_text": .string("An uncertain finding cannot be accepted. Change the job so it does not arise.")])]),
+            "findings_truncated": .bool(true), "finding_counts": .object(["blocking": .number(1000), "uncertain": .number(1)]),
+            "reports": .object(["stage5": .object(["scope": .string("whole_stock")])]),
+            "tool_check": .object(["at_run": .object(["status": .string("failed"), "status_text": .string("Not every library tool is ready on m1"),
+                                                      "machine": .string("m1"), "reasons": .array([.string("machine m1 has no tool capacity declared")]),
+                                                      "tools": .array([])]),
+                                   "now": .object(["status": .string("unknown"), "status_text": .string("No shop is set.")])]),
+            "engine": .number(2), "engine_current": .bool(false)
+        ]))
+        precondition(stopped.stages.map(\.state) == ["done", "stopped", "not_reached"]
+                     && stopped.stages[1].text == "the tool cannot reach the floor" && stopped.stages[2].text == nil,
+                     "A stopped stage keeps the hub's reason; the ones after it are not reached")
+        precondition(stopped.findingsTruncated && stopped.blocking == 1000 && stopped.uncertain == 1
+                     && stopped.findings.first?.cannotAccept == true
+                     && stopped.findings.first?.cannotAcceptText == "An uncertain finding cannot be accepted. Change the job so it does not arise.",
+                     "A cut finding list and an uncertain finding read as the hub sent them")
+        precondition(stopped.engine == 2 && stopped.engineCurrent == false, "An older engine's result reads as not current")
+        precondition(stopped.mismatchesText == "—" && stopped.disagreementsText == "—",
+                     "A comparison that never ran reads as a dash, not as zero mismatches")
+        precondition(stopped.toolCheckAtRun.reasons == ["machine m1 has no tool capacity declared"] && stopped.toolCheckAtRun.tools.isEmpty
+                     && stopped.toolCheckNow.reasons.isEmpty && stopped.toolCheckNow.status == "unknown",
+                     "A tool check that failed as a whole keeps the hub's reason")
+    }
+
+    /// The Jobs section's client calls against the real hub: the shop's tool library and a part
+    /// revision as the job fixtures name them, then import, list, show, run, result, recheck and the
+    /// setup sheet, a refused import, a re-measure the sheet flags, and a run stopped by its own
+    /// cancel token while a read on another client goes on.
+    static func jobFlow(app: URL, root: URL, fixtures: URL) throws {
+        let workspace = HarnessClient(
+            executable: app.appendingPathComponent("Contents/MacOS/lsh"),
+            root: root.appendingPathComponent("Job data"), tenant: "acme", actor: "mario", shop: "shop"
+        )
+        let shop = workspace.with(tenant: "shop")
+        let records = try JSON.parse(Data(contentsOf: fixtures.appendingPathComponent("job-shop-records.json")))
+        let write = { (name: String, json: JSON) -> URL in
+            let file = root.appendingPathComponent("job-\(name).json")
+            try JSONEncoder().encode(json).write(to: file)
+            return file
+        }
+        _ = try shop.declareMachineProfile(write("mill", .object([
+            "name": .string("mill-1"), "travel_mm": .array([.number(300), .number(200), .number(150)]),
+            "materials": .array([.string("6061-T6")]),
+            "tools": .array([.object(["diameter_mm": .number(10), "reach_mm": .number(30)])])
+        ])))
+        _ = try shop.command(["tooling", "define-cutter"], positionals: ["em10", try write("em10", records["cutter"] ?? .null).path])
+        _ = try shop.command(["tooling", "define-holder"], positionals: ["bt30-er", try write("bt30", records["holder"] ?? .null).path])
+        _ = try shop.assembleTool("em10-a", spec: try write("em10-a", records["assembly"] ?? .null))
+        _ = try shop.command(["tooling", "declare-capacity"], positionals: ["mill-1", try write("capacity", .object([
+            "changer": .string("automatic"), "stations": .number(6), "spindle_interface": .string("BT30")
+        ])).path])
+        _ = try shop.loadTool("em10-a", machine: "mill-1", station: 1)
+        let measured = records["measurement"] ?? .null
+        _ = try shop.measureTool("em10-a", ToolMeasureDraft(
+            gauge: Format.exact(measured["gauge_length_mm"]?.double ?? 0), diameter: Format.exact(measured["diameter_mm"]?.double ?? 0),
+            method: measured["method"]?.string ?? "", instrument: measured["instrument"]?.string ?? ""))
+
+        try workspace.createPart("plate", name: "Plate")
+        let geometry = try workspace.addArtifact(fixtures.appendingPathComponent("job-plate-geometry.txt"), mediaType: "text/plain")
+        let revision = try workspace.createRevision(part: "plate", artifacts: ["geometry": geometry], material: "6061-T6", quantity: 1)
+        let passingFile = fixtures.appendingPathComponent("job-face-plate.json")
+        let passingJob = try JSON.parse(Data(contentsOf: passingFile))
+        precondition(passingJob["manifest"]?["revision"]?.string == revision, "The fixture names the revision the hub records")
+
+        let none = JobRow.list(try workspace.jobList().metadata)
+        precondition(none.isEmpty, "A new workspace has no jobs")
+        let imported = try workspace.jobImport(passingFile)
+        precondition(imported.metadata["job"]?.string == "job-face-plate-01" && imported.metadata["machine"]?.string == "mill-1",
+                     "Import names the job and its shop machine: \(imported.metadata.prettyText)")
+        let twice = try refusal("The same job file cannot be imported twice") { try workspace.jobImport(passingFile) }
+        precondition(twice == "Refused: job file is not valid: this version is already imported, as a version of job job-face-plate-01.",
+                     "The refusal is the hub's text, word for word: \(twice)")
+        let other = try refusal("A job file for another tenant is refused") {
+            try workspace.with(tenant: "elsewhere").jobImport(passingFile)
+        }
+        precondition(other.hasPrefix("Refused:"), "Another tenant's job file is refused by the hub: \(other)")
+        _ = try workspace.jobImport(fixtures.appendingPathComponent("job-face-plate-weak-spindle.json"))
+
+        var jobs = JobRow.list(try workspace.jobList().metadata)
+        precondition(jobs.map(\.id).sorted() == ["job-face-plate-01", "job-face-plate-weak"]
+                     && jobs.allSatisfy { $0.state == "imported" && $0.latestResult == nil && $0.partName == "Plate" },
+                     "Both jobs are listed as imported, with their part: \(jobs)")
+        let declared = JobDeclaration(metadata: try workspace.jobShow("job-face-plate-01").metadata)
+        precondition(declared.machine == "mill-1" && declared.versions.count == 1 && declared.versions[0].latest
+                     && declared.results.isEmpty && declared.tools.first?["source"]?.string == "library"
+                     && declared.tools.first?["station"]?.int == 1
+                     && JobText.of(declared.tools.first?["measured_gauge_length"]) == "75.01 mm"
+                     && declared.header.contains { $0.label == "Shop machine" && $0.value == "mill-1" }
+                     && declared.operations.first?["strategy_text"]?.string == "Face"
+                     && JobText.of(declared.stock["shape"]) == "Box 40 by 30 by 12 mm",
+                     "Show gives the declaration in the hub's words: \(declared)")
+        let shownAgain = try workspace.jobShow("job-face-plate-01", version: declared.version)
+        precondition(shownAgain.metadata["version"]?.string == declared.version, "A version can be named")
+
+        let ran = try workspace.jobRun("job-face-plate-01")
+        precondition(ran.checkPassed && ran.metadata["state"]?.string == "clean" && ran.metadata["tool_check"]?.string == "passed",
+                     "The sample job runs clean on the real engine: \(ran.metadata.prettyText)")
+        guard let passedID = ran.metadata["result"]?.string else { preconditionFailure("A run names its result") }
+        let passed = JobResult(metadata: try workspace.jobResult(passedID).metadata)
+        precondition(passed.passed && passed.stages.count == 7 && passed.stages.allSatisfy { $0.state == "done" && $0.digest != nil }
+                     && passed.findings.isEmpty && passed.toolCheckAtRun.status == "passed" && passed.toolCheckNow.status == "passed"
+                     && passed.toolCheckAtRun.tools.first?.expectedStation == 1 && passed.engineCurrent == true
+                     && passed.allows("run")?.allowed == true && passed.allows("recheck")?.allowed == true
+                     && passed.allows("export") == nil && JobText.of(passed.operations.first?["spindle_speed"]) == "10000 rpm"
+                     && JobText.mm(passed.library.first?["stick_out_mm"]) == "35 mm",
+                     "The result reads every stage done, the tool check passed and the engine current: \(passed)")
+
+        let weak = try workspace.jobRun("job-face-plate-weak")
+        precondition(!weak.checkPassed && weak.metadata["state"]?.string == "findings", "A result with a blocking finding exits 3")
+        guard let weakID = weak.metadata["result"]?.string else { preconditionFailure("A run names its result") }
+        let failed = JobResult(metadata: try workspace.jobResult(weakID).metadata)
+        precondition(!failed.passed && failed.blocking == 1 && failed.stateText == "Findings: 1 blocking"
+                     && failed.findings.first?.code == "spindle_power_exceeded" && failed.findings.first?.severity == "blocking"
+                     && failed.findings.first?.detail?.contains("exceeds declared spindle max_power_kw") == true
+                     && failed.findings.first?.cannotAccept == false,
+                     "The finding is the hub's, with its detail: \(failed.findings)")
+
+        precondition(passed.mismatchesText == "0" && passed.disagreementsText == "0",
+                     "A run that compared the program counts its mismatches: \(passed.reports)")
+
+        // A job that stops at compile: the stage that stopped carries the hub's reason, the rest are
+        // not reached, and the checks that never ran read as dashes.
+        guard case .object(var stopping) = passingJob, case .object(var stoppingManifest) = stopping["manifest"] ?? .null,
+              case .object(var limits) = stoppingManifest["spindle_limits"] ?? .null else {
+            preconditionFailure("The fixture is a wrapped job file with spindle limits")
+        }
+        stoppingManifest["job_id"] = .string("job-face-plate-stops")
+        limits["min_rpm"] = .number(50000)
+        stoppingManifest["spindle_limits"] = .object(limits)
+        stopping["manifest"] = .object(stoppingManifest)
+        _ = try workspace.jobImport(write("stops", .object(stopping)))
+        let stoppedRun = try workspace.jobRun("job-face-plate-stops")
+        precondition(!stoppedRun.checkPassed && stoppedRun.metadata["state"]?.string == "stopped", "A run that stops is recorded and not passed")
+        guard let stoppedID = stoppedRun.metadata["result"]?.string else { preconditionFailure("A run names its result") }
+        let stoppedResult = JobResult(metadata: try workspace.jobResult(stoppedID).metadata)
+        precondition(stoppedResult.stages.first?.state == "stopped" && stoppedResult.stages.first?.text?.contains("spindle") == true
+                     && stoppedResult.stages.dropFirst().allSatisfy { $0.state == "not_reached" && $0.text == nil && $0.digest == nil }
+                     && stoppedResult.operations.isEmpty && stoppedResult.mismatchesText == "—" && stoppedResult.disagreementsText == "—",
+                     "A stopped result reads as the hub recorded it: \(stoppedResult.stages)")
+
+        // The grid cap and the work cap refuse before the engine runs, in the hub's words.
+        guard case .object(var coarse) = passingJob, case .object(var coarseManifest) = coarse["manifest"] ?? .null,
+              case .object(var stock) = coarseManifest["stock"] ?? .null else {
+            preconditionFailure("The fixture is a wrapped job file with a stock")
+        }
+        coarseManifest["job_id"] = .string("job-face-plate-grid")
+        stock["divisions"] = .array([.number(200), .number(200), .number(200)])
+        coarseManifest["stock"] = .object(stock)
+        coarse["manifest"] = .object(coarseManifest)
+        _ = try workspace.jobImport(write("grid", .object(coarse)))
+        let gridCap = try refusal("A grid over the cap is refused") { try workspace.jobRun("job-face-plate-grid") }
+        precondition(gridCap.contains("over the cap of 2000000") && gridCap.contains("200 by 200 by 200"), "The grid cap refusal: \(gridCap)")
+        guard case .object(var fine) = passingJob, case .object(var fineManifest) = fine["manifest"] ?? .null,
+              case .array(var operations) = fineManifest["operations"] ?? .null, case .object(var face) = operations.first ?? .null,
+              case .object(var strategy) = face["strategy"] ?? .null else {
+            preconditionFailure("The fixture is a wrapped job file with a face operation")
+        }
+        fineManifest["job_id"] = .string("job-face-plate-fine")
+        strategy["stepover_mm"] = .number(0.00001)
+        face["strategy"] = .object(strategy)
+        operations[0] = .object(face)
+        fineManifest["operations"] = .array(operations)
+        fine["manifest"] = .object(fineManifest)
+        _ = try workspace.jobImport(write("fine", .object(fine)))
+        let workCap = try refusal("A job too large to plan is refused on the work cap") { try workspace.jobRun("job-face-plate-fine") }
+        precondition(workCap.contains("Work estimate") && workCap.contains("Nothing was run"), "The work cap refusal: \(workCap)")
+
+        let rechecked = try workspace.jobRecheck(passedID)
+        precondition(rechecked.checkPassed && rechecked.metadata["agreed"]?.bool == true && rechecked.metadata["engine_changed"]?.bool == false,
+                     "A recheck under the same engine agrees")
+        let withRecheck = JobResult(metadata: try workspace.jobResult(passedID).metadata)
+        precondition(withRecheck.rechecks.first?["agreed"]?.bool == true, "The result lists its recheck")
+        let unknown = try refusal("An unknown job cannot be run") { try workspace.jobRun("no-such-job") }
+        precondition(unknown.contains("no-such-job"), "The refusal names the job: \(unknown)")
+        jobs = JobRow.list(try workspace.jobList().metadata)
+        precondition(jobs.first { $0.id == "job-face-plate-01" }?.state == "clean"
+                     && jobs.first { $0.id == "job-face-plate-weak" }?.latestResult?.blocking == 1,
+                     "The list shows each job's latest result in the hub's words: \(jobs)")
+
+        // The setup sheet of the clean result, built by the hub and read through the client. There
+        // is no export yet, so it is the live sheet, marked not released.
+        let sheetReply = try workspace.jobSetupSheet(passedID)
+        let sheet = JobSetupSheet(metadata: sheetReply.metadata, findings: sheetReply.findings)
+        precondition(sheetReply.ok && !sheet.released && sheet.releaseText == "Not released: do not run"
+                     && sheet.result == passedID && sheet.job == "job-face-plate-01"
+                     && sheet.header.contains { $0.label == "Release" && $0.value == "Not released: do not run" }
+                     && sheet.stockRows.contains { $0.label == "Size" && $0.value == "40 by 30 by 12 mm" }
+                     && sheet.stockRows.contains { $0.label == "Cutting material" && $0.value == "6061-T6" }
+                     && sheet.workZeroRows.contains { $0.label == "Planned origin" && $0.value == "X 0 Y 0 Z 0 mm, in machine coordinates" }
+                     && sheet.workZeroRule.hasPrefix("Probe G54")
+                     && sheet.fixtures.map(\.id) == ["vise-jaw-front", "vise-jaw-rear"]
+                     && sheet.fixtures.first?.minText == "X -5 Y -12 Z -5 mm"
+                     && sheet.tools.count == 1 && sheet.tools[0].station == "T1" && sheet.tools[0].id == "em10-a"
+                     && sheet.tools[0].holder == "bt30-er" && sheet.tools[0].stickOut == "35 mm"
+                     && sheet.tools[0].declaredGauge == "75 mm" && sheet.tools[0].measuredAtRun == "75.01 mm (measurement 1)"
+                     && sheet.tools[0].statusAtRun == "In service" && sheet.tools[0].changed == false
+                     && sheet.operations.count == 1 && sheet.operations[0].id == "op1-face-top" && sheet.operations[0].station == "T1"
+                     && sheet.operations[0].settings.contains { $0.label == "Step-down" && $0.value == "1 mm in 2 passes (at most 1 mm)" }
+                     && sheet.atTheMachine.count == 5 && sheet.footer.contains { $0.label == "Result" && $0.value == passedID }
+                     && sheet.sheetDigest.count == 64 && sheet.findings.isEmpty,
+                     "The setup sheet is the hub's, worded and numbered by it: \(sheetReply.metadata.prettyText)")
+        let sheetAgain = JobSetupSheet(metadata: try workspace.jobSetupSheet(passedID).metadata)
+        precondition(sheetAgain.sheetDigest == sheet.sheetDigest, "The same inputs give the same sheet digest")
+        let noSheet = try refusal("A setup sheet of an unknown result is refused") {
+            try workspace.jobSetupSheet(String(repeating: "0", count: 64))
+        }
+        precondition(noSheet.hasPrefix("Refused:") && noSheet.contains("job result"), "The refusal is the hub's: \(noSheet)")
+
+        // A run that takes seconds, stopped by its own token, records nothing. A read on the
+        // workspace client meanwhile shares no token, so it is not stopped.
+        guard case .object(var slow) = passingJob, case .object(var manifest) = slow["manifest"] ?? .null else {
+            preconditionFailure("The fixture is a wrapped job file")
+        }
+        manifest["job_id"] = .string("job-face-plate-slow")
+        manifest["verification_subdivisions"] = .number(512)
+        slow["manifest"] = .object(manifest)
+        _ = try workspace.jobImport(write("slow", .object(slow)))
+        let token = ProcessCancelToken()
+        let runner = workspace.withOwnCancelToken(token)
+        precondition(workspace.cancelToken == nil && runner.cancelToken === token, "Only the run's client holds the token")
+        let outcome = OutcomeBox()
+        let finished = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            do {
+                _ = try runner.jobRun("job-face-plate-slow")
+                outcome.set("finished")
+            } catch HarnessError.cancelled {
+                outcome.set("cancelled")
+            } catch {
+                outcome.set("failed: \(error.localizedDescription)")
+            }
+            finished.signal()
+        }
+        Thread.sleep(forTimeInterval: 1.0)
+        precondition(outcome.get() == nil, "The slow run should still be running after a second")
+        let during = JobRow.list(try workspace.jobList().metadata)
+        precondition(during.count == 6 && outcome.get() == nil, "A read on another client works while the run goes on")
+        token.cancel()
+        finished.wait()
+        precondition(outcome.get() == "cancelled", "Stop ends the run: \(outcome.get() ?? "nothing")")
+        let stopped = JobDeclaration(metadata: try workspace.jobShow("job-face-plate-slow").metadata)
+        precondition(stopped.results.isEmpty, "A stopped run records nothing")
+        let after = try workspace.jobList()
+        precondition(after.ok, "The workspace client still works after the run was stopped")
+
+        // Measured again: the sheet keeps the length the program was verified with, shows the new
+        // one beside it and says the tool changed since the run.
+        _ = try shop.measureTool("em10-a", ToolMeasureDraft(gauge: "75.03", diameter: "9.995", method: "presetter", instrument: "presetter PS-1"))
+        let remeasured = try workspace.jobSetupSheet(passedID)
+        let changedSheet = JobSetupSheet(metadata: remeasured.metadata, findings: remeasured.findings)
+        precondition(changedSheet.tools.first?.measuredAtRun == "75.01 mm (measurement 1)"
+                     && changedSheet.tools.first?.measuredNow == "75.03 mm (measurement 2)"
+                     && changedSheet.tools.first?.changed == true && changedSheet.toolsChanged
+                     && changedSheet.tools.first?.changedText == "Changed since the run: em10-a was measured again. Run the job again before it is released."
+                     && changedSheet.findings.count == 1 && changedSheet.sheetDigest != sheet.sheetDigest,
+                     "A re-measure is flagged on the sheet in the hub's words: \(remeasured.metadata.prettyText)")
+
+        let replayed = try workspace.verify()
+        let shopReplayed = try shop.verify()
+        precondition(replayed.ok && shopReplayed.ok, "Both logs replay with the job records")
+    }
+}
+
+/// One outcome written by a background call and read by the test.
+private final class OutcomeBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: String?
+
+    func set(_ text: String) {
+        lock.lock()
+        value = text
+        lock.unlock()
+    }
+
+    func get() -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
     }
 }

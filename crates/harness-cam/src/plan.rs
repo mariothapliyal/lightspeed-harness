@@ -183,6 +183,85 @@ pub fn plan_job(compiled: &CompiledManifest) -> Result<PlannedJob, PlanError> {
     })
 }
 
+/// The count [`equal_z_levels`] and the pass counts below would give, as a
+/// float, so a tiny step gives a huge number instead of a saturated cast.
+fn steps(span_mm: f64, step_mm: f64) -> f64 {
+    ((span_mm / step_mm) - 1e-12).ceil().max(1.0)
+}
+
+/// An upper bound on the moves [`plan_job`] would plan, worked out from the
+/// declarations alone: no waypoint is built and nothing is solved. Every
+/// planned move comes from one waypoint, so the bound counts waypoints. It
+/// lets a caller refuse a job too large to plan before planning it.
+pub fn move_bound(compiled: &CompiledManifest) -> f64 {
+    compiled
+        .manifest()
+        .operations
+        .iter()
+        .map(|op| {
+            let top = op.heights.top_z_mm;
+            let per_op = match &op.strategy {
+                Strategy3Axis::Face {
+                    min_xy_mm,
+                    max_xy_mm,
+                    bottom_z_mm,
+                    max_stepdown_mm,
+                    stepover_mm,
+                    ..
+                } => {
+                    let levels = steps(top - bottom_z_mm, *max_stepdown_mm);
+                    let intervals = steps(max_xy_mm[1] - min_xy_mm[1], *stepover_mm);
+                    // Per level: two rapids in, the retract, the plunge, two
+                    // moves per pass and the rapid out.
+                    levels * (2.0 * (intervals + 1.0) + 5.0)
+                }
+                Strategy3Axis::PocketRect {
+                    min_xy_mm,
+                    max_xy_mm,
+                    bottom_z_mm,
+                    max_stepdown_mm,
+                    stepover_mm,
+                    axial_stock_to_leave_mm,
+                    ..
+                } => {
+                    let levels = steps(
+                        top - (bottom_z_mm + axial_stock_to_leave_mm),
+                        *max_stepdown_mm,
+                    );
+                    // The rings' half-width is at most half the pocket's span.
+                    let half = 0.5 * (max_xy_mm[0] - min_xy_mm[0]).max(max_xy_mm[1] - min_xy_mm[1]);
+                    let rings = steps(half.max(0.0), *stepover_mm);
+                    levels * (5.0 * rings + 6.0)
+                }
+                Strategy3Axis::ContourRect {
+                    bottom_z_mm,
+                    max_stepdown_mm,
+                    radial_offset_passes,
+                    axial_stock_to_leave_mm,
+                    ..
+                } => {
+                    let levels = steps(
+                        top - (bottom_z_mm + axial_stock_to_leave_mm),
+                        *max_stepdown_mm,
+                    );
+                    levels * f64::from(*radial_offset_passes) * 9.0
+                }
+                Strategy3Axis::Drill {
+                    holes_xy_mm,
+                    bottom_z_mm,
+                    peck_depth_mm,
+                    ..
+                } => {
+                    let pecks = peck_depth_mm.map_or(1.0, |peck| steps(top - bottom_z_mm, peck));
+                    holes_xy_mm.len() as f64 * (2.0 * pecks + 4.0)
+                }
+            };
+            // The return to home.
+            per_op + 2.0
+        })
+        .sum()
+}
+
 fn equal_z_levels(top_z_mm: f64, bottom_z_mm: f64, max_stepdown_mm: f64) -> (Vec<f64>, f64) {
     let depth = top_z_mm - bottom_z_mm;
     let count = ((depth / max_stepdown_mm) - 1e-12).ceil().max(1.0) as u32;

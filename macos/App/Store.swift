@@ -4,7 +4,7 @@ import Foundation
 import SwiftUI
 
 enum Route: Hashable {
-    case overview, parts, part(String), products, product(String), quotes, shop, tools, tool(String), research, activity
+    case overview, parts, part(String), products, product(String), quotes, shop, tools, tool(String), jobs, job(String), research, activity
 
     var title: String {
         switch self {
@@ -14,6 +14,7 @@ enum Route: Hashable {
         case .quotes: "Quotes"
         case .shop: "Shop"
         case .tools, .tool: "Tools"
+        case .jobs, .job: "Jobs"
         case .research: "Research"
         case .activity: "Activity"
         }
@@ -29,6 +30,15 @@ struct Banner: Identifiable, Equatable {
     var detail: String?
     /// True for the notice that a command was not started because another was still running.
     var isBusyNotice = false
+}
+
+extension Banner {
+    /// The hub's summary, with each finding as the detail. Success when `passed`, or when it is not
+    /// given and the hub found nothing.
+    init(reply: Reply, passed: Bool? = nil) {
+        self.init(kind: (passed ?? reply.findings.isEmpty) ? .success : .info, title: reply.summary,
+                  detail: reply.findings.isEmpty ? nil : reply.findings.joined(separator: " "))
+    }
 }
 
 /// Keys for settings shared between the store and the Settings window.
@@ -92,6 +102,9 @@ final class WorkspaceStore: ObservableObject {
     @Published private(set) var quoteStatus: [String: String] = [:]
     @Published private(set) var options: [String: [DesignOption]] = [:]
     @Published private(set) var busy: [String: String] = [:]
+    /// The engine runs going now, by workspace and job: each has its own cancel token, so Stop ends
+    /// only that run, and a job with the same id in another workspace is not shown as running.
+    @Published var jobRuns: [String: JobRun] = [:]
     @Published private(set) var loaded = false
     /// Why the last read of the workspace or shop failed. It stays until a read succeeds.
     @Published private(set) var readError: String?
@@ -223,6 +236,7 @@ final class WorkspaceStore: ObservableObject {
         if case .part(let id) = route, state.part(id) == nil { route = .parts }
         if case .product(let id) = route, state.products.product(id) == nil { route = .products }
         if case .tool = route { route = .tools }
+        if case .job = route { route = .jobs }
     }
 
     /// Names the data folder, tenant and shop a read is for.

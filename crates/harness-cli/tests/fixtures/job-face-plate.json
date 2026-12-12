@@ -1,0 +1,287 @@
+{
+  "format": "lightspeed-job-1",
+  "library_tools": [
+    {
+      "assembly": "em10-a",
+      "station": 1,
+      "structural_sections": [
+        {
+          "diameter_mm": 8.0,
+          "length_mm": 35.0,
+          "poissons_ratio": 0.22,
+          "youngs_modulus_gpa": 600.0
+        }
+      ]
+    }
+  ],
+  "machine": "mill-1",
+  "manifest": {
+    "dialect": {
+      "dialect_id": "iso-rs274-g54",
+      "family": "iso_rs274",
+      "feed_decimals": 1,
+      "linear_decimals": 4,
+      "post_version": "0.1.0",
+      "rotary_decimals": 4,
+      "spindle_decimals": 0,
+      "use_tool_length_comp": true,
+      "work_coordinate_code": "G54"
+    },
+    "fixtures": [
+      {
+        "allow_stock_contact": true,
+        "frame": {
+          "kind": "part"
+        },
+        "max_mm": [
+          45.0,
+          0.0,
+          7.0
+        ],
+        "min_mm": [
+          -5.0,
+          -12.0,
+          -5.0
+        ],
+        "record_id": "vise-jaw-front"
+      },
+      {
+        "allow_stock_contact": true,
+        "frame": {
+          "kind": "part"
+        },
+        "max_mm": [
+          45.0,
+          42.0,
+          7.0
+        ],
+        "min_mm": [
+          -5.0,
+          30.0,
+          -5.0
+        ],
+        "record_id": "vise-jaw-rear"
+      }
+    ],
+    "home_position_part_mm": [
+      0.0,
+      0.0,
+      35.0
+    ],
+    "job_id": "job-face-plate-01",
+    "machine_profile": {
+      "linear": [
+        {
+          "direction": [
+            -1.0,
+            0.0,
+            0.0
+          ],
+          "max_accel": 500.0,
+          "max_rate": 6000.0,
+          "name": "X",
+          "side": "table",
+          "travel_mm": {
+            "margin": 2.0,
+            "max": 150.0,
+            "min": -150.0
+          }
+        },
+        {
+          "direction": [
+            0.0,
+            -1.0,
+            0.0
+          ],
+          "max_accel": 500.0,
+          "max_rate": 6000.0,
+          "name": "Y",
+          "side": "table",
+          "travel_mm": {
+            "margin": 2.0,
+            "max": 150.0,
+            "min": -150.0
+          }
+        },
+        {
+          "direction": [
+            0.0,
+            0.0,
+            1.0
+          ],
+          "max_accel": 400.0,
+          "max_rate": 4000.0,
+          "name": "Z",
+          "travel_mm": {
+            "margin": 2.0,
+            "max": 120.0,
+            "min": -120.0
+          }
+        }
+      ],
+      "pole_cone_deg": null,
+      "rotary": [],
+      "spindle_nose_mm": [
+        0.0,
+        0.0,
+        90.0
+      ],
+      "tool_axis": [
+        0.0,
+        0.0,
+        1.0
+      ]
+    },
+    "machine_profile_id": "mill-3x-v1",
+    "machine_profile_version": "1.0.0",
+    "material_cutting": {
+      "edge_force_n_per_mm": 5.0,
+      "kc1_1_n_mm2": 750.0,
+      "kienzle_mc": 0.23,
+      "name": "6061-T6",
+      "radial_to_tangential_ratio": 0.35,
+      "source": "maker_data"
+    },
+    "operations": [
+      {
+        "cutting": {
+          "feed_mm_min": 1200.0,
+          "max_deflection_mm": 0.02,
+          "plunge_feed_mm_min": 300.0,
+          "source": "maker_data",
+          "spindle_rpm": 10000.0
+        },
+        "heights": {
+          "clearance_z_mm": 20.0,
+          "retract_z_mm": 14.0,
+          "top_z_mm": 12.0
+        },
+        "id": "op1-face-top",
+        "strategy": {
+          "bottom_z_mm": 10.0,
+          "kind": "face",
+          "max_stepdown_mm": 1.0,
+          "max_xy_mm": [
+            40.0,
+            30.0
+          ],
+          "min_xy_mm": [
+            0.0,
+            0.0
+          ],
+          "overhang_mm": 6.0,
+          "stepover_mm": 5.0
+        },
+        "tool_record_id": "em10-a"
+      }
+    ],
+    "revision": "2adb680807f34875e6ba7a252647bc904cb03c5ba401cb37d78e4610a303d5e7",
+    "spindle_limits": {
+      "max_power_kw": 3.5,
+      "max_rpm": 18000.0,
+      "max_torque_nm": 4.5,
+      "min_rpm": 1000.0
+    },
+    "stock": {
+      "divisions": [
+        16,
+        12,
+        6
+      ],
+      "record_id": "stock-al6061-40x30x12",
+      "refinement": {
+        "band_mm": 0.16,
+        "max_cell_mm": 0.08
+      },
+      "shape": {
+        "inner": [
+          [
+            0.0,
+            0.0,
+            0.0
+          ],
+          [
+            40.0,
+            30.0,
+            12.0
+          ]
+        ],
+        "kind": "box",
+        "outer": [
+          [
+            0.0,
+            0.0,
+            0.0
+          ],
+          [
+            40.0,
+            30.0,
+            12.0
+          ]
+        ]
+      }
+    },
+    "target": {
+      "check_leftover": true,
+      "inner": [
+        [
+          0.0,
+          0.0,
+          0.0
+        ],
+        [
+          40.0,
+          30.0,
+          9.92
+        ]
+      ],
+      "outer": [
+        [
+          0.0,
+          0.0,
+          0.0
+        ],
+        [
+          40.0,
+          30.0,
+          10.08
+        ]
+      ]
+    },
+    "tenant": "acme",
+    "tool_axis_part": [
+      0.0,
+      0.0,
+      1.0
+    ],
+    "tools": [],
+    "verification_subdivisions": 32,
+    "work_offset": {
+      "origin_mm": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "x_axis": [
+        1.0,
+        0.0,
+        0.0
+      ],
+      "z_axis": [
+        0.0,
+        0.0,
+        1.0
+      ]
+    }
+  },
+  "spindle_nose_mm": [
+    {
+      "radius_mm": 24.0,
+      "z_mm": 0.0
+    },
+    {
+      "radius_mm": 24.0,
+      "z_mm": 20.0
+    }
+  ]
+}

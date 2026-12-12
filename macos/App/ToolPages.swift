@@ -47,9 +47,6 @@ enum ToolText {
         if let count { parts.append("\(count) use\(count == 1 ? "" : "s")") }
         return parts.isEmpty ? "—" : parts.joined(separator: " · ")
     }
-
-    /// The commands that record what the app does not, named in full so they can be copied.
-    static let lshOnly = "Cutter and holder definitions, machine tool capacity and cutting data are recorded with lsh: lsh tooling define-cutter, define-holder, declare-capacity and record-cutting-data, run as the shop tenant."
 }
 
 struct UsablePill: View {
@@ -78,6 +75,11 @@ enum ToolSheet: Identifiable {
     case use(String)
     case life(String)
     case dismantle(String)
+    case defineCutter
+    case defineHolder
+    case capacity(ToolMachine)
+    /// Cutting data for one cutter definition; nil to choose the cutter in the sheet.
+    case cuttingData(String?)
 
     var id: String {
         switch self {
@@ -88,6 +90,10 @@ enum ToolSheet: Identifiable {
         case .use(let serial): "use:\(serial)"
         case .life(let serial): "life:\(serial)"
         case .dismantle(let id): "dismantle:\(id)"
+        case .defineCutter: "define-cutter"
+        case .defineHolder: "define-holder"
+        case .capacity(let machine): "capacity:\(machine.id)"
+        case .cuttingData(let cutter): "cutting-data:\(cutter ?? "")"
         }
     }
 }
@@ -104,7 +110,7 @@ struct ToolsPage: View {
             CommandButton("New assembly…", systemImage: "plus", key: "tools", enabled: canAssemble) { sheet = .assemble }
                 .buttonStyle(GhostButtonStyle())
                 .help(canAssemble ? "Put a physical cutter in a holder at a stick-out"
-                      : "Needs at least one cutter and one holder definition; define them with lsh tooling define-cutter and define-holder")
+                      : "Needs at least one cutter and one holder definition; define them on the Library tab")
         } content: {
             HubAnswer(answer: store.toolsAnswer) { metadata in
                 let overview = ToolsOverview(metadata: metadata)
@@ -113,9 +119,9 @@ struct ToolsPage: View {
                     Segmented(options: [(ToolsTab.tools, "TOOLS"), (.machines, "MACHINES"), (.library, "LIBRARY"), (.check, "JOB CHECK")],
                               selection: $tab)
                     switch tab {
-                    case .tools: ToolListTab(overview: overview, sheet: $sheet)
+                    case .tools: ToolListTab(overview: overview, sheet: $sheet, tab: $tab)
                     case .machines: MachinesTab(overview: overview, sheet: $sheet)
-                    case .library: LibraryTab(overview: overview)
+                    case .library: LibraryTab(overview: overview, sheet: $sheet)
                     case .check: JobCheckTab(overview: overview)
                     }
                 }
@@ -151,6 +157,7 @@ struct ToolsPage: View {
 private struct ToolListTab: View {
     let overview: ToolsOverview
     @Binding var sheet: ToolSheet?
+    @Binding var tab: ToolsTab
     @EnvironmentObject private var store: WorkspaceStore
     @State private var machine = "*"
     @State private var usability = "all"
@@ -191,10 +198,14 @@ private struct ToolListTab: View {
             if overview.tools.isEmpty {
                 Panel("No tools yet") {
                     EmptyState(icon: "wrench.and.screwdriver", title: "Record the first tool",
-                               message: "Define a cutter and a holder with lsh tooling define-cutter and define-holder, run as the shop. Then put a cutter in a holder here with New assembly, measure it and load it.") {
-                        Button("New assembly…") { sheet = .assemble }
-                            .buttonStyle(PrimaryButtonStyle())
-                            .disabled(overview.cutters.isEmpty || overview.holders.isEmpty)
+                               message: "Define a cutter and a holder on the Library tab. Then put a cutter in a holder here with New assembly, measure it and load it.") {
+                        HStack(spacing: 10) {
+                            if overview.cutters.isEmpty || overview.holders.isEmpty {
+                                Button("Open Library") { tab = .library }.buttonStyle(PrimaryButtonStyle())
+                            } else {
+                                Button("New assembly…") { sheet = .assemble }.buttonStyle(PrimaryButtonStyle())
+                            }
+                        }
                     }
                 }
             } else {
@@ -315,7 +326,7 @@ private struct MachinesTab: View {
             if overview.machines.isEmpty {
                 Panel("No machine declared") {
                     EmptyState(icon: "gearshape.2", title: "Declare a machine first",
-                               message: "Declare a machine profile on the Shop page. Its tool capacity is then declared beside it with lsh tooling declare-capacity.") {
+                               message: "Declare a machine profile on the Shop page. Its tool capacity is then declared here, beside it.") {
                         Button("Open Shop") { store.route = .shop }.buttonStyle(PrimaryButtonStyle())
                     }
                 }
@@ -326,37 +337,55 @@ private struct MachinesTab: View {
 
     private func panel(_ machine: ToolMachine) -> some View {
         Panel(machine.id, subtitle: capacityLine(machine)) {
-            if !machine.hasCapacity {
-                StatusPill(text: "NO TOOL CAPACITY", tone: .neutral)
-            } else if machine.stale {
-                StatusPill(text: "CAPACITY STALE", tone: .critical)
-            } else {
-                StatusPill(text: "CAPACITY CURRENT", tone: .positive)
+            HStack(spacing: 10) {
+                if !machine.hasCapacity {
+                    StatusPill(text: "NO TOOL CAPACITY", tone: .neutral)
+                } else if machine.stale {
+                    StatusPill(text: "CAPACITY STALE", tone: .critical)
+                } else {
+                    StatusPill(text: "CAPACITY CURRENT", tone: .positive)
+                }
+                CommandButton(machine.hasCapacity ? "Declare again…" : "Declare tool capacity…", systemImage: "square.grid.3x3", key: "tools") {
+                    sheet = .capacity(machine)
+                }
+                .buttonStyle(GhostButtonStyle(compact: true))
+                .fixedSize()
+                .help(machine.stale ? "Declare the capacity again against the profile in force" : "Declare what the machine can hold")
             }
         } content: {
-            HStack(alignment: .top, spacing: Metric.gutter) {
-                VStack(alignment: .leading, spacing: 8) {
-                    KeyValueRow(key: "Tool change", value: machine.changer.map { readable($0).capitalized } ?? "—")
-                    KeyValueRow(key: "Stations", value: machine.stationCount.map { "\($0)" } ?? "—")
-                    KeyValueRow(key: "Longest gauge length", value: limit(machine, machine.maxGauge, "mm"))
-                    KeyValueRow(key: "Largest tool diameter", value: limit(machine, machine.maxDiameter, "mm"))
-                    KeyValueRow(key: "Heaviest tool", value: limit(machine, machine.maxMass, "g"))
-                    KeyValueRow(key: "Spindle interface", value: machine.hasCapacity ? (machine.interface ?? "Not declared") : "—")
-                    if machine.hasCapacity {
-                        Divided()
-                        KeyValueRow(key: "Declared by", value: machine.declaredBy ?? "—")
-                        KeyValueRow(key: "Declared", value: machine.declaredAt?.formatted(date: .abbreviated, time: .shortened) ?? "—")
-                        KeyValueRow(key: "Declarations", value: "\(machine.declarations)")
-                    }
-                    if !machine.findings.isEmpty {
-                        Divided()
-                        ForEach(machine.findings, id: \.self) { finding in
-                            AlertRow(text: finding, tone: machine.stale && finding == machine.findings.first ? .critical : .neutral)
-                        }
-                    }
+            // Side by side when the stations table has room; otherwise the table goes below.
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .top, spacing: Metric.gutter) {
+                    details(machine).frame(width: 300)
+                    stations(machine).frame(minWidth: 520, maxWidth: .infinity)
                 }
-                .frame(width: 300)
-                stations(machine).frame(maxWidth: .infinity)
+                VStack(alignment: .leading, spacing: Metric.gutter) {
+                    details(machine).frame(maxWidth: 520)
+                    stations(machine).frame(maxWidth: .infinity)
+                }
+            }
+        }
+    }
+
+    private func details(_ machine: ToolMachine) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            KeyValueRow(key: "Tool change", value: machine.changer.map { readable($0).capitalized } ?? "—")
+            KeyValueRow(key: "Stations", value: machine.stationCount.map { "\($0)" } ?? "—")
+            KeyValueRow(key: "Longest gauge length", value: limit(machine, machine.maxGauge, "mm"))
+            KeyValueRow(key: "Largest tool diameter", value: limit(machine, machine.maxDiameter, "mm"))
+            KeyValueRow(key: "Heaviest tool", value: limit(machine, machine.maxMass, "g"))
+            KeyValueRow(key: "Spindle interface", value: machine.hasCapacity ? (machine.interface ?? "Not declared") : "—")
+            if machine.hasCapacity {
+                Divided()
+                KeyValueRow(key: "Declared by", value: machine.declaredBy ?? "—")
+                KeyValueRow(key: "Declared", value: machine.declaredAt?.formatted(date: .abbreviated, time: .shortened) ?? "—")
+                KeyValueRow(key: "Declarations", value: "\(machine.declarations)")
+            }
+            if !machine.findings.isEmpty {
+                Divided()
+                ForEach(machine.findings, id: \.self) { finding in
+                    AlertRow(text: finding, tone: machine.stale && finding == machine.findings.first ? .critical : .neutral)
+                }
             }
         }
     }
@@ -373,7 +402,7 @@ private struct MachinesTab: View {
 
     @ViewBuilder private func stations(_ machine: ToolMachine) -> some View {
         if machine.stations.isEmpty {
-            Text("No stations: declare its tool capacity with lsh tooling declare-capacity \(machine.id) <spec.json>.")
+            Text("No stations: declare its tool capacity with Declare tool capacity, above.")
                 .font(Typeface.caption).foregroundStyle(Palette.secondary).fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, minHeight: 80).card(fill: Palette.well)
         } else {
@@ -417,7 +446,8 @@ private struct MachinesTab: View {
                 }
                 .frame(width: 100)
             } else {
-                Text("Empty").font(Typeface.caption).foregroundStyle(Palette.tertiary).frame(maxWidth: .infinity, alignment: .leading)
+                Text("Empty").font(Typeface.caption).foregroundStyle(Palette.tertiary).lineLimit(1).fixedSize()
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 HStack {
                     Spacer()
                     CommandButton("Load…", systemImage: "arrow.down.to.line", key: "tools", enabled: !machine.stale) {
@@ -427,7 +457,7 @@ private struct MachinesTab: View {
                     .fixedSize()
                     .help(machine.stale ? "The hub refuses to load into a machine whose profile was declared again after its tool capacity; declare the capacity again first" : "Load a tool into station \(station.number)")
                 }
-                .frame(width: 104 + 112 + 100 + 24)
+                .frame(maxWidth: 104 + 112 + 100 + 24)
             }
         }
         .font(Typeface.mono(11.5)).foregroundStyle(Palette.text)
@@ -439,20 +469,37 @@ private struct MachinesTab: View {
 
 private struct LibraryTab: View {
     let overview: ToolsOverview
+    @Binding var sheet: ToolSheet?
     @EnvironmentObject private var store: WorkspaceStore
 
     var body: some View {
         VStack(alignment: .leading, spacing: Metric.gutter) {
             Panel("Cutter definitions", subtitle: "Kinds of cutter, by nominal size. A changed definition is a new identifier.") {
+                HStack(spacing: 8) {
+                    CommandButton("Record cutting data…", systemImage: "gauge.with.dots.needle.33percent", key: "tools", enabled: !overview.cutters.isEmpty) {
+                        sheet = .cuttingData(nil)
+                    }
+                    .buttonStyle(GhostButtonStyle(compact: true))
+                    .fixedSize()
+                    .help(overview.cutters.isEmpty ? "Define a cutter first" : "Speeds and feeds for a cutter definition in one material")
+                    CommandButton("Define cutter…", systemImage: "plus", key: "tools") { sheet = .defineCutter }
+                        .buttonStyle(GhostButtonStyle(compact: true))
+                        .fixedSize()
+                }
+            } content: {
                 if overview.cutters.isEmpty {
-                    empty("No cutter is defined. Define one with lsh tooling define-cutter <id> <spec.json>.")
+                    empty("No cutter is defined. Define one with Define cutter.")
                 } else {
                     cutterTable
                 }
             }
             Panel("Holder definitions", subtitle: "Kinds of holder. A holder is not tracked as a physical item and does not wear.") {
+                CommandButton("Define holder…", systemImage: "plus", key: "tools") { sheet = .defineHolder }
+                    .buttonStyle(GhostButtonStyle(compact: true))
+                    .fixedSize()
+            } content: {
                 if overview.holders.isEmpty {
-                    empty("No holder is defined. Define one with lsh tooling define-holder <id> <spec.json>.")
+                    empty("No holder is defined. Define one with Define holder.")
                 } else {
                     holderTable
                 }
@@ -464,7 +511,6 @@ private struct LibraryTab: View {
                     serialTable
                 }
             }
-            Text(ToolText.lshOnly).font(Typeface.caption).foregroundStyle(Palette.tertiary).fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -476,7 +522,7 @@ private struct LibraryTab: View {
         VStack(spacing: 0) {
             TableHeader(columns: [Column(title: "Cutter"), Column(title: "Kind", width: 92), Column(title: "⌀ · shank", width: 96, alignment: .trailing),
                                   Column(title: "Flutes", width: 50, alignment: .trailing), Column(title: "Cut · reach · OAL", width: 130, alignment: .trailing),
-                                  Column(title: "Material", width: 150), Column(title: "Serials", width: 56, alignment: .trailing),
+                                  Column(title: "Material", width: 110), Column(title: "Serials", width: 56, alignment: .trailing),
                                   Column(title: "Data", width: 46, alignment: .trailing)])
             Divided()
             ForEach(overview.cutters.indices, id: \.self) { index in
@@ -484,8 +530,8 @@ private struct LibraryTab: View {
                 let spec = entry["spec"]
                 HStack(spacing: 12) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(entry["cutter"]?.string ?? "").font(Typeface.ui(12.5, .semibold))
-                        MonoLabel([spec?["maker"]?.string, spec?["part_number"]?.string].compactMap { $0 }.joined(separator: " · "))
+                        Text(entry["cutter"]?.string ?? "").font(Typeface.ui(12.5, .semibold)).lineLimit(1)
+                        MonoLabel([spec?["maker"]?.string, spec?["part_number"]?.string].compactMap { $0 }.joined(separator: " · ")).lineLimit(1)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     Text(readable(spec?["kind"]?.string ?? "")).frame(width: 92, alignment: .leading)
@@ -494,7 +540,7 @@ private struct LibraryTab: View {
                     Text("\(ToolText.number(spec?["cutting_length_mm"])) · \(ToolText.number(spec?["reach_mm"])) · \(ToolText.number(spec?["overall_length_mm"]))")
                         .frame(width: 130, alignment: .trailing)
                     Text([spec?["substrate"]?.string, spec?["coating"]?.string].compactMap { $0 }.joined(separator: " · ")).lineLimit(1)
-                        .frame(width: 150, alignment: .leading)
+                        .frame(width: 110, alignment: .leading)
                     Text("\(entry["serials"]?.array?.count ?? 0)").frame(width: 56, alignment: .trailing)
                     Text("\(entry["cutting_data"]?.int ?? 0)").frame(width: 46, alignment: .trailing)
                 }

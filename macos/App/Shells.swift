@@ -15,6 +15,7 @@ struct NavItem: Identifiable {
         NavItem(route: .quotes, title: "Quotes", icon: "doc.text"),
         NavItem(route: .shop, title: "Shop", icon: "gearshape.2"),
         NavItem(route: .tools, title: "Tools", icon: "wrench.and.screwdriver"),
+        NavItem(route: .jobs, title: "Jobs", icon: "list.bullet.clipboard"),
         NavItem(route: .research, title: "Research", icon: "flask"),
         NavItem(route: .activity, title: "Log", icon: "list.bullet.rectangle")
     ]
@@ -24,6 +25,7 @@ struct NavItem: Identifiable {
         if case .part = store.route { return route == .parts }
         if case .product = store.route { return route == .products }
         if case .tool = store.route { return route == .tools }
+        if case .job = store.route { return route == .jobs }
         return store.route == route
     }
 }
@@ -34,16 +36,33 @@ struct TopTabsBar: View {
     @EnvironmentObject private var store: WorkspaceStore
 
     var body: some View {
+        // Nine tabs do not fit beside the name and the tenant at the narrowest window,
+        // so the name goes first, then the tenant label, before any tab is cut short.
+        ViewThatFits(in: .horizontal) {
+            bar(brand: true, identity: true, spacing: 22)
+            bar(brand: false, identity: true, spacing: 22)
+            bar(brand: false, identity: false, spacing: 16)
+        }
+        .frame(height: 50)
+        .background(Palette.sidebar)
+        .overlay(alignment: .bottom) { Rectangle().fill(Palette.text).frame(height: 1) }
+    }
+
+    private func bar(brand: Bool, identity: Bool, spacing: CGFloat) -> some View {
         HStack(spacing: 26) {
             Color.clear.frame(width: 62, height: 1)
-            Text("LIGHTSPEED HARNESS").font(Typeface.mono(11.5, .semibold)).tracking(1.6).foregroundStyle(Palette.text)
-            HStack(spacing: 22) {
+            if brand {
+                Text("LIGHTSPEED HARNESS").font(Typeface.mono(11.5, .semibold)).tracking(1.6).foregroundStyle(Palette.text)
+                    .lineLimit(1).fixedSize()
+            }
+            HStack(spacing: spacing) {
                 ForEach(NavItem.all) { item in
                     let selected = item.isSelected(in: store)
                     Button { store.route = item.route } label: {
                         Text(item.title)
                             .font(Typeface.ui(13, selected ? .medium : .regular))
                             .foregroundStyle(selected ? Palette.text : Palette.secondary)
+                            .lineLimit(1).fixedSize()
                             .padding(.vertical, 15)
                             .contentShape(Rectangle())
                             .overlay(alignment: .bottom) {
@@ -54,16 +73,13 @@ struct TopTabsBar: View {
                     .accessibilityAddTraits(selected ? .isSelected : [])
                 }
             }
-            Spacer()
+            Spacer(minLength: 0)
             BusyIndicator()
-            MonoLabel("\(store.tenant) · \(store.actor)")
+            if identity { MonoLabel("\(store.tenant) · \(store.actor)").lineLimit(1).fixedSize() }
             LedgerButton()
             ImportButton()
         }
         .padding(.trailing, 24)
-        .frame(height: 50)
-        .background(Palette.sidebar)
-        .overlay(alignment: .bottom) { Rectangle().fill(Palette.text).frame(height: 1) }
     }
 }
 
@@ -394,6 +410,7 @@ struct StatusBar: View {
             if case .part(let id) = store.route { Text("part \(id)") }
             if case .product(let id) = store.route { Text("product \(id)") }
             if case .tool(let id) = store.route { Text("tool \(id)") }
+            if case .job(let id) = store.route { Text("job \(id)") }
             Text("units mm")
             Text(store.harnessVersion.isEmpty ? "lsh" : store.harnessVersion)
         }

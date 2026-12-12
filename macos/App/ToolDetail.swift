@@ -87,21 +87,34 @@ struct ToolPage: View {
         return VStack(alignment: .leading, spacing: Metric.gutter) {
             standing(shown, record: record)
             tiles(shown, record: record)
-            HStack(alignment: .top, spacing: Metric.gutter) {
-                VStack(alignment: .leading, spacing: Metric.gutter) {
-                    measurements(shown["measurements"]?.array ?? [], record: record)
-                    statusHistory(serial["statuses"]?.array ?? [])
-                    lifeAndUse(shown, serial: serial)
-                    cuttingData(shown["cutting_data"]?.array ?? [])
+            // Two columns when the records have room beside the definitions; otherwise one below the other.
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .top, spacing: Metric.gutter) {
+                    records(shown, record: record, serial: serial).frame(minWidth: 600, maxWidth: .infinity)
+                    definitions(shown, record: record).frame(width: 340)
                 }
-                .frame(maxWidth: .infinity)
                 VStack(alignment: .leading, spacing: Metric.gutter) {
-                    assemblyPanel(record)
-                    cutterPanel(shown["cutter"] ?? .null)
-                    holderPanel(shown["holder"] ?? .null)
+                    records(shown, record: record, serial: serial)
+                    definitions(shown, record: record).frame(maxWidth: 520)
                 }
-                .frame(width: 340)
             }
+        }
+    }
+
+    private func records(_ shown: JSON, record: JSON, serial: JSON) -> some View {
+        VStack(alignment: .leading, spacing: Metric.gutter) {
+            measurements(shown["measurements"]?.array ?? [], record: record)
+            statusHistory(serial["statuses"]?.array ?? [])
+            lifeAndUse(shown, serial: serial)
+            cuttingData(shown["cutting_data"]?.array ?? [], cutter: shown["assembly"]?["spec"]?["cutter"]?.string ?? "")
+        }
+    }
+
+    private func definitions(_ shown: JSON, record: JSON) -> some View {
+        VStack(alignment: .leading, spacing: Metric.gutter) {
+            assemblyPanel(record)
+            cutterPanel(shown["cutter"] ?? .null)
+            holderPanel(shown["holder"] ?? .null)
         }
     }
 
@@ -193,7 +206,6 @@ struct ToolPage: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(how).lineLimit(1)
                     if let note = entry["note"]?.string { MonoLabel(note) }
-                    if let evidence = entry["evidence"]?.string { DigestLabel(digest: evidence) }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 Text(ToolText.number(entry["gauge_length_mm"])).frame(width: 66, alignment: .trailing)
@@ -204,6 +216,17 @@ struct ToolPage: View {
                 }
                 .frame(width: 92)
             }
+            if let evidence = entry["evidence"]?.string {
+                HStack(spacing: 6) {
+                    MonoLabel("Evidence")
+                    DigestLabel(digest: evidence, length: 16)
+                        .help("The stored file's digest")
+                    Button { revealEvidence(evidence) } label: { Label("Show in Finder", systemImage: "folder") }
+                        .buttonStyle(GhostButtonStyle(compact: true))
+                        .help("Show the stored evidence file in the shop's folder in Finder")
+                }
+                .padding(.leading, 38)
+            }
             ForEach(entry["deviations"]?.strings ?? [], id: \.self) { deviation in
                 Text(deviation).font(Typeface.caption).foregroundStyle(Palette.warning).padding(.leading, 38)
                     .fixedSize(horizontal: false, vertical: true)
@@ -212,6 +235,17 @@ struct ToolPage: View {
         }
         .font(Typeface.mono(11.5)).foregroundStyle(Palette.text)
         .padding(.horizontal, 12).padding(.vertical, 8)
+    }
+
+    /// Evidence is stored in the shop, where the tool records are, not in the workspace.
+    private func revealEvidence(_ digest: String) {
+        let url = HarnessClient.artifactURL(root: store.dataRoot, tenant: store.shopTenant, digest: digest)
+        if FileManager.default.fileExists(atPath: url.path) {
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        } else {
+            store.banner = Banner(kind: .failure, title: "The evidence file is not in the shop's folder.",
+                                  detail: "Expected at \(url.path).")
+        }
     }
 
     private func statusHistory(_ changes: [JSON]) -> some View {
@@ -283,10 +317,15 @@ struct ToolPage: View {
         }
     }
 
-    private func cuttingData(_ entries: [JSON]) -> some View {
-        Panel("Cutting data", subtitle: "For this cutter definition, newest first. Declared, simulated and measured entries are kept apart and never averaged.") {
+    private func cuttingData(_ entries: [JSON], cutter: String) -> some View {
+        Panel("Cutting data", subtitle: "For cutter definition \(cutter), newest first. Declared, simulated and measured entries are kept apart and never averaged.") {
+            CommandButton("Record…", systemImage: "plus", key: "tools", enabled: !cutter.isEmpty) { sheet = .cuttingData(cutter) }
+                .buttonStyle(GhostButtonStyle(compact: true))
+                .fixedSize()
+                .help("Record speeds and feeds for \(cutter) in one material")
+        } content: {
             if entries.isEmpty {
-                Text("No cutting data is recorded for this cutter; nothing is assumed. Record it with lsh tooling record-cutting-data.")
+                Text("No cutting data is recorded for this cutter; nothing is assumed.")
                     .font(Typeface.caption).foregroundStyle(Palette.secondary).fixedSize(horizontal: false, vertical: true)
             } else {
                 VStack(spacing: 0) {

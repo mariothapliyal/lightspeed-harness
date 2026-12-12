@@ -1278,6 +1278,7 @@ struct LedgerEvent: Identifiable, Sendable, Equatable {
         case "requirement_added", "requirement_confirmed", "question_answered", "question_raised": .requirements
         case "quote_recorded": .commercial
         case "product": .design
+        case "job": kind["record"]?["kind"]?.string == "job_imported" ? .design : .evidence
         default: .other
         }
     }
@@ -1305,7 +1306,21 @@ struct LedgerEvent: Identifiable, Sendable, Equatable {
         case "requirement_confirmed": return "Confirmed a requirement"
         case "quote_recorded": return "Recorded a quote on \(kind["content"]?["profile_name"]?.string ?? "the shop")"
         case "product": return productTitle
+        case "job": return jobTitle
         default: return type.replacingOccurrences(of: "_", with: " ").capitalized
+        }
+    }
+
+    /// Job events carry their kind one level down; a result names its job in its content.
+    private var jobTitle: String {
+        let record = kind["record"] ?? .null
+        let job = record["job"]?.string ?? record["content"]?["job"]?.string
+        switch record["kind"]?.string {
+        case "job_imported": return "Imported job \(job ?? "")"
+        case "job_pipeline_recorded": return "Ran job \(job ?? "")"
+        case "job_pipeline_rechecked":
+            return "Rechecked job result \(Format.short(record["result"]?.string ?? "")): \(record["agreed"]?.bool == true ? "every digest agreed" : "a digest differed")"
+        default: return "Job record"
         }
     }
 
@@ -1999,6 +2014,8 @@ struct ToolsOverview: Sendable, Equatable {
     let cutters: [JSON]
     let holders: [JSON]
     let serials: [JSON]
+    /// What the define forms may send, as the hub's rules say; nil when the hub gave none.
+    let forms: ToolFormFacts?
 
     init(metadata: JSON) {
         tools = (metadata["assemblies"]?.array ?? []).map(ToolRow.init(json:))
@@ -2006,6 +2023,7 @@ struct ToolsOverview: Sendable, Equatable {
         cutters = metadata["cutters"]?.array ?? []
         holders = metadata["holders"]?.array ?? []
         serials = metadata["serials"]?.array ?? []
+        forms = ToolFormFacts(json: metadata["forms"])
     }
 
     func tool(_ id: String) -> ToolRow? { tools.first { $0.id == id } }
@@ -2143,6 +2161,9 @@ struct ToolMeasureDraft: Sendable, Equatable {
     /// Empty when it was not measured on a machine.
     var machine = ""
     var note = ""
+    /// The digest of a file already stored in the shop, such as a presetter printout; empty for none.
+    /// The app sets it from the add-artifact reply, never from typing.
+    var evidence = ""
 
     private func trimmed(_ text: String) -> String { text.trimmingCharacters(in: .whitespaces) }
 
@@ -2160,8 +2181,15 @@ struct ToolMeasureDraft: Sendable, Equatable {
         var options: [LshOption] = [.value("gauge-length", trimmed(gauge)), .value("method", method), .value("instrument", trimmed(instrument))]
         if !trimmed(diameter).isEmpty { options.append(.value("diameter", trimmed(diameter))) }
         if !trimmed(machine).isEmpty { options.append(.value("machine", trimmed(machine))) }
+        if !evidence.isEmpty { options.append(.value("evidence", evidence)) }
         if !trimmed(note).isEmpty { options.append(.value("note", trimmed(note))) }
         return options
+    }
+
+    /// The media type an evidence file is stored under: the type the CLI or the system gives its
+    /// extension, or a plain byte stream when neither knows it. The hub checks only that it is given.
+    static func evidenceMediaType(_ file: URL) -> String {
+        OfferDraft.mediaType(for: file) ?? "application/octet-stream"
     }
 }
 
@@ -2237,5 +2265,795 @@ struct AssemblyDraft: Sendable, Equatable {
         ]
         if let grams = Format.decimal(mass) { fields["mass_g"] = .number(grams) }
         return .object(fields)
+    }
+}
+
+/// Builds a specification object from typed text. It checks syntax only: a required number reads as
+/// a plain decimal, a required text is not blank. A blank optional is left out of the object, never
+/// sent as null or zero. Every other rule is the hub's.
+struct SpecFields {
+    private(set) var fields: [String: JSON] = [:]
+    private(set) var problems: [String] = []
+
+    static func trimmed(_ text: String) -> String { text.trimmingCharacters(in: .whitespaces) }
+
+    mutating func number(_ key: String, _ text: String, _ problem: String) {
+        if let value = Format.decimal(text) { fields[key] = .number(value) } else { problems.append(problem) }
+    }
+
+    mutating func optionalNumber(_ key: String, _ text: String, _ problem: String) {
+        guard !Self.trimmed(text).isEmpty else { return }
+        number(key, text, problem)
+    }
+
+    mutating func whole(_ key: String, _ text: String, _ problem: String) {
+        if let value = Format.wholeCount(text) { fields[key] = .number(Double(value)) } else { problems.append(problem) }
+    }
+
+    mutating func text(_ key: String, _ text: String, _ problem: String) {
+        let typed = Self.trimmed(text)
+        if typed.isEmpty { problems.append(problem) } else { fields[key] = .string(typed) }
+    }
+
+    mutating func optionalText(_ key: String, _ text: String) {
+        let typed = Self.trimmed(text)
+        if !typed.isEmpty { fields[key] = .string(typed) }
+    }
+
+    /// A choice from a fixed list; nothing is chosen until the person chooses.
+    mutating func choice(_ key: String, _ value: String, in options: [(String, String)], _ problem: String) {
+        if options.contains(where: { $0.0 == value }) { fields[key] = .string(value) } else { problems.append(problem) }
+    }
+
+    mutating func problem(_ text: String) { problems.append(text) }
+
+    /// A value built outside the typed fields, such as a holder's body rows.
+    mutating func set(_ key: String, _ value: JSON) { fields[key] = value }
+
+    var spec: JSON? { problems.isEmpty ? .object(fields) : nil }
+}
+
+/// What the hub says each tool form may send, from `lsh tooling overview`: the tip fields each
+/// cutter kind takes and how many body rows a holder has. The app keeps no copy of these rules.
+struct ToolFormFacts: Sendable, Equatable {
+    struct CutterKind: Sendable, Equatable {
+        let cornerRadius: Bool
+        let pointAngle: Bool
+        let tipDiameter: Bool
+    }
+
+    let cutterKinds: [String: CutterKind]
+    let fewestBodyRows: Int
+    let mostBodyRows: Int
+
+    /// Nil when the hub gave no facts, or gave them in a shape the app does not read.
+    init?(json: JSON?) {
+        guard let json, let kinds = json["cutter_kinds"]?.array, !kinds.isEmpty,
+              let fewest = json["holder_body_points"]?["fewest"]?.int,
+              let most = json["holder_body_points"]?["most"]?.int else { return nil }
+        var read: [String: CutterKind] = [:]
+        for kind in kinds {
+            guard let name = kind["kind"]?.string, let corner = kind["corner_radius"]?.bool,
+                  let point = kind["point_angle"]?.bool, let tip = kind["tip_diameter"]?.bool else { return nil }
+            read[name] = CutterKind(cornerRadius: corner, pointAngle: point, tipDiameter: tip)
+        }
+        cutterKinds = read
+        fewestBodyRows = fewest
+        mostBodyRows = most
+    }
+
+    func cutter(_ kind: String) -> CutterKind? { cutterKinds[kind] }
+}
+
+/// The refusal before sending when the app has not read the hub's form facts.
+let noFormFacts = "The app has not read the hub's rules for this form. Close it, let the Tools section load, and open it again."
+
+/// The define-cutter form. The kind picker shows the fields the hub says a kind takes; a field
+/// hidden for the kind chosen keeps what was typed but is not sent. The rules are the hub's.
+struct CutterDraft: Sendable, Equatable {
+    static let kinds: [(String, String)] = [
+        ("flat", "FLAT"), ("ball", "BALL"), ("bull_nose", "BULL-NOSE"), ("drill", "DRILL"),
+        ("spot_drill", "SPOT DRILL"), ("chamfer", "CHAMFER"), ("engraving", "ENGRAVING")
+    ]
+
+    /// The hub's facts for the kind chosen; nil until a kind is chosen and the facts are read.
+    private var kindFacts: ToolFormFacts.CutterKind? { facts?.cutter(kind) }
+    var takesCornerRadius: Bool { kindFacts?.cornerRadius ?? false }
+    var takesPointAngle: Bool { kindFacts?.pointAngle ?? false }
+    var takesTipDiameter: Bool { kindFacts?.tipDiameter ?? false }
+
+    /// From the hub's overview; without it the form sends nothing.
+    var facts: ToolFormFacts?
+    var id = ""
+    var kind = ""
+    var diameter = ""
+    var shank = ""
+    var flutes = ""
+    var cuttingLength = ""
+    var overallLength = ""
+    var reach = ""
+    var neck = ""
+    var cornerRadius = ""
+    var pointAngle = ""
+    var tipDiameter = ""
+    var substrate = ""
+    var coating = ""
+    var maker = ""
+    var partNumber = ""
+    var mass = ""
+    var note = ""
+
+    private var built: SpecFields {
+        var out = SpecFields()
+        if !Format.isIdentifier(id) { out.problem("Name the cutter with 1 to 64 characters from a to z, 0 to 9, - and _.") }
+        out.choice("kind", kind, in: Self.kinds, "Choose the kind of cutter.")
+        out.number("diameter_mm", diameter, "Type the cutting diameter in millimetres, digits only.")
+        out.number("shank_diameter_mm", shank, "Type the shank diameter in millimetres, digits only.")
+        out.whole("flutes", flutes, "Type the number of flutes as a whole number.")
+        out.number("cutting_length_mm", cuttingLength, "Type the cutting length in millimetres, digits only.")
+        out.number("overall_length_mm", overallLength, "Type the overall length in millimetres, digits only.")
+        out.optionalNumber("reach_mm", reach, "Type the reach in millimetres, digits only, or leave it empty.")
+        out.optionalNumber("neck_diameter_mm", neck, "Type the neck diameter in millimetres, digits only, or leave it empty.")
+        if facts == nil {
+            out.problem(noFormFacts)
+        } else if !kind.isEmpty && kindFacts == nil {
+            out.problem("The hub does not list the kind \(kind). Choose another kind.")
+        }
+        if takesCornerRadius {
+            out.optionalNumber("corner_radius_mm", cornerRadius, "Type the corner radius in millimetres, digits only.")
+        }
+        if takesPointAngle {
+            out.optionalNumber("point_angle_deg", pointAngle, "Type the point angle in degrees, digits only.")
+        }
+        if takesTipDiameter {
+            out.optionalNumber("tip_diameter_mm", tipDiameter, "Type the tip diameter in millimetres, digits only, or leave it empty.")
+        }
+        out.text("substrate", substrate, "Name the cutter's material, such as carbide or HSS.")
+        out.optionalText("coating", coating)
+        out.optionalText("maker", maker)
+        out.optionalText("part_number", partNumber)
+        out.optionalNumber("mass_g", mass, "Type the mass in grams, digits only, or leave it empty.")
+        out.optionalText("note", note)
+        return out
+    }
+
+    var problems: [String] { built.problems }
+    /// The specification file `lsh tooling define-cutter` reads; nil until the form reads.
+    var spec: JSON? { built.spec }
+}
+
+/// One point of a holder's body profile, as typed.
+struct HolderBodyRow: Identifiable, Sendable, Equatable {
+    let id: UUID
+    var z: String
+    var radius: String
+
+    init(z: String = "", radius: String = "") {
+        id = UUID()
+        self.z = z
+        self.radius = radius
+    }
+}
+
+/// The define-holder form. The body rows go to the hub in the order typed; nothing is sorted or added.
+struct HolderDraft: Sendable, Equatable {
+    static let kinds: [(String, String)] = [
+        ("collet_chuck", "COLLET"), ("side_lock", "SIDE LOCK"), ("shrink_fit", "SHRINK FIT"),
+        ("hydraulic", "HYDRAULIC"), ("milling_chuck", "MILLING CHUCK"), ("other", "OTHER")
+    ]
+    /// From the hub's overview: how many body rows a holder has. Without it the form sends nothing.
+    var facts: ToolFormFacts?
+    var id = ""
+    var kind = ""
+    var interface = ""
+    var clampMin = ""
+    var clampMax = ""
+    var projection = ""
+    var body = [HolderBodyRow(), HolderBodyRow()]
+    var minGrip = ""
+    var maker = ""
+    var partNumber = ""
+    var mass = ""
+
+    var canAddRow: Bool { facts.map { body.count < $0.mostBodyRows } ?? false }
+    var canRemoveRow: Bool { facts.map { body.count > $0.fewestBodyRows } ?? false }
+
+    private var built: SpecFields {
+        var out = SpecFields()
+        if !Format.isIdentifier(id) { out.problem("Name the holder with 1 to 64 characters from a to z, 0 to 9, - and _.") }
+        out.choice("kind", kind, in: Self.kinds, "Choose the kind of holder.")
+        out.text("interface", interface, "Name the spindle interface, such as BT30.")
+        out.number("clamp_min_mm", clampMin, "Type the smallest shank it clamps in millimetres, digits only.")
+        out.number("clamp_max_mm", clampMax, "Type the largest shank it clamps in millimetres, digits only.")
+        out.number("projection_mm", projection, "Type the projection to the gauge line in millimetres, digits only.")
+        var points: [JSON] = []
+        for (index, row) in body.enumerated() {
+            guard let z = Format.decimal(row.z), let radius = Format.decimal(row.radius) else {
+                out.problem("Body row \(index + 1): type z and radius in millimetres, digits only.")
+                continue
+            }
+            points.append(.object(["z_mm": .number(z), "radius_mm": .number(radius)]))
+        }
+        out.set("body", .array(points))
+        out.optionalNumber("min_grip_mm", minGrip, "Type the least grip in millimetres, digits only, or leave it empty.")
+        out.optionalText("maker", maker)
+        out.optionalText("part_number", partNumber)
+        out.optionalNumber("mass_g", mass, "Type the mass in grams, digits only, or leave it empty.")
+        if facts == nil { out.problem(noFormFacts) }
+        return out
+    }
+
+    var problems: [String] { built.problems }
+    /// The specification file `lsh tooling define-holder` reads; nil until the form reads.
+    var spec: JSON? { built.spec }
+}
+
+/// The declare-capacity form for one machine. Each limit left empty stays undeclared; the hub then
+/// says so in its findings.
+struct CapacityDraft: Sendable, Equatable {
+    static let changers: [(String, String)] = [("automatic", "AUTOMATIC"), ("manual", "MANUAL")]
+
+    var changer = ""
+    var stations = ""
+    var maxGauge = ""
+    var maxDiameter = ""
+    var maxMass = ""
+    var interface = ""
+
+    init(changer: String = "", stations: String = "", maxGauge: String = "", maxDiameter: String = "",
+         maxMass: String = "", interface: String = "") {
+        self.changer = changer
+        self.stations = stations
+        self.maxGauge = maxGauge
+        self.maxDiameter = maxDiameter
+        self.maxMass = maxMass
+        self.interface = interface
+    }
+
+    /// The capacity in force, as the hub lists it, to declare again with changes. Empty when there is none.
+    init(current machine: ToolMachine) {
+        self.init(changer: machine.changer ?? "", stations: machine.stationCount.map { "\($0)" } ?? "",
+                  maxGauge: machine.maxGauge.map(Format.exact) ?? "", maxDiameter: machine.maxDiameter.map(Format.exact) ?? "",
+                  maxMass: machine.maxMass.map(Format.exact) ?? "", interface: machine.interface ?? "")
+    }
+
+    private var built: SpecFields {
+        var out = SpecFields()
+        out.choice("changer", changer, in: Self.changers, "Say how tools reach the spindle.")
+        out.whole("stations", stations, "Type the number of stations as a whole number.")
+        out.optionalNumber("max_gauge_length_mm", maxGauge, "Type the longest gauge length in millimetres, digits only, or leave it empty.")
+        out.optionalNumber("max_tool_diameter_mm", maxDiameter, "Type the largest tool diameter in millimetres, digits only, or leave it empty.")
+        out.optionalNumber("max_mass_g", maxMass, "Type the heaviest tool in grams, digits only, or leave it empty.")
+        out.optionalText("spindle_interface", interface)
+        return out
+    }
+
+    var problems: [String] { built.problems }
+    /// The specification file `lsh tooling declare-capacity` reads; nil until the form reads.
+    var spec: JSON? { built.spec }
+}
+
+/// The record-cutting-data form for one cutter definition.
+struct CuttingDataDraft: Sendable, Equatable {
+    static let truths: [(String, String)] = [("declared", "DECLARED"), ("simulated", "SIMULATED"), ("measured", "MEASURED")]
+
+    var material = ""
+    /// Empty when the data is for any machine.
+    var machine = ""
+    var truth = ""
+    var source = ""
+    /// Empty when no R&D practice is named.
+    var practice = ""
+    var rpm = ""
+    var feed = ""
+    var plunge = ""
+    var stepdown = ""
+    var stepover = ""
+
+    private var built: SpecFields {
+        var out = SpecFields()
+        out.text("material", material, "Name the material, such as 6061-T6.")
+        out.optionalText("machine", machine)
+        out.choice("truth", truth, in: Self.truths, "Say where the data came from: declared, simulated or measured.")
+        out.text("source", source, "Say where it came from in words, such as a catalogue page.")
+        out.optionalText("practice", practice)
+        out.number("spindle_rpm", rpm, "Type the spindle speed in rpm, digits only.")
+        out.number("feed_mm_min", feed, "Type the feed in mm/min, digits only.")
+        out.number("plunge_mm_min", plunge, "Type the plunge feed in mm/min, digits only.")
+        out.optionalNumber("stepdown_mm", stepdown, "Type the depth of cut in millimetres, digits only, or leave it empty.")
+        out.optionalNumber("stepover_mm", stepover, "Type the width of cut in millimetres, digits only, or leave it empty.")
+        return out
+    }
+
+    var problems: [String] { built.problems }
+    /// The specification file `lsh tooling record-cutting-data` reads; nil until the form reads.
+    var spec: JSON? { built.spec }
+}
+
+/// One R&D practice in force in the shop, as `lsh research practices` lists it, for the cutting data picker.
+/// Nothing is filtered: the hub refuses a practice whose evidence does not match the data's label.
+struct PracticeChoice: Identifiable, Sendable, Equatable {
+    let id: String
+    let statement: String
+    let subject: String
+    let evidence: String
+
+    /// Every practice in the hub's answer, in identifier order.
+    static func list(_ answer: JSON) -> [PracticeChoice] {
+        (answer.object ?? [:]).sorted { $0.key < $1.key }.map { id, practice in
+            PracticeChoice(id: id, statement: practice["statement"]?.string ?? "",
+                           subject: practice["subject"]?.string ?? "", evidence: practice["evidence"]?.string ?? "")
+        }
+    }
+}
+
+// MARK: - Jobs
+
+/// Text the hub gave for one value: a quantity's own `text`, a string as it is, a plain number exactly as
+/// sent, with no rounding or grouping. Nothing is worked out here; any other value shows as "—".
+enum JobText {
+    static func of(_ value: JSON?) -> String {
+        guard let value else { return "—" }
+        if let text = value["text"]?.string { return text }
+        if let text = value.string { return text.isEmpty ? "—" : text }
+        if let whole = value.int { return "\(whole)" }
+        if let number = value.double { return Format.exact(number) }
+        if let flag = value.bool { return flag ? "Yes" : "No" }
+        return "—"
+    }
+
+    /// A raw millimetre figure the hub sent as a plain number, such as a library tool's stick-out,
+    /// printed exactly as sent.
+    static func mm(_ value: JSON?) -> String {
+        guard let number = value?.double else { return "—" }
+        return "\(Format.exact(number)) mm"
+    }
+
+    /// Plain numbers the hub sent as a list, such as a fixture corner, printed exactly and joined.
+    static func numbers(_ value: JSON?) -> String {
+        let numbers = value?.doubles ?? []
+        return numbers.isEmpty ? "—" : numbers.map { Format.exact($0) }.joined(separator: ", ")
+    }
+
+    /// The length of a list the hub sent; "—" when it sent none, so a check that did not run never reads as zero.
+    static func count(_ value: JSON?) -> String {
+        guard let items = value?.array else { return "—" }
+        return "\(items.count)"
+    }
+}
+
+/// One action the hub says it would accept now, with its reason when not.
+struct JobAllowed: Sendable, Equatable {
+    let action: String
+    let allowed: Bool
+    let reason: String?
+
+    init(json: JSON) {
+        action = json["action"]?.string ?? ""
+        allowed = json["allowed"]?.bool ?? false
+        reason = json["reason"]?.string
+    }
+
+    /// The entry for one action, or nil when the hub did not list it (so the app does not offer it).
+    static func find(_ action: String, in list: [JobAllowed]) -> JobAllowed? { list.first { $0.action == action } }
+}
+
+/// A short line about one pipeline result, as `job.list` and `job.show` give it.
+struct JobResultBrief: Identifiable, Sendable, Equatable {
+    let id: String
+    let version: String
+    let state: String
+    let stateText: String
+    let passed: Bool
+    let blocking: Int
+    let uncertain: Int
+    let at: JSON
+    let by: String?
+
+    init(json: JSON) {
+        id = json["result"]?.string ?? ""
+        version = json["version"]?.string ?? ""
+        state = json["state"]?.string ?? ""
+        stateText = json["state_text"]?.string ?? ""
+        passed = json["passed"]?.bool ?? false
+        blocking = json["blocking"]?.int ?? 0
+        uncertain = json["uncertain"]?.int ?? 0
+        at = json["at_ms"] ?? .null
+        by = json["by"]?.string
+    }
+}
+
+/// One job as `lsh job list` gives it.
+struct JobRow: Identifiable, Sendable, Equatable {
+    let id: String
+    let part: String
+    let partName: String?
+    let revision: String
+    let version: String
+    let versions: Int
+    let machine: String?
+    let state: String
+    let stateText: String
+    let latestResult: JobResultBrief?
+
+    init(json: JSON) {
+        id = json["job"]?.string ?? ""
+        part = json["part"]?.string ?? ""
+        partName = json["part_name"]?.string
+        revision = json["revision"]?.string ?? ""
+        version = json["version"]?.string ?? ""
+        versions = json["versions"]?.int ?? 0
+        machine = json["machine"]?.string
+        state = json["state"]?.string ?? ""
+        stateText = json["state_text"]?.string ?? ""
+        latestResult = json["latest_result"].flatMap { $0.isNull ? nil : JobResultBrief(json: $0) }
+    }
+
+    static func list(_ metadata: JSON) -> [JobRow] { (metadata["jobs"]?.array ?? []).map(JobRow.init(json:)) }
+}
+
+/// One imported version of a job, as `lsh job show` lists them, oldest first.
+struct JobVersionRow: Identifiable, Sendable, Equatable {
+    let id: String
+    let revision: String
+    let machine: String?
+    let libraryTools: [JSON]
+    let by: String
+    let at: JSON
+    let latest: Bool
+
+    init(json: JSON) {
+        id = json["version"]?.string ?? ""
+        revision = json["revision"]?.string ?? ""
+        machine = json["machine"]?.string
+        libraryTools = json["library_tools"]?.array ?? []
+        by = json["by"]?.string ?? ""
+        at = json["at_ms"] ?? .null
+        latest = json["latest"]?.bool ?? false
+    }
+}
+
+/// One job version's declaration, versions and results, as `lsh job show` gives them.
+struct JobDeclaration: Sendable, Equatable {
+    let job: String
+    let part: String
+    let version: String
+    let revision: String
+    let machine: String?
+    /// Label and the hub's text for each header row.
+    let header: [SheetRow]
+    let stock: JSON
+    let fixtures: [JSON]
+    let tools: [JSON]
+    let operations: [JSON]
+    let versions: [JobVersionRow]
+    /// Newest first, as the hub lists them.
+    let results: [JobResultBrief]
+
+    init(metadata: JSON) {
+        job = metadata["job"]?.string ?? ""
+        part = metadata["part"]?.string ?? ""
+        version = metadata["version"]?.string ?? ""
+        revision = metadata["revision"]?.string ?? ""
+        machine = metadata["machine"]?.string
+        header = SheetRow.rows(metadata["header"])
+        stock = metadata["stock"] ?? .null
+        fixtures = metadata["fixtures"]?.array ?? []
+        tools = metadata["tools"]?.array ?? []
+        operations = metadata["operations"]?.array ?? []
+        versions = (metadata["versions"]?.array ?? []).map(JobVersionRow.init(json:))
+        results = (metadata["results"]?.array ?? []).map(JobResultBrief.init(json:))
+    }
+
+    static func == (lhs: JobDeclaration, rhs: JobDeclaration) -> Bool {
+        lhs.job == rhs.job && lhs.version == rhs.version && lhs.results == rhs.results && lhs.versions == rhs.versions
+            && lhs.header == rhs.header
+    }
+
+    /// The newest result of this version, as the hub lists them.
+    var latestResult: JobResultBrief? { results.first { $0.version == version } }
+}
+
+/// One of the seven stages of a result.
+struct JobStage: Identifiable, Sendable, Equatable {
+    let id: String
+    let title: String
+    /// done, stopped or not_reached.
+    let state: String
+    let text: String?
+    let digest: String?
+
+    init(json: JSON) {
+        id = json["stage"]?.string ?? ""
+        title = json["title"]?.string ?? ""
+        state = json["state"]?.string ?? ""
+        text = json["text"]?.string
+        digest = json["digest"]?.string
+    }
+}
+
+/// One finding of a result, read by the hub from the stored reports.
+struct JobFinding: Identifiable, Sendable, Equatable {
+    let id: String
+    let stage: String
+    let severity: String
+    let code: String
+    let operation: String?
+    let move: Int?
+    let detail: String?
+    let cannotAccept: Bool
+    let cannotAcceptText: String?
+
+    init(json: JSON) {
+        id = json["id"]?.string ?? ""
+        stage = json["stage"]?.string ?? ""
+        severity = json["severity"]?.string ?? ""
+        code = json["code"]?.string ?? ""
+        operation = json["operation"]?.string
+        move = json["move_index"]?.int
+        detail = json["detail"]?.string
+        cannotAccept = json["cannot_accept"]?.bool ?? false
+        cannotAcceptText = json["cannot_accept_text"]?.string
+    }
+}
+
+/// One tool in a tool check: where the job expects it, where it is, and the hub's reasons.
+struct JobToolCheckRow: Identifiable, Sendable, Equatable {
+    let id: String
+    let expectedStation: Int?
+    let station: Int?
+    let passed: Bool
+    let reasons: [String]
+
+    init(json: JSON) {
+        id = json["assembly"]?.string ?? ""
+        expectedStation = json["expected_station"]?.int
+        station = json["station"]?.int
+        passed = json["passed"]?.bool ?? false
+        reasons = json["reasons"]?.strings ?? []
+    }
+}
+
+/// A tool check as the hub recorded it at run time or answers it now.
+struct JobToolCheck: Sendable, Equatable {
+    /// passed, failed, not_applicable or unknown.
+    let status: String
+    let statusText: String
+    let machine: String?
+    /// Why the hub could not check the machine as a whole, such as a machine with no tool capacity.
+    let reasons: [String]
+    let tools: [JobToolCheckRow]
+
+    init(json: JSON) {
+        status = json["status"]?.string ?? ""
+        statusText = json["status_text"]?.string ?? ""
+        machine = json["machine"]?.string
+        reasons = json["reasons"]?.strings ?? []
+        tools = (json["tools"]?.array ?? []).map(JobToolCheckRow.init(json:))
+    }
+}
+
+/// One pipeline result, as `lsh job result` gives it.
+struct JobResult: Sendable, Equatable {
+    let id: String
+    let job: String
+    let version: String
+    let manifest: String
+    let state: String
+    let stateText: String
+    let passed: Bool
+    let stages: [JobStage]
+    let findings: [JobFinding]
+    let findingsTruncated: Bool
+    let blocking: Int
+    let uncertain: Int
+    let facts: JSON
+    let operations: [JSON]
+    let reports: JSON
+    let library: [JSON]
+    let toolCheckAtRun: JobToolCheck
+    let toolCheckNow: JobToolCheck
+    let work: JSON
+    let engine: Int?
+    let engineCurrent: Bool?
+    let rechecks: [JSON]
+    let recordings: [JSON]
+    let allowed: [JobAllowed]
+
+    init(metadata: JSON) {
+        id = metadata["result"]?.string ?? ""
+        job = metadata["job"]?.string ?? ""
+        version = metadata["version"]?.string ?? ""
+        manifest = metadata["manifest"]?.string ?? ""
+        state = metadata["state"]?.string ?? ""
+        stateText = metadata["state_text"]?.string ?? ""
+        passed = metadata["passed"]?.bool ?? false
+        stages = (metadata["stages"]?.array ?? []).map(JobStage.init(json:))
+        findings = (metadata["findings"]?.array ?? []).map(JobFinding.init(json:))
+        findingsTruncated = metadata["findings_truncated"]?.bool ?? false
+        blocking = metadata["finding_counts"]?["blocking"]?.int ?? 0
+        uncertain = metadata["finding_counts"]?["uncertain"]?.int ?? 0
+        facts = metadata["facts"] ?? .null
+        operations = metadata["operations"]?.array ?? []
+        reports = metadata["reports"] ?? .null
+        library = metadata["library"]?.array ?? []
+        toolCheckAtRun = JobToolCheck(json: metadata["tool_check"]?["at_run"] ?? .null)
+        toolCheckNow = JobToolCheck(json: metadata["tool_check"]?["now"] ?? .null)
+        work = metadata["work"] ?? .null
+        engine = metadata["engine"]?.int
+        engineCurrent = metadata["engine_current"]?.bool
+        rechecks = metadata["rechecks"]?.array ?? []
+        recordings = metadata["recordings"]?.array ?? []
+        allowed = (metadata["allowed"]?.array ?? []).map(JobAllowed.init(json:))
+    }
+
+    func allows(_ action: String) -> JobAllowed? { JobAllowed.find(action, in: allowed) }
+
+    /// How many program mismatches the stored decode agreement lists; "—" when the hub sent none,
+    /// because the run stopped before the comparison.
+    var mismatchesText: String { JobText.count(reports["mismatches"]) }
+
+    /// How many disagreements the stored stage 8 report lists; "—" when stage 8 did not run.
+    var disagreementsText: String { JobText.count(reports["stage8"]?["disagreements"]) }
+}
+
+// MARK: - Setup sheet
+
+/// A label and the hub's text for it, as one line of the setup sheet.
+struct SheetRow: Sendable, Equatable {
+    let label: String
+    let value: String
+
+    static func rows(_ json: JSON?) -> [SheetRow] {
+        (json?.array ?? []).map { SheetRow(label: $0["label"]?.string ?? "", value: JobText.of($0["value"])) }
+    }
+}
+
+/// One fixture on the setup sheet: its box in the frame it names, and in the work offset's frame
+/// where the hub converted it.
+struct SheetFixture: Sendable, Equatable {
+    let id: String
+    let frameText: String
+    let minText: String
+    let maxText: String
+    let contactText: String
+    let convertedFrameText: String?
+    let convertedMinText: String?
+    let convertedMaxText: String?
+    let convertedText: String
+    let recordText: String
+
+    init(json: JSON) {
+        id = json["record_id"]?.string ?? ""
+        frameText = JobText.of(json["frame_text"])
+        minText = JobText.of(json["min_text"])
+        maxText = JobText.of(json["max_text"])
+        contactText = JobText.of(json["contact_text"])
+        let converted = json["converted"].flatMap { $0.isNull ? nil : $0 }
+        convertedFrameText = converted?["frame_text"]?.string
+        convertedMinText = converted?["min_text"]?.string
+        convertedMaxText = converted?["max_text"]?.string
+        convertedText = JobText.of(json["converted_text"])
+        recordText = JobText.of(json["record_text"])
+    }
+}
+
+/// One tool on the setup sheet: as the program was verified with it, and as the shop has it now.
+struct SheetTool: Sendable, Equatable {
+    let station: String
+    let id: String
+    let sourceText: String
+    let cutterText: String
+    let holder: String
+    let stickOut: String
+    let declaredGauge: String
+    let measuredAtRun: String
+    let statusAtRun: String
+    let measuredNow: String
+    let statusNow: String
+    /// True, false, or nil when there is nothing to compare with.
+    let changed: Bool?
+    let changedText: String
+
+    init(json: JSON) {
+        station = json["station"]?.int.map { "T\($0)" } ?? "—"
+        id = json["record_id"]?.string ?? ""
+        sourceText = JobText.of(json["source_text"])
+        cutterText = json["cutter_text"]?.string ?? JobText.of(json["diameter"])
+        holder = JobText.of(json["holder"])
+        stickOut = JobText.of(json["stick_out"])
+        declaredGauge = JobText.of(json["declared_gauge_length"])
+        measuredAtRun = JobText.of(json["at_run"]?["measured_text"])
+        statusAtRun = JobText.of(json["at_run"]?["status_text"])
+        let now = json["now"].flatMap { $0.isNull ? nil : $0 }
+        measuredNow = JobText.of(now?["measured_text"])
+        statusNow = JobText.of(now?["status_text"])
+        changed = json["changed"]?.bool
+        changedText = JobText.of(json["changed_text"])
+    }
+}
+
+/// One operation on the setup sheet, in the order it runs, with the hub's key settings.
+struct SheetOperation: Sendable, Equatable {
+    let number: Int
+    let id: String
+    let station: String
+    let strategyText: String
+    let time: String
+    let settings: [SheetRow]
+
+    init(json: JSON) {
+        number = json["number"]?.int ?? 0
+        id = json["id"]?.string ?? ""
+        station = json["station"]?.int.map { "T\($0)" } ?? "—"
+        strategyText = JobText.of(json["strategy_text"])
+        time = JobText.of(json["time"])
+        settings = SheetRow.rows(json["settings"])
+    }
+}
+
+/// The setup sheet of one result, as `lsh job setup-sheet` gives it. The app lays it out and prints
+/// it; every word and number is the hub's. Labels in `stockRows` and `workZeroRows` are layout only.
+struct JobSetupSheet: Sendable, Equatable {
+    let result: String
+    let job: String
+    let released: Bool
+    let releaseText: String
+    let resultStateText: String
+    let header: [SheetRow]
+    let stockRows: [SheetRow]
+    let workZeroRows: [SheetRow]
+    let workZeroRule: String
+    let fixtures: [SheetFixture]
+    let tools: [SheetTool]
+    let toolsChanged: Bool
+    let operations: [SheetOperation]
+    let totalTime: String
+    let timeNote: String
+    let atTheMachine: [String]
+    let footer: [SheetRow]
+    let sheetDigest: String
+    /// What the hub says beside the sheet, such as a tool that changed since the run.
+    let findings: [String]
+
+    init(metadata: JSON, findings: [String] = []) {
+        let sheet = metadata["sheet"] ?? .null
+        result = sheet["result"]?.string ?? ""
+        job = sheet["job"]?.string ?? ""
+        released = sheet["released"]?.bool ?? false
+        releaseText = JobText.of(sheet["release_text"])
+        resultStateText = JobText.of(sheet["result_state_text"])
+        header = SheetRow.rows(sheet["header"])
+        let stock = sheet["stock"] ?? .null
+        var stockRows = [
+            SheetRow(label: "Record", value: JobText.of(stock["record_id"])),
+            SheetRow(label: "Record material", value: stock["record_material"]?.string ?? JobText.of(stock["record_text"])),
+            SheetRow(label: "Cutting material", value: JobText.of(stock["cutting_material_text"])),
+            SheetRow(label: "Shape", value: JobText.of(stock["shape_text"])),
+            SheetRow(label: "Size", value: JobText.of(stock["size_text"])),
+            SheetRow(label: "Record agrees", value: JobText.of(stock["agreement_text"])),
+        ]
+        if let inner = stock["inner_text"]?.string { stockRows.append(SheetRow(label: "Certain stock", value: inner)) }
+        self.stockRows = stockRows
+        let zero = sheet["work_zero"] ?? .null
+        let frame = zero["frame_text"]?.string
+        workZeroRows = [
+            SheetRow(label: "Work offset", value: JobText.of(zero["code"])),
+            SheetRow(label: "Planned origin", value: JobText.of(zero["origin_text"]) + (frame.map { ", in \($0)" } ?? "")),
+            SheetRow(label: "Part X axis", value: JobText.of(zero["x_axis_text"])),
+            SheetRow(label: "Part Z axis", value: JobText.of(zero["z_axis_text"])),
+            SheetRow(label: "Part origin", value: JobText.of(zero["part_origin"]?["text"])),
+        ]
+        workZeroRule = JobText.of(zero["rule"])
+        fixtures = (sheet["fixtures"]?.array ?? []).map(SheetFixture.init(json:))
+        tools = (sheet["tools"]?.array ?? []).map(SheetTool.init(json:))
+        toolsChanged = sheet["tools_changed"]?.bool ?? false
+        operations = (sheet["operations"]?.array ?? []).map(SheetOperation.init(json:))
+        totalTime = JobText.of(sheet["time"]?["total"])
+        timeNote = JobText.of(sheet["time"]?["note"])
+        atTheMachine = sheet["at_the_machine"]?.strings ?? []
+        footer = SheetRow.rows(sheet["footer"])
+        sheetDigest = metadata["sheet_digest"]?.string ?? ""
+        self.findings = findings
     }
 }

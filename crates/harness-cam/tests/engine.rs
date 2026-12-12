@@ -1,0 +1,637 @@
+//! The engine the hub calls (`LocalCamEngine`), on the real pipeline: the
+//! resolved manifest's hash is its compiled digest, the hub reads the same
+//! findings and facts from the stored reports as the engine gives, the
+//! engine revision names its source, and the sample job files `lsh` and the
+//! Mac app use are current.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use harness_cam::engine_revision::{is_current, source_digest};
+use harness_cam::{JobManifest, LocalCamEngine, StockBlankShape, ENGINE_REVISION};
+use harness_core::canonical;
+use harness_core::ids::{ActorId, Digest, PartId};
+use harness_core::job::reports::derive;
+use harness_core::job::{CamEngine, EngineRun, JobFile, LibraryTool, Stage};
+use harness_core::research::ResearchState;
+use harness_core::revision::RevisionContent;
+use harness_core::tooling::{ToolingEnv, ToolingEvent, ToolingState};
+use harness_core::{CutterId, HolderId, ToolAssemblyId};
+use harness_kinematics::Vec3;
+use serde_json::{json, Value};
+
+/// The library the job fixtures name: one 10 mm end mill, em10-a, measured.
+/// `lsh`'s end-to-end test records the same through the hub.
+fn library() -> ToolingState {
+    let profiles = BTreeMap::new();
+    let artifacts = BTreeMap::new();
+    let research = ResearchState::default();
+    let env = ToolingEnv {
+        machine_profiles: &profiles,
+        artifacts: &artifacts,
+        research: &research,
+    };
+    let cutter: harness_core::tooling::CutterSpec =
+        serde_json::from_value(fixture_records()["cutter"].clone()).unwrap();
+    let holder: harness_core::tooling::HolderSpec =
+        serde_json::from_value(fixture_records()["holder"].clone()).unwrap();
+    let assembly: harness_core::tooling::AssemblySpec =
+        serde_json::from_value(fixture_records()["assembly"].clone()).unwrap();
+    let records = [
+        ToolingEvent::CutterDefined {
+            cutter: CutterId::parse("em10").unwrap(),
+            digest: canonical::digest(&cutter).unwrap(),
+            spec: cutter,
+        },
+        ToolingEvent::HolderDefined {
+            holder: HolderId::parse("bt30-er").unwrap(),
+            digest: canonical::digest(&holder).unwrap(),
+            spec: holder,
+        },
+        ToolingEvent::Assembled {
+            assembly: ToolAssemblyId::parse("em10-a").unwrap(),
+            digest: canonical::digest(&assembly).unwrap(),
+            spec: assembly,
+        },
+        ToolingEvent::Measured {
+            assembly: ToolAssemblyId::parse("em10-a").unwrap(),
+            measurement: serde_json::from_value(fixture_records()["measurement"].clone()).unwrap(),
+        },
+    ];
+    let mut state = ToolingState::default();
+    let actor = ActorId::parse("mario").unwrap();
+    for record in &records {
+        state.check(record, &env).unwrap();
+        state.apply(record, &actor, 1).unwrap();
+    }
+    state
+}
+
+/// The shop records behind the fixtures, as `lsh` takes them.
+fn fixture_records() -> Value {
+    json!({
+        "cutter": {"kind": "flat", "diameter_mm": 10.0, "shank_diameter_mm": 10.0, "flutes": 3,
+                   "cutting_length_mm": 22.0, "overall_length_mm": 75.0, "substrate": "carbide"},
+        "holder": {"kind": "collet_chuck", "interface": "BT30", "clamp_min_mm": 6.0,
+                   "clamp_max_mm": 12.0, "projection_mm": 40.0, "min_grip_mm": 20.0,
+                   "body": [{"z_mm": 0.0, "radius_mm": 12.0}, {"z_mm": 40.0, "radius_mm": 16.0}]},
+        "assembly": {"cutter": "em10", "serial": "em10-001", "holder": "bt30-er",
+                     "stick_out_mm": 35.0, "gauge_tolerance_mm": 0.05,
+                     "diameter_tolerance_mm": 0.02},
+        "measurement": {"gauge_length_mm": 75.01, "diameter_mm": 9.995,
+                        "method": "presetter", "instrument": "presetter PS-1"}
+    })
+}
+
+fn fixtures_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../harness-cli/tests/fixtures")
+}
+
+/// The geometry the fixture revision holds: a stand-in file.
+const GEOMETRY: &[u8] =
+    b"Face plate, 40 x 30 x 12 mm, 6061-T6. Stand-in geometry for the job fixtures.\n";
+
+/// The revision `lsh` records for part "plate" with that geometry.
+fn fixture_revision() -> Digest {
+    RevisionContent {
+        part: PartId::parse("plate").unwrap(),
+        parent: None,
+        artifacts: BTreeMap::from([("geometry".to_owned(), Digest::of(GEOMETRY))]),
+        material: Some("6061-T6".into()),
+        quantity: Some(1),
+        units: BTreeMap::new(),
+    }
+    .id()
+    .unwrap()
+}
+
+/// The sample facing job with its tool taken from the library as em10-a.
+fn library_manifest(revision: Digest) -> JobManifest {
+    let mut manifest = common::sample_facing_manifest();
+    manifest.revision = revision;
+    manifest.tools.clear();
+    for op in &mut manifest.operations {
+        op.tool_record_id = "em10-a".into();
+    }
+    manifest
+}
+
+fn sections() -> Value {
+    json!([{"length_mm": 35.0, "diameter_mm": 8.0, "youngs_modulus_gpa": 600.0, "poissons_ratio": 0.22}])
+}
+
+fn job_file(manifest: &JobManifest) -> Value {
+    json!({
+        "format": "lightspeed-job-1",
+        "machine": "mill-1",
+        "spindle_nose_mm": [{"z_mm": 0.0, "radius_mm": 24.0}, {"z_mm": 20.0, "radius_mm": 24.0}],
+        "library_tools": [{"assembly": "em10-a", "station": 1, "structural_sections": sections()}],
+        "manifest": manifest,
+    })
+}
+
+/// Resolves a job file against [`library`] as the hub does.
+fn resolve(file: &Value) -> (Vec<u8>, JobFile) {
+    let file = JobFile::parse(&serde_json::to_vec(file).unwrap()).unwrap();
+    let state = library();
+    let nose = file.spindle_nose.clone().unwrap();
+    let tools: Vec<LibraryTool> = file
+        .library_tools
+        .iter()
+        .map(|spec| LibraryTool {
+            record_id: spec.assembly.to_string(),
+            station: spec.station,
+            tool: state.engine_tool(&spec.assembly, &nose).unwrap(),
+            structural_sections: spec.structural_sections.clone(),
+        })
+        .collect();
+    let resolved = LocalCamEngine.resolve(&file.manifest, &tools).unwrap();
+    (resolved, file)
+}
+
+fn hub_reading(manifest: &Digest, run: &EngineRun) -> harness_core::job::reports::Derived {
+    derive(manifest, run.program_digest.as_ref(), &run.outputs()).unwrap()
+}
+
+fn passing_fixture() -> Value {
+    job_file(&library_manifest(fixture_revision()))
+}
+
+/// The same job on a spindle too weak for the cut.
+fn failing_fixture() -> Value {
+    let mut manifest = library_manifest(fixture_revision());
+    manifest.job_id = "job-face-plate-weak".into();
+    manifest.spindle_limits.max_power_kw = 0.05;
+    job_file(&manifest)
+}
+
+#[test]
+fn the_engine_runs_a_library_job_and_the_hub_reads_the_same_findings_and_facts() {
+    let (resolved, file) = resolve(&passing_fixture());
+    let summary = LocalCamEngine.read(&file.manifest).unwrap();
+    assert_eq!(summary.job_id, "job-face-plate-01");
+    assert!(summary.typed_tools.is_empty());
+    assert_eq!(summary.divisions, [16, 12, 6]);
+    let manifest: JobManifest = serde_json::from_slice(&resolved).unwrap();
+    let compiled = manifest.compile().unwrap();
+    // The plain hash of the resolved bytes names the compiled manifest.
+    assert_eq!(&Digest::of(&resolved), compiled.digest());
+    assert_eq!(manifest.tools[0].record_id, "em10-a");
+    assert_eq!(manifest.tools[0].tool_number, 1);
+    assert_eq!(manifest.tools[0].settings.measured_gauge_mm, Some(75.01));
+    assert_eq!(manifest.tools[0].structural_sections.len(), 1);
+
+    let run = LocalCamEngine.run(&resolved).unwrap();
+    assert_eq!(run.stopped, None);
+    assert!(run.findings.is_empty(), "{:#?}", run.findings);
+    assert!(run.facts.all_passed(), "{:?}", run.facts);
+    let read = hub_reading(&Digest::of(&resolved), &run);
+    assert_eq!(read.findings, run.findings);
+    assert_eq!(read.facts, run.facts);
+    assert!(read.digests.program.is_some());
+    assert_eq!(run.operations[0]["id"], "op1-face-top");
+    assert!(run.operations[0]["time"]["value"].as_f64().unwrap() > 0.0);
+    // The same inputs give the same reports, byte for byte.
+    assert_eq!(LocalCamEngine.run(&resolved).unwrap(), run);
+}
+
+#[test]
+fn a_spindle_too_weak_for_the_cut_gives_a_blocking_finding_the_hub_also_reads() {
+    let (resolved, _) = resolve(&failing_fixture());
+    let run = LocalCamEngine.run(&resolved).unwrap();
+    assert_eq!(run.stopped, None);
+    let codes: Vec<(&str, &str)> = run
+        .findings
+        .iter()
+        .map(|f| (f.severity.as_str(), f.code.as_str()))
+        .collect();
+    assert!(
+        codes.contains(&("blocking", "spindle_power_exceeded")),
+        "{codes:?}"
+    );
+    let read = hub_reading(&Digest::of(&resolved), &run);
+    assert_eq!(read.findings, run.findings);
+    assert_eq!(read.facts, run.facts);
+}
+
+#[test]
+fn a_manifest_that_does_not_compile_stops_at_compile_with_its_reason() {
+    let mut manifest = library_manifest(fixture_revision());
+    manifest.spindle_limits.min_rpm = 50_000.0;
+    let (resolved, _) = resolve(&job_file(&manifest));
+    let run = LocalCamEngine.run(&resolved).unwrap();
+    let stopped = run.stopped.unwrap();
+    assert_eq!(stopped.stage, Stage::Compile);
+    assert!(stopped.error.contains("spindle"), "{}", stopped.error);
+    assert!(run.plan.is_none() && run.program_digest.is_none());
+    // A manifest the engine cannot read at all is an error, not a stage.
+    assert!(LocalCamEngine.read(b"{\"job_id\": 1}").is_err());
+}
+
+#[test]
+fn the_estimate_bounds_the_grid_and_counts_the_moves() {
+    let (resolved, _) = resolve(&passing_fixture());
+    let estimate = LocalCamEngine.estimate(&resolved).unwrap().unwrap();
+    assert!(estimate.cells >= 16 * 12 * 6, "{estimate:?}");
+    assert!(estimate.cells <= 1 << 22);
+    assert!(estimate.moves > 0);
+    assert_eq!(estimate.subdivisions, 32);
+}
+
+#[test]
+fn a_refined_cell_too_small_to_count_gives_the_largest_bound_and_no_overflow() {
+    let mut manifest = library_manifest(fixture_revision());
+    // Positive, so it passes the guard, and so small the fine cell count
+    // is finite but past u64::MAX.
+    manifest.stock.refinement = Some(harness_cam::TargetRefinementSpec {
+        band_mm: 1.0,
+        max_cell_mm: 1e-300,
+    });
+    let (resolved, _) = resolve(&job_file(&manifest));
+    // Compile refuses the refined grid, so there is no estimate; the cell
+    // bound before compile must not overflow on the way.
+    assert_eq!(LocalCamEngine.estimate(&resolved).unwrap(), None);
+}
+
+/// Runs the estimate on its own thread, so a run that tries to plan a huge
+/// job fails the test instead of hanging it.
+fn estimate_in_time(resolved: Vec<u8>) -> harness_core::job::WorkEstimate {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(LocalCamEngine.estimate(&resolved));
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(20))
+        .expect("the estimate should not plan a job this large")
+        .unwrap()
+        .expect("the job compiles")
+}
+
+#[test]
+fn a_job_too_large_to_plan_is_estimated_over_the_work_cap_without_planning() {
+    for (stepover, stepdown) in [(1e-5, 1.0), (5.0, 1e-5)] {
+        let mut manifest = library_manifest(fixture_revision());
+        if let harness_cam::Strategy3Axis::Face {
+            stepover_mm,
+            max_stepdown_mm,
+            ..
+        } = &mut manifest.operations[0].strategy
+        {
+            *stepover_mm = stepover;
+            *max_stepdown_mm = stepdown;
+        }
+        let (resolved, _) = resolve(&job_file(&manifest));
+        let estimate = estimate_in_time(resolved);
+        // Millions of moves: the bound, not a plan.
+        assert!(estimate.moves > 1_000_000, "{estimate:?}");
+        assert!(
+            estimate.work() > harness_core::job::WORK_CAP,
+            "{estimate:?}"
+        );
+    }
+    // The sample job is planned as before, and its moves are the plan's.
+    let (resolved, _) = resolve(&passing_fixture());
+    let estimate = estimate_in_time(resolved.clone());
+    let run = LocalCamEngine.run(&resolved).unwrap();
+    let plan: harness_cam::PlannedJob = serde_json::from_slice(&run.plan.unwrap()).unwrap();
+    let planned: usize = plan.operations.iter().map(|op| op.moves.len()).sum();
+    assert_eq!(estimate.moves, planned as u64);
+    let manifest: JobManifest = serde_json::from_slice(&resolved).unwrap();
+    let bound = harness_cam::move_bound(&manifest.compile().unwrap());
+    assert!(bound >= planned as f64, "{bound} < {planned}");
+}
+
+fn source_files(crate_dir: &Path, prefix: &str, out: &mut Vec<(String, Vec<u8>)>) {
+    let mut stack = vec![crate_dir.join("src")];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                let relative = path.strip_prefix(crate_dir).unwrap();
+                let name = relative
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                out.push((format!("{prefix}/{name}"), std::fs::read(&path).unwrap()));
+            }
+        }
+    }
+}
+
+#[test]
+fn engine_revision_names_the_source() {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut files = Vec::new();
+    for name in ["harness-cam", "harness-cutting", "harness-kinematics"] {
+        source_files(&crates.join(name), name, &mut files);
+    }
+    assert!(files.len() > 10);
+    let digest = source_digest(&files);
+    assert!(
+        is_current(&digest),
+        "The engine source changed. Add revision {} to ENGINE_REVISIONS in \
+         crates/harness-cam/src/engine_revision.rs with digest {digest}.",
+        ENGINE_REVISION + 1
+    );
+    // Revision numbers rise strictly and no digest appears twice.
+    let revisions = harness_cam::engine_revision::ENGINE_REVISIONS;
+    assert!(revisions.windows(2).all(|pair| pair[0].0 < pair[1].0));
+    let digests: std::collections::BTreeSet<&str> = revisions.iter().map(|r| r.1).collect();
+    assert_eq!(digests.len(), revisions.len());
+    assert_eq!(revisions.last().map(|r| r.0), Some(ENGINE_REVISION));
+    // The checker itself: order does not matter, and the revision file is left out.
+    let mut shuffled = files.clone();
+    shuffled.reverse();
+    shuffled.push((
+        "harness-cam/src/engine_revision.rs".into(),
+        b"anything".to_vec(),
+    ));
+    assert_eq!(source_digest(&shuffled), digest);
+    shuffled[0].1.push(b' ');
+    assert_ne!(source_digest(&shuffled), digest);
+    let nested = files
+        .iter()
+        .position(|(path, _)| path.starts_with("harness-kinematics/src/stock/"))
+        .expect("a file in a subfolder is hashed");
+    let mut changed = files.clone();
+    changed[nested].1.push(b'\n');
+    assert_ne!(source_digest(&changed), digest);
+}
+
+/// Writes the job fixtures when LSH_WRITE_FIXTURES is set; otherwise checks
+/// the files on disk are what this test would write.
+#[test]
+fn the_job_fixtures_are_current() {
+    let dir = fixtures_dir();
+    let files = [
+        ("job-face-plate.json", passing_fixture()),
+        ("job-face-plate-weak-spindle.json", failing_fixture()),
+        ("job-shop-records.json", fixture_records()),
+    ];
+    let write = std::env::var_os("LSH_WRITE_FIXTURES").is_some();
+    if write {
+        std::fs::write(dir.join("job-plate-geometry.txt"), GEOMETRY).unwrap();
+    }
+    assert_eq!(
+        std::fs::read(dir.join("job-plate-geometry.txt")).unwrap(),
+        GEOMETRY
+    );
+    for (name, value) in files {
+        let path = dir.join(name);
+        if write {
+            let mut text = serde_json::to_string_pretty(&value).unwrap();
+            text.push('\n');
+            std::fs::write(&path, text).unwrap();
+        }
+        let on_disk: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            on_disk, value,
+            "{name} is out of date: run this test with LSH_WRITE_FIXTURES=1"
+        );
+    }
+}
+
+/// Times release-build runs of the sample job scaled up, to set the work cap
+/// in harness-core. Run with:
+/// `cargo test --release -p harness-cam --test engine -- --ignored --nocapture measure_the_work_cap`
+#[test]
+#[ignore = "timing measurement, run by hand in release"]
+fn measure_the_work_cap() {
+    for (scale, divisions, subdivisions, stepover) in [
+        (1.0, [16, 12, 6], 32, 5.0),
+        (2.5, [100, 75, 30], 32, 5.0),
+        (2.5, [160, 120, 48], 32, 5.0),
+        (2.5, [160, 120, 48], 32, 2.0),
+        (2.5, [160, 120, 48], 64, 1.0),
+    ] {
+        let mut manifest = library_manifest(fixture_revision());
+        let blank = [Vec3(0.0, 0.0, 0.0), Vec3(40.0 * scale, 30.0 * scale, 12.0)];
+        if let StockBlankShape::Box { inner, outer } = &mut manifest.stock.shape {
+            *inner = blank;
+            *outer = blank;
+        }
+        manifest.stock.divisions = divisions;
+        if let harness_cam::Strategy3Axis::Face {
+            max_xy_mm,
+            stepover_mm,
+            ..
+        } = &mut manifest.operations[0].strategy
+        {
+            *max_xy_mm = [40.0 * scale, 30.0 * scale];
+            *stepover_mm = stepover;
+        }
+        manifest.verification_subdivisions = subdivisions;
+        let (resolved, _) = resolve(&job_file(&manifest));
+        let Some(estimate) = LocalCamEngine.estimate(&resolved).unwrap() else {
+            println!("scale {scale} {divisions:?}: does not compile or plan");
+            continue;
+        };
+        let work =
+            estimate.cells as f64 * estimate.moves as f64 * f64::from(estimate.subdivisions) * 2.0;
+        let start = Instant::now();
+        let run = LocalCamEngine.run(&resolved).unwrap();
+        println!(
+            "scale {scale} {divisions:?}: cells {} moves {} subdivisions {} work {work:.2e} took {:.1} s, stopped {:?}",
+            estimate.cells,
+            estimate.moves,
+            estimate.subdivisions,
+            start.elapsed().as_secs_f64(),
+            run.stopped.map(|s| s.stage)
+        );
+    }
+}
+
+/// The resolved manifest and its stored plan, as the hub holds them.
+fn planned(file: &Value) -> (Vec<u8>, Vec<u8>, harness_cam::PlannedJob) {
+    let (resolved, _) = resolve(file);
+    let manifest: JobManifest = serde_json::from_slice(&resolved).unwrap();
+    let plan = harness_cam::plan_job(&manifest.compile().unwrap()).unwrap();
+    (resolved, serde_json::to_vec(&plan).unwrap(), plan)
+}
+
+fn setting<'a>(operation: &'a Value, label: &str) -> &'a str {
+    operation["settings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["label"] == label)
+        .unwrap_or_else(|| panic!("no {label} row in {operation:#}"))["value"]
+        .as_str()
+        .unwrap()
+}
+
+#[test]
+fn the_setup_sheet_has_the_fixture_jobs_stock_work_zero_fixtures_tools_and_operations() {
+    let (resolved, plan_bytes, plan) = planned(&passing_fixture());
+    let sheet = LocalCamEngine.sheet(&resolved, &plan_bytes).unwrap();
+
+    // Stock: the 40 by 30 by 12 mm box, beside the manifest's cutting material.
+    let stock = &sheet["stock"];
+    assert_eq!(stock["record_id"], "stock-al6061-40x30x12");
+    assert_eq!(stock["shape"], "box");
+    let size: Vec<f64> = stock["size"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|q| q["value"].as_f64().unwrap())
+        .collect();
+    assert_eq!(size, [40.0, 30.0, 12.0]);
+    assert_eq!(stock["size_text"], "40 by 30 by 12 mm");
+    assert_eq!(stock["inner_text"], Value::Null);
+    assert_eq!(sheet["cutting_material"], "6061-T6");
+
+    // Work zero: G54 at the identity offset, in machine coordinates, and
+    // the part origin on the stock's lower corner.
+    let zero = &sheet["work_zero"];
+    assert_eq!(zero["code"], "G54");
+    assert_eq!(zero["frame"], "machine");
+    assert_eq!(zero["frame_text"], "machine coordinates");
+    assert_eq!(zero["origin_text"], "X 0 Y 0 Z 0 mm");
+    assert_eq!(zero["x_axis_text"], "(1, 0, 0)");
+    assert_eq!(zero["z_axis_text"], "(0, 0, 1)");
+    assert!(
+        zero["rule"].as_str().unwrap().starts_with(
+            "Probe G54 and compare it with the planned offset above. If they differ, do not run"
+        ),
+        "{zero:#}"
+    );
+    let origin = &zero["part_origin"];
+    assert_eq!(origin["at_lower_corner"], true);
+    assert_eq!(
+        origin["text"],
+        "The part origin (X0 Y0 Z0) is at the stock's lower corner: minimum X, minimum Y and minimum Z."
+    );
+    assert_eq!(origin["from_stock_min"][2]["value"], 0.0);
+
+    // Fixtures: the two vise jaws in the part frame, named, and converted
+    // through the identity offset to the same corners.
+    let fixtures = sheet["fixtures"].as_array().unwrap();
+    assert_eq!(fixtures.len(), 2);
+    assert_eq!(fixtures[0]["record_id"], "vise-jaw-front");
+    assert_eq!(fixtures[0]["frame"], "part");
+    assert_eq!(fixtures[0]["frame_text"], "Part (from the part origin)");
+    assert_eq!(fixtures[0]["min_text"], "X -5 Y -12 Z -5 mm");
+    assert_eq!(fixtures[0]["max_text"], "X 45 Y 0 Z 7 mm");
+    assert_eq!(fixtures[1]["min_text"], "X -5 Y 30 Z -5 mm");
+    assert_eq!(fixtures[1]["max_text"], "X 45 Y 42 Z 7 mm");
+    assert_eq!(fixtures[0]["converted"]["frame"], "machine");
+    assert_eq!(fixtures[0]["converted"]["min_text"], "X -5 Y -12 Z -5 mm");
+    assert_eq!(fixtures[0]["contact_text"], "May touch the stock");
+
+    // Tools: em10-a on station 1: declared gauge length 35 mm stick-out plus
+    // the 40 mm holder projection, and the 75.01 mm it was measured at.
+    let tools = sheet["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["record_id"], "em10-a");
+    assert_eq!(tools[0]["station"], 1);
+    assert_eq!(tools[0]["gauge_length"]["value"], 75.0);
+    assert_eq!(tools[0]["measured_gauge_length"]["value"], 75.01);
+    assert_eq!(tools[0]["diameter"]["text"], "10 mm");
+
+    // Operations: the one face pass, worked out by hand from the manifest:
+    // top 12, bottom 10, at most 1 mm a pass, so two passes of 1 mm.
+    let operations = sheet["operations"].as_array().unwrap();
+    assert_eq!(operations.len(), 1);
+    let op = &operations[0];
+    assert_eq!(op["number"], 1);
+    assert_eq!(op["id"], "op1-face-top");
+    assert_eq!(op["station"], 1);
+    assert_eq!(op["strategy_text"], "Face");
+    assert_eq!(setting(op, "Area"), "X 0 to 40, Y 0 to 30 mm");
+    assert_eq!(setting(op, "Top"), "Z 12 mm");
+    assert_eq!(setting(op, "Bottom"), "Z 10 mm");
+    assert_eq!(setting(op, "Depth"), "2 mm");
+    assert_eq!(setting(op, "Step-down"), "1 mm in 2 passes (at most 1 mm)");
+    assert_eq!(setting(op, "Step-over"), "5 mm");
+    assert_eq!(setting(op, "Overhang"), "6 mm");
+    assert_eq!(setting(op, "Spindle speed"), "10000 rpm");
+    assert_eq!(setting(op, "Feed"), "1200 mm/min");
+    assert_eq!(setting(op, "Plunge feed"), "300 mm/min");
+    assert_eq!(setting(op, "Clearance height"), "Z 20 mm");
+    assert_eq!(setting(op, "Retract height"), "Z 14 mm");
+    assert_eq!(setting(op, "Cutting data"), "Maker data");
+    assert_eq!(setting(op, "Deflection limit"), "0.02 mm");
+
+    // Time: the total is the plan's estimated cycle time, and the sum of the
+    // operation times.
+    let total = sheet["time"]["total"]["value"].as_f64().unwrap();
+    assert_eq!(total, plan.estimated_cycle_time_s);
+    let per_op: f64 = plan.operations[0].moves.iter().map(|m| m.duration_s).sum();
+    assert_eq!(op["time"]["value"].as_f64().unwrap(), per_op);
+    assert!((sheet["time"]["operations_sum"]["value"].as_f64().unwrap() - total).abs() < 1e-9);
+    assert!(total > 0.0);
+    assert!(sheet["time"]["note"]
+        .as_str()
+        .unwrap()
+        .contains("tool changes"));
+
+    // The same inputs give the same sheet.
+    assert_eq!(LocalCamEngine.sheet(&resolved, &plan_bytes).unwrap(), sheet);
+}
+
+#[test]
+fn a_part_frame_fixture_is_converted_through_the_work_offset_and_others_are_named_only() {
+    let mut manifest = library_manifest(fixture_revision());
+    // Part X along machine Y, so part Y = Z cross X runs along machine -X.
+    manifest.work_offset.origin_mm = Vec3(20.0, 10.0, -5.0);
+    manifest.work_offset.x_axis = Vec3(0.0, 1.0, 0.0);
+    let mut machine_fixture = manifest.fixtures[0].clone();
+    machine_fixture.record_id = "table-stop".into();
+    machine_fixture.frame = harness_cam::DeclaredBodyFrame::Machine;
+    let mut moving = manifest.fixtures[0].clone();
+    moving.record_id = "head-guard".into();
+    moving.frame = harness_cam::DeclaredBodyFrame::HeadLinear;
+    manifest.fixtures.push(machine_fixture);
+    manifest.fixtures.push(moving);
+    let (resolved, plan_bytes, _) = planned(&job_file(&manifest));
+    let sheet = LocalCamEngine.sheet(&resolved, &plan_bytes).unwrap();
+    let fixtures = sheet["fixtures"].as_array().unwrap();
+
+    // The front jaw, part X -5 to 45, Y -12 to 0, Z -5 to 7, worked by hand:
+    // machine X = 20 - part Y, machine Y = 10 + part X, machine Z = -5 + part Z.
+    let jaw = &fixtures[0];
+    assert_eq!(jaw["min_text"], "X -5 Y -12 Z -5 mm");
+    assert_eq!(jaw["converted"]["min_text"], "X 20 Y 5 Z -10 mm");
+    assert_eq!(jaw["converted"]["max_text"], "X 32 Y 55 Z 2 mm");
+    assert!(jaw["converted_text"]
+        .as_str()
+        .unwrap()
+        .starts_with("In machine coordinates through the planned work offset"));
+    assert_eq!(sheet["work_zero"]["origin_text"], "X 20 Y 10 Z -5 mm");
+    assert_eq!(sheet["work_zero"]["x_axis_text"], "(0, 1, 0)");
+
+    let stop = &fixtures[2];
+    assert_eq!(stop["frame"], "machine");
+    assert_eq!(stop["converted"], Value::Null);
+    assert_eq!(
+        stop["converted_text"],
+        "Given in machine coordinates. Not converted."
+    );
+    let guard = &fixtures[3];
+    assert_eq!(guard["frame_text"], "Head, on the linear axes");
+    assert_eq!(guard["converted"], Value::Null);
+    assert!(guard["converted_text"]
+        .as_str()
+        .unwrap()
+        .starts_with("Not converted: this frame moves with a machine axis"));
+}
+
+#[test]
+fn a_setup_sheet_is_refused_for_a_plan_of_another_manifest() {
+    let (resolved, _, _) = planned(&passing_fixture());
+    let (_, other_plan, _) = planned(&failing_fixture());
+    let error = LocalCamEngine.sheet(&resolved, &other_plan).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("the stored plan is not for this manifest"),
+        "{error}"
+    );
+}

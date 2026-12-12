@@ -8,6 +8,7 @@ use crate::error::{Error, Result};
 use crate::event::{Event, EventKind, RunLink};
 use crate::evidence::EvidenceContent;
 use crate::ids::{ActorId, Digest, PartId};
+use crate::job::{JobEnv, JobState};
 use crate::ledger::{LedgerEvent, LedgerState};
 use crate::product::ProductState;
 use crate::requirement::{QuestionContent, RequirementContent};
@@ -120,6 +121,9 @@ pub struct TenantState {
     /// Cutting tools: definitions, assemblies, measurements, loading and wear.
     #[serde(default, skip_serializing_if = "ToolingState::is_empty")]
     pub tooling: ToolingState,
+    /// Machining jobs, their pipeline results and rechecks.
+    #[serde(default, skip_serializing_if = "JobState::is_empty")]
+    pub jobs: JobState,
     /// Number of events applied.
     pub seq: u64,
 }
@@ -167,6 +171,14 @@ impl TenantState {
             machine_profiles: &self.machine_profiles,
             artifacts: &self.artifacts,
             research: &self.research,
+        }
+    }
+
+    /// What job records may read beside their own.
+    pub fn job_env(&self) -> JobEnv<'_> {
+        JobEnv {
+            revisions: &self.revisions,
+            artifacts: &self.artifacts,
         }
     }
 
@@ -224,6 +236,7 @@ impl TenantState {
             EventKind::Research { record } => ResearchState::check_limits(record)?,
             EventKind::Product { record } => ProductState::check_limits(record)?,
             EventKind::Tooling { record } => ToolingState::check_limits(record)?,
+            EventKind::Job { record } => JobState::check_limits(record)?,
         }
         Ok(())
     }
@@ -414,6 +427,7 @@ impl TenantState {
             }
             EventKind::Product { record } => self.products.check(record, self)?,
             EventKind::Tooling { record } => self.tooling.check(record, &self.tooling_env())?,
+            EventKind::Job { record } => self.jobs.check(record, &self.job_env())?,
         }
         Ok(())
     }
@@ -699,6 +713,13 @@ impl TenantState {
             }
             EventKind::Product { record } => self.products.apply(record, actor, at_ms),
             EventKind::Tooling { record } => self.tooling.apply(record, actor, at_ms)?,
+            EventKind::Job { record } => {
+                let env = JobEnv {
+                    revisions: &self.revisions,
+                    artifacts: &self.artifacts,
+                };
+                self.jobs.apply(record, &env, actor, at_ms)?;
+            }
         }
         Ok(())
     }

@@ -73,6 +73,7 @@ struct HarnessCommands: Commands {
             Button("Research") { store.route = .research }.keyboardShortcut("6")
             Button("Activity") { store.route = .activity }.keyboardShortcut("7")
             Button("Tools") { store.route = .tools }.keyboardShortcut("8")
+            Button("Jobs") { store.route = .jobs }.keyboardShortcut("9")
             Divider()
             Menu("Interface") {
                 ForEach(Array(InterfaceTheme.allCases.enumerated()), id: \.element) { index, theme in
@@ -178,6 +179,8 @@ struct RootView: View {
         case .shop: ShopPage()
         case .tools: ToolsPage()
         case .tool(let id): ToolPage(assemblyID: id).id(id)
+        case .jobs: JobsPage()
+        case .job(let id): JobPage(jobID: id).id(id)
         case .research: ResearchPage()
         case .activity: ActivityPage()
         }
@@ -214,6 +217,7 @@ struct Sidebar: View {
                     NavRow(icon: "doc.text", title: "Quotes", route: .quotes, badge: quoteBadge)
                     NavRow(icon: "gearshape.2", title: "Shop", route: .shop, badge: shopBadge)
                     NavRow(icon: "wrench.and.screwdriver", title: "Tools", route: .tools)
+                    NavRow(icon: "list.bullet.clipboard", title: "Jobs", route: .jobs)
                     NavRow(icon: "flask", title: "Research", route: .research)
                     NavRow(icon: "list.bullet.rectangle", title: "Activity", route: .activity)
                 }
@@ -448,6 +452,7 @@ struct NavRow: View {
         case (.part, .parts): return false
         case (.product, .products): return true
         case (.tool, .tools): return true
+        case (.job, .jobs): return true
         default: return store.route == route
         }
     }
@@ -566,6 +571,10 @@ struct TopBar: View {
                 Button { store.route = .tools } label: { MonoLabel("Tools") }.buttonStyle(.plain).pointerCursor()
                 MonoLabel("/")
                 MonoLabel(id, color: Palette.text)
+            } else if case .job(let id) = store.route {
+                Button { store.route = .jobs } label: { MonoLabel("Jobs") }.buttonStyle(.plain).pointerCursor()
+                MonoLabel("/")
+                MonoLabel(id, color: Palette.text)
             } else {
                 MonoLabel(store.route.title, color: Palette.text)
             }
@@ -582,6 +591,9 @@ struct TopBar: View {
                 Text(store.state.products.product(id)?.name ?? id).foregroundStyle(Palette.text)
             }
             if case .tool(let id) = store.route {
+                Text(id).foregroundStyle(Palette.text)
+            }
+            if case .job(let id) = store.route {
                 Text(id).foregroundStyle(Palette.text)
             }
         }

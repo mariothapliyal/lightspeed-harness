@@ -1,0 +1,109 @@
+import AppKit
+import Foundation
+import UniformTypeIdentifiers
+
+// Jobs are the workspace's records: a job file imported as versions, and the pipeline results
+// the hub records when it runs the engine. The hub reads the shop for the tool library. The app
+// shows the hub's answer as it is and decides nothing.
+
+/// One engine run or recheck going now, with the token that stops it.
+struct JobRun: Equatable {
+    /// "run" or "recheck".
+    let kind: String
+    let started: Date
+    let token: ProcessCancelToken
+
+    static func == (lhs: JobRun, rhs: JobRun) -> Bool {
+        lhs.kind == rhs.kind && lhs.started == rhs.started && lhs.token === rhs.token
+    }
+}
+
+extension WorkspaceStore {
+    /// Every job with the state the hub gives it.
+    var jobsAnswer: JSON? {
+        let tenant = tenant
+        return hubInfo("jobs:\(tenant)") { try $0.jobList() }
+    }
+
+    /// One job version's declaration, versions and results; the latest version when none is named.
+    func jobAnswer(_ job: String, version: String?) -> JSON? {
+        let tenant = tenant
+        return hubInfo("job:\(tenant):\(job):\(version ?? "latest")") { try $0.jobShow(job, version: version) }
+    }
+
+    /// One pipeline result, worded by the hub.
+    func jobResultAnswer(_ result: String) -> JSON? {
+        let tenant = tenant
+        return hubInfo("job-result:\(tenant):\(result)") { try $0.jobResult(result) }
+    }
+
+    /// The setup sheet of one result, built by the hub. The hub marks it "Not released: do not run".
+    func jobSetupSheetAnswer(_ result: String) -> JSON? {
+        let tenant = tenant
+        return hubInfo("job-sheet:\(tenant):\(result)") { try $0.jobSetupSheet(result) }
+    }
+
+    /// Asks for a job file and imports it. A new version of a job is imported the same way:
+    /// the hub files it under the job id the file names.
+    func importJob() async {
+        let panel = NSOpenPanel()
+        panel.message = "Choose a job file: a lightspeed-job-1 file or a bare job manifest, as JSON."
+        panel.allowedContentTypes = [.json]
+        guard panel.runModal() == .OK, let file = panel.url else { return }
+        await importJob(file)
+    }
+
+    func importJob(_ file: URL) async {
+        let reply: Reply? = await perform("jobs", "Importing \(file.lastPathComponent)…") { try $0.jobImport(file) }
+        guard let reply else { return }
+        if let job = reply.metadata["job"]?.string { route = .job(job) }
+        banner = Banner(reply: reply)
+    }
+
+    /// Runs are kept per workspace: a job id names a job in one data folder and tenant only.
+    private func runKey(_ job: String) -> String { "\(workspaceKey)\n\(job)" }
+
+    /// The run or recheck of this job going now in the workspace shown, if any.
+    func jobRun(_ job: String) -> JobRun? { jobRuns[runKey(job)] }
+
+    func isRunning(_ job: String) -> Bool { jobRun(job) != nil }
+
+    /// Runs the pipeline on a job version. The run gets a client of its own with its own cancel
+    /// token, so Stop ends this run and nothing else.
+    func runJob(_ job: String, version: String?) async {
+        await engineCall(job, kind: "run", message: "Running \(job)…") { try $0.jobRun(job, version: version) }
+    }
+
+    /// Runs the engine again on a result's stored manifest and records whether every digest agreed.
+    func recheckJob(_ job: String, result: String) async {
+        await engineCall(job, kind: "recheck", message: "Rechecking a result of \(job)…") { try $0.jobRecheck(result) }
+    }
+
+    func stopJob(_ job: String) {
+        jobRun(job)?.token.cancel()
+    }
+
+    private func engineCall(_ job: String, kind: String, message: String,
+                            _ work: @escaping @Sendable (HarnessClient) throws -> Reply) async {
+        let key = runKey(job)
+        let workspace = workspaceKey
+        let runTenant = tenant
+        guard let client, jobRuns[key] == nil else { return }
+        let token = ProcessCancelToken()
+        jobRuns[key] = JobRun(kind: kind, started: Date(), token: token)
+        defer { jobRuns[key] = nil }
+        let reply: Reply? = await perform("job-run:\(key)", message, as: client.withOwnCancelToken(token), work)
+        if workspaceKey != workspace {
+            // The person moved to another workspace while it ran: say which workspace it was in.
+            banner = Banner(kind: .info, title: "The \(kind) of job \(job) in workspace \(runTenant) ended.",
+                            detail: reply?.summary ?? "It was stopped or refused. Open workspace \(runTenant) to see what the hub holds.")
+            return
+        }
+        if let reply {
+            banner = Banner(reply: reply, passed: reply.checkPassed)
+        } else if token.isCancelled {
+            banner = Banner(kind: .info, title: kind == "run" ? "Stopped the run of \(job)." : "Stopped the recheck.",
+                            detail: "The hub records a run only when it finishes. The page shows what it holds now.")
+        }
+    }
+}

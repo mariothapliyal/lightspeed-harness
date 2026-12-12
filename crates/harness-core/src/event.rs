@@ -15,6 +15,7 @@ use crate::canonical;
 use crate::error::{Error, Result};
 use crate::evidence::EvidenceContent;
 use crate::ids::{ActorId, Digest, PartId, RunId, StepId, TenantId};
+use crate::job::JobEvent;
 use crate::ledger::LedgerEvent;
 use crate::product::ProductEvent;
 use crate::requirement::{QuestionContent, RequirementContent};
@@ -92,6 +93,10 @@ pub enum EventKind {
     /// A record of tool management.
     Tooling {
         record: ToolingEvent,
+    },
+    /// A record of a machining job.
+    Job {
+        record: JobEvent,
     },
 }
 

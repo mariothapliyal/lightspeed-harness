@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 base64 = "=0.22.1"
+harness-cam = { path = "../harness-cam" }
 harness-core = { path = "../harness-core" }
 harness-gateway = { path = "../harness-gateway" }
 harness-geometry = { path = "../harness-geometry" }

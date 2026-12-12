@@ -1,0 +1,581 @@
+//! The engine part of the setup sheet (`docs/21-jobs-and-setup-sheets.md`):
+//! what the person at the machine needs from the manifest and the plan. The
+//! stock, the planned work offset, the fixtures in their declared frames, the
+//! tools as the engine ran them, and the operations in order with their key
+//! settings and times. The hub adds the library and record facts and the hashes.
+
+use harness_core::error::{Error, Result};
+use harness_core::ids::Digest;
+use harness_core::job::reads::{duration, quantity};
+use harness_kinematics::{Side, Vec3};
+use serde_json::{json, Value};
+
+use crate::manifest::{
+    DataSourceKind, DeclaredBodyFrame, DrillRetract, FixtureDeclaration, JobManifest,
+    MillingDirection, OperationDeclaration, StockBlankShape, Strategy3Axis,
+};
+use crate::plan::{PlannedJob, PlannedOperation};
+
+const AXES: [&str; 3] = ["X", "Y", "Z"];
+/// How close two lengths must be to count as the same point on the sheet.
+const SAME_MM: f64 = 1e-9;
+
+/// A number as the sheet prints it: up to three decimals, no trailing zeros.
+fn num(value: f64) -> String {
+    let text = format!("{value:.3}");
+    let text = text.trim_end_matches('0').trim_end_matches('.');
+    if text == "-0" {
+        "0".to_owned()
+    } else {
+        text.to_owned()
+    }
+}
+
+fn mm(value: f64) -> Value {
+    quantity(value, "mm")
+}
+
+fn point(value: Vec3) -> [f64; 3] {
+    [value.0, value.1, value.2]
+}
+
+/// "X 0 Y -12 Z -5 mm".
+fn point_text(value: [f64; 3]) -> String {
+    format!(
+        "X {} Y {} Z {} mm",
+        num(value[0]),
+        num(value[1]),
+        num(value[2])
+    )
+}
+
+/// "(1, 0, 0)".
+fn direction_text(value: Vec3) -> String {
+    format!("({}, {}, {})", num(value.0), num(value.1), num(value.2))
+}
+
+fn row(label: &str, value: impl Into<String>) -> Value {
+    json!({"label": label, "value": value.into()})
+}
+
+fn heights_text(z: f64) -> String {
+    format!("Z {} mm", num(z))
+}
+
+fn source_text(source: DataSourceKind) -> &'static str {
+    match source {
+        DataSourceKind::MakerData => "Maker data",
+        DataSourceKind::MeasuredTrial => "Measured trial",
+        DataSourceKind::Inferred => "Inferred",
+    }
+}
+
+fn direction_word(direction: MillingDirection) -> &'static str {
+    match direction {
+        MillingDirection::Climb => "Climb",
+        MillingDirection::Conventional => "Conventional",
+    }
+}
+
+fn area_text(min: [f64; 2], max: [f64; 2]) -> String {
+    format!(
+        "X {} to {}, Y {} to {} mm",
+        num(min[0]),
+        num(max[0]),
+        num(min[1]),
+        num(max[1])
+    )
+}
+
+/// Where the planned work offset is given: the machine, or the table at rotary zero.
+fn offset_frame(manifest: &JobManifest) -> (&'static str, &'static str) {
+    if manifest
+        .machine_profile
+        .rotary
+        .iter()
+        .any(|axis| axis.side == Side::Table)
+    {
+        ("table", "table coordinates at rotary zero")
+    } else {
+        ("machine", "machine coordinates")
+    }
+}
+
+/// The part frame's axes in the offset's frame: X, Y = Z cross X, and Z.
+fn offset_axes(manifest: &JobManifest) -> [Vec3; 3] {
+    let unit = |v: Vec3| {
+        let norm = v.norm();
+        if norm > 0.0 {
+            v * norm.recip()
+        } else {
+            v
+        }
+    };
+    let x = unit(manifest.work_offset.x_axis);
+    let z = unit(manifest.work_offset.z_axis);
+    let y = unit(z.cross(x));
+    [x, y, z]
+}
+
+/// A part-frame box in the work offset's frame: the bounds of its eight corners.
+fn converted(manifest: &JobManifest, min: Vec3, max: Vec3) -> ([f64; 3], [f64; 3]) {
+    let [x, y, z] = offset_axes(manifest);
+    let origin = manifest.work_offset.origin_mm;
+    let mut low = [f64::INFINITY; 3];
+    let mut high = [f64::NEG_INFINITY; 3];
+    for corner in 0..8u8 {
+        let pick = |bit: u8, a: f64, b: f64| if corner & bit == 0 { a } else { b };
+        let p = Vec3(
+            pick(1, min.0, max.0),
+            pick(2, min.1, max.1),
+            pick(4, min.2, max.2),
+        );
+        let q = point(origin + x * p.0 + y * p.1 + z * p.2);
+        for axis in 0..3 {
+            low[axis] = low[axis].min(q[axis]);
+            high[axis] = high[axis].max(q[axis]);
+        }
+    }
+    (low, high)
+}
+
+fn frame_words(frame: DeclaredBodyFrame) -> (&'static str, String) {
+    match frame {
+        DeclaredBodyFrame::Machine => ("machine", "Machine".to_owned()),
+        DeclaredBodyFrame::Part => ("part", "Part (from the part origin)".to_owned()),
+        DeclaredBodyFrame::HeadLinear => ("head_linear", "Head, on the linear axes".to_owned()),
+        DeclaredBodyFrame::TableLinear => ("table_linear", "Table, on the linear axes".to_owned()),
+        DeclaredBodyFrame::TableRotary { index } => {
+            ("table_rotary", format!("Table rotary axis {index}"))
+        }
+        DeclaredBodyFrame::HeadRotary { index } => {
+            ("head_rotary", format!("Head rotary axis {index}"))
+        }
+    }
+}
+
+fn fixture(manifest: &JobManifest, fixture: &FixtureDeclaration) -> Value {
+    let (word, text) = frame_words(fixture.frame);
+    let (offset_word, offset_text) = offset_frame(manifest);
+    let min = point(fixture.min_mm);
+    let max = point(fixture.max_mm);
+    let (converted, converted_text) = match fixture.frame {
+        DeclaredBodyFrame::Part => {
+            let (low, high) = converted(manifest, fixture.min_mm, fixture.max_mm);
+            (
+                json!({
+                    "frame": offset_word,
+                    "frame_text": offset_text,
+                    "min": low.map(mm),
+                    "max": high.map(mm),
+                    "min_text": point_text(low),
+                    "max_text": point_text(high),
+                }),
+                format!("In {offset_text} through the planned work offset: the bounds of its eight corners."),
+            )
+        }
+        DeclaredBodyFrame::Machine => (
+            Value::Null,
+            "Given in machine coordinates. Not converted.".to_owned(),
+        ),
+        _ => (
+            Value::Null,
+            "Not converted: this frame moves with a machine axis, so its position depends on the move.".to_owned(),
+        ),
+    };
+    json!({
+        "record_id": fixture.record_id,
+        "frame": word,
+        "frame_text": text,
+        "min": min.map(mm),
+        "max": max.map(mm),
+        "min_text": point_text(min),
+        "max_text": point_text(max),
+        "allow_stock_contact": fixture.allow_stock_contact,
+        "contact_text": if fixture.allow_stock_contact {
+            "May touch the stock"
+        } else {
+            "Must not touch the stock"
+        },
+        "converted": converted,
+        "converted_text": converted_text,
+    })
+}
+
+/// Where the part origin sits on a box of stock, in words, per axis.
+fn origin_words(min: [f64; 3], max: [f64; 3]) -> (String, bool) {
+    let mut words = Vec::new();
+    let mut lower = true;
+    for axis in 0..3 {
+        let name = AXES[axis];
+        let (lo, hi) = (min[axis], max[axis]);
+        if lo.abs() <= SAME_MM {
+            words.push(format!("minimum {name}"));
+        } else {
+            lower = false;
+            if hi.abs() <= SAME_MM {
+                words.push(format!("maximum {name}"));
+            } else if (lo + hi).abs() <= SAME_MM {
+                words.push(format!("the middle of {name}"));
+            } else {
+                words.push(format!("{} mm from the stock's minimum {name}", num(-lo)));
+            }
+        }
+    }
+    let joined = format!("{}, {} and {}", words[0], words[1], words[2]);
+    let text = if lower {
+        format!("The part origin (X0 Y0 Z0) is at the stock's lower corner: {joined}.")
+    } else {
+        format!("The part origin (X0 Y0 Z0) is at {joined}.")
+    };
+    (text, lower)
+}
+
+fn stock(manifest: &JobManifest) -> (Value, Value) {
+    let declared = &manifest.stock;
+    match &declared.shape {
+        StockBlankShape::Box { inner, outer } => {
+            let min = point(outer[0]);
+            let max = point(outer[1]);
+            let size: [f64; 3] = std::array::from_fn(|i| max[i] - min[i]);
+            let inner_size: [f64; 3] = std::array::from_fn(|i| {
+                let [a, b] = [point(inner[0]), point(inner[1])];
+                b[i] - a[i]
+            });
+            let (origin_text, lower) = origin_words(min, max);
+            let size_text = format!(
+                "{} by {} by {} mm",
+                num(size[0]),
+                num(size[1]),
+                num(size[2])
+            );
+            let inner_text = (inner != outer).then(|| {
+                format!(
+                    "The certain stock is {} by {} by {} mm; the sizes above are the largest the blank may be.",
+                    num(inner_size[0]),
+                    num(inner_size[1]),
+                    num(inner_size[2])
+                )
+            });
+            (
+                json!({
+                    "record_id": declared.record_id,
+                    "shape": "box",
+                    "shape_text": "Box",
+                    "size": size.map(mm),
+                    "size_text": size_text,
+                    "inner_text": inner_text,
+                    "min": min.map(mm),
+                    "max": max.map(mm),
+                }),
+                json!({
+                    "text": origin_text,
+                    "at_lower_corner": lower,
+                    "from_stock_min": min.map(|lo| mm(-lo)),
+                }),
+            )
+        }
+        StockBlankShape::RoundBar {
+            origin_mm,
+            axis,
+            inner,
+            outer,
+        } => {
+            let length = outer.max_axial_mm - outer.min_axial_mm;
+            let diameter = 2.0 * outer.radius_mm;
+            let inner_text = (inner != outer).then(|| {
+                format!(
+                    "The certain stock is {} mm across and {} mm long; the sizes above are the largest the bar may be.",
+                    num(2.0 * inner.radius_mm),
+                    num(inner.max_axial_mm - inner.min_axial_mm)
+                )
+            });
+            (
+                json!({
+                    "record_id": declared.record_id,
+                    "shape": "round_bar",
+                    "shape_text": "Round bar",
+                    "diameter": mm(diameter),
+                    "length": mm(length),
+                    "size_text": format!("{} mm across, {} mm long", num(diameter), num(length)),
+                    "inner_text": inner_text,
+                }),
+                json!({
+                    "text": format!(
+                        "The bar's axis passes through {} in part coordinates, along {}, from {} to {} mm along it.",
+                        point_text(point(*origin_mm)),
+                        direction_text(*axis),
+                        num(outer.min_axial_mm),
+                        num(outer.max_axial_mm)
+                    ),
+                    "at_lower_corner": false,
+                    "from_stock_min": Value::Null,
+                }),
+            )
+        }
+    }
+}
+
+fn operation_time(op: &PlannedOperation) -> f64 {
+    op.moves.iter().map(|m| m.duration_s).sum()
+}
+
+fn settings(declared: &OperationDeclaration, planned: &PlannedOperation) -> Vec<Value> {
+    let heights = &declared.heights;
+    let summary = &planned.cutting_summary;
+    let top = heights.top_z_mm;
+    let stepdown = |max: f64| {
+        row(
+            "Step-down",
+            format!(
+                "{} mm in {} pass{} (at most {} mm)",
+                num(summary.actual_stepdown_mm),
+                summary.axial_passes,
+                if summary.axial_passes == 1 { "" } else { "es" },
+                num(max)
+            ),
+        )
+    };
+    let depth = |bottom: f64| {
+        [
+            row("Top", heights_text(top)),
+            row("Bottom", heights_text(bottom)),
+            row("Depth", format!("{} mm", num(top - bottom))),
+        ]
+    };
+    let mut rows = Vec::new();
+    match &declared.strategy {
+        Strategy3Axis::Face {
+            min_xy_mm,
+            max_xy_mm,
+            bottom_z_mm,
+            max_stepdown_mm,
+            stepover_mm,
+            overhang_mm,
+        } => {
+            rows.push(row("Area", area_text(*min_xy_mm, *max_xy_mm)));
+            rows.extend(depth(*bottom_z_mm));
+            rows.push(stepdown(*max_stepdown_mm));
+            rows.push(row("Step-over", format!("{} mm", num(*stepover_mm))));
+            rows.push(row("Overhang", format!("{} mm", num(*overhang_mm))));
+        }
+        Strategy3Axis::PocketRect {
+            min_xy_mm,
+            max_xy_mm,
+            bottom_z_mm,
+            max_stepdown_mm,
+            stepover_mm,
+            radial_stock_to_leave_mm,
+            axial_stock_to_leave_mm,
+            direction,
+        } => {
+            rows.push(row("Pocket", area_text(*min_xy_mm, *max_xy_mm)));
+            rows.extend(depth(*bottom_z_mm));
+            rows.push(stepdown(*max_stepdown_mm));
+            rows.push(row("Step-over", format!("{} mm", num(*stepover_mm))));
+            rows.push(row(
+                "Stock to leave",
+                format!(
+                    "{} mm radial, {} mm axial",
+                    num(*radial_stock_to_leave_mm),
+                    num(*axial_stock_to_leave_mm)
+                ),
+            ));
+            rows.push(row("Direction", direction_word(*direction)));
+        }
+        Strategy3Axis::ContourRect {
+            boss_min_xy_mm,
+            boss_max_xy_mm,
+            bottom_z_mm,
+            max_stepdown_mm,
+            radial_offset_passes,
+            stepover_mm,
+            radial_stock_to_leave_mm,
+            axial_stock_to_leave_mm,
+            direction,
+        } => {
+            rows.push(row("Boss", area_text(*boss_min_xy_mm, *boss_max_xy_mm)));
+            rows.extend(depth(*bottom_z_mm));
+            rows.push(stepdown(*max_stepdown_mm));
+            rows.push(row("Radial passes", radial_offset_passes.to_string()));
+            rows.push(row("Step-over", format!("{} mm", num(*stepover_mm))));
+            rows.push(row(
+                "Stock to leave",
+                format!(
+                    "{} mm radial, {} mm axial",
+                    num(*radial_stock_to_leave_mm),
+                    num(*axial_stock_to_leave_mm)
+                ),
+            ));
+            rows.push(row("Direction", direction_word(*direction)));
+        }
+        Strategy3Axis::Drill {
+            holes_xy_mm,
+            bottom_z_mm,
+            peck_depth_mm,
+            retract,
+        } => {
+            let holes = match holes_xy_mm.first() {
+                Some(first) => format!(
+                    "{} (the first at X {} Y {} mm)",
+                    holes_xy_mm.len(),
+                    num(first[0]),
+                    num(first[1])
+                ),
+                None => "0".to_owned(),
+            };
+            rows.push(row("Holes", holes));
+            rows.extend(depth(*bottom_z_mm));
+            rows.push(row(
+                "Peck",
+                peck_depth_mm.map_or("None: one plunge per hole".to_owned(), |peck| {
+                    format!("{} mm", num(peck))
+                }),
+            ));
+            rows.push(row(
+                "Retract",
+                match retract {
+                    DrillRetract::Rapid => "Rapid".to_owned(),
+                    DrillRetract::Feed { feed_mm_min } => {
+                        format!("At feed, {} mm/min", num(*feed_mm_min))
+                    }
+                },
+            ));
+        }
+    }
+    let cutting = &declared.cutting;
+    rows.push(row(
+        "Spindle speed",
+        format!("{} rpm", num(cutting.spindle_rpm)),
+    ));
+    rows.push(row("Feed", format!("{} mm/min", num(cutting.feed_mm_min))));
+    rows.push(row(
+        "Plunge feed",
+        format!("{} mm/min", num(cutting.plunge_feed_mm_min)),
+    ));
+    rows.push(row(
+        "Clearance height",
+        heights_text(heights.clearance_z_mm),
+    ));
+    rows.push(row("Retract height", heights_text(heights.retract_z_mm)));
+    rows.push(row("Cutting data", source_text(cutting.source)));
+    if let Some(limit) = cutting.max_deflection_mm {
+        rows.push(row("Deflection limit", format!("{} mm", num(limit))));
+    }
+    rows
+}
+
+fn strategy_word(strategy: &Strategy3Axis) -> (&'static str, &'static str) {
+    match strategy {
+        Strategy3Axis::Face { .. } => ("face", "Face"),
+        Strategy3Axis::PocketRect { .. } => ("pocket_rect", "Rectangular pocket"),
+        Strategy3Axis::ContourRect { .. } => ("contour_rect", "Rectangular contour"),
+        Strategy3Axis::Drill { .. } => ("drill", "Drill"),
+    }
+}
+
+/// The engine part of the setup sheet. `resolved` must be the canonical
+/// manifest bytes the plan was made from.
+pub(crate) fn sheet(resolved: &[u8], manifest: &JobManifest, plan: &PlannedJob) -> Result<Value> {
+    if plan.manifest_digest != Digest::of(resolved) {
+        return Err(Error::invalid(
+            "setup sheet",
+            "the stored plan is not for this manifest",
+        ));
+    }
+    if plan.operations.len() != manifest.operations.len()
+        || plan
+            .operations
+            .iter()
+            .zip(&manifest.operations)
+            .any(|(planned, declared)| planned.operation_id != declared.id)
+    {
+        return Err(Error::invalid(
+            "setup sheet",
+            "the stored plan's operations are not the manifest's, in order",
+        ));
+    }
+    let (stock, part_origin) = stock(manifest);
+    let (offset_word, offset_text) = offset_frame(manifest);
+    let offset = &manifest.work_offset;
+    let origin = point(offset.origin_mm);
+    let work_zero = json!({
+        "code": manifest.dialect.work_coordinate_code,
+        "frame": offset_word,
+        "frame_text": offset_text,
+        "origin": origin.map(mm),
+        "origin_text": point_text(origin),
+        "x_axis": point(offset.x_axis),
+        "x_axis_text": direction_text(offset.x_axis),
+        "z_axis": point(offset.z_axis),
+        "z_axis_text": direction_text(offset.z_axis),
+        "part_origin": part_origin,
+        "rule": format!(
+            "Probe {} and compare it with the planned offset above. If they differ, do not run: run the job again with the measured offset, because travel and collisions were verified for the planned one.",
+            manifest.dialect.work_coordinate_code
+        ),
+    });
+    let fixtures: Vec<Value> = manifest
+        .fixtures
+        .iter()
+        .map(|declared| fixture(manifest, declared))
+        .collect();
+    let mut tools: Vec<&crate::manifest::ToolDeclaration> = manifest.tools.iter().collect();
+    tools.sort_by_key(|tool| tool.tool_number);
+    let tools: Vec<Value> = tools
+        .into_iter()
+        .map(|tool| {
+            json!({
+                "record_id": tool.record_id,
+                "station": tool.tool_number,
+                "diameter": mm(tool.nominal_diameter_mm),
+                "flutes": tool.flutes,
+                "gauge_length": mm(tool.gauge_length_mm),
+                "measured_gauge_length": tool.settings.measured_gauge_mm.map(mm),
+                "cutting_length": mm(tool.cutter.cutting_length_mm),
+            })
+        })
+        .collect();
+    let mut sum = 0.0;
+    let operations: Vec<Value> = manifest
+        .operations
+        .iter()
+        .zip(&plan.operations)
+        .enumerate()
+        .map(|(index, (declared, planned))| {
+            let time = operation_time(planned);
+            sum += time;
+            let (word, text) = strategy_word(&declared.strategy);
+            json!({
+                "number": index + 1,
+                "id": declared.id,
+                "tool_record_id": declared.tool_record_id,
+                "station": planned.tool_number,
+                "strategy": word,
+                "strategy_text": text,
+                "moves": planned.moves.len(),
+                "settings": settings(declared, planned),
+                "time": duration(time),
+            })
+        })
+        .collect();
+    Ok(json!({
+        "header": {
+            "machine_profile": format!("{} version {}", manifest.machine_profile_id, manifest.machine_profile_version),
+            "dialect": manifest.dialect.dialect_id,
+            "post_version": manifest.dialect.post_version,
+            "work_coordinate_code": manifest.dialect.work_coordinate_code,
+        },
+        "stock": stock,
+        "cutting_material": manifest.material_cutting.as_ref().map(|material| material.name.as_str()),
+        "work_zero": work_zero,
+        "fixtures": fixtures,
+        "tools": tools,
+        "operations": operations,
+        "time": {
+            "total": duration(plan.estimated_cycle_time_s),
+            "operations_sum": duration(sum),
+            "note": "A model estimate from the planned moves. It leaves out tool changes, spindle ramp, probing and operator steps, and was never checked against a machine.",
+        },
+    }))
+}

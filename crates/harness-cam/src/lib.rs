@@ -22,17 +22,22 @@
 //!    force or bypass option.
 
 pub mod decode;
+pub mod engine;
+pub mod engine_revision;
 pub mod gate;
 pub mod manifest;
 pub mod motion;
 pub mod plan;
 pub mod post;
+mod sheet;
 pub mod verify;
 
 pub use decode::{
     compare_decoded_to_plan, decode_program, reverify_decoded, DecodeAgreementReport, DecodeError,
     DecodedMove, DecodedProgram, DecodedToolSegment, ReverificationReport,
 };
+pub use engine::LocalCamEngine;
+pub use engine_revision::ENGINE_REVISION;
 pub use gate::{
     execute_cam_stages, export_release, AutonomyLevel, AutonomyPolicy, EvidenceBundle,
     ExportBundle, FindingAcceptance, GateFailure, GeometryCheckEvidence, JobClassGrant,
@@ -49,8 +54,8 @@ pub use manifest::{
     WorkpieceDeclaration,
 };
 pub use plan::{
-    plan_job, OperationCuttingSummary, PlanError, PlannedJob, PlannedMove, PlannedMoveKind,
-    PlannedOperation,
+    move_bound, plan_job, OperationCuttingSummary, PlanError, PlannedJob, PlannedMove,
+    PlannedMoveKind, PlannedOperation,
 };
 pub use post::{post_program, PostError, PostedProgram};
 pub use verify::{

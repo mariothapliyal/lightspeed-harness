@@ -687,6 +687,44 @@ extension HarnessClient {
         return try command(["tooling", "measure"], options, positionals: [assembly])
     }
 
+    /// Stores the evidence file in this tenant, then records the measurement naming its digest. Two hub
+    /// commands: a refused measurement leaves the stored file behind, which changes nothing else.
+    func measureTool(_ assembly: String, _ draft: ToolMeasureDraft, evidence file: URL) throws -> Reply {
+        guard draft.options != nil else { throw HarnessError.message("The measurement is not complete.") }
+        var draft = draft
+        draft.evidence = try addArtifact(file, mediaType: ToolMeasureDraft.evidenceMediaType(file))
+        return try measureTool(assembly, draft)
+    }
+
+    /// Defines a kind of cutter, from a specification file the app wrote.
+    func defineCutter(_ cutter: String, spec: URL) throws -> Reply {
+        try command(["tooling", "define-cutter"], positionals: [cutter, spec.path])
+    }
+
+    /// Defines a kind of holder, from a specification file the app wrote.
+    func defineHolder(_ holder: String, spec: URL) throws -> Reply {
+        try command(["tooling", "define-holder"], positionals: [holder, spec.path])
+    }
+
+    /// Declares a machine's tool capacity, from a specification file the app wrote. A new declaration
+    /// replaces the one in force; the reply's findings name each limit left undeclared.
+    func declareCapacity(machine: String, spec: URL) throws -> Reply {
+        try command(["tooling", "declare-capacity"], positionals: [machine, spec.path])
+    }
+
+    /// Records cutting data for a cutter definition, from a specification file the app wrote.
+    func recordCuttingData(cutter: String, spec: URL) throws -> Reply {
+        try command(["tooling", "record-cutting-data"], positionals: [cutter, spec.path])
+    }
+
+    /// The R&D practices in force in this tenant, as the hub lists them: an object keyed by practice.
+    /// It is a read with no reply envelope, so a refusal is told from it by the exit code.
+    func researchPractices() throws -> JSON {
+        let (json, status, _) = try execute(Lsh.arguments(["research", "practices"], options: [], positionals: []))
+        if status == 0, json.object != nil { return json }
+        throw refusal(from: json, status: status)
+    }
+
     func loadTool(_ assembly: String, machine: String, station: Int) throws -> Reply {
         try command(["tooling", "load"], [.value("machine", machine), .value("station", "\(station)")], positionals: [assembly])
     }
@@ -721,5 +759,51 @@ extension HarnessClient {
     /// Whether every tool named is loaded on the machine and usable. Exit code 3 means it ran and did not pass.
     func checkJob(machine: String, tools: [JobToolPick]) throws -> Reply {
         try command(["tooling", "check-job"], [.value("machine", machine)] + tools.map(\.option), allowFailedCheck: true)
+    }
+}
+
+// MARK: - Jobs (run as the workspace; the hub reads the shop for tools)
+
+extension HarnessClient {
+    /// The same identity with a cancel token of its own, for one long call. Stop on that token ends
+    /// only the call made with this client; no other client is made from it.
+    func withOwnCancelToken(_ token: ProcessCancelToken) -> HarnessClient {
+        var copy = self
+        copy.cancelToken = token
+        return copy
+    }
+
+    /// Records a job file (a wrapped or bare job manifest) as a new version of its job.
+    func jobImport(_ file: URL) throws -> Reply {
+        try command(["job", "import"], positionals: [file.path])
+    }
+
+    /// Runs the CAM pipeline on a job version, the latest when none is named. Exit code 3 means the
+    /// result was recorded and did not pass.
+    func jobRun(_ job: String, version: String? = nil) throws -> Reply {
+        try command(["job", "run"], version.map { [.value("version", $0)] } ?? [], positionals: [job], allowFailedCheck: true)
+    }
+
+    /// Runs the engine again on a result's stored manifest. Exit code 3 means a digest differed.
+    func jobRecheck(_ result: String) throws -> Reply {
+        try command(["job", "recheck"], positionals: [result], allowFailedCheck: true)
+    }
+
+    func jobList() throws -> Reply {
+        try command(["job", "list"])
+    }
+
+    func jobShow(_ job: String, version: String? = nil) throws -> Reply {
+        try command(["job", "show"], version.map { [.value("version", $0)] } ?? [], positionals: [job])
+    }
+
+    /// One result, worded by the hub. Exit code 3 means the result did not pass.
+    func jobResult(_ result: String) throws -> Reply {
+        try command(["job", "result"], positionals: [result], allowFailedCheck: true)
+    }
+
+    /// The setup sheet of one result, for the person at the machine, built by the hub. Writes nothing.
+    func jobSetupSheet(_ result: String) throws -> Reply {
+        try command(["job", "setup-sheet"], positionals: [result])
     }
 }

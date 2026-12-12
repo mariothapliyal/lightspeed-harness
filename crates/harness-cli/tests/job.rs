@@ -1,0 +1,478 @@
+//! `lsh job` end to end (docs/21-jobs-and-setup-sheets.md, step A1): the
+//! shop's tool library, a part revision, the sample job files imported and
+//! run on the real engine, a recheck, a stored report read back through
+//! `serve-mcp`, and `lsh verify` at the end.
+
+#![allow(clippy::unwrap_used, clippy::panic)]
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
+use serde_json::{json, Value};
+
+const NOT_PASSED: i32 = 3;
+
+fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name)
+}
+
+fn read_fixture(name: &str) -> Value {
+    serde_json::from_slice(&std::fs::read(fixture(name)).unwrap()).unwrap()
+}
+
+struct Lsh {
+    root: tempfile::TempDir,
+}
+
+impl Lsh {
+    fn command(&self, tenant: &str) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_lsh"));
+        command
+            .args(["--root", self.root.path().to_str().unwrap()])
+            .args(["--tenant", tenant, "--actor", "mario", "--shop", "shop"])
+            .env_remove("LSH_DESIGN_WORKER")
+            .env_remove("LSH_ASSEMBLY_WORKER");
+        command
+    }
+
+    fn run(&self, tenant: &str, args: &[&str]) -> (i32, Value) {
+        let output = self.command(tenant).args(args).output().unwrap();
+        let value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
+        (output.status.code().unwrap(), value)
+    }
+
+    fn ok(&self, tenant: &str, args: &[&str]) -> Value {
+        let (code, value) = self.run(tenant, args);
+        assert_eq!(code, 0, "{args:?}: {value:#}");
+        value
+    }
+
+    fn write(&self, name: &str, value: &Value) -> String {
+        let path = self.root.path().join(name);
+        std::fs::write(&path, serde_json::to_vec(value).unwrap()).unwrap();
+        path.to_str().unwrap().to_owned()
+    }
+}
+
+/// The shop records the job fixtures name, from `job-shop-records.json`.
+fn shop(lsh: &Lsh) {
+    let records = read_fixture("job-shop-records.json");
+    let profile = lsh.write(
+        "mill.json",
+        &json!({"name": "mill-1", "travel_mm": [300, 200, 150], "materials": ["6061-T6"],
+                "tools": [{"diameter_mm": 10, "reach_mm": 30}]}),
+    );
+    let capacity = lsh.write(
+        "capacity.json",
+        &json!({"changer": "automatic", "stations": 6, "spindle_interface": "BT30"}),
+    );
+    let cutter = lsh.write("em10.json", &records["cutter"]);
+    let holder = lsh.write("holder.json", &records["holder"]);
+    let assembly = lsh.write("em10-a.json", &records["assembly"]);
+    lsh.ok("shop", &["declare-machine-profile", &profile]);
+    lsh.ok("shop", &["tooling", "define-cutter", "em10", &cutter]);
+    lsh.ok("shop", &["tooling", "define-holder", "bt30-er", &holder]);
+    lsh.ok("shop", &["tooling", "assemble", "em10-a", &assembly]);
+    lsh.ok(
+        "shop",
+        &["tooling", "declare-capacity", "mill-1", &capacity],
+    );
+    lsh.ok(
+        "shop",
+        &[
+            "tooling",
+            "load",
+            "em10-a",
+            "--machine",
+            "mill-1",
+            "--station",
+            "1",
+        ],
+    );
+    let measured = &records["measurement"];
+    lsh.ok(
+        "shop",
+        &[
+            "tooling",
+            "measure",
+            "em10-a",
+            "--gauge-length",
+            &measured["gauge_length_mm"].to_string(),
+            "--diameter",
+            &measured["diameter_mm"].to_string(),
+            "--method",
+            measured["method"].as_str().unwrap(),
+            "--instrument",
+            measured["instrument"].as_str().unwrap(),
+        ],
+    );
+}
+
+/// Part "plate" and the revision the fixtures name.
+fn revision(lsh: &Lsh) -> String {
+    lsh.ok("acme", &["create-part", "plate", "Plate"]);
+    let added = lsh.ok(
+        "acme",
+        &[
+            "add-artifact",
+            fixture("job-plate-geometry.txt").to_str().unwrap(),
+            "--media-type",
+            "text/plain",
+        ],
+    );
+    let geometry = added["artifacts"][0].as_str().unwrap();
+    let created = lsh.ok(
+        "acme",
+        &[
+            "create-revision",
+            "plate",
+            "--artifact",
+            &format!("geometry={geometry}"),
+            "--material",
+            "6061-T6",
+            "--quantity",
+            "1",
+        ],
+    );
+    created["metadata"]["revision"].as_str().unwrap().to_owned()
+}
+
+/// Reads one artifact through `lsh serve-mcp --staff`'s `artifact.get`.
+fn mcp_artifact(lsh: &Lsh, digest: &str) -> Value {
+    let mut mcp = lsh
+        .command("acme")
+        .args(["serve-mcp", "--staff"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut input = mcp.stdin.take().unwrap();
+        writeln!(input, "{}", json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}
+        }})).unwrap();
+        writeln!(
+            input,
+            "{}",
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        )
+        .unwrap();
+        writeln!(
+            input,
+            "{}",
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "artifact.get", "arguments": {"artifact": digest}}})
+        )
+        .unwrap();
+    }
+    let output = mcp.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let last: Value = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+    assert_eq!(last["id"], 2, "{stdout}");
+    serde_json::from_str(last["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+}
+
+#[test]
+fn sample_jobs_are_imported_run_rechecked_and_read_and_lsh_verify_passes() {
+    let lsh = Lsh {
+        root: tempfile::tempdir().unwrap(),
+    };
+    shop(&lsh);
+    let revision = revision(&lsh);
+    let passing = read_fixture("job-face-plate.json");
+    assert_eq!(
+        passing["manifest"]["revision"], revision,
+        "the fixture names the revision lsh records for part plate"
+    );
+
+    let imported = lsh.ok(
+        "acme",
+        &[
+            "job",
+            "import",
+            fixture("job-face-plate.json").to_str().unwrap(),
+        ],
+    );
+    assert_eq!(imported["metadata"]["job"], "job-face-plate-01");
+    assert_eq!(imported["metadata"]["machine"], "mill-1");
+
+    let ran = lsh.ok("acme", &["job", "run", "job-face-plate-01"]);
+    assert_eq!(ran["metadata"]["passed"], true, "{ran:#}");
+    assert_eq!(ran["metadata"]["state"], "clean");
+    assert_eq!(ran["metadata"]["tool_check"], "passed");
+    let result = ran["metadata"]["result"].as_str().unwrap().to_owned();
+
+    let read = lsh.ok("acme", &["job", "result", &result]);
+    assert_eq!(read["metadata"]["state"], "clean");
+    assert_eq!(read["metadata"]["engine_current"], true);
+    assert_eq!(read["metadata"]["findings"], json!([]));
+    assert_eq!(read["metadata"]["library"][0]["assembly"], "em10-a");
+    assert_eq!(read["metadata"]["tool_check"]["now"]["status"], "passed");
+    assert_eq!(read["metadata"]["operations"][0]["id"], "op1-face-top");
+    let stages = read["metadata"]["stages"].as_array().unwrap();
+    assert!(
+        stages.iter().all(|stage| stage["state"] == "done"),
+        "{stages:#?}"
+    );
+
+    // The weak-spindle job runs, records a blocking finding and is not passed.
+    lsh.ok(
+        "acme",
+        &[
+            "job",
+            "import",
+            fixture("job-face-plate-weak-spindle.json")
+                .to_str()
+                .unwrap(),
+        ],
+    );
+    let (code, weak) = lsh.run("acme", &["job", "run", "job-face-plate-weak"]);
+    assert_eq!(code, NOT_PASSED, "{weak:#}");
+    assert_eq!(weak["metadata"]["state"], "findings");
+    let weak_result = weak["metadata"]["result"].as_str().unwrap();
+    // A read of a result that did not pass exits 3, like every check.
+    let (code, weak_read) = lsh.run("acme", &["job", "result", weak_result]);
+    assert_eq!(code, NOT_PASSED, "{weak_read:#}");
+    let finding = &weak_read["metadata"]["findings"][0];
+    assert_eq!(finding["severity"], "blocking");
+    assert_eq!(finding["code"], "spindle_power_exceeded");
+    assert!(
+        finding["detail"].as_str().unwrap().len() > 10,
+        "{finding:#}"
+    );
+
+    let listed = lsh.ok("acme", &["job", "list"]);
+    let jobs = listed["metadata"]["jobs"].as_array().unwrap();
+    assert_eq!(jobs.len(), 2);
+    let shown = lsh.ok("acme", &["job", "show", "job-face-plate-01"]);
+    assert_eq!(shown["metadata"]["tools"][0]["assembly"], "em10-a");
+    assert_eq!(shown["metadata"]["tools"][0]["source"], "library");
+
+    // The same run again gives the same result; a recheck agrees.
+    let again = lsh.ok("acme", &["job", "run", "job-face-plate-01"]);
+    assert_eq!(again["metadata"]["result"], result.as_str());
+    let rechecked = lsh.ok("acme", &["job", "recheck", &result]);
+    assert_eq!(rechecked["metadata"]["agreed"], true, "{rechecked:#}");
+
+    // Each stored output reads back through serve-mcp, and none is a program.
+    let artifacts: Vec<String> = read["artifacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|digest| digest.as_str().unwrap().to_owned())
+        .collect();
+    assert!(artifacts.len() >= 6, "{artifacts:?}");
+    let stage5 = stages[2]["output"].as_str().unwrap();
+    let got = mcp_artifact(&lsh, stage5);
+    assert_eq!(got["ok"], true, "{got:#}");
+    assert_eq!(got["metadata"]["media_type"], "application/json");
+    let bytes = STANDARD
+        .decode(got["metadata"]["bytes_base64"].as_str().unwrap())
+        .unwrap();
+    let report: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(report["simulation_completed"], true);
+    for digest in &artifacts {
+        let got = mcp_artifact(&lsh, digest);
+        let bytes = STANDARD
+            .decode(got["metadata"]["bytes_base64"].as_str().unwrap())
+            .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(
+            !text.contains("\nM30") && !text.contains("G21"),
+            "{digest} holds a program"
+        );
+    }
+
+    // The program itself was never stored: its digest is not an artifact.
+    let program = read["metadata"]["digests"]["program"].as_str().unwrap();
+    let missing = mcp_artifact(&lsh, program);
+    assert_eq!(missing["ok"], false, "{missing:#}");
+    let (code, missing) = lsh.run("acme", &["get-artifact", program]);
+    assert_eq!(code, 1, "{missing:#}");
+
+    // A refused run says why, and changes nothing.
+    let (code, refused) = lsh.run("acme", &["job", "run", "no-such-job"]);
+    assert_eq!(code, 1, "{refused:#}");
+    assert_eq!(refused["ok"], false);
+
+    // verify replays the log, checks every file and derives each result's
+    // findings and facts from its stored reports again.
+    let verified = lsh.ok("acme", &["verify"]);
+    let results = verified["jobs"]["results"].as_object().unwrap();
+    assert_eq!(results.len(), 2, "{verified:#}");
+    assert_eq!(results[&result]["recordings"].as_array().unwrap().len(), 2);
+    assert_eq!(results[&result]["rechecks"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn a_job_too_large_to_plan_is_refused_on_the_work_cap_before_it_is_planned() {
+    let lsh = Lsh {
+        root: tempfile::tempdir().unwrap(),
+    };
+    shop(&lsh);
+    revision(&lsh);
+    // The sample job with a face stepover of 1e-5 mm: millions of passes,
+    // which compile accepts. The grid cap does not see it.
+    let mut file = read_fixture("job-face-plate.json");
+    file["manifest"]["job_id"] = json!("job-face-plate-fine");
+    file["manifest"]["operations"][0]["strategy"]["stepover_mm"] = json!(1e-5);
+    let path = lsh.write("fine.json", &file);
+    lsh.ok("acme", &["job", "import", &path]);
+    let started = std::time::Instant::now();
+    let (code, refused) = lsh.run("acme", &["job", "run", "job-face-plate-fine"]);
+    assert_eq!(code, 1, "{refused:#}");
+    let summary = refused["summary"].as_str().unwrap();
+    assert!(summary.starts_with("Work estimate"), "{summary}");
+    assert!(summary.contains("Nothing was run"), "{summary}");
+    // Refused from the declaration: planning millions of passes would take
+    // far longer than this.
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(30),
+        "{:?}",
+        started.elapsed()
+    );
+    let shown = lsh.ok("acme", &["job", "show", "job-face-plate-fine"]);
+    assert_eq!(shown["metadata"]["results"], json!([]));
+}
+
+fn row<'a>(rows: &'a Value, label: &str) -> &'a Value {
+    &rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["label"] == label)
+        .unwrap_or_else(|| panic!("no {label} row in {rows:#}"))["value"]
+}
+
+/// Step C: the setup sheet of the sample job, read through `lsh`, against
+/// values worked out by hand from the job file and the shop records.
+#[test]
+fn the_setup_sheet_of_the_sample_job_has_the_hand_checked_values_and_flags_a_re_measure() {
+    let lsh = Lsh {
+        root: tempfile::tempdir().unwrap(),
+    };
+    shop(&lsh);
+    revision(&lsh);
+    lsh.ok(
+        "acme",
+        &[
+            "job",
+            "import",
+            fixture("job-face-plate.json").to_str().unwrap(),
+        ],
+    );
+    let ran = lsh.ok("acme", &["job", "run", "job-face-plate-01"]);
+    let result = ran["metadata"]["result"].as_str().unwrap().to_owned();
+    let read = lsh.ok("acme", &["job", "result", &result]);
+
+    let got = lsh.ok("acme", &["job", "setup-sheet", &result]);
+    let sheet = &got["metadata"]["sheet"];
+    let digest = got["metadata"]["sheet_digest"].as_str().unwrap().to_owned();
+    assert_eq!(sheet["release_text"], "Not released: do not run");
+    assert_eq!(row(&sheet["header"], "Job"), "job-face-plate-01");
+    assert_eq!(row(&sheet["header"], "Part"), "plate (Plate)");
+    assert_eq!(row(&sheet["header"], "Shop machine"), "mill-1");
+    assert_eq!(row(&sheet["header"], "Work offset"), "G54");
+    assert_eq!(row(&sheet["header"], "Release"), "Not released: do not run");
+
+    // Stock 40 by 30 by 12 mm with the cutting material beside it.
+    assert_eq!(sheet["stock"]["record_id"], "stock-al6061-40x30x12");
+    assert_eq!(sheet["stock"]["size_text"], "40 by 30 by 12 mm");
+    assert_eq!(sheet["stock"]["cutting_material"], "6061-T6");
+    // G54 at the machine origin, and the part origin on the stock's lower corner.
+    let zero = &sheet["work_zero"];
+    assert_eq!(zero["origin_text"], "X 0 Y 0 Z 0 mm");
+    assert_eq!(zero["part_origin"]["at_lower_corner"], true);
+    assert!(zero["rule"].as_str().unwrap().starts_with("Probe G54"));
+    // The vise jaws in the part frame.
+    assert_eq!(sheet["fixtures"][0]["record_id"], "vise-jaw-front");
+    assert_eq!(
+        sheet["fixtures"][0]["frame_text"],
+        "Part (from the part origin)"
+    );
+    assert_eq!(sheet["fixtures"][1]["max_text"], "X 45 Y 42 Z 7 mm");
+
+    // em10-a: station 1, 35 mm stick-out in bt30-er, declared 75 mm (35 +
+    // the holder's 40 mm projection), measured 75.01 mm, in service.
+    let tool = &sheet["tools"][0];
+    assert_eq!(tool["station"], 1);
+    assert_eq!(tool["assembly"], "em10-a");
+    assert_eq!(tool["holder"], "bt30-er");
+    assert_eq!(tool["stick_out"]["text"], "35 mm");
+    assert_eq!(tool["declared_gauge_length"]["text"], "75 mm");
+    assert_eq!(tool["at_run"]["measured_text"], "75.01 mm (measurement 1)");
+    assert_eq!(tool["at_run"]["status_text"], "In service");
+    assert_eq!(tool["cutter_text"], "em10: flat, 10 mm diameter, 3 flutes");
+    assert_eq!(tool["changed"], false);
+
+    // The face pass: two 1 mm passes from Z 12 to Z 10.
+    let op = &sheet["operations"][0];
+    assert_eq!(op["id"], "op1-face-top");
+    assert_eq!(op["station"], 1);
+    assert_eq!(row(&op["settings"], "Depth"), "2 mm");
+    assert_eq!(
+        row(&op["settings"], "Step-down"),
+        "1 mm in 2 passes (at most 1 mm)"
+    );
+    assert_eq!(row(&op["settings"], "Spindle speed"), "10000 rpm");
+    assert_eq!(row(&op["settings"], "Feed"), "1200 mm/min");
+
+    // The total time is the result's estimated cycle time.
+    assert_eq!(
+        sheet["time"]["total"]["value"],
+        read["metadata"]["facts"]["cycle_time_s"]
+    );
+    assert_eq!(
+        op["time"]["value"],
+        read["metadata"]["operations"][0]["time"]["value"]
+    );
+
+    // The footer ties the page to the result.
+    assert_eq!(row(&sheet["footer"], "Result"), result.as_str());
+    assert_eq!(
+        row(&sheet["footer"], "Program"),
+        &read["metadata"]["digests"]["program"]
+    );
+    assert_eq!(
+        row(&sheet["footer"], "Resolved manifest"),
+        &read["metadata"]["manifest"]
+    );
+
+    // The same inputs give the same sheet digest.
+    let again = lsh.ok("acme", &["job", "setup-sheet", &result]);
+    assert_eq!(again["metadata"]["sheet_digest"], digest.as_str());
+
+    // Measured again: the sheet keeps the run-time length and flags the change.
+    lsh.ok(
+        "shop",
+        &[
+            "tooling",
+            "measure",
+            "em10-a",
+            "--gauge-length",
+            "75.03",
+            "--diameter",
+            "9.995",
+            "--method",
+            "presetter",
+            "--instrument",
+            "presetter PS-1",
+        ],
+    );
+    let after = lsh.ok("acme", &["job", "setup-sheet", &result]);
+    let tool = &after["metadata"]["sheet"]["tools"][0];
+    assert_eq!(tool["at_run"]["measured_text"], "75.01 mm (measurement 1)");
+    assert_eq!(tool["now"]["measured_text"], "75.03 mm (measurement 2)");
+    assert_eq!(tool["changed"], true);
+    assert_ne!(after["metadata"]["sheet_digest"], digest.as_str());
+
+    // A sheet read writes nothing, so verify still replays.
+    lsh.ok("acme", &["verify"]);
+}

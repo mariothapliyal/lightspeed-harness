@@ -1668,3 +1668,73 @@ fn show_gives_each_measurement_its_verdict_and_the_statuses_a_cutter_may_take() 
     assert_eq!(t1["life_limit"]["minutes"], json!(5.0));
     assert!(t1["over_life"][0].as_str().unwrap().contains("life limit"));
 }
+
+#[test]
+fn the_form_facts_the_overview_gives_are_the_rules_the_hub_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let forms = overview(&hub)["forms"].clone();
+    let kinds = forms["cutter_kinds"].as_array().unwrap();
+    assert_eq!(kinds.len(), 7, "{forms:#}");
+    let fields = [
+        ("corner_radius", "corner_radius_mm", json!(0.5)),
+        ("point_angle", "point_angle_deg", json!(118.0)),
+        ("tip_diameter", "tip_diameter_mm", json!(0.2)),
+    ];
+    for facts in kinds {
+        let kind = facts["kind"].as_str().unwrap();
+        // The kind with every field it takes, and nothing else.
+        let mut base = with(flat_json(), json!({"kind": kind}));
+        for (fact, key, value) in &fields {
+            if facts[fact] == json!(true) {
+                base[*key] = value.clone();
+            }
+        }
+        cutter_spec(base.clone())
+            .validate()
+            .unwrap_or_else(|error| panic!("{kind} with the fields it takes: {error}"));
+        for (fact, key, value) in &fields {
+            let takes = facts[fact].as_bool().unwrap();
+            let mut changed = base.clone();
+            if takes {
+                changed.as_object_mut().unwrap().remove(*key);
+            } else {
+                changed[*key] = value.clone();
+            }
+            let accepted = cutter_spec(changed).validate().is_ok();
+            // A field a kind does not take is refused when sent. A field it
+            // takes may be optional (the tip diameter) or required.
+            if !takes {
+                assert!(
+                    !accepted,
+                    "{kind} accepted {key}, which the facts say it does not take"
+                );
+            } else if *fact != "tip_diameter" {
+                assert!(!accepted, "{kind} accepted no {key}, which it must declare");
+            } else {
+                assert!(accepted, "{kind} refused leaving out its optional {key}");
+            }
+        }
+    }
+    let fewest = forms["holder_body_points"]["fewest"].as_u64().unwrap() as usize;
+    let most = forms["holder_body_points"]["most"].as_u64().unwrap() as usize;
+    assert_eq!((fewest, most), (2, 64));
+    let body = |points: usize| {
+        let points = points.max(1);
+        let rows: Vec<Value> = (0..points)
+            .map(|i| {
+                let z = if points == 1 {
+                    0.0
+                } else {
+                    40.0 * i as f64 / (points - 1) as f64
+                };
+                json!({"z_mm": z, "radius_mm": 16.0})
+            })
+            .collect();
+        holder_spec(with(holder_json(), json!({ "body": rows }))).validate()
+    };
+    assert!(body(fewest - 1).is_err());
+    body(fewest).unwrap();
+    body(most).unwrap();
+    assert!(body(most + 1).is_err());
+}
