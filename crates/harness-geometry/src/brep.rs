@@ -121,9 +121,11 @@ pub fn read(bytes: &[u8], declared: Option<LengthUnit>) -> Result<Model> {
     ]
     .into_iter()
     .find(|name| {
-        entities
-            .values()
-            .any(|entity| entity.record(name).is_some())
+        entities.values().any(|entity| {
+            entity
+                .record(name)
+                .is_some_and(|args| *name != "MAPPED_ITEM" || !maps_in_place(&entities, args))
+        })
     });
     if let Some(name) = transform_entity {
         return Err(Error::invalid(
@@ -297,6 +299,20 @@ fn length_unit(entities: &Entities) -> Result<LengthUnit> {
             "it states more than one length unit",
         )),
     }
+}
+
+/// Whether a MAPPED_ITEM places its shape where it already is: its target is the very
+/// placement its map starts from (as AP242 annotation views map the part into a notes model).
+fn maps_in_place(entities: &Entities, args: &[Value]) -> bool {
+    let origin = args
+        .get(1)
+        .and_then(|source| as_ref(source).ok())
+        .and_then(|id| entities.get(&id))
+        .and_then(|map| map.record("REPRESENTATION_MAP"))
+        .and_then(|map| map.first())
+        .and_then(|origin| as_ref(origin).ok());
+    let target = args.get(2).and_then(|target| as_ref(target).ok());
+    origin.is_some() && origin == target
 }
 
 fn as_ref(value: &Value) -> Result<u64> {

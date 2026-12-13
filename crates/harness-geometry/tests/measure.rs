@@ -751,6 +751,30 @@ fn step_refuses_assembly_transforms_bogus_unit_factors_and_zero_radius_and_accep
         })
         .is_err());
 
+    // A MAPPED_ITEM that moves its shape is refused; one mapping it in place, as an
+    // AP242 notes view does, changes no coordinate and is read.
+    let mapped = |target: &str| {
+        block.replacen(
+            "ENDSEC;\nEND-ISO",
+            &format!(
+                "#990=CARTESIAN_POINT('',(0.,0.,0.));\n#991=AXIS2_PLACEMENT_3D('',#990,$,$);\n\
+                 #992=CARTESIAN_POINT('',(5.,0.,0.));\n#993=AXIS2_PLACEMENT_3D('',#992,$,$);\n\
+                 #994=REPRESENTATION_MAP(#991,#995);\n#995=REPRESENTATION('',(),#991);\n\
+                 #996=MAPPED_ITEM('',#994,{target});\nENDSEC;\nEND-ISO"
+            ),
+            1,
+        )
+    };
+    for (target, read) in [("#993", false), ("#991", true)] {
+        let bytes = mapped(target);
+        let result = LocalGeometryWorker.inspect(&GeometryInput {
+            media_type: "model/step",
+            bytes: bytes.as_bytes(),
+            declared_unit: None,
+        });
+        assert_eq!(result.is_ok(), read, "{target}: {result:?}");
+    }
+
     // A CONVERSION_BASED_UNIT named 'INCH' with a bogus factor (10.0 mm instead of 25.4 mm) is refused.
     let bogus_inch = block
         .replace(
