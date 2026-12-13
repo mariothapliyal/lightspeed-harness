@@ -7,6 +7,6 @@ mod registry;
 pub mod http;
 pub mod mcp;
 
-pub use registry::{call, registered, tools, tools_for, CallError, Identity};
+pub use registry::{call, has_tool, registered, tools, tools_for, CallError, Identity};
 
 const MAX_REQUEST_BYTES: u64 = 16 * 1024 * 1024;

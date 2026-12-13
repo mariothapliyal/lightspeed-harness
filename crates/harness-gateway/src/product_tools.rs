@@ -3,8 +3,10 @@
 //! Each tool's name is the hub command it runs. A decision that only a named
 //! person may make is not here, and `registry::call` refuses every call by a
 //! staff identity that is a declared approver of its tenant at the time of
-//! the call, so a network token cannot act as a named person; see "Step 11's
-//! gateway tools" in docs/19-product-development.md.
+//! the call, so a staff network token cannot act as a named person. A
+//! customer credential is not checked this way: it reaches only the customer
+//! tools, and the hub refuses every product command to the customer role.
+//! See "Step 11's gateway tools" in docs/19-product-development.md.
 
 use std::collections::BTreeMap;
 
@@ -25,7 +27,7 @@ use harness_core::{
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 
-use crate::registry::{decode, invalid, schema, Args, ArgsResult, Audience, Tool};
+use crate::registry::{decode, invalid, schema, Args, ArgsResult, Audience, Tool, ToolAction};
 
 /// The levels a gateway caller may ask the hub to pass. The hub still decides.
 pub(crate) const GATEWAY_LEVELS: [Level; 2] = [Level::Concept, Level::Prototype];
@@ -278,7 +280,7 @@ pub(crate) fn tools() -> Vec<Tool> {
         description,
         audience: Audience::Staff,
         schema: schema(fields),
-        command,
+        action: ToolAction::Command(command),
     };
     use crate::registry::field::{count, digest, name, rev, text};
     let base64 = || json!({"type": "string", "contentEncoding": "base64"});

@@ -424,6 +424,19 @@ pub(crate) fn dollars(cents: u64) -> String {
 }
 
 /// Cents as dollars for people to read, with thousands separators: `$1,500.00`.
+/// An amount ex GST, with the amount incl GST at `basis_points` alongside:
+/// "$10.00 ex GST ($11.50 incl GST)".
+pub(crate) fn ex_incl_text(cents_ex_gst: u64, basis_points: u32) -> String {
+    match amount(u128::from(cents_ex_gst), Gst::Excluded, basis_points) {
+        Some(both) => format!(
+            "{} ex GST ({} incl GST)",
+            dollars_text(both.ex_gst_cents),
+            dollars_text(both.incl_gst_cents)
+        ),
+        None => format!("{} ex GST", dollars_text(cents_ex_gst)),
+    }
+}
+
 pub(crate) fn dollars_text(cents: u64) -> String {
     let plain = dollars(cents);
     let (whole, fraction) = plain.split_once('.').unwrap_or((plain.as_str(), "00"));
@@ -676,6 +689,12 @@ impl SourcingState {
                 self.check_item(&content.item, products, tenant)?;
                 if content.per.value.micro() == 0 {
                     return Err(Error::invalid("estimate", "the amount it is for is zero"));
+                }
+                if content.cents_ex_gst == 0 {
+                    return Err(Error::invalid(
+                        "estimate",
+                        "the estimate is zero; a line is never estimated as free, so give a cost above zero",
+                    ));
                 }
                 nonblank("estimate reason", &content.reason)
             }
@@ -1087,11 +1106,14 @@ impl SourcingState {
         })
     }
 
+    /// `superseded`: a newer revision of the part is recorded, so the hub
+    /// will not quote this one; it only changes what the reason says.
     fn quoted(
         item: &Item,
         need_micro: u128,
         unit: Unit,
         env: &Env<'_>,
+        superseded: bool,
     ) -> std::result::Result<LineCost, String> {
         let Item::PartRevision(revision) = item else {
             return Err("only a part revision can be made in house".to_owned());
@@ -1106,9 +1128,15 @@ impl SourcingState {
             .filter(|(_, quote)| &quote.revision == revision && quote.price.quantity == count)
             .min_by_key(|(digest, quote)| (quote.price.total.ex_gst_cents, *digest));
         let Some((digest, quote)) = best else {
-            return Err(format!(
-                "no valid quote for a quantity of {count}; run request_quote for this revision with --quantity {count}"
-            ));
+            return Err(if superseded {
+                format!(
+                    "no valid quote for a quantity of {count}, and part revision {revision} is superseded, so the hub will not quote it; move the product to the latest part revision with product.update"
+                )
+            } else {
+                format!(
+                    "no valid quote for a quantity of {count}; run request_quote for this revision with --quantity {count}"
+                )
+            });
         };
         let total = quote.price.total;
         let cents = |value: i64| {
@@ -1169,6 +1197,9 @@ impl SourcingState {
         })
     }
 
+    // `superseded` only words a reason; folding it into another argument
+    // would hide that.
+    #[allow(clippy::too_many_arguments)]
     fn line_cost(
         &self,
         item: &Item,
@@ -1177,9 +1208,10 @@ impl SourcingState {
         unit: Unit,
         policy: &SourcingPolicy,
         env: &Env<'_>,
+        superseded: bool,
     ) -> LineCost {
         let firm = match route {
-            Route::Make => Self::quoted(item, need_micro, unit, env),
+            Route::Make => Self::quoted(item, need_micro, unit, env, superseded),
             Route::Buy | Route::BuyCustom => {
                 self.offered(item, need_micro, unit, policy, env.now_ms)
             }
@@ -1208,6 +1240,31 @@ impl SourcingState {
             .next()
             .ok_or_else(|| Error::invalid("cost", "the roll-up returned no build"))?;
         Ok((build, rolled.bound))
+    }
+
+    /// The offers and quotes the roll-up of `revision` at one build
+    /// quantity would use now: the same choice `roll_up` makes, line by line
+    /// through `line_cost`, without describing the lines.
+    pub(crate) fn picks_at(
+        &self,
+        revision: &Digest,
+        quantity: u32,
+        products: &ProductState,
+        env: &Env<'_>,
+    ) -> Result<(BTreeSet<Digest>, BTreeSet<Digest>)> {
+        let policy = self.policy()?;
+        let mut offers = BTreeSet::new();
+        let mut quotes = BTreeSet::new();
+        for (item, route, line) in &products.flatten(revision)? {
+            let need = u128::from(line.value.micro())
+                .checked_mul(u128::from(quantity))
+                .ok_or_else(|| Error::invalid("cost", "a total is too large to hold"))?;
+            // Whether a part is superseded changes only a reason, not the pick.
+            let cost = self.line_cost(item, *route, need, line.unit, policy, env, false);
+            offers.extend(cost.offer);
+            quotes.extend(cost.quote);
+        }
+        Ok((offers, quotes))
     }
 
     pub(crate) fn roll_up(
@@ -1249,7 +1306,10 @@ impl SourcingState {
                 let need = u128::from(quantity.value.micro())
                     .checked_mul(u128::from(build))
                     .ok_or_else(too_large)?;
-                let cost = self.line_cost(item, *route, need, quantity.unit, policy, env);
+                let superseded =
+                    matches!(item, Item::PartRevision(part) if tenant.is_superseded(part));
+                let cost =
+                    self.line_cost(item, *route, need, quantity.unit, policy, env, superseded);
                 let described = products.describe(item, tenant);
                 let label = ProductState::label(&described, item);
                 if let Some(reason) = &cost.missing {

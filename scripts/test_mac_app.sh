@@ -13,5 +13,5 @@ xcrun swiftc -swift-version 6 "$repo/macos/Harness.swift" "$repo/macos/HarnessMo
 (
     cd "$scratch"
     env -i PATH=/nonexistent "$scratch/test-harness" "$app" "$scratch" \
-        "$repo/crates/harness-geometry/tests/fixtures/block.stl"
+        "$repo/crates/harness-geometry/tests/fixtures/block.stl" "$repo/crates/harness-cli/tests/fixtures"
 )

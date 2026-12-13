@@ -31,6 +31,21 @@ from .run_ledger import LedgerRunner
 
 PLAN_KEYS = {"experiment", "spec", "trial_command", "max_attempts_per_arm", "promote", "run", "tiers"}
 TRIAL_KEYS = {"truth", "measurements", "evidence", "failed", "note"}
+_SAFE_TRIAL_ENV_KEYS = frozenset((
+    "PATH", "HOME", "USER", "LOGNAME", "LANG", "TZ", "TMPDIR", "TEMP", "TMP",
+    "TERM", "PYTHONPATH", "VIRTUAL_ENV", "SYSTEMROOT", "PATHEXT", "WINDIR",
+))
+
+
+def _trial_env(folder: Path) -> dict[str, str]:
+    """Minimal environment for a trial command without leaking hub or secret env vars."""
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key in _SAFE_TRIAL_ENV_KEYS or key.startswith("LC_")
+    }
+    env["LSH_TRIAL_DIR"] = str(folder)
+    return env
 
 
 def command_source(command: Sequence[str], work: Path, timeout_s: float):
@@ -44,7 +59,7 @@ def command_source(command: Sequence[str], work: Path, timeout_s: float):
                 list(command),
                 input=json.dumps(dataclasses.asdict(request)).encode(),
                 capture_output=True,
-                env={**os.environ, "LSH_TRIAL_DIR": str(folder)},
+                env=_trial_env(folder),
                 timeout=timeout_s,
                 check=False,
             )
@@ -107,7 +122,9 @@ def run_plan(hub: Hub, plan: Any, timeout_s: float = 3600.0) -> tuple[dict[str, 
         if key not in plan:
             raise RunnerError(f"the plan is missing {key}")
     spec = plan["spec"]
-    criterion = spec.get("criterion") if isinstance(spec, dict) else None
+    if not isinstance(spec, dict):
+        raise RunnerError("the plan's spec must be an object")
+    criterion = spec.get("criterion")
     if isinstance(criterion, dict):
         missing = [
             key for key in ("min_improvement_percent", "min_trials")
@@ -199,7 +216,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         plan = json.loads(Path(args.plan).read_text(encoding="utf-8"))
         hub = Hub(args.root, args.tenant, args.actor, lsh=args.lsh)
         out, done = run_plan(hub, plan, args.trial_timeout_s)
-    except (OSError, ValueError, HubError, RunnerError, Refused) as error:
+    except (OSError, ValueError, TypeError, KeyError, HubError, RunnerError, Refused) as error:
         out, done = {"error": f"{type(error).__name__}: {error}"}, False
         receipt = getattr(error, "run_receipt", None)
         if receipt is not None:

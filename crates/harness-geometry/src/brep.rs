@@ -110,17 +110,38 @@ pub fn read(bytes: &[u8], declared: Option<LengthUnit>) -> Result<Model> {
     };
     let mut ids: Vec<u64> = entities
         .iter()
-        .filter(|(_, entity)| entity.name() == "MANIFOLD_SOLID_BREP")
+        .filter(|(_, entity)| entity.record("MANIFOLD_SOLID_BREP").is_some())
         .map(|(id, _)| *id)
         .collect();
     ids.sort_unstable();
-    let unread = [
-        "BREP_WITH_VOIDS",
-        "SHELL_BASED_SURFACE_MODEL",
-        "FACETED_BREP",
+    let transform_entity = [
+        "NEXT_ASSEMBLY_USAGE_OCCURRENCE",
+        "ITEM_DEFINED_TRANSFORMATION",
+        "MAPPED_ITEM",
     ]
     .into_iter()
     .find(|name| {
+        entities
+            .values()
+            .any(|entity| entity.record(name).is_some())
+    });
+    if let Some(name) = transform_entity {
+        return Err(Error::invalid(
+            "STEP file",
+            format!(
+                "it contains a {name} assembly or placement transform, which is not applied yet"
+            ),
+        ));
+    }
+    let unread_shapes = [
+        "BREP_WITH_VOIDS",
+        "SHELL_BASED_SURFACE_MODEL",
+        "FACETED_BREP",
+        "TESSELLATED_SOLID",
+        "OPEN_SHELL",
+        "CSG_SOLID",
+    ];
+    let unread = unread_shapes.into_iter().find(|name| {
         entities
             .values()
             .any(|entity| entity.record(name).is_some())
@@ -132,16 +153,9 @@ pub fn read(bytes: &[u8], declared: Option<LengthUnit>) -> Result<Model> {
         ));
     }
     if ids.is_empty() {
-        let other = [
-            "BREP_WITH_VOIDS",
-            "SHELL_BASED_SURFACE_MODEL",
-            "FACETED_BREP",
-        ]
-        .into_iter()
-        .find(|name| entities.values().any(|entity| entity.name() == *name));
         return Err(Error::invalid(
             "STEP file",
-            match other {
+            match unread {
                 Some(name) => format!("its shape is a {name}, which is not read yet"),
                 None => "it has no solid".to_owned(),
             },
@@ -158,6 +172,57 @@ pub fn read(bytes: &[u8], declared: Option<LengthUnit>) -> Result<Model> {
         solids.push(faces);
     }
     Ok(Model { unit, solids })
+}
+
+fn si_length_unit(entity: &Entity) -> Option<LengthUnit> {
+    let args = entity.record("SI_UNIT")?;
+    match args {
+        [prefix, Value::Enum(base)] if base == "METRE" => match prefix {
+            Value::Unset => Some(LengthUnit::Metre),
+            Value::Enum(prefix) => match prefix.as_str() {
+                "MILLI" => Some(LengthUnit::Millimetre),
+                "CENTI" => Some(LengthUnit::Centimetre),
+                "MICRO" => Some(LengthUnit::Micrometre),
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn measure_factor(value: &Value) -> Option<f64> {
+    match value {
+        Value::Num(factor) if factor.is_finite() && *factor > 0.0 => Some(*factor),
+        Value::Typed(_, args) => match args.as_slice() {
+            [Value::Num(factor)] if factor.is_finite() && *factor > 0.0 => Some(*factor),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn conversion_length_unit(entities: &Entities, args: &[Value]) -> Option<LengthUnit> {
+    let [Value::Str(name), Value::Ref(measure_id), ..] = args else {
+        return None;
+    };
+    let measure = entities.get(measure_id)?;
+    let measure_args = measure
+        .record("LENGTH_MEASURE_WITH_UNIT")
+        .or_else(|| measure.record("MEASURE_WITH_UNIT"))
+        .or_else(|| measure.records.first().map(|(_, a)| a.as_slice()))?;
+    let [factor_val, Value::Ref(basis_id), ..] = measure_args else {
+        return None;
+    };
+    let factor = measure_factor(factor_val)?;
+    let basis = entities.get(basis_id)?;
+    let basis_unit = si_length_unit(basis)?;
+    let mm = factor * basis_unit.mm_per_unit();
+    match name.trim().to_ascii_uppercase().as_str() {
+        "INCH" | "INCHES" | "IN" if (mm - 25.4).abs() <= 1e-6 => Some(LengthUnit::Inch),
+        "FOOT" | "FEET" | "FT" if (mm - 304.8).abs() <= 1e-6 => Some(LengthUnit::Foot),
+        _ => None,
+    }
 }
 
 fn length_unit(entities: &Entities) -> Result<LengthUnit> {
@@ -202,29 +267,10 @@ fn length_unit(entities: &Entities) -> Result<LengthUnit> {
         if !used || entity.record("LENGTH_UNIT").is_none() {
             continue;
         }
-        let unit = if let Some(args) = entity.record("SI_UNIT") {
-            match args {
-                [prefix, Value::Enum(base)] if base == "METRE" => match prefix {
-                    Value::Unset => Some(LengthUnit::Metre),
-                    Value::Enum(prefix) => match prefix.as_str() {
-                        "MILLI" => Some(LengthUnit::Millimetre),
-                        "CENTI" => Some(LengthUnit::Centimetre),
-                        "MICRO" => Some(LengthUnit::Micrometre),
-                        _ => None,
-                    },
-                    _ => None,
-                },
-                _ => None,
-            }
+        let unit = if entity.record("SI_UNIT").is_some() {
+            si_length_unit(entity)
         } else if let Some(args) = entity.record("CONVERSION_BASED_UNIT") {
-            match args.first() {
-                Some(Value::Str(name)) => match name.to_ascii_uppercase().as_str() {
-                    "INCH" => Some(LengthUnit::Inch),
-                    "FOOT" => Some(LengthUnit::Foot),
-                    _ => None,
-                },
-                _ => None,
-            }
+            conversion_length_unit(entities, args)
         } else {
             None
         };
@@ -372,9 +418,16 @@ impl Reader<'_> {
             }
             "CIRCLE" => {
                 let args = self.args(id, "CIRCLE")?;
+                let radius = self.number(args, 2)? * self.mm;
+                if !radius.is_finite() || radius <= 0.0 {
+                    return Err(Error::invalid(
+                        "STEP file",
+                        format!("circle #{id} has non-positive radius"),
+                    ));
+                }
                 Ok(Curve::Circle {
                     frame: self.frame(self.reference(args, 1)?)?,
-                    radius: self.number(args, 2)? * self.mm,
+                    radius,
                 })
             }
             "" => Ok(Curve::Other("complex curve".to_owned())),
@@ -390,9 +443,16 @@ impl Reader<'_> {
             }),
             "CYLINDRICAL_SURFACE" => {
                 let args = self.args(id, "CYLINDRICAL_SURFACE")?;
+                let radius = self.number(args, 2)? * self.mm;
+                if !radius.is_finite() || radius <= 0.0 {
+                    return Err(Error::invalid(
+                        "STEP file",
+                        format!("cylinder #{id} has non-positive radius"),
+                    ));
+                }
                 Ok(Surface::Cylinder {
                     frame: self.frame(self.reference(args, 1)?)?,
-                    radius: self.number(args, 2)? * self.mm,
+                    radius,
                 })
             }
             "" => Ok(Surface::Other("complex surface".to_owned())),
@@ -473,7 +533,7 @@ fn sweep(frame: &Frame, from: Vec3, to: Vec3, with_curve: bool) -> f64 {
     let a = frame.angle(from);
     let b = frame.angle(to);
     let delta = if with_curve { b - a } else { a - b }.rem_euclid(TAU);
-    if delta < 1e-9 || TAU - delta < 1e-9 && distance(from, to) < 1e-9 {
+    if (delta < 1e-9 || TAU - delta < 1e-9) && distance(from, to) < 1e-9 {
         TAU
     } else {
         delta
@@ -483,16 +543,17 @@ fn sweep(frame: &Frame, from: Vec3, to: Vec3, with_curve: bool) -> f64 {
 /// Area and flux of the position vector through one face, outward.
 fn face_integrals(face: &Face) -> std::result::Result<(f64, f64), String> {
     let sense = if face.same_sense { 1.0 } else { -1.0 };
-    // (area, flux) of the region inside each loop, flux already outward.
-    let mut regions = Vec::new();
     match &face.surface {
         Surface::Plane { frame } => {
             let normal = scale(frame.axis, sense);
+            let mut signed_areas = Vec::with_capacity(face.loops.len());
             for steps in &face.loops {
                 let mut doubled = [0.0; 3];
                 for step in steps {
                     let term = match &step.curve {
-                        Curve::Line { .. } => cross(step.from, step.to),
+                        Curve::Line { .. } => {
+                            cross(sub(step.from, frame.origin), sub(step.to, frame.origin))
+                        }
                         Curve::Circle {
                             frame: circle,
                             radius,
@@ -500,7 +561,7 @@ fn face_integrals(face: &Face) -> std::result::Result<(f64, f64), String> {
                             let turn = if step.with_curve { 1.0 } else { -1.0 };
                             let delta = sweep(circle, step.from, step.to, step.with_curve);
                             add(
-                                cross(circle.origin, sub(step.to, step.from)),
+                                cross(sub(circle.origin, frame.origin), sub(step.to, step.from)),
                                 scale(circle.axis, radius * radius * turn * delta),
                             )
                         }
@@ -508,14 +569,42 @@ fn face_integrals(face: &Face) -> std::result::Result<(f64, f64), String> {
                     };
                     doubled = add(doubled, term);
                 }
-                let area = (dot(normal, doubled) / 2.0).abs();
-                regions.push((area, area * dot(normal, frame.origin)));
+                signed_areas.push(dot(normal, doubled) / 2.0);
             }
+            let area = if signed_areas.is_empty() {
+                0.0
+            } else if signed_areas.len() == 1 {
+                signed_areas[0].abs()
+            } else {
+                let outer = signed_areas
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+                    .map_or(0, |(index, _)| index);
+                let outer_sign = signed_areas[outer].signum();
+                let has_opposite = signed_areas
+                    .iter()
+                    .any(|&a| a != 0.0 && a.signum() != outer_sign);
+                if has_opposite {
+                    // Coherently oriented loops (outer + holes + islands): signed sum.
+                    (signed_areas.iter().sum::<f64>() * outer_sign).max(0.0)
+                } else {
+                    // Fallback when all loops share one winding: largest minus the rest.
+                    let rest: f64 = signed_areas
+                        .iter()
+                        .enumerate()
+                        .filter(|&(index, _)| index != outer)
+                        .map(|(_, a)| a.abs())
+                        .sum();
+                    (signed_areas[outer].abs() - rest).max(0.0)
+                }
+            };
+            Ok((area, area * dot(normal, frame.origin)))
         }
         Surface::Cylinder { frame, radius } => {
             let o = frame.origin;
+            let (mut g_area, mut g_flux) = (0.0, 0.0);
             for steps in &face.loops {
-                let (mut g_area, mut g_flux) = (0.0, 0.0);
                 for step in steps {
                     match &step.curve {
                         Curve::Line { direction } if dot(*direction, frame.axis).abs() > 1.0 - 1e-9 => {}
@@ -539,26 +628,16 @@ fn face_integrals(face: &Face) -> std::result::Result<(f64, f64), String> {
                         _ => return Err("an edge on a cylinder that is not a circle around its axis or a line along it".to_owned()),
                     }
                 }
+            }
+            if g_area == 0.0 {
+                Ok((0.0, 0.0))
+            } else {
                 let area = radius * g_area.abs();
-                regions.push((area, sense * radius * g_area.signum() * g_flux));
+                Ok((area, sense * radius * g_area.signum() * g_flux))
             }
         }
-        Surface::Other(name) => return Err(format!("a {name} face")),
+        Surface::Other(name) => Err(format!("a {name} face")),
     }
-    // The largest loop is the outer boundary; the others are holes in it.
-    let outer = regions
-        .iter()
-        .enumerate()
-        .max_by(|a, b| a.1 .0.total_cmp(&b.1 .0))
-        .map(|(index, _)| index);
-    let mut area = 0.0;
-    let mut flux = 0.0;
-    for (index, (loop_area, loop_flux)) in regions.iter().enumerate() {
-        let sign = if Some(index) == outer { 1.0 } else { -1.0 };
-        area += sign * loop_area;
-        flux += sign * loop_flux;
-    }
-    Ok((area, flux))
 }
 
 pub struct Inspection {
@@ -594,17 +673,37 @@ pub fn inspect(model: &Model) -> Inspection {
     let mut volume = 0.0;
     let mut area = 0.0;
     let mut unsupported = BTreeMap::new();
-    for face in model.solids.iter().flatten() {
-        match face_integrals(face) {
-            Ok((face_area, face_flux)) => {
-                area += face_area;
-                volume += face_flux / 3.0;
+    let mut solid_volumes = Vec::with_capacity(model.solids.len());
+    for faces in &model.solids {
+        let mut solid_volume = 0.0;
+        let mut solid_ok = true;
+        for face in faces {
+            match face_integrals(face) {
+                Ok((face_area, face_flux)) => {
+                    area += face_area;
+                    let dv = face_flux / 3.0;
+                    volume += dv;
+                    solid_volume += dv;
+                }
+                Err(what) => {
+                    solid_ok = false;
+                    *unsupported.entry(what).or_insert(0) += 1;
+                }
             }
-            Err(what) => *unsupported.entry(what).or_insert(0) += 1,
         }
+        solid_volumes.push((solid_ok, solid_volume));
     }
     let measurements = if unsupported.is_empty() {
-        if volume <= 0.0 {
+        for (index, &(_, solid_volume)) in solid_volumes.iter().enumerate() {
+            if solid_volume <= 0.0 {
+                valid = false;
+                findings.push(format!(
+                    "Solid {}: enclosed volume is {solid_volume:.6} mm3; the faces may point inwards.",
+                    index + 1
+                ));
+            }
+        }
+        if solid_volumes.is_empty() && volume <= 0.0 {
             valid = false;
             findings.push(format!(
                 "The enclosed volume is {volume:.6} mm3; the faces may point inwards."
@@ -694,6 +793,7 @@ fn topology_problems(faces: &[Face], size: f64) -> Vec<String> {
 }
 
 struct Cylinder {
+    solid: usize,
     kind: FeatureKind,
     radius: f64,
     point: Vec3,
@@ -705,53 +805,57 @@ struct Cylinder {
 
 fn features(model: &Model) -> Vec<Feature> {
     let mut found: Vec<Cylinder> = Vec::new();
-    for face in model.solids.iter().flatten() {
-        let Surface::Cylinder { frame, radius } = &face.surface else {
-            continue;
-        };
-        let direction = canonical_direction(frame.axis);
-        let point = closest_to_origin(frame.origin, direction);
-        let heights: Vec<f64> = face
-            .loops
-            .iter()
-            .flatten()
-            .flat_map(|step| [step.from, step.to])
-            .map(|p| dot(sub(p, point), direction))
-            .collect();
-        let low = heights.iter().copied().fold(f64::INFINITY, f64::min);
-        let high = heights.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let Ok((area, _)) = face_integrals(face) else {
-            continue;
-        };
-        if high - low <= 0.0 {
-            continue;
-        }
-        let swept = area / (radius * (high - low));
-        let kind = if face.same_sense {
-            FeatureKind::Boss
-        } else {
-            FeatureKind::Hole
-        };
-        let size = radius.max(1.0);
-        let same = found.iter_mut().find(|c| {
-            c.kind == kind
-                && (c.radius - radius).abs() <= 1e-9 * size
-                && distance(c.point, point) <= 1e-7 * size
-                && dot(c.direction, direction) > 1.0 - 1e-12
-                && (c.low - low).abs() <= 1e-7 * size
-                && (c.high - high).abs() <= 1e-7 * size
-        });
-        match same {
-            Some(cylinder) => cylinder.swept += swept,
-            None => found.push(Cylinder {
-                kind,
-                radius: *radius,
-                point,
-                direction,
-                low,
-                high,
-                swept,
-            }),
+    for (solid, faces) in model.solids.iter().enumerate() {
+        for face in faces {
+            let Surface::Cylinder { frame, radius } = &face.surface else {
+                continue;
+            };
+            let direction = canonical_direction(frame.axis);
+            let point = closest_to_origin(frame.origin, direction);
+            let heights: Vec<f64> = face
+                .loops
+                .iter()
+                .flatten()
+                .flat_map(|step| [step.from, step.to])
+                .map(|p| dot(sub(p, point), direction))
+                .collect();
+            let low = heights.iter().copied().fold(f64::INFINITY, f64::min);
+            let high = heights.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let Ok((area, _)) = face_integrals(face) else {
+                continue;
+            };
+            if high - low <= 0.0 {
+                continue;
+            }
+            let swept = area / (radius * (high - low));
+            let kind = if face.same_sense {
+                FeatureKind::Boss
+            } else {
+                FeatureKind::Hole
+            };
+            let size = radius.max(1.0);
+            let same = found.iter_mut().find(|c| {
+                c.solid == solid
+                    && c.kind == kind
+                    && (c.radius - radius).abs() <= 1e-9 * size
+                    && distance(c.point, point) <= 1e-7 * size
+                    && dot(c.direction, direction) > 1.0 - 1e-12
+                    && (c.low - low).abs() <= 1e-7 * size
+                    && (c.high - high).abs() <= 1e-7 * size
+            });
+            match same {
+                Some(cylinder) => cylinder.swept += swept,
+                None => found.push(Cylinder {
+                    solid,
+                    kind,
+                    radius: *radius,
+                    point,
+                    direction,
+                    low,
+                    high,
+                    swept,
+                }),
+            }
         }
     }
     let mut features: Vec<Feature> = found
@@ -791,15 +895,29 @@ fn features(model: &Model) -> Vec<Feature> {
     features
 }
 
-/// A hole is blind when a flat face bounded only by its own circle closes it.
+/// A hole is blind when a flat face in the same solid bounded only by its own
+/// circle closes one of its ends.
 fn has_floor(model: &Model, cylinder: &Cylinder) -> bool {
     let size = cylinder.radius.max(1.0);
-    model.solids.iter().flatten().any(|face| {
-        matches!(face.surface, Surface::Plane { .. })
-            && face.loops.len() == 1
-            && face.loops.iter().flatten().all(|step| match &step.curve {
+    let Some(faces) = model.solids.get(cylinder.solid) else {
+        return false;
+    };
+    faces.iter().any(|face| {
+        if !matches!(face.surface, Surface::Plane { .. }) {
+            return false;
+        }
+        let [steps] = face.loops.as_slice() else {
+            return false;
+        };
+        !steps.is_empty()
+            && steps.iter().all(|step| match &step.curve {
                 Curve::Circle { frame, radius } => {
-                    (radius - cylinder.radius).abs() <= 1e-9 * size
+                    let h = dot(sub(frame.origin, cylinder.point), cylinder.direction);
+                    let at_end = (h - cylinder.low).abs() <= 1e-6 * size
+                        || (h - cylinder.high).abs() <= 1e-6 * size;
+                    at_end
+                        && (radius - cylinder.radius).abs() <= 1e-9 * size
+                        && dot(frame.axis, cylinder.direction).abs() > 1.0 - 1e-9
                         && norm(cross(sub(frame.origin, cylinder.point), cylinder.direction))
                             <= 1e-7 * size
                 }
@@ -1305,5 +1423,256 @@ mod tests {
         assert_eq!(one, other);
         assert_eq!(one.len(), 1, "{one:?}");
         assert_eq!(one[0].span_mm, [100.0, 100.0]);
+    }
+
+    #[test]
+    fn seamless_two_loop_centered_cylinder_measures_exact_area_volume_and_feature() {
+        let radius = 10.0;
+        let cyl_frame = frame([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        let bot = frame([0.0, 0.0, -5.0], [0.0, 0.0, 1.0]);
+        let top = frame([0.0, 0.0, 5.0], [0.0, 0.0, 1.0]);
+        let p_bot = bot.at(0.0, radius);
+        let p_top = top.at(0.0, radius);
+        let lateral = Face {
+            surface: Surface::Cylinder {
+                frame: cyl_frame,
+                radius,
+            },
+            same_sense: true,
+            loops: vec![
+                vec![Step {
+                    edge: 1,
+                    from: p_bot,
+                    to: p_bot,
+                    curve: Curve::Circle { frame: bot, radius },
+                    with_curve: true,
+                    forward: true,
+                }],
+                vec![Step {
+                    edge: 2,
+                    from: p_top,
+                    to: p_top,
+                    curve: Curve::Circle { frame: top, radius },
+                    with_curve: false,
+                    forward: false,
+                }],
+            ],
+        };
+        let cap_bot = Face {
+            surface: Surface::Plane { frame: bot },
+            same_sense: false,
+            loops: vec![vec![Step {
+                edge: 1,
+                from: p_bot,
+                to: p_bot,
+                curve: Curve::Circle { frame: bot, radius },
+                with_curve: false,
+                forward: false,
+            }]],
+        };
+        let cap_top = Face {
+            surface: Surface::Plane { frame: top },
+            same_sense: true,
+            loops: vec![vec![Step {
+                edge: 2,
+                from: p_top,
+                to: p_top,
+                curve: Curve::Circle { frame: top, radius },
+                with_curve: true,
+                forward: true,
+            }]],
+        };
+        let model = Model {
+            unit: LengthUnit::Millimetre,
+            solids: vec![vec![lateral, cap_bot, cap_top]],
+        };
+        let report = inspect(&model);
+        assert!(report.valid, "{:?}", report.findings);
+        let m = report.measurements.unwrap();
+        let expected_area = TAU * radius * 10.0 + 2.0 * std::f64::consts::PI * radius * radius;
+        let expected_vol = std::f64::consts::PI * radius * radius * 10.0;
+        assert!(
+            (m.area_mm2 - expected_area).abs() < 1e-9,
+            "{} vs {expected_area}",
+            m.area_mm2
+        );
+        assert!(
+            (m.volume_mm3 - expected_vol).abs() < 1e-9,
+            "{} vs {expected_vol}",
+            m.volume_mm3
+        );
+        assert_eq!(report.features.len(), 1);
+        assert_eq!(report.features[0].kind, FeatureKind::Boss);
+        assert!((report.features[0].diameter_mm - 20.0).abs() < 1e-9);
+        assert!((report.features[0].length_mm - 10.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn planar_face_with_hole_and_island_sums_signed_loop_areas() {
+        let mut face = rect(0.0, 20.0, 0.0, 20.0, 5.0, true); // CCW: +400
+        let hole = flat(
+            &[
+                [2.0, 2.0, 5.0],
+                [2.0, 18.0, 5.0],
+                [18.0, 18.0, 5.0],
+                [18.0, 2.0, 5.0],
+            ],
+            [0.0, 0.0, 1.0],
+        ); // CW: -256
+        let island = rect(6.0, 14.0, 6.0, 14.0, 5.0, true); // CCW: +64
+        face.loops.push(hole.loops[0].clone());
+        face.loops.push(island.loops[0].clone());
+        let (area, flux) = face_integrals(&face).unwrap();
+        assert!((area - 208.0).abs() < 1e-9, "got {area}");
+        assert!((flux - 208.0 * 5.0).abs() < 1e-9, "got {flux}");
+    }
+
+    #[test]
+    fn coaxial_through_and_blind_holes_are_distinguished_by_height_and_solid() {
+        let radius = 5.0;
+        let cyl = |z0: f64, z1: f64, edge_base: u64| {
+            let bot = frame([0.0, 0.0, z0], [0.0, 0.0, 1.0]);
+            let top = frame([0.0, 0.0, z1], [0.0, 0.0, 1.0]);
+            let pb = bot.at(0.0, radius);
+            let pt = top.at(0.0, radius);
+            Face {
+                surface: Surface::Cylinder {
+                    frame: frame([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+                    radius,
+                },
+                same_sense: false,
+                loops: vec![
+                    vec![Step {
+                        edge: edge_base,
+                        from: pb,
+                        to: pb,
+                        curve: Curve::Circle { frame: bot, radius },
+                        with_curve: false,
+                        forward: false,
+                    }],
+                    vec![Step {
+                        edge: edge_base + 1,
+                        from: pt,
+                        to: pt,
+                        curve: Curve::Circle { frame: top, radius },
+                        with_curve: true,
+                        forward: true,
+                    }],
+                ],
+            }
+        };
+        let floor_at = |z: f64, edge: u64| {
+            let f = frame([0.0, 0.0, z], [0.0, 0.0, 1.0]);
+            let p = f.at(0.0, radius);
+            Face {
+                surface: Surface::Plane { frame: f },
+                same_sense: true,
+                loops: vec![vec![Step {
+                    edge,
+                    from: p,
+                    to: p,
+                    curve: Curve::Circle { frame: f, radius },
+                    with_curve: true,
+                    forward: true,
+                }]],
+            }
+        };
+        // Solid 1 has a blind hole z=[0,10] (floor at z=0) AND a coaxial through-hole z=[20,30].
+        // Solid 2 has a coaxial through-hole z=[0,10] with no floor in Solid 2.
+        let model = Model {
+            unit: LengthUnit::Millimetre,
+            solids: vec![
+                vec![cyl(0.0, 10.0, 1), floor_at(0.0, 1), cyl(20.0, 30.0, 3)],
+                vec![cyl(0.0, 10.0, 5)],
+            ],
+        };
+        let found = features(&model);
+        assert_eq!(found.len(), 3, "{found:?}");
+        let blind = found
+            .iter()
+            .filter(|f| f.through == Some(false))
+            .collect::<Vec<_>>();
+        let through = found
+            .iter()
+            .filter(|f| f.through == Some(true))
+            .collect::<Vec<_>>();
+        assert_eq!(blind.len(), 1, "{found:?}");
+        assert_eq!(through.len(), 2, "{found:?}");
+    }
+
+    #[test]
+    fn sliver_arc_sweep_does_not_explode_to_full_circle() {
+        let f = frame([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        let r = 1e6;
+        let a = 1e-10;
+        let from = f.at(0.0, r);
+        let to = f.at(a, r);
+        let swept = sweep(&f, from, to, true);
+        assert!(
+            (swept - a).abs() < 1e-15,
+            "expected tiny arc {a}, got {swept}"
+        );
+    }
+
+    #[test]
+    fn inverted_second_solid_fails_validation_even_when_total_volume_is_positive() {
+        let cube = |x0: f64, size: f64, outward: bool| -> Vec<Face> {
+            let x1 = x0 + size;
+            let s = |v: bool| if outward { v } else { !v };
+            vec![
+                rect(x0, x1, 0.0, size, 0.0, s(false)),
+                rect(x0, x1, 0.0, size, size, s(true)),
+                flat(
+                    &[
+                        [x0, 0.0, 0.0],
+                        [x0, size, 0.0],
+                        [x0, size, size],
+                        [x0, 0.0, size],
+                    ],
+                    [if outward { -1.0 } else { 1.0 }, 0.0, 0.0],
+                ),
+                flat(
+                    &[
+                        [x1, 0.0, 0.0],
+                        [x1, size, 0.0],
+                        [x1, size, size],
+                        [x1, 0.0, size],
+                    ],
+                    [if outward { 1.0 } else { -1.0 }, 0.0, 0.0],
+                ),
+                flat(
+                    &[
+                        [x0, 0.0, 0.0],
+                        [x1, 0.0, 0.0],
+                        [x1, 0.0, size],
+                        [x0, 0.0, size],
+                    ],
+                    [0.0, if outward { -1.0 } else { 1.0 }, 0.0],
+                ),
+                flat(
+                    &[
+                        [x0, size, 0.0],
+                        [x1, size, 0.0],
+                        [x1, size, size],
+                        [x0, size, size],
+                    ],
+                    [0.0, if outward { 1.0 } else { -1.0 }, 0.0],
+                ),
+            ]
+        };
+        let model = Model {
+            unit: LengthUnit::Millimetre,
+            solids: vec![cube(0.0, 10.0, true), cube(20.0, 2.0, false)],
+        };
+        let report = inspect(&model);
+        assert!(!report.valid);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.contains("Solid 2") && f.contains("inwards")),
+            "{:?}",
+            report.findings
+        );
     }
 }

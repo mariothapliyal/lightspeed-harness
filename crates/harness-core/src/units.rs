@@ -98,9 +98,25 @@ impl From<LengthUnit> for String {
 
 /// A length exactly as it was stated: the number and its unit.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "RawLength")]
 pub struct Length {
     pub value: f64,
     pub unit: LengthUnit,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawLength {
+    value: f64,
+    unit: LengthUnit,
+}
+
+impl TryFrom<RawLength> for Length {
+    type Error = Error;
+
+    fn try_from(raw: RawLength) -> Result<Self> {
+        Self::new(raw.value, raw.unit)
+    }
 }
 
 impl Length {
@@ -108,6 +124,7 @@ impl Length {
         if !value.is_finite() {
             return Err(Error::invalid("length", "the number is not finite"));
         }
+        let value = if value == 0.0 { 0.0 } else { value };
         Ok(Self { value, unit })
     }
 
@@ -179,5 +196,15 @@ mod tests {
         assert_eq!(serde_json::from_str::<Length>(&json).unwrap(), length);
         assert!(serde_json::from_str::<Length>(r#"{"value":1.0}"#).is_err());
         assert!(serde_json::from_str::<Length>(r#"{"value":1.0,"unit":"yd"}"#).is_err());
+        assert!(serde_json::from_str::<Length>(r#"{"value":1.0,"unit":"mm","extra":1}"#).is_err());
+        let neg_zero = Length::mm(-0.0).unwrap();
+        let pos_zero = Length::mm(0.0).unwrap();
+        assert!(!neg_zero.value.is_sign_negative());
+        assert_eq!(
+            crate::canonical::digest(&neg_zero).unwrap(),
+            crate::canonical::digest(&pos_zero).unwrap()
+        );
+        let parsed_neg: Length = serde_json::from_str(r#"{"value":-0.0,"unit":"mm"}"#).unwrap();
+        assert!(!parsed_neg.value.is_sign_negative());
     }
 }

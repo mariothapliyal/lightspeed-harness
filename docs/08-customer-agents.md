@@ -1,7 +1,7 @@
 ---
 title: "Harness: customer agents"
 status: Current
-last_updated_utc: "2026-12-02T10:58:40Z"
+last_updated_utc: "2026-12-09"
 ---
 
 # Customer agents
@@ -54,6 +54,7 @@ The two built transports share one tool registry. A customer sees only the custo
 | Understand | `geometry.inspect`, `geometry.summary`, `requirements.check`, `dfm.check` | Record or read inspection evidence and see findings |
 | Optimise | `option.propose`, `quote.compare` | Estimate changes for blockers and compare quotes line by line |
 | Quote | `quote.request`, `quote.get` | Price the checked revision and read the quote's status |
+| Read | `part.list`, `part.get`, `artifact.get`, `requirement.list`, `question.list`, `quote.list` | Read-only views of the caller's tenant; `artifact.get` returns files up to 4 MiB inline |
 
 Requirement confirmation is not exposed by the gateway; a person can confirm a claim using the CLI. Order intent, order confirmation, order tracking and dedicated hand-over tools are not built.
 

@@ -8,12 +8,14 @@ use crate::error::{Error, Result};
 use crate::event::{Event, EventKind, RunLink};
 use crate::evidence::EvidenceContent;
 use crate::ids::{ActorId, Digest, PartId};
+use crate::job::{JobEnv, JobState};
 use crate::ledger::{LedgerEvent, LedgerState};
 use crate::product::ProductState;
 use crate::requirement::{QuestionContent, RequirementContent};
 use crate::research::ResearchState;
 use crate::revision::RevisionContent;
 use crate::shop::{QuoteContent, DFM_CHECK};
+use crate::tooling::{ToolingEnv, ToolingState};
 
 /// Maximum byte length for free-form text metadata fields (part name, media type, material, etc.).
 pub const MAX_FIELD_LEN: usize = 256;
@@ -116,6 +118,12 @@ pub struct TenantState {
     /// Products and their revisions.
     #[serde(default, skip_serializing_if = "ProductState::is_empty")]
     pub products: ProductState,
+    /// Cutting tools: definitions, assemblies, measurements, loading and wear.
+    #[serde(default, skip_serializing_if = "ToolingState::is_empty")]
+    pub tooling: ToolingState,
+    /// Machining jobs, their pipeline results and rechecks.
+    #[serde(default, skip_serializing_if = "JobState::is_empty")]
+    pub jobs: JobState,
     /// Number of events applied.
     pub seq: u64,
 }
@@ -155,6 +163,23 @@ impl TenantState {
             }
         }
         Ok(())
+    }
+
+    /// What tool management may read beside its own records.
+    pub fn tooling_env(&self) -> ToolingEnv<'_> {
+        ToolingEnv {
+            machine_profiles: &self.machine_profiles,
+            artifacts: &self.artifacts,
+            research: &self.research,
+        }
+    }
+
+    /// What job records may read beside their own.
+    pub fn job_env(&self) -> JobEnv<'_> {
+        JobEnv {
+            revisions: &self.revisions,
+            artifacts: &self.artifacts,
+        }
     }
 
     pub fn replay(events: &[Event]) -> Result<Self> {
@@ -210,6 +235,8 @@ impl TenantState {
             | EventKind::PriceBookDeclared { .. } => {}
             EventKind::Research { record } => ResearchState::check_limits(record)?,
             EventKind::Product { record } => ProductState::check_limits(record)?,
+            EventKind::Tooling { record } => ToolingState::check_limits(record)?,
+            EventKind::Job { record } => JobState::check_limits(record)?,
         }
         Ok(())
     }
@@ -399,6 +426,8 @@ impl TenantState {
                 }
             }
             EventKind::Product { record } => self.products.check(record, self)?,
+            EventKind::Tooling { record } => self.tooling.check(record, &self.tooling_env())?,
+            EventKind::Job { record } => self.jobs.check(record, &self.job_env())?,
         }
         Ok(())
     }
@@ -438,8 +467,33 @@ impl TenantState {
             .find(|content| keep(content))
     }
 
+    /// Whether a newer revision of `revision`'s part is recorded. The hub
+    /// quotes only a part's latest revision.
+    pub fn is_superseded(&self, revision: &Digest) -> bool {
+        self.revisions.get(revision).is_some_and(|content| {
+            self.parts
+                .get(&content.part)
+                .and_then(|part| part.revisions.last())
+                .is_some_and(|latest| latest != revision)
+        })
+    }
+
     pub fn latest_check(&self, revision: &Digest, check: &str) -> Option<&EvidenceContent> {
-        self.latest_evidence(|e| &e.revision == revision && e.check == check)
+        self.latest_check_with_id(revision, check)
+            .map(|(_, content)| content)
+    }
+
+    /// The latest evidence of `check` on `revision`, with its identifier.
+    pub fn latest_check_with_id(
+        &self,
+        revision: &Digest,
+        check: &str,
+    ) -> Option<(&Digest, &EvidenceContent)> {
+        self.evidence_order
+            .iter()
+            .rev()
+            .filter_map(|id| self.evidence.get_key_value(id))
+            .find(|(_, e)| &e.revision == revision && e.check == check)
     }
 
     /// Requirements of a part, in identifier order.
@@ -542,6 +596,11 @@ impl TenantState {
         if let EventKind::Product { record } = kind {
             // Who signed it decides what an agent may do: design autonomy.
             self.products.check_actor(record, actor, self)?;
+        }
+        if let EventKind::Job { record } = kind {
+            // Accept, approve and qualify are a named person's acts.
+            self.jobs
+                .check_actor(record, actor, &self.products.sourcing)?;
         }
         self.check(kind)?;
         if let EventKind::Product { record } = kind {
@@ -672,6 +731,14 @@ impl TenantState {
                 self.quotes.insert(quote.clone(), content.as_ref().clone());
             }
             EventKind::Product { record } => self.products.apply(record, actor, at_ms),
+            EventKind::Tooling { record } => self.tooling.apply(record, actor, at_ms)?,
+            EventKind::Job { record } => {
+                let env = JobEnv {
+                    revisions: &self.revisions,
+                    artifacts: &self.artifacts,
+                };
+                self.jobs.apply(record, &env, actor, at_ms)?;
+            }
         }
         Ok(())
     }

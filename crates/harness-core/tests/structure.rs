@@ -316,6 +316,43 @@ fn a_feature_name_on_two_parts_of_a_revision_cannot_decide() {
 }
 
 #[test]
+fn a_structural_report_is_recorded_once_per_product_revision() {
+    let root = tempfile::tempdir().unwrap();
+    let hub = open(root.path());
+    let fix = fixture(&hub);
+    let stiff = require(
+        &hub,
+        json!({ "check": "deflection_at_most", "feature": "side wall", "mm": "0.5" }),
+    );
+    let both = revise(
+        &hub,
+        Some(fix.second.clone()),
+        json!([line(&fix.bracket, 1), { "designator": "A2", "item": { "part_revision": fix.other }, "quantity": { "value": 1, "unit": "each" }, "route": "make" }]),
+    );
+    let bracket = report(&fix.bracket, -0.4, None);
+    ok(record(&hub, &both, &bracket));
+    assert_eq!(
+        checked(&hub, &both, &stiff)["state"],
+        "verified_by_analysis"
+    );
+    ok(record(&hub, &both, &report(&fix.other, -0.1, None)));
+    // The bracket's report again would make it the latest again, and the
+    // pass would read current although two parts now carry the feature
+    // name. It is refused, and the pass stays stale.
+    refused(&record(&hub, &both, &bracket), "already recorded");
+    let row = ok(verify(
+        &hub,
+        "agent-1",
+        VerificationCommand::Matrix {
+            revision: both.clone(),
+        },
+    ))
+    .metadata["requirements"][0]
+        .clone();
+    assert_eq!(row["state"], "stale", "{row:#}");
+}
+
+#[test]
 fn impact_says_when_a_feature_name_on_two_parts_hides_which_part_a_result_rests_on() {
     let root = tempfile::tempdir().unwrap();
     let hub = open(root.path());

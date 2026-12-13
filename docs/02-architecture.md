@@ -1,12 +1,16 @@
 ---
 title: "Harness: architecture"
 status: Current
-last_updated_utc: "2026-11-27"
+last_updated_utc: "2026-12-09"
 ---
 
 # Architecture
 
 ## Overview
+
+![The harness in layers: callers, gateway, hub, workers and stores](assets/architecture-layers.svg)
+
+Solid boxes are built and tested on `main`; dashed boxes are on the roadmap. The same structure as text:
 
 ```
  Callers        Lightspeed engineers | customer agents | Lightspeed OS | UI
@@ -53,6 +57,8 @@ last_updated_utc: "2026-11-27"
 
 ## One job, end to end
 
+![One job from request to inspected part, in eleven steps](assets/architecture-one-job.svg)
+
 1. A caller sends a request with files and requirements.
 2. Intake stores the files as artifacts and creates revision 1 of a part.
 3. Geometry workers check validity and extract features. Unknowns are recorded as open items, not guessed.
@@ -89,7 +95,7 @@ Decided by Mario: a Rust core with a Python agent side.
 |---|---|---|
 | Hub, policy engine, stores, release gate | Rust | These are the safety boundary. Strong types, no garbage-collection pauses, one static binary. Backplane's hub and camlib's engine are both Rust. |
 | Machining engine | Rust | Geometry-heavy, safety-critical and performance-bound |
-| Other engineering workers | Whatever each engine needs, for example Python on OCCT for CadQuery or build123d | Workers are separate processes behind one contract |
+| Other engineering workers | Whatever each engine needs, for example `solidcraft-cli` for CAD, and Python on OCCT for the build123d check | Workers are separate processes behind one contract |
 | Agent runtime, skills, evaluation | Python | Fast to change; where model tooling lives |
 | Contracts | One schema source that generates types for every language | No drift between hub, workers and clients |
 | Storage | An embedded database first, behind a store interface that a server database can replace | One site first, many later |

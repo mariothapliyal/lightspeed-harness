@@ -395,10 +395,24 @@ fn a_bad_worker_declaration_blocks_only_the_commands_that_use_a_worker() {
             "{args:?}: {value:#}"
         );
     }
+    // Each command loads only its own worker: a bad assembly declaration
+    // leaves a design submission with a good design worker alone.
+    let design = lsh.worker(
+        "none",
+        &format!("cp '{}' \"$1/out/plate.step\"\n", fixture().display()),
+    );
+    let missing = lsh.path("missing.json");
+    let (code, value) = lsh.run_with(
+        "--design-worker",
+        Some(&design),
+        &[("LSH_ASSEMBLY_WORKER", &missing)],
+        &["design", "submit", &spec, "--source", &source],
+    );
+    assert_eq!(code, 0, "{value:#}");
 }
 
-/// A source folder is read without following links, and no further than the
-/// hub's limit on the number of files.
+/// A source folder is read without following links or opening anything but
+/// regular files, and no further than the hub's limit on the number of files.
 #[test]
 fn a_source_folder_with_a_link_or_too_many_files_is_refused() {
     let lsh = Lsh::new();
@@ -412,6 +426,27 @@ fn a_source_folder_with_a_link_or_too_many_files_is_refused() {
     assert_eq!(code, 1, "{refused:#}");
     assert!(
         refused["summary"].as_str().unwrap().contains("is a link"),
+        "{refused:#}"
+    );
+
+    // A pipe would block the read for ever: anything that is not a regular
+    // file is refused.
+    lsh.write("pipe/main.py", "x\n");
+    let made = Command::new("mkfifo")
+        .arg(lsh.path("pipe/feed"))
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let (code, refused) = lsh.run(
+        None,
+        &["design", "submit", &spec, "--source", &lsh.path("pipe")],
+    );
+    assert_eq!(code, 1, "{refused:#}");
+    assert!(
+        refused["summary"]
+            .as_str()
+            .unwrap()
+            .contains("is not a regular file"),
         "{refused:#}"
     );
 
@@ -554,6 +589,7 @@ fn an_interrupted_or_terminated_lsh_stops_its_worker_and_removes_its_work_area()
             .args(["--design-worker", &slow])
             .args(["design", "submit", &spec, "--source", &source])
             .env_remove("LSH_DESIGN_WORKER")
+            .env_remove("LSH_ASSEMBLY_WORKER")
             .stdout(std::process::Stdio::null());
         // lsh leads a group of its own, as a shell's foreground job does, so
         // that the signal can go to the whole group, as Ctrl-C sends it.
@@ -661,6 +697,144 @@ fn an_output_folder_replaced_by_a_link_is_refused() {
     );
 }
 
+/// A folder outside the work area, on the same volume, that holds an `out`
+/// folder with a STEP file: what a worker that swaps its `work` folder for a
+/// link would try to have `lsh` move into its area, and remove.
+fn victim(lsh: &Lsh) -> PathBuf {
+    let victim = PathBuf::from(lsh.path("victim"));
+    std::fs::create_dir_all(victim.join("out")).unwrap();
+    std::fs::copy(fixture(), victim.join("out/secret.step")).unwrap();
+    victim
+}
+
+/// A worker with no sandbox can replace its `work` folder with a link before
+/// it ends. `lsh` notes the folder's device and inode when it makes it and
+/// refuses to take outputs from anything else, so the folder the link points
+/// to is neither moved nor removed.
+#[test]
+fn a_work_folder_replaced_by_a_link_is_refused_and_what_it_points_to_is_left_alone() {
+    let lsh = Lsh::new();
+    lsh.write("src/main.py", "x\n");
+    let spec = lsh.spec();
+    let victim = victim(&lsh);
+    let worker = lsh.worker(
+        "none",
+        &format!(
+            "cd /\nrm -rf \"$1\"\nln -s '{}' \"$1\" || exit 9\nexit 0\n",
+            victim.display()
+        ),
+    );
+    let (code, refused) = lsh.run(
+        Some(&worker),
+        &["design", "submit", &spec, "--source", &lsh.path("src")],
+    );
+    assert_eq!(code, 1, "{refused:#}");
+    assert!(
+        refused["summary"]
+            .as_str()
+            .unwrap()
+            .contains("work folder was replaced"),
+        "{refused:#}"
+    );
+    assert!(
+        victim.join("out/secret.step").is_file(),
+        "the folder outside the work area was moved or removed: {refused:#}"
+    );
+}
+
+/// A worker runs under a file-size limit: one that writes without end is
+/// stopped by the system, and the run is refused with the reason.
+#[test]
+fn a_worker_that_writes_a_file_past_the_size_limit_is_stopped() {
+    let lsh = Lsh::new();
+    lsh.write("src/main.py", "x\n");
+    let spec = lsh.spec();
+    let sandboxes: &[&str] = if cfg!(target_os = "macos") {
+        &["none", "macos"]
+    } else {
+        &["none"]
+    };
+    for sandbox in sandboxes {
+        let worker = lsh.worker(
+            sandbox,
+            "exec /bin/cat /dev/urandom > \"$1/out/plate.step\"\n",
+        );
+        let (code, refused) = lsh.run(
+            Some(&worker),
+            &["design", "submit", &spec, "--source", &lsh.path("src")],
+        );
+        assert_eq!(code, 1, "{sandbox}: {refused:#}");
+        assert!(
+            refused["summary"].as_str().unwrap().contains("size limit"),
+            "{sandbox}: {refused:#}"
+        );
+    }
+}
+
+/// A worker that makes folders in its work area unreadable, or its work
+/// folder itself where it has no sandbox, is still cleaned up after: no work
+/// area is left in the temporary folder.
+#[test]
+fn a_worker_that_makes_its_folders_unreadable_leaves_no_work_area_behind() {
+    let lsh = Lsh::new();
+    lsh.write("src/main.py", "x\n");
+    let spec = lsh.spec();
+    let temporary = lsh.path("temporary");
+    std::fs::create_dir_all(&temporary).unwrap();
+    let sandboxes: &[&str] = if cfg!(target_os = "macos") {
+        &["none", "macos"]
+    } else {
+        &["none"]
+    };
+    for sandbox in sandboxes {
+        let worker = lsh.worker(
+            sandbox,
+            "mkdir \"$1/x\" \"$1/x/y\"\nchmod 000 \"$1/x/y\" \"$1/x\" \"$1/out\"\n\
+             chmod 000 \"$1\" 2>/dev/null\nexit 0\n",
+        );
+        let (code, refused) = lsh.run_with(
+            "--design-worker",
+            Some(&worker),
+            &[("TMPDIR", &temporary)],
+            &["design", "submit", &spec, "--source", &lsh.path("src")],
+        );
+        assert_eq!(code, 1, "{sandbox}: {refused:#}");
+        let left: Vec<_> = std::fs::read_dir(&temporary)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert!(left.is_empty(), "{sandbox}: left behind {left:?}");
+    }
+}
+
+/// A sandboxed worker cannot remove or replace its own `work` folder, so it
+/// cannot make `lsh` move a folder from elsewhere into its area.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_sandboxed_worker_cannot_replace_its_work_folder_with_a_link() {
+    let lsh = Lsh::new();
+    lsh.write("src/main.py", "x\n");
+    let spec = lsh.spec();
+    let victim = victim(&lsh);
+    let worker = lsh.worker(
+        "macos",
+        &format!(
+            "cd /\nrm -rf \"$1\"\nln -s '{}' \"$1\"\nexit 0\n",
+            victim.display()
+        ),
+    );
+    let (code, refused) = lsh.run(
+        Some(&worker),
+        &["design", "submit", &spec, "--source", &lsh.path("src")],
+    );
+    assert_eq!(code, 1, "{refused:#}");
+    assert!(
+        victim.join("out/secret.step").is_file(),
+        "the folder outside the work area was moved: {refused:#}"
+    );
+    assert!(!refused.to_string().contains("secret"), "{refused:#}");
+}
+
 /// A process the worker started in a process group of its own outlives the
 /// group kill. Its outputs are moved out of its reach before they are read,
 /// so it cannot swap one for a link to another file while `lsh` reads it.
@@ -697,11 +871,14 @@ fn a_process_left_running_by_a_sandboxed_worker_cannot_swap_its_outputs() {
                 "{submitted:#}"
             ),
             _ => assert!(
-                // A copy caught half written is the worker's own bytes, not another file's.
+                // A copy caught half written is the worker's own bytes, not
+                // another file's: the hub refuses bytes that are not STEP, or
+                // STEP that is not a valid solid.
                 [
                     "not a regular file",
                     "do not match",
-                    "cannot be read as STEP"
+                    "is not STEP",
+                    "is not a valid solid"
                 ]
                 .iter()
                 .any(|said| submitted["summary"].as_str().unwrap().contains(said)),
@@ -823,6 +1000,9 @@ fn the_macos_sandbox_keeps_a_worker_from_reading_outside_its_work_area() {
     let script = lsh.path("worker.sh");
     let home = std::env::var("HOME").unwrap();
     let wide = "which would open far more than its own files";
+    // The refusal says what lifts it: the install itself, or a folder above
+    // it, under `read`. A folder inside the install does not.
+    let lift = "itself, or a folder above it, under \"read\"";
     // A program in a folder that also holds settings or data (`etc`, `var`):
     // the folder is not opened to it unless the declaration says so.
     let tool = lsh.write(
@@ -848,12 +1028,16 @@ fn the_macos_sandbox_keeps_a_worker_from_reading_outside_its_work_area() {
             json!({ "command": ["sh", script] }),
             "must be named by its full path",
         ),
-        (json!({ "command": [tool] }), "under \"read\""),
+        (json!({ "command": [tool] }), lift),
+        (
+            json!({ "command": [tool], "read": [lsh.path("tool/bin")] }),
+            lift,
+        ),
     ];
     // A program whose install is a folder straight under the home folder.
     let cargo = Path::new(&home).join(".cargo/bin/cargo");
     if cargo.exists() {
-        cases.push((json!({ "command": [cargo] }), "under \"read\""));
+        cases.push((json!({ "command": [cargo] }), lift));
     }
     for (bad, said) in cases {
         let mut declaration = json!({
@@ -1000,5 +1184,37 @@ fn an_assembly_worker_run_as_a_process_reports_facts_the_hub_judges() {
         &json!({ "product": "stand", "name": "feet", "a": "A1", "b": "A2", "holes": 2 })
             .to_string(),
     );
+    // A new interface names lines the latest revision holds, and A2 is not
+    // in it yet.
+    let (code, refused) = run(None, &["assembly", "interface", &interface]);
+    assert_eq!(code, 1, "{refused:#}");
+    assert!(
+        refused["summary"]
+            .as_str()
+            .unwrap()
+            .contains("line A2 is not in the latest revision"),
+        "{refused:#}"
+    );
+    // Once a revision holds both lines, the same definition is taken.
+    let lines = lsh.write(
+        "lines-2.json",
+        &json!([
+            { "designator": "A1", "item": { "part_revision": revision }, "quantity": { "value": 1, "unit": "each" }, "route": "make", "placements": [{ "at": [0, 0, "-2.5"] }] },
+            { "designator": "A2", "item": { "part_revision": revision }, "quantity": { "value": 1, "unit": "each" }, "route": "make", "placements": [{ "at": [0, 0, "2.5"] }] }
+        ])
+        .to_string(),
+    );
+    let (code, revised) = run(
+        None,
+        &[
+            "product",
+            "revise",
+            "stand",
+            &lines,
+            "--parent",
+            &product_revision,
+        ],
+    );
+    assert_eq!(code, 0, "{revised:#}");
     assert_eq!(run(None, &["assembly", "interface", &interface]).0, 0);
 }

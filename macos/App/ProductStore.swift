@@ -18,9 +18,10 @@ extension WorkspaceStore {
                             "ok": .bool(true), "summary": .string(reply.summary), "metadata": reply.metadata,
                             "findings": .array(reply.findings.map(JSON.string))
                         ]))
-                    } catch HarnessError.refused(let summary, let hint) {
+                    } catch HarnessError.refused(let summary, let hint, let findings) {
                         return .answer(.object([
-                            "ok": .bool(false), "summary": .string(summary), "hint": .string(hint ?? "")
+                            "ok": .bool(false), "summary": .string(summary), "hint": .string(hint ?? ""),
+                            "findings": .array(findings.map(JSON.string))
                         ]))
                     } catch {
                         return .failure(error.localizedDescription)

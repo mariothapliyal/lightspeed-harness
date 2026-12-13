@@ -25,10 +25,10 @@ struct CharacteristicsTable: View {
         HStack(spacing: 10) {
             MonoLabel("#").frame(width: 26, alignment: .leading)
             MonoLabel("Characteristic").frame(maxWidth: .infinity, alignment: .leading)
-            MonoLabel("Nominal").frame(width: 76, alignment: .trailing)
+            MonoLabel("Nominal").frame(width: 96, alignment: .trailing)
             MonoLabel("Tolerance").frame(width: 138, alignment: .trailing)
             MonoLabel("Measured").frame(width: 84, alignment: .trailing)
-            MonoLabel("Band").frame(width: 104)
+            MonoLabel("Band").frame(width: 84)
             MonoLabel("Status").frame(width: 104, alignment: .leading)
         }
         .padding(.horizontal, 12)
@@ -50,14 +50,18 @@ private struct CharacteristicRow: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(row.title).font(Typeface.ui(12.5, .medium)).foregroundStyle(Palette.text)
                     if let detail = row.detail {
-                        Text(detail).font(Typeface.ui(11)).foregroundStyle(Palette.secondary).lineLimit(1)
+                        Text(detail).font(Typeface.ui(11)).foregroundStyle(Palette.secondary).lineLimit(3)
+                            .fixedSize(horizontal: false, vertical: true).help(detail)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                Text(row.nominalText).lineLimit(1).frame(width: 76, alignment: .trailing)
-                Text(row.toleranceText).lineLimit(1).frame(width: 138, alignment: .trailing)
+                // Long figures wrap or shrink, never lose their unit; the full text is in the help.
+                Text(row.nominalText).lineLimit(2).minimumScaleFactor(0.8).multilineTextAlignment(.trailing)
+                    .fixedSize(horizontal: false, vertical: true).frame(width: 96, alignment: .trailing).help(row.nominalText)
+                Text(row.toleranceText).lineLimit(2).multilineTextAlignment(.trailing)
+                    .fixedSize(horizontal: false, vertical: true).frame(width: 138, alignment: .trailing).help(row.toleranceText)
                 Text(row.measured.map { Format.mm($0) } ?? "—").frame(width: 84, alignment: .trailing)
-                ToleranceBand(position: row.bandPosition, status: row.status).frame(width: 104, height: 14)
+                ToleranceBand(position: row.bandPosition, status: row.status).frame(width: 84, height: 14)
                 statusLabel.frame(width: 104, alignment: .leading)
             }
             .font(Typeface.mono(12))

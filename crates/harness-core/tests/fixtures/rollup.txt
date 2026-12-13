@@ -1423,13 +1423,13 @@ Priced total (complete),,,,10,builds,,25.98,3.90,29.88,20.78,3.12,23.90,,,
         "statement": "A limit the roll-up decides."
       },
       {
-        "finding": "The cost is incomplete ($27.65 ex GST priced so far), so it cannot be compared with the limit of $50.00 ex GST.",
+        "finding": "The cost is incomplete: $27.65 ex GST ($31.80 incl GST) is priced so far, so it cannot be compared with the limit of $50.00 ex GST ($57.50 incl GST).",
         "outcome": "uncertain",
         "requirement": "6a2da93c7255cb99453d6ad099979821c2e68f15ddf7d5320269bb620458f2e3",
         "statement": "A limit the roll-up decides."
       }
     ],
-    "event_digest": "83a13005ba6eae78d7bba6ecf76a6fe96f81258504ce73af39fadf223b40061b",
+    "event_digest": "0a07bc6faa9622dbad266032321aa874242bd632848d810cad4d5b75fb8c27eb",
     "event_seq": 25,
     "passed": false,
     "product_revision": "2caa4d6d8c2b398da79479e05a35202b09014337c654dde68288fbc670f24e96"
@@ -1557,8 +1557,8 @@ Priced total (complete),,,,10,builds,,25.98,3.90,29.88,20.78,3.12,23.90,,,
   "findings": [
     "This revision does not hold prototype. Pass prototype for this exact revision first; a level never carries over from another revision.",
     "No finished build of this exact revision exists. Start one with build.start and close it with build.finish.",
-    "Requirement \"A limit the roll-up decides.\": the offers, quotes, sourcing policy, structural record or assembly check its latest result used have changed or expired. Run verification.check again.",
-    "Requirement \"A limit the roll-up decides.\": the offers, quotes, sourcing policy, structural record or assembly check its latest result used have changed or expired. Run verification.check again.",
+    "Requirement \"A limit the roll-up decides.\": what the check used has changed: offer 56853f42aac3 it used is past its validity period; run verification.check again. The stale result said: 1 line(s) use a stale offer, so the lead time cannot be compared with 10 day(s); record current offers.",
+    "Requirement \"A limit the roll-up decides.\": what the check used has changed: offer 56853f42aac3 it used is past its validity period; run verification.check again. The stale result said: The cost is incomplete: $27.65 ex GST ($31.80 incl GST) is priced so far, so it cannot be compared with the limit of $50.00 ex GST ($57.50 incl GST).",
     "1 line(s) have no price at a build quantity of 1 (M5 bolt: no offer is recorded; M5 pin: its cost is an estimate, not a quote or an offer; M5 spacer: its offer is past the declared validity period). Record an offer, request a quote or record an estimate.",
     "1 line(s) are costed from an offer past its validity period. Record a current offer.",
     "1 line(s) are costed from an estimate, not a quote or an offer. Record an offer or request a quote."
@@ -1577,8 +1577,8 @@ Priced total (complete),,,,10,builds,,25.98,3.90,29.88,20.78,3.12,23.90,,,
         "6a2da93c7255cb99453d6ad099979821c2e68f15ddf7d5320269bb620458f2e3"
       ],
       "results": [
-        "aeae3bd83417651d0c379ecc7c7b2a271fbada2661c065ece97a30bc5e1687e6",
-        "c1a1ee087ba2ab813469882d47135e2390c2b90a4597c18e936704ec9a3f585c"
+        "48823ddfcce143de6b425f4ac8f13876830a98b4a589bc3a93f7c45f2e3ce179",
+        "aeae3bd83417651d0c379ecc7c7b2a271fbada2661c065ece97a30bc5e1687e6"
       ],
       "sourcing_policy": "989d7a57d941473cf3165818f5184a458b1739298f53b46ff38aee4233e96b3d"
     },
@@ -1599,12 +1599,12 @@ Priced total (complete),,,,10,builds,,25.98,3.90,29.88,20.78,3.12,23.90,,,
       {
         "acceptable": false,
         "key": "requirement:0d5434dd8ef13dea465b1e14cc43b1690590e2e8fbac38e71b042ebd98691af0:stale",
-        "text": "Requirement \"A limit the roll-up decides.\": the offers, quotes, sourcing policy, structural record or assembly check its latest result used have changed or expired. Run verification.check again."
+        "text": "Requirement \"A limit the roll-up decides.\": what the check used has changed: offer 56853f42aac3 it used is past its validity period; run verification.check again. The stale result said: 1 line(s) use a stale offer, so the lead time cannot be compared with 10 day(s); record current offers."
       },
       {
         "acceptable": false,
         "key": "requirement:6a2da93c7255cb99453d6ad099979821c2e68f15ddf7d5320269bb620458f2e3:stale",
-        "text": "Requirement \"A limit the roll-up decides.\": the offers, quotes, sourcing policy, structural record or assembly check its latest result used have changed or expired. Run verification.check again."
+        "text": "Requirement \"A limit the roll-up decides.\": what the check used has changed: offer 56853f42aac3 it used is past its validity period; run verification.check again. The stale result said: The cost is incomplete: $27.65 ex GST ($31.80 incl GST) is priced so far, so it cannot be compared with the limit of $50.00 ex GST ($57.50 incl GST)."
       },
       {
         "acceptable": false,
@@ -1643,13 +1643,13 @@ Priced total (complete),,,,10,builds,,25.98,3.90,29.88,20.78,3.12,23.90,,,
         "statement": "A limit the roll-up decides."
       },
       {
-        "finding": "Cost to buy 1 is $17.99 ex GST; the limit is $50.00 ex GST.",
+        "finding": "Cost to buy 1 is $17.99 ex GST ($20.69 incl GST); the limit is $50.00 ex GST ($57.50 incl GST).",
         "outcome": "passed",
         "requirement": "6a2da93c7255cb99453d6ad099979821c2e68f15ddf7d5320269bb620458f2e3",
         "statement": "A limit the roll-up decides."
       }
     ],
-    "event_digest": "cfaa95c96daca7605d260b3ff37a8055752072e9b16b26b5d186d73b1552c8d9",
+    "event_digest": "3d7ac618f0ef04b8c2761525227d2b9960329af2521d05e33fb2461ea3e135f9",
     "event_seq": 27,
     "passed": false,
     "product_revision": "2c3508892bc58f5e558a36321f0189268031bfe26532194ab30a6b048e218f34"
@@ -1779,7 +1779,7 @@ Priced total (complete),,,,10,builds,,25.98,3.90,29.88,20.78,3.12,23.90,,,
       ],
       "results": [
         "1207c175bd7797b048109cde16ac1668bc19559d988dfcf15b44e3e5f59ccb67",
-        "98b19724c3e1b6e99ba6038739359edbe8b7d2f2a749f50ae3ebca385fb634d6"
+        "3b9eef3ad90a99bf0a304ec8e1a12f2a4bd8bbc918b50380a10927536a14c6c9"
       ],
       "sourcing_policy": "989d7a57d941473cf3165818f5184a458b1739298f53b46ff38aee4233e96b3d"
     },
@@ -1829,7 +1829,7 @@ Priced total (complete),,,,10,builds,,25.98,3.90,29.88,20.78,3.12,23.90,,,
   "artifacts": [],
   "findings": [
     "measure cost_at_10_cents_ex_gst is not known: the cost is incomplete: a line has no price, an estimate or a stale offer",
-    "measure lead_time_at_10_days is not known: 3 line(s) state no lead time"
+    "measure lead_time_at_10_days is not known: 1 line(s) use a stale offer, so the lead time is not known; record current offers"
   ],
   "metadata": {
     "candidates": 1,
@@ -1844,17 +1844,17 @@ Priced total (complete),,,,10,builds,,25.98,3.90,29.88,20.78,3.12,23.90,,,
         },
         {
           "name": "lead_time_at_10_days",
-          "note": "3 line(s) state no lead time",
+          "note": "1 line(s) use a stale offer, so the lead time is not known; record current offers",
           "value": null
         }
       ],
       "ranked": false,
       "reasons": [
         "measure cost_at_10_cents_ex_gst is not known: the cost is incomplete: a line has no price, an estimate or a stale offer",
-        "measure lead_time_at_10_days is not known: 3 line(s) state no lead time"
+        "measure lead_time_at_10_days is not known: 1 line(s) use a stale offer, so the lead time is not known; record current offers"
       ]
     },
-    "event_digest": "f8c19b32dc59598dcc99f710179b854409cc9ad778aa7c630ebb043b33bd60db",
+    "event_digest": "5666e2df80f1d32b915b696dd3963d9c2612a979af6086cf8a57106f97501527",
     "event_seq": 29,
     "product_revision": "2caa4d6d8c2b398da79479e05a35202b09014337c654dde68288fbc670f24e96",
     "ranked": false,
@@ -1889,7 +1889,7 @@ Priced total (complete),,,,10,builds,,25.98,3.90,29.88,20.78,3.12,23.90,,,
       "ranked": true,
       "reasons": []
     },
-    "event_digest": "b5d1dc63ac0eea6477c0f13c3a74f92e803e05bae8b37c03a1f1b2323d6a4e59",
+    "event_digest": "0c6bb855be21904d4d8186a6cba558a3978ca624971f7d9b6d5af2210f47de7e",
     "event_seq": 30,
     "product_revision": "2c3508892bc58f5e558a36321f0189268031bfe26532194ab30a6b048e218f34",
     "ranked": true,
@@ -1925,9 +1925,9 @@ Priced total (complete),,,,10,builds,,25.98,3.90,29.88,20.78,3.12,23.90,,,
 {"seq":22,"at_ms":1798678400000,"tenant":"lightspeed","actor":"agent-1","kind":{"type":"product","record":{"kind":"verification","record":{"verification":"requirement_added","requirement":"0d5434dd8ef13dea465b1e14cc43b1690590e2e8fbac38e71b042ebd98691af0","content":{"product":"stand","statement":"A limit the roll-up decides.","source":"Brief","method":"analysis","check":{"check":"lead_time_at_most","build_quantity":10,"days":10}}}}},"prev":"2089dc1baf5fab00c5492207a6c553439a44bcc865bd0828567fc881cec24d5f","digest":"7ec5d6fdf0f2340643be7d563b99711abbb333986abeacd0516fd9dca48a6c44"}
 {"seq":23,"at_ms":1798678400000,"tenant":"lightspeed","actor":"mario","kind":{"type":"product","record":{"kind":"verification","record":{"verification":"requirement_confirmed","requirement":"0d5434dd8ef13dea465b1e14cc43b1690590e2e8fbac38e71b042ebd98691af0"}}},"prev":"7ec5d6fdf0f2340643be7d563b99711abbb333986abeacd0516fd9dca48a6c44","digest":"053edcff7119cdeb93c94c9b6644d1497cd79aa60f278dd05976399f5c21823f"}
 {"seq":24,"at_ms":1798678400000,"tenant":"lightspeed","actor":"agent-1","kind":{"type":"product","record":{"kind":"verification","record":{"verification":"result_recorded","content":{"requirement":"0d5434dd8ef13dea465b1e14cc43b1690590e2e8fbac38e71b042ebd98691af0","product_revision":"2caa4d6d8c2b398da79479e05a35202b09014337c654dde68288fbc670f24e96","method":"analysis","outcome":"uncertain","truth":"inferred","by_hub":true,"finding":"1 line(s) use a stale offer, so the lead time cannot be compared with 10 day(s); record current offers.","bound":{"sourcing_policy":"989d7a57d941473cf3165818f5184a458b1739298f53b46ff38aee4233e96b3d","offers":["56853f42aac3dcd3e648f0e41fb82ae7b5f9c7cece99e1197d3d92b27fd5f740","8dc1b7a362c6dcd57e29786b90bab05a7d73d3e809344f3e2ddb9dfac2b696ca","c13d724c4a0c0e5d9bd48e29e27b88dd1f8b07118795a763824ab5ddd3e8620f","f834a5a8753cf58529aab7b5fd67225a4b6f2994bd85abfc1a737d4d702ce6b1"]},"build":null,"artifact":null}}}},"prev":"053edcff7119cdeb93c94c9b6644d1497cd79aa60f278dd05976399f5c21823f","digest":"f2f1423abd4aa3d229c229ad0bb72ddbb4fc52bc60a541bdb7f42ad4925d98fb"}
-{"seq":25,"at_ms":1798678400000,"tenant":"lightspeed","actor":"agent-1","kind":{"type":"product","record":{"kind":"verification","record":{"verification":"result_recorded","content":{"requirement":"6a2da93c7255cb99453d6ad099979821c2e68f15ddf7d5320269bb620458f2e3","product_revision":"2caa4d6d8c2b398da79479e05a35202b09014337c654dde68288fbc670f24e96","method":"analysis","outcome":"uncertain","truth":"inferred","by_hub":true,"finding":"The cost is incomplete ($27.65 ex GST priced so far), so it cannot be compared with the limit of $50.00 ex GST.","bound":{"sourcing_policy":"989d7a57d941473cf3165818f5184a458b1739298f53b46ff38aee4233e96b3d","offers":["56853f42aac3dcd3e648f0e41fb82ae7b5f9c7cece99e1197d3d92b27fd5f740","8dc1b7a362c6dcd57e29786b90bab05a7d73d3e809344f3e2ddb9dfac2b696ca","c13d724c4a0c0e5d9bd48e29e27b88dd1f8b07118795a763824ab5ddd3e8620f","f834a5a8753cf58529aab7b5fd67225a4b6f2994bd85abfc1a737d4d702ce6b1"]},"build":null,"artifact":null}}}},"prev":"f2f1423abd4aa3d229c229ad0bb72ddbb4fc52bc60a541bdb7f42ad4925d98fb","digest":"83a13005ba6eae78d7bba6ecf76a6fe96f81258504ce73af39fadf223b40061b"}
-{"seq":26,"at_ms":1798678400000,"tenant":"lightspeed","actor":"agent-1","kind":{"type":"product","record":{"kind":"verification","record":{"verification":"result_recorded","content":{"requirement":"0d5434dd8ef13dea465b1e14cc43b1690590e2e8fbac38e71b042ebd98691af0","product_revision":"2c3508892bc58f5e558a36321f0189268031bfe26532194ab30a6b048e218f34","method":"analysis","outcome":"failed","truth":"inferred","by_hub":true,"finding":"The longest lead time is 12 day(s); the limit is 10.","bound":{"sourcing_policy":"989d7a57d941473cf3165818f5184a458b1739298f53b46ff38aee4233e96b3d","offers":["8dc1b7a362c6dcd57e29786b90bab05a7d73d3e809344f3e2ddb9dfac2b696ca","c13d724c4a0c0e5d9bd48e29e27b88dd1f8b07118795a763824ab5ddd3e8620f"]},"build":null,"artifact":null}}}},"prev":"83a13005ba6eae78d7bba6ecf76a6fe96f81258504ce73af39fadf223b40061b","digest":"e036c527fc13d897c9af64078f1cca9b9e487be067dfb0d55431ad378d1d7f24"}
-{"seq":27,"at_ms":1798678400000,"tenant":"lightspeed","actor":"agent-1","kind":{"type":"product","record":{"kind":"verification","record":{"verification":"result_recorded","content":{"requirement":"6a2da93c7255cb99453d6ad099979821c2e68f15ddf7d5320269bb620458f2e3","product_revision":"2c3508892bc58f5e558a36321f0189268031bfe26532194ab30a6b048e218f34","method":"analysis","outcome":"passed","truth":"inferred","by_hub":true,"finding":"Cost to buy 1 is $17.99 ex GST; the limit is $50.00 ex GST.","bound":{"sourcing_policy":"989d7a57d941473cf3165818f5184a458b1739298f53b46ff38aee4233e96b3d","offers":["8dc1b7a362c6dcd57e29786b90bab05a7d73d3e809344f3e2ddb9dfac2b696ca","c13d724c4a0c0e5d9bd48e29e27b88dd1f8b07118795a763824ab5ddd3e8620f"]},"build":null,"artifact":null}}}},"prev":"e036c527fc13d897c9af64078f1cca9b9e487be067dfb0d55431ad378d1d7f24","digest":"cfaa95c96daca7605d260b3ff37a8055752072e9b16b26b5d186d73b1552c8d9"}
-{"seq":28,"at_ms":1798678400000,"tenant":"lightspeed","actor":"agent-1","kind":{"type":"product","record":{"kind":"study","record":{"study_event":"opened","study":"cost","content":{"product":"stand","question":"Which is cheapest?","fixed":[],"measures":[{"measure":"cost_at","build_quantity":10,"better":"lower"},{"measure":"lead_time_at","build_quantity":10,"better":"lower"}],"budget":{"max_candidates":5,"wall_minutes":60}}}}},"prev":"cfaa95c96daca7605d260b3ff37a8055752072e9b16b26b5d186d73b1552c8d9","digest":"70c86616040911a69c569b5aee0b21522176c3239c366a66f6c9e87d7d844ae6"}
-{"seq":29,"at_ms":1798678400000,"tenant":"lightspeed","actor":"agent-1","kind":{"type":"product","record":{"kind":"study","record":{"study_event":"candidate_added","study":"cost","revision":"2caa4d6d8c2b398da79479e05a35202b09014337c654dde68288fbc670f24e96","evaluation":{"gates":[],"measures":[{"name":"cost_at_10_cents_ex_gst","value":null,"note":"the cost is incomplete: a line has no price, an estimate or a stale offer"},{"name":"lead_time_at_10_days","value":null,"note":"3 line(s) state no lead time"}],"ranked":false,"reasons":["measure cost_at_10_cents_ex_gst is not known: the cost is incomplete: a line has no price, an estimate or a stale offer","measure lead_time_at_10_days is not known: 3 line(s) state no lead time"]},"spend":{"worker_seconds":0,"model_cents":0},"note":null}}},"prev":"70c86616040911a69c569b5aee0b21522176c3239c366a66f6c9e87d7d844ae6","digest":"f8c19b32dc59598dcc99f710179b854409cc9ad778aa7c630ebb043b33bd60db"}
-{"seq":30,"at_ms":1798678400000,"tenant":"lightspeed","actor":"agent-1","kind":{"type":"product","record":{"kind":"study","record":{"study_event":"candidate_added","study":"cost","revision":"2c3508892bc58f5e558a36321f0189268031bfe26532194ab30a6b048e218f34","evaluation":{"gates":[],"measures":[{"name":"cost_at_10_cents_ex_gst","value":2598,"note":null},{"name":"lead_time_at_10_days","value":12,"note":null}],"ranked":true,"reasons":[]},"spend":{"worker_seconds":0,"model_cents":0},"note":null}}},"prev":"f8c19b32dc59598dcc99f710179b854409cc9ad778aa7c630ebb043b33bd60db","digest":"b5d1dc63ac0eea6477c0f13c3a74f92e803e05bae8b37c03a1f1b2323d6a4e59"}
+{"seq":25,"at_ms":1798678400000,"tenant":"lightspeed","actor":"agent-1","kind":{"type":"product","record":{"kind":"verification","record":{"verification":"result_recorded","content":{"requirement":"6a2da93c7255cb99453d6ad099979821c2e68f15ddf7d5320269bb620458f2e3","product_revision":"2caa4d6d8c2b398da79479e05a35202b09014337c654dde68288fbc670f24e96","method":"analysis","outcome":"uncertain","truth":"inferred","by_hub":true,"finding":"The cost is incomplete: $27.65 ex GST ($31.80 incl GST) is priced so far, so it cannot be compared with the limit of $50.00 ex GST ($57.50 incl GST).","bound":{"sourcing_policy":"989d7a57d941473cf3165818f5184a458b1739298f53b46ff38aee4233e96b3d","offers":["56853f42aac3dcd3e648f0e41fb82ae7b5f9c7cece99e1197d3d92b27fd5f740","8dc1b7a362c6dcd57e29786b90bab05a7d73d3e809344f3e2ddb9dfac2b696ca","c13d724c4a0c0e5d9bd48e29e27b88dd1f8b07118795a763824ab5ddd3e8620f","f834a5a8753cf58529aab7b5fd67225a4b6f2994bd85abfc1a737d4d702ce6b1"]},"build":null,"artifact":null}}}},"prev":"f2f1423abd4aa3d229c229ad0bb72ddbb4fc52bc60a541bdb7f42ad4925d98fb","digest":"0a07bc6faa9622dbad266032321aa874242bd632848d810cad4d5b75fb8c27eb"}
+{"seq":26,"at_ms":1798678400000,"tenant":"lightspeed","actor":"agent-1","kind":{"type":"product","record":{"kind":"verification","record":{"verification":"result_recorded","content":{"requirement":"0d5434dd8ef13dea465b1e14cc43b1690590e2e8fbac38e71b042ebd98691af0","product_revision":"2c3508892bc58f5e558a36321f0189268031bfe26532194ab30a6b048e218f34","method":"analysis","outcome":"failed","truth":"inferred","by_hub":true,"finding":"The longest lead time is 12 day(s); the limit is 10.","bound":{"sourcing_policy":"989d7a57d941473cf3165818f5184a458b1739298f53b46ff38aee4233e96b3d","offers":["8dc1b7a362c6dcd57e29786b90bab05a7d73d3e809344f3e2ddb9dfac2b696ca","c13d724c4a0c0e5d9bd48e29e27b88dd1f8b07118795a763824ab5ddd3e8620f"]},"build":null,"artifact":null}}}},"prev":"0a07bc6faa9622dbad266032321aa874242bd632848d810cad4d5b75fb8c27eb","digest":"7d6da36d776afbcaa5a1175c5d62067eab1d71b6c297030e86ef28b6b148cf94"}
+{"seq":27,"at_ms":1798678400000,"tenant":"lightspeed","actor":"agent-1","kind":{"type":"product","record":{"kind":"verification","record":{"verification":"result_recorded","content":{"requirement":"6a2da93c7255cb99453d6ad099979821c2e68f15ddf7d5320269bb620458f2e3","product_revision":"2c3508892bc58f5e558a36321f0189268031bfe26532194ab30a6b048e218f34","method":"analysis","outcome":"passed","truth":"inferred","by_hub":true,"finding":"Cost to buy 1 is $17.99 ex GST ($20.69 incl GST); the limit is $50.00 ex GST ($57.50 incl GST).","bound":{"sourcing_policy":"989d7a57d941473cf3165818f5184a458b1739298f53b46ff38aee4233e96b3d","offers":["8dc1b7a362c6dcd57e29786b90bab05a7d73d3e809344f3e2ddb9dfac2b696ca","c13d724c4a0c0e5d9bd48e29e27b88dd1f8b07118795a763824ab5ddd3e8620f"]},"build":null,"artifact":null}}}},"prev":"7d6da36d776afbcaa5a1175c5d62067eab1d71b6c297030e86ef28b6b148cf94","digest":"3d7ac618f0ef04b8c2761525227d2b9960329af2521d05e33fb2461ea3e135f9"}
+{"seq":28,"at_ms":1798678400000,"tenant":"lightspeed","actor":"agent-1","kind":{"type":"product","record":{"kind":"study","record":{"study_event":"opened","study":"cost","content":{"product":"stand","question":"Which is cheapest?","fixed":[],"measures":[{"measure":"cost_at","build_quantity":10,"better":"lower"},{"measure":"lead_time_at","build_quantity":10,"better":"lower"}],"budget":{"max_candidates":5,"wall_minutes":60}}}}},"prev":"3d7ac618f0ef04b8c2761525227d2b9960329af2521d05e33fb2461ea3e135f9","digest":"e98ccfbf91466db977fe60b361588ee3705b0c3b9ce8ca01f066223704d6a881"}
+{"seq":29,"at_ms":1798678400000,"tenant":"lightspeed","actor":"agent-1","kind":{"type":"product","record":{"kind":"study","record":{"study_event":"candidate_added","study":"cost","revision":"2caa4d6d8c2b398da79479e05a35202b09014337c654dde68288fbc670f24e96","evaluation":{"gates":[],"measures":[{"name":"cost_at_10_cents_ex_gst","value":null,"note":"the cost is incomplete: a line has no price, an estimate or a stale offer"},{"name":"lead_time_at_10_days","value":null,"note":"1 line(s) use a stale offer, so the lead time is not known; record current offers"}],"ranked":false,"reasons":["measure cost_at_10_cents_ex_gst is not known: the cost is incomplete: a line has no price, an estimate or a stale offer","measure lead_time_at_10_days is not known: 1 line(s) use a stale offer, so the lead time is not known; record current offers"]},"spend":{"worker_seconds":0,"model_cents":0},"note":null}}},"prev":"e98ccfbf91466db977fe60b361588ee3705b0c3b9ce8ca01f066223704d6a881","digest":"5666e2df80f1d32b915b696dd3963d9c2612a979af6086cf8a57106f97501527"}
+{"seq":30,"at_ms":1798678400000,"tenant":"lightspeed","actor":"agent-1","kind":{"type":"product","record":{"kind":"study","record":{"study_event":"candidate_added","study":"cost","revision":"2c3508892bc58f5e558a36321f0189268031bfe26532194ab30a6b048e218f34","evaluation":{"gates":[],"measures":[{"name":"cost_at_10_cents_ex_gst","value":2598,"note":null},{"name":"lead_time_at_10_days","value":12,"note":null}],"ranked":true,"reasons":[]},"spend":{"worker_seconds":0,"model_cents":0},"note":null}}},"prev":"5666e2df80f1d32b915b696dd3963d9c2612a979af6086cf8a57106f97501527","digest":"0c6bb855be21904d4d8186a6cba558a3978ca624971f7d9b6d5af2210f47de7e"}

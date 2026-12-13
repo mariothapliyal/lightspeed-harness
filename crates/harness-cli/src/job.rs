@@ -1,0 +1,150 @@
+//! `lsh job`: machining jobs. Import a job file, run the CAM pipeline on it,
+//! recheck a result, and read jobs, results, the release gate and setup sheets. A named person
+//! accepts findings, approves results and records qualification steps; the
+//! shop declares its stock and fixtures. Nothing here talks to a machine.
+
+use std::path::PathBuf;
+
+use clap::Subcommand;
+use harness_core::job::{JobCommand, MAX_JOB_FILE_BYTES};
+use harness_core::{Command, Digest, Error, FixtureId, JobId, StockId};
+
+use super::{read_bounded, spec_file, Request};
+
+#[derive(Subcommand)]
+pub(super) enum Action {
+    /// Record a job file (a job manifest, bare or wrapped) as a new version of its job.
+    Import { file: PathBuf },
+    /// Run the CAM pipeline on a job version, the latest when none is named.
+    Run {
+        job: String,
+        #[arg(long)]
+        version: Option<String>,
+    },
+    /// Run the engine again on a result's stored manifest and record whether every digest agreed.
+    Recheck { result: String },
+    /// List every job with its state.
+    List,
+    /// Show one job version's declaration, its versions and its results.
+    Show {
+        job: String,
+        #[arg(long)]
+        version: Option<String>,
+    },
+    /// Show one pipeline result: stages, findings, numbers and the tool check.
+    Result { result: String },
+    /// Show the setup sheet of one pipeline result, for the person at the machine.
+    SetupSheet { result: String },
+    /// Read the release gate for one pipeline result, condition by condition.
+    /// Exits 3 when the gate does not pass. Never prints the program.
+    Gate { result: String },
+    /// Export the released program of one pipeline result to a file. The hub
+    /// runs the release gate again under its locks; only when it passes does
+    /// it store the program, release record, evidence bundle and setup sheet
+    /// and give the text, which is written to `--out`. A refusal writes
+    /// nothing: a file it created is removed, an existing one is unchanged.
+    Export {
+        result: String,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Accept one blocking finding of a result, as a named person, with a reason.
+    AcceptFinding {
+        result: String,
+        finding: String,
+        #[arg(long)]
+        reason: String,
+    },
+    /// Approve a result's manifest and program for release, as a named person.
+    Approve { result: String },
+    /// Record one qualification step (1 to 4, in order) for the shop machine
+    /// of a result's job and the profile and post of its manifest, as a named person.
+    Qualify {
+        result: String,
+        #[arg(long)]
+        step: u8,
+        /// Digest of a stored artifact that shows the step was done.
+        #[arg(long)]
+        evidence: String,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Declare a blank in the shop from a JSON specification.
+    DeclareStock { stock: String, spec: PathBuf },
+    /// Declare a piece of workholding in the shop from a JSON specification.
+    DeclareFixture { fixture: String, spec: PathBuf },
+    /// List the stock and fixture records of this tenant (the shop).
+    ShopRecords,
+}
+
+fn version(text: Option<String>) -> Result<Option<Digest>, Error> {
+    text.as_deref().map(Digest::parse).transpose()
+}
+
+pub(super) fn request(action: Action) -> Result<Request, Error> {
+    let command = match action {
+        Action::Import { file } => JobCommand::Import {
+            bytes: read_bounded("job file", &file, MAX_JOB_FILE_BYTES as u64)?,
+        },
+        Action::Run { job, version: v } => JobCommand::Run {
+            job: JobId::parse(&job)?,
+            version: version(v)?,
+        },
+        Action::Recheck { result } => JobCommand::Recheck {
+            result: Digest::parse(&result)?,
+        },
+        Action::List => JobCommand::List,
+        Action::Show { job, version: v } => JobCommand::Show {
+            job: JobId::parse(&job)?,
+            version: version(v)?,
+        },
+        Action::Result { result } => JobCommand::ShowResult {
+            result: Digest::parse(&result)?,
+        },
+        Action::SetupSheet { result } => JobCommand::SetupSheet {
+            result: Digest::parse(&result)?,
+        },
+        Action::Gate { result } => JobCommand::Gate {
+            result: Digest::parse(&result)?,
+        },
+        Action::AcceptFinding {
+            result,
+            finding,
+            reason,
+        } => JobCommand::AcceptFinding {
+            result: Digest::parse(&result)?,
+            finding: Digest::parse(&finding)?,
+            reason,
+        },
+        Action::Approve { result } => JobCommand::Approve {
+            result: Digest::parse(&result)?,
+        },
+        Action::Qualify {
+            result,
+            step,
+            evidence,
+            note,
+        } => JobCommand::Qualify {
+            result: Digest::parse(&result)?,
+            step,
+            evidence: Digest::parse(&evidence)?,
+            note,
+        },
+        Action::DeclareStock { stock, spec } => JobCommand::DeclareStock {
+            stock: StockId::parse(&stock)?,
+            spec: spec_file(&spec)?,
+        },
+        Action::DeclareFixture { fixture, spec } => JobCommand::DeclareFixture {
+            fixture: FixtureId::parse(&fixture)?,
+            spec: spec_file(&spec)?,
+        },
+        Action::ShopRecords => JobCommand::ShopRecords,
+        Action::Export { result, out } => {
+            let command = JobCommand::Export {
+                result: Digest::parse(&result)?,
+            };
+            return Ok(Request::Export(Box::new(Command::Job(command)), out));
+        }
+    };
+    Ok(Request::Command(Box::new(Command::Job(command))))
+}

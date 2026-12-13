@@ -1,0 +1,79 @@
+//! The engine revision: a number for each version of the engine's source.
+//!
+//! A pipeline result records the engine revision that made it, so a recheck
+//! can say whether the engine changed. The revision is tied to the source of
+//! `harness-cam`, `harness-cutting` and `harness-kinematics`: the test
+//! `engine_revision_names_the_source` hashes their `src/` folders and fails
+//! when the hash is not the latest entry here. To change the engine, add a
+//! new entry with the next number and the hash the test prints.
+
+use harness_core::ids::Digest;
+
+/// Each engine revision and the digest of its source, oldest first.
+pub const ENGINE_REVISIONS: &[(u32, &str)] = &[
+    (
+        1,
+        "ed24568d4d43aace2a61added1cd036a284c95354f648243e7fe09ba6554971a",
+    ),
+    // The setup sheet (`sheet.rs`, `CamEngine::sheet`).
+    (
+        2,
+        "d09074649300fab4e134a833cf2199fed84d29c6f9d5ef26904575044f56077e",
+    ),
+    // The work estimate bounds the moves before planning, and the cell
+    // bound saturates.
+    (
+        3,
+        "b762016b330d71f89f1dac72066adaa9563d923a4e191747aec87c0011a9c605",
+    ),
+    // `CamEngine::profile`, the machine profile and post a qualification
+    // step is keyed to, and `JobManifest::machine_profile_digest`, which
+    // compile now calls. No output of a run changed.
+    (
+        4,
+        "d61ef3ebcd46dfb2f8e8c8866bb93bd9cc88e85729f1bf339d97e4643f681f77",
+    ),
+    // Every release gate failure names its condition (`gate.rs`): the
+    // condition field and the posted dialect and release record kinds.
+    // No output of a run changed.
+    (
+        5,
+        "f26d455991683984fb5afe5764d59225d35b1b02566d08458bac734e1e96ecd5",
+    ),
+    // `CamEngine::post` and `CamEngine::release`, which make the program
+    // again in memory and run the gate on it, and the stock size `read`
+    // gives. No output of a run changed.
+    (
+        6,
+        "1a12d6159c6a4db8d69b8404eac02a43b2915ebd6c443839c9381240ba811ded",
+    ),
+];
+
+/// The engine revision in force: the last entry of [`ENGINE_REVISIONS`].
+pub const ENGINE_REVISION: u32 = ENGINE_REVISIONS[ENGINE_REVISIONS.len() - 1].0;
+
+/// The source digest of the engine: each file's path, length and bytes, in
+/// path order. Paths are relative and use forward slashes, and this file is
+/// left out, so adding a revision does not change the digest it records.
+pub fn source_digest(files: &[(String, Vec<u8>)]) -> Digest {
+    let mut sorted: Vec<&(String, Vec<u8>)> = files
+        .iter()
+        .filter(|(path, _)| !path.ends_with("harness-cam/src/engine_revision.rs"))
+        .collect();
+    sorted.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut all = Vec::new();
+    for (path, bytes) in sorted {
+        all.extend_from_slice(path.as_bytes());
+        all.push(0);
+        all.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        all.extend_from_slice(bytes);
+    }
+    Digest::of(&all)
+}
+
+/// Whether `digest` is the source the latest revision names.
+pub fn is_current(digest: &Digest) -> bool {
+    ENGINE_REVISIONS
+        .last()
+        .is_some_and(|&(_, recorded)| recorded == digest.as_str())
+}

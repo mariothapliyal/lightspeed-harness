@@ -89,6 +89,13 @@ impl Mul for Interval {
     type Output = Self;
 
     fn mul(self, rhs: Self) -> Self {
+        if !self.lo.is_finite()
+            || !self.hi.is_finite()
+            || !rhs.lo.is_finite()
+            || !rhs.hi.is_finite()
+        {
+            return Self::WHOLE;
+        }
         if self == Self::ZERO || rhs == Self::ZERO {
             return Self::ZERO;
         }
@@ -139,4 +146,20 @@ pub(super) fn norm([a, b, c]: Vector) -> Interval {
     }
     Interval::outward(squared.lo.max(0.0).sqrt(), squared.hi.max(0.0).sqrt())
         .clamp(0.0, f64::INFINITY)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_times_whole_remains_whole() {
+        assert_eq!(Interval::ZERO * Interval::WHOLE, Interval::WHOLE);
+        assert_eq!(Interval::WHOLE * Interval::ZERO, Interval::WHOLE);
+        assert_eq!(
+            Interval::ZERO * Interval::new(0.0, f64::INFINITY),
+            Interval::WHOLE
+        );
+        assert_eq!(Interval::ZERO * Interval::point(5.0), Interval::ZERO);
+    }
 }
