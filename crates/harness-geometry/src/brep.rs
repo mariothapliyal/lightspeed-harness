@@ -804,18 +804,34 @@ struct Cylinder {
     area: f64,
     /// Height along the axis and angle turned of each arc of its own circle on its faces.
     rims: Vec<(f64, f64)>,
+    /// Its faces, by their place in its solid.
+    faces: Vec<usize>,
 }
 
 impl Cylinder {
-    fn joins(&self, other: &Cylinder) -> bool {
+    /// On the same solid, of the same kind, radius and axis line.
+    fn lines_up(&self, other: &Cylinder) -> bool {
         let size = self.radius.max(1.0);
         self.solid == other.solid
             && self.kind == other.kind
             && (self.radius - other.radius).abs() <= 1e-9 * size
             && distance(self.point, other.point) <= 1e-7 * size
             && dot(self.direction, other.direction) > 1.0 - 1e-12
+    }
+
+    fn joins(&self, other: &Cylinder) -> bool {
+        let size = self.radius.max(1.0);
+        self.lines_up(other)
             && self.low <= other.high + 1e-7 * size
             && other.low <= self.high + 1e-7 * size
+    }
+
+    fn absorb(&mut self, other: Cylinder) {
+        self.low = self.low.min(other.low);
+        self.high = self.high.max(other.high);
+        self.area += other.area;
+        self.rims.extend(other.rims);
+        self.faces.extend(other.faces);
     }
 
     /// Angle its own circle turns at `height`, over all its faces.
@@ -836,6 +852,43 @@ impl Cylinder {
             || ((self.rim_at(self.low) - TAU).abs() < 1e-6
                 && (self.rim_at(self.high) - TAU).abs() < 1e-6)
     }
+}
+
+/// Two pieces of one hole with a gap between them that both open into the same hole crossing it.
+fn bridged(found: &[Cylinder], edges: &[HashMap<u64, Vec<usize>>]) -> Option<(usize, usize)> {
+    let owner: HashMap<(usize, usize), usize> = found
+        .iter()
+        .enumerate()
+        .flat_map(|(i, c)| c.faces.iter().map(move |&at| ((c.solid, at), i)))
+        .collect();
+    let crossing = |i: usize| -> HashSet<usize> {
+        let Some(c) = found.get(i) else {
+            return HashSet::new();
+        };
+        let Some(map) = edges.get(c.solid) else {
+            return HashSet::new();
+        };
+        map.values()
+            .filter(|users| users.iter().any(|at| c.faces.contains(at)))
+            .flatten()
+            .filter_map(|&at| owner.get(&(c.solid, at)).copied())
+            .filter(|&j| {
+                found.get(j).is_some_and(|other| {
+                    other.kind == FeatureKind::Hole
+                        && dot(other.direction, c.direction).abs() < 1.0 - 1e-9
+                })
+            })
+            .collect()
+    };
+    (0..found.len()).find_map(|a| {
+        let hole = found.get(a).filter(|c| c.kind == FeatureKind::Hole)?;
+        let into = crossing(a);
+        (a + 1..found.len()).find_map(|b| {
+            let piece = found.get(b)?;
+            (hole.lines_up(piece) && !hole.joins(piece) && !into.is_disjoint(&crossing(b)))
+                .then_some((a, b))
+        })
+    })
 }
 
 /// The faces of each solid that use each edge, by their place in the solid.
@@ -981,12 +1034,12 @@ fn round_all_the_way(
 fn features(model: &Model) -> Vec<Feature> {
     let edges = edge_faces(model);
     let mut found: Vec<Cylinder> = Vec::new();
-    for (solid, face) in model
-        .solids
-        .iter()
-        .enumerate()
-        .flat_map(|(solid, faces)| faces.iter().map(move |face| (solid, face)))
-    {
+    for (solid, at, face) in model.solids.iter().enumerate().flat_map(|(solid, faces)| {
+        faces
+            .iter()
+            .enumerate()
+            .map(move |(at, face)| (solid, at, face))
+    }) {
         let Surface::Cylinder { frame, radius } = &face.surface else {
             continue;
         };
@@ -1042,16 +1095,21 @@ fn features(model: &Model) -> Vec<Feature> {
             high,
             area,
             rims,
+            faces: vec![at],
         };
         // Faces of one cylinder that meet or overlap along its axis are one feature.
         while let Some(at) = found.iter().position(|c| c.joins(&cylinder)) {
-            let other = found.swap_remove(at);
-            cylinder.low = cylinder.low.min(other.low);
-            cylinder.high = cylinder.high.max(other.high);
-            cylinder.area += other.area;
-            cylinder.rims.extend(other.rims);
+            cylinder.absorb(found.swap_remove(at));
         }
         found.push(cylinder);
+    }
+    // A hole cut in two by a bigger one crossing it, or by two others, is still one hole: its
+    // pieces line up and both open into the same crossing hole.
+    while let Some((a, b)) = bridged(&found, &edges) {
+        let other = found.swap_remove(b.max(a));
+        if let Some(cylinder) = found.get_mut(a.min(b)) {
+            cylinder.absorb(other);
+        }
     }
     let mut features: Vec<Feature> = found
         .into_iter()
