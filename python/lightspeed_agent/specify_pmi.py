@@ -283,10 +283,20 @@ def statements(data: bytes) -> list[tuple[int, int]]:
     return out
 
 
+def uncommented(data: bytes) -> bytes:
+    """`data` with every comment blanked to spaces, so what a comment says never matches but offsets hold."""
+    out = bytearray(data)
+    for token in STEP_TOKEN.finditer(data):
+        if token.group().startswith(b"/*"):
+            out[token.start():token.end()] = b" " * (token.end() - token.start())
+    return bytes(out)
+
+
 def one_statement(data: bytes, pattern: re.Pattern, wanted: Any = None) -> tuple[int, int, str] | None:
     """The one statement `pattern` matches (whose first group is `wanted`, when given), or None."""
+    plain = uncommented(data)
     hits = [(start, end) for start, end in statements(data)
-            if (found := pattern.search(data, start, end))
+            if (found := pattern.search(plain, start, end))
             and (wanted is None or float(found.group(1)) == wanted)]
     if len(hits) != 1:
         return None

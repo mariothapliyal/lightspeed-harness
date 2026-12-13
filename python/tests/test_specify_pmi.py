@@ -167,6 +167,14 @@ class Quote(unittest.TestCase):
         start, end, excerpt = specify_pmi.quote(data, "material", "Aluminium 6061-T6")
         self.assertEqual((start, excerpt), (0, "#1=DESCRIPTIVE_REPRESENTATION_ITEM('material', 'Aluminium 6061-T6');"))
 
+    def test_a_comment_inside_another_statement_is_never_quoted(self):
+        data = (b"#1=DESCRIPTIVE_REPRESENTATION_ITEM('material', 'Aluminium 6061-T6');\n"
+                b"#2=PLANE('top' /* DESCRIPTIVE_REPRESENTATION_ITEM('decoy','Aluminium 6061-T6') */ ,#6);\n")
+        start, end, excerpt = specify_pmi.quote(data, "material", "Aluminium 6061-T6")
+        self.assertEqual((start, excerpt), (0, "#1=DESCRIPTIVE_REPRESENTATION_ITEM('material', 'Aluminium 6061-T6');"))
+        decoy_only = data.split(b"\n", 1)[1]
+        self.assertIsNone(specify_pmi.quote(decoy_only, "material", "Aluminium 6061-T6"))
+
     def test_a_semicolon_in_a_string_does_not_end_the_statement(self):
         data = b"#0=PLANE('a;b',#6);\n#1=DESCRIPTIVE_REPRESENTATION_ITEM('material','Aluminium; 6061-T6');\n"
         _, _, excerpt = specify_pmi.quote(data, "material", "Aluminium; 6061-T6")
