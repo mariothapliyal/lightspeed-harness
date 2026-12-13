@@ -929,3 +929,13 @@ fn a_drill_point_crossed_by_a_slit_hole_stays_closed() {
 fn drill_points_joined_by_a_passage_stay_closed() {
     drill_points_stay_closed("drill_points_joined.step", 2);
 }
+
+#[test]
+fn blind_holes_meeting_one_cross_hole_from_both_sides_are_not_one_through_hole() {
+    // Material lies between their floors; each breaks into the cross hole's side, so neither
+    // closes all the way round and neither is reported.
+    assert_eq!(
+        holes_by_axis("blind_holes_offset_cross.step"),
+        [([1.0, 0.0, 0.0], 10.0, 50.0, Some(true))]
+    );
+}

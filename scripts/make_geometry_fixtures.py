@@ -291,6 +291,14 @@ PARTS = {
     .cut(cq.Workplane("YZ", origin=(-30, 0, 0)).circle(5).extrude(60))
     .cut(cq.Workplane("XZ", origin=(0, 30, 0)).circle(5).extrude(60))
     .cut(cq.Workplane("XY", origin=(0, 0, -30)).circle(4).extrude(60)),
+    # 50 mm cube with a 10 mm through hole along X, 4 mm off the centre in Y, and a 4 mm hole
+    # drilled 24 mm flat-bottomed from the top and one from the bottom, each breaking into the side
+    # of the cross hole: material still lies between their floors, so neither runs through.
+    "blind_holes_offset_cross": cq.Workplane("XY")
+    .box(50, 50, 50)
+    .cut(cq.Workplane("YZ", origin=(-30, 4, 0)).circle(5).extrude(60))
+    .cut(cq.Workplane("XY", origin=(0, 0, 1)).circle(2).extrude(30))
+    .cut(cq.Workplane("XY", origin=(0, 0, -31)).circle(2).extrude(30)),
 }
 
 
