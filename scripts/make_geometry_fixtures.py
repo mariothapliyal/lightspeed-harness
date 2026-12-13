@@ -5,6 +5,7 @@ Run once by hand with CadQuery 2.7.0 (OCCT 7.8.1); the outputs are committed so
 the test suite needs no CAD kernel. Expected values in the tests come from hand
 maths, not from this script.
 """
+import math
 import pathlib
 
 import cadquery as cq
@@ -105,6 +106,69 @@ PARTS = {
     .faces("<Z")
     .workplane()
     .hole(20, 10),
+    # 50 x 50 x 30 mm block with a 10 mm hole drilled 15 mm deep to its full diameter,
+    # ending in a 118 degree drill point.
+    "drilled_blind_hole": cq.Workplane("XY")
+    .box(50, 50, 30)
+    .cut(
+        cq.Workplane("XY", origin=(0, 0, 0))
+        .circle(5)
+        .extrude(15)
+        .union(cq.Solid.makeCone(5, 0, 5 / math.tan(math.radians(59)), cq.Vector(0, 0, 0), cq.Vector(0, 0, -1)))
+    ),
+    # 50 x 50 x 30 mm block split by a 10 mm gap (x from -25 to 15, z from -5 to 5) into two
+    # walls, with one 10 mm axis through both: a hole through the top wall, and below the gap
+    # a hole drilled 5 mm into the bottom wall ending in a 118 degree drill point.
+    "through_over_drilled": cq.Workplane("XY")
+    .box(50, 50, 30)
+    .cut(cq.Workplane("XY").box(40, 50, 10).translate((-5, 0, 0)))
+    .cut(cq.Workplane("XY", origin=(0, 0, 5)).circle(5).extrude(10))
+    .cut(
+        cq.Workplane("XY", origin=(0, 0, -10))
+        .circle(5)
+        .extrude(5)
+        .union(cq.Solid.makeCone(5, 0, 5 / math.tan(math.radians(59)), cq.Vector(0, 0, -10), cq.Vector(0, 0, -1)))
+    ),
+    # 50 x 50 x 30 mm block whose underside slopes (z = -5 + 0.3 x), with a 10 mm hole from the
+    # top drilled 18 mm to its full diameter; its drill point breaks out through the slope.
+    "drill_point_breakout": cq.Workplane("XY")
+    .box(50, 50, 30)
+    .cut(
+        cq.Workplane("XZ")
+        .polyline([(-30, -5 - 0.3 * 30), (30, -5 + 0.3 * 30), (30, -20), (-30, -20)])
+        .close()
+        .extrude(30, both=True)
+    )
+    .cut(
+        cq.Workplane("XY", origin=(0, 0, -3))
+        .circle(5)
+        .extrude(18)
+        .union(cq.Solid.makeCone(5, 0, 5 / math.tan(math.radians(59)), cq.Vector(0, 0, -3), cq.Vector(0, 0, -1)))
+    ),
+    # 50 x 50 x 30 mm block with a 10 mm hole drilled 15 mm from the top to a 118 degree point,
+    # and an edge relief milled in from the +X side under the hole's shoulder that takes half the
+    # point away, so the hole breaks out sideways.
+    "drill_point_relief": cq.Workplane("XY")
+    .box(50, 50, 30)
+    .cut(
+        cq.Workplane("XY")
+        .circle(5)
+        .extrude(16)
+        .union(cq.Solid.makeCone(5, 0, 5 / math.tan(math.radians(59)), cq.Vector(0, 0, 0), cq.Vector(0, 0, -1)))
+    )
+    .cut(cq.Workplane("XY", origin=(15, 0, -10)).box(30, 60, 20)),
+    # A 24 mm shaft 60 mm long along X with a flat milled 2 mm deep on top, and a 10 mm hole
+    # drilled from the flat 20 mm to a 118 degree point that breaks out through the round underside.
+    "drill_point_shaft": cq.Workplane("YZ", origin=(-30, 0, 0))
+    .circle(12)
+    .extrude(60)
+    .cut(cq.Workplane("XY", origin=(0, 0, 10)).box(70, 30, 5, centered=(True, True, False)))
+    .cut(
+        cq.Workplane("XY", origin=(0, 0, -10))
+        .circle(5)
+        .extrude(25)
+        .union(cq.Solid.makeCone(5, 0, 5 / math.tan(math.radians(59)), cq.Vector(0, 0, -10), cq.Vector(0, 0, -1)))
+    ),
 }
 
 
