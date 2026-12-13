@@ -240,6 +240,89 @@ fn a_drill_point_breaking_out_through_a_slope_leaves_the_hole_open() {
 }
 
 #[test]
+fn holes_that_cross_are_each_found_whole() {
+    // Each bore has a window where the other crosses it; its own circle still closes both ends.
+    let features = inspect("crossing_holes.step", "model/step", None).features;
+    let mut found: Vec<([f64; 3], f64, f64, Option<bool>)> = features
+        .iter()
+        .map(|f| (f.axis_direction, f.diameter_mm, f.length_mm, f.through))
+        .collect();
+    found.sort_by(|a, b| a.0[0].total_cmp(&b.0[0]));
+    assert_eq!(
+        found,
+        [
+            ([0.0, 1.0, 0.0], 10.0, 50.0, Some(true)),
+            ([1.0, 0.0, 0.0], 10.0, 50.0, Some(true)),
+        ],
+        "{features:?}"
+    );
+}
+
+/// Each hole in `name` as (axis, diameter, length, through), sorted by axis.
+fn holes_by_axis(name: &str) -> Vec<([f64; 3], f64, f64, Option<bool>)> {
+    let features = inspect(name, "model/step", None).features;
+    let mut found: Vec<_> = features
+        .iter()
+        .map(|f| (f.axis_direction, f.diameter_mm, f.length_mm, f.through))
+        .collect();
+    found.sort_by(|a, b| {
+        (a.0[0], a.0[1])
+            .partial_cmp(&(b.0[0], b.0[1]))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    found
+}
+
+#[test]
+fn a_smaller_hole_cut_in_two_by_a_bigger_one_is_found_whole() {
+    assert_eq!(
+        holes_by_axis("crossing_bores_unequal.step"),
+        [
+            ([0.0, 1.0, 0.0], 8.0, 50.0, Some(true)),
+            ([1.0, 0.0, 0.0], 14.0, 50.0, Some(true)),
+        ]
+    );
+}
+
+#[test]
+fn three_holes_crossing_are_each_found_whole() {
+    assert_eq!(
+        holes_by_axis("crossing_bores_three.step"),
+        [
+            ([0.0, 0.0, 1.0], 8.0, 50.0, Some(true)),
+            ([0.0, 1.0, 0.0], 10.0, 50.0, Some(true)),
+            ([1.0, 0.0, 0.0], 10.0, 50.0, Some(true)),
+        ]
+    );
+}
+
+#[test]
+fn holes_in_touching_solids_are_one_each() {
+    let features = inspect("stacked_plates.step", "model/step", None).features;
+    let mut found: Vec<(f64, f64, Option<bool>)> = features
+        .iter()
+        .map(|f| (f.axis_origin_mm[2], f.length_mm, f.through))
+        .collect();
+    found.sort_by(|a, b| a.0.total_cmp(&b.0));
+    assert_eq!(
+        found,
+        [(0.0, 10.0, Some(true)), (10.0, 10.0, Some(true))],
+        "{features:?}"
+    );
+}
+
+#[test]
+fn a_pin_in_another_solid_does_not_close_a_hole() {
+    let features = inspect("pinned_plates.step", "model/step", None).features;
+    let holes: Vec<Option<bool>> = features
+        .iter()
+        .filter(|f| f.kind == FeatureKind::Hole)
+        .map(|f| f.through)
+        .collect();
+    assert_eq!(holes, [Some(true), Some(true)], "{features:?}");
+}
+
+#[test]
 fn a_drill_point_breaking_out_into_a_relief_leaves_the_hole_open() {
     let features = inspect("drill_point_relief.step", "model/step", None).features;
     let [hole] = features.as_slice() else {
@@ -808,4 +891,14 @@ fn stl_handles_negative_zero_welding_bom_uppercase_and_far_from_origin_volume() 
             declared_unit: Some(LengthUnit::Millimetre),
         })
         .is_err());
+}
+
+#[test]
+fn blind_holes_meeting_one_cross_hole_from_both_sides_are_not_one_through_hole() {
+    // Material lies between their floors; each breaks into the cross hole's side, so neither
+    // closes all the way round and neither is reported.
+    assert_eq!(
+        holes_by_axis("blind_holes_offset_cross.step"),
+        [([1.0, 0.0, 0.0], 10.0, 50.0, Some(true))]
+    );
 }

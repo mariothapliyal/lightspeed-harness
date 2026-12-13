@@ -9,6 +9,8 @@ import math
 import pathlib
 
 import cadquery as cq
+from OCP.Interface import Interface_Static
+from OCP.STEPControl import STEPControl_AsIs, STEPControl_Writer
 
 OUT = pathlib.Path(__file__).resolve().parent.parent / "crates/harness-geometry/tests/fixtures"
 
@@ -116,6 +118,25 @@ PARTS = {
         .extrude(15)
         .union(cq.Solid.makeCone(5, 0, 5 / math.tan(math.radians(59)), cq.Vector(0, 0, 0), cq.Vector(0, 0, -1)))
     ),
+    # Two 50 x 50 x 10 mm plates, two solids touching at z = 10, each with a 10 mm through
+    # hole on one axis.
+    "stacked_plates": cq.Workplane("XY").newObject(
+        [
+            cq.Workplane("XY", origin=(0, 0, z)).box(50, 50, 10, centered=(True, True, False)).faces(">Z").workplane().hole(10).val()
+            for z in (0, 10)
+        ]
+    ),
+    # The two plates above and a third solid, a 10 mm pin standing 20 mm up from the joint
+    # through the upper plate's hole.
+    "pinned_plates": cq.Workplane("XY").newObject(
+        [
+            *(
+                cq.Workplane("XY", origin=(0, 0, z)).box(50, 50, 10, centered=(True, True, False)).faces(">Z").workplane().hole(10).val()
+                for z in (0, 10)
+            ),
+            cq.Workplane("XY", origin=(0, 0, 10)).circle(5).extrude(20).val(),
+        ]
+    ),
     # 50 x 50 x 30 mm block split by a 10 mm gap (x from -25 to 15, z from -5 to 5) into two
     # walls, with one 10 mm axis through both: a hole through the top wall, and below the gap
     # a hole drilled 5 mm into the bottom wall ending in a 118 degree drill point.
@@ -169,13 +190,46 @@ PARTS = {
         .extrude(25)
         .union(cq.Solid.makeCone(5, 0, 5 / math.tan(math.radians(59)), cq.Vector(0, 0, -10), cq.Vector(0, 0, -1)))
     ),
+    # 50 mm cube with a 14 mm through hole along X and an 8 mm one along Y crossing it at the
+    # centre: the 8 mm hole is cut in two by the bigger one.
+    "crossing_bores_unequal": cq.Workplane("XY")
+    .box(50, 50, 50)
+    .cut(cq.Workplane("YZ", origin=(-30, 0, 0)).circle(7).extrude(60))
+    .cut(cq.Workplane("XZ", origin=(0, 30, 0)).circle(4).extrude(60)),
+    # 50 mm cube with 10 mm through holes along X and Y and an 8 mm one along Z, all crossing
+    # at the centre: each hole is cut in two by the others.
+    "crossing_bores_three": cq.Workplane("XY")
+    .box(50, 50, 50)
+    .cut(cq.Workplane("YZ", origin=(-30, 0, 0)).circle(5).extrude(60))
+    .cut(cq.Workplane("XZ", origin=(0, 30, 0)).circle(5).extrude(60))
+    .cut(cq.Workplane("XY", origin=(0, 0, -30)).circle(4).extrude(60)),
+    # 50 mm cube with a 10 mm through hole along X, 4 mm off the centre in Y, and a 4 mm hole
+    # drilled 24 mm flat-bottomed from the top and one from the bottom, each breaking into the side
+    # of the cross hole: material still lies between their floors, so neither runs through.
+    "blind_holes_offset_cross": cq.Workplane("XY")
+    .box(50, 50, 50)
+    .cut(cq.Workplane("YZ", origin=(-30, 4, 0)).circle(5).extrude(60))
+    .cut(cq.Workplane("XY", origin=(0, 0, 1)).circle(2).extrude(30))
+    .cut(cq.Workplane("XY", origin=(0, 0, -31)).circle(2).extrude(30)),
 }
+
+
+def write_solids(part, path):
+    """Several solids as one shape: CadQuery writes them as an assembly, which the reader refuses."""
+    writer = STEPControl_Writer()
+    Interface_Static.SetIVal_s("write.step.assembly", 0)
+    Interface_Static.SetCVal_s("write.step.unit", "MM")
+    writer.Transfer(cq.Compound.makeCompound(part.vals()).wrapped, STEPControl_AsIs)
+    writer.Write(str(path))
 
 
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
     for name, part in PARTS.items():
-        cq.exporters.export(part, str(OUT / f"{name}.step"))
+        if len(part.vals()) > 1:
+            write_solids(part, OUT / f"{name}.step")
+        else:
+            cq.exporters.export(part, str(OUT / f"{name}.step"))
         cq.exporters.export(part, str(OUT / f"{name}.stl"), tolerance=0.01, angularTolerance=0.05)
         print(name, part.val().Volume(), part.val().Area())
 

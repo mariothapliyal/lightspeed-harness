@@ -10,7 +10,7 @@
 //! vector area of each loop, and on a cylinder by Green's theorem in the
 //! (angle, height) coordinates of the surface.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::TAU;
 
 use harness_core::geometry::{Feature, FeatureKind, Measurements, ThinSection};
@@ -809,6 +809,7 @@ fn topology_problems(faces: &[Face], size: f64) -> Vec<String> {
 }
 
 struct Cylinder {
+    /// Which solid of the model its faces are on; a hole never runs from one solid into another.
     solid: usize,
     kind: FeatureKind,
     radius: f64,
@@ -816,7 +817,132 @@ struct Cylinder {
     direction: Vec3,
     low: f64,
     high: f64,
-    swept: f64,
+    area: f64,
+    /// Height along the axis and angle turned of each arc of its own circle on its faces.
+    rims: Vec<(f64, f64)>,
+    /// Its faces, by their place in its solid.
+    faces: Vec<usize>,
+}
+
+impl Cylinder {
+    /// On the same solid, of the same kind, radius and axis line.
+    fn lines_up(&self, other: &Cylinder) -> bool {
+        let size = self.radius.max(1.0);
+        self.solid == other.solid
+            && self.kind == other.kind
+            && (self.radius - other.radius).abs() <= 1e-9 * size
+            && distance(self.point, other.point) <= 1e-7 * size
+            && dot(self.direction, other.direction) > 1.0 - 1e-12
+    }
+
+    fn joins(&self, other: &Cylinder) -> bool {
+        let size = self.radius.max(1.0);
+        self.lines_up(other)
+            && self.low <= other.high + 1e-7 * size
+            && other.low <= self.high + 1e-7 * size
+    }
+
+    fn absorb(&mut self, other: Cylinder) {
+        self.low = self.low.min(other.low);
+        self.high = self.high.max(other.high);
+        self.area += other.area;
+        self.rims.extend(other.rims);
+        self.faces.extend(other.faces);
+    }
+
+    /// Angle its own circle turns at `height`, over all its faces.
+    fn rim_at(&self, height: f64) -> f64 {
+        let size = self.radius.max(1.0);
+        self.rims
+            .iter()
+            .filter(|(h, _)| (h - height).abs() <= 1e-7 * size)
+            .map(|(_, turn)| turn)
+            .sum()
+    }
+
+    /// A whole cylinder: its faces go all the way round, or another feature cuts a
+    /// window in its side but its own circle closes both ends, as where two holes cross.
+    fn is_whole(&self) -> bool {
+        let swept = self.area / (self.radius * (self.high - self.low));
+        (swept - TAU).abs() < 1e-6
+            || ((self.rim_at(self.low) - TAU).abs() < 1e-6
+                && (self.rim_at(self.high) - TAU).abs() < 1e-6)
+    }
+}
+
+/// Two pieces of one hole with a gap between them that both open into the same hole crossing it,
+/// and at the ends facing each other meet nothing else: no floor, and no other face.
+fn bridged(
+    model: &Model,
+    found: &[Cylinder],
+    edges: &[HashMap<u64, Vec<usize>>],
+) -> Option<(usize, usize)> {
+    let owner: HashMap<(usize, usize), usize> = found
+        .iter()
+        .enumerate()
+        .flat_map(|(i, c)| c.faces.iter().map(move |&at| ((c.solid, at), i)))
+        .collect();
+    let crossing = |i: usize| -> HashSet<usize> {
+        let Some(c) = found.get(i) else {
+            return HashSet::new();
+        };
+        let Some(map) = edges.get(c.solid) else {
+            return HashSet::new();
+        };
+        map.values()
+            .filter(|users| users.iter().any(|at| c.faces.contains(at)))
+            .flatten()
+            .filter_map(|&at| owner.get(&(c.solid, at)).copied())
+            .filter(|&j| {
+                found.get(j).is_some_and(|other| {
+                    other.kind == FeatureKind::Hole
+                        && dot(other.direction, c.direction).abs() < 1.0 - 1e-9
+                })
+            })
+            .collect()
+    };
+    // Every edge of piece `i` clear of its far end joins only its own faces or crossing holes.
+    let open_toward = |i: usize, up: bool| -> bool {
+        let (Some(c), Some(faces)) = (
+            found.get(i),
+            found.get(i).and_then(|c| model.solids.get(c.solid)),
+        ) else {
+            return false;
+        };
+        let Some(map) = edges.get(c.solid) else {
+            return false;
+        };
+        let tol = 1e-7 * c.radius.max(1.0);
+        let far = if up { c.low } else { c.high };
+        let into = crossing(i);
+        c.faces
+            .iter()
+            .filter_map(|&at| faces.get(at))
+            .flat_map(|face| face.loops.iter().flatten())
+            .filter(|step| {
+                [step.from, step.to]
+                    .iter()
+                    .all(|&p| (dot(sub(p, c.point), c.direction) - far).abs() > tol)
+            })
+            .flat_map(|step| map.get(&step.edge).into_iter().flatten())
+            .all(|&at| {
+                c.faces.contains(&at) || owner.get(&(c.solid, at)).is_some_and(|j| into.contains(j))
+            })
+    };
+    (0..found.len()).find_map(|a| {
+        let hole = found.get(a).filter(|c| c.kind == FeatureKind::Hole)?;
+        let into = crossing(a);
+        (a + 1..found.len()).find_map(|b| {
+            let piece = found.get(b)?;
+            let up = hole.high < piece.low;
+            (hole.lines_up(piece)
+                && !hole.joins(piece)
+                && !into.is_disjoint(&crossing(b))
+                && open_toward(a, up)
+                && open_toward(b, !up))
+            .then_some((a, b))
+        })
+    })
 }
 
 /// The faces of each solid that use each edge, by their place in the solid.
@@ -865,62 +991,86 @@ fn crossing_cylinder(
 fn features(model: &Model) -> Vec<Feature> {
     let edges = edge_faces(model);
     let mut found: Vec<Cylinder> = Vec::new();
-    for (solid, faces) in model.solids.iter().enumerate() {
-        for face in faces {
-            let Surface::Cylinder { frame, radius } = &face.surface else {
-                continue;
-            };
-            let direction = canonical_direction(frame.axis);
-            let point = closest_to_origin(frame.origin, direction);
-            let heights: Vec<f64> = face
-                .loops
-                .iter()
-                .flatten()
-                .flat_map(|step| [step.from, step.to])
-                .map(|p| dot(sub(p, point), direction))
-                .collect();
-            let low = heights.iter().copied().fold(f64::INFINITY, f64::min);
-            let high = heights.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            let Ok((area, _)) = face_integrals(face) else {
-                continue;
-            };
-            if high - low <= 0.0 {
-                continue;
-            }
-            let swept = area / (radius * (high - low));
-            let kind = if face.same_sense {
-                FeatureKind::Boss
-            } else {
-                FeatureKind::Hole
-            };
-            let size = radius.max(1.0);
-            let same = found.iter_mut().find(|c| {
-                c.solid == solid
-                    && c.kind == kind
-                    && (c.radius - radius).abs() <= 1e-9 * size
-                    && distance(c.point, point) <= 1e-7 * size
-                    && dot(c.direction, direction) > 1.0 - 1e-12
-                    && (c.low - low).abs() <= 1e-7 * size
-                    && (c.high - high).abs() <= 1e-7 * size
-            });
-            match same {
-                Some(cylinder) => cylinder.swept += swept,
-                None => found.push(Cylinder {
-                    solid,
-                    kind,
-                    radius: *radius,
-                    point,
-                    direction,
-                    low,
-                    high,
-                    swept,
-                }),
-            }
+    for (solid, at, face) in model.solids.iter().enumerate().flat_map(|(solid, faces)| {
+        faces
+            .iter()
+            .enumerate()
+            .map(move |(at, face)| (solid, at, face))
+    }) {
+        let Surface::Cylinder { frame, radius } = &face.surface else {
+            continue;
+        };
+        let direction = canonical_direction(frame.axis);
+        let point = closest_to_origin(frame.origin, direction);
+        let heights: Vec<f64> = face
+            .loops
+            .iter()
+            .flatten()
+            .flat_map(|step| [step.from, step.to])
+            .map(|p| dot(sub(p, point), direction))
+            .collect();
+        let low = heights.iter().copied().fold(f64::INFINITY, f64::min);
+        let high = heights.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        // Where another feature crosses, the window's edges are curves the exact integrals
+        // don't cover; such a face counts no area, and is whole only if its rims close.
+        let area = face_integrals(face).map_or(0.0, |(area, _)| area);
+        if high - low <= 0.0 {
+            continue;
+        }
+        let kind = if face.same_sense {
+            FeatureKind::Boss
+        } else {
+            FeatureKind::Hole
+        };
+        let size = radius.max(1.0);
+        let rims = face
+            .loops
+            .iter()
+            .flatten()
+            .filter_map(|step| match &step.curve {
+                Curve::Circle {
+                    frame: rim,
+                    radius: r,
+                } if (r - radius).abs() <= 1e-9 * size
+                    && norm(cross(sub(rim.origin, point), direction)) <= 1e-7 * size =>
+                {
+                    Some((
+                        dot(sub(rim.origin, point), direction),
+                        sweep(rim, step.from, step.to, step.with_curve),
+                    ))
+                }
+                _ => None,
+            })
+            .collect();
+        let mut cylinder = Cylinder {
+            solid,
+            kind,
+            radius: *radius,
+            point,
+            direction,
+            low,
+            high,
+            area,
+            rims,
+            faces: vec![at],
+        };
+        // Faces of one cylinder that meet or overlap along its axis are one feature.
+        while let Some(at) = found.iter().position(|c| c.joins(&cylinder)) {
+            cylinder.absorb(found.swap_remove(at));
+        }
+        found.push(cylinder);
+    }
+    // A hole cut in two by a bigger one crossing it, or by two others, is still one hole: its
+    // pieces line up and both open into the same crossing hole.
+    while let Some((a, b)) = bridged(model, &found, &edges) {
+        let other = found.swap_remove(b.max(a));
+        if let Some(cylinder) = found.get_mut(a.min(b)) {
+            cylinder.absorb(other);
         }
     }
     let mut features: Vec<Feature> = found
         .into_iter()
-        .filter(|c| (c.swept - TAU).abs() < 1e-6)
+        .filter(Cylinder::is_whole)
         .map(|c| {
             let through = (c.kind == FeatureKind::Hole).then(|| !has_floor(model, &edges, &c));
             let name = match c.kind {
@@ -955,19 +1105,20 @@ fn features(model: &Model) -> Vec<Feature> {
     features
 }
 
-/// A hole is blind when faces in its own solid close one of its ends: a flat or radiused
-/// floor, a drill point or a ball end. They start at the hole's own circle at that end, lie
-/// wholly inside the bore beyond it, and every other edge they have joins another of them,
-/// or a hole crossing from the side (a cross-drilled point stays closed).
+/// A hole is blind when faces close one of its ends: a flat or radiused floor, a drill
+/// point or a ball end. They start at the hole's own circle at that end, lie wholly inside
+/// the bore beyond it, on the hole's own solid, and every other edge they have joins
+/// another of them, or a hole crossing from the side (a cross-drilled point stays closed).
 fn has_floor(model: &Model, edges: &[HashMap<u64, Vec<usize>>], cylinder: &Cylinder) -> bool {
     let size = cylinder.radius.max(1.0);
     let tol = 1e-7 * size;
     let on_axis = |p: Vec3| norm(cross(sub(p, cylinder.point), cylinder.direction));
     let height = |p: Vec3| dot(sub(p, cylinder.point), cylinder.direction);
-    let closes = |solid: usize, end: f64, beyond: f64| {
-        let (Some(faces), Some(map)) = (model.solids.get(solid), edges.get(solid)) else {
-            return false;
-        };
+    let solid = cylinder.solid;
+    let (Some(faces), Some(map)) = (model.solids.get(solid), edges.get(solid)) else {
+        return false;
+    };
+    let closes = |end: f64, beyond: f64| {
         let rim = |curve: &Curve| match curve {
             Curve::Circle { frame, radius } => {
                 (radius - cylinder.radius).abs() <= 1e-9 * size
@@ -1031,7 +1182,7 @@ fn has_floor(model: &Model, edges: &[HashMap<u64, Vec<usize>>], cylinder: &Cylin
         }
         true
     };
-    closes(cylinder.solid, cylinder.low, -1.0) || closes(cylinder.solid, cylinder.high, 1.0)
+    closes(cylinder.low, -1.0) || closes(cylinder.high, 1.0)
 }
 
 /// Chords per full turn when an arc is walked as a polygon.
