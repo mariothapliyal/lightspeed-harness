@@ -253,6 +253,31 @@ PARTS = {
         .union(cq.Solid.makeCone(5, 0, 5 / math.tan(math.radians(59)), cq.Vector(15, 0, 0), cq.Vector(0, 0, -1)))
     )
     .cut(cq.Workplane("YZ", origin=(-15, 0, -1.6)).circle(1.5).extrude(30)),
+    # A 50 x 50 x 25 mm block with the same drilled point crossed by a 6 mm bore along Y with a
+    # 2 mm keyway along its underside: the keyed bore still closes the point, the hole blind.
+    "drill_point_keyed_crossed": cq.Workplane("XY")
+    .box(50, 50, 25, centered=(True, True, False))
+    .translate((0, 0, -10))
+    .cut(
+        cq.Workplane("XY")
+        .circle(5)
+        .extrude(16)
+        .union(cq.Solid.makeCone(5, 0, 5 / math.tan(math.radians(59)), cq.Vector(0, 0, 0), cq.Vector(0, 0, -1)))
+    )
+    .cut(cq.Workplane("XZ", origin=(0, 30, -3.2)).circle(3).extrude(60))
+    .cut(cq.Workplane("XY", origin=(0, 0, -5.2)).box(2, 60, 4)),
+    # A 60 x 50 x 30 mm block with the same drilled point crossed by a 3 mm hole along X, slit
+    # 0.5 mm wide from the hole down through the underside: the slit hole still closes the point.
+    "drill_point_slit_crossed": cq.Workplane("XY")
+    .box(60, 50, 30)
+    .cut(
+        cq.Workplane("XY")
+        .circle(5)
+        .extrude(16)
+        .union(cq.Solid.makeCone(5, 0, 5 / math.tan(math.radians(59)), cq.Vector(0, 0, 0), cq.Vector(0, 0, -1)))
+    )
+    .cut(cq.Workplane("YZ", origin=(-35, 0, -1.6)).circle(1.5).extrude(70))
+    .cut(cq.Workplane("XY", origin=(0, 0, -8.3)).box(70, 0.5, 13.4)),
     # 50 mm cube with a 14 mm through hole along X and an 8 mm one along Y crossing it at the
     # centre: the 8 mm hole is cut in two by the bigger one.
     "crossing_bores_unequal": cq.Workplane("XY")
