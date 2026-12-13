@@ -228,8 +228,10 @@ def at_an_end(record: dict, sink: dict, faces: dict[int, dict] | None = None,
         reach = finite(stated.get("depth"), "countersink depth") + slack
     except SpecifyPmiError:
         return False
+    if not axis or not other:
+        return False
     facing = sum(a * b for a, b in zip(axis, other))
-    if not axis or not other or abs(facing) < 1 - 1e-9:
+    if abs(facing) < 1 - 1e-9:
         return False
     offset = [a - r for a, r in zip(at, rim)]
     along = sum(o * a for o, a in zip(offset, axis))

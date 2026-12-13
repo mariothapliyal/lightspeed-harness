@@ -418,6 +418,16 @@ class CrossCheck(unittest.TestCase):
         self.assertEqual([c["major_diameter_mm"] for c in specify_pmi.hole(bare, faces, sinks)["countersinks"]],
                          [13.0])
 
+    def test_a_countersink_with_no_axis_joins_no_hole(self):
+        sink = {"family": "countersinks", "faces": [13], "record": {
+            "axis": [0.0, 0.0, 0.0], "location": [0.0, 0.0, 0.0], "major_diameter": 14.0,
+            "drill_diameter": 8.0, "included_angle": 90.0, "depth": 3.0}}
+        hole = specify_pmi.hole({"id": "holes:8", "record": {
+            "diameter": 8.0, "depth": 7.0, "bottom": "through", "location": [0.0, 0.0, 10.0],
+            "axis": [0.0, 0.0, -1.0], "cbore": None, "spotface": None, "csink": None, "bore_faces": [10]}},
+            {10: {"centroid": [0.0, 0.0, 6.5]}}, [sink])
+        self.assertEqual(hole["countersinks"], [])
+
     def test_a_countersink_opening_the_next_hole_across_a_gap_stays_off_a_facing_spotface(self):
         # As specify-pmi 0.4.0 reads a Ø8 and a Ø6 through hole on one axis either side of a 1 mm gap,
         # the Ø8 countersunk Ø14 x 90° into the gap and the Ø6 spotfaced Ø8 x 1 facing it, and the
