@@ -190,6 +190,19 @@ PARTS = {
         .extrude(25)
         .union(cq.Solid.makeCone(5, 0, 5 / math.tan(math.radians(59)), cq.Vector(0, 0, -10), cq.Vector(0, 0, -1)))
     ),
+    # 50 mm cube with a 14 mm through hole along X and an 8 mm one along Y crossing it at the
+    # centre: the 8 mm hole is cut in two by the bigger one.
+    "crossing_bores_unequal": cq.Workplane("XY")
+    .box(50, 50, 50)
+    .cut(cq.Workplane("YZ", origin=(-30, 0, 0)).circle(7).extrude(60))
+    .cut(cq.Workplane("XZ", origin=(0, 30, 0)).circle(4).extrude(60)),
+    # 50 mm cube with 10 mm through holes along X and Y and an 8 mm one along Z, all crossing
+    # at the centre: each hole is cut in two by the others.
+    "crossing_bores_three": cq.Workplane("XY")
+    .box(50, 50, 50)
+    .cut(cq.Workplane("YZ", origin=(-30, 0, 0)).circle(5).extrude(60))
+    .cut(cq.Workplane("XZ", origin=(0, 30, 0)).circle(5).extrude(60))
+    .cut(cq.Workplane("XY", origin=(0, 0, -30)).circle(4).extrude(60)),
 }
 
 

@@ -258,6 +258,44 @@ fn holes_that_cross_are_each_found_whole() {
     );
 }
 
+/// Each hole in `name` as (axis, diameter, length, through), sorted by axis.
+fn holes_by_axis(name: &str) -> Vec<([f64; 3], f64, f64, Option<bool>)> {
+    let features = inspect(name, "model/step", None).features;
+    let mut found: Vec<_> = features
+        .iter()
+        .map(|f| (f.axis_direction, f.diameter_mm, f.length_mm, f.through))
+        .collect();
+    found.sort_by(|a, b| {
+        (a.0[0], a.0[1])
+            .partial_cmp(&(b.0[0], b.0[1]))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    found
+}
+
+#[test]
+fn a_smaller_hole_cut_in_two_by_a_bigger_one_is_found_whole() {
+    assert_eq!(
+        holes_by_axis("crossing_bores_unequal.step"),
+        [
+            ([0.0, 1.0, 0.0], 8.0, 50.0, Some(true)),
+            ([1.0, 0.0, 0.0], 14.0, 50.0, Some(true)),
+        ]
+    );
+}
+
+#[test]
+fn three_holes_crossing_are_each_found_whole() {
+    assert_eq!(
+        holes_by_axis("crossing_bores_three.step"),
+        [
+            ([0.0, 0.0, 1.0], 8.0, 50.0, Some(true)),
+            ([0.0, 1.0, 0.0], 10.0, 50.0, Some(true)),
+            ([1.0, 0.0, 0.0], 10.0, 50.0, Some(true)),
+        ]
+    );
+}
+
 #[test]
 fn holes_in_touching_solids_are_one_each() {
     let features = inspect("stacked_plates.step", "model/step", None).features;
