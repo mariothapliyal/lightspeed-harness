@@ -208,11 +208,14 @@ def own_sink_faces(record: dict) -> list:
 
 
 def at_an_end(record: dict, sink: dict, tol: float = 1e-3, slack: float = 0.05) -> bool:
-    """Whether the countersink feature `sink` opens one end of the hole: on its axis, pointing along
-    it, no further beyond either end than its own depth, give or take `slack` mm for the depths
-    Specify PMI rounds."""
+    """Whether the countersink feature `sink` opens one end of the hole: sunk round a drill of the
+    hole's diameter, on its axis, pointing along it, no further beyond either end than its own depth,
+    give or take `slack` mm for the sizes Specify PMI rounds."""
     stated = sink.get("record") or {}
     try:
+        if abs(finite(stated.get("drill_diameter"), "countersink drill diameter")
+               - finite(record.get("diameter"), "hole diameter")) > slack:
+            return False
         axis = unit(vector(record.get("axis"), "hole axis"))
         other = unit(vector(stated.get("axis"), "countersink axis"))
         rim = vector(record.get("location"), "hole location")

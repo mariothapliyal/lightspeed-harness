@@ -444,16 +444,20 @@ class CrossCheck(unittest.TestCase):
             ", countersunk Ø12 x 90° 3 deep, countersunk Ø12 x 90° 3 deep at the far end"))
         # As specify-pmi 0.4.0 reads unequal_countersinks.step: the hole has the Ø13 one, and the Ø12
         # one at the other end comes only as a countersink feature on its axis.
-        faces = {6: {"centroid": [0.0, 0.0, 8.666667]}, 7: {"centroid": [0.0, 0.0, -8.666667]}, 8: {"centroid": [0.0, 0.0, 0.0]}}
+        faces = {6: {"centroid": [0.0, 0.0, 8.666667]}, 7: {"centroid": [0.0, 0.0, -8.666667]}, 8: {"centroid": [0.0, 0.0, 0.0]},
+                 10: {"centroid": [0.0, 0.0, 1.0]}}
         sinks = [{"family": "countersinks", "faces": [6], "record": {
                       "axis": [0.0, 0.0, -1.0], "location": [0.0, 0.0, 10.0], "major_diameter": 12.0,
-                      "included_angle": 90.0, "depth": 3.0}},
+                      "drill_diameter": 6.0, "included_angle": 90.0, "depth": 3.0}},
                  {"family": "countersinks", "faces": [7], "record": {
                       "axis": [0.0, 0.0, 1.0], "location": [0.0, 0.0, -10.0], "major_diameter": 13.0,
-                      "included_angle": 98.8, "depth": 2.9999}},
+                      "drill_diameter": 6.0, "included_angle": 98.8, "depth": 2.9999}},
                  {"family": "countersinks", "faces": [9], "record": {
                       "axis": [0.0, 0.0, 1.0], "location": [5.0, 0.0, -10.0], "major_diameter": 12.0,
-                      "included_angle": 90.0, "depth": 3.0}}]
+                      "drill_diameter": 6.0, "included_angle": 90.0, "depth": 3.0}},
+                 {"family": "countersinks", "faces": [10], "record": {
+                      "axis": [0.0, 0.0, 1.0], "location": [0.0, 0.0, 0.0], "major_diameter": 14.0,
+                      "drill_diameter": 8.0, "included_angle": 90.0, "depth": 3.0}}]
         unequal = specify_pmi.hole({"id": "holes:8", "record": {
             "diameter": 6.0, "depth": 14.0, "bottom": "through", "location": [0.0, 0.0, -7.0], "axis": [0.0, 0.0, 1.0],
             "cbore": None, "spotface": None, "bore_faces": [8],
@@ -473,6 +477,11 @@ class CrossCheck(unittest.TestCase):
             "diameter": 6.0, "depth": 5.0, "bottom": "through", "location": [0.0, 0.0, -7.0], "axis": [0.0, 0.0, 1.0],
             "cbore": None, "spotface": None, "bore_faces": [8], "csink": None}}, faces, sinks)
         self.assertEqual([c["major_diameter_mm"] for c in short["countersinks"]], [13.0])
+        # A plain Ø6 through hole 1 mm short of a Ø8 hole's Ø14 countersink on its axis does not take it.
+        plain = specify_pmi.hole({"id": "holes:10", "record": {
+            "diameter": 6.0, "depth": 6.0, "bottom": "through", "location": [0.0, 0.0, -7.0], "axis": [0.0, 0.0, 1.0],
+            "cbore": None, "spotface": None, "bore_faces": [8], "csink": None}}, faces, [sinks[3]])
+        self.assertEqual(plain["countersinks"], [])
         # Specify PMI rounding the bore's depth down a little still keeps the far end's countersink.
         rounded = specify_pmi.hole({"id": "holes:9", "record": {
             "diameter": 6.0, "depth": 13.98, "bottom": "through", "location": [0.0, 0.0, -7.0], "axis": [0.0, 0.0, 1.0],
