@@ -872,39 +872,65 @@ fn crossing_cylinder(
         .into_iter()
         .flatten()
         .filter(|&&at| at != own)
-        .filter_map(|&at| faces.and_then(|faces| faces.get(at)))
-        .any(|face| match &face.surface {
+        .filter_map(|&at| faces.and_then(|faces| faces.get(at)).map(|face| (at, face)))
+        .any(|(at, face)| match &face.surface {
             Surface::Cylinder { frame, radius } if !face.same_sense => {
                 unit(frame.axis).is_some_and(|axis| dot(axis, direction).abs() < 1.0 - 1e-9)
-                    && faces.is_some_and(|faces| round_all_the_way(faces, frame, *radius))
+                    && faces.zip(edges.get(solid)).is_some_and(|(faces, map)| {
+                        round_all_the_way(faces, map, at, frame, *radius)
+                    })
             }
             _ => false,
         })
 }
 
-/// Whether the bore on `frame` and `radius` goes all the way round somewhere: its rim arcs at
-/// one height, on any of its faces, add up to a whole turn, as a drilled hole's rim does even
-/// when it is split into pieces. A cove or a half-round groove never closes a turn.
-fn round_all_the_way(faces: &[Face], frame: &Frame, radius: f64) -> bool {
+/// Whether the bore through face `start`, on `frame` and `radius`, goes all the way round
+/// somewhere: the rim arcs at one height, on the faces of that bore joined to `start` edge to
+/// edge, add up to a whole turn, as a drilled hole's rim does even when it is split into pieces.
+/// A cove or a half-round groove never closes a turn, and another bore on the same axis is not
+/// this one.
+fn round_all_the_way(
+    faces: &[Face],
+    map: &HashMap<u64, Vec<usize>>,
+    start: usize,
+    frame: &Frame,
+    radius: f64,
+) -> bool {
     let tol = 1e-7 * radius.max(1.0);
     let Some(axis) = unit(frame.axis) else {
         return false;
     };
     let on_line = |p: Vec3| norm(cross(sub(p, frame.origin), axis)) <= tol;
-    let mut seen = HashSet::new();
-    let mut turns: Vec<(f64, f64)> = Vec::new();
-    for face in faces {
-        let Surface::Cylinder {
+    let same_bore = |face: &Face| match &face.surface {
+        Surface::Cylinder {
             frame: other,
             radius: r,
-        } = &face.surface
-        else {
-            continue;
+        } => {
+            (r - radius).abs() <= tol
+                && on_line(other.origin)
+                && unit(other.axis).is_some_and(|a| dot(a, axis).abs() >= 1.0 - 1e-9)
+        }
+        _ => false,
+    };
+    let mut bore = vec![start];
+    let mut next = 0;
+    while let Some(&at) = bore.get(next) {
+        next += 1;
+        let Some(face) = faces.get(at) else {
+            return false;
         };
-        if (r - radius).abs() > tol
-            || !on_line(other.origin)
-            || !unit(other.axis).is_some_and(|a| dot(a, axis).abs() >= 1.0 - 1e-9)
-        {
+        for step in face.loops.iter().flatten() {
+            for &other in map.get(&step.edge).into_iter().flatten() {
+                if !bore.contains(&other) && faces.get(other).is_some_and(same_bore) {
+                    bore.push(other);
+                }
+            }
+        }
+    }
+    let mut seen = HashSet::new();
+    let mut turns: Vec<(f64, f64)> = Vec::new();
+    for face in bore.iter().filter_map(|&at| faces.get(at)) {
+        if !same_bore(face) {
             continue;
         }
         for step in face.loops.iter().flatten() {
@@ -1744,17 +1770,41 @@ mod tests {
             same_sense: false,
             loops,
         };
+        let round = |faces: &[Face]| {
+            let mut map: HashMap<u64, Vec<usize>> = HashMap::new();
+            for (at, face) in faces.iter().enumerate() {
+                for step in face.loops.iter().flatten() {
+                    map.entry(step.edge).or_default().push(at);
+                }
+            }
+            round_all_the_way(faces, &map, 0, &axis, radius)
+        };
+        let seam = Step {
+            edge: 9,
+            from: rim.at(PI, radius),
+            to: [10.0, 0.0, -radius],
+            curve: Curve::Line {
+                direction: [1.0, 0.0, 0.0],
+            },
+            with_curve: true,
+            forward: true,
+        };
         let whole = [bore(vec![vec![arc(1, 0.0, TAU)]])];
         let halves = [bore(vec![vec![arc(1, 0.0, PI), arc(2, PI, TAU)]])];
         let split_faces = [
-            bore(vec![vec![arc(1, 0.0, PI)]]),
-            bore(vec![vec![arc(2, PI, TAU)]]),
+            bore(vec![vec![arc(1, 0.0, PI), seam.clone()]]),
+            bore(vec![vec![arc(2, PI, TAU), seam.clone()]]),
         ];
         let cove = [bore(vec![vec![arc(1, 0.0, PI)]])];
-        assert!(round_all_the_way(&whole, &axis, radius));
-        assert!(round_all_the_way(&halves, &axis, radius));
-        assert!(round_all_the_way(&split_faces, &axis, radius));
-        assert!(!round_all_the_way(&cove, &axis, radius));
+        let cove_and_another_bore = [
+            bore(vec![vec![arc(1, 0.0, PI)]]),
+            bore(vec![vec![arc(5, 0.0, TAU)]]),
+        ];
+        assert!(round(&whole));
+        assert!(round(&halves));
+        assert!(round(&split_faces));
+        assert!(!round(&cove));
+        assert!(!round(&cove_and_another_bore));
     }
 
     #[test]
