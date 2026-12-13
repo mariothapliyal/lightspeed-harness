@@ -394,8 +394,8 @@ def referenced(plain: bytes) -> set[bytes]:
 
 def material_items(plain: bytes) -> set[bytes]:
     """The entities a part's material property states: the items of a representation that a
-    PROPERTY_DEFINITION_REPRESENTATION gives a 'material property' PROPERTY_DEFINITION of a
-    PRODUCT_DEFINITION."""
+    PROPERTY_DEFINITION_REPRESENTATION (or MATERIAL_PROPERTY_REPRESENTATION) gives a 'material
+    property' PROPERTY_DEFINITION (or a MATERIAL_PROPERTY) of a PRODUCT_DEFINITION or its shape."""
     bare = unquoted(plain)
     entities = {}
     for start, end in statements(plain):
@@ -404,15 +404,22 @@ def material_items(plain: bytes) -> set[bytes]:
             refs = re.findall(rb"#(\d+)(?!\d)", bare[start + found.end():end])
             entities[found.group(1)] = (found.group(2), refs, plain[start + found.end():end])
     items = set()
+    def of_part(ref: bytes) -> bool:
+        of = entities.get(ref)
+        if of and of[0] == b"PRODUCT_DEFINITION_SHAPE" and of[1]:
+            of = entities.get(of[1][-1])
+        return bool(of) and of[0] == b"PRODUCT_DEFINITION"
+
     for kind, refs, _ in entities.values():
-        if kind != b"PROPERTY_DEFINITION_REPRESENTATION" or len(refs) != 2:
+        if kind not in (b"PROPERTY_DEFINITION_REPRESENTATION", b"MATERIAL_PROPERTY_REPRESENTATION") or len(refs) < 2:
             continue
-        prop, rep = (entities.get(ref) for ref in refs)
-        if not prop or not rep or prop[0] != b"PROPERTY_DEFINITION" or not rep[0].endswith(b"REPRESENTATION"):
+        prop, rep = (entities.get(ref) for ref in refs[:2])
+        if not prop or not rep or not prop[1] or not rep[0].endswith(b"REPRESENTATION"):
             continue
         name = re.match(rb"\s*'((?:[^']|'')*)'", prop[2])
-        of = entities.get(prop[1][-1]) if prop[1] else None
-        if name and name.group(1) == b"material property" and of and of[0] == b"PRODUCT_DEFINITION":
+        material = prop[0] == b"MATERIAL_PROPERTY" or (
+            prop[0] == b"PROPERTY_DEFINITION" and name and name.group(1) == b"material property")
+        if material and of_part(prop[1][-1]):
             items.update(rep[1][:-1])
     return items
 
