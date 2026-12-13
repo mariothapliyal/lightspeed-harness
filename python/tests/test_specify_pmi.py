@@ -181,8 +181,15 @@ class Quote(unittest.TestCase):
             b"#2=DESCRIPTIVE_REPRESENTATION_ITEM('tolerance class','ISO 2768-m');\n"
             b"#3=(LENGTH_MEASURE_WITH_UNIT()MEASURE_REPRESENTATION_ITEM()"
             b"MEASURE_WITH_UNIT(LENGTH_MEASURE(1.6),#9)REPRESENTATION_ITEM('characteristic value'));\n"
-            b"#5=REPRESENTATION('',(#1,#2,#3,#4),#9);\n")
-    USES = b"#5=REPRESENTATION('',(#1,#2,#4),#9);\n"
+            b"#5=REPRESENTATION('',(#1,#2,#3,#4),#9);\n"
+            b"#900=PRODUCT_DEFINITION('design','',#901,#902);\n"
+            b"#903=PROPERTY_DEFINITION('material property','material name',#900);\n"
+            b"#904=PROPERTY_DEFINITION_REPRESENTATION(#903,#5);\n")
+    # The part's material property, stating #1, #2 and #4.
+    USES = (b"#5=REPRESENTATION('',(#1,#2,#4),#9);\n"
+            b"#900=PRODUCT_DEFINITION('design','',#901,#902);\n"
+            b"#903=PROPERTY_DEFINITION('material property','material name',#900);\n"
+            b"#904=PROPERTY_DEFINITION_REPRESENTATION(#903,#5);\n")
 
     def test_the_one_line_stating_a_value_is_quoted_exactly(self):
         start, end, excerpt = specify_pmi.quote(self.STEP, "material", "Aluminium 6061-T6")
@@ -227,6 +234,20 @@ class Quote(unittest.TestCase):
         start, _, excerpt = specify_pmi.quote(real + self.USES + mention + decoy, "material", "Aluminium 6061-T6")
         self.assertEqual((start, excerpt), (0, real.decode().strip()))
         self.assertIsNone(specify_pmi.quote(real + mention + decoy, "material", "Aluminium 6061-T6"))
+
+    def test_a_material_is_quoted_only_from_the_parts_material_property(self):
+        decoy = (b"#99001=DESCRIPTIVE_REPRESENTATION_ITEM('decoy','Aluminium 6061-T6');\n"
+                 b"#99002=REPRESENTATION('supplier notes',(#99001),#9);\n")
+        for real in (b"#1=DESCRIPTIVE_REPRESENTATION_ITEM( 'Aluminium 6061-T6','Aluminium 6061-T6');\n",
+                     b"#1=DESCRIPTIVE_REPRESENTATION_ITEM ('Aluminium 6061-T6','Aluminium 6061-T6');\n"):
+            with self.subTest(real=real):
+                start, _, excerpt = specify_pmi.quote(real + self.USES + decoy, "material", "Aluminium 6061-T6")
+                self.assertEqual((start, excerpt), (0, real.decode().strip()))
+                unlinked = real + b"#5=REPRESENTATION('',(#1),#9);\n" + decoy
+                self.assertIsNone(specify_pmi.quote(unlinked, "material", "Aluminium 6061-T6"))
+        other = self.USES.replace(b"'material property'", b"'supplier property'")
+        real = b"#1=DESCRIPTIVE_REPRESENTATION_ITEM('Aluminium 6061-T6','Aluminium 6061-T6');\n"
+        self.assertIsNone(specify_pmi.quote(real + other, "material", "Aluminium 6061-T6"))
 
     def test_a_datum_is_quoted_by_its_callout(self):
         entry = {"kind": "datum", "type": "A", "faces": [2], "text": "datum A"}
