@@ -181,7 +181,7 @@ def hole(feature: dict, faces: dict[int, dict] | None = None, sinks: list[dict] 
     """A hole as the hub records it. `faces` is the analysis's face table, which says which end of the
     hole each recess and countersink face is at; without it every one is taken to be at the rim.
     `sinks` are the analysis's countersink features: Specify PMI gives a hole one countersink, so a
-    different one at its other end comes only as a countersink feature on the hole's axis."""
+    different one at the other end of a through hole comes only as a countersink feature there."""
     record = feature.get("record") or {}
     axis = vector(record.get("axis"), "hole axis")
     if math.dist(axis, (0, 0, 0)) == 0:
@@ -196,7 +196,7 @@ def hole(feature: dict, faces: dict[int, dict] | None = None, sinks: list[dict] 
         "recesses": recesses(record, faces),
         "countersinks": countersinks(record, faces) + [
             sink for other in sinks or []
-            if on_axis(record, other) and not set(other.get("faces") or []) & set(own_sink_faces(record))
+            if record.get("bottom") == "through" and at_an_end(record, other) and not set(other.get("faces") or []) & set(own_sink_faces(record))
             for sink in countersinks(
                 {**record, "csink": {**(other.get("record") or {}), "faces": other.get("faces") or []}}, faces)],
     }
@@ -207,21 +207,25 @@ def own_sink_faces(record: dict) -> list:
     return (csink.get("faces") or []) if isinstance(csink, dict) else []
 
 
-def on_axis(record: dict, sink: dict, tol: float = 1e-3) -> bool:
-    """Whether the countersink feature `sink` sits on the hole's axis, pointing along it."""
+def at_an_end(record: dict, sink: dict, tol: float = 1e-3) -> bool:
+    """Whether the countersink feature `sink` opens one end of the hole: on its axis, pointing along
+    it, no further beyond either end than its own depth."""
     stated = sink.get("record") or {}
     try:
         axis = unit(vector(record.get("axis"), "hole axis"))
         other = unit(vector(stated.get("axis"), "countersink axis"))
         rim = vector(record.get("location"), "hole location")
         at = vector(stated.get("location"), "countersink location")
+        depth = finite(record.get("depth"), "hole depth")
+        reach = finite(stated.get("depth"), "countersink depth") + tol
     except SpecifyPmiError:
         return False
     if not axis or not other or abs(sum(a * b for a, b in zip(axis, other))) < 1 - 1e-9:
         return False
     offset = [a - r for a, r in zip(at, rim)]
     along = sum(o * a for o, a in zip(offset, axis))
-    return math.dist(offset, [along * a for a in axis]) <= tol
+    return (math.dist(offset, [along * a for a in axis]) <= tol
+            and (abs(along) <= reach or abs(along - depth) <= reach))
 
 
 def ends(record: dict, part: dict, faces: dict[int, dict] | None) -> list[str]:

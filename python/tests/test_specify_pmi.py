@@ -461,6 +461,18 @@ class CrossCheck(unittest.TestCase):
                       "included_angle": 98.8, "depth": 2.9999, "faces": [7]}}}, faces, sinks)
         self.assertEqual([(c["major_diameter_mm"], c["end"]) for c in unequal["countersinks"]],
                          [(13.0, "near"), (12.0, "far")])
+        # A blind hole coming up from the bottom on the same axis keeps only its own countersink, and
+        # so does a through hole on the same axis further along.
+        blind = specify_pmi.hole({"id": "holes:7", "record": {
+            "diameter": 6.0, "depth": 5.0, "bottom": "flat", "location": [0.0, 0.0, -7.0], "axis": [0.0, 0.0, 1.0],
+            "cbore": None, "spotface": None, "bore_faces": [8],
+            "csink": {"axis": [0.0, 0.0, 1.0], "location": [0.0, 0.0, -10.0], "major_diameter": 13.0,
+                      "included_angle": 98.8, "depth": 2.9999, "faces": [7]}}}, faces, sinks)
+        self.assertEqual([c["major_diameter_mm"] for c in blind["countersinks"]], [13.0])
+        short = specify_pmi.hole({"id": "holes:8", "record": {
+            "diameter": 6.0, "depth": 5.0, "bottom": "through", "location": [0.0, 0.0, -7.0], "axis": [0.0, 0.0, 1.0],
+            "cbore": None, "spotface": None, "bore_faces": [8], "csink": None}}, faces, sinks)
+        self.assertEqual([c["major_diameter_mm"] for c in short["countersinks"]], [13.0])
         with self.assertRaises(specify_pmi.SpecifyPmiError):
             specify_pmi.countersinks(
                 {"axis": [0.0, 0.0, -1.0], "location": [0.0, 0.0, 7.0],
