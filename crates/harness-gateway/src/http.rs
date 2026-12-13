@@ -94,6 +94,15 @@ impl Credentials {
         Ok(Self(entries))
     }
 
+    /// How many tenants the tokens belong to.
+    pub fn tenant_count(&self) -> usize {
+        self.0
+            .values()
+            .map(Identity::tenant)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+    }
+
     pub fn has_tenant(&self, tenant: &TenantId) -> bool {
         self.0.values().any(|identity| identity.tenant() == tenant)
     }
