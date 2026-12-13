@@ -180,7 +180,9 @@ class Quote(unittest.TestCase):
     STEP = (b"#1=DESCRIPTIVE_REPRESENTATION_ITEM('material','Aluminium 6061-T6');\n"
             b"#2=DESCRIPTIVE_REPRESENTATION_ITEM('tolerance class','ISO 2768-m');\n"
             b"#3=(LENGTH_MEASURE_WITH_UNIT()MEASURE_REPRESENTATION_ITEM()"
-            b"MEASURE_WITH_UNIT(LENGTH_MEASURE(1.6),#9)REPRESENTATION_ITEM('characteristic value'));\n")
+            b"MEASURE_WITH_UNIT(LENGTH_MEASURE(1.6),#9)REPRESENTATION_ITEM('characteristic value'));\n"
+            b"#5=REPRESENTATION('',(#1,#2,#3,#4),#9);\n")
+    USES = b"#5=REPRESENTATION('',(#1,#2,#4),#9);\n"
 
     def test_the_one_line_stating_a_value_is_quoted_exactly(self):
         start, end, excerpt = specify_pmi.quote(self.STEP, "material", "Aluminium 6061-T6")
@@ -199,22 +201,32 @@ class Quote(unittest.TestCase):
 
     def test_a_statement_in_a_comment_is_never_quoted(self):
         data = (b"#1=DESCRIPTIVE_REPRESENTATION_ITEM('material', 'Aluminium 6061-T6');\n"
-                b"/* #99001=DESCRIPTIVE_REPRESENTATION_ITEM('decoy','Aluminium 6061-T6'); */\n")
+                b"/* #99001=DESCRIPTIVE_REPRESENTATION_ITEM('decoy','Aluminium 6061-T6'); */\n" + self.USES)
         start, end, excerpt = specify_pmi.quote(data, "material", "Aluminium 6061-T6")
         self.assertEqual((start, excerpt), (0, "#1=DESCRIPTIVE_REPRESENTATION_ITEM('material', 'Aluminium 6061-T6');"))
 
     def test_a_comment_inside_another_statement_is_never_quoted(self):
         data = (b"#1=DESCRIPTIVE_REPRESENTATION_ITEM('material', 'Aluminium 6061-T6');\n"
-                b"#2=PLANE('top' /* DESCRIPTIVE_REPRESENTATION_ITEM('decoy','Aluminium 6061-T6') */ ,#6);\n")
+                b"#2=PLANE('top' /* DESCRIPTIVE_REPRESENTATION_ITEM('decoy','Aluminium 6061-T6') */ ,#6);\n"
+                + self.USES)
         start, end, excerpt = specify_pmi.quote(data, "material", "Aluminium 6061-T6")
         self.assertEqual((start, excerpt), (0, "#1=DESCRIPTIVE_REPRESENTATION_ITEM('material', 'Aluminium 6061-T6');"))
         decoy_only = data.split(b"\n", 1)[1]
         self.assertIsNone(specify_pmi.quote(decoy_only, "material", "Aluminium 6061-T6"))
 
     def test_a_semicolon_in_a_string_does_not_end_the_statement(self):
-        data = b"#0=PLANE('a;b',#6);\n#1=DESCRIPTIVE_REPRESENTATION_ITEM('material','Aluminium; 6061-T6');\n"
+        data = (b"#0=PLANE('a;b',#6);\n#1=DESCRIPTIVE_REPRESENTATION_ITEM('material','Aluminium; 6061-T6');\n"
+                + self.USES)
         _, _, excerpt = specify_pmi.quote(data, "material", "Aluminium; 6061-T6")
         self.assertEqual(excerpt, "#1=DESCRIPTIVE_REPRESENTATION_ITEM('material','Aluminium; 6061-T6');")
+
+    def test_only_an_entity_something_uses_is_quoted(self):
+        real = b"#1=DESCRIPTIVE_REPRESENTATION_ITEM( 'Aluminium 6061-T6' , 'Aluminium 6061-T6' );\n"
+        decoy = b"#99001=DESCRIPTIVE_REPRESENTATION_ITEM('decoy','Aluminium 6061-T6');\n"
+        mention = b"#7=PLANE('#99001',#6);\n/* #99001 */\n"
+        start, _, excerpt = specify_pmi.quote(real + self.USES + mention + decoy, "material", "Aluminium 6061-T6")
+        self.assertEqual((start, excerpt), (0, real.decode().strip()))
+        self.assertIsNone(specify_pmi.quote(real + mention + decoy, "material", "Aluminium 6061-T6"))
 
     def test_a_datum_is_quoted_by_its_callout(self):
         entry = {"kind": "datum", "type": "A", "faces": [2], "text": "datum A"}
@@ -282,6 +294,7 @@ class Quote(unittest.TestCase):
     def test_a_unitless_finish_is_the_part_finish_and_its_unit_question_names_it(self):
         self.assertEqual(specify_pmi.slot({"kind": "note", "text": "surface finish: Ra 1.6"}), "surface_finish")
         self.assertIsNone(specify_pmi.slot({"kind": "note", "text": "surface finish: no polishing"}))
+        self.assertIsNone(specify_pmi.slot({"kind": "note", "text": "surface finish: follow shop procedure ABC-42"}))
         question = {"id": "part.surface_finish_unit", "suggestion": None}
 
         def result(value):
