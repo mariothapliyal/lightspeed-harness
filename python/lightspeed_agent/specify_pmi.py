@@ -378,25 +378,55 @@ def uncommented(data: bytes) -> bytes:
     return bytes(out)
 
 
-def referenced(plain: bytes) -> set[bytes]:
-    """The entity numbers some statement refers to, as `#n` outside strings and not starting a statement."""
+def unquoted(plain: bytes) -> bytes:
+    """`plain` with every string blanked to spaces, so a `#n` inside one is no reference."""
     out = bytearray(plain)
     for token in STEP_TOKEN.finditer(plain):
         if token.group().startswith(b"'"):
             out[token.start():token.end()] = b" " * (token.end() - token.start())
-    return set(re.findall(rb"#(\d+)(?!\d)(?!\s*=)", bytes(out)))
+    return bytes(out)
+
+
+def referenced(plain: bytes) -> set[bytes]:
+    """The entity numbers some statement refers to, as `#n` outside strings and not starting a statement."""
+    return set(re.findall(rb"#(\d+)(?!\d)(?!\s*=)", unquoted(plain)))
+
+
+def material_items(plain: bytes) -> set[bytes]:
+    """The entities a part's material property states: the items of a representation that a
+    PROPERTY_DEFINITION_REPRESENTATION gives a 'material property' PROPERTY_DEFINITION of a
+    PRODUCT_DEFINITION."""
+    bare = unquoted(plain)
+    entities = {}
+    for start, end in statements(plain):
+        found = re.match(rb"#(\d+)\s*=\s*([A-Z_0-9]+)\s*\(", bare[start:end])
+        if found:
+            refs = re.findall(rb"#(\d+)(?!\d)", bare[start + found.end():end])
+            entities[found.group(1)] = (found.group(2), refs, plain[start + found.end():end])
+    items = set()
+    for kind, refs, _ in entities.values():
+        if kind != b"PROPERTY_DEFINITION_REPRESENTATION" or len(refs) != 2:
+            continue
+        prop, rep = (entities.get(ref) for ref in refs)
+        if not prop or not rep or prop[0] != b"PROPERTY_DEFINITION" or not rep[0].endswith(b"REPRESENTATION"):
+            continue
+        name = re.match(rb"\s*'((?:[^']|'')*)'", prop[2])
+        of = entities.get(prop[1][-1]) if prop[1] else None
+        if name and name.group(1) == b"material property" and of and of[0] == b"PRODUCT_DEFINITION":
+            items.update(rep[1][:-1])
+    return items
 
 
 def one_statement(data: bytes, pattern: re.Pattern, wanted: Any = None,
-                  linked: bool = False) -> tuple[int, int, str] | None:
+                  among: Any = None) -> tuple[int, int, str] | None:
     """The one statement `pattern` matches (whose first group is `wanted`, when given), or None.
-    With `linked`, only a statement another one refers to counts: an entity nothing uses states nothing."""
+    With `among`, a function of the uncommented file giving entity numbers, only those count."""
     plain = uncommented(data)
-    used = referenced(plain) if linked else set()
+    allowed = among(plain) if among else None
     hits = [(start, end) for start, end in statements(data)
             if (found := pattern.search(plain, start, end))
             and (wanted is None or float(found.group(1)) == wanted)
-            and (not linked or re.match(rb"#(\d+)", data[start:end]).group(1) in used)]
+            and (allowed is None or re.match(rb"#(\d+)", data[start:end]).group(1) in allowed)]
     if len(hits) != 1:
         return None
     start, end = hits[0]
@@ -416,10 +446,12 @@ def quote(data: bytes, key: str, value: str) -> tuple[int, int, str] | None:
         wanted = finite(float(parsed.group(1)), "roughness")
         pattern = re.compile(rb"LENGTH_MEASURE\(\s*([-+0-9.Ee]+)\s*\).*"
                              rb"REPRESENTATION_ITEM\(\s*'characteristic value'\s*\)", re.S)
-        return one_statement(data, pattern, wanted, linked=True)
-    pattern = re.compile(rb"DESCRIPTIVE_REPRESENTATION_ITEM\(\s*'(?:[^']|'')*'\s*,\s*'"
+        return one_statement(data, pattern, wanted, among=referenced)
+    pattern = re.compile(rb"DESCRIPTIVE_REPRESENTATION_ITEM\s*\(\s*'(?:[^']|'')*'\s*,\s*'"
                          + re.escape(step_text(value)) + rb"'\s*\)")
-    return one_statement(data, pattern, linked=True)
+    # A material is quoted only from the part's material property; anything else from a statement
+    # some other one uses, since an entity nothing uses states nothing.
+    return one_statement(data, pattern, among=material_items if key == "material" else referenced)
 
 
 def step_string(text: str) -> bytes:
