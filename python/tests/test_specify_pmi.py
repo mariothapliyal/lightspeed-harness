@@ -281,6 +281,7 @@ class Quote(unittest.TestCase):
 
     def test_a_unitless_finish_is_the_part_finish_and_its_unit_question_names_it(self):
         self.assertEqual(specify_pmi.slot({"kind": "note", "text": "surface finish: Ra 1.6"}), "surface_finish")
+        self.assertIsNone(specify_pmi.slot({"kind": "note", "text": "surface finish: no polishing"}))
         question = {"id": "part.surface_finish_unit", "suggestion": None}
 
         def result(value):
