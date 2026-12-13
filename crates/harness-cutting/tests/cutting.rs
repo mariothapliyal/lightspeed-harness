@@ -449,3 +449,157 @@ fn mean_chip_thickness_is_accurate_at_both_ends_of_engagement() {
     let at = mean_chip_thickness_mm(1.0, 4.0, 1.0).unwrap();
     assert!((below - at).abs() < 1e-12);
 }
+
+#[test]
+fn kienzle_at_max_and_tooth_passing_frequency_match_closed_forms() {
+    use harness_cutting::tooth_passing_frequency_hz;
+
+    let h_max = max_chip_thickness_mm(0.05, 10.0, 1.0).unwrap();
+    let h_m = mean_chip_thickness_mm(0.05, 10.0, 1.0).unwrap();
+    let kc_max = SpecificCuttingForce::kienzle_at_max(800.0, 0.25, h_max).unwrap();
+    let kc_mean = SpecificCuttingForce::kienzle(800.0, 0.25, h_m).unwrap();
+    close(kc_max.n_mm2(), 800.0 * h_max.powf(-0.25));
+    // Evaluating kc at h_max is lower than kc(h_m), avoiding overstating peak force.
+    assert!(kc_max.n_mm2() < kc_mean.n_mm2());
+
+    // 4 flutes at 12,000 rpm => 800 Hz tooth-passing frequency.
+    close(tooth_passing_frequency_hz(4, 12_000.0).unwrap(), 800.0);
+    assert_eq!(
+        tooth_passing_frequency_hz(0, 10_000.0),
+        Err(CuttingError::NoFlutes)
+    );
+}
+
+#[test]
+fn peak_cutting_forces_model_multi_tooth_engagement_radial_and_ploughing() {
+    use harness_cutting::peak_cutting_forces_n;
+
+    let kc = SpecificCuttingForce::at_cut_chip_thickness(800.0).unwrap();
+    // 3-flute 10% radial: only 1 tooth engaged -> matches single-tooth peak_tangential_force_n.
+    let single = MillingCut {
+        tool_diameter_mm: 10.0,
+        flutes: 3,
+        spindle_rpm: 10_000.0,
+        feed_mm_min: 1_500.0,
+        radial_engagement_mm: 1.0,
+        axial_depth_mm: 10.0,
+    };
+    let f1 = peak_cutting_forces_n(&single, kc, 0.4, None).unwrap();
+    assert_eq!(f1.teeth_engaged_max, 1);
+    close(f1.tangential_n, 240.0);
+    close(f1.radial_n, 96.0);
+    close(f1.resultant_n, 240.0_f64.hypot(96.0));
+
+    // 4-flute full slot (phi_e = pi, phi_p = pi/2): 2 teeth simultaneously at pi/4 & 3pi/4
+    // give sum(sin) = sqrt(2) * fz.
+    let slot = MillingCut {
+        tool_diameter_mm: 10.0,
+        flutes: 4,
+        spindle_rpm: 10_000.0,
+        feed_mm_min: 2_000.0, // fz = 0.05 mm
+        radial_engagement_mm: 10.0,
+        axial_depth_mm: 10.0,
+    };
+    let f_slot = peak_cutting_forces_n(&slot, kc, 0.35, Some(15.0)).unwrap();
+    assert_eq!(f_slot.teeth_engaged_max, 2);
+    // Chip term: 800 * 10 * 0.05 * sqrt(2) = 400 * sqrt(2); edge term: 15 * 10 * 2 = 300 N.
+    let expected_ft = 400.0 * 2.0_f64.sqrt() + 300.0;
+    close(f_slot.tangential_n, expected_ft);
+    close(f_slot.radial_n, expected_ft * 0.35);
+    close(f_slot.resultant_n, expected_ft.hypot(expected_ft * 0.35));
+
+    assert_eq!(
+        peak_cutting_forces_n(&slot, kc, -0.1, None),
+        Err(CuttingError::Negative("radial-to-tangential ratio"))
+    );
+    assert_eq!(
+        peak_cutting_forces_n(&slot, kc, 0.3, Some(-1.0)),
+        Err(CuttingError::Negative("edge force"))
+    );
+}
+
+#[test]
+fn timoshenko_shear_deflection_exceeds_euler_bernoulli_and_supports_multi_material() {
+    use harness_cutting::{tip_deflection_with_shear_mm, MaterialToolSection};
+
+    // Stubby 10 mm diameter, 20 mm long carbide tool (L/D = 2): shear contribution is noticeable.
+    let euler = tip_deflection_mm(
+        100.0,
+        600.0,
+        &[ToolSection {
+            length_mm: 20.0,
+            diameter_mm: 10.0,
+        }],
+    )
+    .unwrap();
+    let timoshenko = tip_deflection_with_shear_mm(
+        100.0,
+        &[MaterialToolSection {
+            length_mm: 20.0,
+            diameter_mm: 10.0,
+            youngs_modulus_gpa: 600.0,
+            poissons_ratio: 0.22,
+        }],
+    )
+    .unwrap();
+    let nu = 0.22_f64;
+    let g = 600_000.0 / (2.0 * (1.0 + nu));
+    let kappa = 6.0 * (1.0 + nu) / (7.0 + 6.0 * nu);
+    let area = std::f64::consts::PI * 25.0;
+    let expected_shear = 100.0 * 20.0 / (kappa * g * area);
+    close(timoshenko, euler + expected_shear);
+    // Analytical ratio for L/D = 2, nu = 0.22 is 1 + (7 + 6*0.22) / (16 * 4) = 1.13.
+    assert!(timoshenko > euler * 1.12);
+
+    // Carbide tip (600 GPa) in steel extension (210 GPa) deflects more than all-carbide.
+    let hybrid = tip_deflection_with_shear_mm(
+        100.0,
+        &[
+            MaterialToolSection {
+                length_mm: 15.0,
+                diameter_mm: 8.0,
+                youngs_modulus_gpa: 600.0,
+                poissons_ratio: 0.22,
+            },
+            MaterialToolSection {
+                length_mm: 25.0,
+                diameter_mm: 10.0,
+                youngs_modulus_gpa: 210.0,
+                poissons_ratio: 0.30,
+            },
+        ],
+    )
+    .unwrap();
+    let all_carbide = tip_deflection_with_shear_mm(
+        100.0,
+        &[
+            MaterialToolSection {
+                length_mm: 15.0,
+                diameter_mm: 8.0,
+                youngs_modulus_gpa: 600.0,
+                poissons_ratio: 0.22,
+            },
+            MaterialToolSection {
+                length_mm: 25.0,
+                diameter_mm: 10.0,
+                youngs_modulus_gpa: 600.0,
+                poissons_ratio: 0.22,
+            },
+        ],
+    )
+    .unwrap();
+    assert!(hybrid > all_carbide * 2.0);
+
+    assert_eq!(
+        tip_deflection_with_shear_mm(
+            100.0,
+            &[MaterialToolSection {
+                length_mm: 10.0,
+                diameter_mm: 10.0,
+                youngs_modulus_gpa: 600.0,
+                poissons_ratio: 0.5,
+            }],
+        ),
+        Err(CuttingError::PoissonsRatio)
+    );
+}

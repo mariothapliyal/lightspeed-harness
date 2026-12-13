@@ -61,3 +61,54 @@ pub fn tip_deflection_mm(
     }
     finite("tip deflection", force * sum / (3.0 * modulus_n_mm2))
 }
+
+/// One solid round section of a multi-material stepped tool, with its own
+/// elastic modulus and Poisson's ratio (for example, a carbide cutter in a
+/// steel extension).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct MaterialToolSection {
+    pub length_mm: f64,
+    pub diameter_mm: f64,
+    pub youngs_modulus_gpa: f64,
+    pub poissons_ratio: f64,
+}
+
+/// Sideways deflection of a stepped multi-material tool tip under a tip force,
+/// including both Euler-Bernoulli bending and Timoshenko shear deformation.
+///
+/// For each solid round section with Poisson's ratio `nu`, the shear modulus is
+/// `G = E / (2 * (1 + nu))` and Cowper's circular shear coefficient is
+/// `kappa = 6 * (1 + nu) / (7 + 6 * nu)`. Sections run from tip to holder.
+pub fn tip_deflection_with_shear_mm(
+    force_n: f64,
+    sections_from_tip: &[MaterialToolSection],
+) -> Result<f64, CuttingError> {
+    let force = positive("force", force_n)?;
+    if sections_from_tip.is_empty() {
+        return Err(CuttingError::NoSections);
+    }
+    let mut near = 0.0_f64;
+    let mut bending_compliance = 0.0_f64;
+    let mut shear_compliance = 0.0_f64;
+    for section in sections_from_tip {
+        let length = positive("section length", section.length_mm)?;
+        let diameter = positive("section diameter", section.diameter_mm)?;
+        let modulus_n_mm2 = positive("Young's modulus", section.youngs_modulus_gpa)? * 1000.0;
+        let nu = section.poissons_ratio;
+        if !(0.0..0.5).contains(&nu) {
+            return Err(CuttingError::PoissonsRatio);
+        }
+        let inertia = second_moment_of_area_mm4(diameter)?;
+        let area = finite("section area", PI * diameter * diameter / 4.0)?;
+        let shear_modulus_n_mm2 = modulus_n_mm2 / (2.0 * (1.0 + nu));
+        let kappa = 6.0 * (1.0 + nu) / (7.0 + 6.0 * nu);
+        let cubes = length * (3.0 * near * near + 3.0 * near * length + length * length);
+        bending_compliance += cubes / (3.0 * modulus_n_mm2 * inertia);
+        shear_compliance += length / (kappa * shear_modulus_n_mm2 * area);
+        near += length;
+    }
+    finite(
+        "tip deflection",
+        force * (bending_compliance + shear_compliance),
+    )
+}

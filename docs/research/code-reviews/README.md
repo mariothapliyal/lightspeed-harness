@@ -1,7 +1,7 @@
 ---
 title: "Code reviews: what the source actually does"
 status: Current
-last_updated_utc: "2026-12-07"
+last_updated_utc: "2026-12-08"
 ---
 
 # Code reviews
@@ -33,8 +33,8 @@ Systems in the archive with no public source are listed at the bottom. For those
 | System | Commit | Licence | Language | Ran | Role | Main limit for us | Decision |
 |---|---|---|---|---|---|---|---|
 | [Open CASCADE (OCCT)](occt.md) | `4dbfdcc` | LGPL-2.1 with exception | C++ | Read only | Exact B-rep kernel and STEP exchange | Valid shape is not design intent or tolerance proof | Evaluate behind pinned workers |
-| [CadQuery](cadquery.md) | `37f9043` | Apache-2.0 | Python on OCCT | Read only | Parametric modelling scripts; already optional in Panacea | Selectors are not stable IDs; scripts are arbitrary Python | Candidate kernel adapter, sandboxed |
-| [build123d](build123d.md) | `ecef934` | Apache-2.0 | Python on OCCT | Read only | Parametric modelling scripts | Same identity and sandbox limits | Test beside CadQuery on the same fixtures |
+| [CadQuery](cadquery.md) | `37f9043` | Apache-2.0 | Python on OCCT | Read only | Parametric modelling scripts; already optional in Panacea | Selectors are not stable IDs; scripts are arbitrary Python | Candidate kernel adapter, sandboxed. On 2026-12-08 Mario chose build123d as the one OCCT library; CadQuery is kept for a later look ([issue 87](https://github.com/mariothapliyal/lightspeed-harness/issues/87)) |
+| [build123d](build123d.md) | `ecef934` | Apache-2.0 | Python on OCCT | Read only | Parametric modelling scripts | Same identity and sandbox limits | Chosen on 2026-12-08 (Mario) as the one OCCT library, pinned at 0.11.1; the fixture comparison with CadQuery was not run |
 | [FreeCAD CAM](freecad-cam.md) | `b2385bb` | LGPL | Python, C++ | Read only | Job, tool, operation and post structure; about 45 post scripts | Tied to the FreeCAD document and runtime | Reference and offline comparator |
 | [OpenCAMLib](opencamlib.md) | `1a450b7` | LGPL-2.1 | C++ | Read only | Drop-cutter, push-cutter and waterline primitives | Primitives only; no job, stock or post proof | Offline comparator |
 | [OpenSCAD](openscad.md) | `e11e0d0` | GPL | C++ | Read only | Script plus parameters gives reproducible CSG | Mesh and CSG, not exact B-rep with PMI | Simple reference input only |

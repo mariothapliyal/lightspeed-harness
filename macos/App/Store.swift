@@ -1,0 +1,855 @@
+import AppKit
+import CryptoKit
+import Foundation
+import SwiftUI
+
+enum Route: Hashable {
+    case overview, parts, part(String), products, product(String), quotes, shop, tools, tool(String), jobs, job(String), research, activity
+
+    var title: String {
+        switch self {
+        case .overview: "Overview"
+        case .parts, .part: "Parts"
+        case .products, .product: "Products"
+        case .quotes: "Quotes"
+        case .shop: "Shop"
+        case .tools, .tool: "Tools"
+        case .jobs, .job: "Jobs"
+        case .research: "Research"
+        case .activity: "Activity"
+        }
+    }
+}
+
+struct Banner: Identifiable, Equatable {
+    enum Kind { case success, failure, info }
+
+    let id = UUID()
+    let kind: Kind
+    let title: String
+    var detail: String?
+    /// True for the notice that a command was not started because another was still running.
+    var isBusyNotice = false
+    /// Each finding of a refusal, in the hub's words, one line each: such as every failed condition
+    /// of a refused export. Empty for anything else.
+    var findings: [String] = []
+}
+
+extension Banner {
+    /// The hub's summary, with each finding as the detail. Success when `passed`, or when it is not
+    /// given and the hub found nothing.
+    init(reply: Reply, passed: Bool? = nil) {
+        self.init(kind: (passed ?? reply.findings.isEmpty) ? .success : .info, title: reply.summary,
+                  detail: reply.findings.isEmpty ? nil : reply.findings.joined(separator: " "))
+    }
+}
+
+/// Keys for settings shared between the store and the Settings window.
+enum SettingsKey {
+    static let dataRoot = "dataRoot"
+    static let tenant = "tenant"
+    static let actor = "actor"
+    static let shop = "shopTenant"
+    static let theme = "interfaceTheme"
+    static let appearance = "appearance"
+}
+
+enum Defaults {
+    static var dataRoot: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
+        return base.appendingPathComponent("Lightspeed Harness")
+    }
+
+    /// The macOS short name, used as it is when the hub accepts it. Only a
+    /// short name the hub would refuse is turned into a suggestion to change in Settings.
+    static var actor: String {
+        let name = NSUserName()
+        return Format.isIdentifier(name) ? name : Format.slug(name, fallback: "staff")
+    }
+    static let tenant = "workspace"
+    static let shop = "shop"
+}
+
+/// Everything read from disk in one refresh, built off the main thread.
+/// A state that could not be read is nil, so the last good one stays on screen.
+private struct Snapshot: Sendable {
+    let state: WorkspaceState?
+    let shopState: WorkspaceState?
+    let events: [LedgerEvent]
+    let profiles: [MachineProfile]
+    let priceBook: PriceBook?
+    let declarations: Declarations
+    let error: String?
+    let shopError: String?
+}
+
+/// The shop's machine profiles and price book as decoded, by the digest they are stored under. A stored
+/// file's name is the hash of its bytes, so the same digest is always the same value and is read once.
+private struct Declarations: Sendable {
+    var profiles: [String: MachineProfile] = [:]
+    var books: [String: PriceBook] = [:]
+}
+
+@MainActor
+final class WorkspaceStore: ObservableObject {
+    @Published var route: Route = .overview
+    @Published private(set) var state = WorkspaceState.empty {
+        didSet { missingReports.removeAll() }
+    }
+    @Published private(set) var shopState = WorkspaceState.empty
+    @Published private(set) var events: [LedgerEvent] = []
+    @Published private(set) var profiles: [MachineProfile] = []
+    @Published private(set) var priceBook: PriceBook?
+    @Published private(set) var verifyResult: VerifyResult?
+    @Published private(set) var quoteStatus: [String: String] = [:]
+    @Published private(set) var options: [String: [DesignOption]] = [:]
+    @Published private(set) var busy: [String: String] = [:]
+    /// The engine runs going now, by workspace and job: each has its own cancel token, so Stop ends
+    /// only that run, and a job with the same id in another workspace is not shown as running.
+    @Published var jobRuns: [String: JobRun] = [:]
+    /// What the last export of each result answered, by workspace and result: the hub's refusal word
+    /// for word, or the release and the file. Shown on the Gate tab until the next export.
+    @Published var jobExports: [String: Banner] = [:]
+    @Published private(set) var loaded = false
+    /// Why the last read of the workspace or shop failed. It stays until a read succeeds.
+    @Published private(set) var readError: String?
+    @Published private(set) var shopReadError: String?
+    @Published var banner: Banner?
+    @Published var importRequest: ImportRequest?
+    @Published var selectedRevision: [String: String] = [:]
+    @Published var harnessVersion = ""
+    @Published private var renderIndex: [String: String] = [:]
+    /// What the hub computed for the Products screens, by request. Not
+    /// published: views read it while they draw, and the store announces each
+    /// landed answer itself.
+    var hubCache = HubCache()
+
+    private var refreshOrder = ReadOrder()
+    private var newestRead: Task<Void, Never>?
+    /// At most one quote status read runs; one asked for meanwhile runs once more when it ends.
+    private var statusFlight = SingleFlight()
+    private var wakeObservers: [NSObjectProtocol] = []
+    /// Asks for quote statuses again when the next valid quote runs out.
+    private var expiryCheck: Task<Void, Never>?
+    /// The workspace the state on screen was read from.
+    private var stateWorkspace: String?
+    private var shopWorkspace: String?
+
+    /// What was typed or chosen on a part's screens, kept across a theme change (which rebuilds
+    /// the window) and while moving between pages. Cleared for another workspace.
+    /// The step last open on each revision.
+    var keptSteps: [String: PartStep] = [:]
+    var keptDimensions: [String: KeptDimension] = [:]
+    var keptAnswers: [String: String] = [:]
+    var keptQuantities: [String: String] = [:]
+
+    private var reportCache: [String: JSON] = [:]
+    /// Reports that could not be read since the state last changed; a render does not read them again.
+    private var missingReports: Set<String> = []
+    /// Parsed inspection reports by digest; a stored report never changes.
+    private var inspectionCache: [String: InspectionReport] = [:]
+    private var drawingCache: [String: Drawing] = [:]
+    private var rendering: Set<String> = []
+    /// A render finished since the state was last read; the read waits until the batch of renders ends.
+    private var renderFinished = false
+    /// The refusal of the command that returned last, nil when it worked; read by a sheet that stays open.
+    private(set) var commandFailure: Banner?
+    /// Geometries whose render failed, with the log position; a redraw does not start them again.
+    private var renderGate = RenderGate()
+    private var declarations = Declarations()
+
+    init() {
+        loadRenderIndex()
+    }
+
+    // MARK: Settings
+
+    private var defaults: UserDefaults { .standard }
+
+    var dataRoot: URL {
+        if let path = defaults.string(forKey: SettingsKey.dataRoot), !path.isEmpty {
+            return URL(fileURLWithPath: path, isDirectory: true)
+        }
+        return Defaults.dataRoot
+    }
+
+    var tenant: String { nonEmpty(defaults.string(forKey: SettingsKey.tenant)) ?? Defaults.tenant }
+    var actor: String { nonEmpty(defaults.string(forKey: SettingsKey.actor)) ?? Defaults.actor }
+    var shopTenant: String { nonEmpty(defaults.string(forKey: SettingsKey.shop)) ?? Defaults.shop }
+
+    private func nonEmpty(_ value: String?) -> String? {
+        guard let value = value?.trimmingCharacters(in: .whitespaces), !value.isEmpty else { return nil }
+        return value
+    }
+
+    var executable: URL? { Bundle.main.url(forAuxiliaryExecutable: "lsh") }
+
+    var client: HarnessClient? {
+        executable.map { HarnessClient(executable: $0, root: dataRoot, tenant: tenant, actor: actor, shop: shopTenant) }
+    }
+
+    var shopClient: HarnessClient? { client?.with(tenant: shopTenant) }
+
+    var isBusy: Bool { !busy.isEmpty }
+
+    func isBusy(_ key: String) -> Bool { busy[key] != nil }
+
+    // MARK: Loading
+
+    func start() async {
+        harnessVersion = await Task.detached { [executable] in
+            Lsh.version(executable)
+        }.value
+        watchForWake()
+        await refresh()
+        loaded = true
+    }
+
+    /// A Mac that slept, or an app brought forward again, may hold a quote that ran out meanwhile.
+    private func watchForWake() {
+        guard wakeObservers.isEmpty else { return }
+        let ask: @Sendable (Notification) -> Void = { [weak self] _ in
+            Task { @MainActor in await self?.refreshQuoteStatuses() }
+        }
+        wakeObservers = [
+            NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didWakeNotification, object: nil, queue: .main, using: ask),
+            NotificationCenter.default.addObserver(
+                forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main, using: ask)
+        ]
+    }
+
+    /// Re-reads the workspace and shop state after settings change or a command runs.
+    func reloadForSettings() async {
+        reportCache.removeAll()
+        inspectionCache.removeAll()
+        drawingCache.removeAll()
+        options.removeAll()
+        quoteStatus.removeAll()
+        expiryCheck?.cancel()
+        verifyResult = nil
+        selectedRevision.removeAll()
+        keptSteps.removeAll()
+        keptDimensions.removeAll()
+        keptAnswers.removeAll()
+        keptQuantities.removeAll()
+        objectWillChange.send()
+        hubCache.reset()
+        loadRenderIndex()
+        await refresh()
+        await refreshQuoteStatuses()
+        if case .part(let id) = route, state.part(id) == nil { route = .parts }
+        if case .product(let id) = route, state.products.product(id) == nil { route = .products }
+        if case .tool = route { route = .tools }
+        if case .job = route { route = .jobs }
+    }
+
+    /// Names the data folder, tenant and shop a read is for.
+    var workspaceKey: String { "\(dataRoot.path)\n\(tenant)\n\(shopTenant)" }
+
+    func refresh() async {
+        guard client != nil, shopClient != nil else {
+            banner = Banner(kind: .failure, title: "This copy of the app is missing its bundled harness.")
+            return
+        }
+        let ticket = refreshOrder.next(workspace: workspaceKey)
+        let mine = Task { await self.read(ticket) }
+        newestRead = mine
+        await mine.value
+        // A newer read replaced this one: wait for it, so a caller that looks at the state next sees
+        // what the command it just ran recorded.
+        var waited = mine
+        while let newer = newestRead, newer != waited {
+            waited = newer
+            await newer.value
+        }
+    }
+
+    private func read(_ ticket: ReadTicket) async {
+        guard let client, let shopClient else { return }
+        let root = dataRoot
+        let workspace = ticket.workspace
+        let known = declarations
+        let snapshot = await Task.detached { () -> Snapshot in
+            Self.loadSnapshot(client: client, shopClient: shopClient, root: root, known: known)
+        }.value
+        // A newer read was asked for, or the workspace changed, while this one ran.
+        guard refreshOrder.isCurrent(ticket, workspace: workspaceKey) else { return }
+        var moved = false
+        if let read = snapshot.state {
+            moved = moved || read.seq != state.seq || stateWorkspace != workspace
+            state = read
+            events = snapshot.events
+            stateWorkspace = workspace
+            readError = nil
+        } else {
+            if stateWorkspace != workspace {
+                // Never show another workspace's state under this one's name.
+                moved = moved || state != .empty
+                state = .empty
+                events = []
+                stateWorkspace = nil
+            }
+            readError = snapshot.error ?? "The workspace could not be read."
+        }
+        if let read = snapshot.shopState {
+            moved = moved || read.seq != shopState.seq || shopWorkspace != workspace
+            shopState = read
+            profiles = snapshot.profiles
+            priceBook = snapshot.priceBook
+            declarations = snapshot.declarations
+            shopWorkspace = workspace
+            shopReadError = nil
+        } else {
+            if shopWorkspace != workspace {
+                moved = moved || shopState != .empty
+                shopState = .empty
+                profiles = []
+                priceBook = nil
+                shopWorkspace = nil
+            }
+            shopReadError = snapshot.shopError ?? "The shop could not be read."
+        }
+        if moved { invalidateProductInfo() }
+        // A quote that arrived without a command of ours (a render, another writer) has no status yet.
+        if state.quotes.contains(where: { quoteStatus[$0.id] == nil }) {
+            Task { await self.refreshQuoteStatuses() }
+        }
+    }
+
+    nonisolated private static func loadSnapshot(
+        client: HarnessClient, shopClient: HarnessClient, root: URL, known: Declarations
+    ) -> Snapshot {
+        var error: String?
+        var shopError: String?
+        var state: WorkspaceState?
+        var shopState: WorkspaceState?
+        do { state = WorkspaceState(json: try client.state()) } catch let failure { error = failure.localizedDescription }
+        do { shopState = WorkspaceState(json: try shopClient.state()) } catch let failure { shopError = failure.localizedDescription }
+        let events = state == nil ? [] : LedgerEvent.read(
+            from: root.appendingPathComponent(client.tenant).appendingPathComponent("events.jsonl")
+        )
+        let decoder = JSONDecoder()
+        var declarations = Declarations()
+        let profiles = (shopState?.machineProfiles.values.map { $0 } ?? []).compactMap { digest -> MachineProfile? in
+            if let profile = known.profiles[digest] ?? readArtifact(root: root, tenant: shopClient.tenant, digest: digest)
+                .flatMap({ try? decoder.decode(MachineProfile.self, from: $0) }) {
+                declarations.profiles[digest] = profile
+                return profile
+            }
+            return nil
+        }.sorted { $0.name < $1.name }
+        let book = shopState?.priceBook.flatMap { digest -> PriceBook? in
+            guard let book = known.books[digest] ?? readArtifact(root: root, tenant: shopClient.tenant, digest: digest)
+                .flatMap({ try? decoder.decode(PriceBook.self, from: $0) }) else { return nil }
+            declarations.books[digest] = book
+            return book
+        }
+        return Snapshot(state: state, shopState: shopState, events: events, profiles: profiles, priceBook: book,
+                        declarations: declarations, error: error, shopError: shopError)
+    }
+
+    // MARK: Stored files
+
+    /// Reads a stored file and checks that its bytes still hash to its name.
+    nonisolated static func readArtifact(root: URL, tenant: String, digest: String) -> Data? {
+        guard digest.count == 64 else { return nil }
+        let url = HarnessClient.artifactURL(root: root, tenant: tenant, digest: digest)
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        let hash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        return hash == digest ? data : nil
+    }
+
+    func artifactURL(_ digest: String) -> URL {
+        HarnessClient.artifactURL(root: dataRoot, tenant: tenant, digest: digest)
+    }
+
+    func report(_ digest: String?) -> JSON? {
+        guard let digest else { return nil }
+        if let cached = reportCache[digest] { return cached }
+        if missingReports.contains(digest) { return nil }
+        guard let data = Self.readArtifact(root: dataRoot, tenant: tenant, digest: digest),
+              let json = try? JSON.parse(data) else {
+            missingReports.insert(digest)
+            return nil
+        }
+        reportCache[digest] = json
+        return json
+    }
+
+    func inspection(for revision: String) -> InspectionReport? {
+        guard let digest = state.latestEvidence("geometry.inspect", for: revision)?.report else { return nil }
+        if let parsed = inspectionCache[digest] { return parsed }
+        let parsed = report(digest).map(InspectionReport.init(json:))
+        inspectionCache[digest] = parsed
+        return parsed
+    }
+
+    func dfm(for revision: String) -> DFMReport? {
+        report(state.latestEvidence("dfm.check", for: revision)?.report).map(DFMReport.init(json:))
+    }
+
+    func requirementOutcomes(for revision: String) -> [JSON] {
+        report(state.latestEvidence("requirements.check", for: revision)?.report)?["outcomes"]?.array ?? []
+    }
+
+    // MARK: Drawings
+
+    private var renderIndexKey: String { "renderIndex.\(dataRoot.path).\(tenant)" }
+
+    private func loadRenderIndex() {
+        renderIndex = (defaults.dictionary(forKey: renderIndexKey) as? [String: String]) ?? [:]
+    }
+
+    /// The drawing of a revision's geometry, rendering it once if needed.
+    func drawing(for revision: RevisionRecord) -> Drawing? {
+        guard let geometry = revision.artifacts["geometry"] else { return nil }
+        if let cached = drawingCache[geometry] { return cached }
+        if let render = renderIndex[geometry],
+           let data = Self.readArtifact(root: dataRoot, tenant: tenant, digest: render) {
+            let drawing = Drawing(svg: data)
+            drawingCache[geometry] = drawing
+            return drawing
+        }
+        if !rendering.contains(geometry), renderGate.mayStart(geometry, seq: state.seq),
+           state.latestEvidence("geometry.inspect", for: revision.id)?.passed == true {
+            rendering.insert(geometry)
+            Task { await self.render(revision, geometry: geometry) }
+        }
+        return nil
+    }
+
+    func isRendering(_ revision: RevisionRecord) -> Bool {
+        revision.artifacts["geometry"].map(rendering.contains) ?? false
+    }
+
+    private func render(_ revision: RevisionRecord, geometry: String) async {
+        guard let client else {
+            rendering.remove(geometry)
+            renderGate.failed(geometry, seq: state.seq)
+            return
+        }
+        let id = revision.id
+        let seq = state.seq
+        let result = await Task.detached { try? client.render(id) }.value
+        rendering.remove(geometry)
+        if result == nil { renderGate.failed(geometry, seq: seq) } else { renderGate.succeeded(geometry) }
+        // `rendering` is not published: tell the views that the spinner has stopped.
+        objectWillChange.send()
+        if let result {
+            renderIndex[geometry] = result
+            defaults.set(renderIndex, forKey: renderIndexKey)
+            renderFinished = true
+        }
+        // The drawing shows from the render index; the state is read once, when the batch of renders ends.
+        if rendering.isEmpty, renderFinished {
+            renderFinished = false
+            await refresh()
+        }
+    }
+
+    // MARK: Running commands
+
+    @discardableResult
+    func perform<T: Sendable>(
+        _ key: String, _ message: String, success: String? = nil,
+        as identity: HarnessClient? = nil,
+        changesState: Bool = true,
+        _ work: @escaping @Sendable (HarnessClient) throws -> T
+    ) async -> T? {
+        guard let runner = identity ?? client else {
+            banner = Banner(kind: .failure, title: "This copy of the app is missing its bundled harness.")
+            commandFailure = banner
+            return nil
+        }
+        // A second click while the first is still running does nothing.
+        if let running = busy[key] {
+            banner = Banner(kind: .info, title: "Another command is still running",
+                            detail: "\(running) Try again when it has finished.", isBusyNotice: true)
+            commandFailure = banner
+            return nil
+        }
+        busy[key] = message
+        defer { busy[key] = nil }
+        // Taken before the command runs: another read may land its event while it works.
+        let seen = (state.seq, shopState.seq)
+        let outcome = await Task.detached { Result { try work(runner) } }.value
+        // The banner is set before the state is read again, whether the command worked or not.
+        let value: T?
+        let failure: Banner?
+        switch outcome {
+        case .success(let result):
+            if let success { banner = Banner(kind: .success, title: success) }
+            value = result
+            failure = nil
+        case .failure(let error):
+            let hint = (error as? HarnessError)?.recoveryHint
+            let shown = Banner(kind: .failure, title: error.localizedDescription, detail: hint,
+                               findings: (error as? HarnessError)?.refusalFindings ?? [])
+            banner = shown
+            value = nil
+            failure = shown
+        }
+        await refresh()
+        // Any change can void or replace a quote: the hub is asked again, after the command returns, so
+        // the command's own wait does not include one status read per quote. A command can also fail after
+        // part of it was recorded, such as an import whose inspection failed.
+        if changesState, (state.seq, shopState.seq) != seen { Task { await self.refreshQuoteStatuses() } }
+        // Set in the step that returns, so a sheet reads this command's own refusal: the shared banner may
+        // meanwhile have been replaced by another command or cleared by its timer.
+        commandFailure = failure
+        return value
+    }
+
+    // MARK: Parts
+
+    /// Opens the import sheet on the sample plate, or says the sample is missing.
+    func importSample() {
+        guard let sample = Bundle.main.url(forResource: "plate_with_hole", withExtension: "step") else {
+            banner = Banner(kind: .failure, title: "The sample file is missing from this copy of the app.")
+            return
+        }
+        importRequest = ImportRequest(file: sample)
+    }
+
+    /// True once the part is imported and inspected.
+    @discardableResult
+    func importPart(_ request: ImportDraft) async -> Bool {
+        let file = request.file
+        let existing = request.existingPart.flatMap { state.part($0) }
+        let parent = existing.flatMap { state.latestRevision(of: $0) }
+        let partID = existing?.id ?? request.partID
+        let name = request.name
+        let material = request.material
+        let quantity = request.quantity
+        let units = request.stlUnit.map { ["geometry": $0.rawValue] } ?? [:]
+        let isNew = existing == nil
+        let revision: String? = await perform("import", "Importing \(file.lastPathComponent)…") { client in
+            let kind = try GeometryKind(file: file)
+            let artifact = try client.addArtifact(file, mediaType: kind.mediaType)
+            if isNew { try client.createPart(partID, name: name) }
+            let revision = try client.createRevision(
+                part: partID, artifacts: ["geometry": artifact], parent: parent?.id,
+                material: material, quantity: quantity, units: units
+            )
+            _ = try client.inspect(revision)
+            return revision
+        }
+        guard let revision else { return false }
+        selectedRevision[partID] = revision
+        route = .part(partID)
+        let passed = state.latestEvidence("geometry.inspect", for: revision)?.passed ?? false
+        banner = Banner(
+            kind: passed ? .success : .info,
+            title: passed ? "Imported and inspected \(name)" : "Imported \(name); the inspection did not pass",
+            detail: passed ? nil : "Open the Inspect step to see why."
+        )
+        return true
+    }
+
+    func inspect(_ revision: String) async {
+        await perform("inspect:\(revision)", "Inspecting…", success: "Inspection recorded") { client in
+            try client.inspect(revision)
+        }
+    }
+
+    /// Adds a mesh export to a new revision and measures the part by both methods.
+    /// True once the revision is made and measured.
+    @discardableResult
+    func crossCheck(_ revision: RevisionRecord, mesh: URL, unit: STLUnit) async -> Bool {
+        let existing = revision.artifacts
+        var meshUnits = revision.units
+        meshUnits["mesh"] = unit.rawValue
+        let units = meshUnits
+        let parent = revision.id
+        let part = revision.part
+        let material = revision.material
+        let quantity = revision.quantity
+        let created: String? = await perform("inspect:\(revision.id)", "Cross-checking with \(mesh.lastPathComponent)…") { client in
+            var artifacts = existing
+            artifacts["mesh"] = try client.addArtifact(mesh, mediaType: "model/stl")
+            let next = try client.createRevision(
+                part: part, artifacts: artifacts, parent: parent, material: material, quantity: quantity, units: units
+            )
+            _ = try client.inspect(next, crossCheck: "mesh")
+            return next
+        }
+        guard let created else { return false }
+        selectedRevision[part] = created
+        banner = Banner(kind: .success, title: "Created a revision with the mesh and cross-checked it")
+        return true
+    }
+
+    /// Records a new revision with a different material, quantity or both, keeping the same files.
+    func revise(_ revision: RevisionRecord, material: String?, quantity: Int?) async {
+        let artifacts = revision.artifacts
+        let units = revision.units
+        let parent = revision.id
+        let part = revision.part
+        let created: String? = await perform("revise:\(revision.id)", "Creating a revision…") { client in
+            let next = try client.createRevision(
+                part: part, artifacts: artifacts, parent: parent, material: material, quantity: quantity, units: units
+            )
+            _ = try client.inspect(next)
+            return next
+        }
+        if let created {
+            selectedRevision[part] = created
+            banner = Banner(kind: .success, title: "Created revision \(Format.short(created))",
+                            detail: "Run the requirement and manufacturability checks on it before quoting.")
+        }
+    }
+
+    // MARK: Requirements
+
+    /// True once the hub has recorded the dimension.
+    func addDimension(part: String, nominal: String, upper: String, lower: String,
+                      measure: String?, feature: String?, said: String) async -> Bool {
+        await perform("requirements:\(part)", "Recording the dimension…",
+                      success: "Recorded the dimension. Confirm it to treat it as fact.") { client in
+            try client.addDimension(part: part, nominal: nominal, upper: upper, lower: lower,
+                                    measure: measure, feature: feature, said: said)
+        } != nil
+    }
+
+    func confirm(_ requirement: RequirementRecord, feature: String?) async {
+        await perform("confirm:\(requirement.id)", "Confirming…", success: "Requirement confirmed") { client in
+            try client.confirmRequirement(requirement.id, feature: feature)
+        }
+    }
+
+    func answer(_ question: QuestionRecord, with text: String) async {
+        await perform("answer:\(question.id)", "Recording the answer…", success: "Answer recorded") { client in
+            try client.answerQuestion(question.id, answer: text)
+        }
+    }
+
+    func readIntake(part: String, file: URL) async {
+        let reply: Reply? = await perform("requirements:\(part)", "Reading \(file.lastPathComponent)…") { client in
+            let artifact = try client.addArtifact(file, mediaType: "text/plain")
+            return try client.readIntake(part: part, artifact: artifact)
+        }
+        if let reply { banner = Banner(kind: .success, title: reply.summary) }
+    }
+
+    func checkRequirements(_ revision: String) async {
+        let reply: Reply? = await perform("requirements-check:\(revision)", "Checking requirements…") { client in
+            try client.checkRequirements(revision)
+        }
+        if let reply {
+            banner = Banner(kind: reply.checkPassed ? .success : .info, title: reply.checkPassed
+                            ? "Every confirmed requirement is met" : "The requirements are not met yet",
+                            detail: reply.checkPassed ? nil : (reply.findings.first ?? reply.nextActions.first))
+        }
+    }
+
+    // MARK: Manufacturability and quotes
+
+    func checkDFM(_ revision: String) async {
+        let reply: Reply? = await perform("dfm:\(revision)", "Checking against the shop's machines…") { client in
+            try client.checkDFM(revision)
+        }
+        guard let reply else { return }
+        banner = Banner(kind: reply.checkPassed ? .success : .info, title: reply.summary)
+        if !reply.checkPassed { await proposeOptions(revision) }
+    }
+
+    func proposeOptions(_ revision: String) async {
+        let reply: Reply? = await perform("options:\(revision)", "Estimating changes…") { client in
+            try client.proposeOptions(revision)
+        }
+        if let reply {
+            options[revision] = (reply.metadata["options"]?.array ?? []).enumerated().map {
+                DesignOption(index: $0.offset, json: $0.element)
+            }
+        }
+    }
+
+    /// True once the hub has recorded the quote.
+    @discardableResult
+    func requestQuote(_ revision: String, quantity: Int?) async -> Bool {
+        let reply: Reply? = await perform("quote:\(revision)", "Pricing the job…") { client in
+            try client.requestQuote(revision, quantity: quantity)
+        }
+        guard let reply, let id = reply.metadata["quote"]?.string else { return false }
+        quoteStatus[id] = reply.metadata["status"]?.string
+        banner = Banner(kind: .success, title: "Quote recorded", detail: reply.summary)
+        return true
+    }
+
+    /// Asks the hub whether each quote is valid, expired or void. A quote it could not
+    /// be asked about is "unknown", never left showing an older answer.
+    func refreshQuoteStatuses() async {
+        guard statusFlight.request() else { return }
+        repeat {
+            // The client is read with the workspace each time round: a rerun for a new workspace must not ask the old one.
+            let workspace = workspaceKey
+            let ids = state.quotes.map(\.id)
+            if let client {
+                let statuses = await Task.detached { () -> [String: String] in
+                    var result: [String: String] = [:]
+                    for id in ids {
+                        result[id] = (try? client.getQuote(id).metadata["status"]?.string) ?? QuoteRecord.unknownStatus
+                    }
+                    return result
+                }.value
+                // A read asked for meanwhile runs next and lands instead.
+                if workspace == workspaceKey, !statusFlight.dirty {
+                    quoteStatus = statuses
+                    scheduleExpiryCheck()
+                }
+            }
+        } while statusFlight.finish()
+    }
+
+    private func scheduleExpiryCheck() {
+        expiryCheck?.cancel()
+        guard let next = QuoteRecord.nextExpiry(state.quotes, statuses: quoteStatus) else { return }
+        // A second past the end, as the hub counts a quote expired from its expiry instant; at most a day ahead.
+        let seconds = min(max(next.timeIntervalSinceNow, 0) + 1, 86_400)
+        expiryCheck = Task { [weak self] in
+            // The continuous clock keeps counting while the Mac sleeps.
+            try? await Task.sleep(until: .now + .seconds(seconds), clock: .continuous)
+            guard !Task.isCancelled else { return }
+            await self?.refreshQuoteStatuses()
+        }
+    }
+
+    // MARK: Shop
+
+    /// True once the shop has recorded the machine.
+    func declare(profile: MachineProfile) async -> Bool {
+        guard let shopClient, let file = writeDeclaration(profile, name: "machine-profile") else { return false }
+        defer { try? FileManager.default.removeItem(at: file) }
+        return await perform("shop", "Declaring \(profile.name)…", success: "Declared machine profile \(profile.name)",
+                             as: shopClient) { client in
+            try client.declareMachineProfile(file)
+        } != nil
+    }
+
+    /// True once the shop has recorded the price book.
+    func declare(priceBook: PriceBook) async -> Bool {
+        guard let shopClient, let file = writeDeclaration(priceBook, name: "price-book") else { return false }
+        defer { try? FileManager.default.removeItem(at: file) }
+        return await perform("shop", "Declaring the price book…", success: "Declared the price book", as: shopClient) { client in
+            try client.declarePriceBook(file)
+        } != nil
+    }
+
+    /// Writes a request file for one lsh call to the temporary folder.
+    func writeDeclaration<T: Encodable>(_ value: T, name: String) -> URL? {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("lightspeed-harness", isDirectory: true)
+        let file = folder.appendingPathComponent("\(name)-\(UUID().uuidString).json")
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            try encoder.encode(value).write(to: file)
+            return file
+        } catch {
+            noteFailure(Banner(kind: .failure, title: "Could not prepare the request", detail: error.localizedDescription))
+            return nil
+        }
+    }
+
+    /// Shows a failure that stopped a command before it reached the hub, and keeps it as that
+    /// command's refusal, so a sheet that stays open shows this and not an earlier command's.
+    func noteFailure(_ failure: Banner) {
+        banner = failure
+        commandFailure = failure
+    }
+
+    // MARK: Research and ledger
+
+    /// True once the experiment is open.
+    func openExperiment(id: String, spec: URL) async -> Bool {
+        await perform("research", "Opening experiment \(id)…", success: "Opened experiment \(id)") { client in
+            try client.openExperiment(id, spec: spec)
+        } != nil
+    }
+
+    func verify() async {
+        let result: VerifyResult? = await perform("verify", "Verifying the log and stored files…", changesState: false) { client in
+            try client.verify()
+        }
+        if let result {
+            verifyResult = result
+            banner = Banner(kind: result.ok ? .success : .failure,
+                            title: result.ok ? "Ledger verified: \(result.eventCount) events" : "Verification failed",
+                            detail: result.ok ? nil : result.summary)
+        }
+    }
+
+    func revealDataFolder() {
+        try? FileManager.default.createDirectory(at: dataRoot, withIntermediateDirectories: true)
+        NSWorkspace.shared.activateFileViewerSelecting([dataRoot.appendingPathComponent(tenant)])
+    }
+
+    // MARK: Derived
+
+    func revision(for part: PartRecord) -> RevisionRecord? {
+        if let chosen = selectedRevision[part.id], let revision = state.revisions[chosen] { return revision }
+        return state.latestRevision(of: part)
+    }
+
+    func status(of part: PartRecord) -> PartStatus {
+        guard let revision = state.latestRevision(of: part) else { return .draft }
+        if state.quotes(for: part).contains(where: { quoteStatus[$0.id] == "valid" && $0.revision == revision.id }) {
+            return .quoted
+        }
+        guard let inspection = state.latestEvidence("geometry.inspect", for: revision.id) else { return .draft }
+        if !inspection.passed { return .attention }
+        if state.latestEvidence("dfm.check", for: revision.id)?.passed == false { return .attention }
+        return .inspected
+    }
+}
+
+enum PartStatus {
+    case draft, inspected, attention, quoted
+
+    var title: String {
+        switch self {
+        case .draft: "Draft"
+        case .inspected: "Inspected"
+        case .attention: "Needs attention"
+        case .quoted: "Quoted"
+        }
+    }
+
+    var tone: Tone {
+        switch self {
+        case .draft: .neutral
+        case .inspected: .neutral
+        case .attention: .warning
+        case .quoted: .positive
+        }
+    }
+}
+
+/// The dimension form as it was left on one part.
+struct KeptDimension {
+    var feature = ""
+    var measure = "diameter"
+    var draft = DimensionDraft()
+    var nominalEdited = false
+    var said = ""
+}
+
+/// What the import sheet hands back to the store.
+struct ImportDraft: Sendable {
+    var file: URL
+    var name: String
+    var partID: String
+    var material: String?
+    var quantity: Int?
+    var stlUnit: STLUnit?
+    var existingPart: String?
+}
+
+/// Opens the import sheet, optionally aimed at an existing part or a file.
+struct ImportRequest: Identifiable {
+    let id = UUID()
+    var file: URL?
+    var existingPart: String?
+}

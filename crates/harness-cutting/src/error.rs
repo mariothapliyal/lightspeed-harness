@@ -4,6 +4,8 @@ use thiserror::Error;
 pub enum CuttingError {
     #[error("{0} must be finite and greater than zero")]
     NotPositive(&'static str),
+    #[error("{0} must be finite and at least zero")]
+    Negative(&'static str),
     #[error("{0} must be between 1e-9 and 1e9")]
     OutOfRange(&'static str),
     #[error("flute count must be at least 1")]
@@ -12,6 +14,8 @@ pub enum CuttingError {
     RadialExceedsDiameter,
     #[error("Kienzle exponent must be at least 0 and below 1")]
     KienzleExponent,
+    #[error("Poisson's ratio must be at least 0 and below 0.5")]
+    PoissonsRatio,
     #[error("a tool needs at least one section")]
     NoSections,
     #[error("{0} is too large to represent")]
@@ -27,6 +31,16 @@ pub(crate) fn positive(name: &'static str, value: f64) -> Result<f64, CuttingErr
     if !value.is_finite() || value <= 0.0 {
         Err(CuttingError::NotPositive(name))
     } else if !(MIN_INPUT..=MAX_INPUT).contains(&value) {
+        Err(CuttingError::OutOfRange(name))
+    } else {
+        Ok(value)
+    }
+}
+
+pub(crate) fn non_negative(name: &'static str, value: f64) -> Result<f64, CuttingError> {
+    if !value.is_finite() || value < 0.0 {
+        Err(CuttingError::Negative(name))
+    } else if value > MAX_INPUT {
         Err(CuttingError::OutOfRange(name))
     } else {
         Ok(value)

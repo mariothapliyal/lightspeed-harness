@@ -11,7 +11,10 @@ fn lsh(root: &Path, tenant: &str) -> Command {
     command
         .arg("--root")
         .arg(root)
-        .args(["--tenant", tenant, "--actor", "tester"]);
+        .args(["--tenant", tenant, "--actor", "tester"])
+        // serve-mcp loads both workers: none is taken from the environment.
+        .env_remove("LSH_DESIGN_WORKER")
+        .env_remove("LSH_ASSEMBLY_WORKER");
     command
 }
 
@@ -75,4 +78,152 @@ fn staff_cli_declares_a_profile_that_serve_mcp_reads() {
     )
     .unwrap();
     assert_eq!(result["metadata"]["profiles"][0]["name"], "mill");
+}
+
+/// The tool names `lsh serve-mcp` lists, with and without `--staff`.
+fn listed_tools(root: &Path, staff: bool) -> Vec<String> {
+    let mut command = lsh(root, "lightspeed");
+    command.arg("serve-mcp");
+    if staff {
+        command.arg("--staff");
+    }
+    let mut mcp = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut input = mcp.stdin.take().unwrap();
+        writeln!(
+            input,
+            "{}",
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        )
+        .unwrap();
+    }
+    let output = mcp.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    response["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn serve_mcp_lists_product_tools_only_with_staff() {
+    let dir = tempfile::tempdir().unwrap();
+    let customer = listed_tools(dir.path(), false);
+    let staff = listed_tools(dir.path(), true);
+    assert!(customer.contains(&"part.create".to_owned()));
+    assert!(!customer.contains(&"product.create".to_owned()));
+    assert!(staff.contains(&"product.create".to_owned()));
+    assert_eq!(&staff[..customer.len()], &customer[..]);
+}
+
+#[test]
+fn serve_http_logs_bound_address_serves_tools_and_refuses_shop_tokens() {
+    use std::io::{BufRead, BufReader, Read};
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path().join("mill.json");
+    std::fs::write(
+        &profile,
+        json!({
+            "name": "mill", "travel_mm": [100, 100, 100], "materials": ["6061-T6"],
+            "tools": [{"diameter_mm": 10, "reach_mm": 20}],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let declared = lsh(dir.path(), "shop")
+        .env("LSH_SHOP", "shop")
+        .arg("declare-machine-profile")
+        .arg(profile)
+        .output()
+        .unwrap();
+    assert!(declared.status.success(), "{declared:?}");
+
+    // Credentials targeting the shop tenant must be refused at startup.
+    let bad_creds = dir.path().join("bad-creds.json");
+    std::fs::write(
+        &bad_creds,
+        r#"{"tok":{"tenant":"shop","actor":"attacker"}}"#,
+    )
+    .unwrap();
+    let refused = Command::new(env!("CARGO_BIN_EXE_lsh"))
+        .arg("--root")
+        .arg(dir.path())
+        .args([
+            "serve-http",
+            "--shop",
+            "shop",
+            "--bind",
+            "127.0.0.1:0",
+            "--credentials",
+        ])
+        .arg(&bad_creds)
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    let refused_err = String::from_utf8(refused.stderr).unwrap();
+    assert!(refused_err.contains("shop"), "{refused_err}");
+
+    let creds = dir.path().join("creds.json");
+    std::fs::write(
+        &creds,
+        r#"{"buyer-tok":{"tenant":"buyer","actor":"agent"}}"#,
+    )
+    .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lsh"))
+        .arg("--root")
+        .arg(dir.path())
+        .args([
+            "serve-http",
+            "--shop",
+            "shop",
+            "--bind",
+            "127.0.0.1:0",
+            "--credentials",
+        ])
+        .arg(&creds)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    let mut ready_line = String::new();
+    stderr.read_line(&mut ready_line).unwrap();
+    let address = ready_line
+        .trim()
+        .strip_prefix("Listening on http://")
+        .unwrap()
+        .to_owned();
+
+    let mut stream = TcpStream::connect(&address).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    write!(
+        stream,
+        "POST /v1/tools/capabilities.get HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer buyer-tok\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+    )
+    .unwrap();
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).unwrap();
+    let _ = child.kill();
+    let _ = child.wait();
+
+    assert!(raw.starts_with("HTTP/1.1 200 OK\r\n"), "{raw}");
+    let (_, body) = raw.split_once("\r\n\r\n").unwrap();
+    let parsed: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(parsed["ok"], true);
+    assert_eq!(parsed["metadata"]["profiles"][0]["name"], "mill");
 }
