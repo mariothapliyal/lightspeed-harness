@@ -16,17 +16,17 @@ from OCP.STEPControl import STEPControl_AsIs, STEPControl_Writer
 OUT = pathlib.Path(__file__).resolve().parent.parent / "crates/harness-geometry/tests/fixtures"
 
 
-def side_slotted(*slots):
-    """A 50 x 50 x 30 mm block drilled from the top with a pointed 10 mm hole that breaks into a
-    12 mm bore along X, with slots (y from, y to, z from, z to) the length of the block."""
+def side_slotted(*slots, at=0.0):
+    """A 50 x 50 x 30 mm block drilled from the top with a pointed 10 mm hole, `at` mm out in Y, that
+    breaks into a 12 mm bore along X, with slots (y from, y to, z from, z to) the length of the block."""
     part = (
         cq.Workplane("XY")
         .box(50, 50, 30)
         .cut(
-            cq.Workplane("XY")
+            cq.Workplane("XY", origin=(0, at, 0 if at == 0 else -2))
             .circle(5)
-            .extrude(15)
-            .union(cq.Solid.makeCone(5, 0, 5 / math.tan(math.radians(59)), cq.Vector(0, 0, 0), cq.Vector(0, 0, -1)))
+            .extrude(15 if at == 0 else 17)
+            .union(cq.Solid.makeCone(5, 0, 5 / math.tan(math.radians(59)), cq.Vector(0, at, 0 if at == 0 else -2), cq.Vector(0, 0, -1)))
         )
         .cut(cq.Workplane("YZ").workplane(offset=-30).center(0, -8).circle(6).extrude(60))
     )
@@ -390,18 +390,10 @@ PARTS = {
         .extrude(14)
         .union(cq.Solid.makeCone(2, 0, 2 / math.tan(math.radians(59)), cq.Vector(0, 12, 1.1), cq.Vector(0, 0, -1)))
     ),
-    # A 50 x 50 x 30 mm block with a 12 mm cove along its underside, axis 4 mm up, and a 10 mm
-    # hole drilled 6.5 mm off the cove's axis, so only its point's flank breaks into the cove:
-    # through.
-    "drill_point_flank_cove": cq.Workplane("XY")
-    .box(50, 50, 30)
-    .cut(cq.Workplane("YZ").workplane(offset=-30).center(0, -11).circle(6).extrude(60))
-    .cut(
-        cq.Workplane("XY", origin=(0, 6.5, -5))
-        .circle(5)
-        .extrude(20)
-        .union(cq.Solid.makeCone(5, 0, 5 / math.tan(math.radians(59)), cq.Vector(0, 6.5, -5), cq.Vector(0, 0, -1)))
-    ),
+    # The block with the slot milled down the bore's side at its widest, 2 to 6 mm out, and the
+    # hole drilled 6.5 mm out on the other side, so only its point's flank breaks into the bore's
+    # whole side: the hole would not come out of the slot, so the bore closes the point.
+    "drill_point_flank_slotted": side_slotted((2, 6, -14, 15), at=-6.5),
     "drill_point_top_slot_crossed": side_slotted((5.5, 9.5, -12, 15)),
     # The same with the slot closed, cut only across the bore's side.
     "drill_point_side_slot_crossed": side_slotted((4.5, 8.5, -13.75, -2.25)),
@@ -490,7 +482,7 @@ LEAN = {
     "drill_point_three_keyed_crossed", "drill_point_slant_keyed_crossed", "drill_point_slit_crossed",
     "drill_point_relieved_crossed", "drill_point_two_reliefs_crossed", "drill_point_top_slot_crossed",
     "drill_point_side_slot_crossed", "drill_point_two_side_slots_crossed", "drill_point_offset_cove",
-    "drill_point_flank_cove",
+    "drill_point_flank_slotted",
 }
 
 

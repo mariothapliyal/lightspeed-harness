@@ -984,14 +984,14 @@ fn a_hole_drilled_off_a_coves_axis_that_comes_out_through_the_cove_is_through() 
 }
 
 #[test]
-fn a_drill_point_whose_flank_alone_breaks_into_a_cove_is_through() {
-    let features = inspect("drill_point_flank_cove.step", "model/step", None).features;
+fn a_drill_point_whose_flank_alone_breaks_into_a_slotted_bores_whole_side_stays_closed() {
+    let features = inspect("drill_point_flank_slotted.step", "model/step", None).features;
     let holes: Vec<_> = features
         .iter()
         .filter(|f| f.kind == FeatureKind::Hole && (f.diameter_mm - 10.0).abs() < 1e-6)
         .collect();
     assert_eq!(holes.len(), 1, "{features:?}");
-    assert_eq!(holes[0].through, Some(true), "{:?}", holes[0]);
+    assert_eq!(holes[0].through, Some(false), "{:?}", holes[0]);
 }
 
 #[test]
