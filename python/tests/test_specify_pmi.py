@@ -295,6 +295,7 @@ class Quote(unittest.TestCase):
         self.assertEqual(specify_pmi.slot({"kind": "note", "text": "surface finish: Ra 1.6"}), "surface_finish")
         self.assertIsNone(specify_pmi.slot({"kind": "note", "text": "surface finish: no polishing"}))
         self.assertIsNone(specify_pmi.slot({"kind": "note", "text": "surface finish: follow shop procedure ABC-42"}))
+        self.assertEqual(specify_pmi.slot({"kind": "note", "text": "surface finish: Ra0.8"}), "surface_finish")
         question = {"id": "part.surface_finish_unit", "suggestion": None}
 
         def result(value):
