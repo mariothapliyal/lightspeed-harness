@@ -292,6 +292,20 @@ PARTS = {
     )
     .cut(cq.Workplane("XZ", origin=(0, 30, -3.2)).circle(3).extrude(60))
     .cut(cq.Workplane("XY", origin=(0, 0, -5.2)).box(2, 60, 4)),
+    # The keyed block with its keyway stopping 5 mm past the point and a 1 mm keyway in line with
+    # it from 12 mm past the point out the far end: the bore still closes the point.
+    "drill_point_two_keyed_crossed": cq.Workplane("XY")
+    .box(50, 50, 25, centered=(True, True, False))
+    .translate((0, 0, -10))
+    .cut(
+        cq.Workplane("XY")
+        .circle(5)
+        .extrude(16)
+        .union(cq.Solid.makeCone(5, 0, 5 / math.tan(math.radians(59)), cq.Vector(0, 0, 0), cq.Vector(0, 0, -1)))
+    )
+    .cut(cq.Workplane("XZ", origin=(0, 30, -3.2)).circle(3).extrude(60))
+    .cut(cq.Workplane("XY", origin=(0, -12.5, -5.2)).box(2, 35, 4))
+    .cut(cq.Workplane("XY", origin=(0, 21, -5.2)).box(1, 18, 4)),
     # The keyed block with its underside edges along X bevelled 12 mm, so the bore comes out on
     # slopes, and the keyway ending at a slant across the point, its one side stopping 8 mm short
     # of the point and the other 8 mm past it: the bore still closes the point.

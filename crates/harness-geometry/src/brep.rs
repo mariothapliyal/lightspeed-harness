@@ -1134,17 +1134,27 @@ fn round_all_the_way(
             return false;
         }
     }
-    open.sort_by(|a, b| a.0.total_cmp(&b.0));
-    open.dedup_by(|a, b| (a.0 - b.0).abs() <= 1e-9 && a.1 == b.1);
+    // Each open edge starts a gap in the bore's wall (its face on the far side, going round) or
+    // ends one. Gaps from openings at different places along the bore can overlap or nest, so the
+    // wall covers only the turns outside every gap.
+    open.sort_by(|a, b| a.0.total_cmp(&b.0).then(b.1.total_cmp(&a.1)));
+    let mut depth = 0i64;
+    let mut deepest = 0i64;
+    for &(_, side) in &open {
+        depth += if side > 0.0 { -1 } else { 1 };
+        deepest = deepest.min(depth);
+    }
+    if depth != 0 {
+        return false;
+    }
+    let mut depth = -deepest;
     let mut covered = 0.0;
     for (i, &(angle, side)) in open.iter().enumerate() {
-        let Some(&(next, next_side)) = open.get((i + 1) % open.len()) else {
+        let Some(&(next, _)) = open.get((i + 1) % open.len()) else {
             return false;
         };
-        if side == next_side {
-            return false;
-        }
-        if side > 0.0 {
+        depth += if side > 0.0 { -1 } else { 1 };
+        if depth == 0 {
             covered += (next - angle).rem_euclid(TAU);
         }
     }
