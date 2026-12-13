@@ -1050,9 +1050,11 @@ fn round_all_the_way(
     // another hole), the bore goes all the way round if its straight edges along it are seams
     // or join two of its own faces. Where some open onto other faces, it goes round if its faces
     // still cover more than five eighths of a turn: a keyway or a slit along a bore leaves most
-    // of it, while a half-round cove or groove covers half a turn or less.
+    // of it, while a half-round cove or groove covers half a turn or less. A cove of any depth,
+    // whose long edges all meet the one flat face it is cut into, never goes round.
     let mut joined = false;
     let mut open: Vec<(f64, f64)> = Vec::new();
+    let mut onto: HashSet<usize> = HashSet::new();
     for at in &bore {
         let Some(face) = faces.get(*at) else {
             return false;
@@ -1071,6 +1073,7 @@ fn round_all_the_way(
                 joined = true;
                 continue;
             }
+            onto.extend(users.iter().filter(|other| !bore.contains(other)));
             // The face lies to the left of its edge, seen from the side its normal points to.
             let angle = frame.angle(step.from);
             let radial = add(scale(frame.x, angle.cos()), scale(frame.y, angle.sin()));
@@ -1084,6 +1087,23 @@ fn round_all_the_way(
     }
     if open.is_empty() {
         return joined;
+    }
+    let planes: Vec<&Frame> = onto
+        .iter()
+        .filter_map(|&at| match faces.get(at).map(|face| &face.surface) {
+            Some(Surface::Plane { frame }) => Some(frame),
+            _ => None,
+        })
+        .collect();
+    if let Some(first) = planes.first() {
+        let flat = planes.len() == onto.len()
+            && planes.iter().all(|plane| {
+                dot(plane.axis, first.axis).abs() >= 1.0 - 1e-9
+                    && dot(sub(plane.origin, first.origin), first.axis).abs() <= tol
+            });
+        if flat {
+            return false;
+        }
     }
     open.sort_by(|a, b| a.0.total_cmp(&b.0));
     open.dedup_by(|a, b| (a.0 - b.0).abs() <= 1e-9 && a.1 == b.1);

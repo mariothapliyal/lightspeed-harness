@@ -333,15 +333,18 @@ fn a_drill_point_breaking_out_into_a_relief_leaves_the_hole_open() {
 
 #[test]
 fn a_drill_point_breaking_into_a_cove_leaves_the_hole_open() {
-    let features = inspect("drill_point_cove.step", "model/step", None).features;
-    let holes: Vec<_> = features
-        .iter()
-        .filter(|f| f.kind == FeatureKind::Hole)
-        .collect();
-    let [hole] = holes.as_slice() else {
-        panic!("{features:?}");
-    };
-    assert_eq!(hole.through, Some(true), "{hole:?}");
+    // Half round, and three quarters round: either way the cove opens onto the underside.
+    for name in ["drill_point_cove.step", "drill_point_deep_cove.step"] {
+        let features = inspect(name, "model/step", None).features;
+        let holes: Vec<_> = features
+            .iter()
+            .filter(|f| f.kind == FeatureKind::Hole)
+            .collect();
+        let [hole] = holes.as_slice() else {
+            panic!("{name}: {features:?}");
+        };
+        assert_eq!(hole.through, Some(true), "{name}: {hole:?}");
+    }
 }
 
 #[test]

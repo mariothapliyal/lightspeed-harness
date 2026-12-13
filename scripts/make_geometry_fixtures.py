@@ -190,6 +190,18 @@ PARTS = {
         .union(cq.Solid.makeCone(5, 0, 5 / math.tan(math.radians(59)), cq.Vector(0, 0, 0), cq.Vector(0, 0, -1)))
     )
     .cut(cq.Workplane("XZ", origin=(0, 30, -6)).circle(4).extrude(60)),
+    # The same block with the point breaking into an R3 cove whose centre is 2.12 mm above the
+    # underside, so it covers three quarters of a turn: still open to the underside.
+    "drill_point_deep_cove": cq.Workplane("XY")
+    .box(50, 50, 21, centered=(True, True, False))
+    .translate((0, 0, -6))
+    .cut(
+        cq.Workplane("XY")
+        .circle(5)
+        .extrude(16)
+        .union(cq.Solid.makeCone(5, 0, 5 / math.tan(math.radians(59)), cq.Vector(0, 0, 0), cq.Vector(0, 0, -1)))
+    )
+    .cut(cq.Workplane("XZ", origin=(0, 30, -6 + 3 * math.cos(math.pi / 4))).circle(3).extrude(60)),
     # The same block with the cove's place taken by a 4 mm hole drilled across through the point:
     # the point stays closed, the hole blind.
     "drill_point_crossed": cq.Workplane("XY")
