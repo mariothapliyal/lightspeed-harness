@@ -1010,6 +1010,11 @@ fn a_drill_point_crossed_by_a_bore_with_closed_slots_across_both_sides_stays_clo
 }
 
 #[test]
+fn a_drill_point_crossed_by_a_bore_over_a_closed_slot_stays_closed() {
+    drill_points_stay_closed("drill_point_under_slot_crossed.step", 1);
+}
+
+#[test]
 fn a_drill_point_crossed_by_a_slit_hole_stays_closed() {
     drill_points_stay_closed("drill_point_slit_crossed.step", 1);
 }

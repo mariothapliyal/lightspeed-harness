@@ -399,6 +399,9 @@ PARTS = {
     "drill_point_side_slot_crossed": side_slotted((4.5, 8.5, -13.75, -2.25)),
     # The same with a closed 8 mm slot on each side of the bore.
     "drill_point_two_side_slots_crossed": side_slotted((4.5, 8.5, -12, -4), (-8.5, -4.5, -12, -4)),
+    # The block with a closed 10 mm slot under the bore, swallowing its underside, and 0.5 mm of
+    # solid below the slot: across the bore from the point the hole meets the slot's floor.
+    "drill_point_under_slot_crossed": side_slotted((-5, 5, -14.5, -11.5)),
     # A 60 x 50 x 30 mm block with the same drilled point crossed by a 3 mm hole along X, slit
     # 0.5 mm wide from the hole down through the underside: the slit hole still closes the point.
     "drill_point_slit_crossed": cq.Workplane("XY")
@@ -482,7 +485,7 @@ LEAN = {
     "drill_point_three_keyed_crossed", "drill_point_slant_keyed_crossed", "drill_point_slit_crossed",
     "drill_point_relieved_crossed", "drill_point_two_reliefs_crossed", "drill_point_top_slot_crossed",
     "drill_point_side_slot_crossed", "drill_point_two_side_slots_crossed", "drill_point_offset_cove",
-    "drill_point_flank_slotted",
+    "drill_point_flank_slotted", "drill_point_under_slot_crossed",
 }
 
 

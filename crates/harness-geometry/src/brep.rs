@@ -1148,8 +1148,19 @@ fn round_all_the_way(
         let aside = sub(from, scale(way, dot(from, way)));
         // A line missing the bore (the point's flank alone breaks in) is judged where it passes nearest.
         let reach = (radius * radius - dot(aside, aside)).max(0.0).sqrt();
-        let out = add(frame.origin, add(aside, scale(way, reach)));
-        Some(frame.angle(out).rem_euclid(TAU))
+        let out = add(aside, scale(way, reach));
+        let sideways = across(drill);
+        let ray = if dot(sideways, way) < 0.0 {
+            scale(drill, -1.0)
+        } else {
+            drill
+        };
+        let t = dot(sub(out, from), sideways) / dot(sideways, sideways);
+        Some((
+            frame.angle(add(frame.origin, out)).rem_euclid(TAU),
+            add(point, scale(drill, t)),
+            ray,
+        ))
     });
     let mut joined = false;
     let mut lips: Vec<(f64, f64, f64, f64)> = Vec::new();
@@ -1270,11 +1281,70 @@ fn round_all_the_way(
         let turn = (next - angle).rem_euclid(TAU);
         if depth == 0 {
             covered += turn;
-        } else if exit.is_some_and(|exit| (exit - angle).rem_euclid(TAU) < turn) {
+        } else if exit.is_some_and(|(exit, ..)| (exit - angle).rem_euclid(TAU) < turn) {
             out = true;
         }
     }
-    !(out && (cove_open || covered <= 1.25 * std::f64::consts::PI))
+    // It comes out only if nothing of the part lies beyond the gap along the hole's line: a
+    // closed slot or channel the bore opens into has a floor across it.
+    let beyond = exit.is_some_and(|(_, from, ray)| blocked(faces, from, ray, tol));
+    !(out && !beyond && (cove_open || covered <= 1.25 * std::f64::consts::PI))
+}
+
+/// Whether the ray from `from` along `ray` meets a flat face of the solid `faces`.
+fn blocked(faces: &[Face], from: Vec3, ray: Vec3, tol: f64) -> bool {
+    faces.iter().any(|face| {
+        let Surface::Plane { frame } = &face.surface else {
+            return false;
+        };
+        let facing = dot(ray, frame.axis);
+        if facing.abs() <= 1e-12 {
+            return false;
+        }
+        let s = dot(sub(frame.origin, from), frame.axis) / facing;
+        if s < -tol {
+            return false;
+        }
+        let hit = sub(add(from, scale(ray, s)), frame.origin);
+        let (u, v) = (dot(hit, frame.x), dot(hit, frame.y));
+        let mut inside = false;
+        for steps in &face.loops {
+            let ring: Vec<(f64, f64)> = steps
+                .iter()
+                .flat_map(|step| {
+                    let along: Vec<Vec3> = match &step.curve {
+                        Curve::Circle {
+                            frame: circle,
+                            radius,
+                        } => {
+                            let start = circle.angle(step.from);
+                            let swept = sweep(circle, step.from, step.to, step.with_curve);
+                            let sense = if step.with_curve { 1.0 } else { -1.0 };
+                            (0..16)
+                                .map(|k| {
+                                    circle.at(start + sense * swept * k as f64 / 16.0, *radius)
+                                })
+                                .collect()
+                        }
+                        _ => vec![step.from],
+                    };
+                    along.into_iter().map(|p| {
+                        let p = sub(p, frame.origin);
+                        (dot(p, frame.x), dot(p, frame.y))
+                    })
+                })
+                .collect();
+            for (i, &(au, av)) in ring.iter().enumerate() {
+                let Some(&(bu, bv)) = ring.get((i + 1) % ring.len()) else {
+                    continue;
+                };
+                if (av > v) != (bv > v) && u < au + (v - av) * (bu - au) / (bv - av) {
+                    inside = !inside;
+                }
+            }
+        }
+        inside
+    })
 }
 
 fn features(model: &Model) -> Vec<Feature> {
