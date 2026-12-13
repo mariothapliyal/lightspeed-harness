@@ -1,7 +1,7 @@
 ---
 title: "Harness: customer agents"
 status: Current
-last_updated_utc: "2026-11-27T08:13:11Z"
+last_updated_utc: "2026-12-09"
 ---
 
 # Customer agents
@@ -42,7 +42,7 @@ The quoting engine has a customer-facing surface in `panacea/portal/`: an MCP se
 | A2A | Agent-to-agent negotiation | Not built |
 | Web UI | People | Not built |
 
-The two built transports share a customer-only tool registry. Both were run in the workspace tests ([MCP](../crates/harness-gateway/tests/exit_proof.rs) and [HTTP](../crates/harness-gateway/tests/http.rs)). HTTP takes a startup credentials file mapping each token to an identity, for example `{"<token>":{"tenant":"buyer","actor":"agent"}}`. A missing or unknown token returns HTTP 401; the token, not tool arguments, selects the tenant and actor. Tool request bodies larger than the `--max-body-bytes` startup limit (16 MiB by default) return HTTP 413. HTTP closes each connection after one request and returns HTTP 503 when all 16 worker slots are occupied. Reading the headers and body from the socket has a 10-second deadline; it does not limit processing after receipt. HTTP defaults to loopback and has no built-in TLS. Processes sharing a data directory serialize writes per tenant. Waiting for a tenant or shop event-log lock does not hold up unrelated tenants' HTTP requests; stalled disk I/O during a commit can still delay other writes in the same hub.
+The two built transports share one tool registry. A customer sees only the customer tools below. A Lightspeed staff credential also sees the product development tools ([step 11](19-product-development.md#built-so-far), [roles](12-security-tenancy-observability.md#roles-on-the-gateway)); a customer calling one gets the answer an unknown tool gets. Both were run in the workspace tests ([MCP](../crates/harness-gateway/tests/exit_proof.rs), [HTTP](../crates/harness-gateway/tests/http.rs) and [staff](../crates/harness-gateway/tests/product.rs)). HTTP takes a startup credentials file mapping each token to an identity, for example `{"<token>":{"tenant":"buyer","actor":"agent"}}`. A staff token adds `"role":"staff"`; any other role or key is refused at start-up. `lsh serve-mcp` serves a customer unless given `--staff`. A missing or unknown token returns HTTP 401; the token, not tool arguments, selects the tenant and actor. Tool request bodies larger than the `--max-body-bytes` startup limit (16 MiB by default) return HTTP 413. HTTP closes each connection after one request and returns HTTP 503 when all 16 worker slots are occupied. Reading the headers and body from the socket has a 10-second deadline; it does not limit processing after receipt. HTTP defaults to loopback and has no built-in TLS. Processes sharing a data directory serialize writes per tenant. Waiting for a tenant or shop event-log lock does not hold up unrelated tenants' HTTP requests; stalled disk I/O during a commit can still delay other writes in the same hub.
 
 ## What a customer agent can do
 
@@ -54,6 +54,7 @@ The two built transports share a customer-only tool registry. Both were run in t
 | Understand | `geometry.inspect`, `geometry.summary`, `requirements.check`, `dfm.check` | Record or read inspection evidence and see findings |
 | Optimise | `option.propose`, `quote.compare` | Estimate changes for blockers and compare quotes line by line |
 | Quote | `quote.request`, `quote.get` | Price the checked revision and read the quote's status |
+| Read | `part.list`, `part.get`, `artifact.get`, `requirement.list`, `question.list`, `quote.list` | Read-only views of the caller's tenant; `artifact.get` returns files up to 4 MiB inline |
 
 Requirement confirmation is not exposed by the gateway; a person can confirm a claim using the CLI. Order intent, order confirmation, order tracking and dedicated hand-over tools are not built.
 

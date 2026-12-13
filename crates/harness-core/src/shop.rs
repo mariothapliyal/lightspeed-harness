@@ -12,7 +12,7 @@ use crate::ids::{Digest, TenantId};
 
 pub const DFM_CHECK: &str = "dfm.check";
 pub(crate) const DAY_MS: u64 = 86_400_000;
-const MICRO: u128 = 1_000_000;
+pub(crate) const MICRO: u128 = 1_000_000;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -584,7 +584,8 @@ fn micro(value: f64) -> Option<u128> {
     (value >= 0.0 && scaled < u64::MAX as f64).then_some(scaled as u128)
 }
 
-fn round_ratio(num: u128, denom: u128) -> Option<u128> {
+/// `num / denom`, rounded half up; `None` on overflow or a zero `denom`.
+pub(crate) fn round_ratio(num: u128, denom: u128) -> Option<u128> {
     num.checked_add(denom / 2)?.checked_div(denom)
 }
 

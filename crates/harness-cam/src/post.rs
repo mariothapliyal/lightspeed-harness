@@ -1,0 +1,214 @@
+//! Stage 6: Deterministic controller postprocessor.
+//!
+//! Converts a [`PlannedJob`] into machine G-code for the declared
+//! [`ControllerDialect`], embedding the manifest and revision digests in the
+//! header (`docs/03-data-model.md` Rule 5) and emitting only explicit modal and
+//! motion words with no canned cycles.
+
+use std::fmt::Write as _;
+
+use harness_core::ids::Digest;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::manifest::{CompiledManifest, DialectFamily};
+use crate::plan::{PlannedJob, PlannedMoveKind};
+
+#[derive(Debug, Error)]
+pub enum PostError {
+    #[error("plan manifest_digest ({got}) does not match compiled manifest ({expected})")]
+    ManifestMismatch { expected: Digest, got: Digest },
+    #[error("ISO RS-274 post requires rotary axis names to be 'A', 'B' or 'C'; got {0:?}")]
+    UnsupportedRotaryAxisName(String),
+    #[error("operation {op_id:?} move {move_index} quantizes to zero motion at declared controller decimals")]
+    SubResolutionMove { op_id: String, move_index: usize },
+    #[error("operation {op_id:?} move {move_index} is missing a feed rate for G01")]
+    MissingFeedRate { op_id: String, move_index: usize },
+}
+
+/// Posted machine program bound to the exact manifest, plan and post version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostedProgram {
+    pub manifest_digest: Digest,
+    pub plan_digest: Digest,
+    pub program_digest: Digest,
+    pub dialect_id: String,
+    pub post_version: String,
+    pub line_count: usize,
+    pub text: String,
+}
+
+fn format_fixed(value: f64, decimals: u8) -> String {
+    let prec = usize::from(decimals);
+    let scale = 10_f64.powi(i32::from(decimals));
+    let cleaned = if (value * scale).abs() < 0.5 {
+        0.0
+    } else {
+        value
+    };
+    format!("{cleaned:.prec$}")
+}
+
+fn sanitize_comment_token(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| c != '(' && c != ')' && c != '\r' && c != '\n' && c != '%')
+        .collect()
+}
+
+fn rotary_word_letter(name: &str) -> Result<char, PostError> {
+    match name {
+        "A" => Ok('A'),
+        "B" => Ok('B'),
+        "C" => Ok('C'),
+        other => Err(PostError::UnsupportedRotaryAxisName(other.to_owned())),
+    }
+}
+
+/// Posts `plan` to G-code according to `compiled.manifest().dialect`.
+pub fn post_program(
+    compiled: &CompiledManifest,
+    plan: &PlannedJob,
+) -> Result<PostedProgram, PostError> {
+    if &plan.manifest_digest != compiled.digest() {
+        return Err(PostError::ManifestMismatch {
+            expected: compiled.digest().clone(),
+            got: plan.manifest_digest.clone(),
+        });
+    }
+
+    let manifest = compiled.manifest();
+    let dialect = &manifest.dialect;
+    match dialect.family {
+        DialectFamily::IsoRs274 => post_iso_rs274(compiled, plan),
+    }
+}
+
+fn post_iso_rs274(
+    compiled: &CompiledManifest,
+    plan: &PlannedJob,
+) -> Result<PostedProgram, PostError> {
+    let manifest = compiled.manifest();
+    let dialect = &manifest.dialect;
+    let rotary_letters: Vec<char> = manifest
+        .machine_profile
+        .rotary
+        .iter()
+        .map(|r| rotary_word_letter(&r.name))
+        .collect::<Result<_, _>>()?;
+
+    let mut out = String::new();
+    let _ = writeln!(out, "%");
+    let _ = writeln!(out, "(LIGHTSPEED HARNESS PROGRAM)");
+    let _ = writeln!(out, "(MANIFEST_SHA256: {})", compiled.digest());
+    let _ = writeln!(out, "(PLAN_SHA256: {})", plan.plan_digest);
+    let _ = writeln!(out, "(REVISION_SHA256: {})", manifest.revision);
+    let _ = writeln!(
+        out,
+        "(PROFILE_ID: {} VERSION: {})",
+        sanitize_comment_token(&manifest.machine_profile_id),
+        sanitize_comment_token(&manifest.machine_profile_version)
+    );
+    let _ = writeln!(
+        out,
+        "(DIALECT: {} POST_VERSION: {})",
+        sanitize_comment_token(&dialect.dialect_id),
+        sanitize_comment_token(&dialect.post_version)
+    );
+    let _ = writeln!(out, "G90 G21 G17 G94 G40 G49 G80");
+    let _ = writeln!(out, "{}", dialect.work_coordinate_code);
+
+    let mut active_tool: Option<u32> = None;
+    let mut active_rpm_word: Option<String> = None;
+    let mut last_coords: Option<Vec<String>> = None;
+
+    let format_coords = |x: f64, y: f64, z: f64, rotaries: &[f64]| -> Vec<String> {
+        let mut words = Vec::with_capacity(3 + rotary_letters.len());
+        words.push(format!("X{}", format_fixed(x, dialect.linear_decimals)));
+        words.push(format!("Y{}", format_fixed(y, dialect.linear_decimals)));
+        words.push(format!("Z{}", format_fixed(z, dialect.linear_decimals)));
+        for (&letter, &angle) in rotary_letters.iter().zip(rotaries) {
+            words.push(format!(
+                "{letter}{}",
+                format_fixed(angle, dialect.rotary_decimals)
+            ));
+        }
+        words
+    };
+
+    let home = manifest.home_position_part_mm;
+
+    for op in &plan.operations {
+        let _ = writeln!(out, "(OP: {})", sanitize_comment_token(&op.operation_id));
+        let rpm_str = format_fixed(op.spindle_rpm, dialect.spindle_decimals);
+
+        if active_tool != Some(op.tool_number) {
+            if active_tool.is_some() {
+                let _ = writeln!(out, "M05");
+                if dialect.use_tool_length_comp {
+                    let _ = writeln!(out, "G49");
+                }
+            }
+            let _ = writeln!(out, "T{} M06", op.tool_number);
+            if dialect.use_tool_length_comp {
+                let _ = writeln!(out, "G43 H{}", op.tool_number);
+            }
+            let _ = writeln!(out, "S{rpm_str} M03");
+            let home_words = format_coords(home.0, home.1, home.2, &op.home_joints.rotary_deg);
+            let _ = writeln!(out, "G00 {}", home_words.join(" "));
+            active_tool = Some(op.tool_number);
+            active_rpm_word = Some(rpm_str);
+            last_coords = Some(home_words);
+        } else if active_rpm_word.as_deref() != Some(rpm_str.as_str()) {
+            let _ = writeln!(out, "S{rpm_str} M03");
+            active_rpm_word = Some(rpm_str);
+        }
+
+        for mv in &op.moves {
+            let target_words = format_coords(
+                mv.end_part_tip_mm.0,
+                mv.end_part_tip_mm.1,
+                mv.end_part_tip_mm.2,
+                &mv.end_joints.rotary_deg,
+            );
+            if last_coords.as_ref() == Some(&target_words) {
+                return Err(PostError::SubResolutionMove {
+                    op_id: op.operation_id.clone(),
+                    move_index: mv.index,
+                });
+            }
+            match mv.kind {
+                PlannedMoveKind::RapidTraverse => {
+                    let _ = writeln!(out, "G00 {}", target_words.join(" "));
+                }
+                PlannedMoveKind::FeedCut => {
+                    let feed = mv.feed_mm_min.ok_or_else(|| PostError::MissingFeedRate {
+                        op_id: op.operation_id.clone(),
+                        move_index: mv.index,
+                    })?;
+                    let feed_str = format_fixed(feed, dialect.feed_decimals);
+                    let _ = writeln!(out, "G01 {} F{feed_str}", target_words.join(" "));
+                }
+            }
+            last_coords = Some(target_words);
+        }
+    }
+
+    let _ = writeln!(out, "M05");
+    if dialect.use_tool_length_comp {
+        let _ = writeln!(out, "G49");
+    }
+    let _ = writeln!(out, "M30");
+    let _ = writeln!(out, "%");
+
+    let line_count = out.lines().count();
+    let program_digest = Digest::of(out.as_bytes());
+    Ok(PostedProgram {
+        manifest_digest: compiled.digest().clone(),
+        plan_digest: plan.plan_digest.clone(),
+        program_digest,
+        dialect_id: dialect.dialect_id.clone(),
+        post_version: dialect.post_version.clone(),
+        line_count,
+        text: out,
+    })
+}

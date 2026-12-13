@@ -355,3 +355,34 @@ class Cli(HubCase):
             attempts = [t["attempt"] for t in self.hub.experiment("e1")["trials"] if t["arm"] == arm]
             self.assertEqual(attempts, list(range(1, len(attempts) + 1)))
             self.assertLessEqual(len(attempts), 3)
+
+    def test_trial_command_env_is_scrubbed_and_ledger_keeps_failure_detail(self):
+        env_check = (
+            "import json, os, sys; "
+            "leaked = [k for k in ('LSH_ROOT', 'LSH_TENANT', 'LSH_SECRET_TOKEN') if k in os.environ]; "
+            "assert not leaked, f'leaked env: {leaked}'; "
+            "raise SystemExit(3)"
+        )
+        old_env = {k: os.environ.get(k) for k in ("LSH_ROOT", "LSH_TENANT", "LSH_SECRET_TOKEN")}
+        os.environ["LSH_ROOT"] = str(self.root)
+        os.environ["LSH_TENANT"] = "acme"
+        os.environ["LSH_SECRET_TOKEN"] = "super-secret"
+        try:
+            code, out = self.run_plan(
+                {}, run={"id": "scrubbed"}, trial_command=[sys.executable, "-c", env_check]
+            )
+        finally:
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        self.assertEqual(code, 1, out)
+        self.assertIn("trial command exited 3", out["error"])
+        attempt, = self.hub.show_run("scrubbed")["attempts"]["trial"]
+        self.assertIn("trial command exited 3", attempt["finish"]["reason"])
+
+    def test_malformed_spec_in_plan_returns_json_error(self):
+        code, out = self.run_plan({}, spec=[])
+        self.assertEqual(code, 1, out)
+        self.assertIn("spec must be an object", out["error"])

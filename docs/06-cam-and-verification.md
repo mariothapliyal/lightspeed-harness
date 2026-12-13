@@ -1,12 +1,14 @@
 ---
 title: "Harness: CAM and verification"
 status: Current
-last_updated_utc: "2026-11-27"
+last_updated_utc: "2026-12-09"
 ---
 
 # CAM and verification
 
 This is where a mistake costs a cutter, a spindle or an injury. The pipeline follows camlib's design because it is the only code in the archive built around that fact. It applies to every axis mode, from 3-axis to simultaneous 5-axis.
+
+**Built so far (`crates/harness-cam`):** Stages 1 through 9 are implemented as a pure-Rust library crate on top of `harness-kinematics` and `harness-cutting`: canonical `JobManifest` compilation with zero defaults (`manifest.rs`), 3-axis `Face`, `PocketRect`, `ContourRect` and single/peck `Drill` planners with separated Z/XY rapids (`plan.rs`), move-by-move stock and collision/limit/cutting-physics verification (`verify.rs`), explicit ISO 6983 / RS-274 G-code posting with embedded recipe digests (`post.rs`), an independent G-code lexer/modal decoder, plan comparator and Stage 8 stock re-verifier (`decode.rs`), and the eight-condition hard release gate (`gate.rs`). Not built yet: hub/CLI command wiring, side-by-side camlib comparator jobs, 4/5-axis strategies (steps 5–8), and real machine or controller qualification.
 
 ## Pipeline
 
@@ -73,4 +75,4 @@ Each step produces evidence stored against the profile version. A changed profil
 
 Cutting data is declared per tool, material and machine, with its source: maker's data, our own trial, or inferred. Measured results from MHS (spindle load, cycle time, tool wear) and inspection update the data through a reviewed process, not automatically. The quoting engine's learning modules already separate real from simulated evidence; the harness keeps that separation.
 
-The arithmetic that links these values is built in `crates/harness-cutting`: surface speed, chip load, maximum and mean chip thickness, material removal rate, cutting power, spindle torque, and tool tip deflection as a stepped cantilever. It keeps the revolution-averaged force (for power and torque) apart from the per-tooth peak force (for deflection and holding loads), and it accepts a specific cutting force only once it is corrected to the cut's mean chip thickness. It holds no material or tool data, and it has not been checked against a measured cut.
+The arithmetic that links these values is built in `crates/harness-cutting`: surface speed, chip load, maximum and mean chip thickness, material removal rate, cutting power, spindle torque, and tool tip deflection as a stepped cantilever. It keeps the revolution-averaged force (for power and torque) apart from the per-tooth peak force (for deflection and holding loads), and it accepts a specific cutting force only once it is corrected to the cut's mean chip thickness. `crates/harness-cam` evaluates these checks per milling operation against declared spindle power, spindle torque and optional tool deflection limits. It holds no material or tool data, and it has not been checked against a measured cut.

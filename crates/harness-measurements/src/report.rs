@@ -62,6 +62,24 @@ pub struct Metric {
     /// Where in the file the value was read: a CSV line and column, or a JSON
     /// pointer (RFC 6901).
     pub location: String,
+    /// Measurement uncertainty (±, in the metric's unit), when stated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uncertainty: Option<f64>,
+    /// Nominal or target value (in the metric's unit), when stated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nominal: Option<f64>,
+    /// Upper tolerance deviation from nominal (in the metric's unit), when stated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upper_tol: Option<f64>,
+    /// Lower tolerance deviation from nominal (in the metric's unit), when stated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lower_tol: Option<f64>,
+    /// Feature identifier (for example a hole or wall id), when stated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feature: Option<String>,
+    /// Datum label or datum reference frame, when stated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub datum: Option<String>,
 }
 
 impl Metric {
@@ -93,6 +111,9 @@ pub struct Report {
     /// artifact store files it under.
     pub source_sha256: String,
     pub metrics: Vec<Metric>,
+    /// File-level comments or notes preserved from the source report.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 impl Report {
@@ -116,6 +137,27 @@ impl Report {
         }
     }
 
+    /// The metric called `name` for one named `sample`.
+    pub fn get_sample(&self, name: &str, sample: &str) -> Result<&Metric, LookupError> {
+        let mut has_name = false;
+        for metric in &self.metrics {
+            if metric.name == name {
+                has_name = true;
+                if metric.sample.as_deref() == Some(sample) {
+                    return Ok(metric);
+                }
+            }
+        }
+        if has_name {
+            Err(LookupError::MissingSample {
+                name: name.to_string(),
+                sample: sample.to_string(),
+            })
+        } else {
+            Err(LookupError::Missing(name.to_string()))
+        }
+    }
+
     /// The one metric called `name`, converted to `unit`.
     pub fn value_in(&self, name: &str, unit: Unit) -> Result<f64, LookupError> {
         self.get(name)?.value_in(unit)
@@ -136,6 +178,7 @@ impl Report {
 pub(crate) struct Parsed {
     pub kind: Option<MetricKind>,
     pub metrics: Vec<Metric>,
+    pub notes: Vec<String>,
 }
 
 pub(crate) fn finite(name: &str, location: &str, value: f64, text: &str) -> Result<f64, ReadError> {
@@ -148,6 +191,34 @@ pub(crate) fn finite(name: &str, location: &str, value: f64, text: &str) -> Resu
             text: text.to_string(),
         })
     }
+}
+
+pub(crate) fn validate_metrology(
+    name: &str,
+    location: &str,
+    uncertainty: Option<f64>,
+    lower_tol: Option<f64>,
+    upper_tol: Option<f64>,
+) -> Result<(), ReadError> {
+    if let Some(u) = uncertainty {
+        if u < 0.0 {
+            return Err(ReadError::BadValue {
+                name: name.to_string(),
+                location: location.to_string(),
+                text: format!("uncertainty {u} must be >= 0"),
+            });
+        }
+    }
+    if let (Some(lo), Some(hi)) = (lower_tol, upper_tol) {
+        if lo > hi {
+            return Err(ReadError::BadValue {
+                name: name.to_string(),
+                location: location.to_string(),
+                text: format!("lower_tol ({lo}) exceeds upper_tol ({hi})"),
+            });
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn unit(name: &str, location: &str, text: &str) -> Result<Unit, ReadError> {
@@ -203,6 +274,7 @@ fn finish(
         format,
         source_sha256,
         metrics: parsed.metrics,
+        notes: parsed.notes,
     })
 }
 
