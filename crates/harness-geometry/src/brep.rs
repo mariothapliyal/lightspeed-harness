@@ -1053,8 +1053,8 @@ fn round_all_the_way(
     // still cover more than five eighths of a turn: a keyway or a slit along a bore leaves most
     // of it, while a half-round cove or groove covers half a turn or less. A cove of any depth
     // never goes round: its long edges open onto the one flat face it is cut into, with its axis
-    // behind that face. Only the edges alongside where the other face meets the bore count, so a
-    // relief elsewhere along it does not open it there.
+    // behind that face. It is open only if some edge runs alongside where the other face meets
+    // it, so a relief elsewhere along it does not open it there.
     let height = |p: Vec3| dot(sub(p, frame.origin), axis);
     let (mut low, mut high) = (f64::NEG_INFINITY, f64::INFINITY);
     if let Some(edge) = meeting {
@@ -1074,6 +1074,7 @@ fn round_all_the_way(
     let mut joined = false;
     let mut open: Vec<(f64, f64)> = Vec::new();
     let mut onto: HashSet<usize> = HashSet::new();
+    let mut near = false;
     for at in &bore {
         let Some(face) = faces.get(*at) else {
             return false;
@@ -1093,10 +1094,10 @@ fn round_all_the_way(
                 continue;
             }
             let (a, b) = (height(step.from), height(step.to));
-            if a.max(b) < low - tol || a.min(b) > high + tol {
-                continue;
+            if a.max(b) >= low - tol && a.min(b) <= high + tol {
+                near = true;
+                onto.extend(users.iter().filter(|other| !bore.contains(other)));
             }
-            onto.extend(users.iter().filter(|other| !bore.contains(other)));
             // The face lies to the left of its edge, seen from the side its normal points to.
             let angle = frame.angle(step.from);
             let radial = add(scale(frame.x, angle.cos()), scale(frame.y, angle.sin()));
@@ -1108,7 +1109,7 @@ fn round_all_the_way(
             open.push((angle.rem_euclid(TAU), side.signum()));
         }
     }
-    if open.is_empty() {
+    if open.is_empty() || !near {
         return joined || meeting.is_some();
     }
     let planes: Vec<(&Frame, f64)> = onto

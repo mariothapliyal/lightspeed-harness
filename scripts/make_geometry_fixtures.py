@@ -292,6 +292,22 @@ PARTS = {
     )
     .cut(cq.Workplane("XZ", origin=(0, 30, -3.2)).circle(3).extrude(60))
     .cut(cq.Workplane("XY", origin=(0, 0, -5.2)).box(2, 60, 4)),
+    # The keyed block with its underside edges along X bevelled 12 mm, so the bore comes out on
+    # slopes, and the keyway ending at a slant across the point, its one side stopping 8 mm short
+    # of the point and the other 8 mm past it: the bore still closes the point.
+    "drill_point_slant_keyed_crossed": cq.Workplane("XY")
+    .box(50, 50, 25, centered=(True, True, False))
+    .translate((0, 0, -10))
+    .edges("|X and <Z")
+    .chamfer(12)
+    .cut(
+        cq.Workplane("XY")
+        .circle(5)
+        .extrude(16)
+        .union(cq.Solid.makeCone(5, 0, 5 / math.tan(math.radians(59)), cq.Vector(0, 0, 0), cq.Vector(0, 0, -1)))
+    )
+    .cut(cq.Workplane("XZ", origin=(0, 30, -3.2)).circle(3).extrude(60))
+    .cut(cq.Workplane("XY", origin=(0, 0, -7.2)).polyline([(-1, -30), (1, -30), (1, 8), (-1, -8)]).close().extrude(4)),
     # A 60 x 50 x 30 mm block with the same drilled point crossed by a 3 mm hole along X, slit
     # 0.5 mm wide from the hole down through the underside: the slit hole still closes the point.
     "drill_point_slit_crossed": cq.Workplane("XY")

@@ -929,6 +929,11 @@ fn a_drill_point_crossed_by_a_keyed_bore_stays_closed() {
 }
 
 #[test]
+fn a_drill_point_crossed_by_a_bore_whose_keyway_ends_at_a_slant_stays_closed() {
+    drill_points_stay_closed("drill_point_slant_keyed_crossed.step", 1);
+}
+
+#[test]
 fn a_drill_point_crossed_by_a_slit_hole_stays_closed() {
     drill_points_stay_closed("drill_point_slit_crossed.step", 1);
 }
