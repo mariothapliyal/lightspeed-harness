@@ -146,6 +146,7 @@ def report(raw: Any, source: str, sha256: str = SPECIFY_PMI_SHA256) -> dict:
          **({"faces": row["faces"]} if row.get("faces") else {})}
         for row in rows if isinstance(row, dict) and row.get("state") == "gap" and row.get("open")
     ]
+    sinks = [feature for feature in raw.get("features") or [] if feature.get("family") == "countersinks"]
     seen_q = {q["id"] for q in questions}
     for extra in extra_questions:
         if extra["id"] not in seen_q:
@@ -155,13 +156,18 @@ def report(raw: Any, source: str, sha256: str = SPECIFY_PMI_SHA256) -> dict:
         "evidence": "advisory",
         "engine": engine(sha256),
         "source_sha256": source,
-        "holes": [hole(feature) for feature in raw.get("features") or [] if feature.get("family") == "holes"],
+        "holes": [hole(feature, face_table(raw), sinks) for feature in raw.get("features") or []
+                  if feature.get("family") == "holes"],
         "hole_patterns": {feature.get("id"): list(feature.get("members") or [])
                           for feature in raw.get("features") or [] if feature.get("family") == "hole_patterns"},
         "existing_pmi": raw.get("existing") or [],
         "requirements": drafts,
         "questions": questions,
     }
+
+
+def face_table(raw: dict) -> dict[int, dict]:
+    return {face["id"]: face for face in raw.get("faces") or [] if isinstance(face, dict) and "id" in face}
 
 
 def positive(value: Any, what: str) -> float:
@@ -171,7 +177,11 @@ def positive(value: Any, what: str) -> float:
     return number
 
 
-def hole(feature: dict) -> dict:
+def hole(feature: dict, faces: dict[int, dict] | None = None, sinks: list[dict] | None = None) -> dict:
+    """A hole as the hub records it. `faces` is the analysis's face table, which says which end of the
+    hole each recess and countersink face is at; without it every one is taken to be at the rim.
+    `sinks` are the analysis's countersink features: Specify PMI gives a hole one countersink, so a
+    different one at the other end of a through hole comes only as a countersink feature there."""
     record = feature.get("record") or {}
     axis = vector(record.get("axis"), "hole axis")
     if math.dist(axis, (0, 0, 0)) == 0:
@@ -183,12 +193,106 @@ def hole(feature: dict) -> dict:
         "through": record.get("bottom") == "through",
         "axis_point_mm": vector(record.get("location"), "hole location"),
         "axis_direction": axis,
-        "recesses": [
-            {"kind": kind, "diameter_mm": positive(recess.get("diameter"), f"{kind} diameter"),
-             "depth_mm": positive(recess.get("depth"), f"{kind} depth")}
-            for kind in ("cbore", "spotface") if isinstance(recess := record.get(kind), dict)
-        ],
+        "recesses": recesses(record, faces),
+        "countersinks": countersinks(record, faces) + [
+            sink for other in sinks or []
+            if record.get("bottom") == "through" and at_an_end(record, other, faces) and not set(other.get("faces") or []) & set(own_sink_faces(record))
+            for sink in countersinks(
+                {**record, "csink": {**(other.get("record") or {}), "faces": other.get("faces") or []}}, faces)],
     }
+
+
+def own_sink_faces(record: dict) -> list:
+    csink = record.get("csink")
+    return (csink.get("faces") or []) if isinstance(csink, dict) else []
+
+
+def at_an_end(record: dict, sink: dict, faces: dict[int, dict] | None = None,
+              tol: float = 1e-3, slack: float = 0.05) -> bool:
+    """Whether the countersink feature `sink` opens one end of the hole: on its axis, pointing into
+    the hole from that end (Specify PMI points a countersink's axis from its wide end to its narrow
+    end, so one opening the next hole along across a gap points away from this one), no further beyond that end than its own depth, and sunk round a drill of the widest recess at
+    that end (a land), or of the bore where that end has none, give or take `slack` mm for the sizes
+    Specify PMI rounds. The hole's stated depth is its bore alone, so its far end is past its recesses
+    too."""
+    stated = sink.get("record") or {}
+    try:
+        own = recesses(record, faces)
+        drill = finite(stated.get("drill_diameter"), "countersink drill diameter")
+        bore = finite(record.get("diameter"), "hole diameter")
+        axis = unit(vector(record.get("axis"), "hole axis"))
+        other = unit(vector(stated.get("axis"), "countersink axis"))
+        rim = vector(record.get("location"), "hole location")
+        at = vector(stated.get("location"), "countersink location")
+        depth = finite(record.get("depth"), "hole depth") + sum(r["depth_mm"] for r in own)
+        reach = finite(stated.get("depth"), "countersink depth") + slack
+    except SpecifyPmiError:
+        return False
+    if not axis or not other:
+        return False
+    facing = sum(a * b for a, b in zip(axis, other))
+    if abs(facing) < 1 - 1e-9:
+        return False
+    offset = [a - r for a, r in zip(at, rim)]
+    along = sum(o * a for o, a in zip(offset, axis))
+    if math.dist(offset, [along * a for a in axis]) > tol:
+        return False
+
+    def sunk_round(end: str) -> bool:
+        return abs(drill - max((r["diameter_mm"] for r in own if r["end"] == end), default=bore)) <= slack
+
+    return ((facing > 0 and abs(along) <= reach and sunk_round("near"))
+            or (facing < 0 and abs(along - depth) <= reach and sunk_round("far")))
+
+
+def ends(record: dict, part: dict, faces: dict[int, dict] | None) -> list[str]:
+    """Which ends of the hole `part` (a recess or countersink) has faces at. Specify PMI states one at both
+    ends of a through hole once, listing a face at each end; a face whose middle lies beyond the middle of
+    the bore, down the axis from the rim, is at the far end. Two faces at one end (a cylinder exported in
+    halves) are one part."""
+    ids = part.get("faces") or []
+    if faces is None or not ids:
+        return ["near"]
+    direction = unit(vector(record.get("axis"), "hole axis")) or [0.0, 0.0, 0.0]
+    rim = vector(record.get("location"), "hole location")
+
+    def down(id_: Any) -> float:
+        face = faces.get(id_)
+        if face is None:
+            raise SpecifyPmiError(f"face {id_} is not in the analysis")
+        middle = vector(face.get("centroid"), f"face {id_} centroid")
+        return sum((m - r) * d for m, r, d in zip(middle, rim, direction))
+
+    bore = [down(id_) for id_ in record.get("bore_faces") or []]
+    middle = sum(bore) / len(bore) if bore else finite(record.get("depth"), "hole depth") / 2
+    found = {"far" if down(id_) > middle else "near" for id_ in ids}
+    return [end for end in ("near", "far") if end in found]
+
+
+def recesses(record: dict, faces: dict[int, dict] | None = None) -> list[dict]:
+    """Every cylindrical recess of a hole: its spotface, counterbore and each wider step above them at
+    the rim, and each step Specify PMI names at the far end."""
+    found = [(kind, recess) for kind in ("cbore", "spotface") if isinstance(recess := record.get(kind), dict)]
+    found += [(f"step{n}", step) for n, step in enumerate(record.get("outer_steps") or [], 1) if isinstance(step, dict)]
+    far = [(f"far_step{n}", step) for n, step in enumerate(record.get("far_steps") or [], 1) if isinstance(step, dict)]
+    out = []
+    for kind, recess in found + far:
+        size = {"kind": kind, "diameter_mm": positive(recess.get("diameter"), f"{kind} diameter"),
+                "depth_mm": positive(recess.get("depth"), f"{kind} depth")}
+        at = ["far"] if kind.startswith("far_") else ends(record, recess, faces)
+        out += [{**size, "end": end} for end in at]
+    return out
+
+
+def countersinks(record: dict, faces: dict[int, dict] | None = None) -> list[dict]:
+    """A hole's countersink, once for each end it is at."""
+    csink = record.get("csink")
+    if not isinstance(csink, dict):
+        return []
+    size = {"major_diameter_mm": positive(csink.get("major_diameter"), "countersink diameter"),
+            "included_angle_deg": finite(csink.get("included_angle"), "countersink angle"),
+            "depth_mm": positive(csink.get("depth"), "countersink depth")}
+    return [{**size, "end": end} for end in ends(record, csink, faces)]
 
 
 def _parse_ra_length(value: str) -> dict | None:
@@ -302,16 +406,25 @@ def same_axis(a: dict, b: dict, tol: float) -> bool:
 
 
 def pieces(pmi: dict) -> list[dict]:
-    """A hole's cylinders from its rim, widest first: any spotface, counterbore, then the bore below them."""
+    """A hole's cylinders in order down its axis from the rim: the recesses at the rim widest first, the
+    bore, then any recesses at the far end, narrowest first. A countersink is a cone, not one of them."""
     direction = unit(pmi["axis_direction"]) or [0.0, 0.0, 0.0]
     down, out = 0.0, []
-    for recess in sorted(pmi.get("recesses", []), key=lambda r: -r["diameter_mm"]):
-        out.append({"id": f"{pmi['id']}:{recess['kind']}", "diameter_mm": recess["diameter_mm"], "through": True,
-                    "axis_point_mm": [p + d * down for p, d in zip(pmi["axis_point_mm"], direction)],
-                    "axis_direction": pmi["axis_direction"], "length_mm": recess["depth_mm"]})
-        down += recess["depth_mm"]
-    out.append({**pmi, "axis_point_mm": [p + d * down for p, d in zip(pmi["axis_point_mm"], direction)],
-                "length_mm": pmi["depth_mm"]})
+
+    def piece(id_: str, diameter: float, length: float, **rest: Any) -> None:
+        nonlocal down
+        out.append({"id": id_, "diameter_mm": diameter, "through": True, "axis_direction": pmi["axis_direction"],
+                    **rest, "axis_point_mm": [p + d * down for p, d in zip(pmi["axis_point_mm"], direction)],
+                    "length_mm": length})
+        down += length
+
+    near = [r for r in pmi.get("recesses", []) if r.get("end", "near") == "near"]
+    far = [r for r in pmi.get("recesses", []) if r.get("end") == "far"]
+    for recess in sorted(near, key=lambda r: -r["diameter_mm"]):
+        piece(f"{pmi['id']}:{recess['kind']}", recess["diameter_mm"], recess["depth_mm"])
+    piece(pmi["id"], pmi["diameter_mm"], pmi["depth_mm"], through=pmi["through"])
+    for recess in sorted(far, key=lambda r: r["diameter_mm"]):
+        piece(f"{pmi['id']}:{recess['kind']}:far", recess["diameter_mm"], recess["depth_mm"])
     return out
 
 
@@ -498,7 +611,15 @@ def describe_pmi(entry: dict) -> str:
 def describe_hole(hole_: dict) -> str:
     x, y, z = (round(v, 3) + 0.0 for v in hole_["axis_point_mm"])
     through = " through" if hole_["through"] else ""
-    return f"the Ø{hole_['diameter_mm']:g} hole {hole_['depth_mm']:g} deep{through} at ({x:g}, {y:g}, {z:g})"
+    said = f"the Ø{hole_['diameter_mm']:g} hole {hole_['depth_mm']:g} deep{through} at ({x:g}, {y:g}, {z:g})"
+    for recess in hole_.get("recesses", []):
+        far = " at the far end" if recess.get("end") == "far" else ""
+        said += f", recessed Ø{recess['diameter_mm']:g} x {recess['depth_mm']:g}{far}"
+    for sink in hole_.get("countersinks", []):
+        far = " at the far end" if sink.get("end") == "far" else ""
+        said += (f", countersunk Ø{sink['major_diameter_mm']:g} x {sink['included_angle_deg']:g}°"
+                 f" {sink['depth_mm']:g} deep{far}")
+    return said
 
 
 def hole_faces(hole_id: str) -> set[int]:
