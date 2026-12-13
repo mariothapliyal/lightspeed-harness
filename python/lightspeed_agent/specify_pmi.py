@@ -481,7 +481,8 @@ def slot(requirement: dict) -> str | None:
         return requirement["kind"]
     if requirement["kind"] == "note" and requirement["text"].startswith("general tolerance:"):
         return "general tolerance"
-    if requirement["kind"] == "note" and requirement["text"].startswith("surface finish:"):
+    if (requirement["kind"] == "note" and requirement["text"].startswith("surface finish:")
+            and re.search(r"\d", requirement["text"])):
         return "surface_finish"
     return None
 
