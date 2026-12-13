@@ -35,7 +35,7 @@ MAX_REPORT_BYTES = 32 * 1024 * 1024
 MATCH_TOL_MM = 0.01
 PARALLEL_TOL = 1e-6
 
-_RA_PATTERN = re.compile(r"^Ra\s+([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)(?:\s*(.+?))?$")
+_RA_PATTERN = re.compile(r"^Ra\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)(?:\s*(.+?))?$")
 _RA_UNITS: dict[str, tuple[str, float]] = {
     "um": ("um", 1.0),
     "µm": ("um", 1.0),
