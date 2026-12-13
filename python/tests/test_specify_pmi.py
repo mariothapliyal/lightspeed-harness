@@ -279,6 +279,17 @@ class Quote(unittest.TestCase):
         self.assertNotEqual(specify_pmi.describe_feature("hole_patterns.set:7.14", part(6.0)), first)
         self.assertIsNone(specify_pmi.describe_feature("planes:0-5", part(5.0)))
 
+    def test_a_unitless_finish_is_the_part_finish_and_its_unit_question_names_it(self):
+        self.assertEqual(specify_pmi.slot({"kind": "note", "text": "surface finish: Ra 1.6"}), "surface_finish")
+        question = {"id": "part.surface_finish_unit", "suggestion": None}
+
+        def result(value):
+            return {"requirements": [{"stated": {"key": "surface_finish", "value": value}}]}
+
+        first = specify_pmi.question_about(question, result("Ra 1.6"))
+        self.assertEqual(first, "the surface finish 'Ra 1.6'")
+        self.assertNotEqual(specify_pmi.question_about(question, result("Ra 3.2")), first)
+
 
 class CrossCheck(unittest.TestCase):
     def test_the_same_hole_seen_from_either_end_agrees(self):

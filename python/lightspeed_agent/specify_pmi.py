@@ -481,7 +481,17 @@ def slot(requirement: dict) -> str | None:
         return requirement["kind"]
     if requirement["kind"] == "note" and requirement["text"].startswith("general tolerance:"):
         return "general tolerance"
+    if requirement["kind"] == "note" and requirement["text"].startswith("surface finish:"):
+        return "surface_finish"
     return None
+
+
+def question_about(question: dict, result: dict) -> str | None:
+    """What a question is about, named so that a revision stating something else is asked again."""
+    if question["id"] == "part.surface_finish_unit":
+        stated = [d["stated"]["value"] for d in result["requirements"] if d["stated"]["key"] == "surface_finish"]
+        return f"the surface finish {', '.join(map(repr, stated))}" if stated else None
+    return describe_feature(question["id"].split(":", 1)[-1], result, question.get("faces"))
 
 
 def record(hub: Any, binary: Path, revision: str, step: Path, *, sha256: str = SPECIFY_PMI_SHA256,
@@ -555,7 +565,7 @@ def record(hub: Any, binary: Path, revision: str, step: Path, *, sha256: str = S
         said = f"Specify PMI {SPECIFY_PMI_VERSION} found no answer to {question['id']} in the file"
         if question["suggestion"]:
             said += f"; it suggests {question['suggestion']!r}, a tool suggestion and not a requirement"
-        about = describe_feature(question["id"].split(":", 1)[-1], result, question.get("faces"))
+        about = question_about(question, result)
         about = f" for {about}" if about else ""
         ask(f"The file does not state {question['id']}{about}.", said)
     for hole_id in check["only_specify_pmi"] + check["only_reader"]:
