@@ -90,8 +90,16 @@ struct PartPage: View {
         .animation(.easeOut(duration: 0.16), value: step)
         // The step left last time on this revision comes back (after a theme change too); a
         // revision opened fresh starts at the first step that has not passed.
-        .onAppear { step = store.keptSteps[revision.id] ?? suggestedStep(part: part, revision: revision) }
+        .onAppear {
+            step = store.keptSteps[revision.id] ?? suggestedStep(part: part, revision: revision)
+            // Kept at once, not only after a change, so a theme change reopens on the step shown.
+            store.keptSteps[revision.id] = step
+        }
         .onChange(of: step) { store.keptSteps[revision.id] = $0 }
+        // Another revision shown from the menu keeps the step on screen.
+        .onChange(of: revision.id) { newID in
+            if store.keptSteps[newID] == nil { store.keptSteps[newID] = step }
+        }
     }
 
     @ViewBuilder
@@ -203,7 +211,11 @@ private struct PartHeader: View {
                 .buttonStyle(GhostButtonStyle())
             Menu {
                 Button("Add a revision from a new file…") { store.importRequest = ImportRequest(existingPart: part.id) }
-                Button("Cross-check with an STL export…") { meshPrompt = true }
+                if isLatest {
+                    Button("Cross-check with an STL export…") { meshPrompt = true }
+                } else {
+                    Button("Cross-check: switch to the latest revision first") {}.disabled(true)
+                }
                 Divider()
                 Button("Reveal stored geometry in Finder") { revealGeometry() }
                 Button("Copy revision identifier") { copyToPasteboard(revision.id) }
@@ -492,6 +504,9 @@ private struct PartRail: View {
                     ForEach(Array(findings.prefix(8).enumerated()), id: \.offset) { _, item in
                         AlertRow(text: item.0, tone: item.1 == .neutral ? .accent : item.1, detail: item.2)
                     }
+                    if findings.count > 8 {
+                        Text("and \(findings.count - 8) more").font(Typeface.caption).foregroundStyle(Palette.tertiary)
+                    }
                 }
             }
         }
@@ -553,17 +568,9 @@ private struct CrossCheckSheet: View {
             LabeledField(label: "STL export unit · required") {
                 STLUnitPicker(selection: $unit)
             }
-            HStack {
-                Spacer()
-                Button("Cancel") { dismiss() }.buttonStyle(GhostButtonStyle()).keyboardShortcut(.cancelAction)
-                Button("Cross-check") {
-                    guard let file, let unit else { return }
-                    dismiss()
-                    Task { await store.crossCheck(revision, mesh: file, unit: unit) }
-                }
-                .buttonStyle(AccentButtonStyle())
-                .keyboardShortcut(.defaultAction)
-                .disabled(file == nil || unit == nil)
+            SheetActions(title: "Cross-check", systemImage: "arrow.triangle.2.circlepath", enabled: file != nil && unit != nil) {
+                guard let file, let unit else { return false }
+                return await store.crossCheck(revision, mesh: file, unit: unit)
             }
         }
         .padding(24)

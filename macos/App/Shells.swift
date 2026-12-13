@@ -14,6 +14,8 @@ struct NavItem: Identifiable {
         NavItem(route: .products, title: "Products", icon: "shippingbox"),
         NavItem(route: .quotes, title: "Quotes", icon: "doc.text"),
         NavItem(route: .shop, title: "Shop", icon: "gearshape.2"),
+        NavItem(route: .tools, title: "Tools", icon: "wrench.and.screwdriver"),
+        NavItem(route: .jobs, title: "Jobs", icon: "list.bullet.clipboard"),
         NavItem(route: .research, title: "Research", icon: "flask"),
         NavItem(route: .activity, title: "Log", icon: "list.bullet.rectangle")
     ]
@@ -22,6 +24,8 @@ struct NavItem: Identifiable {
     func isSelected(in store: WorkspaceStore) -> Bool {
         if case .part = store.route { return route == .parts }
         if case .product = store.route { return route == .products }
+        if case .tool = store.route { return route == .tools }
+        if case .job = store.route { return route == .jobs }
         return store.route == route
     }
 }
@@ -32,16 +36,33 @@ struct TopTabsBar: View {
     @EnvironmentObject private var store: WorkspaceStore
 
     var body: some View {
+        // Nine tabs do not fit beside the name and the tenant at the narrowest window,
+        // so the name goes first, then the tenant label, before any tab is cut short.
+        ViewThatFits(in: .horizontal) {
+            bar(brand: true, identity: true, spacing: 22)
+            bar(brand: false, identity: true, spacing: 22)
+            bar(brand: false, identity: false, spacing: 16)
+        }
+        .frame(height: 50)
+        .background(Palette.sidebar)
+        .overlay(alignment: .bottom) { Rectangle().fill(Palette.text).frame(height: 1) }
+    }
+
+    private func bar(brand: Bool, identity: Bool, spacing: CGFloat) -> some View {
         HStack(spacing: 26) {
             Color.clear.frame(width: 62, height: 1)
-            Text("LIGHTSPEED HARNESS").font(Typeface.mono(11.5, .semibold)).tracking(1.6).foregroundStyle(Palette.text)
-            HStack(spacing: 22) {
+            if brand {
+                Text("LIGHTSPEED HARNESS").font(Typeface.mono(11.5, .semibold)).tracking(1.6).foregroundStyle(Palette.text)
+                    .lineLimit(1).fixedSize()
+            }
+            HStack(spacing: spacing) {
                 ForEach(NavItem.all) { item in
                     let selected = item.isSelected(in: store)
                     Button { store.route = item.route } label: {
                         Text(item.title)
                             .font(Typeface.ui(13, selected ? .medium : .regular))
                             .foregroundStyle(selected ? Palette.text : Palette.secondary)
+                            .lineLimit(1).fixedSize()
                             .padding(.vertical, 15)
                             .contentShape(Rectangle())
                             .overlay(alignment: .bottom) {
@@ -52,16 +73,13 @@ struct TopTabsBar: View {
                     .accessibilityAddTraits(selected ? .isSelected : [])
                 }
             }
-            Spacer()
+            Spacer(minLength: 0)
             BusyIndicator()
-            MonoLabel("\(store.tenant) · \(store.actor)")
+            if identity { MonoLabel("\(store.tenant) · \(store.actor)").lineLimit(1).fixedSize() }
             LedgerButton()
             ImportButton()
         }
         .padding(.trailing, 24)
-        .frame(height: 50)
-        .background(Palette.sidebar)
-        .overlay(alignment: .bottom) { Rectangle().fill(Palette.text).frame(height: 1) }
     }
 }
 
@@ -128,6 +146,11 @@ struct RibbonBar: View {
         return !store.isBusy(key(revision))
     }
 
+    /// Why a tool that needs an open revision is off, for its help text.
+    private func why(_ key: (RevisionRecord) -> String) -> String {
+        revision == nil ? "Open a part first." : "This is already running."
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 2) {
@@ -153,31 +176,37 @@ struct RibbonBar: View {
             HStack(alignment: .top, spacing: 0) {
                 group("File") {
                     tool("Import", "square.and.arrow.down") { store.importRequest = ImportRequest() }
-                    tool("Revision", "doc.badge.plus", enabled: revision != nil) {
+                    tool("Revision", "doc.badge.plus", enabled: revision != nil, reason: "Open a part first.") {
                         if let revision { store.importRequest = ImportRequest(existingPart: revision.part) }
                     }
                 }
                 group("Measure") {
-                    tool("Inspect", "viewfinder", enabled: ready { "inspect:\($0.id)" }) {
+                    tool("Inspect", "viewfinder", enabled: ready { "inspect:\($0.id)" }, reason: why { "inspect:\($0.id)" }) {
                         if let revision { Task { await store.inspect(revision.id) } }
                     }
                 }
                 group("Make") {
-                    tool("Run DFM", "gearshape.2", enabled: ready { "dfm:\($0.id)" } && hasStepModel && !store.profiles.isEmpty) {
+                    tool("Run DFM", "gearshape.2", enabled: ready { "dfm:\($0.id)" } && hasStepModel && !store.profiles.isEmpty,
+                         reason: revision == nil ? "Open a part first."
+                             : (!hasStepModel ? "Needs a STEP model of this revision."
+                                : (store.profiles.isEmpty ? "Declare a machine in Shop first." : "This is already running."))) {
                         if let revision { Task { await store.checkDFM(revision.id) } }
                     }
-                    tool("Options", "list.bullet.indent", enabled: ready { "options:\($0.id)" }) {
+                    tool("Options", "list.bullet.indent", enabled: ready { "options:\($0.id)" }, reason: why { "options:\($0.id)" }) {
                         if let revision { Task { await store.proposeOptions(revision.id) } }
                     }
                 }
                 group("Commercial") {
-                    tool("Quote", "doc.text", enabled: ready { "quote:\($0.id)" }) {
-                        if let revision { Task { await store.requestQuote(revision.id, quantity: revision.quantity) } }
+                    tool("Quote", "doc.text", enabled: ready { "quote:\($0.id)" }, reason: why { "quote:\($0.id)" }) {
+                        if let revision {
+                            let quantity = Format.quoteQuantity(typed: store.keptQuantities[revision.id], revision: revision.quantity)
+                            Task { await store.requestQuote(revision.id, quantity: quantity) }
+                        }
                     }
                     tool("Quotes", "tray.full") { store.route = .quotes }
                 }
                 group("Ledger", last: true) {
-                    tool("Verify", "checkmark.shield", enabled: !store.isBusy("verify")) { Task { await store.verify() } }
+                    tool("Verify", "checkmark.shield", enabled: !store.isBusy("verify"), reason: "This is already running.") { Task { await store.verify() } }
                     tool("Reveal", "folder") { store.revealDataFolder() }
                 }
                 Spacer()
@@ -197,7 +226,8 @@ struct RibbonBar: View {
         .overlay(alignment: .trailing) { if !last { Rectangle().fill(Palette.hairline).frame(width: 1) } }
     }
 
-    private func tool(_ title: String, _ icon: String, enabled: Bool = true, action: @escaping () -> Void) -> some View {
+    private func tool(_ title: String, _ icon: String, enabled: Bool = true, reason: String? = nil,
+                      action: @escaping () -> Void) -> some View {
         Button(action: action) {
             VStack(spacing: 4) {
                 Image(systemName: icon).font(.system(size: 17, weight: .light))
@@ -213,6 +243,7 @@ struct RibbonBar: View {
         .disabled(!enabled)
         .opacity(enabled ? 1 : 0.4)
         .accessibilityLabel(title)
+        .help(enabled ? "" : (reason ?? ""))
     }
 }
 
@@ -324,8 +355,14 @@ struct ModelTree: View {
                 statusSquare(store.quoteStatus[quote.id] == "valid" ? .positive : .neutral)
                 Text("Quote \(Format.short(quote.id))").font(Typeface.ui(11.5))
                 Spacer()
-                Text(quote.price?.total.map { "\(Amount.dollars($0.exGST)) ex · \(Amount.dollars($0.inclGST)) incl" } ?? "")
-                    .font(Typeface.mono(11)).lineLimit(1)
+                if let total = quote.price?.total {
+                    // Two lines, ex GST first: both figures do not fit the tree's width on one.
+                    VStack(alignment: .trailing, spacing: 1) {
+                        Text("\(Amount.dollars(total.exGST)) ex").foregroundStyle(Palette.text)
+                        Text("\(Amount.dollars(total.inclGST)) incl").foregroundStyle(Palette.secondary)
+                    }
+                    .font(Typeface.mono(10.5)).lineLimit(1).minimumScaleFactor(0.8)
+                }
             } action: { store.route = .quotes }
         }
     }
@@ -372,6 +409,8 @@ struct StatusBar: View {
             Spacer()
             if case .part(let id) = store.route { Text("part \(id)") }
             if case .product(let id) = store.route { Text("product \(id)") }
+            if case .tool(let id) = store.route { Text("tool \(id)") }
+            if case .job(let id) = store.route { Text("job \(id)") }
             Text("units mm")
             Text(store.harnessVersion.isEmpty ? "lsh" : store.harnessVersion)
         }

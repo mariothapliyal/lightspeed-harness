@@ -19,13 +19,18 @@ REFERENCE_LINK = re.compile(r"^ {0,3}\[[^\]]+\]:\s*<?(\S+?)>?(?:\s|$)", re.M)
 HEADING = re.compile(r"^#{1,6}\s+(.+?)\s*#*\s*$", re.M)
 SETEXT = re.compile(r"^(?!\s*$)(?! {0,3}(?:[-#>*+|]|\d+[.)]\s))(.+?)[ \t]*\n {0,3}(?:=+|-+)[ \t]*$", re.M)
 FRONTMATTER = re.compile(r"\A---\n.*?\n---[ \t]*\n", re.S)
-KEY = re.compile(r"^([A-Za-z_][\w-]*):\s*\S")
+KEY = re.compile(r"^([A-Za-z_][\w-]*):[ \t]*(.*?)[ \t]*$")
 SCHEME = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
 
 
+def normalize(text):
+    """Normalizes CRLF and lone CR line endings to LF."""
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
 def frontmatter_keys(text):
-    """Returns the keys in the frontmatter block, or None if there is no closed block."""
-    lines = text.split("\n")
+    """Returns the non-empty keys in the frontmatter block, or None if there is no closed block."""
+    lines = normalize(text).split("\n")
     if not lines or lines[0].strip() != "---":
         return None
     for index in range(1, len(lines)):
@@ -34,24 +39,29 @@ def frontmatter_keys(text):
             for line in lines[1:index]:
                 match = KEY.match(line)
                 if match:
-                    found.add(match.group(1))
+                    value = match.group(2)
+                    if value and value not in ('""', "''"):
+                        found.add(match.group(1))
             return found
     return None
 
 
 def prose(text):
     """Returns text with fenced and inline code removed."""
-    return INLINE_CODE.sub("", FENCE.sub("", text))
+    return INLINE_CODE.sub("", FENCE.sub("", normalize(text)))
 
 
 def anchors(text):
     """Returns the heading anchors GitHub generates for text."""
     seen = {}
     result = set()
-    body = FENCE.sub("", FRONTMATTER.sub("", text))
-    titles = [match.group(1) for match in HEADING.finditer(body)]
-    titles += [match.group(1) for match in SETEXT.finditer(body)]
-    for title in titles:
+    body = FENCE.sub("", FRONTMATTER.sub("", normalize(text)))
+    matches = sorted(
+        list(HEADING.finditer(body)) + list(SETEXT.finditer(body)),
+        key=lambda match: match.start(),
+    )
+    for match in matches:
+        title = match.group(1)
         title = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", title)
         title = re.sub(r"[`*]", "", title)
         title = re.sub(r"(?<!\w)_(.+?)_(?!\w)", r"\1", title)
@@ -62,23 +72,23 @@ def anchors(text):
     return result
 
 
-def markdown_files():
+def markdown_files(root=ROOT):
     skip = {".git", "node_modules", "target"}
     return sorted(
         path
-        for path in ROOT.rglob("*.md")
-        if not skip.intersection(path.relative_to(ROOT).parts)
+        for path in root.rglob("*.md")
+        if not skip.intersection(path.relative_to(root).parts)
     )
 
 
-def main() -> int:
+def check_repo(root=ROOT):
     problems = []
-    files = markdown_files()
-    texts = {path: path.read_text(encoding="utf-8") for path in files}
+    files = markdown_files(root)
+    texts = {path: normalize(path.read_text(encoding="utf-8")) for path in files}
     anchor_cache = {}
 
     for path, text in texts.items():
-        rel = path.relative_to(ROOT)
+        rel = path.relative_to(root)
         if rel.parts[0] == "docs":
             keys = frontmatter_keys(text)
             if keys is None:
@@ -95,16 +105,24 @@ def main() -> int:
                 continue
             file_part, _, fragment = target.partition("#")
             dest = (path.parent / file_part).resolve() if file_part else path
+            if not dest.is_relative_to(root):
+                problems.append(f"{rel}: link escapes repository root: {target}")
+                continue
             if not dest.exists():
                 problems.append(f"{rel}: broken link {target}")
                 continue
             if fragment and dest.suffix == ".md" and dest.is_file():
                 if dest not in anchor_cache:
-                    source = texts.get(dest) or dest.read_text(encoding="utf-8")
+                    source = texts.get(dest) or normalize(dest.read_text(encoding="utf-8"))
                     anchor_cache[dest] = anchors(source)
                 if fragment.lower() not in anchor_cache[dest]:
                     problems.append(f"{rel}: no heading for {target}")
 
+    return files, problems
+
+
+def main() -> int:
+    files, problems = check_repo(ROOT)
     for line in problems:
         print(line)
     print(f"{len(files)} files checked, {len(problems)} problem(s)")

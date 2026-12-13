@@ -194,14 +194,16 @@ impl Machine {
         self.profile.layout()
     }
 
-    /// Slowest-axis rest-to-rest time in seconds. With a speed but no
-    /// acceleration limit, the axis contributes its constant-speed lower bound.
+    /// Slowest synchronized rest-to-rest time in seconds on a shared progress
+    /// curve under every moving axis's speed and acceleration limits.
     /// Returns `None` for missing speeds on moving axes or an invalid delta.
     pub fn minimum_move_time_s(&self, delta: &JointDelta) -> Option<f64> {
         if delta.rotary_deg.len() != self.profile.rotary.len() {
             return None;
         }
-        delta
+        let mut progress_speed: Option<f64> = None;
+        let mut progress_accel: Option<f64> = None;
+        for (delta, (rate, accel)) in delta
             .linear_mm
             .iter()
             .copied()
@@ -219,26 +221,41 @@ impl Machine {
                         .map(|axis| (axis.max_rate, axis.max_accel)),
                 ),
             )
-            .try_fold(0.0_f64, |slowest, (delta, (rate, accel))| {
-                if !delta.is_finite() {
+        {
+            if !delta.is_finite() {
+                return None;
+            }
+            if delta == 0.0 {
+                continue;
+            }
+            let distance = delta.abs();
+            let speed = rate? / 60.0;
+            let axis_v = speed / distance;
+            if !axis_v.is_finite() || axis_v <= 0.0 {
+                return None;
+            }
+            progress_speed = Some(progress_speed.map_or(axis_v, |v| v.min(axis_v)));
+            if let Some(accel) = accel {
+                let axis_a = accel / distance;
+                if !axis_a.is_finite() || axis_a <= 0.0 {
                     return None;
                 }
-                if delta == 0.0 {
-                    return Some(slowest);
-                }
-                let distance = delta.abs();
-                let speed = rate? / 60.0;
-                let at_speed = distance / speed;
-                let seconds = accel.map_or(at_speed, |accel| {
-                    let ramp = speed / accel;
-                    if at_speed <= ramp {
-                        2.0 * (distance / accel).sqrt()
-                    } else {
-                        at_speed + ramp
-                    }
-                });
-                seconds.is_finite().then_some(slowest.max(seconds))
-            })
+                progress_accel = Some(progress_accel.map_or(axis_a, |a| a.min(axis_a)));
+            }
+        }
+        let Some(speed) = progress_speed else {
+            return Some(0.0);
+        };
+        let at_speed = 1.0 / speed;
+        let seconds = progress_accel.map_or(at_speed, |accel| {
+            let ramp = speed / accel;
+            if at_speed <= ramp {
+                2.0 * (1.0 / accel).sqrt()
+            } else {
+                at_speed + ramp
+            }
+        });
+        seconds.is_finite().then_some(seconds)
     }
 
     /// Checks the workpiece against the declared limits for a rotary axis

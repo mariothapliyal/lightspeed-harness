@@ -481,3 +481,70 @@ fn threads_sharing_one_hub_keep_every_commit_and_one_creation_per_part() {
     let state = hub.verify(&ctx.tenant).unwrap();
     assert_eq!((state.parts.len(), state.seq), (10, 10));
 }
+
+#[test]
+fn customer_role_is_refused_for_staff_only_hub_commands() {
+    use harness_core::ledger::{LedgerCommand, ProcedureContent, ProcedureStep};
+    use harness_core::research::ResearchCommand;
+    use harness_core::{ExperimentId, ProcedureId, Role, StepId};
+
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let customer = Context {
+        role: Role::Customer,
+        ..context("acme")
+    };
+    let confirm = hub.execute(
+        &customer,
+        Command::ConfirmRequirement {
+            requirement: Digest::of(b"req"),
+            feature: None,
+        },
+    );
+    assert!(!confirm.ok);
+    assert!(confirm.summary.contains("staff-only"), "{confirm:?}");
+
+    let research = hub.execute(
+        &customer,
+        Command::Research(ResearchCommand::ConcludeExperiment {
+            experiment: ExperimentId::parse("exp1").unwrap(),
+        }),
+    );
+    assert!(!research.ok);
+    assert!(research.summary.contains("staff-only"), "{research:?}");
+
+    let ledger = hub.execute(
+        &customer,
+        Command::Ledger(LedgerCommand::RegisterProcedure {
+            content: ProcedureContent {
+                name: ProcedureId::parse("proc1").unwrap(),
+                parent: None,
+                steps: vec![ProcedureStep {
+                    id: StepId::parse("s1").unwrap(),
+                    title: "step".into(),
+                    expects: vec!["create_part".into()],
+                    required: true,
+                }],
+            },
+        }),
+    );
+    assert!(!ledger.ok);
+    assert!(ledger.summary.contains("staff-only"), "{ledger:?}");
+}
+
+#[test]
+fn corrupt_head_is_detected_even_on_a_cached_empty_tenant() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let tenant = TenantId::parse("acme").unwrap();
+    // Prime the hub cache with an empty tenant (seq == 0).
+    assert_eq!(hub.state(&tenant).unwrap().seq, 0);
+    // Corrupt events.head on disk; state() must return DamagedLog instead of cached empty state.
+    let tenant_dir = dir.path().join("acme");
+    std::fs::create_dir_all(&tenant_dir).unwrap();
+    std::fs::write(tenant_dir.join("events.head"), b"{not valid json").unwrap();
+    assert!(matches!(
+        hub.state(&tenant),
+        Err(harness_core::Error::DamagedLog { .. })
+    ));
+}

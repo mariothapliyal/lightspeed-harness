@@ -32,7 +32,18 @@ fn watch_git_path(dir: &Path, git_rel: &str, only_if_exists: bool) -> Option<Pat
 
 fn watch_worktree(dir: &Path) -> Option<()> {
     let root = PathBuf::from(git_output(dir, &["rev-parse", "--show-toplevel"])?);
-    let tracked = git_bytes(&root, &["ls-files", "--cached", "-z"])?;
+    let tracked = git_bytes(
+        &root,
+        &[
+            "ls-files",
+            "--cached",
+            "-z",
+            "--",
+            "crates",
+            "Cargo.toml",
+            "Cargo.lock",
+        ],
+    )?;
     for file in tracked
         .split(|byte| *byte == 0)
         .filter(|file| !file.is_empty())
@@ -76,7 +87,16 @@ fn main() {
         .filter(|value| !value.is_empty());
     let dirty = git_bytes(
         &manifest_dir,
-        &["status", "--porcelain", "--untracked-files=no", "-z"],
+        &[
+            "status",
+            "--porcelain",
+            "--untracked-files=no",
+            "-z",
+            "--",
+            "crates",
+            "Cargo.toml",
+            "Cargo.lock",
+        ],
     )
     .map(|changes| !changes.is_empty());
     let mut commit = supplied

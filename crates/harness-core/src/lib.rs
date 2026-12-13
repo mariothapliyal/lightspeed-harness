@@ -17,6 +17,8 @@
 //! - [`study`]: design studies, ranking and the review packet.
 //! - [`gate`]: maturity gates and change impact.
 //! - [`autonomy`]: design classes, design autonomy levels and product task suite results.
+//! - [`tooling`]: cutting tool definitions, assemblies, measurements, loading and wear.
+//! - [`job`]: machining job files, pipeline results and the release gate's inputs.
 //! - [`hub`]: the only way to change anything, through typed commands.
 //! - [`units`]: lengths that always carry their unit.
 //! - [`requirement`]: requirements and open questions, each with its source.
@@ -41,6 +43,7 @@ pub mod geometry;
 pub mod hub;
 pub mod ids;
 pub mod intake;
+pub mod job;
 pub mod ledger;
 pub mod lots;
 pub mod product;
@@ -52,6 +55,7 @@ pub mod shop;
 pub mod sourcing;
 pub mod state;
 pub mod study;
+pub mod tooling;
 pub mod units;
 pub mod verification;
 
@@ -59,14 +63,16 @@ pub use error::{Error, Result};
 pub use event::RunLink;
 pub use hub::{Command, Context, Hub, Role};
 pub use ids::{
-    ActorId, BuildId, CatalogueId, DesignClassId, Digest, ExperimentId, LotId, PartId, PracticeId,
-    ProcedureId, ProductId, RunId, SerialId, StepId, StudyId, TenantId,
+    ActorId, BuildId, CatalogueId, CutterId, CutterSerial, DesignClassId, Digest, ExperimentId,
+    FixtureId, HolderId, JobId, LotId, PartId, PracticeId, ProcedureId, ProductId, RunId, SerialId,
+    StepId, StockId, StudyId, TenantId, ToolAssemblyId,
 };
 pub use ledger::LedgerCommand;
 pub use product::ProductCommand;
 pub use research::ResearchCommand;
 pub use result::ToolResult;
 pub use sourcing::SourcingCommand;
+pub use tooling::ToolingCommand;
 pub use units::{Length, LengthUnit};
 
 /// Git commit that built this harness, with `-dirty` for changed tracked files.

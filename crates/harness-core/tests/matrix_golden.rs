@@ -314,7 +314,8 @@ fn the_matrix_and_the_review_packet_give_the_same_bytes() {
             .lines()
             .zip(want.lines())
             .position(|(a, b)| a != b)
-            .unwrap_or(0);
+            // One is a prefix of the other: they differ where the shorter ends.
+            .unwrap_or_else(|| got.lines().count().min(want.lines().count()));
         panic!(
             "the output differs from {} at line {}:\n got: {:?}\nwant: {:?}",
             golden.display(),

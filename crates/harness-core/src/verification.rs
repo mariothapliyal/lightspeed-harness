@@ -19,7 +19,7 @@ use crate::error::{Error, Result};
 use crate::ids::{ActorId, BuildId, Digest, ProductId};
 use crate::product::{Decimal, Item, ProductEvent, ProductState};
 use crate::result::ToolResult;
-use crate::sourcing::{dollars_text, BuildCost, Env};
+use crate::sourcing::{ex_incl_text, BuildCost, Env};
 use crate::state::{statement, TenantState, MAX_STATEMENT_LEN};
 
 /// How a requirement is verified.
@@ -274,12 +274,36 @@ pub struct Bound {
 }
 
 /// Why a requirement's latest result no longer counts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Stale {
     /// It rests on an assumption that was answered differently.
     RestsOnRejected,
-    /// A hub result whose offers, quotes, policy or read record changed.
-    Superseded,
+    /// A hub result whose offers, quotes, policy or read record changed,
+    /// with each cause.
+    Superseded(Vec<String>),
+}
+
+impl Stale {
+    /// What a reader is told about a stale result: each cause, then the
+    /// result's own finding when it was not a pass, since that may name a
+    /// remedy that running the check again would not.
+    pub(crate) fn reason(&self, result: &ResultContent) -> String {
+        match self {
+            Stale::RestsOnRejected => {
+                "the result rests on an assumption that was answered differently".to_owned()
+            }
+            Stale::Superseded(causes) => {
+                let mut reason = format!(
+                    "what the check used has changed: {}; run verification.check again",
+                    causes.join("; ")
+                );
+                if result.outcome != Outcome::Passed {
+                    reason.push_str(&format!(". The stale result said: {}", result.finding));
+                }
+                reason
+            }
+        }
+    }
 }
 
 /// One result for one requirement on one exact product revision.
@@ -514,6 +538,63 @@ const MAX_FINDING_LEN: usize = MAX_STATEMENT_LEN;
 
 /// Cuts a finding the hub wrote to at most `max` bytes, on a character
 /// boundary, ending with how many bytes were left out.
+/// `interfaces_match` from an assembly check's results: failed when any joint
+/// failed, uncertain when none failed and any is uncertain, naming every
+/// joint that did not pass, the failed ones first.
+fn decide_joints(checks: &[crate::assembly::CheckResult]) -> (Outcome, String) {
+    let joints: Vec<_> = checks
+        .iter()
+        .filter(|result| {
+            result.check.starts_with("interface:") || result.check.starts_with("fastener:")
+        })
+        .collect();
+    if joints.is_empty() {
+        return (
+            Outcome::Uncertain,
+            "The product has no interface that names lines of this revision.".to_owned(),
+        );
+    }
+    let mut not_passed: Vec<_> = joints
+        .iter()
+        .filter(|result| result.outcome != Outcome::Passed)
+        .collect();
+    if not_passed.is_empty() {
+        return (
+            Outcome::Passed,
+            format!("All {} interface and joint check(s) passed.", joints.len()),
+        );
+    }
+    not_passed.sort_by_key(|result| result.outcome != Outcome::Failed);
+    let outcome = if not_passed
+        .iter()
+        .any(|result| result.outcome == Outcome::Failed)
+    {
+        Outcome::Failed
+    } else {
+        Outcome::Uncertain
+    };
+    let named: Vec<String> = not_passed
+        .iter()
+        .map(|result| {
+            format!(
+                "{} {}: {}",
+                result.check,
+                outcome_word(result.outcome),
+                result.finding
+            )
+        })
+        .collect();
+    (outcome, named.join("; "))
+}
+
+fn outcome_word(outcome: Outcome) -> &'static str {
+    match outcome {
+        Outcome::Passed => "passed",
+        Outcome::Failed => "failed",
+        Outcome::Uncertain => "uncertain",
+    }
+}
+
 fn cut_finding(text: String, max: usize) -> String {
     if text.len() <= max {
         return text;
@@ -680,6 +761,21 @@ impl VerificationState {
                 if !tenant.artifacts.contains_key(&content.report) {
                     return Err(Error::not_found("artifact", &content.report));
                 }
+                // Recording a report again would make it the latest again, so a
+                // result bound to it would read current although another
+                // part's record came in between.
+                if self.structural.iter().any(|record| {
+                    record.content.product_revision == content.product_revision
+                        && record.content.report == content.report
+                }) {
+                    return Err(Error::invalid(
+                        "structural report",
+                        format!(
+                            "report {} is already recorded for product revision {}; record a new run of the worker instead",
+                            content.report, content.product_revision
+                        ),
+                    ));
+                }
                 statement("feature", &content.feature)?;
                 statement("engine name", &content.engine.name)?;
                 statement("engine version", &content.engine.version)?;
@@ -800,7 +896,16 @@ impl VerificationState {
                     ));
                 }
                 for assumption in &content.assumptions {
-                    self.assumption(assumption)?;
+                    let named = &self.assumption(assumption)?.content.product;
+                    if named != &requirement.content.product {
+                        return Err(Error::invalid(
+                            "result",
+                            format!(
+                                "assumption {assumption} is about product {named}, not {}; name only assumptions about the requirement's product",
+                                requirement.content.product
+                            ),
+                        ));
+                    }
                 }
                 Ok(())
             }
@@ -1067,16 +1172,19 @@ impl ProductState {
                 ),
                 Ok((build, bound)) => {
                     let total = build.priced_to_buy.ex_gst_cents;
+                    // The roll-up succeeded, so a policy is declared.
+                    let rate = self.sourcing.policy().map_or(0, |policy| policy.gst_basis_points);
+                    let money = |cents: u64| ex_incl_text(cents, rate);
                     if build.complete {
                         (
                             Outcome::of(total <= *cents_ex_gst),
-                            format!("Cost to buy {build_quantity} is {} ex GST; the limit is {} ex GST.", dollars_text(total), dollars_text(*cents_ex_gst)),
+                            format!("Cost to buy {build_quantity} is {}; the limit is {}.", money(total), money(*cents_ex_gst)),
                             bound,
                         )
                     } else {
                         (
                             Outcome::Uncertain,
-                            format!("The cost is incomplete ({} ex GST priced so far), so it cannot be compared with the limit of {} ex GST.", dollars_text(total), dollars_text(*cents_ex_gst)),
+                            format!("The cost is incomplete: {} is priced so far, so it cannot be compared with the limit of {}.", money(total), money(*cents_ex_gst)),
                             bound,
                         )
                     }
@@ -1123,22 +1231,9 @@ impl ProductState {
                         (result.outcome, result.finding.clone())
                     })
             })?,
-            Check::InterfacesMatch => self.decide_from_assembly(revision, |record| {
-                let joints: Vec<_> = record
-                    .content
-                    .checks
-                    .iter()
-                    .filter(|result| result.check.starts_with("interface:") || result.check.starts_with("fastener:"))
-                    .collect();
-                match joints.iter().find(|result| result.outcome != Outcome::Passed) {
-                    Some(result) => (result.outcome, format!("{}: {}", result.check, result.finding)),
-                    None if joints.is_empty() => (
-                        Outcome::Uncertain,
-                        "The product has no interface that names lines of this revision.".to_owned(),
-                    ),
-                    None => (Outcome::Passed, format!("All {} interface and joint check(s) passed.", joints.len())),
-                }
-            })?,
+            Check::InterfacesMatch => {
+                self.decide_from_assembly(revision, |record| decide_joints(&record.content.checks))?
+            }
             Check::MassAtMost { grams } => self.decide_from_assembly(revision, |record| match record.content.mass_mg {
                 Some(mg) => (
                     Outcome::of(u128::from(mg) * 1000 <= u128::from(grams.micro())),
@@ -1302,27 +1397,59 @@ impl ProductState {
             return Ok(Some(Stale::RestsOnRejected));
         }
         Ok(match env {
-            Some(env)
-                if result.by_hub
-                    && !self.bound_is_current(check, revision, &result.bound, env)? =>
-            {
-                Some(Stale::Superseded)
+            Some(env) if result.by_hub => {
+                let causes = self.bound_changes(check, revision, &result.bound, env)?;
+                (!causes.is_empty()).then_some(Stale::Superseded(causes))
             }
             _ => None,
         })
     }
 
-    /// Whether what a hub result was computed from is still current: nothing
-    /// `read_changes` or `sourcing_changes` would list.
-    pub(crate) fn bound_is_current(
+    /// What a hub result was computed from that is no longer current:
+    /// everything `read_changes` and `sourcing_changes` list.
+    pub(crate) fn bound_changes(
         &self,
         check: Option<&Check>,
         revision: &Digest,
         bound: &Bound,
         env: &Env<'_>,
-    ) -> Result<bool> {
-        Ok(self.read_changes(check, revision, bound)?.is_empty()
-            && self.sourcing_changes(bound, env)?.is_empty())
+    ) -> Result<Vec<String>> {
+        let mut causes = self.read_changes(check, revision, bound)?;
+        causes.extend(self.sourcing_changes(bound, env)?);
+        causes.extend(self.pick_changes(check, revision, bound, env));
+        Ok(causes)
+    }
+
+    /// Whether the roll-up, run again now for a cost or lead-time check's
+    /// revision and quantity, would use other offers or quotes than the
+    /// result's bound. A result whose bound names no policy came from a
+    /// roll-up that failed; it changed only if the roll-up now succeeds.
+    pub(crate) fn pick_changes(
+        &self,
+        check: Option<&Check>,
+        revision: &Digest,
+        bound: &Bound,
+        env: &Env<'_>,
+    ) -> Vec<String> {
+        let (Some(Check::CostAtMost { build_quantity, .. })
+        | Some(Check::LeadTimeAtMost { build_quantity, .. })) = check
+        else {
+            return Vec::new();
+        };
+        let now = self.sourcing.picks_at(revision, *build_quantity, self, env);
+        let same = match (&bound.sourcing_policy, now) {
+            (Some(_), Ok((offers, quotes))) => {
+                offers == bound.offers.iter().cloned().collect::<BTreeSet<_>>()
+                    && quotes == bound.quotes.iter().cloned().collect::<BTreeSet<_>>()
+            }
+            (Some(_), Err(_)) => false,
+            (None, now) => now.is_err(),
+        };
+        if same {
+            Vec::new()
+        } else {
+            vec!["the cost would now be worked out from other offers or quotes".to_owned()]
+        }
     }
 
     /// Why the record a structural or assembly check result read no longer
@@ -1845,25 +1972,25 @@ impl ProductState {
                 )
             } else if let Some(result) = latest {
                 let result = &result.content;
-                match self.result_stale(record.content.check.as_ref(), revision, result, Some(env))? {
-                    Some(Stale::RestsOnRejected) => (
-                        "stale",
-                        "the result rests on an assumption that was answered differently"
-                            .to_owned(),
-                    ),
-                    Some(Stale::Superseded) => ("stale", "the offers, quotes, sourcing policy, structural record or assembly check the check used have changed or expired; run verification.check again".to_owned()),
+                match self.result_stale(
+                    record.content.check.as_ref(),
+                    revision,
+                    result,
+                    Some(env),
+                )? {
+                    Some(stale) => ("stale", stale.reason(result)),
                     None => {
-                    let status = match (result.outcome, result.truth) {
-                        (Outcome::Failed, _) => "failed",
-                        (Outcome::Uncertain, _) => "uncertain",
-                        (Outcome::Passed, Truth::Measured) => "verified_by_measurement",
-                        (Outcome::Passed, Truth::Reported) => "verified_by_demonstration",
-                        (Outcome::Passed, Truth::Inferred | Truth::Simulated) => {
-                            "verified_by_analysis"
-                        }
-                    };
-                    (status, result.finding.clone())
-                }
+                        let status = match (result.outcome, result.truth) {
+                            (Outcome::Failed, _) => "failed",
+                            (Outcome::Uncertain, _) => "uncertain",
+                            (Outcome::Passed, Truth::Measured) => "verified_by_measurement",
+                            (Outcome::Passed, Truth::Reported) => "verified_by_demonstration",
+                            (Outcome::Passed, Truth::Inferred | Truth::Simulated) => {
+                                "verified_by_analysis"
+                            }
+                        };
+                        (status, result.finding.clone())
+                    }
                 }
             } else if let Some(other) = last.get(requirement) {
                 (
@@ -2001,5 +2128,34 @@ impl Matrix<'_> {
             ));
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{decide_joints, Outcome};
+    use crate::assembly::CheckResult;
+
+    fn joint(check: &str, outcome: Outcome, finding: &str) -> CheckResult {
+        CheckResult {
+            check: check.to_owned(),
+            outcome,
+            finding: finding.to_owned(),
+            because: None,
+        }
+    }
+
+    #[test]
+    fn interfaces_match_fails_on_a_failed_joint_listed_after_an_uncertain_one() {
+        let (outcome, finding) = decide_joints(&[
+            joint("interface:a", Outcome::Uncertain, "no hole size is listed"),
+            joint("fastener:b", Outcome::Failed, "the screw is too short"),
+            joint("interface:c", Outcome::Passed, "holes line up"),
+        ]);
+        assert_eq!(outcome, Outcome::Failed);
+        assert_eq!(
+            finding,
+            "fastener:b failed: the screw is too short; interface:a uncertain: no hole size is listed"
+        );
     }
 }

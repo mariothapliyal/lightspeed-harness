@@ -23,8 +23,10 @@ use crate::revision::RevisionContent;
 use crate::state::TenantState;
 
 fn decimal(value: f64) -> Option<Decimal> {
+    // `abs` turns -0.0 (which passes `>= 0.0`) into 0, which formats without
+    // the sign `Decimal::parse` refuses.
     (value.is_finite() && value >= 0.0)
-        .then(|| Decimal::parse(&format!("{value:.6}")).ok())
+        .then(|| Decimal::parse(&format!("{:.6}", value.abs())).ok())
         .flatten()
 }
 
@@ -505,5 +507,23 @@ impl Hub {
                 },
             },
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decimal;
+
+    #[test]
+    fn a_negative_zero_measurement_is_zero() {
+        assert_eq!(
+            decimal(-0.0).map(|value| value.to_string()),
+            Some("0".to_owned())
+        );
+        assert_eq!(
+            decimal(1.5).map(|value| value.to_string()),
+            Some("1.5".to_owned())
+        );
+        assert_eq!(decimal(-1.0), None);
     }
 }

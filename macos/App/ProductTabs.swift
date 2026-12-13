@@ -3,8 +3,8 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 extension WorkspaceStore {
-    /// The failure the last command showed, for a sheet that stays open after it.
-    var failureBanner: Banner? { banner?.kind == .failure || banner?.isBusyNotice == true ? banner : nil }
+    /// The refusal of the command that just returned, for a sheet that stays open after it.
+    var failureBanner: Banner? { commandFailure }
 }
 
 /// The refusal that kept a sheet open, shown inside the sheet.
@@ -20,11 +20,13 @@ struct SheetFailure: View {
 
 /// The foot of a sheet that runs a command: the refusal that kept it open, Cancel, and the action. The action is
 /// off while the command runs; the sheet closes only when the command succeeds, else the refusal is shown here.
-/// `enabled` is the sheet's own condition, without the running state.
+/// `enabled` is the sheet's own condition, without the running state. `showsFindings` shows the refusal in full,
+/// each of the hub's findings on its own line, as the job sheets do.
 struct SheetActions: View {
     let title: String
     let systemImage: String
     var enabled = true
+    var showsFindings = false
     let submit: () async -> Bool
     @EnvironmentObject private var store: WorkspaceStore
     @Environment(\.dismiss) private var dismiss
@@ -32,7 +34,11 @@ struct SheetActions: View {
     @State private var failure: Banner?
 
     var body: some View {
-        SheetFailure(banner: failure)
+        if showsFindings {
+            if let failure { JobRefusal(banner: failure) }
+        } else {
+            SheetFailure(banner: failure)
+        }
         HStack {
             Spacer()
             Button("Cancel") { dismiss() }.buttonStyle(GhostButtonStyle()).keyboardShortcut(.cancelAction)
@@ -128,8 +134,7 @@ struct CostTab: View {
         let complete = build["complete"]?.bool ?? false
         let toBuy = build["priced_to_buy"]
         let used = build["priced_consumed"]
-        let lead = build["lead_time"]?["longest_stated_days"]?.int
-        let unstated = build["lead_time"]?["not_stated"]?.array?.count ?? 0
+        let lead = LeadTimeSummary(build: build)
         return HStack(spacing: Metric.gutter) {
             StatTile(label: complete ? "Cost to buy" : "Priced so far", value: money(toBuy, "ex_gst_cents"), unit: "ex GST",
                      caption: "\(money(toBuy, "incl_gst_cents")) incl GST · whole packs", tone: complete ? .positive : .warning, icon: "cart")
@@ -138,9 +143,8 @@ struct CostTab: View {
             StatTile(label: "Lines without a price", value: build["unpriced_lines"]?.int.map(String.init) ?? "—",
                      caption: "\(build["estimated_lines"]?.int.map(String.init) ?? "—") estimated · \(build["stale_lines"]?.int.map(String.init) ?? "—") stale",
                      tone: (build["unpriced_lines"]?.int ?? 0) > 0 ? .critical : .neutral, icon: "questionmark.circle")
-            StatTile(label: "Longest lead time", value: lead.map { "\($0)" } ?? "—", unit: lead == nil ? nil : "days",
-                     caption: unstated == 0 ? "Every line states one" : "\(unstated) line\(unstated == 1 ? "" : "s") state none",
-                     tone: unstated == 0 ? .neutral : .warning, icon: "clock")
+            StatTile(label: "Longest lead time", value: lead.days.map { "\($0)" } ?? "—", unit: lead.days == nil ? nil : "days",
+                     caption: lead.caption, tone: lead.certain ? .neutral : .warning, icon: "clock")
         }
     }
 
@@ -355,7 +359,7 @@ struct SourcingTab: View {
                 }
                 Button("Copy identifier") { copyToPasteboard(id) }.buttonStyle(GhostButtonStyle(compact: true))
                 Spacer()
-                if offer["standing"]?.string == "alternate_needs_approval" {
+                if offer["standing"]?.string == "alternate_needs_approval", !store.state.products.isSettled(id) {
                     Button("Reject…") { rejecting = id }.buttonStyle(GhostButtonStyle(compact: true))
                         .disabled(store.isBusy("sourcing"))
                     CommandButton("Approve alternate", systemImage: "checkmark", key: "sourcing") { Task { await store.approveOffer(id) } }
@@ -394,7 +398,7 @@ private struct PolicyPanel: View {
     }
 
     private var validity: Int? {
-        UInt32(days.trimmingCharacters(in: .whitespaces)).flatMap { $0 > 0 ? Int($0) : nil }
+        OfferDraft.leadDays(days).flatMap { $0 > 0 ? $0 : nil }
     }
 
     private var gstPoints: Int? { Format.basisPoints(fromPercent: gst) }
@@ -498,7 +502,7 @@ private struct OfferSheet: View {
             HStack(alignment: .bottom, spacing: 12) {
                 LabeledField(label: "Price of one pack") { TextField("11.50", text: $draft.price).textFieldStyle(.plain).fieldStyle().frame(width: 110) }
                 LabeledField(label: "Currency") { TextField("NZD", text: $draft.currency).textFieldStyle(.plain).fieldStyle().frame(width: 70) }
-                LabeledField(label: "Price") { Segmented(options: [(true, "INCL GST"), (false, "EX GST")], selection: $draft.gstIncluded) }
+                LabeledField(label: "Price") { Segmented(options: [(Bool?.some(true), "INCL GST"), (Bool?.some(false), "EX GST")], selection: $draft.gstIncluded) }
                 LabeledField(label: "Pack holds · \(draft.packUnit)") { TextField("50", text: $draft.packSize).textFieldStyle(.plain).fieldStyle().frame(width: 100) }
             }
             LabeledField(label: "Saved copy of the listing · required") {
@@ -553,8 +557,8 @@ struct BuildTab: View {
                 Spacer()
                 MonoLabel("Units")
                 TextField("1", text: $quantity).textFieldStyle(.plain).fieldStyle().frame(width: 60)
-                CommandButton("Start a build", systemImage: "hammer", key: "build", enabled: (Int(quantity) ?? 0) >= 1) {
-                    guard let count = Int(quantity), count > 0 else { return }
+                CommandButton("Start a build", systemImage: "hammer", key: "build", enabled: (Format.wholeCount(quantity) ?? 0) >= 1) {
+                    guard let count = Format.wholeCount(quantity), count > 0 else { return }
                     Task { selected = await store.startBuild(product: product, revision: revision.id, quantity: count) ?? selected }
                 }
                 .buttonStyle(builds.isEmpty ? AnyButtonStyle(AccentButtonStyle()) : AnyButtonStyle(GhostButtonStyle()))
@@ -650,7 +654,7 @@ struct BuildTab: View {
             HStack(spacing: 6) {
                 Spacer()
                 if let record, !build.finished {
-                    if status == "to_get" || status == "to_make" {
+                    if (status == "to_get" || status == "to_make"), record.status == "to_get" || record.status == "to_make" {
                         Button(made ? "In work" : "Ordered") {
                             Task { await store.setBuildStatus(build: build.id, line: record, status: made ? "in_work" : "ordered", source: nil) }
                         }
@@ -843,9 +847,11 @@ struct RequirementsTab: View {
                     HStack {
                         Text(proposal["statement"]?.string ?? "").font(Typeface.caption).foregroundStyle(Palette.text).fixedSize(horizontal: false, vertical: true)
                         Spacer()
-                        Button("Confirm") { Task { await store.confirmProductRequirement(proposal["requirement"]?.string ?? "") } }
-                            .buttonStyle(GhostButtonStyle(compact: true))
-                            .disabled(store.isBusy("requirement"))
+                        if !store.state.products.isSettled(proposal["requirement"]?.string ?? "") {
+                            Button("Confirm") { Task { await store.confirmProductRequirement(proposal["requirement"]?.string ?? "") } }
+                                .buttonStyle(GhostButtonStyle(compact: true))
+                                .disabled(store.isBusy("requirement"))
+                        }
                     }
                 }
             }
@@ -864,10 +870,12 @@ struct RequirementsTab: View {
                             Text("Assumed: \(assumption["assumed"]?.string ?? "")").font(Typeface.caption).foregroundStyle(Palette.secondary)
                         }
                         Spacer()
-                        Button("That's right") { Task { await store.answerAssumption(id, answer: nil) } }.buttonStyle(GhostButtonStyle(compact: true))
-                            .disabled(store.isBusy("assumption"))
-                        Button("Answer differently…") { answering = id }.buttonStyle(GhostButtonStyle(compact: true))
-                            .disabled(store.isBusy("assumption"))
+                        if !store.state.products.isSettled(id) {
+                            Button("That's right") { Task { await store.answerAssumption(id, answer: nil) } }.buttonStyle(GhostButtonStyle(compact: true))
+                                .disabled(store.isBusy("assumption"))
+                            Button("Answer differently…") { answering = id }.buttonStyle(GhostButtonStyle(compact: true))
+                                .disabled(store.isBusy("assumption"))
+                        }
                     }
                 }
             }

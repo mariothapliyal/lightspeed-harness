@@ -72,6 +72,8 @@ struct HarnessCommands: Commands {
             Button("Shop") { store.route = .shop }.keyboardShortcut("5")
             Button("Research") { store.route = .research }.keyboardShortcut("6")
             Button("Activity") { store.route = .activity }.keyboardShortcut("7")
+            Button("Tools") { store.route = .tools }.keyboardShortcut("8")
+            Button("Jobs") { store.route = .jobs }.keyboardShortcut("9")
             Divider()
             Menu("Interface") {
                 ForEach(Array(InterfaceTheme.allCases.enumerated()), id: \.element) { index, theme in
@@ -175,6 +177,10 @@ struct RootView: View {
         case .product(let id): ProductPage(productID: id).id(id)
         case .quotes: QuotesPage()
         case .shop: ShopPage()
+        case .tools: ToolsPage()
+        case .tool(let id): ToolPage(assemblyID: id).id(id)
+        case .jobs: JobsPage()
+        case .job(let id): JobPage(jobID: id).id(id)
         case .research: ResearchPage()
         case .activity: ActivityPage()
         }
@@ -210,6 +216,8 @@ struct Sidebar: View {
                            badge: store.state.products.products.isEmpty ? nil : "\(store.state.products.products.count)")
                     NavRow(icon: "doc.text", title: "Quotes", route: .quotes, badge: quoteBadge)
                     NavRow(icon: "gearshape.2", title: "Shop", route: .shop, badge: shopBadge)
+                    NavRow(icon: "wrench.and.screwdriver", title: "Tools", route: .tools)
+                    NavRow(icon: "list.bullet.clipboard", title: "Jobs", route: .jobs)
                     NavRow(icon: "flask", title: "Research", route: .research)
                     NavRow(icon: "list.bullet.rectangle", title: "Activity", route: .activity)
                 }
@@ -443,6 +451,8 @@ struct NavRow: View {
         switch (store.route, route) {
         case (.part, .parts): return false
         case (.product, .products): return true
+        case (.tool, .tools): return true
+        case (.job, .jobs): return true
         default: return store.route == route
         }
     }
@@ -557,6 +567,14 @@ struct TopBar: View {
                 Button { store.route = .products } label: { MonoLabel("Products") }.buttonStyle(.plain).pointerCursor()
                 MonoLabel("/")
                 MonoLabel(store.state.products.product(id)?.name ?? id, color: Palette.text)
+            } else if case .tool(let id) = store.route {
+                Button { store.route = .tools } label: { MonoLabel("Tools") }.buttonStyle(.plain).pointerCursor()
+                MonoLabel("/")
+                MonoLabel(id, color: Palette.text)
+            } else if case .job(let id) = store.route {
+                Button { store.route = .jobs } label: { MonoLabel("Jobs") }.buttonStyle(.plain).pointerCursor()
+                MonoLabel("/")
+                MonoLabel(id, color: Palette.text)
             } else {
                 MonoLabel(store.route.title, color: Palette.text)
             }
@@ -571,6 +589,12 @@ struct TopBar: View {
             }
             if case .product(let id) = store.route {
                 Text(store.state.products.product(id)?.name ?? id).foregroundStyle(Palette.text)
+            }
+            if case .tool(let id) = store.route {
+                Text(id).foregroundStyle(Palette.text)
+            }
+            if case .job(let id) = store.route {
+                Text(id).foregroundStyle(Palette.text)
             }
         }
         .font(Typeface.mono(12.5))
@@ -656,6 +680,10 @@ private struct BannerView: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text(banner.title).font(Typeface.ui(12.5, .semibold)).foregroundStyle(Palette.text)
                     .fixedSize(horizontal: false, vertical: true)
+                ForEach(banner.findings, id: \.self) { finding in
+                    Text(finding).font(Typeface.caption).foregroundStyle(Palette.text)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 if let detail = banner.detail {
                     Text(detail).font(Typeface.caption).foregroundStyle(Palette.secondary)
                         .fixedSize(horizontal: false, vertical: true)

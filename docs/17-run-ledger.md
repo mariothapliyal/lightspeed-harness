@@ -43,12 +43,12 @@ Read at commit `3908f62`:
 | Skills ([tools and agent loop](04-tools-and-agent-loop.md#skills)) | Designed to be versioned and pinned | No record names the skill version a run used |
 | Observability ([security doc](12-security-tenancy-observability.md#observability)) | "Trace of a session" is designed, not built | This is the first piece of it |
 
-Two open pull requests change what the ledger builds on:
+Two prerequisite pull requests (now merged) established what the ledger builds on:
 
 | Pull request | What it changes | Effect on this plan |
 |---|---|---|
-| [#4, phase 1 part understanding](https://github.com/mariothapliyal/lightspeed-harness/pull/4) | Rewrites event-log writing in `event.rs`: a cross-process per-tenant lock file and `append_all` for commands that write several events, checked on a cloned state first. Also large changes to `hub.rs` and `state.rs`, and a new `EvidenceRecorded` event | **No ledger code branches off `event.rs`, `hub.rs` or `state.rs` until #4 merges.** The run link is designed for its `append_all`: every event of one command carries the same link |
-| [#14, R&D Python runner](https://github.com/mariothapliyal/lightspeed-harness/pull/14) | `python/lightspeed_agent`: `ExperimentRunner` drives an experiment through `lsh`, storing evidence with `add-artifact` and recording trials, and counts attempts per arm | The first workflow instruments this runner. Its trials, evidence digests and attempt counts are reused, not re-recorded. Runner changes wait until #14 merges |
+| [#4, phase 1 part understanding](https://github.com/mariothapliyal/lightspeed-harness/pull/4) (merged) | Rewrote event-log writing in `event.rs`: a cross-process per-tenant lock file and `append_all` for commands that write several events, checked on a cloned state first. Also updated `hub.rs` and `state.rs` and added `EvidenceRecorded` | Built on top of #4 after merge. The run link uses `append_all` so every event of one command carries the same link |
+| [#14, R&D Python runner](https://github.com/mariothapliyal/lightspeed-harness/pull/14) (merged) | `python/lightspeed_agent`: `ExperimentRunner` drives an experiment through `lsh`, storing evidence with `add-artifact` and recording trials, and counts attempts per arm | Step 7 instrumented this runner after #14 merged, reusing its trials, evidence digests and attempt counts |
 
 ## Scope
 
@@ -234,7 +234,7 @@ The [ledger-value tools](../python/README.md#ledger-value-tools) seed a reproduc
 
 Each step lands as its own pull request, ends in a proof, and comes with tests that fail without it. Every step runs the four repository checks.
 
-**Order constraint:** steps 1 to 6 touch `event.rs`, `hub.rs` and `state.rs`, which [#4](https://github.com/mariothapliyal/lightspeed-harness/pull/4) is changing. Step 1 starts only after #4 merges, from the merged main. Step 7 changes the Python runner and starts only after [#14](https://github.com/mariothapliyal/lightspeed-harness/pull/14) merges.
+**Order constraint (historical):** steps 1 to 6 touched `event.rs`, `hub.rs` and `state.rs` and were built after [#4](https://github.com/mariothapliyal/lightspeed-harness/pull/4) merged; step 7 instrumented the Python runner after [#14](https://github.com/mariothapliyal/lightspeed-harness/pull/14) merged.
 
 | # | Build | Proof |
 |---|---|---|

@@ -38,11 +38,18 @@ struct ToolShape {
     frusta: Vec<(Frustum, [f64; 2])>,
     inward: I,
     outward: I,
-    reach: f64,
+    z_range: [f64; 2],
+    max_radius_hi: f64,
 }
 
 impl ToolShape {
     fn assembly(tool: &ToolAssembly, noncutting_only: bool) -> Vec<Self> {
+        let gauge_shift = tool.gauge_shift_mm();
+        let cutter_end = tool.segments()[0].profile.last().map_or(0.0, |p| p.z_mm);
+        let holder_start = tool.segments()[2]
+            .profile
+            .first()
+            .map_or(0.0, |p| p.z_mm + gauge_shift);
         [
             ToolMember::Cutter,
             ToolMember::Shank,
@@ -59,19 +66,30 @@ impl ToolShape {
                 [0.0; 2]
             }
             .map(I::point);
-            let frusta: Vec<_> = segment
+            let z_offset = match member {
+                ToolMember::Holder | ToolMember::SpindleNose => gauge_shift,
+                ToolMember::Cutter | ToolMember::Shank => 0.0,
+            };
+            let mut frusta: Vec<_> = segment
                 .profile
                 .windows(2)
                 .filter_map(|p| {
-                    let z0 = p[0].z_mm;
-                    let z1 = p[1].z_mm;
-                    let lo = if noncutting_only && member == ToolMember::Cutter {
+                    let z0 = p[0].z_mm + z_offset;
+                    let z1 = p[1].z_mm + z_offset;
+                    let (lo, hi) = if noncutting_only && member == ToolMember::Cutter {
                         if z1 <= cut_end {
                             return None;
                         }
-                        z0.max(cut_end)
+                        (z0.max(cut_end), z1)
+                    } else if member == ToolMember::Shank && gauge_shift < 0.0 {
+                        // A tool seated deeper in the holder exposes less shank above the cutter.
+                        let clipped_hi = z1.min(holder_start.max(cutter_end));
+                        if z0 >= clipped_hi {
+                            return None;
+                        }
+                        (z0, clipped_hi)
                     } else {
-                        z0
+                        (z0, z1)
                     };
                     Some((
                         Frustum {
@@ -80,23 +98,59 @@ impl ToolShape {
                             r0: p[0].radius_mm,
                             r1: p[1].radius_mm,
                         },
-                        [lo, z1],
+                        [lo, hi],
                     ))
                 })
                 .collect();
-            let reach = frusta
+            // When measured gauge exceeds nominal, extend the upper shank to meet the shifted holder.
+            if member == ToolMember::Shank && gauge_shift > 0.0 {
+                if let Some(last) = segment.profile.last() {
+                    let z0 = last.z_mm;
+                    let z1 = holder_start;
+                    if z1 > z0 {
+                        frusta.push((
+                            Frustum {
+                                z0,
+                                z1,
+                                r0: last.radius_mm,
+                                r1: last.radius_mm,
+                            },
+                            [z0, z1],
+                        ));
+                    }
+                }
+            }
+            let z_lo = frusta.iter().map(|(_, [lo, _])| *lo).reduce(f64::min)?;
+            let z_hi = frusta.iter().map(|(_, [_, hi])| *hi).reduce(f64::max)?;
+            let max_radius_hi = frusta
                 .iter()
-                .map(|(f, _)| (I::point(f.z1) + I::point(f.r0.max(f.r1)) + outward).hi)
+                .map(|(f, _)| (I::point(f.r0.max(f.r1)) + outward).hi)
                 .reduce(f64::max)?;
             Some(Self {
                 member,
                 frusta,
                 inward,
                 outward,
-                reach,
+                z_range: [z_lo, z_hi],
+                max_radius_hi,
             })
         })
         .collect()
+    }
+
+    fn bounds_in_grid(&self, span: Placement) -> Vector {
+        let z_span = I::new(self.z_range[0], self.z_range[1]);
+        std::array::from_fn(|i| {
+            let axial = span.axis[i] * z_span;
+            let perp_hi = (I::point(1.0) - span.axis[i].square()).clamp(0.0, 1.0).hi;
+            let perp = if perp_hi == 0.0 {
+                0.0
+            } else {
+                perp_hi.sqrt().next_up()
+            };
+            let radial = (I::point(perp) * I::point(self.max_radius_hi)).hi;
+            span.tip[i] + axial + I::new(-radial, radial)
+        })
     }
 
     fn may_touch(&self, region: Vector, placement: Placement) -> bool {
@@ -110,11 +164,29 @@ impl ToolShape {
 
     fn contains(&self, point: Vector, placement: Placement) -> bool {
         let (z, r) = placement.cutter_coordinates(point);
-        self.frusta.iter().any(|(f, [lo, hi])| {
-            z.lo >= *lo
-                && z.hi <= *hi
-                && r.hi <= (f.radius_over(z.clamp(*lo, *hi)) - self.inward).lo
-        })
+        if z.lo < self.z_range[0] || z.hi > self.z_range[1] || z.lo > z.hi {
+            return false;
+        }
+        let mut covered_to = z.lo;
+        let mut matched_any = false;
+        for (f, [lo, hi]) in &self.frusta {
+            if *lo >= *hi || *hi < z.lo {
+                continue;
+            }
+            if *lo > z.hi {
+                break;
+            }
+            if *lo > covered_to {
+                return false;
+            }
+            let overlap = z.clamp(*lo, *hi);
+            if r.hi > (f.radius_over(overlap) - self.inward).lo {
+                return false;
+            }
+            covered_to = covered_to.max(*hi);
+            matched_any = true;
+        }
+        matched_any && covered_to >= z.hi
     }
 }
 
@@ -224,7 +296,7 @@ fn tool_grid(
 ) -> Option<Evidence> {
     check_grid(
         stock,
-        span.tip.map(|p| p + I::new(-shape.reach, shape.reach)),
+        shape.bounds_in_grid(span),
         |cell| {
             // A constant-radius cutter moving away along its axis stays within
             // the old bore below its upper cap. It cannot move below the old tip.

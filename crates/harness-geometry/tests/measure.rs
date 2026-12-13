@@ -557,3 +557,168 @@ fn a_round_web_above_the_base_is_found() {
     );
     assert_eq!(floor.attached, [[true, true], [true, true]]);
 }
+
+#[test]
+fn step_refuses_assembly_transforms_bogus_unit_factors_and_zero_radius_and_accepts_complex_solid() {
+    let block = String::from_utf8(fixture("block.step")).unwrap();
+    // Assembly / placement transform entities are refused instead of mismeasuring raw coords.
+    let assembly = block.replacen(
+        "ENDSEC;\nEND-ISO",
+        "#990=NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','','',#1,#2,$);\nENDSEC;\nEND-ISO",
+        1,
+    );
+    assert!(LocalGeometryWorker
+        .inspect(&GeometryInput {
+            media_type: "model/step",
+            bytes: assembly.as_bytes(),
+            declared_unit: None,
+        })
+        .is_err());
+
+    // A CONVERSION_BASED_UNIT named 'INCH' with a bogus factor (10.0 mm instead of 25.4 mm) is refused.
+    let bogus_inch = block
+        .replace(
+            "( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) )",
+            "( CONVERSION_BASED_UNIT('INCH',#900) LENGTH_UNIT() NAMED_UNIT(*) )",
+        )
+        .replacen(
+            "ENDSEC;\nEND-ISO",
+            "#900=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(10.0),#901);\n#901=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\nENDSEC;\nEND-ISO",
+            1,
+        );
+    assert!(LocalGeometryWorker
+        .inspect(&GeometryInput {
+            media_type: "model/step",
+            bytes: bogus_inch.as_bytes(),
+            declared_unit: Some(LengthUnit::Inch),
+        })
+        .is_err());
+
+    // Zero-radius cylinder is refused cleanly.
+    let cyl = String::from_utf8(fixture("cylinder.step")).unwrap();
+    let zero_cyl = cyl.replacen(",15.);", ",0.);", 1);
+    assert_ne!(zero_cyl, cyl);
+    assert!(LocalGeometryWorker
+        .inspect(&GeometryInput {
+            media_type: "model/step",
+            bytes: zero_cyl.as_bytes(),
+            declared_unit: None,
+        })
+        .is_err());
+
+    // Complex MANIFOLD_SOLID_BREP is still discovered via entity.record(...).
+    let complex = block.replacen(
+        "#15 = MANIFOLD_SOLID_BREP('',#16);",
+        "#15 = ( GEOMETRIC_REPRESENTATION_ITEM() MANIFOLD_SOLID_BREP('',#16) );",
+        1,
+    );
+    assert_ne!(complex, block);
+    let rep = LocalGeometryWorker
+        .inspect(&GeometryInput {
+            media_type: "model/step",
+            bytes: complex.as_bytes(),
+            declared_unit: None,
+        })
+        .unwrap();
+    assert!(rep.valid);
+}
+
+#[test]
+fn stl_handles_negative_zero_welding_bom_uppercase_and_far_from_origin_volume() {
+    let make_box_ascii = |dx: f64, neg_zero_on_first: bool, bom_upper: bool| -> Vec<u8> {
+        let (x0, x1) = (dx, dx + 10.0);
+        let (y0, y1) = (dx, dx + 10.0);
+        let (z0, z1) = (dx, dx + 10.0);
+        let tris = [
+            // bottom (z0)
+            ([x0, y0, z0], [x0, y1, z0], [x1, y1, z0]),
+            ([x0, y0, z0], [x1, y1, z0], [x1, y0, z0]),
+            // top (z1)
+            ([x0, y0, z1], [x1, y0, z1], [x1, y1, z1]),
+            ([x0, y0, z1], [x1, y1, z1], [x0, y1, z1]),
+            // -x
+            ([x0, y0, z0], [x0, y0, z1], [x0, y1, z1]),
+            ([x0, y0, z0], [x0, y1, z1], [x0, y1, z0]),
+            // +x
+            ([x1, y0, z0], [x1, y1, z0], [x1, y1, z1]),
+            ([x1, y0, z0], [x1, y1, z1], [x1, y0, z1]),
+            // -y
+            ([x0, y0, z0], [x1, y0, z0], [x1, y0, z1]),
+            ([x0, y0, z0], [x1, y0, z1], [x0, y0, z1]),
+            // +y
+            ([x0, y1, z0], [x0, y1, z1], [x1, y1, z1]),
+            ([x0, y1, z0], [x1, y1, z1], [x1, y1, z0]),
+        ];
+        let mut s = String::new();
+        if bom_upper {
+            s.push('\u{FEFF}');
+            s.push_str("  SOLID BOX\n");
+        } else {
+            s.push_str("solid box\n");
+        }
+        let vkw = if bom_upper { "VERTEX" } else { "vertex" };
+        for (i, (a, b, c)) in tris.into_iter().enumerate() {
+            s.push_str("facet normal 0 0 0\nouter loop\n");
+            for (j, p) in [a, b, c].into_iter().enumerate() {
+                if neg_zero_on_first && i == 0 && j == 0 {
+                    s.push_str(&format!("{vkw} -0.0 -0.0 -0.0\n"));
+                } else {
+                    s.push_str(&format!("{vkw} {} {} {}\n", p[0], p[1], p[2]));
+                }
+            }
+            s.push_str("endloop\nendfacet\n");
+        }
+        s.push_str(if bom_upper {
+            "ENDSOLID BOX\n"
+        } else {
+            "endsolid box\n"
+        });
+        s.into_bytes()
+    };
+
+    // Mixed -0.0 and +0.0 vertices must weld cleanly into a closed watertight mesh.
+    let neg_zero = make_box_ascii(0.0, true, false);
+    let rep = LocalGeometryWorker
+        .inspect(&GeometryInput {
+            media_type: "model/stl",
+            bytes: &neg_zero,
+            declared_unit: Some(LengthUnit::Millimetre),
+        })
+        .unwrap();
+    assert!(rep.valid, "{:?}", rep.findings);
+    assert!(close(rep.measurements.unwrap().volume_mm3, 1000.0, 1e-6));
+
+    // UTF-8 BOM + leading whitespace + uppercase SOLID/VERTEX/ENDSOLID must parse as ASCII STL.
+    let bom_upper = make_box_ascii(0.0, false, true);
+    let rep = LocalGeometryWorker
+        .inspect(&GeometryInput {
+            media_type: "model/stl",
+            bytes: &bom_upper,
+            declared_unit: Some(LengthUnit::Millimetre),
+        })
+        .unwrap();
+    assert!(rep.valid, "{:?}", rep.findings);
+
+    // Far-from-origin box keeps exact volume via vertex-origin shifting.
+    let far = make_box_ascii(100_000.0, false, false);
+    let rep = LocalGeometryWorker
+        .inspect(&GeometryInput {
+            media_type: "model/stl",
+            bytes: &far,
+            declared_unit: Some(LengthUnit::Millimetre),
+        })
+        .unwrap();
+    assert!(rep.valid, "{:?}", rep.findings);
+    assert!(close(rep.measurements.unwrap().volume_mm3, 1000.0, 1e-5));
+
+    // Malicious binary STL header with u32::MAX triangles fails cleanly without overflow.
+    let mut bad_bin = vec![0u8; 84];
+    bad_bin[80..84].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(LocalGeometryWorker
+        .inspect(&GeometryInput {
+            media_type: "model/stl",
+            bytes: &bad_bin,
+            declared_unit: Some(LengthUnit::Millimetre),
+        })
+        .is_err());
+}

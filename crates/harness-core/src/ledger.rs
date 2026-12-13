@@ -28,9 +28,25 @@ const CREDENTIAL_MARKERS: &[&str] = &[
     "ghs_",
     "ghr_",
     "github_pat_",
-    "sk-",
     "xox",
+    "AIza",
+    "glpat-",
+    "hf_",
+    "Bearer ",
+    "eyJ",
 ];
+
+fn looks_like_credential(text: &str) -> bool {
+    if CREDENTIAL_MARKERS
+        .iter()
+        .any(|marker| text.contains(marker))
+    {
+        return true;
+    }
+    // Match `sk-` only at a token boundary so words like `task-runner` or `disk-check` pass.
+    text.match_indices("sk-")
+        .any(|(index, _)| index == 0 || !text.as_bytes()[index - 1].is_ascii_alphanumeric())
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProcedureStep {
@@ -119,10 +135,7 @@ impl RunEnvironment {
                     format!("entry exceeds {MAX_ENV_ENTRY_BYTES} bytes"),
                 ));
             }
-            if CREDENTIAL_MARKERS
-                .iter()
-                .any(|marker| key.contains(marker) || value.contains(marker))
-            {
+            if looks_like_credential(key) || looks_like_credential(value) {
                 return Err(Error::invalid(
                     "run environment",
                     "an entry matches a credential pattern",
@@ -1159,5 +1172,34 @@ impl LedgerState {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::looks_like_credential;
+
+    #[test]
+    fn credential_matching_avoids_word_false_positives_and_catches_common_tokens() {
+        for safe in [
+            "task-runner",
+            "disk-check",
+            "mask-layer",
+            "flask-app",
+            "my_sk_label",
+        ] {
+            assert!(!looks_like_credential(safe), "false positive on {safe:?}");
+        }
+        for secret in [
+            "sk-proj-abc123",
+            "key=sk-live-999",
+            "Bearer eyJhbGciOiJIUzI1NiJ9",
+            "AIzaSyD-example-key",
+            "glpat-abcdef123456",
+            "hf_abcdef123456",
+            "eyJhbGciOiJSUzI1NiJ9.payload.sig",
+        ] {
+            assert!(looks_like_credential(secret), "missed secret {secret:?}");
+        }
     }
 }
