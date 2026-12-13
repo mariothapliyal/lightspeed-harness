@@ -477,7 +477,8 @@ class CrossCheck(unittest.TestCase):
         rounded = specify_pmi.hole({"id": "holes:9", "record": {
             "diameter": 6.0, "depth": 13.98, "bottom": "through", "location": [0.0, 0.0, -7.0], "axis": [0.0, 0.0, 1.0],
             "cbore": None, "spotface": None, "bore_faces": [8], "csink": None}}, faces, sinks)
-        self.assertEqual([c["major_diameter_mm"] for c in rounded["countersinks"]], [13.0, 12.0])
+        self.assertEqual(sorted((c["major_diameter_mm"], c["end"]) for c in rounded["countersinks"]),
+                         [(12.0, "far"), (13.0, "near")])
         with self.assertRaises(specify_pmi.SpecifyPmiError):
             specify_pmi.countersinks(
                 {"axis": [0.0, 0.0, -1.0], "location": [0.0, 0.0, 7.0],
