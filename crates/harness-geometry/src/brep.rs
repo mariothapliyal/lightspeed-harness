@@ -1051,12 +1051,12 @@ fn round_all_the_way(
     // or join two of its own faces. Where some open onto other faces, it goes round if its faces
     // still cover more than five eighths of a turn: a keyway or a slit along a bore leaves most
     // of it, while a half-round cove or groove covers half a turn or less. A cove of any depth
-    // never goes round: its long edges run most of its length onto the one flat face it is cut
+    // never goes round: its long edges run, in all, at least its length onto the one flat face it is cut
     // into, with its axis behind that face. A short relief in a bore's wall is not one.
     let mut joined = false;
     let mut open: Vec<(f64, f64)> = Vec::new();
     let mut onto: HashSet<usize> = HashSet::new();
-    let mut longest: f64 = 0.0;
+    let mut open_length = 0.0;
     let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
     for step in bore
         .iter()
@@ -1088,7 +1088,7 @@ fn round_all_the_way(
                 continue;
             }
             onto.extend(users.iter().filter(|other| !bore.contains(other)));
-            longest = longest.max(norm(along));
+            open_length += norm(along);
             // The face lies to the left of its edge, seen from the side its normal points to.
             let angle = frame.angle(step.from);
             let radial = add(scale(frame.x, angle.cos()), scale(frame.y, angle.sin()));
@@ -1116,7 +1116,7 @@ fn round_all_the_way(
         .collect();
     if let Some(&(first, _)) = planes.first() {
         let cove = planes.len() == onto.len()
-            && 2.0 * longest >= high - low
+            && open_length >= high - low
             && planes.iter().all(|&(plane, outward)| {
                 dot(plane.axis, first.axis).abs() >= 1.0 - 1e-9
                     && dot(sub(plane.origin, first.origin), first.axis).abs() <= tol
