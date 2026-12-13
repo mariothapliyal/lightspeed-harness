@@ -1123,7 +1123,7 @@ fn round_all_the_way(
         low = ends.iter().copied().fold(f64::INFINITY, f64::min);
         high = ends.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     }
-    // The hole opens only where it would come out: across the bore from where it meets it.
+    // The hole opens only where its line would come out: across the bore from where it meets it.
     let exit = meeting.and_then(|(edge, point, drill)| {
         let points: Vec<Vec3> = faces
             .get(start)?
@@ -1146,7 +1146,11 @@ fn round_all_the_way(
         };
         let from = across(sub(point, frame.origin));
         let aside = sub(from, scale(way, dot(from, way)));
-        let reach = (radius * radius - dot(aside, aside)).max(0.0).sqrt();
+        // A hole whose line misses the bore breaks into it with its flank only: no exit to judge.
+        let reach = (radius * radius - dot(aside, aside)).sqrt();
+        if reach.is_nan() || reach <= tol {
+            return None;
+        }
         let out = add(frame.origin, add(aside, scale(way, reach)));
         Some(frame.angle(out).rem_euclid(TAU))
     });

@@ -390,6 +390,18 @@ PARTS = {
         .extrude(14)
         .union(cq.Solid.makeCone(2, 0, 2 / math.tan(math.radians(59)), cq.Vector(0, 12, 1.1), cq.Vector(0, 0, -1)))
     ),
+    # A 50 x 50 x 30 mm block with a 12 mm cove along its underside, axis 4 mm up, and a 10 mm
+    # hole drilled 6.5 mm off the cove's axis, so only its point's flank breaks into the cove:
+    # through.
+    "drill_point_flank_cove": cq.Workplane("XY")
+    .box(50, 50, 30)
+    .cut(cq.Workplane("YZ").workplane(offset=-30).center(0, -11).circle(6).extrude(60))
+    .cut(
+        cq.Workplane("XY", origin=(0, 6.5, -5))
+        .circle(5)
+        .extrude(20)
+        .union(cq.Solid.makeCone(5, 0, 5 / math.tan(math.radians(59)), cq.Vector(0, 6.5, -5), cq.Vector(0, 0, -1)))
+    ),
     "drill_point_top_slot_crossed": side_slotted((5.5, 9.5, -12, 15)),
     # The same with the slot closed, cut only across the bore's side.
     "drill_point_side_slot_crossed": side_slotted((4.5, 8.5, -13.75, -2.25)),
@@ -478,6 +490,7 @@ LEAN = {
     "drill_point_three_keyed_crossed", "drill_point_slant_keyed_crossed", "drill_point_slit_crossed",
     "drill_point_relieved_crossed", "drill_point_two_reliefs_crossed", "drill_point_top_slot_crossed",
     "drill_point_side_slot_crossed", "drill_point_two_side_slots_crossed", "drill_point_offset_cove",
+    "drill_point_flank_cove",
 }
 
 
