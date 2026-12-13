@@ -970,6 +970,7 @@ fn crossing_cylinder(
     solid: usize,
     own: usize,
     edge: u64,
+    point: Vec3,
     direction: Vec3,
 ) -> bool {
     let faces = model.solids.get(solid);
@@ -984,7 +985,14 @@ fn crossing_cylinder(
             Surface::Cylinder { frame, radius } if !face.same_sense => {
                 unit(frame.axis).is_some_and(|axis| dot(axis, direction).abs() < 1.0 - 1e-9)
                     && faces.zip(edges.get(solid)).is_some_and(|(faces, map)| {
-                        round_all_the_way(faces, map, at, frame, *radius, Some((edge, direction)))
+                        round_all_the_way(
+                            faces,
+                            map,
+                            at,
+                            frame,
+                            *radius,
+                            Some((edge, point, direction)),
+                        )
                     })
             }
             _ => false,
@@ -992,7 +1000,7 @@ fn crossing_cylinder(
 }
 
 /// Whether the bore through face `start`, on `frame` and `radius`, goes all the way round
-/// where a hole along `meeting`'s direction meets it on `meeting`'s edge (anywhere along it,
+/// where a hole along `meeting`'s line (a point and direction) meets it on `meeting`'s edge (anywhere along it,
 /// without one): the rim arcs at one height, on the faces of that bore joined to `start` edge to
 /// edge, add up to a whole turn, as a drilled hole's rim does even when it is split into pieces;
 /// or, whatever its ends, it has no straight edge open to another face. A cove or a half-round
@@ -1003,7 +1011,7 @@ fn round_all_the_way(
     start: usize,
     frame: &Frame,
     radius: f64,
-    meeting: Option<(u64, Vec3)>,
+    meeting: Option<(u64, Vec3, Vec3)>,
 ) -> bool {
     let tol = 1e-7 * radius.max(1.0);
     let Some(axis) = unit(frame.axis) else {
@@ -1101,7 +1109,7 @@ fn round_all_the_way(
     // behind that face. It is open only if some edge runs alongside where the other face meets
     // it, so a relief elsewhere along it does not open it there.
     let (mut low, mut high) = (f64::NEG_INFINITY, f64::INFINITY);
-    if let Some((edge, _)) = meeting {
+    if let Some((edge, ..)) = meeting {
         let ends: Vec<f64> = faces
             .get(start)
             .into_iter()
@@ -1116,7 +1124,7 @@ fn round_all_the_way(
         high = ends.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     }
     // The hole opens only where it would come out: across the bore from where it meets it.
-    let exit = meeting.and_then(|(edge, drill)| {
+    let exit = meeting.and_then(|(edge, point, drill)| {
         let points: Vec<Vec3> = faces
             .get(start)?
             .loops
@@ -1136,7 +1144,11 @@ fn round_all_the_way(
         } else {
             way
         };
-        Some(frame.angle(add(frame.origin, way)).rem_euclid(TAU))
+        let from = across(sub(point, frame.origin));
+        let aside = sub(from, scale(way, dot(from, way)));
+        let reach = (radius * radius - dot(aside, aside)).max(0.0).sqrt();
+        let out = add(frame.origin, add(aside, scale(way, reach)));
+        Some(frame.angle(out).rem_euclid(TAU))
     });
     let mut joined = false;
     let mut lips: Vec<(f64, f64, f64, f64)> = Vec::new();
@@ -1449,6 +1461,7 @@ fn has_floor(model: &Model, edges: &[HashMap<u64, Vec<usize>>], cylinder: &Cylin
                                 solid,
                                 at,
                                 step.edge,
+                                cylinder.point,
                                 cylinder.direction,
                             ) => {}
                         _ => return false,

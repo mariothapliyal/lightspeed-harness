@@ -375,6 +375,21 @@ PARTS = {
     # breaks 1 mm into a 12 mm bore along X below it, and a 4 mm slot along the bore swallowing its
     # opening on one side, milled down from the top: the hole would come out of the bore's
     # underside, which is whole, so the bore still closes the point.
+    # A 50 x 50 x 30 mm block with one long side cut back at 60 degrees, a 12 mm cove along it
+    # whose axis is 4 mm behind the slope, and a 4 mm hole drilled 2 mm off the cove's axis, its
+    # point breaking into the cove: straight down from the cove's axis is wall, but the hole's
+    # own line comes out through the slope, so it is through.
+    "drill_point_offset_cove": cq.Workplane("YZ")
+    .polyline([(-25, -15), (10 - 2 / math.sqrt(3), -15), (25, 15 * math.sqrt(3) - 13), (25, 15), (-25, 15)])
+    .close()
+    .extrude(25, both=True)
+    .cut(cq.Workplane("YZ").workplane(offset=-30).center(10, -5).circle(6).extrude(60))
+    .cut(
+        cq.Workplane("XY", origin=(0, 12, 1.1))
+        .circle(2)
+        .extrude(14)
+        .union(cq.Solid.makeCone(2, 0, 2 / math.tan(math.radians(59)), cq.Vector(0, 12, 1.1), cq.Vector(0, 0, -1)))
+    ),
     "drill_point_top_slot_crossed": side_slotted((5.5, 9.5, -12, 15)),
     # The same with the slot closed, cut only across the bore's side.
     "drill_point_side_slot_crossed": side_slotted((4.5, 8.5, -13.75, -2.25)),
@@ -462,7 +477,7 @@ LEAN = {
     "drill_point_keyed_crossed", "drill_point_two_keyed_crossed", "drill_point_side_keyed_crossed",
     "drill_point_three_keyed_crossed", "drill_point_slant_keyed_crossed", "drill_point_slit_crossed",
     "drill_point_relieved_crossed", "drill_point_two_reliefs_crossed", "drill_point_top_slot_crossed",
-    "drill_point_side_slot_crossed", "drill_point_two_side_slots_crossed",
+    "drill_point_side_slot_crossed", "drill_point_two_side_slots_crossed", "drill_point_offset_cove",
 }
 
 
