@@ -442,6 +442,25 @@ class CrossCheck(unittest.TestCase):
         self.assertEqual([c["end"] for c in twice["countersinks"]], ["near", "far"])
         self.assertTrue(specify_pmi.describe_hole(twice).endswith(
             ", countersunk Ø12 x 90° 3 deep, countersunk Ø12 x 90° 3 deep at the far end"))
+        # As specify-pmi 0.4.0 reads unequal_countersinks.step: the hole has the Ø13 one, and the Ø12
+        # one at the other end comes only as a countersink feature on its axis.
+        faces = {6: {"centroid": [0.0, 0.0, 8.666667]}, 7: {"centroid": [0.0, 0.0, -8.666667]}, 8: {"centroid": [0.0, 0.0, 0.0]}}
+        sinks = [{"family": "countersinks", "faces": [6], "record": {
+                      "axis": [0.0, 0.0, -1.0], "location": [0.0, 0.0, 10.0], "major_diameter": 12.0,
+                      "included_angle": 90.0, "depth": 3.0}},
+                 {"family": "countersinks", "faces": [7], "record": {
+                      "axis": [0.0, 0.0, 1.0], "location": [0.0, 0.0, -10.0], "major_diameter": 13.0,
+                      "included_angle": 98.8, "depth": 2.9999}},
+                 {"family": "countersinks", "faces": [9], "record": {
+                      "axis": [0.0, 0.0, 1.0], "location": [5.0, 0.0, -10.0], "major_diameter": 12.0,
+                      "included_angle": 90.0, "depth": 3.0}}]
+        unequal = specify_pmi.hole({"id": "holes:8", "record": {
+            "diameter": 6.0, "depth": 14.0, "bottom": "through", "location": [0.0, 0.0, -7.0], "axis": [0.0, 0.0, 1.0],
+            "cbore": None, "spotface": None, "bore_faces": [8],
+            "csink": {"axis": [0.0, 0.0, 1.0], "location": [0.0, 0.0, -10.0], "major_diameter": 13.0,
+                      "included_angle": 98.8, "depth": 2.9999, "faces": [7]}}}, faces, sinks)
+        self.assertEqual([(c["major_diameter_mm"], c["end"]) for c in unequal["countersinks"]],
+                         [(13.0, "near"), (12.0, "far")])
         with self.assertRaises(specify_pmi.SpecifyPmiError):
             specify_pmi.countersinks(
                 {"axis": [0.0, 0.0, -1.0], "location": [0.0, 0.0, 7.0],
@@ -505,6 +524,11 @@ class RealEngine(unittest.TestCase):
     def test_a_countersink_at_both_ends_is_kept_twice(self):
         [hole] = specify_pmi.analyse(Path(ENGINE), FIXTURES / "double_countersink.step")["holes"]
         self.assertEqual([c["end"] for c in hole["countersinks"]], ["near", "far"])
+
+    def test_unequal_countersinks_at_the_two_ends_are_both_kept(self):
+        [hole] = specify_pmi.analyse(Path(ENGINE), FIXTURES / "unequal_countersinks.step")["holes"]
+        self.assertEqual([(c["major_diameter_mm"], c["included_angle_deg"], c["end"]) for c in hole["countersinks"]],
+                         [(13.0, 98.8, "near"), (12.0, 90.0, "far")])
 
     def test_pmi_it_wrote_is_read_back_as_file_requirements(self):
         with tempfile.TemporaryDirectory() as folder:

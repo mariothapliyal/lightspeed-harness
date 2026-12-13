@@ -146,6 +146,7 @@ def report(raw: Any, source: str, sha256: str = SPECIFY_PMI_SHA256) -> dict:
          **({"faces": row["faces"]} if row.get("faces") else {})}
         for row in rows if isinstance(row, dict) and row.get("state") == "gap" and row.get("open")
     ]
+    sinks = [feature for feature in raw.get("features") or [] if feature.get("family") == "countersinks"]
     seen_q = {q["id"] for q in questions}
     for extra in extra_questions:
         if extra["id"] not in seen_q:
@@ -155,7 +156,7 @@ def report(raw: Any, source: str, sha256: str = SPECIFY_PMI_SHA256) -> dict:
         "evidence": "advisory",
         "engine": engine(sha256),
         "source_sha256": source,
-        "holes": [hole(feature, face_table(raw)) for feature in raw.get("features") or []
+        "holes": [hole(feature, face_table(raw), sinks) for feature in raw.get("features") or []
                   if feature.get("family") == "holes"],
         "hole_patterns": {feature.get("id"): list(feature.get("members") or [])
                           for feature in raw.get("features") or [] if feature.get("family") == "hole_patterns"},
@@ -176,9 +177,11 @@ def positive(value: Any, what: str) -> float:
     return number
 
 
-def hole(feature: dict, faces: dict[int, dict] | None = None) -> dict:
+def hole(feature: dict, faces: dict[int, dict] | None = None, sinks: list[dict] | None = None) -> dict:
     """A hole as the hub records it. `faces` is the analysis's face table, which says which end of the
-    hole each recess and countersink face is at; without it every one is taken to be at the rim."""
+    hole each recess and countersink face is at; without it every one is taken to be at the rim.
+    `sinks` are the analysis's countersink features: Specify PMI gives a hole one countersink, so a
+    different one at its other end comes only as a countersink feature on the hole's axis."""
     record = feature.get("record") or {}
     axis = vector(record.get("axis"), "hole axis")
     if math.dist(axis, (0, 0, 0)) == 0:
@@ -191,8 +194,34 @@ def hole(feature: dict, faces: dict[int, dict] | None = None) -> dict:
         "axis_point_mm": vector(record.get("location"), "hole location"),
         "axis_direction": axis,
         "recesses": recesses(record, faces),
-        "countersinks": countersinks(record, faces),
+        "countersinks": countersinks(record, faces) + [
+            sink for other in sinks or []
+            if on_axis(record, other) and not set(other.get("faces") or []) & set(own_sink_faces(record))
+            for sink in countersinks(
+                {**record, "csink": {**(other.get("record") or {}), "faces": other.get("faces") or []}}, faces)],
     }
+
+
+def own_sink_faces(record: dict) -> list:
+    csink = record.get("csink")
+    return (csink.get("faces") or []) if isinstance(csink, dict) else []
+
+
+def on_axis(record: dict, sink: dict, tol: float = 1e-3) -> bool:
+    """Whether the countersink feature `sink` sits on the hole's axis, pointing along it."""
+    stated = sink.get("record") or {}
+    try:
+        axis = unit(vector(record.get("axis"), "hole axis"))
+        other = unit(vector(stated.get("axis"), "countersink axis"))
+        rim = vector(record.get("location"), "hole location")
+        at = vector(stated.get("location"), "countersink location")
+    except SpecifyPmiError:
+        return False
+    if not axis or not other or abs(sum(a * b for a, b in zip(axis, other))) < 1 - 1e-9:
+        return False
+    offset = [a - r for a, r in zip(at, rim)]
+    along = sum(o * a for o, a in zip(offset, axis))
+    return math.dist(offset, [along * a for a in axis]) <= tol
 
 
 def ends(record: dict, part: dict, faces: dict[int, dict] | None) -> list[str]:

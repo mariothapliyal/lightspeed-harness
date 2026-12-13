@@ -115,6 +115,16 @@ PARTS = {
     .faces("<Z")
     .workplane()
     .cskHole(6, 12, 90),
+    # The same block with the Ø6 hole countersunk Ø12 x 90° at the top and Ø13 x 98.8° at the
+    # bottom, both 3 mm deep.
+    "unequal_countersinks": cq.Workplane("XY")
+    .box(40, 30, 20)
+    .faces(">Z")
+    .workplane()
+    .cskHole(6, 12, 90)
+    .faces("<Z")
+    .workplane()
+    .cskHole(6, 13, 98.8),
     # 60 x 40 x 20 mm block: a counterbore at the top of one Ø6 hole; a counterbore at each
     # end of another; a countersunk Ø6 hole; a Ø4 hole under a Ø8 and a Ø12 step.
     "recessed_holes": cq.Workplane("XY")
