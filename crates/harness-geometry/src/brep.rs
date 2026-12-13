@@ -10,7 +10,7 @@
 //! vector area of each loop, and on a cylinder by Green's theorem in the
 //! (angle, height) coordinates of the surface.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::TAU;
 
 use harness_core::geometry::{Feature, FeatureKind, Measurements, ThinSection};
@@ -882,29 +882,51 @@ fn crossing_cylinder(
         })
 }
 
-/// Whether the bore on `frame` and `radius` goes all the way round somewhere: one of its faces
-/// has a whole circle of that radius, as a drilled hole's rim does. A cove or a half-round
-/// groove only ever has arcs.
+/// Whether the bore on `frame` and `radius` goes all the way round somewhere: its rim arcs at
+/// one height, on any of its faces, add up to a whole turn, as a drilled hole's rim does even
+/// when it is split into pieces. A cove or a half-round groove never closes a turn.
 fn round_all_the_way(faces: &[Face], frame: &Frame, radius: f64) -> bool {
     let tol = 1e-7 * radius.max(1.0);
-    let on_line = |p: Vec3| {
-        unit(frame.axis).is_some_and(|axis| norm(cross(sub(p, frame.origin), axis)) <= tol)
+    let Some(axis) = unit(frame.axis) else {
+        return false;
     };
-    faces.iter().any(|face| match &face.surface {
-        Surface::Cylinder {
+    let on_line = |p: Vec3| norm(cross(sub(p, frame.origin), axis)) <= tol;
+    let mut seen = HashSet::new();
+    let mut turns: Vec<(f64, f64)> = Vec::new();
+    for face in faces {
+        let Surface::Cylinder {
             frame: other,
             radius: r,
-        } => (r - radius).abs() <= tol
-            && on_line(other.origin)
-            && unit(other.axis)
-                .zip(unit(frame.axis))
-                .is_some_and(|(a, b)| dot(a, b).abs() >= 1.0 - 1e-9)
-            && face.loops.iter().flatten().any(|step| {
-                matches!(step.curve, Curve::Circle { radius: c, .. } if (c - radius).abs() <= tol)
-                    && distance(step.from, step.to) <= tol
-            }),
-        _ => false,
-    })
+        } = &face.surface
+        else {
+            continue;
+        };
+        if (r - radius).abs() > tol
+            || !on_line(other.origin)
+            || !unit(other.axis).is_some_and(|a| dot(a, axis).abs() >= 1.0 - 1e-9)
+        {
+            continue;
+        }
+        for step in face.loops.iter().flatten() {
+            let Curve::Circle {
+                frame: rim,
+                radius: c,
+            } = &step.curve
+            else {
+                continue;
+            };
+            if (c - radius).abs() > tol || !on_line(rim.origin) || !seen.insert(step.edge) {
+                continue;
+            }
+            let height = dot(sub(rim.origin, frame.origin), axis);
+            let swept = sweep(rim, step.from, step.to, step.with_curve);
+            match turns.iter_mut().find(|(at, _)| (at - height).abs() <= tol) {
+                Some(turn) => turn.1 += swept,
+                None => turns.push((height, swept)),
+            }
+        }
+    }
+    turns.iter().any(|(_, swept)| *swept >= TAU - 1e-6)
 }
 
 fn features(model: &Model) -> Vec<Feature> {
@@ -1214,6 +1236,7 @@ mod tests {
 
     use super::*;
     use harness_core::geometry::SectionKind;
+    use std::f64::consts::PI;
 
     fn frame(origin: Vec3, axis: Vec3) -> Frame {
         let (x, y) = in_plane_axes(axis);
@@ -1698,6 +1721,40 @@ mod tests {
         let (area, flux) = face_integrals(&face).unwrap();
         assert!((area - 208.0).abs() < 1e-9, "got {area}");
         assert!((flux - 208.0 * 5.0).abs() < 1e-9, "got {flux}");
+    }
+
+    #[test]
+    fn a_rim_split_into_arcs_still_goes_all_the_way_round_but_a_cove_does_not() {
+        let radius = 2.0;
+        let axis = frame([0.0, 0.0, 0.0], [1.0, 0.0, 0.0]);
+        let rim = frame([-10.0, 0.0, 0.0], [1.0, 0.0, 0.0]);
+        let arc = |edge: u64, from: f64, to: f64| Step {
+            edge,
+            from: rim.at(from, radius),
+            to: rim.at(to, radius),
+            curve: Curve::Circle { frame: rim, radius },
+            with_curve: true,
+            forward: true,
+        };
+        let bore = |loops: Vec<Vec<Step>>| Face {
+            surface: Surface::Cylinder {
+                frame: axis,
+                radius,
+            },
+            same_sense: false,
+            loops,
+        };
+        let whole = [bore(vec![vec![arc(1, 0.0, TAU)]])];
+        let halves = [bore(vec![vec![arc(1, 0.0, PI), arc(2, PI, TAU)]])];
+        let split_faces = [
+            bore(vec![vec![arc(1, 0.0, PI)]]),
+            bore(vec![vec![arc(2, PI, TAU)]]),
+        ];
+        let cove = [bore(vec![vec![arc(1, 0.0, PI)]])];
+        assert!(round_all_the_way(&whole, &axis, radius));
+        assert!(round_all_the_way(&halves, &axis, radius));
+        assert!(round_all_the_way(&split_faces, &axis, radius));
+        assert!(!round_all_the_way(&cove, &axis, radius));
     }
 
     #[test]
