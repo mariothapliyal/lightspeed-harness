@@ -1,0 +1,8 @@
+{
+  "name": "build123d",
+  "version": "0.11.1",
+  "command": ["/path/to/venv/bin/python", "/path/to/lightspeed-harness/python/workers/build123d_worker.py"],
+  "pin": ["build123d_worker.py"],
+  "sandbox": "macos",
+  "timeout_seconds": 120
+}

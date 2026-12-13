@@ -1,7 +1,7 @@
 ---
 title: "Harness: safety and release"
 status: Current
-last_updated_utc: "2026-11-27"
+last_updated_utc: "2026-12-09"
 ---
 
 # Safety and release
@@ -38,7 +38,7 @@ A program can be delivered to a device only if **all** of these hold for the exa
 
 If anything changes after a check, that check's evidence no longer counts and the gate closes again.
 
-The gate is code in the delivery path. No prompt, tool or caller can bypass it, and there is no "force" option. An acceptance of a specific finding by a named person is the only override, and it is recorded.
+The gate is code in the delivery path (`crates/harness-cam/src/gate.rs`, tested in `crates/harness-cam/tests/release_gate.rs`; hub/CLI persistence wiring comes next). No prompt, tool or caller can bypass it, and there is no "force" option. An acceptance of a specific finding by a named person is the only override for a deterministic blocking finding (`Uncertain` findings block export unconditionally), and it is recorded.
 
 ## At the machine
 

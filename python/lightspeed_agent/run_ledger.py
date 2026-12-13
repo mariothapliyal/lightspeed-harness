@@ -113,7 +113,10 @@ class LedgerRunner(ExperimentRunner):
                     self._finish()
                 except Exception as closing_error:
                     raise error from closing_error
-                error.run_receipt = self.receipt
+                try:
+                    error.run_receipt = self.receipt
+                except (AttributeError, TypeError):
+                    pass
                 raise
             else:
                 self._finish()
@@ -135,10 +138,11 @@ class LedgerRunner(ExperimentRunner):
         except BaseException as error:
             refused = isinstance(error, Refused)
             artifacts = error.result.artifacts if refused else ()
+            detail = f"{type(error).__name__}: {error}" if str(error) else type(error).__name__
             try:
                 hub.finish_attempt(
                     self.run_id, step, "refused" if refused else "failed",
-                    reason=_reason(error.result.summary if refused else type(error).__name__),
+                    reason=_reason(error.result.summary if refused else detail),
                     result=artifacts[0] if artifacts else None,
                 ).require()
             except Exception as closing_error:

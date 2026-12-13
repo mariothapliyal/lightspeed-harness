@@ -9,6 +9,8 @@ import math
 import pathlib
 
 import cadquery as cq
+from OCP.Interface import Interface_Static
+from OCP.STEPControl import STEPControl_AsIs, STEPControl_Writer
 
 OUT = pathlib.Path(__file__).resolve().parent.parent / "crates/harness-geometry/tests/fixtures"
 
@@ -215,10 +217,22 @@ PARTS = {
 }
 
 
+def write_solids(part, path):
+    """Several solids as one shape: CadQuery writes them as an assembly, which the reader refuses."""
+    writer = STEPControl_Writer()
+    Interface_Static.SetIVal_s("write.step.assembly", 0)
+    Interface_Static.SetCVal_s("write.step.unit", "MM")
+    writer.Transfer(cq.Compound.makeCompound(part.vals()).wrapped, STEPControl_AsIs)
+    writer.Write(str(path))
+
+
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
     for name, part in PARTS.items():
-        cq.exporters.export(part, str(OUT / f"{name}.step"))
+        if len(part.vals()) > 1:
+            write_solids(part, OUT / f"{name}.step")
+        else:
+            cq.exporters.export(part, str(OUT / f"{name}.step"))
         cq.exporters.export(part, str(OUT / f"{name}.stl"), tolerance=0.01, angularTolerance=0.05)
         print(name, part.val().Volume(), part.val().Area())
 

@@ -8,16 +8,46 @@ use crate::error::{Error, Result};
 use crate::event::{Event, EventKind, RunLink};
 use crate::evidence::EvidenceContent;
 use crate::ids::{ActorId, Digest, PartId};
+use crate::job::{JobEnv, JobState};
 use crate::ledger::{LedgerEvent, LedgerState};
+use crate::product::ProductState;
 use crate::requirement::{QuestionContent, RequirementContent};
 use crate::research::ResearchState;
 use crate::revision::RevisionContent;
 use crate::shop::{QuoteContent, DFM_CHECK};
+use crate::tooling::{ToolingEnv, ToolingState};
 
 /// Maximum byte length for free-form text metadata fields (part name, media type, material, etc.).
 pub const MAX_FIELD_LEN: usize = 256;
 /// Maximum number of artifact entries attached to a single revision.
 pub const MAX_REVISION_ARTIFACTS: usize = 64;
+
+/// Refuses text that is blank or longer than `max` bytes.
+pub(crate) fn check_text(what: &'static str, value: &str, max: usize) -> Result<()> {
+    if value.trim().is_empty() {
+        return Err(Error::invalid(what, "it is empty"));
+    }
+    if value.len() > max {
+        return Err(Error::invalid(
+            what,
+            format!("exceeds maximum length of {max} bytes"),
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses text that is blank or longer than `MAX_FIELD_LEN` bytes.
+pub(crate) fn nonblank(what: &'static str, value: &str) -> Result<()> {
+    check_text(what, value, MAX_FIELD_LEN)
+}
+
+/// The longest statement, reason or finding a record may hold, in bytes.
+pub(crate) const MAX_STATEMENT_LEN: usize = MAX_FIELD_LEN * 4;
+
+/// A statement, reason or finding: not blank, at most `MAX_STATEMENT_LEN`.
+pub(crate) fn statement(what: &'static str, value: &str) -> Result<()> {
+    check_text(what, value, MAX_STATEMENT_LEN)
+}
 
 fn check_field_len(what: &'static str, value: &str) -> Result<()> {
     if value.len() > MAX_FIELD_LEN {
@@ -85,11 +115,73 @@ pub struct TenantState {
     pub price_book: Option<Digest>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub quotes: BTreeMap<Digest, QuoteContent>,
+    /// Products and their revisions.
+    #[serde(default, skip_serializing_if = "ProductState::is_empty")]
+    pub products: ProductState,
+    /// Cutting tools: definitions, assemblies, measurements, loading and wear.
+    #[serde(default, skip_serializing_if = "ToolingState::is_empty")]
+    pub tooling: ToolingState,
+    /// Machining jobs, their pipeline results and rechecks.
+    #[serde(default, skip_serializing_if = "JobState::is_empty")]
+    pub jobs: JobState,
     /// Number of events applied.
     pub seq: u64,
 }
 
 impl TenantState {
+    /// A design experiment's arm that names a part or product revision must
+    /// name one this tenant holds.
+    fn check_design_arms(&self, record: &crate::research::ResearchEvent) -> Result<()> {
+        let crate::research::ResearchEvent::ExperimentOpened { spec, .. } = record else {
+            return Ok(());
+        };
+        if spec.subject != crate::research::Subject::Design {
+            return Ok(());
+        }
+        for (arm, parameters) in &spec.arms {
+            for (key, what) in [
+                ("part_revision", "part revision"),
+                ("product_revision", "product revision"),
+            ] {
+                let Some(text) = parameters.get(key) else {
+                    continue;
+                };
+                let revision = Digest::parse(text).map_err(|_| {
+                    Error::invalid("arm", format!("{arm}: {key} {text} is not a digest"))
+                })?;
+                let known = if key == "part_revision" {
+                    self.revisions.contains_key(&revision)
+                } else {
+                    self.products.revisions.contains_key(&revision)
+                };
+                if !known {
+                    return Err(Error::invalid(
+                        "arm",
+                        format!("{arm}: {what} {revision} is not in this tenant"),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// What tool management may read beside its own records.
+    pub fn tooling_env(&self) -> ToolingEnv<'_> {
+        ToolingEnv {
+            machine_profiles: &self.machine_profiles,
+            artifacts: &self.artifacts,
+            research: &self.research,
+        }
+    }
+
+    /// What job records may read beside their own.
+    pub fn job_env(&self) -> JobEnv<'_> {
+        JobEnv {
+            revisions: &self.revisions,
+            artifacts: &self.artifacts,
+        }
+    }
+
     pub fn replay(events: &[Event]) -> Result<Self> {
         let mut state = Self::default();
         for event in events {
@@ -142,6 +234,9 @@ impl TenantState {
             | EventKind::Ledger { .. }
             | EventKind::PriceBookDeclared { .. } => {}
             EventKind::Research { record } => ResearchState::check_limits(record)?,
+            EventKind::Product { record } => ProductState::check_limits(record)?,
+            EventKind::Tooling { record } => ToolingState::check_limits(record)?,
+            EventKind::Job { record } => JobState::check_limits(record)?,
         }
         Ok(())
     }
@@ -288,7 +383,10 @@ impl TenantState {
                     }
                 }
             }
-            EventKind::Research { record } => self.research.check(record, &self.artifacts)?,
+            EventKind::Research { record } => {
+                self.check_design_arms(record)?;
+                self.research.check(record, &self.artifacts)?;
+            }
             EventKind::Ledger { record } => self.ledger.check(record, &self.artifacts)?,
             EventKind::MachineProfileDeclared { name, profile } => {
                 if name.trim().is_empty() || self.machine_profiles.get(name) == Some(profile) {
@@ -327,6 +425,9 @@ impl TenantState {
                     ));
                 }
             }
+            EventKind::Product { record } => self.products.check(record, self)?,
+            EventKind::Tooling { record } => self.tooling.check(record, &self.tooling_env())?,
+            EventKind::Job { record } => self.jobs.check(record, &self.job_env())?,
         }
         Ok(())
     }
@@ -366,8 +467,33 @@ impl TenantState {
             .find(|content| keep(content))
     }
 
+    /// Whether a newer revision of `revision`'s part is recorded. The hub
+    /// quotes only a part's latest revision.
+    pub fn is_superseded(&self, revision: &Digest) -> bool {
+        self.revisions.get(revision).is_some_and(|content| {
+            self.parts
+                .get(&content.part)
+                .and_then(|part| part.revisions.last())
+                .is_some_and(|latest| latest != revision)
+        })
+    }
+
     pub fn latest_check(&self, revision: &Digest, check: &str) -> Option<&EvidenceContent> {
-        self.latest_evidence(|e| &e.revision == revision && e.check == check)
+        self.latest_check_with_id(revision, check)
+            .map(|(_, content)| content)
+    }
+
+    /// The latest evidence of `check` on `revision`, with its identifier.
+    pub fn latest_check_with_id(
+        &self,
+        revision: &Digest,
+        check: &str,
+    ) -> Option<(&Digest, &EvidenceContent)> {
+        self.evidence_order
+            .iter()
+            .rev()
+            .filter_map(|id| self.evidence.get_key_value(id))
+            .find(|(_, e)| &e.revision == revision && e.check == check)
     }
 
     /// Requirements of a part, in identifier order.
@@ -467,7 +593,20 @@ impl TenantState {
         run: Option<&RunLink>,
         seq: u64,
     ) -> Result<()> {
+        if let EventKind::Product { record } = kind {
+            // Who signed it decides what an agent may do: design autonomy.
+            self.products.check_actor(record, actor, self)?;
+        }
+        if let EventKind::Job { record } = kind {
+            // Accept, approve and qualify are a named person's acts.
+            self.jobs
+                .check_actor(record, actor, &self.products.sourcing)?;
+        }
         self.check(kind)?;
+        if let EventKind::Product { record } = kind {
+            // Checks that need the event's own time (study wall time, gate pass time).
+            self.products.check_at(record, at_ms)?;
+        }
         if let EventKind::Ledger {
             record: LedgerEvent::ArtifactReferenced { .. },
         } = kind
@@ -590,6 +729,15 @@ impl TenantState {
             }
             EventKind::QuoteRecorded { quote, content } => {
                 self.quotes.insert(quote.clone(), content.as_ref().clone());
+            }
+            EventKind::Product { record } => self.products.apply(record, actor, at_ms),
+            EventKind::Tooling { record } => self.tooling.apply(record, actor, at_ms)?,
+            EventKind::Job { record } => {
+                let env = JobEnv {
+                    revisions: &self.revisions,
+                    artifacts: &self.artifacts,
+                };
+                self.jobs.apply(record, &env, actor, at_ms)?;
             }
         }
         Ok(())

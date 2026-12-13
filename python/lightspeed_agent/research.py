@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-from .hub import Hub, ToolResult
+from .hub import Hub, ToolResult, number_text
 
 TRUTH_KINDS = ("measured", "simulated")
 
@@ -157,14 +157,25 @@ class ExperimentRunner:
         recorded it first, this trial is refused and must not be sent again under a
         later number, because it would count one try twice.
         """
+        if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 1:
+            raise ValueError(f"attempt {attempt!r} is not a whole number from 1 up")
         if output.truth not in TRUTH_KINDS:
             raise RunnerError(
                 f"a trial must say whether it is measured or simulated, not {output.truth!r}"
             )
         if output.failed is None and not output.evidence:
             raise RunnerError("a completed trial needs at least one evidence file")
+        for metric, value in (output.measurements or {}).items():
+            if not isinstance(metric, str) or "=" in metric:
+                raise ValueError(f"metric name {metric!r} is invalid")
+            number_text(value)
         # Looked at first so a trial the hub would refuse leaves no evidence behind.
         # The hub's own check, made when it records, is the one that counts.
+        found = self._found()
+        if found["conclusion"] is not None:
+            raise RunnerError(f"experiment {self.experiment} is concluded; this trial was not recorded")
+        if arm not in self.spec["arms"]:
+            raise RunnerError(f"experiment {self.experiment} has no arm {arm}")
         seen = self.progress().get(arm)
         if seen is not None and seen.attempts + 1 != attempt:
             raise RunnerError(
@@ -303,7 +314,12 @@ class ExperimentRunner:
 
     def _attempt_budget(self, max_attempts_per_arm: int | None) -> int:
         if max_attempts_per_arm is None:
-            return 2 * self.spec["criterion"]["min_trials"]
+            criterion = self.spec["criterion"]
+            need = criterion["min_trials"]
+            tolerated = criterion.get("max_failed_trials", 0)
+            return max(2 * need, need + tolerated)
+        if isinstance(max_attempts_per_arm, bool) or not isinstance(max_attempts_per_arm, int) or max_attempts_per_arm < 1:
+            raise RunnerError("max_attempts_per_arm must be a positive integer")
         return max_attempts_per_arm
 
     def _found(self) -> dict[str, Any]:

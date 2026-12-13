@@ -186,3 +186,8 @@ class LedgerValue(HubCase):
         })
         self.assertEqual(limited["approval_wait"], {"count": 1, "approvals": samples[:1]})
         self.assertEqual(self.hub.verify(), before)
+
+    def test_measure_rejects_boolean_and_non_positive_limits(self):
+        for bad in (True, False, 0, -5):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                measure(self.hub, bad)

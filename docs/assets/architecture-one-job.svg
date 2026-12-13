@@ -1,0 +1,135 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 680" width="1200" height="680" role="img" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+<title>One job through the Lightspeed Harness, end to end</title>
+<desc>Eleven steps from a request to an inspected part. Steps 1 to 6 are open to customer agents and steps 7 to 11 are Lightspeed-side. Steps 8 to 11 are planned and not built.</desc>
+<defs><marker id="head" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M1 1L9 5L1 9z" fill="#52606d"/></marker></defs>
+<rect width="1200" height="680" rx="12" fill="#f7f8fa" stroke="#d5dae0"/>
+<text x="40" y="46" font-size="22" fill="#1f2933" font-weight="700" text-anchor="start">Lightspeed Harness: one job, end to end</text>
+<text x="40" y="68" font-size="13" fill="#52606d" font-weight="400" text-anchor="start">Each step is a command through the hub, and each result is stored with the hashes it depends on.</text>
+<rect x="640" y="35" width="26" height="14" rx="3" fill="#ffffff" stroke="#2f7d6d" stroke-width="1.6"/>
+<text x="674" y="46" font-size="12" fill="#52606d" font-weight="400" text-anchor="start">Built on main</text>
+<rect x="780" y="35" width="26" height="14" rx="3" fill="#ffffff" stroke="#9a7b3c" stroke-width="1.6" stroke-dasharray="10 3"/>
+<text x="814" y="46" font-size="12" fill="#52606d" font-weight="400" text-anchor="start">Partly built</text>
+<rect x="910" y="35" width="26" height="14" rx="3" fill="#fbfbfc" stroke="#52606d" stroke-width="1.2" stroke-dasharray="6 4"/>
+<text x="944" y="46" font-size="12" fill="#52606d" font-weight="400" text-anchor="start">Roadmap, not built yet</text>
+<rect x="40" y="88" width="1120" height="196" rx="10" fill="#e8f0f8" stroke="#3d6a99" stroke-width="1"/>
+<text x="58" y="116" font-size="15" fill="#1f4466" font-weight="700" text-anchor="start">Open to customer agents</text>
+<text x="58" y="136" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">Steps 1 to 6</text>
+<rect x="58.0" y="144" width="168" height="128" rx="8" fill="#ffffff" stroke="#2f7d6d" stroke-width="1.6"/>
+<circle cx="80.0" cy="168" r="13" fill="#e3f1ee" stroke="#2f7d6d" stroke-width="1.2"/>
+<text x="80.0" y="172.5" font-size="12.5" fill="#1d4f45" font-weight="700" text-anchor="middle">1</text>
+<text x="100.0" y="173" font-size="13.5" fill="#1d4f45" font-weight="600" text-anchor="start">Request arrives</text>
+<text x="70.0" y="202" font-size="11.5" fill="#1f2933" font-weight="600" text-anchor="start">Caller + gateway</text>
+<text x="70.0" y="222" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">Files and requirements</text>
+<text x="70.0" y="238" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">come in as a command</text>
+<rect x="241.2" y="144" width="168" height="128" rx="8" fill="#ffffff" stroke="#2f7d6d" stroke-width="1.6"/>
+<circle cx="263.2" cy="168" r="13" fill="#e3f1ee" stroke="#2f7d6d" stroke-width="1.2"/>
+<text x="263.2" y="172.5" font-size="12.5" fill="#1d4f45" font-weight="700" text-anchor="middle">2</text>
+<text x="283.2" y="173" font-size="13.5" fill="#1d4f45" font-weight="600" text-anchor="start">Files stored</text>
+<text x="253.2" y="202" font-size="11.5" fill="#1f2933" font-weight="600" text-anchor="start">Hub + artifact store</text>
+<text x="253.2" y="222" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">Each file hashed; revision 1</text>
+<text x="253.2" y="238" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">of the part is created</text>
+<rect x="424.4" y="144" width="168" height="128" rx="8" fill="#ffffff" stroke="#2f7d6d" stroke-width="1.6"/>
+<circle cx="446.4" cy="168" r="13" fill="#e3f1ee" stroke="#2f7d6d" stroke-width="1.2"/>
+<text x="446.4" y="172.5" font-size="12.5" fill="#1d4f45" font-weight="700" text-anchor="middle">3</text>
+<text x="466.4" y="173" font-size="13.5" fill="#1d4f45" font-weight="600" text-anchor="start">Geometry checked</text>
+<text x="436.4" y="202" font-size="11.5" fill="#1f2933" font-weight="600" text-anchor="start">Geometry worker</text>
+<text x="436.4" y="222" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">Solid measured, features</text>
+<text x="436.4" y="238" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">found; unknowns recorded</text>
+<rect x="607.6" y="144" width="168" height="128" rx="8" fill="#ffffff" stroke="#2f7d6d" stroke-width="1.6"/>
+<circle cx="629.6" cy="168" r="13" fill="#e3f1ee" stroke="#2f7d6d" stroke-width="1.2"/>
+<text x="629.6" y="172.5" font-size="12.5" fill="#1d4f45" font-weight="700" text-anchor="middle">4</text>
+<text x="649.6" y="173" font-size="13.5" fill="#1d4f45" font-weight="600" text-anchor="start">DFM checked</text>
+<text x="619.6" y="202" font-size="11.5" fill="#1f2933" font-weight="600" text-anchor="start">Hub, shop declarations</text>
+<text x="619.6" y="222" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">Part compared with the</text>
+<text x="619.6" y="238" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">machines the shop declared</text>
+<rect x="790.8" y="144" width="168" height="128" rx="8" fill="#ffffff" stroke="#9a7b3c" stroke-width="1.6" stroke-dasharray="10 3"/>
+<circle cx="812.8" cy="168" r="13" fill="#f6efe0" stroke="#9a7b3c" stroke-width="1.2"/>
+<text x="812.8" y="172.5" font-size="12.5" fill="#5e4a1f" font-weight="700" text-anchor="middle">5</text>
+<text x="832.8" y="173" font-size="13.5" fill="#5e4a1f" font-weight="600" text-anchor="start">Changes proposed</text>
+<text x="802.8" y="202" font-size="11.5" fill="#1f2933" font-weight="600" text-anchor="start">SolidCraft + build123d</text>
+<text x="802.8" y="222" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">Edit made, then checked</text>
+<text x="802.8" y="238" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">independently; new revision</text>
+<rect x="974.0" y="144" width="168" height="128" rx="8" fill="#ffffff" stroke="#2f7d6d" stroke-width="1.6"/>
+<circle cx="996.0" cy="168" r="13" fill="#e3f1ee" stroke="#2f7d6d" stroke-width="1.2"/>
+<text x="996.0" y="172.5" font-size="12.5" fill="#1d4f45" font-weight="700" text-anchor="middle">6</text>
+<text x="1016.0" y="173" font-size="13.5" fill="#1d4f45" font-weight="600" text-anchor="start">Quote</text>
+<text x="986.0" y="202" font-size="11.5" fill="#1f2933" font-weight="600" text-anchor="start">Hub, price book</text>
+<text x="986.0" y="222" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">Priced from declared rates;</text>
+<text x="986.0" y="238" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">names the revision hash</text>
+<line x1="227.0" y1="208" x2="239.2" y2="208" stroke="#52606d" stroke-width="1.6" marker-end="url(#head)"/>
+<line x1="410.2" y1="208" x2="422.4" y2="208" stroke="#52606d" stroke-width="1.6" marker-end="url(#head)"/>
+<line x1="593.4" y1="208" x2="605.6" y2="208" stroke="#52606d" stroke-width="1.6" marker-end="url(#head)"/>
+<line x1="776.6" y1="208" x2="788.8" y2="208" stroke="#52606d" stroke-width="1.6" marker-end="url(#head)"/>
+<line x1="959.8" y1="208" x2="972.0" y2="208" stroke="#52606d" stroke-width="1.6" marker-end="url(#head)"/>
+<rect x="40" y="310" width="1120" height="196" rx="10" fill="#efeaf4" stroke="#6f5a8c" stroke-width="1"/>
+<text x="58" y="338" font-size="15" fill="#43345a" font-weight="700" text-anchor="start">Lightspeed side</text>
+<text x="58" y="358" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">Steps 7 to 11</text>
+<path d="M1058.0 272 V 303 H 205 V 364" fill="none" stroke="#52606d" stroke-width="1.6" marker-end="url(#head)"/>
+<text x="600" y="298" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="middle">customer accepts the quote</text>
+<rect x="58.0" y="366" width="168" height="128" rx="8" fill="#ffffff" stroke="#9a7b3c" stroke-width="1.6" stroke-dasharray="10 3"/>
+<circle cx="80.0" cy="390" r="13" fill="#f6efe0" stroke="#9a7b3c" stroke-width="1.2"/>
+<text x="80.0" y="394.5" font-size="12.5" fill="#5e4a1f" font-weight="700" text-anchor="middle">7</text>
+<text x="100.0" y="395" font-size="13.5" fill="#5e4a1f" font-weight="600" text-anchor="start">Machining planned</text>
+<text x="70.0" y="424" font-size="11.5" fill="#1f2933" font-weight="600" text-anchor="start">CAM + multi-axis verifier</text>
+<text x="70.0" y="444" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">Operations planned, stock</text>
+<text x="70.0" y="460" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">simulated, moves verified</text>
+<rect x="241.2" y="366" width="168" height="128" rx="8" fill="#fbfbfc" stroke="#5b6676" stroke-width="1.6" stroke-dasharray="6 4"/>
+<circle cx="263.2" cy="390" r="13" fill="#eceef2" stroke="#5b6676" stroke-width="1.2"/>
+<text x="263.2" y="394.5" font-size="12.5" fill="#333c48" font-weight="700" text-anchor="middle">8</text>
+<text x="283.2" y="395" font-size="13.5" fill="#333c48" font-weight="600" text-anchor="start">Program written</text>
+<text x="253.2" y="424" font-size="11.5" fill="#1f2933" font-weight="600" text-anchor="start">Post + decoder</text>
+<text x="253.2" y="444" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">Program is decoded again</text>
+<text x="253.2" y="460" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">and checked against plan</text>
+<rect x="424.4" y="366" width="168" height="128" rx="8" fill="#fbfbfc" stroke="#5b6676" stroke-width="1.6" stroke-dasharray="6 4"/>
+<circle cx="446.4" cy="390" r="13" fill="#eceef2" stroke="#5b6676" stroke-width="1.2"/>
+<text x="446.4" y="394.5" font-size="12.5" fill="#333c48" font-weight="700" text-anchor="middle">9</text>
+<text x="466.4" y="395" font-size="13.5" fill="#333c48" font-weight="600" text-anchor="start">Release gate</text>
+<text x="436.4" y="424" font-size="11.5" fill="#1f2933" font-weight="600" text-anchor="start">Hub</text>
+<text x="436.4" y="444" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">Every piece of evidence</text>
+<text x="436.4" y="460" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">present; approvals asked</text>
+<rect x="607.6" y="366" width="168" height="128" rx="8" fill="#fbfbfc" stroke="#5b6676" stroke-width="1.6" stroke-dasharray="6 4"/>
+<circle cx="629.6" cy="390" r="13" fill="#eceef2" stroke="#5b6676" stroke-width="1.2"/>
+<text x="629.6" y="394.5" font-size="12.5" fill="#333c48" font-weight="700" text-anchor="middle">10</text>
+<text x="649.6" y="395" font-size="13.5" fill="#333c48" font-weight="600" text-anchor="start">Sent to machine</text>
+<text x="619.6" y="424" font-size="11.5" fill="#1f2933" font-weight="600" text-anchor="start">Device layer (MHS)</text>
+<text x="619.6" y="444" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">Only released programs;</text>
+<text x="619.6" y="460" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">machine events flow back</text>
+<rect x="790.8" y="366" width="168" height="128" rx="8" fill="#fbfbfc" stroke="#5b6676" stroke-width="1.6" stroke-dasharray="6 4"/>
+<circle cx="812.8" cy="390" r="13" fill="#eceef2" stroke="#5b6676" stroke-width="1.2"/>
+<text x="812.8" y="394.5" font-size="12.5" fill="#333c48" font-weight="700" text-anchor="middle">11</text>
+<text x="832.8" y="395" font-size="13.5" fill="#333c48" font-weight="600" text-anchor="start">Part inspected</text>
+<text x="802.8" y="424" font-size="11.5" fill="#1f2933" font-weight="600" text-anchor="start">Evidence ledger</text>
+<text x="802.8" y="444" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">Measurements attached to</text>
+<text x="802.8" y="460" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">the same revision</text>
+<line x1="227.0" y1="430" x2="239.2" y2="430" stroke="#52606d" stroke-width="1.6" marker-end="url(#head)"/>
+<line x1="410.2" y1="430" x2="422.4" y2="430" stroke="#52606d" stroke-width="1.6" marker-end="url(#head)"/>
+<line x1="593.4" y1="430" x2="605.6" y2="430" stroke="#52606d" stroke-width="1.6" marker-end="url(#head)"/>
+<line x1="776.6" y1="430" x2="788.8" y2="430" stroke="#52606d" stroke-width="1.6" marker-end="url(#head)"/>
+<text x="984" y="398" font-size="12.5" fill="#43345a" font-weight="600" text-anchor="start">Planned, cut and</text>
+<text x="984" y="416" font-size="12.5" fill="#43345a" font-weight="600" text-anchor="start">measured are now</text>
+<text x="984" y="434" font-size="12.5" fill="#43345a" font-weight="600" text-anchor="start">linked to one revision.</text>
+<rect x="40" y="528" width="1120" height="104" rx="10" fill="#eceef2" stroke="#5b6676" stroke-width="1"/>
+<text x="58" y="556" font-size="15" fill="#333c48" font-weight="700" text-anchor="start">The chain of evidence this builds</text>
+<text x="58" y="576" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">Every link is a hash reference, so a finished part traces back to its requirement.</text>
+<rect x="58" y="586" width="130" height="32" rx="16" fill="#ffffff" stroke="#5b6676" stroke-width="1.2"/>
+<text x="123.0" y="606.5" font-size="12.5" fill="#333c48" font-weight="600" text-anchor="middle">Requirement</text>
+<line x1="190" y1="602" x2="208" y2="602" stroke="#52606d" stroke-width="1.6" marker-end="url(#head)"/>
+<rect x="211" y="586" width="130" height="32" rx="16" fill="#ffffff" stroke="#5b6676" stroke-width="1.2"/>
+<text x="276.0" y="606.5" font-size="12.5" fill="#333c48" font-weight="600" text-anchor="middle">Revision</text>
+<line x1="343" y1="602" x2="361" y2="602" stroke="#52606d" stroke-width="1.6" marker-end="url(#head)"/>
+<rect x="364" y="586" width="130" height="32" rx="16" fill="#ffffff" stroke="#5b6676" stroke-width="1.2"/>
+<text x="429.0" y="606.5" font-size="12.5" fill="#333c48" font-weight="600" text-anchor="middle">Job manifest</text>
+<line x1="496" y1="602" x2="514" y2="602" stroke="#52606d" stroke-width="1.6" marker-end="url(#head)"/>
+<rect x="517" y="586" width="130" height="32" rx="16" fill="#ffffff" stroke="#5b6676" stroke-width="1.2"/>
+<text x="582.0" y="606.5" font-size="12.5" fill="#333c48" font-weight="600" text-anchor="middle">Program</text>
+<line x1="649" y1="602" x2="667" y2="602" stroke="#52606d" stroke-width="1.6" marker-end="url(#head)"/>
+<rect x="670" y="586" width="130" height="32" rx="16" fill="#ffffff" stroke="#5b6676" stroke-width="1.2"/>
+<text x="735.0" y="606.5" font-size="12.5" fill="#333c48" font-weight="600" text-anchor="middle">Release</text>
+<line x1="802" y1="602" x2="820" y2="602" stroke="#52606d" stroke-width="1.6" marker-end="url(#head)"/>
+<rect x="823" y="586" width="130" height="32" rx="16" fill="#ffffff" stroke="#5b6676" stroke-width="1.2"/>
+<text x="888.0" y="606.5" font-size="12.5" fill="#333c48" font-weight="600" text-anchor="middle">Run</text>
+<line x1="955" y1="602" x2="973" y2="602" stroke="#52606d" stroke-width="1.6" marker-end="url(#head)"/>
+<rect x="976" y="586" width="130" height="32" rx="16" fill="#ffffff" stroke="#5b6676" stroke-width="1.2"/>
+<text x="1041.0" y="606.5" font-size="12.5" fill="#333c48" font-weight="600" text-anchor="middle">Inspection</text>
+<text x="40" y="658" font-size="11.5" fill="#52606d" font-weight="400" text-anchor="start">Step 5 is a prototype for simple plane-and-cylinder parts. Step 7 has the stock model and move verifier; the planner is not built. No real machine or live model has been used yet.</text>
+</svg>

@@ -1096,3 +1096,202 @@ fn refined_grid_distinguishes_a_tenth_of_clearance_from_a_tenth_of_gouge() {
         assert!(clash.next_stock.is_none());
     }
 }
+
+#[test]
+fn shorter_measured_gauge_shifts_holder_down_to_catch_collision() {
+    use harness_kinematics::ToolSettings;
+    let machine = Machine::new(declared_profile()).unwrap();
+    let nominal = tool();
+    // Nominal gauge is 3.0 mm; holder starts at z = 2.0 mm (radius 1.0 mm) while shank
+    // radius is 0.4 mm. Shortening measured_gauge_mm to 2.5 mm shifts the holder down to
+    // z = 1.5..2.5 mm from the physical tip.
+    let shortened = tool()
+        .with_settings(ToolSettings {
+            measured_gauge_mm: Some(2.5),
+            measured_tolerance_mm: Some(0.6),
+            ..ToolSettings::default()
+        })
+        .unwrap();
+    let stock = remote_grid();
+    let start = joint(0.0, 0.0);
+    // At joint(0, 0), spindle nose is at (10, 0, 3).
+    // Nominal tip is at (10, 0, 0), holder spans z in [2.0, 3.0].
+    // Shortened tip is at (10, 0, 0.5), holder STILL physically spans z in [2.0, 3.0]
+    // relative to the spindle nose (i.e., z_local in [1.5, 2.5] above tip).
+    // Move Z down by 0.5 mm so shortened tip is at z = 0.0 (same tip position as nominal):
+    // now the shortened holder drops to world z in [1.5, 2.5]!
+    let mut lowered = start.clone();
+    lowered.linear_mm[2] = -0.5;
+    // Place an obstacle at x in [10.6, 10.9], y in [-0.2, 0.2], z in [1.6, 1.9]:
+    // outside cutter/shank radius (0.5 / 0.4 mm) and below nominal holder (z >= 2.0),
+    // but squarely inside the shifted holder (radius 1.0 mm, z in [1.5, 2.5]).
+    let bodies = [Body {
+        id: "clamp",
+        frame: BodyFrame::Part,
+        min_mm: Vec3(10.6, -0.2, 1.6),
+        max_mm: Vec3(10.9, 0.2, 1.9),
+        allow_stock_contact: false,
+    }];
+    let nominal_setup = VerificationSetup {
+        bodies: &bodies,
+        ..setup(&machine, &nominal, &stock)
+    };
+    let nominal_report = run(
+        &nominal_setup,
+        &stock,
+        &start,
+        &start,
+        1.0,
+        MoveKind::Traverse,
+    );
+    assert!(
+        nominal_report.contacts.is_empty(),
+        "nominal holder should clear: {nominal_report:?}"
+    );
+    let shortened_setup = VerificationSetup {
+        bodies: &bodies,
+        ..setup(&machine, &shortened, &stock)
+    };
+    let shortened_report = run(
+        &shortened_setup,
+        &stock,
+        &lowered,
+        &lowered,
+        1.0,
+        MoveKind::Traverse,
+    );
+    assert!(
+        has_tool_contact(
+            &shortened_report,
+            ToolMember::Holder,
+            Obstacle::Body("clamp".into()),
+            Evidence::Witnessed
+        ),
+        "shortened measured gauge must shift holder into collision: {shortened_report:?}"
+    );
+    assert!(shortened_report.next_stock.is_none());
+}
+
+#[test]
+fn tilted_axial_retracts_pass_for_both_rapid_and_feed_modes() {
+    let mut profile = declared_profile();
+    profile.linear[2].max_rate = Some(600.0);
+    let machine = Machine::new(profile).unwrap();
+    let tool = tool();
+    // Tilt head B = 30 deg; tool axis in machine/part frame is [sin 30, 0, cos 30].
+    let angle = 30.0_f64.to_radians();
+    let axis = Vec3(angle.sin(), 0.0, angle.cos());
+    let pose_at = |offset: f64| JointPose {
+        linear_mm: [axis.0 * offset, axis.1 * offset, axis.2 * offset],
+        rotary_deg: vec![0.0, 30.0],
+    };
+    let above = pose_at(2.0);
+    let bottom = pose_at(0.5);
+    let tip_bottom = machine.forward(&bottom, &tool, &HOME).unwrap().tip_mm;
+    let stock = Stock::new(
+        tip_bottom - Vec3(0.4, 0.4, 0.4),
+        tip_bottom + Vec3(0.4, 0.4, 0.4),
+        [10, 10, 10],
+    )
+    .unwrap();
+    let empty_target = Stock::new(
+        tip_bottom + Vec3(5.0, 5.0, 5.0),
+        tip_bottom + Vec3(6.0, 6.0, 6.0),
+        [1; 3],
+    )
+    .unwrap();
+    let setup = setup(&machine, &tool, &empty_target);
+    let cut = run(&setup, &stock, &above, &bottom, 2.0, MoveKind::Cut);
+    assert!(
+        cut.contacts.is_empty() && cut.limits.is_empty(),
+        "plunge cut failed: {cut:?}"
+    );
+    let after_cut = cut.next_stock.unwrap();
+    for mode in [MotionMode::Rapid, MotionMode::Feed] {
+        let retract = setup
+            .verify_move(
+                JointMove {
+                    start: &bottom,
+                    end: &above,
+                    duration_s: 2.0,
+                    kind: MoveKind::Traverse,
+                    mode,
+                },
+                &after_cut,
+            )
+            .unwrap();
+        assert!(
+            retract.contacts.is_empty() && retract.limits.is_empty(),
+            "tilted {mode:?} retract failed: {retract:?}"
+        );
+        assert!(retract.next_stock.is_some());
+    }
+}
+
+#[test]
+fn shared_head_rotation_cancels_without_inflating_head_mounted_body() {
+    let machine = Machine::new(declared_profile()).unwrap();
+    let tool = tool();
+    let stock = remote_grid();
+    // Body mounted on Head(1) (the B head rotary itself) beside the spindle nose at x = 11.4,
+    // clearing the holder (radius 1.0 around x = 10.0) by 0.2 mm throughout any B rotation.
+    let bodies = [Body {
+        id: "head_probe",
+        frame: BodyFrame::Head(1),
+        min_mm: Vec3(11.2, -0.2, 2.0),
+        max_mm: Vec3(11.6, 0.2, 3.0),
+        allow_stock_contact: false,
+    }];
+    let setup = VerificationSetup {
+        bodies: &bodies,
+        subdivisions: 1,
+        ..setup(&machine, &tool, &stock)
+    };
+    let start = joint(0.0, 0.0);
+    let end = joint(0.0, 45.0);
+    let report = run(&setup, &stock, &start, &end, 3.0, MoveKind::Traverse);
+    assert!(
+        report.contacts.is_empty() && report.limits.is_empty(),
+        "shared head rotation should cancel cleanly: {report:?}"
+    );
+    assert!(report.next_stock.is_some());
+}
+
+#[test]
+fn tall_spindle_nose_well_above_stock_clears_via_oriented_aabb() {
+    let machine = Machine::new(declared_profile()).unwrap();
+    let seg = |z0, r0, z1, r1| ToolSegment {
+        profile: vec![
+            ProfilePoint {
+                z_mm: z0,
+                radius_mm: r0,
+            },
+            ProfilePoint {
+                z_mm: z1,
+                radius_mm: r1,
+            },
+        ],
+    };
+    let tall_nose_tool = ToolAssembly::new(
+        3.0,
+        Cutter {
+            segment: seg(0.0, 0.5, 1.4, 0.5),
+            cutting_length_mm: 0.9,
+        },
+        seg(1.4, 0.4, 2.0, 0.4),
+        seg(2.0, 1.0, 3.0, 1.0),
+        seg(3.0, 0.8, 120.0, 0.8),
+    )
+    .unwrap();
+    // Fine stock sitting below the tool tip; an isotropic tip ± 120 mm cube would cover the
+    // entire stock grid, whereas an oriented AABB for the spindle nose starts at z >= 5.0.
+    let stock = Stock::new(Vec3(0.0, -5.0, -5.0), Vec3(20.0, 5.0, 0.0), [32, 16, 8]).unwrap();
+    let setup = setup(&machine, &tall_nose_tool, &stock);
+    let mut start = joint(0.0, 0.0);
+    start.linear_mm[2] = 2.0;
+    let mut end = start.clone();
+    end.linear_mm[0] = 5.0;
+    let report = run(&setup, &stock, &start, &end, 2.0, MoveKind::Traverse);
+    assert!(report.contacts.is_empty(), "{report:?}");
+    assert!(report.next_stock.is_some());
+}

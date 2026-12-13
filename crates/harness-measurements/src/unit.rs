@@ -17,6 +17,12 @@ pub enum Dimension {
     Power,
     Temperature,
     Angle,
+    Stress,
+    Frequency,
+    Area,
+    Stiffness,
+    Current,
+    Voltage,
     Volume,
     RemovalRate,
     Mass,
@@ -31,6 +37,7 @@ pub enum Unit {
     Micrometre,
     Metre,
     Inch,
+    Microinch,
     Second,
     Millisecond,
     Minute,
@@ -39,6 +46,7 @@ pub enum Unit {
     MetrePerMinute,
     MillimetrePerSecond,
     InchPerMinute,
+    SurfaceFeetPerMinute,
     MillimetrePerRev,
     InchPerRev,
     MillimetrePerTooth,
@@ -46,11 +54,30 @@ pub enum Unit {
     RevPerMinute,
     Newton,
     Kilonewton,
+    PoundForce,
     NewtonMetre,
     Watt,
     Kilowatt,
+    Horsepower,
     DegreeCelsius,
+    DegreeFahrenheit,
+    Kelvin,
     Degree,
+    Radian,
+    Milliradian,
+    Pascal,
+    Kilopascal,
+    Megapascal,
+    Gigapascal,
+    NewtonPerSquareMillimetre,
+    Hertz,
+    Kilohertz,
+    SquareMillimetre,
+    SquareCentimetre,
+    SquareMetre,
+    NewtonPerMillimetre,
+    Ampere,
+    Volt,
     CubicMillimetre,
     CubicCentimetre,
     CubicMillimetrePerMinute,
@@ -67,7 +94,7 @@ struct Entry {
     symbol: &'static str,
     aliases: &'static [&'static str],
     dimension: Dimension,
-    /// Multiplier to the dimension's base unit.
+    /// Multiplier to the dimension's base unit (for linear dimensions).
     factor: f64,
 }
 
@@ -98,6 +125,13 @@ const TABLE: &[Entry] = &[
     ),
     entry(Unit::Metre, "m", &[], Dimension::Length, 1000.0),
     entry(Unit::Inch, "in", &["inch"], Dimension::Length, 25.4),
+    entry(
+        Unit::Microinch,
+        "uin",
+        &["µin", "μin", "microinch"],
+        Dimension::Length,
+        0.0000254,
+    ),
     entry(Unit::Second, "s", &["sec"], Dimension::Time, 1.0),
     entry(Unit::Millisecond, "ms", &[], Dimension::Time, 0.001),
     entry(Unit::Minute, "min", &[], Dimension::Time, 60.0),
@@ -131,6 +165,13 @@ const TABLE: &[Entry] = &[
         25.4,
     ),
     entry(
+        Unit::SurfaceFeetPerMinute,
+        "sfm",
+        &["SFM", "ft/min"],
+        Dimension::LinearSpeed,
+        304.8,
+    ),
+    entry(
         Unit::MillimetrePerRev,
         "mm/rev",
         &[],
@@ -162,6 +203,13 @@ const TABLE: &[Entry] = &[
     entry(Unit::Newton, "N", &[], Dimension::Force, 1.0),
     entry(Unit::Kilonewton, "kN", &[], Dimension::Force, 1000.0),
     entry(
+        Unit::PoundForce,
+        "lbf",
+        &[],
+        Dimension::Force,
+        4.448_221_615_260_5,
+    ),
+    entry(
         Unit::NewtonMetre,
         "Nm",
         &["N.m", "N·m", "N*m"],
@@ -171,13 +219,91 @@ const TABLE: &[Entry] = &[
     entry(Unit::Watt, "W", &[], Dimension::Power, 1.0),
     entry(Unit::Kilowatt, "kW", &[], Dimension::Power, 1000.0),
     entry(
+        Unit::Horsepower,
+        "hp",
+        &["HP"],
+        Dimension::Power,
+        745.699_871_582_270_2,
+    ),
+    entry(
         Unit::DegreeCelsius,
         "degC",
         &["°C", "C"],
         Dimension::Temperature,
         1.0,
     ),
+    entry(
+        Unit::DegreeFahrenheit,
+        "degF",
+        &["°F", "F"],
+        Dimension::Temperature,
+        1.0,
+    ),
+    entry(Unit::Kelvin, "K", &[], Dimension::Temperature, 1.0),
     entry(Unit::Degree, "deg", &["°"], Dimension::Angle, 1.0),
+    entry(
+        Unit::Radian,
+        "rad",
+        &[],
+        Dimension::Angle,
+        180.0 / std::f64::consts::PI,
+    ),
+    entry(
+        Unit::Milliradian,
+        "mrad",
+        &[],
+        Dimension::Angle,
+        0.18 / std::f64::consts::PI,
+    ),
+    entry(Unit::Pascal, "Pa", &[], Dimension::Stress, 1.0),
+    entry(Unit::Kilopascal, "kPa", &[], Dimension::Stress, 1_000.0),
+    entry(Unit::Megapascal, "MPa", &[], Dimension::Stress, 1_000_000.0),
+    entry(
+        Unit::Gigapascal,
+        "GPa",
+        &[],
+        Dimension::Stress,
+        1_000_000_000.0,
+    ),
+    entry(
+        Unit::NewtonPerSquareMillimetre,
+        "N/mm2",
+        &["N/mm^2", "N/mm²"],
+        Dimension::Stress,
+        1_000_000.0,
+    ),
+    entry(Unit::Hertz, "Hz", &["1/s"], Dimension::Frequency, 1.0),
+    entry(Unit::Kilohertz, "kHz", &[], Dimension::Frequency, 1_000.0),
+    entry(
+        Unit::SquareMillimetre,
+        "mm2",
+        &["mm^2", "mm²"],
+        Dimension::Area,
+        1.0,
+    ),
+    entry(
+        Unit::SquareCentimetre,
+        "cm2",
+        &["cm^2", "cm²"],
+        Dimension::Area,
+        100.0,
+    ),
+    entry(
+        Unit::SquareMetre,
+        "m2",
+        &["m^2", "m²"],
+        Dimension::Area,
+        1_000_000.0,
+    ),
+    entry(
+        Unit::NewtonPerMillimetre,
+        "N/mm",
+        &[],
+        Dimension::Stiffness,
+        1.0,
+    ),
+    entry(Unit::Ampere, "A", &[], Dimension::Current, 1.0),
+    entry(Unit::Volt, "V", &[], Dimension::Voltage, 1.0),
     entry(
         Unit::CubicMillimetre,
         "mm3",
@@ -221,6 +347,30 @@ pub enum UnitError {
     Unknown(String),
     #[error("cannot convert {from} to {to}")]
     Incompatible { from: Unit, to: Unit },
+    #[error("value is not a finite number")]
+    NonFinite,
+    #[error("converting {from} to {to} overflows finite floating-point range")]
+    Overflow { from: Unit, to: Unit },
+}
+
+fn convert_temperature(from: Unit, value: f64, to: Unit) -> Result<f64, UnitError> {
+    let celsius = match from {
+        Unit::DegreeCelsius => value,
+        Unit::DegreeFahrenheit => (value - 32.0) * (5.0 / 9.0),
+        Unit::Kelvin => value - 273.15,
+        _ => return Err(UnitError::Incompatible { from, to }),
+    };
+    let converted = match to {
+        Unit::DegreeCelsius => celsius,
+        Unit::DegreeFahrenheit => celsius * (9.0 / 5.0) + 32.0,
+        Unit::Kelvin => celsius + 273.15,
+        _ => return Err(UnitError::Incompatible { from, to }),
+    };
+    if converted.is_finite() {
+        Ok(converted)
+    } else {
+        Err(UnitError::Overflow { from, to })
+    }
 }
 
 impl Unit {
@@ -255,14 +405,31 @@ impl Unit {
         self.entry().map(|entry| entry.dimension)
     }
 
-    /// Converts `value` from this unit to `to`, refusing across dimensions.
+    /// Converts `value` from this unit to `to`, refusing non-finite values,
+    /// overflow and conversions across dimensions.
     pub fn convert(self, value: f64, to: Unit) -> Result<f64, UnitError> {
+        if !value.is_finite() {
+            return Err(UnitError::NonFinite);
+        }
         if self == to {
             return Ok(value);
         }
         match (self.entry(), to.entry()) {
             (Some(from), Some(target)) if from.dimension == target.dimension => {
-                Ok(value * from.factor / target.factor)
+                if from.dimension == Dimension::Temperature {
+                    return convert_temperature(self, value, to);
+                }
+                let scaled = value * from.factor;
+                let converted = if scaled.is_finite() {
+                    scaled / target.factor
+                } else {
+                    value * (from.factor / target.factor)
+                };
+                if converted.is_finite() {
+                    Ok(converted)
+                } else {
+                    Err(UnitError::Overflow { from: self, to })
+                }
             }
             _ => Err(UnitError::Incompatible { from: self, to }),
         }

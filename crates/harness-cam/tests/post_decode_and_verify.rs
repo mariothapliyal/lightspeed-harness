@@ -1,0 +1,403 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod common;
+
+use harness_cam::{
+    compare_decoded_to_plan, decode_program, execute_cam_stages, plan_job, post_program,
+    reverify_decoded, verify_plan, DeclaredBodyFrame, DecodeError, DrillRetract, FindingCode,
+    FindingSeverity, FixtureDeclaration, MillingDirection, RecordedScope, Strategy3Axis,
+};
+use harness_kinematics::{RotaryAxis, RotaryKind, Side, Travel, Vec3};
+
+use common::{flat_endmill, sample_facing_manifest};
+
+#[test]
+fn frozen_multi_tool_job_passes_all_eight_cam_stages_and_matches_hand_calculated_volume() {
+    let mut manifest = sample_facing_manifest();
+    // Add a second tool (6 mm flat drill/endmill) to cut two blind bores in the faced plate.
+    manifest.tools.push(flat_endmill("tool-em6-3f", 2, 6.0));
+    let mut drill_op = manifest.operations[0].clone();
+    drill_op.id = "op2-drill-bores".into();
+    drill_op.tool_record_id = "tool-em6-3f".into();
+    drill_op.cutting.spindle_rpm = 8000.0;
+    drill_op.cutting.feed_mm_min = 600.0;
+    drill_op.cutting.plunge_feed_mm_min = 180.0;
+    drill_op.heights.top_z_mm = 10.0;
+    drill_op.heights.retract_z_mm = 12.5;
+    drill_op.heights.clearance_z_mm = 20.0;
+    // Target inner top is 9.92, so keep blind bores above 9.92? No: lower target.inner.max.z
+    // below the blind-bore floor so the bores lie inside the machined layer, while check_leftover
+    // checks the faced top envelope on the plate job below. Here test facing volume + multi-tool decode!
+    // First verify the pure facing job clears [10.08..12.0] completely with check_leftover = true:
+    let face_artifacts = execute_cam_stages(&sample_facing_manifest()).unwrap();
+    assert_eq!(
+        face_artifacts.stage5.scope,
+        RecordedScope::TargetRefinedGrid
+    );
+    assert!(
+        face_artifacts.stage5.findings.is_empty(),
+        "unexpected Stage 5 findings: {:?}",
+        face_artifacts.stage5.findings
+    );
+    // Initial blank: 40 * 30 * 12 = 14,400 mm^3. Faced to Z = 10.00 mm -> 40 * 30 * 10 = 12,000 mm^3.
+    let init_v = face_artifacts.stage5.initial_stock_volume;
+    let final_v = face_artifacts.stage5.final_stock_volume;
+    assert!((init_v.certain_mm3 - 14_400.0).abs() < 1e-3, "{init_v:?}");
+    assert!(
+        final_v.certain_mm3 <= 12_000.0 + 1.0 && final_v.possible_mm3 >= 12_000.0 - 1.0,
+        "final volume bounds {final_v:?} should bracket 12,000 mm^3"
+    );
+    assert!(
+        (final_v.possible_mm3 - final_v.certain_mm3) <= 200.0,
+        "refined grid bounds should stay within two 0.08 mm boundary slabs (192 mm^3): {final_v:?}"
+    );
+    assert!(face_artifacts.decode_agreement.matched);
+    assert!(face_artifacts.decode_agreement.max_tip_error_mm < 1e-4);
+    assert!(face_artifacts.stage8.agreed_with_stage5);
+    assert!(face_artifacts.stage8.findings.is_empty());
+
+    // Now run the two-tool job (facing to 10.0 mm + two blind holes to 6.0 mm above a 5.8 mm protected base).
+    manifest.target.inner = [Vec3(0.0, 0.0, 0.0), Vec3(40.0, 30.0, 5.8)];
+    manifest.target.outer = [Vec3(0.0, 0.0, 0.0), Vec3(40.0, 30.0, 10.08)];
+    drill_op.strategy = Strategy3Axis::Drill {
+        holes_xy_mm: vec![[12.0, 15.0], [28.0, 15.0]],
+        bottom_z_mm: 6.0,
+        peck_depth_mm: Some(2.0),
+        retract: DrillRetract::Rapid,
+    };
+    manifest.operations.push(drill_op);
+
+    let multi = execute_cam_stages(&manifest).unwrap();
+    assert!(
+        multi.stage5.findings.is_empty(),
+        "unexpected multi-tool findings: {:?}",
+        multi.stage5.findings
+    );
+    assert_eq!(multi.decoded.segments.len(), 2);
+    assert_eq!(multi.decoded.segments[0].tool_number, 1);
+    assert_eq!(multi.decoded.segments[1].tool_number, 2);
+    assert!(multi.posted.text.contains("MANIFEST_SHA256:"));
+    assert!(multi.posted.text.contains("REVISION_SHA256:"));
+    assert!(multi.posted.text.contains("T1 M06"));
+    assert!(multi.posted.text.contains("G43 H1"));
+    assert!(multi.posted.text.contains("T2 M06"));
+    assert!(multi.posted.text.contains("G43 H2"));
+    assert!(!multi.posted.text.contains("-0.0000"));
+    assert!(
+        multi.decode_agreement.matched,
+        "{:?}",
+        multi.decode_agreement
+    );
+    assert!(multi.stage8.agreed_with_stage5, "{:?}", multi.stage8);
+}
+
+#[test]
+fn indexed_five_axis_machine_and_shared_tool_multi_feed_operations_verify_and_catch_feed_tamper() {
+    let mut manifest = sample_facing_manifest();
+    manifest.stock.refinement = None;
+    manifest.stock.divisions = [10, 8, 6];
+    manifest.verification_subdivisions = 16;
+    manifest.target.inner = [Vec3(0.0, 0.0, 0.0), Vec3(40.0, 30.0, 7.8)];
+    manifest.target.check_leftover = false;
+    manifest.machine_profile.rotary = vec![
+        RotaryAxis {
+            name: "C".into(),
+            side: Side::Table,
+            direction: Vec3(0.0, 0.0, 1.0),
+            pivot_mm: Vec3(0.0, 0.0, 0.0),
+            kind: RotaryKind::Bounded,
+            travel_deg: Travel {
+                min: -180.0,
+                max: 180.0,
+                margin: 2.0,
+            },
+            max_rate: Some(1800.0),
+            max_accel: Some(200.0),
+            load: None,
+        },
+        RotaryAxis {
+            name: "B".into(),
+            side: Side::Head,
+            direction: Vec3(0.0, 1.0, 0.0),
+            pivot_mm: Vec3(0.0, 0.0, 90.0),
+            kind: RotaryKind::Bounded,
+            travel_deg: Travel {
+                min: -90.0,
+                max: 90.0,
+                margin: 2.0,
+            },
+            max_rate: Some(1800.0),
+            max_accel: Some(200.0),
+            load: None,
+        },
+    ];
+    manifest.machine_profile.pole_cone_deg = Some(0.5);
+
+    // Operation 2 uses the SAME tool T1 at a much slower finishing feed (300 mm/min vs 1200 mm/min).
+    let mut finish_pocket = manifest.operations[0].clone();
+    finish_pocket.id = "op2-finish-pocket".into();
+    finish_pocket.cutting.feed_mm_min = 300.0;
+    finish_pocket.cutting.plunge_feed_mm_min = 120.0;
+    finish_pocket.heights.top_z_mm = 10.0;
+    finish_pocket.strategy = Strategy3Axis::PocketRect {
+        min_xy_mm: [8.0, 8.0],
+        max_xy_mm: [32.0, 22.0],
+        bottom_z_mm: 8.5,
+        max_stepdown_mm: 1.5,
+        stepover_mm: 4.0,
+        radial_stock_to_leave_mm: 0.0,
+        axial_stock_to_leave_mm: 0.0,
+        direction: MillingDirection::Climb,
+    };
+    manifest.operations.push(finish_pocket);
+
+    let artifacts = execute_cam_stages(&manifest).unwrap();
+    // Note: on a 2-rotary machine with B=0 aligned with Z pole, Stage 5 records NearOrientationPole,
+    // while both Stage 5 and Stage 8 pass all kinematic/feed/collision checks cleanly.
+    assert!(artifacts
+        .stage5
+        .findings
+        .iter()
+        .all(|f| f.code == FindingCode::NearOrientationPole));
+    assert!(artifacts.posted.text.contains("C0.0000 B0.0000"));
+    assert!(artifacts.decode_agreement.matched);
+    assert!(artifacts.stage8.agreed_with_stage5);
+
+    // Now tamper the posted G-code: raise op2's F300.0 finishing feed to F900.0!
+    // Even though T1 ran at F1200.0 in op1, Stage 7 and Stage 8 must BOTH catch op2's excess feed.
+    let tampered_nc = artifacts.posted.text.replace("F300.0", "F900.0");
+    let tampered_decoded = decode_program(&artifacts.compiled, &tampered_nc).unwrap();
+    let agreement =
+        compare_decoded_to_plan(&artifacts.compiled, &artifacts.plan, &tampered_decoded).unwrap();
+    assert!(!agreement.matched);
+    assert!(agreement
+        .mismatches
+        .iter()
+        .any(|m| m.contains("F300") && m.contains("F900")));
+
+    let reverify = reverify_decoded(
+        &artifacts.compiled,
+        &artifacts.plan,
+        &tampered_decoded,
+        &artifacts.stage5,
+    )
+    .unwrap();
+    assert!(!reverify.agreed_with_stage5);
+    assert!(reverify
+        .findings
+        .iter()
+        .any(|f| f.code == FindingCode::MachineLimit));
+}
+
+#[test]
+fn planted_fixture_collision_target_gouge_and_leftover_are_each_caught() {
+    // 1. Top clamp resting on top of the protected target (z = 10.0 >= 9.92) sticking into the facing sweep (z = 10..13.5)
+    let mut clamp_hit = sample_facing_manifest();
+    clamp_hit.fixtures.push(FixtureDeclaration {
+        record_id: "top-strap-clamp".into(),
+        frame: DeclaredBodyFrame::Part,
+        min_mm: Vec3(15.0, 10.0, 10.0),
+        max_mm: Vec3(25.0, 20.0, 13.5),
+        allow_stock_contact: true,
+    });
+    let c_hit = clamp_hit.compile().unwrap();
+    let p_hit = plan_job(&c_hit).unwrap();
+    let v_hit = verify_plan(&c_hit, &p_hit).unwrap();
+    assert!(!v_hit.simulation_completed);
+    assert!(
+        v_hit
+            .findings
+            .iter()
+            .any(|f| f.code == FindingCode::FixtureCollision),
+        "expected FixtureCollision, got {:?}",
+        v_hit.findings
+    );
+
+    // 2. Facing cut programmed into protected target (bottom_z = 9.70 < 9.92)
+    let mut gouge = sample_facing_manifest();
+    gouge.operations[0].strategy = Strategy3Axis::Face {
+        min_xy_mm: [0.0, 0.0],
+        max_xy_mm: [40.0, 30.0],
+        bottom_z_mm: 9.70,
+        max_stepdown_mm: 1.2,
+        stepover_mm: 6.0,
+        overhang_mm: 6.0,
+    };
+    let c_gouge = gouge.compile().unwrap();
+    let p_gouge = plan_job(&c_gouge).unwrap();
+    let v_gouge = verify_plan(&c_gouge, &p_gouge).unwrap();
+    assert!(!v_gouge.simulation_completed);
+    assert!(
+        v_gouge
+            .findings
+            .iter()
+            .any(|f| f.code == FindingCode::TargetCollision
+                && f.severity == FindingSeverity::Blocking)
+    );
+
+    // 3. Under-cut facing (bottom_z = 10.60 > 10.08 outer tolerance envelope) leaves material behind
+    let mut leftover = sample_facing_manifest();
+    leftover.operations[0].strategy = Strategy3Axis::Face {
+        min_xy_mm: [0.0, 0.0],
+        max_xy_mm: [40.0, 30.0],
+        bottom_z_mm: 10.60,
+        max_stepdown_mm: 1.0,
+        stepover_mm: 6.0,
+        overhang_mm: 6.0,
+    };
+    let c_left = leftover.compile().unwrap();
+    let p_left = plan_job(&c_left).unwrap();
+    let v_left = verify_plan(&c_left, &p_left).unwrap();
+    assert!(v_left.simulation_completed);
+    assert!(v_left
+        .findings
+        .iter()
+        .any(|f| f.code == FindingCode::TargetLeftover && f.severity == FindingSeverity::Blocking));
+}
+
+#[test]
+fn independent_decoder_rejects_unsafe_modal_states_and_catches_coordinate_tampering() {
+    let manifest = sample_facing_manifest();
+    let compiled = manifest.compile().unwrap();
+    let plan = plan_job(&compiled).unwrap();
+    let stage5 = verify_plan(&compiled, &plan).unwrap();
+    let posted = post_program(&compiled, &plan).unwrap();
+
+    // 1. G01 cut while spindle is stopped (M05 inserted before G01)
+    let stopped_spindle = posted.text.replacen("G01 ", "M05\nG01 ", 1);
+    assert!(matches!(
+        decode_program(&compiled, &stopped_spindle),
+        Err(DecodeError::ModalState { reason, .. }) if reason.contains("spindle stopped")
+    ));
+
+    // 2. Wrong tool length offset H2 when T1 is active
+    let wrong_h = posted.text.replace("G43 H1", "G43 H2");
+    assert!(matches!(
+        decode_program(&compiled, &wrong_h),
+        Err(DecodeError::ModalState { reason, .. }) if reason.contains("G43 H1")
+    ));
+
+    // 3. Conflicting motion codes G00 G01 on one block
+    let modal_conflict = posted.text.replacen("G01 ", "G00 G01 ", 1);
+    assert!(matches!(
+        decode_program(&compiled, &modal_conflict),
+        Err(DecodeError::ModalConflict { .. })
+    ));
+
+    // 4. Unsupported canned cycle G81 or inch mode G20
+    let canned = posted.text.replacen("G01 ", "G81 ", 1);
+    assert!(matches!(
+        decode_program(&compiled, &canned),
+        Err(DecodeError::UnsupportedCode { code, .. }) if code == "G81"
+    ));
+    let inches = posted.text.replace("G21", "G20");
+    assert!(matches!(
+        decode_program(&compiled, &inches),
+        Err(DecodeError::UnsupportedCode { code, .. }) if code == "G20"
+    ));
+
+    // 5. Nested comment and missing M30
+    let nested_comment = format!("(outer (inner))\n{}", posted.text);
+    assert!(matches!(
+        decode_program(&compiled, &nested_comment),
+        Err(DecodeError::Syntax { .. })
+    ));
+    let no_end = posted.text.replace("M30", "(removed end)");
+    assert!(matches!(
+        decode_program(&compiled, &no_end),
+        Err(DecodeError::MissingProgramEnd)
+    ));
+
+    // 6. Tampered Z depth in posted G-code (Z10.0000 -> Z9.5000 gouging protected target):
+    // Decodes syntactically, FAILS Stage 7 plan comparison, AND FAILS Stage 8 stock re-verification!
+    let gouged_nc = posted.text.replace("Z10.0000", "Z9.5000");
+    let decoded_gouge = decode_program(&compiled, &gouged_nc).unwrap();
+    let cmp = compare_decoded_to_plan(&compiled, &plan, &decoded_gouge).unwrap();
+    assert!(!cmp.matched);
+    let rev = reverify_decoded(&compiled, &plan, &decoded_gouge, &stage5).unwrap();
+    assert!(!rev.agreed_with_stage5);
+    assert!(rev
+        .findings
+        .iter()
+        .any(|f| f.code == FindingCode::TargetCollision));
+}
+
+#[test]
+fn round_bar_stock_contour_boss_and_incremental_g91_concatenated_gcode_decode_and_verify() {
+    let mut manifest = sample_facing_manifest();
+    manifest.fixtures.clear();
+    manifest.stock.refinement = None;
+    manifest.stock.divisions = [18, 18, 6];
+    manifest.verification_subdivisions = 24;
+    let bar_ext = harness_kinematics::stock::CylinderExtent {
+        min_axial_mm: 0.0,
+        max_axial_mm: 12.0,
+        radius_mm: 18.0,
+    };
+    manifest.stock.shape = harness_cam::StockBlankShape::RoundBar {
+        origin_mm: Vec3(20.0, 20.0, 0.0),
+        axis: Vec3(0.0, 0.0, 1.0),
+        inner: bar_ext,
+        outer: bar_ext,
+    };
+    manifest.target.inner = [Vec3(14.0, 14.0, 0.0), Vec3(26.0, 26.0, 6.0)];
+    manifest.target.outer = [Vec3(14.0, 14.0, 0.0), Vec3(26.0, 26.0, 10.5)];
+    manifest.target.check_leftover = false;
+    manifest.operations[0].strategy = Strategy3Axis::ContourRect {
+        boss_min_xy_mm: [15.0, 15.0],
+        boss_max_xy_mm: [25.0, 25.0],
+        bottom_z_mm: 9.0,
+        max_stepdown_mm: 1.5,
+        radial_offset_passes: 2,
+        stepover_mm: 3.0,
+        radial_stock_to_leave_mm: 0.0,
+        axial_stock_to_leave_mm: 0.0,
+        direction: MillingDirection::Conventional,
+    };
+
+    let artifacts = execute_cam_stages(&manifest).unwrap();
+    assert!(
+        artifacts.stage5.findings.is_empty(),
+        "{:?}",
+        artifacts.stage5.findings
+    );
+    assert!(
+        artifacts.stage5.final_stock_volume.certain_mm3
+            < artifacts.stage5.initial_stock_volume.certain_mm3
+    );
+    assert!(artifacts.decode_agreement.matched);
+    assert!(artifacts.stage8.agreed_with_stage5);
+
+    // Also verify the independent decoder handles concatenated words, block numbers N,
+    // separate-line T/M06, and G91 incremental coordinates accurately.
+    let hand_iso = "\
+%\n\
+N10 G90G21G17G94G40G49G80\n\
+N20 G54\n\
+N30 T1\n\
+N40 M06\n\
+N50 G43H1\n\
+N60 S10000M03\n\
+N70 G00X0.0000Y0.0000Z35.0000\n\
+N80 G91G00Z-15.0000\n\
+N90 G01X10.0000Y5.0000F600.0\n\
+N100 G90G00X0.0000Y0.0000Z35.0000\n\
+N110 M05\n\
+N120 G49\n\
+N130 M30\n\
+%\n";
+    let decoded = decode_program(&artifacts.compiled, hand_iso).unwrap();
+    assert_eq!(decoded.total_moves, 3);
+    assert_eq!(
+        decoded.segments[0].moves[0].end_part_tip_mm,
+        Vec3(0.0, 0.0, 20.0)
+    );
+    assert_eq!(
+        decoded.segments[0].moves[1].end_part_tip_mm,
+        Vec3(10.0, 5.0, 20.0)
+    );
+    assert_eq!(
+        decoded.segments[0].moves[2].end_part_tip_mm,
+        Vec3(0.0, 0.0, 35.0)
+    );
+}
