@@ -1035,6 +1035,34 @@ fn round_all_the_way(
             }
         }
     }
+    // Keyways on both sides of a bore split its wall into pieces joined only through the keyways'
+    // faces: the pieces of this bore alongside the ones reached are part of it too.
+    let height = |p: Vec3| dot(sub(p, frame.origin), axis);
+    let span = |face: &Face| {
+        face.loops
+            .iter()
+            .flatten()
+            .flat_map(|step| [height(step.from), height(step.to)])
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), h| {
+                (lo.min(h), hi.max(h))
+            })
+    };
+    let (reach_low, reach_high) = bore
+        .iter()
+        .filter_map(|&at| faces.get(at))
+        .map(span)
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), (a, b)| {
+            (lo.min(a), hi.max(b))
+        });
+    for (at, face) in faces.iter().enumerate() {
+        if bore.contains(&at) || !same_bore(face) {
+            continue;
+        }
+        let (a, b) = span(face);
+        if b > reach_low + tol && a < reach_high - tol {
+            bore.push(at);
+        }
+    }
     let mut seen = HashSet::new();
     let mut turns: Vec<(f64, f64)> = Vec::new();
     for face in bore.iter().filter_map(|&at| faces.get(at)) {
@@ -1071,7 +1099,6 @@ fn round_all_the_way(
     // never goes round: its long edges open onto the one flat face it is cut into, with its axis
     // behind that face. It is open only if some edge runs alongside where the other face meets
     // it, so a relief elsewhere along it does not open it there.
-    let height = |p: Vec3| dot(sub(p, frame.origin), axis);
     let (mut low, mut high) = (f64::NEG_INFINITY, f64::INFINITY);
     if let Some(edge) = meeting {
         let ends: Vec<f64> = faces

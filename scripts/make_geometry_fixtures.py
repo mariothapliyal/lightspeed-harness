@@ -7,6 +7,7 @@ maths, not from this script.
 """
 import math
 import pathlib
+import sys
 
 import cadquery as cq
 from OCP.Interface import Interface_Static
@@ -322,6 +323,35 @@ PARTS = {
     )
     .cut(cq.Workplane("XZ", origin=(0, 30, -3.2)).circle(3).extrude(60))
     .cut(cq.Workplane("XY", origin=(0, 0, -7.2)).polyline([(-1, -30), (1, -30), (1, 8), (-1, -8)]).close().extrude(4)),
+    # The keyed block with a 2 mm keyway along each side of the bore instead, so its wall comes in
+    # two pieces joined only through the keyways: the bore still closes the point.
+    "drill_point_side_keyed_crossed": cq.Workplane("XY")
+    .box(50, 50, 25, centered=(True, True, False))
+    .translate((0, 0, -10))
+    .cut(
+        cq.Workplane("XY")
+        .circle(5)
+        .extrude(16)
+        .union(cq.Solid.makeCone(5, 0, 5 / math.tan(math.radians(59)), cq.Vector(0, 0, 0), cq.Vector(0, 0, -1)))
+    )
+    .cut(cq.Workplane("XZ", origin=(0, 30, -3.2)).circle(3).extrude(60))
+    .cut(cq.Workplane("XY", origin=(3.2, 0, -3.2)).box(2, 60, 2))
+    .cut(cq.Workplane("XY", origin=(-3.2, 0, -3.2)).box(2, 60, 2)),
+    # A 50 x 50 x 35 mm block with the same drilled point crossed by a 12 mm bore along Y with a
+    # 3 mm keyway along each side and one along its underside: the bore still closes the point.
+    "drill_point_three_keyed_crossed": cq.Workplane("XY")
+    .box(50, 50, 35, centered=(True, True, False))
+    .translate((0, 0, -20))
+    .cut(
+        cq.Workplane("XY")
+        .circle(5)
+        .extrude(16)
+        .union(cq.Solid.makeCone(5, 0, 5 / math.tan(math.radians(59)), cq.Vector(0, 0, 0), cq.Vector(0, 0, -1)))
+    )
+    .cut(cq.Workplane("XZ", origin=(0, 30, -6.2)).circle(6).extrude(60))
+    .cut(cq.Workplane("XY", origin=(6.2, 0, -6.2)).box(3, 60, 3))
+    .cut(cq.Workplane("XY", origin=(-6.2, 0, -6.2)).box(3, 60, 3))
+    .cut(cq.Workplane("XY", origin=(0, 0, -12.2)).box(3, 60, 3)),
     # A 60 x 50 x 30 mm block with the same drilled point crossed by a 3 mm hole along X, slit
     # 0.5 mm wide from the hole down through the underside: the slit hole still closes the point.
     "drill_point_slit_crossed": cq.Workplane("XY")
@@ -396,16 +426,42 @@ def write_solids(part, path):
     writer.Write(str(path))
 
 
-def main():
+# Parts only the feature reader's tests read: written without the 2D curves of their edges on
+# each face, which the reader does not use and which make up half of a STEP file, and with no STL.
+LEAN = {
+    "drill_point_cove", "drill_point_deep_cove", "drill_point_tapered_cove", "drill_point_crossed",
+    "drill_point_shaft_crossed", "drill_point_bevel_crossed", "drill_points_joined",
+    "drill_point_keyed_crossed", "drill_point_two_keyed_crossed", "drill_point_side_keyed_crossed",
+    "drill_point_three_keyed_crossed", "drill_point_slant_keyed_crossed", "drill_point_slit_crossed",
+    "drill_point_relieved_crossed", "drill_point_two_reliefs_crossed",
+}
+
+
+def write_lean(part, path):
+    writer = STEPControl_Writer()
+    Interface_Static.SetIVal_s("write.surfacecurve.mode", 0)
+    Interface_Static.SetCVal_s("write.step.unit", "MM")
+    writer.Transfer(part.val().wrapped, STEPControl_AsIs)
+    writer.Write(str(path))
+    Interface_Static.SetIVal_s("write.surfacecurve.mode", 1)
+
+
+def main(names):
+    """Writes the parts named, or every part."""
     OUT.mkdir(parents=True, exist_ok=True)
     for name, part in PARTS.items():
-        if len(part.vals()) > 1:
+        if names and name not in names:
+            continue
+        if name in LEAN:
+            write_lean(part, OUT / f"{name}.step")
+        elif len(part.vals()) > 1:
             write_solids(part, OUT / f"{name}.step")
         else:
             cq.exporters.export(part, str(OUT / f"{name}.step"))
-        cq.exporters.export(part, str(OUT / f"{name}.stl"), tolerance=0.01, angularTolerance=0.05)
+        if name not in LEAN:
+            cq.exporters.export(part, str(OUT / f"{name}.stl"), tolerance=0.01, angularTolerance=0.05)
         print(name, part.val().Volume(), part.val().Area())
 
 
 if __name__ == "__main__":
-    main()
+    main(sys.argv[1:])

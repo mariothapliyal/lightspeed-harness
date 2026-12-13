@@ -963,6 +963,16 @@ fn a_drill_point_crossed_by_a_bore_with_two_keyways_in_line_stays_closed() {
 }
 
 #[test]
+fn a_drill_point_crossed_by_a_bore_keyed_along_both_sides_stays_closed() {
+    drill_points_stay_closed("drill_point_side_keyed_crossed.step", 1);
+}
+
+#[test]
+fn a_drill_point_crossed_by_a_wider_bore_with_three_keyways_stays_closed() {
+    drill_points_stay_closed("drill_point_three_keyed_crossed.step", 1);
+}
+
+#[test]
 fn a_drill_point_crossed_by_a_slit_hole_stays_closed() {
     drill_points_stay_closed("drill_point_slit_crossed.step", 1);
 }
