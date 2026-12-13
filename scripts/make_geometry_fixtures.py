@@ -290,6 +290,20 @@ PARTS = {
     )
     .cut(cq.Workplane("YZ", origin=(-35, 0, -1.6)).circle(1.5).extrude(70))
     .cut(cq.Workplane("XY", origin=(0, 0, -8.3)).box(70, 0.5, 13.4)),
+    # The bevel-ended block again, with a 4 x 2 mm relief 0.4 mm deep milled into the 3 mm
+    # hole's underside away from the point: the hole still closes the point.
+    "drill_point_relieved_crossed": cq.Workplane("XY")
+    .box(60, 50, 30)
+    .edges("|Y and <Z")
+    .chamfer(25)
+    .cut(
+        cq.Workplane("XY")
+        .circle(5)
+        .extrude(16)
+        .union(cq.Solid.makeCone(5, 0, 5 / math.tan(math.radians(59)), cq.Vector(0, 0, 0), cq.Vector(0, 0, -1)))
+    )
+    .cut(cq.Workplane("YZ", origin=(-35, 0, -1.6)).circle(1.5).extrude(70))
+    .cut(cq.Workplane("XY", origin=(12, 0, -3.1)).box(4, 2, 0.4)),
     # 50 mm cube with a 14 mm through hole along X and an 8 mm one along Y crossing it at the
     # centre: the 8 mm hole is cut in two by the bigger one.
     "crossing_bores_unequal": cq.Workplane("XY")

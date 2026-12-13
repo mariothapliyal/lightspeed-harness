@@ -929,6 +929,11 @@ fn a_drill_point_crossed_by_a_slit_hole_stays_closed() {
 }
 
 #[test]
+fn a_drill_point_crossed_by_a_relieved_hole_stays_closed() {
+    drill_points_stay_closed("drill_point_relieved_crossed.step", 1);
+}
+
+#[test]
 fn drill_points_joined_by_a_passage_stay_closed() {
     drill_points_stay_closed("drill_points_joined.step", 2);
 }
