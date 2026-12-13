@@ -1,0 +1,43 @@
+{
+  "assembly": {
+    "cutter": "em10",
+    "diameter_tolerance_mm": 0.02,
+    "gauge_tolerance_mm": 0.05,
+    "holder": "bt30-er",
+    "serial": "em10-001",
+    "stick_out_mm": 35.0
+  },
+  "cutter": {
+    "cutting_length_mm": 22.0,
+    "diameter_mm": 10.0,
+    "flutes": 3,
+    "kind": "flat",
+    "overall_length_mm": 75.0,
+    "shank_diameter_mm": 10.0,
+    "substrate": "carbide"
+  },
+  "holder": {
+    "body": [
+      {
+        "radius_mm": 12.0,
+        "z_mm": 0.0
+      },
+      {
+        "radius_mm": 16.0,
+        "z_mm": 40.0
+      }
+    ],
+    "clamp_max_mm": 12.0,
+    "clamp_min_mm": 6.0,
+    "interface": "BT30",
+    "kind": "collet_chuck",
+    "min_grip_mm": 20.0,
+    "projection_mm": 40.0
+  },
+  "measurement": {
+    "diameter_mm": 9.995,
+    "gauge_length_mm": 75.01,
+    "instrument": "presetter PS-1",
+    "method": "presetter"
+  }
+}

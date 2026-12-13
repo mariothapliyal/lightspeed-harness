@@ -1,0 +1,1360 @@
+//! Stages 7 & 8: Independent G-code decoder, plan-to-decoded motion comparator,
+//! and Stage 8 stock re-verification.
+//!
+//! Per `docs/06-cam-and-verification.md` Rule 3 ("The post is not trusted. The
+//! decoder is separate code"), this module contains its own ISO 6983 / RS-274
+//! lexer, parser and modal state machine, ignores all G-code comments, and has
+//! zero dependency on `crate::post`.
+
+use harness_core::canonical;
+use harness_core::ids::Digest;
+use harness_kinematics::{
+    verify::{CuttingLimits, MotionMode, MoveKind},
+    JointPose, ToolPose, Vec3,
+};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::manifest::{CompiledManifest, DialectFamily};
+use crate::motion::{compute_move_duration_s, joints_differ, solve_part_pose, MotionSolveError};
+use crate::plan::{PlannedJob, PlannedMoveKind};
+use crate::verify::{
+    compute_tolerance_floor, verify_operation_stream, CamFinding, FindingSeverity, RecordedScope,
+    RecordedVolumeBounds, StreamMove, StreamOperation, ToleranceFloor, VerificationBundle,
+    VerificationStage, VerifyError,
+};
+
+#[derive(Debug, Error)]
+pub enum DecodeError {
+    #[error("line {line}: {reason}")]
+    Syntax { line: usize, reason: String },
+    #[error("line {line}: modal conflict on single block ({reason})")]
+    ModalConflict { line: usize, reason: String },
+    #[error("line {line}: unsupported G/M code {code}")]
+    UnsupportedCode { line: usize, code: String },
+    #[error("line {line}: invalid modal state ({reason})")]
+    ModalState { line: usize, reason: String },
+    #[error("line {line}: undeclared tool T{tool_number}")]
+    UnknownTool { line: usize, tool_number: u32 },
+    #[error("line {line}: kinematic failure while decoding motion: {source}")]
+    Kinematics {
+        line: usize,
+        source: MotionSolveError,
+    },
+    #[error("G-code program ended without M30 or M02")]
+    MissingProgramEnd,
+    #[error("decoded G-code contains zero motion moves")]
+    EmptyProgram,
+    #[error("manifest_digest mismatch: expected {expected}, got {got}")]
+    ManifestMismatch { expected: Digest, got: Digest },
+    #[error("canonical digest error: {0}")]
+    Canonical(String),
+}
+
+/// One independently decoded machine move recovered from posted G-code text.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DecodedMove {
+    pub global_index: usize,
+    pub source_line: usize,
+    pub tool_number: u32,
+    pub spindle_rpm: f64,
+    pub is_rapid: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feed_mm_min: Option<f64>,
+    pub start_part_tip_mm: Vec3,
+    pub end_part_tip_mm: Vec3,
+    pub start_joints: JointPose,
+    pub end_joints: JointPose,
+    pub duration_s: f64,
+}
+
+impl DecodedMove {
+    pub fn kinematics_mode(&self) -> MotionMode {
+        if self.is_rapid {
+            MotionMode::Rapid
+        } else {
+            MotionMode::Feed
+        }
+    }
+
+    pub fn kinematics_kind(&self) -> MoveKind {
+        if self.is_rapid {
+            MoveKind::Traverse
+        } else {
+            MoveKind::Cut
+        }
+    }
+}
+
+/// One continuous tool-loaded segment between `M06` tool changes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DecodedToolSegment {
+    pub segment_index: usize,
+    pub tool_number: u32,
+    pub home_joints: JointPose,
+    pub moves: Vec<DecodedMove>,
+}
+
+/// Complete motion recovered independently from G-code text.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DecodedProgram {
+    pub manifest_digest: Digest,
+    pub program_digest: Digest,
+    pub total_moves: usize,
+    pub segments: Vec<DecodedToolSegment>,
+}
+
+/// Stage 7 comparison report between [`PlannedJob`] and [`DecodedProgram`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DecodeAgreementReport {
+    pub manifest_digest: Digest,
+    pub plan_digest: Digest,
+    pub program_digest: Digest,
+    pub agreement_digest: Digest,
+    pub matched: bool,
+    pub max_tip_error_mm: f64,
+    pub max_joint_linear_error_mm: f64,
+    pub max_rotary_error_deg: f64,
+    pub tolerance_floor: ToleranceFloor,
+    pub mismatches: Vec<String>,
+}
+
+/// Stage 8 stock and collision re-verification report on decoded motion.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReverificationReport {
+    pub manifest_digest: Digest,
+    pub program_digest: Digest,
+    pub stage5_verification_digest: Digest,
+    pub reverification_digest: Digest,
+    pub scope: RecordedScope,
+    pub final_stock_volume: RecordedVolumeBounds,
+    pub simulation_completed: bool,
+    pub agreed_with_stage5: bool,
+    pub findings: Vec<CamFinding>,
+    pub disagreements: Vec<String>,
+}
+
+impl ReverificationReport {
+    pub fn has_uncertain(&self) -> bool {
+        self.findings
+            .iter()
+            .any(|f| f.severity == FindingSeverity::Uncertain)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DistanceMode {
+    Absolute,
+    Incremental,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum SpindleState {
+    Stopped,
+    Cw { rpm: f64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolLengthComp {
+    Off,
+    Active { h_code: u32 },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Word {
+    letter: char,
+    raw_num: f64,
+    int_exact: Option<i64>,
+}
+
+/// Strips parenthesized comments and tokenizes a single G-code line.
+fn lex_line(line_no: usize, raw_line: &str) -> Result<Option<Vec<Word>>, DecodeError> {
+    if raw_line
+        .bytes()
+        .any(|b| b == b'\r' || (b < 0x20 && b != b'\t'))
+    {
+        return Err(DecodeError::Syntax {
+            line: line_no,
+            reason: "control character or bare carriage return in G-code line".into(),
+        });
+    }
+
+    // Strip (...) comments while forbidding nested or unclosed parentheses.
+    let mut stripped = String::with_capacity(raw_line.len());
+    let mut in_comment = false;
+    for ch in raw_line.chars() {
+        match (in_comment, ch) {
+            (false, '(') => in_comment = true,
+            (false, ')') => {
+                return Err(DecodeError::Syntax {
+                    line: line_no,
+                    reason: "unmatched ')' outside comment".into(),
+                });
+            }
+            (true, '(') => {
+                return Err(DecodeError::Syntax {
+                    line: line_no,
+                    reason: "nested '(' inside comment is forbidden".into(),
+                });
+            }
+            (true, ')') => in_comment = false,
+            (true, _) => {}
+            (false, c) => stripped.push(c),
+        }
+    }
+    if in_comment {
+        return Err(DecodeError::Syntax {
+            line: line_no,
+            reason: "unterminated '(' comment".into(),
+        });
+    }
+
+    let trimmed = stripped.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed == "%" {
+        return Ok(Some(Vec::new()));
+    }
+    if trimmed.contains('%') {
+        return Err(DecodeError::Syntax {
+            line: line_no,
+            reason: "'%' tape marker must appear alone on its own line".into(),
+        });
+    }
+
+    let bytes = trimmed.as_bytes();
+    let mut idx = 0;
+    let mut words = Vec::new();
+    while idx < bytes.len() {
+        if bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+            continue;
+        }
+        let letter_byte = bytes[idx];
+        if !letter_byte.is_ascii_alphabetic() {
+            return Err(DecodeError::Syntax {
+                line: line_no,
+                reason: format!("expected address letter, found {:?}", letter_byte as char),
+            });
+        }
+        let letter = (letter_byte as char).to_ascii_uppercase();
+        idx += 1;
+        let num_start = idx;
+        if idx < bytes.len() && (bytes[idx] == b'+' || bytes[idx] == b'-') {
+            idx += 1;
+        }
+        let mut saw_digit = false;
+        let mut saw_dot = false;
+        while idx < bytes.len() {
+            let b = bytes[idx];
+            if b.is_ascii_digit() {
+                saw_digit = true;
+                idx += 1;
+            } else if b == b'.' && !saw_dot {
+                saw_dot = true;
+                idx += 1;
+            } else {
+                break;
+            }
+        }
+        if !saw_digit {
+            return Err(DecodeError::Syntax {
+                line: line_no,
+                reason: format!("address {letter} is missing a numeric value"),
+            });
+        }
+        let num_str = &trimmed[num_start..idx];
+        let raw_num: f64 = num_str.parse().map_err(|_| DecodeError::Syntax {
+            line: line_no,
+            reason: format!("invalid number {num_str:?} on address {letter}"),
+        })?;
+        if !raw_num.is_finite() {
+            return Err(DecodeError::Syntax {
+                line: line_no,
+                reason: format!("non-finite number on address {letter}"),
+            });
+        }
+        let int_exact = if !saw_dot {
+            num_str.parse::<i64>().ok()
+        } else {
+            None
+        };
+        words.push(Word {
+            letter,
+            raw_num,
+            int_exact,
+        });
+    }
+
+    Ok(Some(words))
+}
+
+/// Independently decodes posted G-code text into [`DecodedProgram`].
+pub fn decode_program(
+    compiled: &CompiledManifest,
+    nc_text: &str,
+) -> Result<DecodedProgram, DecodeError> {
+    match compiled.manifest().dialect.family {
+        DialectFamily::IsoRs274 => decode_iso_rs274(compiled, nc_text),
+    }
+}
+
+fn decode_iso_rs274(
+    compiled: &CompiledManifest,
+    nc_text: &str,
+) -> Result<DecodedProgram, DecodeError> {
+    let manifest = compiled.manifest();
+    let dialect = &manifest.dialect;
+    let rotary_letters: Vec<char> = manifest
+        .machine_profile
+        .rotary
+        .iter()
+        .map(|r| match r.name.as_str() {
+            "A" => Ok('A'),
+            "B" => Ok('B'),
+            "C" => Ok('C'),
+            other => Err(DecodeError::Syntax {
+                line: 1,
+                reason: format!("unsupported rotary axis name {other:?} for ISO RS-274 decoder"),
+            }),
+        })
+        .collect::<Result<_, _>>()?;
+
+    let normalized = nc_text.replace("\r\n", "\n");
+    let program_digest = Digest::of(nc_text.as_bytes());
+
+    let mut distance_mode: Option<DistanceMode> = None;
+    let mut metric_units = false;
+    let mut xy_plane = false;
+    let mut feed_per_minute = false;
+    let mut cutter_comp_off = false;
+    let mut canned_cycle_off = false;
+    let mut work_coord: Option<String> = None;
+    let mut motion_mode: Option<MotionMode> = None;
+    let mut staged_tool: Option<u32> = None;
+    let mut active_tool: Option<u32> = None;
+    let mut tool_length_comp = ToolLengthComp::Off;
+    let mut staged_rpm: Option<f64> = None;
+    let mut spindle = SpindleState::Stopped;
+    let mut active_feed_mm_min: Option<f64> = None;
+    let mut program_ended = false;
+
+    let mut current_tip_and_joints: Option<(Vec3, JointPose)> = None;
+    let mut segments: Vec<DecodedToolSegment> = Vec::new();
+    let mut global_move_index = 0usize;
+
+    let rotary_tol = 0.5 * 10_f64.powi(-i32::from(dialect.rotary_decimals)) + 1e-6;
+
+    for (idx, line_text) in normalized.split('\n').enumerate() {
+        let line_no = idx + 1;
+        let Some(words) = lex_line(line_no, line_text)? else {
+            continue;
+        };
+        if words.is_empty() {
+            // '%' tape delimiter line
+            continue;
+        }
+        if program_ended {
+            return Err(DecodeError::ModalState {
+                line: line_no,
+                reason: "executable G-code block appears after program end (M30/M02)".into(),
+            });
+        }
+
+        let mut block_motion_group: Option<MotionMode> = None;
+        let mut block_distance_group: Option<DistanceMode> = None;
+        let mut block_wcs_group: Option<String> = None;
+        let mut block_tlc_group: Option<bool> = None; // Some(true)=G43, Some(false)=G49
+        let mut block_h_word: Option<u32> = None;
+        let mut block_t_word: Option<u32> = None;
+        let mut block_s_word: Option<f64> = None;
+        let mut block_f_word: Option<f64> = None;
+        let mut block_tool_change = false;
+        let mut block_spindle_cmd: Option<bool> = None; // Some(true)=M03, Some(false)=M05
+        let mut block_end_cmd = false;
+
+        let mut x_val: Option<f64> = None;
+        let mut y_val: Option<f64> = None;
+        let mut z_val: Option<f64> = None;
+        let mut rot_vals: Vec<Option<f64>> = vec![None; rotary_letters.len()];
+
+        for word in words {
+            match word.letter {
+                'N' => {
+                    if word.int_exact.is_none_or(|n| n < 0) {
+                        return Err(DecodeError::Syntax {
+                            line: line_no,
+                            reason: "block number N must be a non-negative integer".into(),
+                        });
+                    }
+                }
+                'G' => {
+                    let code = word.int_exact.ok_or_else(|| DecodeError::UnsupportedCode {
+                        line: line_no,
+                        code: format!("G{}", word.raw_num),
+                    })?;
+                    match code {
+                        0 => {
+                            if block_motion_group.replace(MotionMode::Rapid).is_some() {
+                                return Err(DecodeError::ModalConflict {
+                                    line: line_no,
+                                    reason: "multiple motion-group G-codes (G00/G01)".into(),
+                                });
+                            }
+                        }
+                        1 => {
+                            if block_motion_group.replace(MotionMode::Feed).is_some() {
+                                return Err(DecodeError::ModalConflict {
+                                    line: line_no,
+                                    reason: "multiple motion-group G-codes (G00/G01)".into(),
+                                });
+                            }
+                        }
+                        17 => xy_plane = true,
+                        21 => metric_units = true,
+                        40 => cutter_comp_off = true,
+                        43 => {
+                            if !dialect.use_tool_length_comp {
+                                return Err(DecodeError::ModalState {
+                                    line: line_no,
+                                    reason: "G43 used when dialect declares use_tool_length_comp = false".into(),
+                                });
+                            }
+                            if block_tlc_group.replace(true).is_some() {
+                                return Err(DecodeError::ModalConflict {
+                                    line: line_no,
+                                    reason: "G43 and G49 on same block".into(),
+                                });
+                            }
+                        }
+                        49 => {
+                            if block_tlc_group.replace(false).is_some() {
+                                return Err(DecodeError::ModalConflict {
+                                    line: line_no,
+                                    reason: "G43 and G49 on same block".into(),
+                                });
+                            }
+                        }
+                        54..=59 => {
+                            let wcs = format!("G{code}");
+                            if block_wcs_group.replace(wcs).is_some() {
+                                return Err(DecodeError::ModalConflict {
+                                    line: line_no,
+                                    reason:
+                                        "multiple work coordinate codes (G54..G59) on same block"
+                                            .into(),
+                                });
+                            }
+                        }
+                        80 => canned_cycle_off = true,
+                        90 => {
+                            if block_distance_group
+                                .replace(DistanceMode::Absolute)
+                                .is_some()
+                            {
+                                return Err(DecodeError::ModalConflict {
+                                    line: line_no,
+                                    reason: "G90 and G91 on same block".into(),
+                                });
+                            }
+                        }
+                        91 => {
+                            if block_distance_group
+                                .replace(DistanceMode::Incremental)
+                                .is_some()
+                            {
+                                return Err(DecodeError::ModalConflict {
+                                    line: line_no,
+                                    reason: "G90 and G91 on same block".into(),
+                                });
+                            }
+                        }
+                        94 => feed_per_minute = true,
+                        other => {
+                            return Err(DecodeError::UnsupportedCode {
+                                line: line_no,
+                                code: format!("G{other:02}"),
+                            });
+                        }
+                    }
+                }
+                'M' => {
+                    let code = word.int_exact.ok_or_else(|| DecodeError::UnsupportedCode {
+                        line: line_no,
+                        code: format!("M{}", word.raw_num),
+                    })?;
+                    match code {
+                        3 => {
+                            if block_spindle_cmd.replace(true).is_some() {
+                                return Err(DecodeError::ModalConflict {
+                                    line: line_no,
+                                    reason: "conflicting spindle M-codes on same block".into(),
+                                });
+                            }
+                        }
+                        5 => {
+                            if block_spindle_cmd.replace(false).is_some() {
+                                return Err(DecodeError::ModalConflict {
+                                    line: line_no,
+                                    reason: "conflicting spindle M-codes on same block".into(),
+                                });
+                            }
+                        }
+                        6 => {
+                            if block_tool_change || block_end_cmd {
+                                return Err(DecodeError::ModalConflict {
+                                    line: line_no,
+                                    reason: "conflicting M06 / program-end on same block".into(),
+                                });
+                            }
+                            block_tool_change = true;
+                        }
+                        2 | 30 => {
+                            if block_end_cmd || block_tool_change {
+                                return Err(DecodeError::ModalConflict {
+                                    line: line_no,
+                                    reason: "conflicting program-end M-codes on same block".into(),
+                                });
+                            }
+                            block_end_cmd = true;
+                        }
+                        other => {
+                            return Err(DecodeError::UnsupportedCode {
+                                line: line_no,
+                                code: format!("M{other:02}"),
+                            });
+                        }
+                    }
+                }
+                'T' => {
+                    let t = word
+                        .int_exact
+                        .and_then(|v| u32::try_from(v).ok())
+                        .filter(|&v| v >= 1)
+                        .ok_or_else(|| DecodeError::Syntax {
+                            line: line_no,
+                            reason: "T word must be a positive integer".into(),
+                        })?;
+                    if block_t_word.replace(t).is_some() {
+                        return Err(DecodeError::Syntax {
+                            line: line_no,
+                            reason: "duplicate T word on block".into(),
+                        });
+                    }
+                }
+                'H' => {
+                    let h = word
+                        .int_exact
+                        .and_then(|v| u32::try_from(v).ok())
+                        .filter(|&v| v >= 1)
+                        .ok_or_else(|| DecodeError::Syntax {
+                            line: line_no,
+                            reason: "H word must be a positive integer".into(),
+                        })?;
+                    if block_h_word.replace(h).is_some() {
+                        return Err(DecodeError::Syntax {
+                            line: line_no,
+                            reason: "duplicate H word on block".into(),
+                        });
+                    }
+                }
+                'S' => {
+                    if word.raw_num < 0.0 || block_s_word.replace(word.raw_num).is_some() {
+                        return Err(DecodeError::Syntax {
+                            line: line_no,
+                            reason: "invalid or duplicate S spindle word".into(),
+                        });
+                    }
+                }
+                'F' => {
+                    if word.raw_num <= 0.0 || block_f_word.replace(word.raw_num).is_some() {
+                        return Err(DecodeError::Syntax {
+                            line: line_no,
+                            reason: "F feed word must be positive and non-duplicate".into(),
+                        });
+                    }
+                }
+                'X' => {
+                    if x_val.replace(word.raw_num).is_some() {
+                        return Err(DecodeError::Syntax {
+                            line: line_no,
+                            reason: "duplicate X coordinate on block".into(),
+                        });
+                    }
+                }
+                'Y' => {
+                    if y_val.replace(word.raw_num).is_some() {
+                        return Err(DecodeError::Syntax {
+                            line: line_no,
+                            reason: "duplicate Y coordinate on block".into(),
+                        });
+                    }
+                }
+                'Z' => {
+                    if z_val.replace(word.raw_num).is_some() {
+                        return Err(DecodeError::Syntax {
+                            line: line_no,
+                            reason: "duplicate Z coordinate on block".into(),
+                        });
+                    }
+                }
+                other => {
+                    if let Some(rot_idx) = rotary_letters.iter().position(|&c| c == other) {
+                        if rot_vals[rot_idx].replace(word.raw_num).is_some() {
+                            return Err(DecodeError::Syntax {
+                                line: line_no,
+                                reason: format!("duplicate rotary coordinate {other} on block"),
+                            });
+                        }
+                    } else {
+                        return Err(DecodeError::UnsupportedCode {
+                            line: line_no,
+                            code: other.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+
+        // Apply modal updates in standard RS-274 execution order.
+        if let Some(d) = block_distance_group {
+            distance_mode = Some(d);
+        }
+        if let Some(wcs) = block_wcs_group {
+            work_coord = Some(wcs);
+        }
+        if let Some(m) = block_motion_group {
+            motion_mode = Some(m);
+        }
+        if let Some(t) = block_t_word {
+            if compiled.tool_by_number(t).is_none() {
+                return Err(DecodeError::UnknownTool {
+                    line: line_no,
+                    tool_number: t,
+                });
+            }
+            staged_tool = Some(t);
+        }
+        if let Some(s) = block_s_word {
+            staged_rpm = Some(s);
+            if let SpindleState::Cw { .. } = spindle {
+                if s <= 0.0 {
+                    return Err(DecodeError::ModalState {
+                        line: line_no,
+                        reason: "S0 while spindle is running M03; use M05 to stop spindle".into(),
+                    });
+                }
+                spindle = SpindleState::Cw { rpm: s };
+            }
+        }
+        if let Some(f) = block_f_word {
+            active_feed_mm_min = Some(f);
+        }
+
+        let has_coords = x_val.is_some()
+            || y_val.is_some()
+            || z_val.is_some()
+            || rot_vals.iter().any(Option::is_some);
+
+        if block_tool_change {
+            if has_coords {
+                return Err(DecodeError::ModalState {
+                    line: line_no,
+                    reason: "axis motion words are forbidden on an M06 tool-change block".into(),
+                });
+            }
+            if spindle != SpindleState::Stopped {
+                return Err(DecodeError::ModalState {
+                    line: line_no,
+                    reason: "spindle must be stopped (M05) before M06 tool change".into(),
+                });
+            }
+            let next_tool = staged_tool.ok_or_else(|| DecodeError::ModalState {
+                line: line_no,
+                reason: "M06 without a staged T<n> tool number".into(),
+            })?;
+            active_tool = Some(next_tool);
+            tool_length_comp = ToolLengthComp::Off;
+            current_tip_and_joints = None;
+        }
+
+        if let Some(tlc_on) = block_tlc_group {
+            if tlc_on {
+                let h_code = block_h_word.ok_or_else(|| DecodeError::ModalState {
+                    line: line_no,
+                    reason: "G43 requires an explicit H<n> offset number".into(),
+                })?;
+                tool_length_comp = ToolLengthComp::Active { h_code };
+            } else {
+                tool_length_comp = ToolLengthComp::Off;
+            }
+        } else if block_h_word.is_some() {
+            return Err(DecodeError::ModalState {
+                line: line_no,
+                reason: "H word without G43 on block".into(),
+            });
+        }
+
+        if let Some(spin_on) = block_spindle_cmd {
+            if spin_on {
+                let rpm =
+                    staged_rpm
+                        .filter(|&r| r > 0.0)
+                        .ok_or_else(|| DecodeError::ModalState {
+                            line: line_no,
+                            reason: "M03 requires a positive S spindle speed".into(),
+                        })?;
+                spindle = SpindleState::Cw { rpm };
+            } else {
+                spindle = SpindleState::Stopped;
+            }
+        }
+
+        if has_coords {
+            if block_end_cmd {
+                return Err(DecodeError::ModalState {
+                    line: line_no,
+                    reason: "axis motion words on M30/M02 program-end block".into(),
+                });
+            }
+            if !metric_units || !xy_plane || !cutter_comp_off || !canned_cycle_off {
+                return Err(DecodeError::ModalState {
+                    line: line_no,
+                    reason: "safe modal preamble (G21 G17 G40 G80) must be active before motion"
+                        .into(),
+                });
+            }
+            let dist = distance_mode.ok_or_else(|| DecodeError::ModalState {
+                line: line_no,
+                reason: "distance mode (G90/G91) must be set before motion".into(),
+            })?;
+            if work_coord.as_deref() != Some(dialect.work_coordinate_code.as_str()) {
+                return Err(DecodeError::ModalState {
+                    line: line_no,
+                    reason: format!(
+                        "active work coordinate {:?} does not match manifest {:?}",
+                        work_coord, dialect.work_coordinate_code
+                    ),
+                });
+            }
+            let mode = motion_mode.ok_or_else(|| DecodeError::ModalState {
+                line: line_no,
+                reason: "motion mode (G00/G01) must be active before coordinate words".into(),
+            })?;
+            let tool_no = active_tool.ok_or_else(|| DecodeError::ModalState {
+                line: line_no,
+                reason: "tool must be loaded via T<n> M06 before motion".into(),
+            })?;
+            if dialect.use_tool_length_comp {
+                match tool_length_comp {
+                    ToolLengthComp::Active { h_code } if h_code == tool_no => {}
+                    other => {
+                        return Err(DecodeError::ModalState {
+                            line: line_no,
+                            reason: format!(
+                                "tool T{tool_no} requires active G43 H{tool_no}, found {other:?}"
+                            ),
+                        });
+                    }
+                }
+            }
+            let tool = compiled
+                .tool_by_number(tool_no)
+                .ok_or(DecodeError::UnknownTool {
+                    line: line_no,
+                    tool_number: tool_no,
+                })?;
+
+            match &current_tip_and_joints {
+                None => {
+                    // Initial home positioning block after tool load.
+                    if dist != DistanceMode::Absolute || mode != MotionMode::Rapid {
+                        return Err(DecodeError::ModalState {
+                            line: line_no,
+                            reason:
+                                "first positioning block after tool change must be absolute G90 G00"
+                                    .into(),
+                        });
+                    }
+                    let (Some(x), Some(y), Some(z)) = (x_val, y_val, z_val) else {
+                        return Err(DecodeError::ModalState {
+                            line: line_no,
+                            reason: "first positioning block after tool change must specify explicit X, Y and Z"
+                                .into(),
+                        });
+                    };
+                    if rot_vals.iter().any(Option::is_none) {
+                        return Err(DecodeError::ModalState {
+                            line: line_no,
+                            reason: "first positioning block after tool change must specify all rotary axes"
+                                .into(),
+                        });
+                    }
+                    let tip = Vec3(x, y, z);
+                    let solved = solve_part_pose(
+                        compiled.machine(),
+                        &tool.assembly,
+                        &manifest.work_offset,
+                        ToolPose {
+                            tip_mm: tip,
+                            axis: manifest.tool_axis_part,
+                        },
+                        None,
+                    )
+                    .map_err(|source| DecodeError::Kinematics {
+                        line: line_no,
+                        source,
+                    })?;
+                    for (r_idx, r_opt) in rot_vals.iter().enumerate() {
+                        if let Some(r_deg) = r_opt {
+                            if (solved.joints.rotary_deg[r_idx] - r_deg).abs() > rotary_tol {
+                                return Err(DecodeError::ModalState {
+                                    line: line_no,
+                                    reason: format!(
+                                        "programmed rotary {}={r_deg} disagrees with manifest tool_axis_part solution {}",
+                                        rotary_letters[r_idx], solved.joints.rotary_deg[r_idx]
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                    let seg_idx = segments.len();
+                    segments.push(DecodedToolSegment {
+                        segment_index: seg_idx,
+                        tool_number: tool_no,
+                        home_joints: solved.joints.clone(),
+                        moves: Vec::new(),
+                    });
+                    current_tip_and_joints = Some((tip, solved.joints));
+                }
+                Some((prev_tip, prev_joints)) => {
+                    let next_tip = match dist {
+                        DistanceMode::Absolute => Vec3(
+                            x_val.unwrap_or(prev_tip.0),
+                            y_val.unwrap_or(prev_tip.1),
+                            z_val.unwrap_or(prev_tip.2),
+                        ),
+                        DistanceMode::Incremental => Vec3(
+                            prev_tip.0 + x_val.unwrap_or(0.0),
+                            prev_tip.1 + y_val.unwrap_or(0.0),
+                            prev_tip.2 + z_val.unwrap_or(0.0),
+                        ),
+                    };
+
+                    let spindle_rpm = match (mode, spindle) {
+                        (MotionMode::Feed, SpindleState::Stopped) => {
+                            return Err(DecodeError::ModalState {
+                                line: line_no,
+                                reason: "G01 cutting move with spindle stopped (M05)".into(),
+                            });
+                        }
+                        (MotionMode::Feed, SpindleState::Cw { rpm }) => {
+                            if !feed_per_minute {
+                                return Err(DecodeError::ModalState {
+                                    line: line_no,
+                                    reason: "G94 feed-per-minute mode must be active before G01"
+                                        .into(),
+                                });
+                            }
+                            rpm
+                        }
+                        (MotionMode::Rapid, SpindleState::Cw { rpm }) => rpm,
+                        (MotionMode::Rapid, SpindleState::Stopped) => 0.0,
+                    };
+
+                    let feed_for_move = match mode {
+                        MotionMode::Rapid => None,
+                        MotionMode::Feed => {
+                            let f = active_feed_mm_min.ok_or_else(|| DecodeError::ModalState {
+                                line: line_no,
+                                reason: "G01 move without an active F feed rate".into(),
+                            })?;
+                            Some(f)
+                        }
+                    };
+
+                    let solved = solve_part_pose(
+                        compiled.machine(),
+                        &tool.assembly,
+                        &manifest.work_offset,
+                        ToolPose {
+                            tip_mm: next_tip,
+                            axis: manifest.tool_axis_part,
+                        },
+                        Some(prev_joints),
+                    )
+                    .map_err(|source| DecodeError::Kinematics {
+                        line: line_no,
+                        source,
+                    })?;
+
+                    for (r_idx, r_opt) in rot_vals.iter().enumerate() {
+                        if let Some(r_val) = r_opt {
+                            let target_deg = match dist {
+                                DistanceMode::Absolute => *r_val,
+                                DistanceMode::Incremental => prev_joints.rotary_deg[r_idx] + *r_val,
+                            };
+                            if (solved.joints.rotary_deg[r_idx] - target_deg).abs() > rotary_tol {
+                                return Err(DecodeError::ModalState {
+                                    line: line_no,
+                                    reason: format!(
+                                        "programmed rotary {}={target_deg} disagrees with solved angle {}",
+                                        rotary_letters[r_idx], solved.joints.rotary_deg[r_idx]
+                                    ),
+                                });
+                            }
+                        }
+                    }
+
+                    if joints_differ(prev_joints, &solved.joints) {
+                        let duration_s = compute_move_duration_s(
+                            compiled.machine(),
+                            &tool.assembly,
+                            &manifest.work_offset,
+                            prev_joints,
+                            &solved.joints,
+                            mode,
+                            feed_for_move,
+                        )
+                        .map_err(|source| DecodeError::Kinematics {
+                            line: line_no,
+                            source,
+                        })?;
+
+                        let seg = segments.last_mut().ok_or_else(|| DecodeError::ModalState {
+                            line: line_no,
+                            reason: "internal decoder error: missing active tool segment".into(),
+                        })?;
+                        seg.moves.push(DecodedMove {
+                            global_index: global_move_index,
+                            source_line: line_no,
+                            tool_number: tool_no,
+                            spindle_rpm,
+                            is_rapid: mode == MotionMode::Rapid,
+                            feed_mm_min: feed_for_move,
+                            start_part_tip_mm: *prev_tip,
+                            end_part_tip_mm: next_tip,
+                            start_joints: prev_joints.clone(),
+                            end_joints: solved.joints.clone(),
+                            duration_s,
+                        });
+                        global_move_index += 1;
+                    }
+                    current_tip_and_joints = Some((next_tip, solved.joints));
+                }
+            }
+        }
+
+        if block_end_cmd {
+            program_ended = true;
+        }
+    }
+
+    if !program_ended {
+        return Err(DecodeError::MissingProgramEnd);
+    }
+    if global_move_index == 0 {
+        return Err(DecodeError::EmptyProgram);
+    }
+
+    Ok(DecodedProgram {
+        manifest_digest: compiled.digest().clone(),
+        program_digest,
+        total_moves: global_move_index,
+        segments,
+    })
+}
+
+#[derive(Serialize)]
+struct AgreementHashPayload<'a> {
+    manifest_digest: &'a Digest,
+    plan_digest: &'a Digest,
+    program_digest: &'a Digest,
+    matched: bool,
+    max_tip_error_mm: f64,
+    max_joint_linear_error_mm: f64,
+    max_rotary_error_deg: f64,
+    tolerance_floor: ToleranceFloor,
+    mismatches: &'a [String],
+}
+
+/// Stage 7: Compares independently decoded G-code moves against the planned job
+/// within the declared controller decimal quantization floor.
+pub fn compare_decoded_to_plan(
+    compiled: &CompiledManifest,
+    plan: &PlannedJob,
+    decoded: &DecodedProgram,
+) -> Result<DecodeAgreementReport, DecodeError> {
+    if &plan.manifest_digest != compiled.digest() {
+        return Err(DecodeError::ManifestMismatch {
+            expected: compiled.digest().clone(),
+            got: plan.manifest_digest.clone(),
+        });
+    }
+    if &decoded.manifest_digest != compiled.digest() {
+        return Err(DecodeError::ManifestMismatch {
+            expected: compiled.digest().clone(),
+            got: decoded.manifest_digest.clone(),
+        });
+    }
+
+    let dialect = &compiled.manifest().dialect;
+    let floor = compute_tolerance_floor(compiled);
+    let feed_tol = 0.5 * 10_f64.powi(-i32::from(dialect.feed_decimals)) + 1e-8;
+    let rpm_tol = 0.5 * 10_f64.powi(-i32::from(dialect.spindle_decimals)) + 1e-8;
+
+    let planned_flat: Vec<_> = plan
+        .operations
+        .iter()
+        .flat_map(|op| {
+            op.moves
+                .iter()
+                .map(move |mv| (op.operation_id.as_str(), op.tool_number, op.spindle_rpm, mv))
+        })
+        .collect();
+    let decoded_flat: Vec<_> = decoded.segments.iter().flat_map(|s| &s.moves).collect();
+
+    let mut mismatches = Vec::new();
+    let mut max_tip_error_mm = 0.0_f64;
+    let mut max_joint_linear_error_mm = 0.0_f64;
+    let mut max_rotary_error_deg = 0.0_f64;
+
+    if planned_flat.len() != decoded_flat.len() {
+        mismatches.push(format!(
+            "move count mismatch: planned {} moves vs decoded {} moves",
+            planned_flat.len(),
+            decoded_flat.len()
+        ));
+    }
+
+    for (idx, (&(op_id, p_tool, p_rpm, p_mv), d_mv)) in
+        planned_flat.iter().zip(decoded_flat.iter()).enumerate()
+    {
+        if p_tool != d_mv.tool_number {
+            mismatches.push(format!(
+                "move {idx} ({op_id}): planned T{p_tool} vs decoded T{} (line {})",
+                d_mv.tool_number, d_mv.source_line
+            ));
+        }
+        let expect_rapid = p_mv.kind == PlannedMoveKind::RapidTraverse;
+        if expect_rapid != d_mv.is_rapid {
+            mismatches.push(format!(
+                "move {idx} ({op_id}): planned {:?} vs decoded rapid={} (line {})",
+                p_mv.kind, d_mv.is_rapid, d_mv.source_line
+            ));
+        }
+        if !d_mv.is_rapid && (p_rpm - d_mv.spindle_rpm).abs() > rpm_tol {
+            mismatches.push(format!(
+                "move {idx} ({op_id}): planned S{p_rpm} vs decoded S{} exceeds tolerance {rpm_tol} (line {})",
+                d_mv.spindle_rpm, d_mv.source_line
+            ));
+        }
+        if let (Some(pf), Some(df)) = (p_mv.feed_mm_min, d_mv.feed_mm_min) {
+            if (pf - df).abs() > feed_tol {
+                mismatches.push(format!(
+                    "move {idx} ({op_id}): planned F{pf} vs decoded F{df} exceeds tolerance {feed_tol} (line {})",
+                    d_mv.source_line
+                ));
+            }
+        }
+
+        let start_tip_err = (p_mv.start_part_tip_mm - d_mv.start_part_tip_mm).norm();
+        let end_tip_err = (p_mv.end_part_tip_mm - d_mv.end_part_tip_mm).norm();
+        let tip_err = start_tip_err.max(end_tip_err);
+        max_tip_error_mm = max_tip_error_mm.max(tip_err);
+        if tip_err > floor.program_3d_tip_floor_mm {
+            mismatches.push(format!(
+                "move {idx} ({op_id}): tip error {tip_err:.6} mm exceeds quantization floor {:.6} mm (line {})",
+                floor.program_3d_tip_floor_mm, d_mv.source_line
+            ));
+        }
+
+        let joint_lin_err = (0..3)
+            .map(|i| {
+                (p_mv.start_joints.linear_mm[i] - d_mv.start_joints.linear_mm[i])
+                    .abs()
+                    .max((p_mv.end_joints.linear_mm[i] - d_mv.end_joints.linear_mm[i]).abs())
+            })
+            .fold(0.0_f64, f64::max);
+        max_joint_linear_error_mm = max_joint_linear_error_mm.max(joint_lin_err);
+        if joint_lin_err > floor.program_3d_tip_floor_mm {
+            mismatches.push(format!(
+                "move {idx} ({op_id}): linear joint error {joint_lin_err:.6} mm exceeds floor {:.6} mm (line {})",
+                floor.program_3d_tip_floor_mm, d_mv.source_line
+            ));
+        }
+
+        let rot_err = p_mv
+            .end_joints
+            .rotary_deg
+            .iter()
+            .zip(&d_mv.end_joints.rotary_deg)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        max_rotary_error_deg = max_rotary_error_deg.max(rot_err);
+        if rot_err > floor.program_rotary_quantization_deg {
+            mismatches.push(format!(
+                "move {idx} ({op_id}): rotary error {rot_err:.6} deg exceeds floor {:.6} deg (line {})",
+                floor.program_rotary_quantization_deg, d_mv.source_line
+            ));
+        }
+    }
+
+    let matched = mismatches.is_empty();
+    let payload = AgreementHashPayload {
+        manifest_digest: compiled.digest(),
+        plan_digest: &plan.plan_digest,
+        program_digest: &decoded.program_digest,
+        matched,
+        max_tip_error_mm,
+        max_joint_linear_error_mm,
+        max_rotary_error_deg,
+        tolerance_floor: floor,
+        mismatches: &mismatches,
+    };
+    let agreement_digest =
+        canonical::digest(&payload).map_err(|e| DecodeError::Canonical(e.to_string()))?;
+
+    Ok(DecodeAgreementReport {
+        manifest_digest: compiled.digest().clone(),
+        plan_digest: plan.plan_digest.clone(),
+        program_digest: decoded.program_digest.clone(),
+        agreement_digest,
+        matched,
+        max_tip_error_mm,
+        max_joint_linear_error_mm,
+        max_rotary_error_deg,
+        tolerance_floor: floor,
+        mismatches,
+    })
+}
+
+#[derive(Serialize)]
+struct ReverifyHashPayload<'a> {
+    manifest_digest: &'a Digest,
+    program_digest: &'a Digest,
+    stage5_verification_digest: &'a Digest,
+    scope: RecordedScope,
+    final_stock_volume: RecordedVolumeBounds,
+    simulation_completed: bool,
+    agreed_with_stage5: bool,
+    findings: &'a [CamFinding],
+    disagreements: &'a [String],
+}
+
+/// Stage 8: Replays the independently decoded G-code motion through stock and
+/// collision verification and verifies agreement with Stage 5.
+pub fn reverify_decoded(
+    compiled: &CompiledManifest,
+    plan: &PlannedJob,
+    decoded: &DecodedProgram,
+    stage5: &VerificationBundle,
+) -> Result<ReverificationReport, VerifyError> {
+    if &plan.manifest_digest != compiled.digest() {
+        return Err(VerifyError::ManifestMismatch {
+            expected: compiled.digest().clone(),
+            got: plan.manifest_digest.clone(),
+        });
+    }
+    if &decoded.manifest_digest != compiled.digest() {
+        return Err(VerifyError::ManifestMismatch {
+            expected: compiled.digest().clone(),
+            got: decoded.manifest_digest.clone(),
+        });
+    }
+    if &stage5.manifest_digest != compiled.digest() {
+        return Err(VerifyError::ManifestMismatch {
+            expected: compiled.digest().clone(),
+            got: stage5.manifest_digest.clone(),
+        });
+    }
+
+    let manifest = compiled.manifest();
+    let decoded_flat: Vec<&DecodedMove> = decoded.segments.iter().flat_map(|s| &s.moves).collect();
+    let total_planned: usize = plan.operations.iter().map(|o| o.moves.len()).sum();
+
+    // When move counts match the plan, bind each operation slice to that operation's exact
+    // declared CuttingLimits so two operations sharing a tool at different feeds are each
+    // checked against their own feed/plunge ceiling. Otherwise fall back to tool-wide limits.
+    let mut labels = Vec::new();
+    let mut stream = Vec::new();
+    let per_op_aligned = decoded_flat.len() == total_planned && {
+        let mut cursor = 0usize;
+        plan.operations.iter().all(|op| {
+            let slice = &decoded_flat[cursor..cursor + op.moves.len()];
+            cursor += op.moves.len();
+            slice.iter().all(|m| m.tool_number == op.tool_number)
+        })
+    };
+
+    if per_op_aligned {
+        for op in &plan.operations {
+            labels.push(format!("decoded.{}", op.operation_id));
+        }
+        let mut cursor = 0usize;
+        for (op, label) in plan.operations.iter().zip(&labels) {
+            let slice = &decoded_flat[cursor..cursor + op.moves.len()];
+            cursor += op.moves.len();
+            let home_joints = slice
+                .first()
+                .map_or(&op.home_joints, |first| &first.start_joints);
+            stream.push(StreamOperation {
+                label: label.as_str(),
+                tool_number: op.tool_number,
+                home_joints,
+                cutting_limits: Some(CuttingLimits {
+                    max_feed_mm_min: op.max_feed_mm_min,
+                    max_plunge_mm_min: op.max_plunge_feed_mm_min,
+                }),
+                moves: slice
+                    .iter()
+                    .map(|mv| StreamMove {
+                        index: mv.global_index,
+                        start: &mv.start_joints,
+                        end: &mv.end_joints,
+                        duration_s: mv.duration_s,
+                        kind: mv.kinematics_kind(),
+                        mode: mv.kinematics_mode(),
+                    })
+                    .collect(),
+            });
+        }
+    } else {
+        let fallback_limits_for_tool = |tool_number: u32| -> Option<CuttingLimits> {
+            let tool = compiled.tool_by_number(tool_number)?;
+            let mut max_feed: Option<f64> = None;
+            let mut max_plunge: Option<f64> = None;
+            for op in &manifest.operations {
+                if op.tool_record_id == tool.declaration.record_id {
+                    let op_feed = match &op.strategy {
+                        crate::manifest::Strategy3Axis::Drill {
+                            retract: crate::manifest::DrillRetract::Feed { feed_mm_min },
+                            ..
+                        } => op.cutting.feed_mm_min.max(*feed_mm_min),
+                        _ => op.cutting.feed_mm_min,
+                    };
+                    max_feed = Some(max_feed.map_or(op_feed, |cur| cur.max(op_feed)));
+                    max_plunge = Some(max_plunge.map_or(op.cutting.plunge_feed_mm_min, |cur| {
+                        cur.max(op.cutting.plunge_feed_mm_min)
+                    }));
+                }
+            }
+            Some(CuttingLimits {
+                max_feed_mm_min: max_feed?,
+                max_plunge_mm_min: max_plunge?,
+            })
+        };
+        for seg in &decoded.segments {
+            labels.push(format!(
+                "decoded.segment_{}_T{}",
+                seg.segment_index, seg.tool_number
+            ));
+        }
+        for (seg, label) in decoded.segments.iter().zip(&labels) {
+            stream.push(StreamOperation {
+                label: label.as_str(),
+                tool_number: seg.tool_number,
+                home_joints: &seg.home_joints,
+                cutting_limits: fallback_limits_for_tool(seg.tool_number),
+                moves: seg
+                    .moves
+                    .iter()
+                    .map(|mv| StreamMove {
+                        index: mv.global_index,
+                        start: &mv.start_joints,
+                        end: &mv.end_joints,
+                        duration_s: mv.duration_s,
+                        kind: mv.kinematics_kind(),
+                        mode: mv.kinematics_mode(),
+                    })
+                    .collect(),
+            });
+        }
+    }
+
+    let result = verify_operation_stream(compiled, VerificationStage::Stage8Decoded, &stream)?;
+
+    let mut disagreements = Vec::new();
+    if result.scope != stage5.scope {
+        disagreements.push(format!(
+            "verification scope changed from {:?} in Stage 5 to {:?} in Stage 8",
+            stage5.scope, result.scope
+        ));
+    }
+    if result.simulation_completed != stage5.simulation_completed {
+        disagreements.push(format!(
+            "simulation_completed changed from {} in Stage 5 to {} in Stage 8",
+            stage5.simulation_completed, result.simulation_completed
+        ));
+    }
+
+    // Compare kinematic/stock finding codes (excluding Stage-5-only cutting-physics analytical checks).
+    let kinematic_codes =
+        |list: &[CamFinding]| -> Vec<(crate::verify::FindingCode, FindingSeverity)> {
+            list.iter()
+                .filter(|f| {
+                    !matches!(
+                        f.code,
+                        crate::verify::FindingCode::SpindlePowerExceeded
+                            | crate::verify::FindingCode::SpindleTorqueExceeded
+                            | crate::verify::FindingCode::ToolDeflectionExceeded
+                            | crate::verify::FindingCode::NearOrientationPole
+                    )
+                })
+                .map(|f| (f.code, f.severity))
+                .collect()
+        };
+    let s5_codes = kinematic_codes(&stage5.findings);
+    let s8_codes = kinematic_codes(&result.findings);
+    if s5_codes != s8_codes {
+        disagreements.push(format!(
+            "Stage 8 kinematic findings {s8_codes:?} differ from Stage 5 {s5_codes:?}"
+        ));
+    }
+
+    // Check final stock volume bounds agreement within quantization floor.
+    let init_vol = stage5.initial_stock_volume.possible_mm3.max(1.0);
+    let floor = compute_tolerance_floor(compiled);
+    let rel_tol = (floor.program_3d_tip_floor_mm / floor.target_band_cell_edge_mm.max(1e-6))
+        .clamp(1e-4, 0.05);
+    let vol_tol_mm3 = init_vol * rel_tol;
+    let certain_diff =
+        (result.final_stock_volume.certain_mm3 - stage5.final_stock_volume.certain_mm3).abs();
+    let possible_diff =
+        (result.final_stock_volume.possible_mm3 - stage5.final_stock_volume.possible_mm3).abs();
+    if certain_diff > vol_tol_mm3 || possible_diff > vol_tol_mm3 {
+        disagreements.push(format!(
+            "Stage 8 final stock volume {:?} diverges from Stage 5 {:?} beyond tolerance {vol_tol_mm3:.3} mm^3",
+            result.final_stock_volume, stage5.final_stock_volume
+        ));
+    }
+
+    let agreed_with_stage5 = disagreements.is_empty();
+    let payload = ReverifyHashPayload {
+        manifest_digest: compiled.digest(),
+        program_digest: &decoded.program_digest,
+        stage5_verification_digest: &stage5.verification_digest,
+        scope: result.scope,
+        final_stock_volume: result.final_stock_volume,
+        simulation_completed: result.simulation_completed,
+        agreed_with_stage5,
+        findings: &result.findings,
+        disagreements: &disagreements,
+    };
+    let reverification_digest =
+        canonical::digest(&payload).map_err(|e| VerifyError::Canonical(e.to_string()))?;
+
+    Ok(ReverificationReport {
+        manifest_digest: compiled.digest().clone(),
+        program_digest: decoded.program_digest.clone(),
+        stage5_verification_digest: stage5.verification_digest.clone(),
+        reverification_digest,
+        scope: result.scope,
+        final_stock_volume: result.final_stock_volume,
+        simulation_completed: result.simulation_completed,
+        agreed_with_stage5,
+        findings: result.findings,
+        disagreements,
+    })
+}

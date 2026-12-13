@@ -140,6 +140,9 @@ impl ToolAssembly {
             {
                 return Err(ToolError::CuttingLength);
             }
+            if name == "cutter" && segment.profile.iter().all(|p| p.radius_mm == 0.0) {
+                return Err(ToolError::Profile(name));
+            }
             if name == "spindle nose" && (gauge_length_mm - first.z_mm).abs() > 1e-9 {
                 return Err(ToolError::GaugeGeometry);
             }
@@ -171,8 +174,11 @@ impl ToolAssembly {
                 .measured_tolerance_mm
                 .ok_or(ToolError::MeasuredTolerance)?;
             let roundoff_mm = 2.0 * f64::EPSILON * self.gauge_length_mm.max(1.0);
+            let holder_start = self.segments[2].profile.first().map_or(0.0, |p| p.z_mm);
+            let shifted_holder_start = holder_start + (gauge - self.gauge_length_mm);
             if !gauge.is_finite()
                 || gauge <= 0.0
+                || shifted_holder_start <= 0.0
                 || (gauge - self.gauge_length_mm).abs() > tolerance + roundoff_mm
             {
                 return Err(ToolError::MeasuredGauge);
@@ -231,6 +237,11 @@ impl ToolAssembly {
         self.settings
             .measured_gauge_mm
             .unwrap_or(self.gauge_length_mm)
+    }
+
+    /// Shift of spindle-anchored members (`Holder`, `SpindleNose`) relative to the physical tip.
+    pub(crate) fn gauge_shift_mm(&self) -> f64 {
+        self.physical_gauge_mm() - self.gauge_length_mm
     }
 
     pub(crate) fn control_gauge_mm(&self) -> f64 {

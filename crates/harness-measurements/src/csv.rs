@@ -1,10 +1,16 @@
 use crate::error::ReadError;
-use crate::report::{declare, finite, unit, Metric, MetricKind, Parsed};
+use crate::report::{declare, finite, unit, validate_metrology, Metric, MetricKind, Parsed};
 use crate::unit::Unit;
 
 struct Record {
     line: usize,
     fields: Vec<String>,
+}
+
+struct RawCsv {
+    records: Vec<Record>,
+    kind: Option<MetricKind>,
+    notes: Vec<String>,
 }
 
 fn error(line: usize, reason: impl Into<String>) -> ReadError {
@@ -16,11 +22,13 @@ fn error(line: usize, reason: impl Into<String>) -> ReadError {
 
 /// Splits RFC 4180 text into records. Blank lines are skipped. Before the
 /// header row a line that starts with `#` is a comment; `# kind: simulated`
-/// declares the kind. After the header such a line is refused, because
-/// skipping it could drop a reading whose name starts with `#`.
-fn records(text: &str) -> Result<(Vec<Record>, Option<MetricKind>), ReadError> {
+/// declares the kind, and other non-empty comments are kept in `notes`.
+/// After the header such a line is refused, because skipping it could drop
+/// a reading whose name starts with `#`.
+fn records(text: &str) -> Result<RawCsv, ReadError> {
     let mut records = Vec::new();
     let mut kind = None;
+    let mut notes = Vec::new();
     let mut chars = text.chars().peekable();
     let mut line = 1;
     while chars.peek().is_some() {
@@ -34,17 +42,29 @@ fn records(text: &str) -> Result<(Vec<Record>, Option<MetricKind>), ReadError> {
                 ));
             }
             let mut comment = String::new();
-            for c in chars.by_ref() {
+            while let Some(c) = chars.next() {
+                if c == '\r' {
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                        break;
+                    }
+                    return Err(error(line, "carriage return without a line feed"));
+                }
                 if c == '\n' {
                     break;
                 }
                 comment.push(c);
             }
             line += 1;
-            if let Some((key, value)) = comment[1..].split_once(':') {
+            let body = comment.strip_prefix('#').unwrap_or(&comment).trim();
+            if let Some((key, value)) = body.split_once(':') {
                 if key.trim().eq_ignore_ascii_case("kind") {
                     declare(&mut kind, MetricKind::parse(value)?)?;
+                    continue;
                 }
+            }
+            if !body.is_empty() {
+                notes.push(body.to_string());
             }
             continue;
         }
@@ -62,6 +82,9 @@ fn records(text: &str) -> Result<(Vec<Record>, Option<MetricKind>), ReadError> {
                         field.push('"');
                     } else {
                         quoted = false;
+                        while matches!(chars.peek(), Some(' ' | '\t')) {
+                            chars.next();
+                        }
                         if !matches!(chars.peek(), None | Some(',' | '\n' | '\r')) {
                             return Err(error(line, "text follows a closing quote"));
                         }
@@ -73,7 +96,8 @@ fn records(text: &str) -> Result<(Vec<Record>, Option<MetricKind>), ReadError> {
                     }
                     field.push(c);
                 }
-                Some('"') if field.is_empty() && !was_quoted => {
+                Some('"') if !was_quoted && field.chars().all(|c| c == ' ' || c == '\t') => {
+                    field.clear();
                     quoted = true;
                     was_quoted = true;
                 }
@@ -103,7 +127,11 @@ fn records(text: &str) -> Result<(Vec<Record>, Option<MetricKind>), ReadError> {
             });
         }
     }
-    Ok((records, kind))
+    Ok(RawCsv {
+        records,
+        kind,
+        notes,
+    })
 }
 
 fn number(name: &str, location: &str, text: &str) -> Result<f64, ReadError> {
@@ -115,6 +143,26 @@ fn number(name: &str, location: &str, text: &str) -> Result<f64, ReadError> {
     // `f64::from_str` also reads "inf" and "nan"; `finite` refuses those.
     let value: f64 = text.parse().map_err(|_| bad())?;
     finite(name, location, value, text)
+}
+
+fn optional_number(
+    name: &str,
+    location: &str,
+    row: &Record,
+    col: Option<usize>,
+) -> Result<Option<f64>, ReadError> {
+    let Some(at) = col else { return Ok(None) };
+    let text = &row.fields[at];
+    if text.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(number(name, location, text)?))
+    }
+}
+
+fn optional_text(row: &Record, col: Option<usize>) -> Option<String> {
+    col.map(|at| row.fields[at].clone())
+        .filter(|text| !text.is_empty())
 }
 
 fn column(header: &[String], names: &[&str]) -> Option<usize> {
@@ -134,7 +182,8 @@ fn nonempty_name(name: &str, location: &str) -> Result<String, ReadError> {
 }
 
 /// One metric per row: `name` (or `metric`), `value`, `unit`, and optionally
-/// `sample` and `kind`. Other columns are ignored.
+/// `sample`, `kind`, `uncertainty`, `nominal`, `upper_tol`, `lower_tol`,
+/// `feature` and `datum`. Other columns are ignored.
 fn long(
     header: &Record,
     rows: &[Record],
@@ -148,6 +197,12 @@ fn long(
         &["unit"],
         &["sample"],
         &["kind"],
+        &["uncertainty"],
+        &["nominal"],
+        &["upper_tol"],
+        &["lower_tol"],
+        &["feature"],
+        &["datum"],
     ] {
         let matching: Vec<&str> = header
             .fields
@@ -164,6 +219,12 @@ fn long(
     }
     let sample_at = column(&header.fields, &["sample"]);
     let kind_at = column(&header.fields, &["kind"]);
+    let uncertainty_at = column(&header.fields, &["uncertainty"]);
+    let nominal_at = column(&header.fields, &["nominal"]);
+    let upper_tol_at = column(&header.fields, &["upper_tol"]);
+    let lower_tol_at = column(&header.fields, &["lower_tol"]);
+    let feature_at = column(&header.fields, &["feature"]);
+    let datum_at = column(&header.fields, &["datum"]);
     let mut metrics = Vec::new();
     for row in rows {
         if row.fields.len() != header.fields.len() {
@@ -183,15 +244,26 @@ fn long(
         if let Some(at) = kind_at {
             declare(kind, MetricKind::parse(&row.fields[at])?)?;
         }
-        let sample = sample_at
-            .map(|at| row.fields[at].clone())
-            .filter(|sample| !sample.is_empty());
+        let sample = optional_text(row, sample_at);
+        let uncertainty = optional_number(&name, &location, row, uncertainty_at)?;
+        let nominal = optional_number(&name, &location, row, nominal_at)?;
+        let upper_tol = optional_number(&name, &location, row, upper_tol_at)?;
+        let lower_tol = optional_number(&name, &location, row, lower_tol_at)?;
+        validate_metrology(&name, &location, uncertainty, lower_tol, upper_tol)?;
+        let feature = optional_text(row, feature_at);
+        let datum = optional_text(row, datum_at);
         metrics.push(Metric {
             name,
             value,
             unit,
             sample,
             location,
+            uncertainty,
+            nominal,
+            upper_tol,
+            lower_tol,
+            feature,
+            datum,
         });
     }
     Ok(metrics)
@@ -260,6 +332,12 @@ fn wide(header: &Record, rows: &[Record]) -> Result<Vec<Metric>, ReadError> {
                 unit: *unit,
                 sample: sample.clone(),
                 location,
+                uncertainty: None,
+                nominal: None,
+                upper_tol: None,
+                lower_tol: None,
+                feature: None,
+                datum: None,
             });
         }
     }
@@ -267,7 +345,11 @@ fn wide(header: &Record, rows: &[Record]) -> Result<Vec<Metric>, ReadError> {
 }
 
 pub(crate) fn parse(text: &str) -> Result<Parsed, ReadError> {
-    let (records, mut kind) = records(text)?;
+    let RawCsv {
+        records,
+        mut kind,
+        notes,
+    } = records(text)?;
     let Some((header, rows)) = records.split_first() else {
         return Err(ReadError::Empty);
     };
@@ -283,5 +365,9 @@ pub(crate) fn parse(text: &str) -> Result<Parsed, ReadError> {
         _ if header.fields.iter().any(|field| bracketed(field).is_some()) => wide(header, rows)?,
         _ => return Err(ReadError::UnrecognisedLayout),
     };
-    Ok(Parsed { kind, metrics })
+    Ok(Parsed {
+        kind,
+        metrics,
+        notes,
+    })
 }

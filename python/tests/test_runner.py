@@ -237,10 +237,6 @@ class Runner(HubCase):
         self.assertIsNone(other.experiment("e1"))
         self.assertEqual(other.state()["artifacts"], {})
 
-
-if __name__ == "__main__":
-    unittest.main()
-
     def test_an_attempt_another_runner_already_recorded_is_refused(self):
         """Two runners read the same progress; the second to record is turned away."""
         first, second = self.runner(), self.runner()
@@ -287,3 +283,51 @@ if __name__ == "__main__":
             trials, [("offset", 1), ("adaptive", 1), ("offset", 2), ("adaptive", 2)]
         )
         self.assertIsNone(self.hub.experiment("e1")["conclusion"])
+
+    def test_invalid_arm_measurement_or_concluded_experiment_uploads_no_orphan_evidence(self):
+        runner = self.runner()
+        runner.open()
+        with self.assertRaises(ValueError):
+            runner.record(
+                "offset",
+                TrialOutput(
+                    truth="simulated",
+                    measurements={"cycle_time_s": float("nan"), "roughness_ra_um": 0.8},
+                    evidence=[self.evidence()],
+                ),
+                attempt=1,
+            )
+        with self.assertRaises(RunnerError):
+            runner.record(
+                "no-such-arm",
+                TrialOutput(
+                    truth="simulated",
+                    measurements={"cycle_time_s": 100, "roughness_ra_um": 0.8},
+                    evidence=[self.evidence()],
+                ),
+                attempt=1,
+            )
+        self.assertEqual(self.hub.state()["artifacts"], {})
+        runner.conclude()
+        with self.assertRaisesRegex(RunnerError, "concluded"):
+            runner.record(
+                "offset",
+                TrialOutput(
+                    truth="simulated",
+                    measurements={"cycle_time_s": 100, "roughness_ra_um": 0.8},
+                    evidence=[self.evidence()],
+                ),
+                attempt=1,
+            )
+        self.assertEqual(self.hub.state()["artifacts"], {})
+
+    def test_default_attempt_budget_covers_tolerated_failures_and_refuses_bad_budgets(self):
+        runner = self.runner(min_trials=3, max_failed_trials=5)
+        self.assertEqual(runner._attempt_budget(None), 8)
+        for bad in (0, -1, True, False, 1.5, "3"):
+            with self.subTest(bad=bad), self.assertRaises(RunnerError):
+                runner._attempt_budget(bad)
+
+
+if __name__ == "__main__":
+    unittest.main()

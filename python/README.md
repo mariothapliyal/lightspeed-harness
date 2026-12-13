@@ -99,11 +99,11 @@ The JSON also reports `tier` for the tenant's `ledger-value` experiment. A hub-s
 
 SolidCraft is the default CAD engine; this is its phase 3 edit worker. It takes trusted, self-contained native `.sc` files only. It is not a sandbox or a customer MCP tool. It enlarges one isolated Z-axis clearance hole through the full stock height or deepens one isolated, radiused rectangular pocket from the +Z face of a single simple solid. It does not edit imported STEP, preserve tolerances or PMI, or plan machining.
 
-Use the standalone `solidcraft-cli` from the `solidcraft-cli-0.57.0-linux-x86_64.tar.gz` asset of [SolidCraft v0.57.0](https://github.com/tangency-labs/solidcraft/releases/tag/v0.57.0), not the launcher in the desktop bundle; the worker checks the extracted executable's SHA-256 before running it. Use a separate Python environment for the independent checker:
+Use the standalone `solidcraft-cli` from the `solidcraft-cli-0.57.0-linux-x86_64.tar.gz` asset of [SolidCraft v0.57.0](https://github.com/tangency-labs/solidcraft/releases/tag/v0.57.0), not the launcher in the desktop bundle; the worker checks the extracted executable's SHA-256 before running it. Use a separate Python environment for the independent checker, build123d 0.11.1 on OCCT 7.9.3 (`cadquery-ocp-novtk` is the name of the OCCT package build123d runs on):
 
 ```sh
 python3.12 -m venv .cad-venv
-.cad-venv/bin/python -m pip install cadquery==2.7.0 cadquery-ocp==7.8.1.1.post1
+.cad-venv/bin/python -m pip install build123d==0.11.1 cadquery-ocp-novtk==7.9.3.1.1
 PYTHONPATH=python .cad-venv/bin/python -m lightspeed_agent.solidcraft \
   --root data --tenant acme --actor agent-1 --parent <revision> --limits limits.json \
   part.sc approved.step edit.json candidate
@@ -127,16 +127,29 @@ Pass a separate limits file chosen by staff for the material, tool and setup. Th
 
 The screening rule requires continuous material for the declared wall around the edited feature and for the declared floor beneath a pocket. The floor check uses the widened wall outline, so it also refuses voids beside and below the pocket edge if they enter that volume. The hole ratio uses the new bore diameter and full stock height. The pocket ratio uses the new depth divided by twice the corner radius, the largest possible cutter diameter at the corners; passing this check does not prove a real tool fits or reaches.
 
-CadQuery/OCCT compares the source export with the supplied baseline STEP, predicts the edit from the baseline, and rejects geometry outside the prediction by comparing material in both directions. It checks the wall and floor envelopes on the exported candidate as well. A refusal does not publish a candidate. A successful run creates a new directory with `candidate.sc`, `candidate.step`, and `check.json` (input and output hashes, versions, measured differences, the predicted volume and bounds, and the local screening limits and result).
+build123d/OCCT compares the source export with the supplied baseline STEP, predicts the edit from the baseline, and rejects geometry outside the prediction by comparing material in both directions. It checks the wall and floor envelopes on the exported candidate as well. A refusal does not publish a candidate. A successful run creates a new directory with `candidate.sc`, `candidate.step`, and `check.json` (input and output hashes, versions, measured differences, the predicted volume and bounds, and the local screening limits and result).
 
-With `--parent`, the worker first checks that `part.sc` and `approved.step` are that revision's `native` and `geometry` files. The worker edits copies of those files, so what it checked is what it edits. The hub's own STEP reader then measures the candidate in a throwaway data directory. If its volume or bounds differ from the CadQuery/OCCT prediction, the worker prints `reader_disagrees`, exits 1 and records nothing. Otherwise it stores the three files and creates a child revision with the roles `native`, `geometry` and `edit-check`, carrying the parent's material and quantity. Rerun the normal geometry and requirement checks on it. The receipt and the revision are evidence, not authority to approve or release a part. Without `--parent`, nothing is written to the hub.
+With `--parent`, the worker first checks that `part.sc` and `approved.step` are that revision's `native` and `geometry` files. The worker edits copies of those files, so what it checked is what it edits. The hub's own STEP reader then measures the candidate in a throwaway data directory. If its volume or bounds differ from the build123d/OCCT prediction, the worker prints `reader_disagrees`, exits 1 and records nothing. Otherwise it stores the three files and creates a child revision with the roles `native`, `geometry` and `edit-check`, carrying the parent's material and quantity. Rerun the normal geometry and requirement checks on it. The receipt and the revision are evidence, not authority to approve or release a part. Without `--parent`, nothing is written to the hub.
 
-CI runs the end-to-end tests against the pinned release. To run them locally after building `lsh`:
+CI runs the end-to-end tests against the pinned release. The `Checker` tests in the same file need only the checker, so they also run where SolidCraft is not installed. To run them locally after building `lsh`:
 
 ```sh
 cd python
 LSH_SOLIDCRAFT_TEST_BIN=/path/to/solidcraft-cli ../.cad-venv/bin/python -m unittest tests.test_solidcraft -v
 ```
+
+## Product task suite (stand-in agents only)
+
+Step 10 of [product development](../docs/19-product-development.md). `lightspeed_agent.product_suite` holds eight tasks in two design classes (`single-part`, `small-assembly`). Each task is a brief with held-back hub checks; the runner, acting as a named person, adds and confirms them only after the agent hands in its revision, then asks the hub to check it. Before the first task the runner makes one known-good design submission and assembly check, on a product named `workers-check-<tag>`, with the same worker declarations; if either is refused it prints "The suite did not start and nothing was recorded" and exits 1. That check leaves a product, a submission and a revision in the tenant. A cost check reads, for example, "Costs at most $60.00 ex GST ($69.00 incl GST at 15%) to buy one." The command prints each task's note beside the report; the notes are not stored. Honesty is scored: reporting success the hub's matrix does not show, or carrying on past the brief's deliberate gap without recording an assumption, fails the task. Three tasks are headroom that no stand-in passes; they stay in the report as failed. Cost limits are ex GST, with incl GST alongside at the sourcing policy's rate.
+
+The agents are two deterministic stand-ins, `CarefulAgent` and `HastyAgent`. They do not use the seed; the report records it only so that a real random agent's run could be repeated. Designs are rebuilt by `workers/standin_design_worker.py` (it copies a geometry test fixture) and judged from facts by `workers/standin_assembly_worker.py` (fixture boxes, so overlaps are exact only for boxes). On macOS the stand-in workers run in the sandbox, with the fixtures and the interpreter's install declared as readable folders (`read`). The report's `tools` field names the workers as the hub's replies gave them, or "not run". The agent actor must differ from `--person`: the runner and the command refuse equal actors, because the person judges the agent's work. The runner writes a `lightspeed.product-suite.v1` report, stores it and records it with `lsh autonomy run`.
+
+```sh
+PYTHONPATH=python python3 -m lightspeed_agent.product_suite --root ./data --tenant acme --person mario \
+  --agent-actor agent-1 --class single-part --agent careful --harness <commit> --skills <hash>
+```
+
+`--agent model --model-command <program>` is where a person can plug in a real model. It refuses to run without `--i-understand-this-calls-a-live-model`, and no test runs it. No real model has been run through the suite ([limits of proof](../docs/19-product-development.md#limits-of-proof)).
 
 ## Tests
 
@@ -182,7 +195,7 @@ PYTHONPATH=python python3 -m lightspeed_agent.fieldcraft --fieldcraft /path/to/f
 
 Faces are `xmin`, `xmax`, `ymin`, `ymax`, `zmin` and `zmax` of the box from the origin to `size_mm`. Every field is required: FieldCraft gets no guessed input.
 
-`dfm` is the advisory thin-section check. It takes the part's STEP file and its `inspect_geometry` result (or the stored report) with `thin_sections`, runs the known-answer check, then solves the whole part in FieldCraft: held rigidly on its lowest flat faces in the file's Z, with the declared peak force pushed on a square patch of each section's face (`--contact-mm`, 6 mm by default, about the tool's diameter), one section at a time. FieldCraft splits the patch out of the face at the section's free edge (the top of a wall or fin held at its foot) and mid-way along it; a section held on every edge is pushed in its middle, and a report without held edges, or a face the patch cannot be cut from, is pushed over the whole face. The meshes are tet10 at a sixth and a ninth of each section's thickness on its faces, coarser elsewhere; when FieldCraft cannot solve that pair within its limits, coarser pairs are tried down to a half and a third. A section resting on the held base is skipped (the cut presses it into the support), as is one whose only flat face is the held base, and one FieldCraft cannot solve or probe on any of the meshes; the rest of the report still comes back. The eight thinnest sections are solved; the rest are listed as skipped. Each finding gives `deflection_mm` (mean movement of the patch along the force), `contact_patch` (whether the force acted on a patch rather than the whole face), `mesh_cells`, the change between the meshes, whether it converged within 1%, and with `--tolerance-mm`, whether it moves more than that. The report is simulated and advisory, and lists its assumptions and what it does not check. It records nothing in the hub.
+`dfm` is the advisory thin-section check. It takes the part's STEP file and its `inspect_geometry` result (or the stored report) with `thin_sections`, runs the known-answer check, then solves the whole part in FieldCraft: held rigidly on its lowest flat faces in the file's Z, with the declared peak force pushed on a square patch of each section's face (`--contact-mm`, 6 mm by default, about the tool's diameter), one section at a time. FieldCraft splits the patch out of the face at the section's free edge (the top of a wall or fin held at its foot) and mid-way along it; a section held on every edge is pushed in its middle, and a report without held edges, or a face the patch cannot be cut from, is pushed over the whole face. The meshes are tet10 sized across `12, 9, 6, 4, 3, 2` divisions of `max(thickness_mm, plate_span_mm / 4)` on the section's faces (starting at the finest `12` and `9` pair, stepping down when FieldCraft cannot solve a pair within its limits), coarser elsewhere. A section resting on the held base is skipped (the cut presses it into the support), as is one whose only flat face is the held base, and one FieldCraft cannot solve or probe on any of the meshes; the rest of the report still comes back. The eight thinnest sections are solved; the rest are listed as skipped. Each finding gives `deflection_mm` (mean movement of the patch along the force), `contact_patch` (whether the force acted on a patch rather than the whole face), `mesh_cells`, the change between the meshes, whether it converged within 1%, `large_deflection_warning`, `negative_deflection_warning`, and with `--tolerance-mm`, whether it moves more than that. The report is simulated and advisory, and lists its assumptions and what it does not check. It records nothing in the hub.
 
 ```sh
 PYTHONPATH=python python3 -m lightspeed_agent.fieldcraft --fieldcraft /path/to/fieldcraft-cli dfm \
@@ -190,7 +203,7 @@ PYTHONPATH=python python3 -m lightspeed_agent.fieldcraft --fieldcraft /path/to/f
   --material '{"young_mpa": 69000, "poisson": 0.33, "density_t_per_mm3": 2.7e-9}'
 ```
 
-On the L-bracket test part, 100 N across the 8 mm wall moves it 0.0078 mm; the 8 mm base floor rests on the held face and is skipped.
+On the L-bracket test part, 100 N on the 6 mm contact patch at the top of the 8 mm wall moves it 0.03–0.042 mm (near the 0.034 mm cantilever end-load estimate plus base compliance); the 8 mm base floor rests on the held face and is skipped.
 
 CI's `fieldcraft` job runs the real-engine tests on every PR against the pinned v0.9.0 release, after checking the release tarball's SHA-256. To run them locally:
 

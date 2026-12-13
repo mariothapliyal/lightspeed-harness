@@ -20,8 +20,8 @@ cp "$repo/macos/Info.plist" "$app/Contents/Info.plist"
 cp "$repo/target/aarch64-apple-darwin/release/lsh" "$app/Contents/MacOS/lsh"
 cp "$repo/crates/harness-geometry/tests/fixtures/plate_with_hole.step" "$app/Contents/Resources/"
 
-xcrun swiftc -O -swift-version 6 -target arm64-apple-macosx13.0 \
-    "$repo/macos/Harness.swift" "$repo/macos/LightspeedHarness.swift" \
+xcrun swiftc -O -swift-version 6 -target arm64-apple-macosx13.0 -parse-as-library \
+    "$repo/macos/Harness.swift" "$repo/macos/HarnessModels.swift" "$repo"/macos/App/*.swift \
     -o "$app/Contents/MacOS/LightspeedHarness"
 
 codesign --force --sign - "$app/Contents/MacOS/lsh"

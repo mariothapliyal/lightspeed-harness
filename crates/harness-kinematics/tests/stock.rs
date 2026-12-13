@@ -798,3 +798,41 @@ fn refuses_invalid_stock_and_motion() {
         Err(StockError::Kinematics(_))
     ));
 }
+
+#[test]
+fn multi_frustum_cutter_clears_cells_straddling_profile_seam() {
+    // Two-frustum cylindrical cutter split at z = 1.0 mm; cell spans z = [0.5, 1.5]
+    // directly across the seam vertex.
+    let multi = ToolSegment {
+        profile: vec![
+            ProfilePoint {
+                z_mm: 0.0,
+                radius_mm: 1.0,
+            },
+            ProfilePoint {
+                z_mm: 1.0,
+                radius_mm: 1.0,
+            },
+            ProfilePoint {
+                z_mm: 2.0,
+                radius_mm: 1.0,
+            },
+        ],
+    };
+    let assembly = ToolAssembly::new(
+        4.0,
+        Cutter {
+            segment: multi,
+            cutting_length_mm: 2.0,
+        },
+        segment(2.0, 1.0, 3.0, 1.0),
+        segment(3.0, 1.5, 4.0, 1.5),
+        segment(4.0, 2.0, 5.0, 2.0),
+    )
+    .unwrap();
+    let stock = Stock::new(Vec3(-0.2, -0.2, 0.5), Vec3(0.2, 0.2, 1.5), [1; 3]).unwrap();
+    let cut = stock
+        .cut_at(&assembly, pose(Vec3(0.0, 0.0, 0.0), Vec3(0.0, 0.0, 1.0)))
+        .unwrap();
+    assert_eq!(cut.material_at([0; 3]), Some(Material::Empty));
+}
