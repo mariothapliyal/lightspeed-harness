@@ -1115,7 +1115,7 @@ fn round_all_the_way(
         high = ends.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     }
     let mut joined = false;
-    let mut open: Vec<(f64, f64)> = Vec::new();
+    let mut lips: Vec<(f64, f64, f64, f64)> = Vec::new();
     let mut onto: HashSet<usize> = HashSet::new();
     let mut near = false;
     for at in &bore {
@@ -1149,8 +1149,38 @@ fn round_all_the_way(
             if side.abs() <= 1e-12 {
                 return false;
             }
-            open.push((angle.rem_euclid(TAU), side.signum()));
+            lips.push((angle.rem_euclid(TAU), side.signum(), a.min(b), a.max(b)));
         }
+    }
+    // A lip exported as several edges end to end along one line is one lip.
+    lips.sort_by(|p, q| p.0.total_cmp(&q.0));
+    let turn = tol / radius.max(tol);
+    let mut open: Vec<(f64, f64)> = Vec::new();
+    let mut first = 0;
+    while let Some(&(angle, ..)) = lips.get(first) {
+        let line = lips
+            .iter()
+            .skip(first)
+            .take_while(|lip| lip.0 - angle <= turn)
+            .count();
+        let mut along: Vec<(f64, f64, f64)> = lips
+            .iter()
+            .skip(first)
+            .take(line)
+            .map(|&(_, side, lo, hi)| (side, lo, hi))
+            .collect();
+        along.sort_by(|p, q| p.0.total_cmp(&q.0).then(p.1.total_cmp(&q.1)));
+        let mut last: Option<(f64, f64)> = None;
+        for (side, lo, hi) in along {
+            match &mut last {
+                Some((was, reach)) if *was == side && lo <= *reach + tol => *reach = reach.max(hi),
+                _ => {
+                    open.push((angle, side));
+                    last = Some((side, hi));
+                }
+            }
+        }
+        first += line;
     }
     if open.is_empty() || !near {
         return joined || meeting.is_some();
@@ -2059,6 +2089,76 @@ mod tests {
         assert!(round(&split_faces));
         assert!(!round(&cove));
         assert!(!round(&cove_and_another_bore));
+    }
+
+    #[test]
+    fn a_keyway_lip_split_into_edges_along_one_line_is_one_lip() {
+        let radius = 2.0;
+        let gap = 0.3;
+        let axis = frame([0.0, 0.0, 0.0], [1.0, 0.0, 0.0]);
+        let rim = |x: f64| frame([x, 0.0, 0.0], [1.0, 0.0, 0.0]);
+        let arc = |edge: u64, x: f64, from: f64, to: f64, with_curve: bool| Step {
+            edge,
+            from: rim(x).at(from, radius),
+            to: rim(x).at(to, radius),
+            curve: Curve::Circle {
+                frame: rim(x),
+                radius,
+            },
+            with_curve,
+            forward: true,
+        };
+        let line = |edge: u64, angle: f64, from: f64, to: f64| Step {
+            edge,
+            from: rim(from).at(angle, radius),
+            to: rim(to).at(angle, radius),
+            curve: Curve::Line {
+                direction: [1.0, 0.0, 0.0],
+            },
+            with_curve: from < to,
+            forward: true,
+        };
+        let wall = |angle: f64, steps: Vec<Step>| Face {
+            surface: Surface::Plane {
+                frame: frame(rim(0.0).at(angle, radius), [0.0, -angle.sin(), angle.cos()]),
+            },
+            same_sense: true,
+            loops: vec![steps],
+        };
+        let keyed = |lip: Vec<Step>| {
+            let mut bore = vec![
+                arc(1, 10.0, gap, TAU - gap, true),
+                line(2, TAU - gap, 10.0, -10.0),
+                arc(3, -10.0, TAU - gap, gap, false),
+            ];
+            bore.extend(lip.iter().cloned());
+            vec![
+                Face {
+                    surface: Surface::Cylinder {
+                        frame: axis,
+                        radius,
+                    },
+                    same_sense: false,
+                    loops: vec![bore],
+                },
+                wall(TAU - gap, vec![line(2, TAU - gap, 10.0, -10.0)]),
+                wall(gap, lip),
+            ]
+        };
+        let round = |faces: &[Face]| {
+            let mut map: HashMap<u64, Vec<usize>> = HashMap::new();
+            for (at, face) in faces.iter().enumerate() {
+                for step in face.loops.iter().flatten() {
+                    map.entry(step.edge).or_default().push(at);
+                }
+            }
+            round_all_the_way(faces, &map, 0, &axis, radius, None)
+        };
+        assert!(round(&keyed(vec![line(4, gap, -10.0, 10.0)])));
+        assert!(round(&keyed(vec![
+            line(4, gap, -10.0, 0.0),
+            line(5, gap, 0.0, 10.0)
+        ])));
     }
 
     #[test]
