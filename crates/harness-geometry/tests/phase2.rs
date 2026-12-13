@@ -271,7 +271,7 @@ fn material_requirement(hub: &Hub, part: &PartId, spec: &str) -> Digest {
 fn requirements(hub: &Hub, part: &PartId, revision: &Digest) {
     let requirement = material_requirement(hub, part, AL);
     ok(hub.execute(
-        &customer(),
+        &context("buyer", Role::Staff),
         Command::ConfirmRequirement {
             requirement,
             feature: None,
@@ -814,4 +814,283 @@ fn quote_refuses_new_requirements_questions_and_stale_inspections() {
     ok(request_quote(&h, &original, None));
     material_requirement(&h, &part, STEEL);
     refused(request_quote(&h, &original, None), "check_requirements");
+}
+
+#[test]
+fn a_made_line_is_costed_from_a_valid_quote_for_exactly_the_quantity_needed() {
+    use harness_core::gate::{GateCommand, Level};
+    use harness_core::product::ProductCommand;
+    use harness_core::sourcing::SourcingCommand;
+    use harness_core::ProductId;
+
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START));
+    let h = hub(dir.path(), Arc::clone(&clock));
+    declare(&h, mill(20.0, 5.0));
+    declare_book(&h, book());
+    let part = part(&h, "plate");
+    let plate = revision(&h, &part, None, PLATE, AL);
+    inspect(&h, &plate);
+    requirements(&h, &part, &plate);
+    ok(dfm(&h, &plate));
+    let quote = id(&ok(request_quote(&h, &plate, Some(2))), "quote");
+
+    let staff = context("buyer", Role::Staff);
+    let product = |command| h.execute(&staff, Command::Product(command));
+    ok(product(ProductCommand::Sourcing(
+        SourcingCommand::DeclarePolicy {
+            content: serde_json::from_value(json!({
+                "offer_validity_days": 30,
+                "gst_basis_points": 1500,
+                "approvers": ["tester"]
+            }))
+            .unwrap(),
+        },
+    )));
+    ok(product(ProductCommand::Create {
+        product: ProductId::parse("pair").unwrap(),
+        name: "Pair of plates".into(),
+    }));
+    let recorded = ok(product(ProductCommand::Revise {
+        change: None,
+        product: ProductId::parse("pair").unwrap(),
+        parent: None,
+        lines: serde_json::from_value(json!([{
+            "designator": "A1",
+            "item": { "part_revision": plate },
+            "quantity": { "value": 2, "unit": "each" },
+            "route": "make"
+        }]))
+        .unwrap(),
+    }));
+    let pair = id(&recorded, "product_revision");
+    let cost = || {
+        ok(product(ProductCommand::Sourcing(SourcingCommand::RollUp {
+            revision: pair.clone(),
+            quantities: vec![1, 2],
+        })))
+    };
+
+    // One pair needs two plates: the quote for two, 1472 + 221 GST = 1693.
+    let costed = cost();
+    let one = &costed.metadata["builds"][0];
+    assert_eq!(one["lines"][0]["basis"], "quoted");
+    assert_eq!(one["lines"][0]["source"]["quote"], quote.as_str());
+    assert_eq!(
+        one["priced_to_buy"],
+        json!({"ex_gst_cents": 1472, "gst_cents": 221, "incl_gst_cents": 1693})
+    );
+    assert_eq!(one["complete"], true);
+    assert_eq!(costed.metadata["bound_to"]["quotes"], json!([quote]));
+    // Two pairs need four plates, and no quote for four exists. Nothing is scaled up.
+    let two = &costed.metadata["builds"][1];
+    assert_eq!(two["lines"][0]["basis"], "none");
+    assert!(two["lines"][0]["missing"]
+        .as_str()
+        .unwrap()
+        .contains("--quantity 4"));
+    assert_eq!(two["complete"], false);
+    assert_eq!(costed.metadata["complete"], false);
+
+    // The production gate holds a made line to the part pipeline's own gates:
+    // here each was passed by the real geometry worker, and the quote is valid.
+    // Only the earlier levels are missing.
+    let production = || {
+        ok(product(ProductCommand::Gate(GateCommand::Check {
+            revision: pair.clone(),
+            level: Level::Production,
+        })))
+    };
+    let keys = |result: &ToolResult, which: &str| -> BTreeSet<String> {
+        result.metadata[which]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|condition| condition["key"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let checked = production();
+    assert_eq!(
+        keys(&checked, "missing"),
+        BTreeSet::from(["level:pilot:not_passed".to_owned()])
+    );
+    let met = keys(&checked, "met");
+    for check in [
+        "geometry.inspect",
+        "dfm.check",
+        "requirements.check",
+        "quote",
+    ] {
+        assert!(met.contains(&format!("part:{plate}:{check}")), "{met:?}");
+    }
+    assert_eq!(checked.metadata["basis"]["quotes"], json!([quote]));
+
+    // A newer revision of the part: the quote is void for the shop's
+    // customer, but the product line pins the exact revision it was quoted
+    // for, so the roll-up and the gate still use it.
+    revision(&h, &part, Some(plate.clone()), PLATE, STEEL);
+    assert_eq!(get_quote(&h, &quote).metadata["status"], "void");
+    let costed = cost();
+    assert_eq!(costed.metadata["builds"][0]["lines"][0]["basis"], "quoted");
+    assert_eq!(costed.metadata["bound_to"]["quotes"], json!([quote]));
+    assert!(keys(&production(), "met").contains(&format!("part:{plate}:quote")));
+    // The quantity with no quote cannot be quoted again for a superseded
+    // revision, and the roll-up says what to do instead.
+    let four = costed.metadata["builds"][1]["lines"][0]["missing"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        four.contains("superseded") && four.contains("product.update"),
+        "{four}"
+    );
+
+    // An expired quote prices nothing, and the made part has no valid quote.
+    clock.store(START + 2 * DAY_MS, Ordering::Relaxed);
+    assert_eq!(cost().metadata["builds"][0]["lines"][0]["basis"], "none");
+    let expired = production();
+    let no_quote = expired.metadata["missing"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|condition| condition["key"] == format!("part:{plate}:no_quote"))
+        .unwrap_or_else(|| panic!("no no_quote in {expired:#?}"))
+        .clone();
+    let text = no_quote["text"].as_str().unwrap();
+    assert!(
+        text.contains("superseded") && text.contains("product.update"),
+        "{text}"
+    );
+}
+
+#[test]
+fn production_lets_a_named_person_accept_part_requirements_the_hub_cannot_check() {
+    use harness_core::gate::{GateCommand, Level};
+    use harness_core::product::ProductCommand;
+    use harness_core::sourcing::SourcingCommand;
+    use harness_core::ProductId;
+
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(START));
+    let h = hub(dir.path(), Arc::clone(&clock));
+    let part = part(&h, "plate");
+    let plate = revision(&h, &part, None, PLATE, AL);
+    inspect(&h, &plate);
+    requirements(&h, &part, &plate);
+    // A thread the geometry does not carry: the hub can never check it.
+    let thread = id(
+        &ok(h.execute(
+            &customer(),
+            Command::AddRequirement {
+                content: RequirementContent {
+                    part: part.clone(),
+                    feature: None,
+                    requirement: RequirementKind::Thread {
+                        designation: "M4".into(),
+                    },
+                    source: source("M4 thread"),
+                },
+            },
+        )),
+        "requirement",
+    );
+    // Only staff may confirm a requirement (main's hub refuses a customer).
+    ok(h.execute(
+        &context("buyer", Role::Staff),
+        Command::ConfirmRequirement {
+            requirement: thread,
+            feature: None,
+        },
+    ));
+    let checked = ok(h.execute(
+        &customer(),
+        Command::CheckRequirements {
+            revision: plate.clone(),
+        },
+    ));
+    assert_eq!(checked.metadata["passed"], false);
+
+    let staff = context("buyer", Role::Staff);
+    let product = |command| h.execute(&staff, Command::Product(command));
+    ok(product(ProductCommand::Sourcing(
+        SourcingCommand::DeclarePolicy {
+            content: serde_json::from_value(json!({
+                "offer_validity_days": 30, "gst_basis_points": 1500, "approvers": ["tester"]
+            }))
+            .unwrap(),
+        },
+    )));
+    ok(product(ProductCommand::Create {
+        product: ProductId::parse("pair").unwrap(),
+        name: "Pair of plates".into(),
+    }));
+    let pair = id(
+        &ok(product(ProductCommand::Revise {
+            change: None,
+            product: ProductId::parse("pair").unwrap(),
+            parent: None,
+            lines: serde_json::from_value(json!([{
+                "designator": "A1", "item": { "part_revision": plate },
+                "quantity": { "value": 2, "unit": "each" }, "route": "make"
+            }]))
+            .unwrap(),
+        })),
+        "product_revision",
+    );
+    let production = || {
+        ok(product(ProductCommand::Gate(GateCommand::Check {
+            revision: pair.clone(),
+            level: Level::Production,
+        })))
+    };
+    let key = format!("part:{plate}:unchecked");
+    let checked = production();
+    let found = checked.metadata["missing"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|condition| condition["key"] == key)
+        .unwrap_or_else(|| panic!("no {key} in {checked:#?}"))
+        .clone();
+    assert_eq!(found["acceptable"], true);
+    assert!(found["text"].as_str().unwrap().contains("M4"), "{found:#}");
+    ok(product(ProductCommand::Gate(GateCommand::Accept {
+        revision: pair.clone(),
+        level: Level::Production,
+        key: key.clone(),
+        reason: "The thread is checked with a gauge at inspection.".into(),
+    })));
+    let accepted = production();
+    assert!(
+        accepted.metadata["met"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|condition| condition["key"] == key),
+        "{accepted:#?}"
+    );
+    // The log replays with the acceptance.
+    h.verify(&staff.tenant).unwrap();
+
+    // Anything else that is not met (here a requirement not yet confirmed)
+    // blocks as before, and nothing is offered for acceptance.
+    material_requirement(&h, &part, STEEL);
+    ok(h.execute(
+        &customer(),
+        Command::CheckRequirements {
+            revision: plate.clone(),
+        },
+    ));
+    let blocked = production();
+    let missing: Vec<&str> = blocked.metadata["missing"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|condition| condition["key"].as_str().unwrap())
+        .collect();
+    assert!(
+        missing.contains(&format!("part:{plate}:requirements.check:failed").as_str()),
+        "{missing:?}"
+    );
+    assert!(!missing.contains(&key.as_str()), "{missing:?}");
 }

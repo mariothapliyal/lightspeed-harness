@@ -15,7 +15,7 @@ pub fn svg(lines: &[Vec<Vec3>], title: &str) -> Vec<u8> {
         ("Top (X right, Y up)", [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
         ("Front (X right, Z up)", [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
         ("Right (Y right, Z up)", [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
-        ("Isometric", [s, -s, 0.0], [-t, -t, 2.0 * t]),
+        ("Isometric", [-s, s, 0.0], [-t, -t, 2.0 * t]),
     ];
     let mut out = String::new();
     let _ = write!(
@@ -83,4 +83,46 @@ fn escape(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use crate::vector::cross;
+
+    #[test]
+    fn isometric_camera_views_from_positive_octant() {
+        let s = 1.0 / 2f64.sqrt();
+        let t = 1.0 / 6f64.sqrt();
+        let right = [-s, s, 0.0];
+        let up = [-t, -t, 2.0 * t];
+        let towards_camera = cross(right, up);
+        assert!(
+            towards_camera.iter().all(|&c| c > 0.5),
+            "{towards_camera:?}"
+        );
+        // Verify rendered isometric polyline places +X to the left of origin and +Y to the right.
+        let drawn =
+            String::from_utf8(svg(&[vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]]], "x-axis")).unwrap();
+        let iso_section = drawn.split("Isometric").nth(1).unwrap();
+        let points_attr = iso_section
+            .split("points=\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap();
+        let coords: Vec<(f64, f64)> = points_attr
+            .split_whitespace()
+            .map(|pair| {
+                let (x, y) = pair.split_once(',').unwrap();
+                (x.parse().unwrap(), y.parse().unwrap())
+            })
+            .collect();
+        // +X projects lower-left (smaller SVG x, larger SVG y) than origin.
+        assert!(coords[1].0 < coords[0].0, "{coords:?}");
+        assert!(coords[1].1 > coords[0].1, "{coords:?}");
+    }
 }

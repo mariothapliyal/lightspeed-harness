@@ -50,23 +50,26 @@ impl Entity {
 
 pub type Entities = HashMap<u64, Entity>;
 
+/// The deepest nesting of lists the reader follows. Real files nest a few levels.
+const MAX_NESTING: usize = 64;
+
 pub fn parse(bytes: &[u8]) -> Result<Entities> {
     let text = std::str::from_utf8(bytes).map_err(|_| invalid("the file is not text"))?;
-    if !text.trim_start().starts_with("ISO-10303-21;") {
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+    let mut parser = Parser {
+        chars: text.as_bytes(),
+        at: 0,
+        depth: 0,
+    };
+    parser.skip_space();
+    if !parser.eat_word("ISO-10303-21;") {
         return Err(invalid("it does not start with ISO-10303-21;"));
     }
-    let data_at = text
-        .find("DATA;")
-        .ok_or_else(|| invalid("it has no DATA section"))?;
-    let data = &text[data_at + 5..];
-    let mut parser = Parser {
-        chars: data.as_bytes(),
-        at: 0,
-    };
+    parser.skip_to_data()?;
     let mut entities = HashMap::new();
     loop {
         parser.skip_space();
-        if parser.eat_word("ENDSEC") {
+        if parser.eat_keyword("ENDSEC") {
             break;
         }
         if !parser.eat(b'#') {
@@ -100,7 +103,9 @@ pub fn parse(bytes: &[u8]) -> Result<Entities> {
         }
     }
     parser.skip_space();
-    parser.eat(b';');
+    if !parser.eat(b';') {
+        return Err(parser.error("expected ; after ENDSEC"));
+    }
     parser.skip_space();
     if !parser.eat_word("END-ISO-10303-21;") {
         return Err(invalid(
@@ -117,15 +122,28 @@ fn invalid(reason: impl Into<String>) -> Error {
 struct Parser<'a> {
     chars: &'a [u8],
     at: usize,
+    /// How many lists the reader is inside, so deep nesting is refused
+    /// before it overflows the stack.
+    depth: usize,
 }
 
 impl Parser<'_> {
     fn error(&self, reason: &str) -> Error {
-        invalid(format!("{reason} at byte {} of the DATA section", self.at))
+        invalid(format!("{reason} at byte {}", self.at))
     }
 
     fn peek(&self) -> Option<u8> {
         self.chars.get(self.at).copied()
+    }
+
+    /// The input from the reader's position on; empty at or past the end.
+    fn rest(&self) -> &[u8] {
+        self.chars.get(self.at..).unwrap_or_default()
+    }
+
+    /// The bytes from `start` to the reader's position.
+    fn since(&self, start: usize) -> &[u8] {
+        self.chars.get(start..self.at).unwrap_or_default()
     }
 
     fn eat(&mut self, c: u8) -> bool {
@@ -138,7 +156,7 @@ impl Parser<'_> {
     }
 
     fn eat_word(&mut self, word: &str) -> bool {
-        if self.chars[self.at..].starts_with(word.as_bytes()) {
+        if self.rest().starts_with(word.as_bytes()) {
             self.at += word.len();
             true
         } else {
@@ -146,14 +164,38 @@ impl Parser<'_> {
         }
     }
 
+    fn eat_keyword(&mut self, word: &str) -> bool {
+        let Some(rest) = self.chars.get(self.at..) else {
+            return false;
+        };
+        if !rest.starts_with(word.as_bytes()) {
+            return false;
+        }
+        let next = rest.get(word.len()).copied();
+        if next.is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-') {
+            return false;
+        }
+        self.at += word.len();
+        true
+    }
+
     fn skip_space(&mut self) {
         loop {
             while self.peek().is_some_and(|c| c.is_ascii_whitespace()) {
                 self.at += 1;
             }
-            if self.chars[self.at..].starts_with(b"/*") {
-                match self.chars[self.at..].windows(2).position(|w| w == b"*/") {
-                    Some(end) => self.at += end + 2,
+            if self
+                .chars
+                .get(self.at..)
+                .is_some_and(|rest| rest.starts_with(b"/*"))
+            {
+                let after_open = self.at + 2;
+                match self
+                    .chars
+                    .get(after_open..)
+                    .and_then(|rest| rest.windows(2).position(|w| w == b"*/"))
+                {
+                    Some(end) => self.at = after_open + end + 2,
                     None => self.at = self.chars.len(),
                 }
             } else {
@@ -162,12 +204,90 @@ impl Parser<'_> {
         }
     }
 
+    /// Scans past the HEADER (or any pre-DATA sections) while properly skipping
+    /// STEP strings, binary literals, and comments so `DATA;` inside them is ignored.
+    fn skip_to_data(&mut self) -> Result<()> {
+        loop {
+            self.skip_space();
+            let Some(byte) = self.peek() else {
+                return Err(invalid("it has no DATA section"));
+            };
+            if self.eat_keyword("DATA") {
+                self.skip_space();
+                if self.eat(b';') {
+                    return Ok(());
+                }
+                if self.peek() == Some(b'(') {
+                    let _ = self.list()?;
+                    self.skip_space();
+                    if self.eat(b';') {
+                        return Ok(());
+                    }
+                }
+                return Err(self.error("expected ; after DATA"));
+            }
+            match byte {
+                b'\'' => {
+                    self.skip_string()?;
+                }
+                b'"' => {
+                    self.skip_binary()?;
+                }
+                c if c.is_ascii_alphabetic() || c == b'_' => {
+                    while self
+                        .peek()
+                        .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                    {
+                        self.at += 1;
+                    }
+                }
+                _ => {
+                    self.at += 1;
+                }
+            }
+        }
+    }
+
+    fn skip_string(&mut self) -> Result<String> {
+        self.at += 1;
+        let mut bytes = Vec::new();
+        loop {
+            match self.peek() {
+                None => return Err(self.error("unterminated string")),
+                Some(b'\'') if self.chars.get(self.at + 1) == Some(&b'\'') => {
+                    bytes.push(b'\'');
+                    self.at += 2;
+                }
+                Some(b'\'') => {
+                    self.at += 1;
+                    break;
+                }
+                Some(c) => {
+                    bytes.push(c);
+                    self.at += 1;
+                }
+            }
+        }
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    fn skip_binary(&mut self) -> Result<()> {
+        self.at += 1;
+        while self.peek().is_some_and(|c| c != b'"') {
+            self.at += 1;
+        }
+        if !self.eat(b'"') {
+            return Err(self.error("unterminated binary literal"));
+        }
+        Ok(())
+    }
+
     fn integer(&mut self) -> Result<u64> {
         let start = self.at;
         while self.peek().is_some_and(|c| c.is_ascii_digit()) {
             self.at += 1;
         }
-        std::str::from_utf8(&self.chars[start..self.at])
+        std::str::from_utf8(self.since(start))
             .ok()
             .and_then(|digits| digits.parse().ok())
             .ok_or_else(|| self.error("expected a number"))
@@ -184,7 +304,7 @@ impl Parser<'_> {
         if start == self.at {
             return Err(self.error("expected a name"));
         }
-        Ok(String::from_utf8_lossy(&self.chars[start..self.at]).into_owned())
+        Ok(String::from_utf8_lossy(self.since(start)).into_owned())
     }
 
     fn record(&mut self) -> Result<(String, Vec<Value>)> {
@@ -196,9 +316,19 @@ impl Parser<'_> {
     }
 
     fn list(&mut self) -> Result<Vec<Value>> {
+        if self.depth >= MAX_NESTING {
+            return Err(self.error("nesting depth exceeds limit"));
+        }
         if !self.eat(b'(') {
             return Err(self.error("expected ("));
         }
+        self.depth += 1;
+        let result = self.list_items();
+        self.depth -= 1;
+        result
+    }
+
+    fn list_items(&mut self) -> Result<Vec<Value>> {
         let mut values = Vec::new();
         loop {
             self.skip_space();
@@ -223,28 +353,7 @@ impl Parser<'_> {
                 self.at += 1;
                 Ok(Value::Ref(self.integer()?))
             }
-            Some(b'\'') => {
-                self.at += 1;
-                let mut bytes = Vec::new();
-                loop {
-                    match self.peek() {
-                        None => return Err(self.error("unterminated string")),
-                        Some(b'\'') if self.chars.get(self.at + 1) == Some(&b'\'') => {
-                            bytes.push(b'\'');
-                            self.at += 2;
-                        }
-                        Some(b'\'') => {
-                            self.at += 1;
-                            break;
-                        }
-                        Some(c) => {
-                            bytes.push(c);
-                            self.at += 1;
-                        }
-                    }
-                }
-                Ok(Value::Str(String::from_utf8_lossy(&bytes).into_owned()))
-            }
+            Some(b'\'') => Ok(Value::Str(self.skip_string()?)),
             Some(b'.')
                 if self
                     .chars
@@ -269,11 +378,7 @@ impl Parser<'_> {
             }
             Some(b'"') => {
                 // Binary values are not used by the shapes read here.
-                self.at += 1;
-                while self.peek().is_some_and(|c| c != b'"') {
-                    self.at += 1;
-                }
-                self.at += 1;
+                self.skip_binary()?;
                 Ok(Value::Unset)
             }
             Some(c) if c.is_ascii_digit() || matches!(c, b'-' | b'+' | b'.') => {
@@ -284,7 +389,7 @@ impl Parser<'_> {
                 }) {
                     self.at += 1;
                 }
-                std::str::from_utf8(&self.chars[start..self.at])
+                std::str::from_utf8(self.since(start))
                     .ok()
                     .and_then(|text| text.parse::<f64>().ok())
                     .filter(|value| value.is_finite())
@@ -343,5 +448,72 @@ mod tests {
         assert!(parse(signed.as_bytes()).is_ok());
         let commented = format!("{cut}/* END-ISO-10303-21; */\n");
         assert!(parse(commented.as_bytes()).is_err());
+    }
+
+    /// Every token kind the reader has, each cut short at every byte: the
+    /// reader refuses, never panics.
+    #[test]
+    fn input_cut_short_inside_any_token_is_refused_without_a_panic() {
+        let whole = "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n/* note */ #1 = CARTESIAN_POINT('it''s',(0.,-1.5,2.E+01),\"0FF\",.MILLI.,$,*,#2,LENGTH_MEASURE(1.E-07));\n#2 = ( LENGTH_UNIT() NAMED_UNIT(*) );\nENDSEC;\nEND-ISO-10303-21;\n";
+        assert!(parse(whole.as_bytes()).is_ok());
+        let data = whole.find("DATA;").unwrap() + 5;
+        for end in data..whole.len() - 1 {
+            let cut = &whole[..end];
+            assert!(parse(cut.as_bytes()).is_err(), "accepted {cut:?}");
+        }
+        // The examples from the review: an unterminated binary value, and
+        // input that ends inside a comment, a word and a string.
+        for cut in [
+            "ISO-10303-21;\nDATA;\n#1=A(\"",
+            "ISO-10303-21;\nDATA;\n#1=A(\"0F",
+            "ISO-10303-21;\nDATA;\n/*",
+            "ISO-10303-21;\nDATA;\nENDS",
+            "ISO-10303-21;\nDATA;\n#1=A('x",
+            "ISO-10303-21;\nDATA;\n#1=A(.X",
+        ] {
+            assert!(parse(cut.as_bytes()).is_err(), "accepted {cut:?}");
+        }
+    }
+
+    #[test]
+    fn lists_nested_too_deep_are_refused_without_overflowing_the_stack() {
+        let deep = format!(
+            "ISO-10303-21;\nDATA;\n#1=A({}{});\nENDSEC;\nEND-ISO-10303-21;\n",
+            "(".repeat(100_000),
+            ")".repeat(100_000)
+        );
+        assert!(parse(deep.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn unterminated_binary_literal_returns_error_without_panicking() {
+        let payload = b"ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n#1 = FOO(\"unterminated";
+        assert!(parse(payload).is_err());
+    }
+
+    #[test]
+    fn deeply_nested_lists_are_refused_without_overflowing_the_stack() {
+        let open = "(".repeat(200);
+        let close = ")".repeat(200);
+        let payload = format!(
+            "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n#1 = A({open}1{close});\nENDSEC;\nEND-ISO-10303-21;\n"
+        );
+        assert!(parse(payload.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn slash_star_slash_comment_and_data_in_header_and_endsec_semicolon() {
+        // /*/ must not close itself; comment ends at the real */.
+        let comment = "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n/*/ still comment */ #1 = A();\nENDSEC;\nEND-ISO-10303-21;\n";
+        assert_eq!(parse(comment.as_bytes()).unwrap().len(), 1);
+
+        // DATA; inside a header string or comment must not hijack the DATA section.
+        let header_data = "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('contains DATA;'),'2;1');\n/* DATA; */\nENDSEC;\nDATA;\n#1 = A();\nENDSEC;\nEND-ISO-10303-21;\n";
+        assert_eq!(parse(header_data.as_bytes()).unwrap().len(), 1);
+
+        // Missing semicolon after ENDSEC must be rejected.
+        let missing_semi =
+            "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n#1 = A();\nENDSEC\nEND-ISO-10303-21;\n";
+        assert!(parse(missing_semi.as_bytes()).is_err());
     }
 }

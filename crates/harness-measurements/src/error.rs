@@ -71,6 +71,8 @@ fn sample_suffix(sample: &Option<String>) -> String {
 pub enum LookupError {
     #[error("report has no metric `{0}`")]
     Missing(String),
+    #[error("metric `{name}` has no sample `{sample}`")]
+    MissingSample { name: String, sample: String },
     #[error("metric `{name}` has {count} samples; pick one or use `samples`")]
     Ambiguous { name: String, count: usize },
     #[error(transparent)]

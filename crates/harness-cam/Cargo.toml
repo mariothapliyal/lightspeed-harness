@@ -1,0 +1,18 @@
+[package]
+name = "harness-cam"
+description = "Phase 4 CAM pipeline: canonical job manifest, 3-axis planners, conservative verification, ISO post/independent decoder and hard release gate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+harness-core = { path = "../harness-core" }
+harness-cutting = { path = "../harness-cutting" }
+harness-kinematics = { path = "../harness-kinematics" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+thiserror = "2"
+
+[lints]
+workspace = true

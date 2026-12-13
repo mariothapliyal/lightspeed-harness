@@ -19,7 +19,6 @@ import json
 import math
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -35,6 +34,30 @@ MAX_STEP_BYTES = 64 * 1024 * 1024
 MAX_REPORT_BYTES = 32 * 1024 * 1024
 MATCH_TOL_MM = 0.01
 PARALLEL_TOL = 1e-6
+
+_RA_PATTERN = re.compile(r"^Ra\s+([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)(?:\s*(.+?))?$")
+_RA_UNITS: dict[str, tuple[str, float]] = {
+    "um": ("um", 1.0),
+    "µm": ("um", 1.0),
+    "μm": ("um", 1.0),
+    "micron": ("um", 1.0),
+    "microns": ("um", 1.0),
+    "mm": ("mm", 1.0),
+    "cm": ("cm", 1.0),
+    "m": ("m", 1.0),
+    "in": ("in", 1.0),
+    "inch": ("in", 1.0),
+    "inches": ("in", 1.0),
+    '"': ("in", 1.0),
+    "ft": ("ft", 1.0),
+    "foot": ("ft", 1.0),
+    "feet": ("ft", 1.0),
+    "uin": ("in", 1e-6),
+    "µin": ("in", 1e-6),
+    "μin": ("in", 1e-6),
+    "microinch": ("in", 1e-6),
+    "microinches": ("in", 1e-6),
+}
 
 
 class SpecifyPmiError(Exception):
@@ -70,9 +93,11 @@ def pinned(binary: Path, sha256: str) -> Path:
 def read_bounded(path: Path, limit: int, what: str) -> bytes:
     if not path.is_file():
         raise SpecifyPmiError(f"{what} was not written")
-    if path.stat().st_size > limit:
+    with path.open("rb") as file:
+        data = file.read(limit + 1)
+    if len(data) > limit:
         raise SpecifyPmiError(f"{what} is larger than {limit} bytes")
-    return path.read_bytes()
+    return data
 
 
 def run(binary: Path, args: list[str], work: Path, timeout_s: float) -> None:
@@ -89,12 +114,12 @@ def run(binary: Path, args: list[str], work: Path, timeout_s: float) -> None:
 
 
 def analyse(binary: Path, step: Path, *, sha256: str = SPECIFY_PMI_SHA256,
-            timeout_s: float = DEFAULT_TIMEOUT_S) -> dict:
+            timeout_s: float = DEFAULT_TIMEOUT_S, scratch: str | None = None) -> dict:
     """Runs `specify-pmi analyse` on a copy of `step` and returns the normalised report."""
     binary = pinned(binary, sha256)
     data = read_bounded(step, MAX_STEP_BYTES, "the STEP file")
     source = hashlib.sha256(data).hexdigest()
-    with tempfile.TemporaryDirectory(prefix="lsh-specify-pmi-") as folder:
+    with tempfile.TemporaryDirectory(prefix="lsh-specify-pmi-", dir=scratch) as folder:
         work = Path(folder)
         (work / "part.step").write_bytes(data)
         run(binary, ["analyse", "part.step", "--output", "analysis.json"], work, timeout_s)
@@ -115,6 +140,17 @@ def report(raw: Any, source: str, sha256: str = SPECIFY_PMI_SHA256) -> dict:
     rows = (raw.get("table") or {}).get("rows") or []
     if not isinstance(stated, dict) or not isinstance(rows, list):
         raise SpecifyPmiError("the analysis has an unexpected shape")
+    drafts, extra_questions = file_requirements_and_questions(stated)
+    questions = [
+        {"id": row["id"], "suggestion": row.get("suggestion"), "suggestion_is": "tool_suggestion",
+         **({"faces": row["faces"]} if row.get("faces") else {})}
+        for row in rows if isinstance(row, dict) and row.get("state") == "gap" and row.get("open")
+    ]
+    seen_q = {q["id"] for q in questions}
+    for extra in extra_questions:
+        if extra["id"] not in seen_q:
+            questions.append(extra)
+            seen_q.add(extra["id"])
     return {
         "evidence": "advisory",
         "engine": engine(sha256),
@@ -124,12 +160,8 @@ def report(raw: Any, source: str, sha256: str = SPECIFY_PMI_SHA256) -> dict:
         "hole_patterns": {feature.get("id"): list(feature.get("members") or [])
                           for feature in raw.get("features") or [] if feature.get("family") == "hole_patterns"},
         "existing_pmi": raw.get("existing") or [],
-        "requirements": file_requirements(stated),
-        "questions": [
-            {"id": row["id"], "suggestion": row.get("suggestion"), "suggestion_is": "tool_suggestion",
-             **({"faces": row["faces"]} if row.get("faces") else {})}
-            for row in rows if isinstance(row, dict) and row.get("state") == "gap" and row.get("open")
-        ],
+        "requirements": drafts,
+        "questions": questions,
     }
 
 
@@ -137,17 +169,27 @@ def face_table(raw: dict) -> dict[int, dict]:
     return {face["id"]: face for face in raw.get("faces") or [] if isinstance(face, dict) and "id" in face}
 
 
+def positive(value: Any, what: str) -> float:
+    number = finite(value, what)
+    if number <= 0:
+        raise SpecifyPmiError(f"{what} must be above zero")
+    return number
+
+
 def hole(feature: dict, faces: dict[int, dict] | None = None) -> dict:
     """A hole as the hub records it. `faces` is the analysis's face table, which says which end of the
     hole each recess and countersink face is at; without it every one is taken to be at the rim."""
     record = feature.get("record") or {}
+    axis = vector(record.get("axis"), "hole axis")
+    if math.dist(axis, (0, 0, 0)) == 0:
+        raise SpecifyPmiError("hole axis is zero")
     return {
         "id": feature.get("id"),
-        "diameter_mm": finite(record.get("diameter"), "hole diameter"),
-        "depth_mm": finite(record.get("depth"), "hole depth"),
+        "diameter_mm": positive(record.get("diameter"), "hole diameter"),
+        "depth_mm": positive(record.get("depth"), "hole depth"),
         "through": record.get("bottom") == "through",
         "axis_point_mm": vector(record.get("location"), "hole location"),
-        "axis_direction": vector(record.get("axis"), "hole axis"),
+        "axis_direction": axis,
         "recesses": recesses(record, faces),
         "countersinks": countersinks(record, faces),
     }
@@ -185,8 +227,8 @@ def recesses(record: dict, faces: dict[int, dict] | None = None) -> list[dict]:
     far = [(f"far_step{n}", step) for n, step in enumerate(record.get("far_steps") or [], 1) if isinstance(step, dict)]
     out = []
     for kind, recess in found + far:
-        size = {"kind": kind, "diameter_mm": finite(recess.get("diameter"), f"{kind} diameter"),
-                "depth_mm": finite(recess.get("depth"), f"{kind} depth")}
+        size = {"kind": kind, "diameter_mm": positive(recess.get("diameter"), f"{kind} diameter"),
+                "depth_mm": positive(recess.get("depth"), f"{kind} depth")}
         at = ["far"] if kind.startswith("far_") else ends(record, recess, faces)
         out += [{**size, "end": end} for end in at]
     return out
@@ -197,31 +239,72 @@ def countersinks(record: dict, faces: dict[int, dict] | None = None) -> list[dic
     csink = record.get("csink")
     if not isinstance(csink, dict):
         return []
-    size = {"major_diameter_mm": finite(csink.get("major_diameter"), "countersink diameter"),
+    size = {"major_diameter_mm": positive(csink.get("major_diameter"), "countersink diameter"),
             "included_angle_deg": finite(csink.get("included_angle"), "countersink angle"),
-            "depth_mm": finite(csink.get("depth"), "countersink depth")}
+            "depth_mm": positive(csink.get("depth"), "countersink depth")}
     return [{**size, "end": end} for end in ends(record, csink, faces)]
 
 
-def file_requirements(stated: dict) -> list[dict]:
-    """Part-wide PMI the file states, as draft requirements whose source is the file."""
-    drafts = []
+def _parse_ra_length(value: str) -> dict | None:
+    """Parses `Ra <number> <unit>` into a harness-core Length dict; returns None if unit is missing or unknown."""
+    match = _RA_PATTERN.fullmatch(value.strip())
+    if not match:
+        return None
+    raw_num, raw_unit = match.group(1), match.group(2)
+    if not raw_unit:
+        return None
+    mapped = _RA_UNITS.get(raw_unit.strip())
+    if mapped is None:
+        return None
+    try:
+        numeric = float(raw_num)
+    except ValueError:
+        return None
+    if not math.isfinite(numeric) or numeric <= 0:
+        return None
+    target_unit, scale = mapped
+    return {"value": numeric * scale, "unit": target_unit}
+
+
+def file_requirements_and_questions(stated: dict) -> tuple[list[dict], list[dict]]:
+    """Part-wide PMI the file states, plus open questions where units are omitted instead of guessing."""
+    drafts: list[dict] = []
+    questions: list[dict] = []
     for key, stated_value in sorted(stated.items()):
         values = stated_value if isinstance(stated_value, list) else [stated_value]
         for value in values:
             if isinstance(value, str) and value.strip():
-                drafts.append({"requirement": file_requirement(key, value), "source": "file", "confirmed": False,
+                req, question = file_requirement_with_question(key, value)
+                drafts.append({"requirement": req, "source": "file", "confirmed": False,
                                "stated": {"key": key, "value": value}})
+                if question is not None:
+                    questions.append(question)
+    return drafts, questions
+
+
+def file_requirements(stated: dict) -> list[dict]:
+    """Part-wide PMI the file states, as draft requirements whose source is the file."""
+    drafts, _ = file_requirements_and_questions(stated)
     return drafts
 
 
-def file_requirement(key: str, value: str) -> dict:
+def file_requirement_with_question(key: str, value: str) -> tuple[dict, dict | None]:
+    cleaned = value.strip()
     if key == "material":
-        requirement = {"kind": "material", "spec": value}
-    elif key == "surface_finish" and value.startswith("Ra "):
-        requirement = {"kind": "surface_finish", "ra_max": f"{value[3:].strip()} um"}
-    else:
-        requirement = {"kind": "note", "text": f"{key.replace('_', ' ')}: {value}"}
+        return {"kind": "material", "spec": cleaned}, None
+    if key == "surface_finish":
+        parsed = _parse_ra_length(cleaned)
+        if parsed is not None:
+            return {"kind": "surface_finish", "ra_max": parsed}, None
+        return (
+            {"kind": "note", "text": f"surface finish: {cleaned}"},
+            {"id": "part.surface_finish_unit", "suggestion": None, "suggestion_is": "tool_suggestion"},
+        )
+    return {"kind": "note", "text": f"{key.replace('_', ' ')}: {cleaned}"}, None
+
+
+def file_requirement(key: str, value: str) -> dict:
+    requirement, _ = file_requirement_with_question(key, value)
     return requirement
 
 
@@ -321,10 +404,13 @@ def reader_features(hub: Any, part: str, step: Path) -> list[dict]:
 
     with tempfile.TemporaryDirectory(prefix="lsh-pmi-reader-", dir=hub.scratch()) as folder:
         scratch = Hub(Path(folder) / "data", hub.tenant, hub.actor, lsh=hub.lsh)
-        scratch._command(["create-part", "--", part, part]).require()
+        scratch.create_part(part, part).require()
         [digest] = scratch.add_artifact(step, "model/step").require().artifacts
-        revision = scratch._command(["create-revision", f"--artifact=geometry={digest}", "--", part]).require()
-        inspected = scratch._command(["inspect-geometry", revision.metadata["revision"]]).require()
+        revision = scratch.create_revision(part, artifacts={"geometry": digest}).require()
+        inspected = scratch.inspect_geometry(revision.metadata["revision"]).require()
+    if inspected.metadata.get("passed") is not True:
+        detail = "; ".join(inspected.findings) or inspected.summary
+        raise SpecifyPmiError(f"the hub's STEP reader failed geometry inspection: {detail}")
     return inspected.metadata.get("features") or []
 
 
@@ -346,10 +432,20 @@ def statements(data: bytes) -> list[tuple[int, int]]:
     return out
 
 
+def uncommented(data: bytes) -> bytes:
+    """`data` with every comment blanked to spaces, so what a comment says never matches but offsets hold."""
+    out = bytearray(data)
+    for token in STEP_TOKEN.finditer(data):
+        if token.group().startswith(b"/*"):
+            out[token.start():token.end()] = b" " * (token.end() - token.start())
+    return bytes(out)
+
+
 def one_statement(data: bytes, pattern: re.Pattern, wanted: Any = None) -> tuple[int, int, str] | None:
     """The one statement `pattern` matches (whose first group is `wanted`, when given), or None."""
+    plain = uncommented(data)
     hits = [(start, end) for start, end in statements(data)
-            if (found := pattern.search(data, start, end))
+            if (found := pattern.search(plain, start, end))
             and (wanted is None or float(found.group(1)) == wanted)]
     if len(hits) != 1:
         return None
@@ -366,8 +462,8 @@ def step_text(value: str) -> bytes:
 
 def quote(data: bytes, key: str, value: str) -> tuple[int, int, str] | None:
     """The one STEP statement that states `value` for `key`, as (start, end, excerpt), or None."""
-    if key == "surface_finish" and value.startswith("Ra "):
-        wanted = finite(float(value[3:]), "roughness")
+    if key == "surface_finish" and (parsed := _RA_PATTERN.fullmatch(value.strip())):
+        wanted = finite(float(parsed.group(1)), "roughness")
         pattern = re.compile(rb"LENGTH_MEASURE\(([-+0-9.Ee]+)\).*REPRESENTATION_ITEM\('characteristic value'\)", re.S)
         return one_statement(data, pattern, wanted)
     pattern = re.compile(rb"DESCRIPTIVE_REPRESENTATION_ITEM\('(?:[^']|'')*'\s*,\s*'" + re.escape(step_text(value)) + rb"'\)")
@@ -459,13 +555,6 @@ def slot(requirement: dict) -> str | None:
     return None
 
 
-def hub_requirement(requirement: dict) -> dict:
-    if requirement["kind"] == "surface_finish":
-        value, unit_name = requirement["ra_max"].split()
-        return {"kind": "surface_finish", "ra_max": {"value": float(value), "unit": unit_name}}
-    return requirement
-
-
 def record(hub: Any, binary: Path, revision: str, step: Path, *, sha256: str = SPECIFY_PMI_SHA256,
            timeout_s: float = DEFAULT_TIMEOUT_S) -> dict:
     """Records the PMI the revision's STEP file states as unconfirmed requirements quoting it, and what it
@@ -510,7 +599,7 @@ def record(hub: Any, binary: Path, revision: str, step: Path, *, sha256: str = S
     unquoted = f"Specify PMI {SPECIFY_PMI_VERSION} read it, but no single line of the file states it to quote"
     for draft in result["requirements"]:
         key, value = draft["stated"]["key"], draft["stated"]["value"]
-        requirement = hub_requirement(draft["requirement"])
+        requirement = draft["requirement"]
         kind = slot(requirement)
         other = sorted(r for k, r in held if k == kind and r != json.dumps(requirement, sort_keys=True))
         if other:
@@ -548,14 +637,24 @@ def record(hub: Any, binary: Path, revision: str, step: Path, *, sha256: str = S
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="python -m lightspeed_agent.specify_pmi")
+    parser = argparse.ArgumentParser(prog="python -m lightspeed_agent.specify_pmi", allow_abbrev=False)
     sub = parser.add_subparsers(dest="action", required=True)
-    read = sub.add_parser("analyse", help="read a STEP part's features and PMI, checked against the hub's reader")
+    read = sub.add_parser(
+        "analyse",
+        help="read a STEP part's features and PMI, checked against the hub's reader",
+        allow_abbrev=False,
+    )
     read.add_argument("step", type=Path)
     read.add_argument("--binary", type=Path, default=os.environ.get("LSH_SPECIFY_PMI"), required=False)
-    read.add_argument("--root", type=Path, help="hub data folder whose reader the holes are checked against")
+    read.add_argument(
+        "--root",
+        type=Path,
+        default=Path(os.environ["LSH_ROOT"]) if os.environ.get("LSH_ROOT") else None,
+        help="hub data folder whose reader the holes are checked against (default LSH_ROOT)",
+    )
     read.add_argument("--tenant", default=os.environ.get("LSH_TENANT"))
     read.add_argument("--actor", default=os.environ.get("LSH_ACTOR"))
+    read.add_argument("--lsh", help="the lsh program (default LSH_BIN or lsh on the PATH)")
     read.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S)
     keep = sub.add_parser("record", help="record a revision's file PMI as requirements and its gaps as questions")
     keep.add_argument("revision")
@@ -577,15 +676,22 @@ def main(argv: list[str] | None = None) -> int:
             hub = Hub(args.root, args.tenant, args.actor)
             print(json.dumps(record(hub, args.binary, args.revision, args.step, timeout_s=args.timeout), indent=2))
             return 0
-        result = analyse(args.binary, args.step, timeout_s=args.timeout)
+        hub = None
         if args.root is not None:
             from .hub import Hub
 
             if not args.tenant or not args.actor:
                 parser.error("--root needs --tenant and --actor")
-            hub = Hub(args.root, args.tenant, args.actor)
+            hub = Hub(args.root, args.tenant, args.actor, lsh=args.lsh)
+        result = analyse(
+            args.binary,
+            args.step,
+            timeout_s=args.timeout,
+            scratch=hub.scratch() if hub is not None else None,
+        )
+        if hub is not None:
             result["reader_check"] = cross_check(result["holes"], reader_features(hub, "pmi-check", args.step))
-    except (SpecifyPmiError, HubError, Refused) as error:
+    except (SpecifyPmiError, HubError, Refused, OSError, ValueError) as error:
         print(json.dumps({"status": "refused", "reason": str(error)}))
         return 2
     print(json.dumps(result, indent=2, allow_nan=False))

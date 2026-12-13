@@ -89,6 +89,10 @@ impl GeometryWorker for LocalGeometryWorker {
         })
     }
 
+    fn parse_step(&self, bytes: &[u8]) -> Result<()> {
+        step::parse(bytes).map(|_| ())
+    }
+
     fn render(&self, input: &GeometryInput<'_>) -> Result<Vec<u8>> {
         Ok(match format(input)? {
             Format::Step => {

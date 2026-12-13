@@ -193,9 +193,14 @@ fn outside_agent_finds_a_blocker_revises_the_part_and_receives_a_changed_quote()
             [
                 "capabilities.get",
                 "part.create",
+                "part.list",
+                "part.get",
                 "file.attach",
+                "artifact.get",
                 "revision.create",
                 "requirement.add",
+                "requirement.list",
+                "question.list",
                 "question.answer",
                 "geometry.inspect",
                 "geometry.summary",
@@ -203,6 +208,7 @@ fn outside_agent_finds_a_blocker_revises_the_part_and_receives_a_changed_quote()
                 "dfm.check",
                 "option.propose",
                 "quote.request",
+                "quote.list",
                 "quote.get",
                 "quote.compare",
             ]
@@ -325,6 +331,35 @@ fn outside_agent_finds_a_blocker_revises_the_part_and_receives_a_changed_quote()
             json!({"a": first_quote, "b": new_quote.metadata["quote"]}),
         );
         assert_eq!(difference.metadata["deltas"]["total"]["ex_gst_cents"], -840);
+
+        let parts = client.tool("part.list", json!({}));
+        assert_eq!(parts.metadata["parts"].as_array().unwrap().len(), 1);
+        let part_detail = client.tool("part.get", json!({"part": "trial-part"}));
+        assert_eq!(
+            part_detail.metadata["revisions"].as_array().unwrap().len(),
+            3
+        );
+        let first_artifact = part_detail.metadata["revisions"][0]["content"]["artifacts"]
+            ["geometry"]
+            .as_str()
+            .unwrap();
+        let fetched = client.tool("artifact.get", json!({"artifact": first_artifact}));
+        assert_eq!(
+            STANDARD
+                .decode(fetched.metadata["bytes_base64"].as_str().unwrap())
+                .unwrap(),
+            BLIND
+        );
+        let reqs = client.tool("requirement.list", json!({"part": "trial-part"}));
+        assert_eq!(reqs.metadata["requirements"].as_array().unwrap().len(), 1);
+        let qs = client.tool(
+            "question.list",
+            json!({"part": "trial-part", "open_only": true}),
+        );
+        assert_eq!(qs.metadata["questions"].as_array().unwrap().len(), 0);
+        let quotes = client.tool("quote.list", json!({"part": "trial-part"}));
+        assert_eq!(quotes.metadata["quotes"].as_array().unwrap().len(), 2);
+
         drop(client);
         running.join().unwrap().unwrap();
     });

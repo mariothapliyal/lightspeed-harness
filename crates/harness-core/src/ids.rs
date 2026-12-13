@@ -14,6 +14,11 @@ const HASH_CHUNK_BYTES: usize = 64 * 1024;
 pub struct Digest(String);
 
 impl Digest {
+    /// The first 12 hex characters, for messages.
+    pub fn short(&self) -> &str {
+        self.0.get(..12).unwrap_or(&self.0)
+    }
+
     pub fn of(bytes: &[u8]) -> Self {
         let hash = Sha256::digest(bytes);
         Self(hash.iter().map(|byte| format!("{byte:02x}")).collect())
@@ -92,6 +97,26 @@ impl From<Digest> for String {
     }
 }
 
+/// Lowercase letters, digits and single dashes from any text, cut to at most
+/// `max` characters, with no dash at either end. Empty when the text holds no
+/// letter or digit; each caller decides what that means.
+pub(crate) fn slug(text: &str, max: usize) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    let out = out.trim_end_matches('-');
+    // Only ASCII is pushed, so every byte index is a character boundary.
+    out.get(..out.len().min(max))
+        .unwrap_or_default()
+        .trim_end_matches('-')
+        .to_owned()
+}
+
 fn check_name(what: &'static str, text: &str) -> Result<()> {
     let valid = !text.is_empty()
         && text.len() <= 64
@@ -158,6 +183,27 @@ name_id!(
     "The person or agent that issued a command."
 );
 name_id!(PartId, "part id", "A part, unique within its tenant.");
+name_id!(BuildId, "build id", "A build, unique within its tenant.");
+name_id!(
+    LotId,
+    "lot id",
+    "A lot of delivered items, as the supplier or shop names it."
+);
+name_id!(
+    SerialId,
+    "serial number",
+    "One built unit, unique within its tenant."
+);
+name_id!(
+    CatalogueId,
+    "catalogue id",
+    "A bought-in item's specification, unique within its tenant."
+);
+name_id!(
+    ProductId,
+    "product id",
+    "A product, unique within its tenant."
+);
 name_id!(
     ExperimentId,
     "experiment id",
@@ -174,4 +220,49 @@ name_id!(
     "A named procedure within a tenant."
 );
 name_id!(RunId, "run id", "A run, unique within its tenant.");
+name_id!(
+    StudyId,
+    "study id",
+    "A design study, unique within its tenant."
+);
 name_id!(StepId, "step id", "A stable step within a procedure.");
+name_id!(
+    CutterId,
+    "cutter id",
+    "A cutter definition: a kind of cutting tool, unique within its tenant."
+);
+name_id!(
+    HolderId,
+    "holder id",
+    "A holder definition, unique within its tenant."
+);
+name_id!(
+    ToolAssemblyId,
+    "tool assembly id",
+    "One physical cutter in one holder at one stick-out, unique within its tenant."
+);
+name_id!(
+    CutterSerial,
+    "cutter serial",
+    "One physical cutter, unique within its tenant."
+);
+name_id!(
+    DesignClassId,
+    "design class id",
+    "A design class, declared as data, unique within its tenant."
+);
+name_id!(
+    JobId,
+    "job id",
+    "A machining job: the job id of its manifest, unique within its tenant."
+);
+name_id!(
+    StockId,
+    "stock id",
+    "A stock blank record, unique within the shop tenant."
+);
+name_id!(
+    FixtureId,
+    "fixture id",
+    "A piece of workholding, unique within the shop tenant."
+);

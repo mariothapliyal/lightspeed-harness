@@ -5,7 +5,7 @@ use serde::de::{Deserialize, Deserializer, Error as _, MapAccess, SeqAccess, Vis
 use serde_json::{Number, Value};
 
 use crate::error::ReadError;
-use crate::report::{finite, unit, Metric, MetricKind, Parsed};
+use crate::report::{finite, unit, validate_metrology, Metric, MetricKind, Parsed};
 
 fn error(reason: impl Into<String>) -> ReadError {
     ReadError::Json(reason.into())
@@ -131,18 +131,77 @@ impl<'de> Visitor<'de> for NodeVisitor {
     }
 }
 
-/// A numeric sample label. Whole numbers are written without a fraction or
-/// exponent so `1`, `1.0` and `1e0` are the same sample, as are `0` and `-0.0`.
+/// Largest integer magnitude represented exactly in IEEE 754 `f64` (`2^53`).
+const MAX_EXACT_F64_INT: f64 = 9_007_199_254_740_992.0;
+
+/// A numeric sample label. Exact whole numbers are written without a fraction
+/// or exponent so `1`, `1.0` and `1e0` are the same sample, as are `0` and `-0.0`.
+/// Very large floats keep their compact representation rather than expanding hundreds of zeros.
 fn sample_label(number: &Number) -> String {
     match number.as_f64() {
         Some(value) if number.is_f64() && value == 0.0 => "0".to_string(),
-        Some(value) if number.is_f64() && value.fract() == 0.0 => format!("{value:.0}"),
+        Some(value)
+            if number.is_f64()
+                && value.is_finite()
+                && value.fract() == 0.0
+                && value.abs() <= MAX_EXACT_F64_INT =>
+        {
+            format!("{value:.0}")
+        }
         _ => number.to_string(),
     }
 }
 
-/// Reads `{"value": number, "unit": "symbol"}` plus an optional `sample`.
-/// The value must be a JSON number: a number in a string is refused.
+fn optional_number(
+    name: &str,
+    location: &str,
+    object: &Members,
+    key: &str,
+) -> Result<Option<f64>, ReadError> {
+    let Some(raw) = object.get(key) else {
+        return Ok(None);
+    };
+    if matches!(raw, Node::Null) {
+        return Ok(None);
+    }
+    let value = match raw {
+        Node::Number(number) => number.as_f64(),
+        _ => None,
+    }
+    .ok_or_else(|| ReadError::BadValue {
+        name: name.to_string(),
+        location: format!("{location}/{key}"),
+        text: raw.text(),
+    })?;
+    Ok(Some(finite(
+        name,
+        &format!("{location}/{key}"),
+        value,
+        &raw.text(),
+    )?))
+}
+
+fn optional_string(
+    location: &str,
+    object: &Members,
+    key: &str,
+) -> Result<Option<String>, ReadError> {
+    match object.get(key) {
+        None | Some(Node::Null) => Ok(None),
+        Some(Node::String(text)) => {
+            let trimmed = text.trim();
+            Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
+        }
+        Some(other) => Err(error(format!(
+            "{location}: {key} {} is not a string",
+            other.text()
+        ))),
+    }
+}
+
+/// Reads `{"value": number, "unit": "symbol"}` plus optional `sample` and
+/// metrology metadata (`uncertainty`, `nominal`, `upper_tol`, `lower_tol`,
+/// `feature`, `datum`). The value must be a JSON number: a number in a string is refused.
 fn metric(name: &str, location: &str, object: &Members) -> Result<Metric, ReadError> {
     let name = name.trim();
     if name.is_empty() {
@@ -184,13 +243,64 @@ fn metric(name: &str, location: &str, object: &Members) -> Result<Metric, ReadEr
             )))
         }
     };
+    let uncertainty = optional_number(name, location, object, "uncertainty")?;
+    let nominal = optional_number(name, location, object, "nominal")?;
+    let upper_tol = optional_number(name, location, object, "upper_tol")?;
+    let lower_tol = optional_number(name, location, object, "lower_tol")?;
+    validate_metrology(name, location, uncertainty, lower_tol, upper_tol)?;
+    let feature = optional_string(location, object, "feature")?;
+    let datum = optional_string(location, object, "datum")?;
     Ok(Metric {
         name: name.to_string(),
         value,
         unit: unit(name, location, symbol)?,
         sample,
         location: location.to_string(),
+        uncertainty,
+        nominal,
+        upper_tol,
+        lower_tol,
+        feature,
+        datum,
     })
+}
+
+fn parse_notes(root: &Members) -> Result<Vec<String>, ReadError> {
+    match root.get("notes") {
+        None | Some(Node::Null) => Ok(Vec::new()),
+        Some(Node::String(text)) => {
+            let trimmed = text.trim();
+            Ok(if trimmed.is_empty() {
+                Vec::new()
+            } else {
+                vec![trimmed.to_string()]
+            })
+        }
+        Some(Node::Array(items)) => {
+            let mut notes = Vec::new();
+            for (index, item) in items.iter().enumerate() {
+                match item {
+                    Node::String(text) => {
+                        let trimmed = text.trim();
+                        if !trimmed.is_empty() {
+                            notes.push(trimmed.to_string());
+                        }
+                    }
+                    other => {
+                        return Err(error(format!(
+                            "/notes/{index}: {} is not a string",
+                            other.text()
+                        )));
+                    }
+                }
+            }
+            Ok(notes)
+        }
+        Some(other) => Err(error(format!(
+            "`notes` {} must be a string or list of strings",
+            other.text()
+        ))),
+    }
 }
 
 /// Accepts `{"kind": ..., "metrics": [...]}` where `metrics` is either a list
@@ -206,6 +316,7 @@ pub(crate) fn parse(text: &str) -> Result<Parsed, ReadError> {
         Some(Node::String(kind)) => Some(MetricKind::parse(kind)?),
         Some(other) => return Err(ReadError::BadKind { text: other.text() }),
     };
+    let notes = parse_notes(root)?;
     let mut metrics = Vec::new();
     match root.get("metrics") {
         Some(Node::Array(items)) => {
@@ -236,5 +347,9 @@ pub(crate) fn parse(text: &str) -> Result<Parsed, ReadError> {
         }
         _ => return Err(error("no `metrics` list or object")),
     }
-    Ok(Parsed { kind, metrics })
+    Ok(Parsed {
+        kind,
+        metrics,
+        notes,
+    })
 }
