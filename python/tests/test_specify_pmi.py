@@ -418,6 +418,35 @@ class CrossCheck(unittest.TestCase):
         self.assertEqual([c["major_diameter_mm"] for c in specify_pmi.hole(bare, faces, sinks)["countersinks"]],
                          [13.0])
 
+    def test_a_countersink_opening_the_next_hole_across_a_gap_stays_off_a_facing_spotface(self):
+        # As specify-pmi 0.4.0 reads a Ø8 and a Ø6 through hole on one axis either side of a 1 mm gap,
+        # the Ø8 countersunk Ø14 x 90° into the gap and the Ø6 spotfaced Ø8 x 1 facing it, and the
+        # same part mirrored: the countersink points into the Ø8 hole, away from the Ø6.
+        for six, eight, sink, faces in (
+                ({"location": [0.0, 0.0, -1.0], "axis": [0.0, 0.0, -1.0], "spotface_faces": [12], "bore_faces": [11]},
+                 {"location": [0.0, 0.0, 10.0], "axis": [0.0, 0.0, -1.0], "bore_faces": [10]},
+                 {"faces": [13], "axis": [0.0, 0.0, 1.0], "location": [0.0, 0.0, 0.0]},
+                 {10: {"centroid": [0.0, 0.0, 6.5]}, 11: {"centroid": [0.0, 0.0, -6.5]},
+                  12: {"centroid": [0.0, 0.0, -1.5]}, 13: {"centroid": [0.0, 0.0, 1.363636]}}),
+                ({"location": [0.0, 0.0, 0.0], "axis": [0.0, 0.0, 1.0], "spotface_faces": [13], "bore_faces": [10]},
+                 {"location": [0.0, 0.0, -11.0], "axis": [0.0, 0.0, 1.0], "bore_faces": [11]},
+                 {"faces": [12], "axis": [0.0, 0.0, -1.0], "location": [0.0, 0.0, -1.0]},
+                 {10: {"centroid": [0.0, 0.0, 5.5]}, 11: {"centroid": [0.0, 0.0, -7.5]},
+                  12: {"centroid": [0.0, 0.0, -2.363636]}, 13: {"centroid": [0.0, 0.0, 0.5]}})):
+            cone = {"axis": sink["axis"], "location": sink["location"], "major_diameter": 14.0,
+                    "drill_diameter": 8.0, "included_angle": 90.0, "depth": 3.0}
+            sinks = [{"family": "countersinks", "faces": sink["faces"], "record": cone}]
+            small = specify_pmi.hole({"id": "holes:6", "record": {
+                "diameter": 6.0, "depth": 9.0, "bottom": "through", "location": six["location"], "axis": six["axis"],
+                "cbore": None, "spotface": {"diameter": 8.0, "depth": 1.0, "faces": six["spotface_faces"]},
+                "csink": None, "bore_faces": six["bore_faces"]}}, faces, sinks)
+            big = specify_pmi.hole({"id": "holes:8", "record": {
+                "diameter": 8.0, "depth": 7.0, "bottom": "through", "location": eight["location"], "axis": eight["axis"],
+                "cbore": None, "spotface": None, "csink": {**cone, "faces": sink["faces"]},
+                "bore_faces": eight["bore_faces"]}}, faces, sinks)
+            self.assertEqual(small["countersinks"], [])
+            self.assertEqual([(c["major_diameter_mm"], c["end"]) for c in big["countersinks"]], [(14.0, "far")])
+
     def test_every_recess_and_a_countersink_are_kept(self):
         # As specify-pmi 0.4.0 reads recessed_holes.step: a Ø6 hole counterbored Ø12 x 3 at both ends, a Ø4
         # hole under a Ø8 x 2 counterbore and a Ø12 x 2 step, and a Ø6 hole countersunk Ø12 x 90°.

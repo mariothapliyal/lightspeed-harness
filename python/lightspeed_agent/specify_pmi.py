@@ -209,8 +209,9 @@ def own_sink_faces(record: dict) -> list:
 
 def at_an_end(record: dict, sink: dict, faces: dict[int, dict] | None = None,
               tol: float = 1e-3, slack: float = 0.05) -> bool:
-    """Whether the countersink feature `sink` opens one end of the hole: on its axis, pointing along
-    it, no further beyond that end than its own depth, and sunk round a drill of the widest recess at
+    """Whether the countersink feature `sink` opens one end of the hole: on its axis, pointing into
+    the hole from that end (Specify PMI points a countersink's axis from its wide end to its narrow
+    end, so one opening the next hole along across a gap points away from this one), no further beyond that end than its own depth, and sunk round a drill of the widest recess at
     that end (a land), or of the bore where that end has none, give or take `slack` mm for the sizes
     Specify PMI rounds. The hole's stated depth is its bore alone, so its far end is past its recesses
     too."""
@@ -227,7 +228,8 @@ def at_an_end(record: dict, sink: dict, faces: dict[int, dict] | None = None,
         reach = finite(stated.get("depth"), "countersink depth") + slack
     except SpecifyPmiError:
         return False
-    if not axis or not other or abs(sum(a * b for a, b in zip(axis, other))) < 1 - 1e-9:
+    facing = sum(a * b for a, b in zip(axis, other))
+    if not axis or not other or abs(facing) < 1 - 1e-9:
         return False
     offset = [a - r for a, r in zip(at, rim)]
     along = sum(o * a for o, a in zip(offset, axis))
@@ -237,8 +239,8 @@ def at_an_end(record: dict, sink: dict, faces: dict[int, dict] | None = None,
     def sunk_round(end: str) -> bool:
         return abs(drill - max((r["diameter_mm"] for r in own if r["end"] == end), default=bore)) <= slack
 
-    return ((abs(along) <= reach and sunk_round("near"))
-            or (abs(along - depth) <= reach and sunk_round("far")))
+    return ((facing > 0 and abs(along) <= reach and sunk_round("near"))
+            or (facing < 0 and abs(along - depth) <= reach and sunk_round("far")))
 
 
 def ends(record: dict, part: dict, faces: dict[int, dict] | None) -> list[str]:
