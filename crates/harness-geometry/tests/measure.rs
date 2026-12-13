@@ -868,3 +868,13 @@ fn stl_handles_negative_zero_welding_bom_uppercase_and_far_from_origin_volume() 
         })
         .is_err());
 }
+
+#[test]
+fn blind_holes_meeting_one_cross_hole_from_both_sides_are_not_one_through_hole() {
+    // Material lies between their floors; each breaks into the cross hole's side, so neither
+    // closes all the way round and neither is reported.
+    assert_eq!(
+        holes_by_axis("blind_holes_offset_cross.step"),
+        [([1.0, 0.0, 0.0], 10.0, 50.0, Some(true))]
+    );
+}

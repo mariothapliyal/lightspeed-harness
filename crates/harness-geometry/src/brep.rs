@@ -854,8 +854,13 @@ impl Cylinder {
     }
 }
 
-/// Two pieces of one hole with a gap between them that both open into the same hole crossing it.
-fn bridged(found: &[Cylinder], edges: &[HashMap<u64, Vec<usize>>]) -> Option<(usize, usize)> {
+/// Two pieces of one hole with a gap between them that both open into the same hole crossing it,
+/// and at the ends facing each other meet nothing else: no floor, and no other face.
+fn bridged(
+    model: &Model,
+    found: &[Cylinder],
+    edges: &[HashMap<u64, Vec<usize>>],
+) -> Option<(usize, usize)> {
     let owner: HashMap<(usize, usize), usize> = found
         .iter()
         .enumerate()
@@ -880,13 +885,46 @@ fn bridged(found: &[Cylinder], edges: &[HashMap<u64, Vec<usize>>]) -> Option<(us
             })
             .collect()
     };
+    // Every edge of piece `i` clear of its far end joins only its own faces or crossing holes.
+    let open_toward = |i: usize, up: bool| -> bool {
+        let (Some(c), Some(faces)) = (
+            found.get(i),
+            found.get(i).and_then(|c| model.solids.get(c.solid)),
+        ) else {
+            return false;
+        };
+        let Some(map) = edges.get(c.solid) else {
+            return false;
+        };
+        let tol = 1e-7 * c.radius.max(1.0);
+        let far = if up { c.low } else { c.high };
+        let into = crossing(i);
+        c.faces
+            .iter()
+            .filter_map(|&at| faces.get(at))
+            .flat_map(|face| face.loops.iter().flatten())
+            .filter(|step| {
+                [step.from, step.to]
+                    .iter()
+                    .all(|&p| (dot(sub(p, c.point), c.direction) - far).abs() > tol)
+            })
+            .flat_map(|step| map.get(&step.edge).into_iter().flatten())
+            .all(|&at| {
+                c.faces.contains(&at) || owner.get(&(c.solid, at)).is_some_and(|j| into.contains(j))
+            })
+    };
     (0..found.len()).find_map(|a| {
         let hole = found.get(a).filter(|c| c.kind == FeatureKind::Hole)?;
         let into = crossing(a);
         (a + 1..found.len()).find_map(|b| {
             let piece = found.get(b)?;
-            (hole.lines_up(piece) && !hole.joins(piece) && !into.is_disjoint(&crossing(b)))
-                .then_some((a, b))
+            let up = hole.high < piece.low;
+            (hole.lines_up(piece)
+                && !hole.joins(piece)
+                && !into.is_disjoint(&crossing(b))
+                && open_toward(a, up)
+                && open_toward(b, !up))
+            .then_some((a, b))
         })
     })
 }
@@ -1008,7 +1046,7 @@ fn features(model: &Model) -> Vec<Feature> {
     }
     // A hole cut in two by a bigger one crossing it, or by two others, is still one hole: its
     // pieces line up and both open into the same crossing hole.
-    while let Some((a, b)) = bridged(&found, &edges) {
+    while let Some((a, b)) = bridged(model, &found, &edges) {
         let other = found.swap_remove(b.max(a));
         if let Some(cylinder) = found.get_mut(a.min(b)) {
             cylinder.absorb(other);
