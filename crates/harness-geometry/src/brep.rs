@@ -984,7 +984,7 @@ fn crossing_cylinder(
             Surface::Cylinder { frame, radius } if !face.same_sense => {
                 unit(frame.axis).is_some_and(|axis| dot(axis, direction).abs() < 1.0 - 1e-9)
                     && faces.zip(edges.get(solid)).is_some_and(|(faces, map)| {
-                        round_all_the_way(faces, map, at, frame, *radius, Some(edge))
+                        round_all_the_way(faces, map, at, frame, *radius, Some((edge, direction)))
                     })
             }
             _ => false,
@@ -992,7 +992,8 @@ fn crossing_cylinder(
 }
 
 /// Whether the bore through face `start`, on `frame` and `radius`, goes all the way round
-/// where another face meets it on edge `meeting` (anywhere along it, without one): the rim arcs at one height, on the faces of that bore joined to `start` edge to
+/// where a hole along `meeting`'s direction meets it on `meeting`'s edge (anywhere along it,
+/// without one): the rim arcs at one height, on the faces of that bore joined to `start` edge to
 /// edge, add up to a whole turn, as a drilled hole's rim does even when it is split into pieces;
 /// or, whatever its ends, it has no straight edge open to another face. A cove or a half-round
 /// groove does neither, and another bore on the same axis is not this one.
@@ -1002,7 +1003,7 @@ fn round_all_the_way(
     start: usize,
     frame: &Frame,
     radius: f64,
-    meeting: Option<u64>,
+    meeting: Option<(u64, Vec3)>,
 ) -> bool {
     let tol = 1e-7 * radius.max(1.0);
     let Some(axis) = unit(frame.axis) else {
@@ -1100,7 +1101,7 @@ fn round_all_the_way(
     // behind that face. It is open only if some edge runs alongside where the other face meets
     // it, so a relief elsewhere along it does not open it there.
     let (mut low, mut high) = (f64::NEG_INFINITY, f64::INFINITY);
-    if let Some(edge) = meeting {
+    if let Some((edge, _)) = meeting {
         let ends: Vec<f64> = faces
             .get(start)
             .into_iter()
@@ -1114,6 +1115,29 @@ fn round_all_the_way(
         low = ends.iter().copied().fold(f64::INFINITY, f64::min);
         high = ends.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     }
+    // The hole opens only where it would come out: across the bore from where it meets it.
+    let exit = meeting.and_then(|(edge, drill)| {
+        let points: Vec<Vec3> = faces
+            .get(start)?
+            .loops
+            .iter()
+            .flatten()
+            .filter(|step| step.edge == edge)
+            .flat_map(|step| [step.from, step.to])
+            .collect();
+        let count = points.len() as f64;
+        let middle = points
+            .iter()
+            .fold([0.0; 3], |sum, &p| add(sum, scale(p, 1.0 / count)));
+        let across = |v: Vec3| sub(v, scale(axis, dot(v, axis)));
+        let way = unit(across(drill))?;
+        let way = if dot(way, across(sub(middle, frame.origin))) > 0.0 {
+            scale(way, -1.0)
+        } else {
+            way
+        };
+        Some(frame.angle(add(frame.origin, way)).rem_euclid(TAU))
+    });
     let mut joined = false;
     let mut lips: Vec<(f64, f64, f64, f64)> = Vec::new();
     let mut onto: HashSet<usize> = HashSet::new();
@@ -1196,6 +1220,7 @@ fn round_all_the_way(
             _ => None,
         })
         .collect();
+    let mut cove_open = false;
     if let Some(&(first, _)) = planes.first() {
         let cove = planes.len() == onto.len()
             && planes.iter().all(|&(plane, outward)| {
@@ -1203,9 +1228,10 @@ fn round_all_the_way(
                     && dot(sub(plane.origin, first.origin), first.axis).abs() <= tol
                     && dot(sub(frame.origin, plane.origin), plane.axis) * outward < -tol
             });
-        if cove {
+        if cove && exit.is_none() {
             return false;
         }
+        cove_open = cove;
     }
     // Each open edge starts a gap in the bore's wall (its face on the far side, going round) or
     // ends one. Gaps from openings at different places along the bore can overlap or nest, so the
@@ -1222,16 +1248,20 @@ fn round_all_the_way(
     }
     let mut depth = -deepest;
     let mut covered = 0.0;
+    let mut out = exit.is_none();
     for (i, &(angle, side)) in open.iter().enumerate() {
         let Some(&(next, _)) = open.get((i + 1) % open.len()) else {
             return false;
         };
         depth += if side > 0.0 { -1 } else { 1 };
+        let turn = (next - angle).rem_euclid(TAU);
         if depth == 0 {
-            covered += (next - angle).rem_euclid(TAU);
+            covered += turn;
+        } else if exit.is_some_and(|exit| (exit - angle).rem_euclid(TAU) < turn) {
+            out = true;
         }
     }
-    covered > 1.25 * std::f64::consts::PI
+    !(out && (cove_open || covered <= 1.25 * std::f64::consts::PI))
 }
 
 fn features(model: &Model) -> Vec<Feature> {

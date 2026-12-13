@@ -15,6 +15,25 @@ from OCP.STEPControl import STEPControl_AsIs, STEPControl_Writer
 
 OUT = pathlib.Path(__file__).resolve().parent.parent / "crates/harness-geometry/tests/fixtures"
 
+
+def side_slotted(*slots):
+    """A 50 x 50 x 30 mm block drilled from the top with a pointed 10 mm hole that breaks into a
+    12 mm bore along X, with slots (y from, y to, z from, z to) the length of the block."""
+    part = (
+        cq.Workplane("XY")
+        .box(50, 50, 30)
+        .cut(
+            cq.Workplane("XY")
+            .circle(5)
+            .extrude(15)
+            .union(cq.Solid.makeCone(5, 0, 5 / math.tan(math.radians(59)), cq.Vector(0, 0, 0), cq.Vector(0, 0, -1)))
+        )
+        .cut(cq.Workplane("YZ").workplane(offset=-30).center(0, -8).circle(6).extrude(60))
+    )
+    for y0, y1, z0, z1 in slots:
+        part = part.cut(cq.Workplane("XY").box(60, y1 - y0, z1 - z0).translate((0, (y0 + y1) / 2, (z0 + z1) / 2)))
+    return part
+
 PARTS = {
     # 40 x 30 x 20 mm block.
     "block": cq.Workplane("XY").box(40, 30, 20),
@@ -352,6 +371,15 @@ PARTS = {
     .cut(cq.Workplane("XY", origin=(6.2, 0, -6.2)).box(3, 60, 3))
     .cut(cq.Workplane("XY", origin=(-6.2, 0, -6.2)).box(3, 60, 3))
     .cut(cq.Workplane("XY", origin=(0, 0, -12.2)).box(3, 60, 3)),
+    # A 50 x 50 x 30 mm block drilled 10 mm to a 15 mm depth with a 118 degree point, which
+    # breaks 1 mm into a 12 mm bore along X below it, and a 4 mm slot along the bore swallowing its
+    # opening on one side, milled down from the top: the hole would come out of the bore's
+    # underside, which is whole, so the bore still closes the point.
+    "drill_point_top_slot_crossed": side_slotted((5.5, 9.5, -12, 15)),
+    # The same with the slot closed, cut only across the bore's side.
+    "drill_point_side_slot_crossed": side_slotted((4.5, 8.5, -13.75, -2.25)),
+    # The same with a closed 8 mm slot on each side of the bore.
+    "drill_point_two_side_slots_crossed": side_slotted((4.5, 8.5, -12, -4), (-8.5, -4.5, -12, -4)),
     # A 60 x 50 x 30 mm block with the same drilled point crossed by a 3 mm hole along X, slit
     # 0.5 mm wide from the hole down through the underside: the slit hole still closes the point.
     "drill_point_slit_crossed": cq.Workplane("XY")
@@ -433,7 +461,8 @@ LEAN = {
     "drill_point_shaft_crossed", "drill_point_bevel_crossed", "drill_points_joined",
     "drill_point_keyed_crossed", "drill_point_two_keyed_crossed", "drill_point_side_keyed_crossed",
     "drill_point_three_keyed_crossed", "drill_point_slant_keyed_crossed", "drill_point_slit_crossed",
-    "drill_point_relieved_crossed", "drill_point_two_reliefs_crossed",
+    "drill_point_relieved_crossed", "drill_point_two_reliefs_crossed", "drill_point_top_slot_crossed",
+    "drill_point_side_slot_crossed", "drill_point_two_side_slots_crossed",
 }
 
 
