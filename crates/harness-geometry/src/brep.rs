@@ -968,7 +968,7 @@ fn crossing_cylinder(
             Surface::Cylinder { frame, radius } if !face.same_sense => {
                 unit(frame.axis).is_some_and(|axis| dot(axis, direction).abs() < 1.0 - 1e-9)
                     && faces.zip(edges.get(solid)).is_some_and(|(faces, map)| {
-                        round_all_the_way(faces, map, at, frame, *radius)
+                        round_all_the_way(faces, map, at, frame, *radius, Some(edge))
                     })
             }
             _ => false,
@@ -976,7 +976,7 @@ fn crossing_cylinder(
 }
 
 /// Whether the bore through face `start`, on `frame` and `radius`, goes all the way round
-/// somewhere: the rim arcs at one height, on the faces of that bore joined to `start` edge to
+/// where another face meets it on edge `meeting` (anywhere along it, without one): the rim arcs at one height, on the faces of that bore joined to `start` edge to
 /// edge, add up to a whole turn, as a drilled hole's rim does even when it is split into pieces;
 /// or, whatever its ends, it has no straight edge open to another face. A cove or a half-round
 /// groove does neither, and another bore on the same axis is not this one.
@@ -986,6 +986,7 @@ fn round_all_the_way(
     start: usize,
     frame: &Frame,
     radius: f64,
+    meeting: Option<u64>,
 ) -> bool {
     let tol = 1e-7 * radius.max(1.0);
     let Some(axis) = unit(frame.axis) else {
@@ -1051,24 +1052,28 @@ fn round_all_the_way(
     // or join two of its own faces. Where some open onto other faces, it goes round if its faces
     // still cover more than five eighths of a turn: a keyway or a slit along a bore leaves most
     // of it, while a half-round cove or groove covers half a turn or less. A cove of any depth
-    // never goes round: its long edges run, in all, at least its length onto the one flat face it is cut
-    // into, with its axis behind that face. A short relief in a bore's wall is not one.
+    // never goes round: its long edges open onto the one flat face it is cut into, with its axis
+    // behind that face. Only the edges alongside where the other face meets the bore count, so a
+    // relief elsewhere along it does not open it there.
+    let height = |p: Vec3| dot(sub(p, frame.origin), axis);
+    let (mut low, mut high) = (f64::NEG_INFINITY, f64::INFINITY);
+    if let Some(edge) = meeting {
+        let ends: Vec<f64> = faces
+            .get(start)
+            .into_iter()
+            .flat_map(|face| face.loops.iter().flatten())
+            .filter(|step| step.edge == edge)
+            .flat_map(|step| [height(step.from), height(step.to)])
+            .collect();
+        if ends.is_empty() {
+            return false;
+        }
+        low = ends.iter().copied().fold(f64::INFINITY, f64::min);
+        high = ends.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    }
     let mut joined = false;
     let mut open: Vec<(f64, f64)> = Vec::new();
     let mut onto: HashSet<usize> = HashSet::new();
-    let mut open_length = 0.0;
-    let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
-    for step in bore
-        .iter()
-        .filter_map(|&at| faces.get(at))
-        .flat_map(|face| face.loops.iter().flatten())
-    {
-        for p in [step.from, step.to] {
-            let height = dot(sub(p, frame.origin), axis);
-            low = low.min(height);
-            high = high.max(height);
-        }
-    }
     for at in &bore {
         let Some(face) = faces.get(*at) else {
             return false;
@@ -1087,8 +1092,11 @@ fn round_all_the_way(
                 joined = true;
                 continue;
             }
+            let (a, b) = (height(step.from), height(step.to));
+            if a.max(b) < low - tol || a.min(b) > high + tol {
+                continue;
+            }
             onto.extend(users.iter().filter(|other| !bore.contains(other)));
-            open_length += norm(along);
             // The face lies to the left of its edge, seen from the side its normal points to.
             let angle = frame.angle(step.from);
             let radial = add(scale(frame.x, angle.cos()), scale(frame.y, angle.sin()));
@@ -1101,7 +1109,7 @@ fn round_all_the_way(
         }
     }
     if open.is_empty() {
-        return joined;
+        return joined || meeting.is_some();
     }
     let planes: Vec<(&Frame, f64)> = onto
         .iter()
@@ -1116,7 +1124,6 @@ fn round_all_the_way(
         .collect();
     if let Some(&(first, _)) = planes.first() {
         let cove = planes.len() == onto.len()
-            && open_length >= high - low
             && planes.iter().all(|&(plane, outward)| {
                 dot(plane.axis, first.axis).abs() >= 1.0 - 1e-9
                     && dot(sub(plane.origin, first.origin), first.axis).abs() <= tol
@@ -1970,7 +1977,7 @@ mod tests {
                     map.entry(step.edge).or_default().push(at);
                 }
             }
-            round_all_the_way(faces, &map, 0, &axis, radius)
+            round_all_the_way(faces, &map, 0, &axis, radius, None)
         };
         let seam = Step {
             edge: 9,

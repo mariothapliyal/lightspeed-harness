@@ -202,6 +202,20 @@ PARTS = {
         .union(cq.Solid.makeCone(5, 0, 5 / math.tan(math.radians(59)), cq.Vector(0, 0, 0), cq.Vector(0, 0, -1)))
     )
     .cut(cq.Workplane("XZ", origin=(0, 30, -6 + 3 * math.cos(math.pi / 4))).circle(3).extrude(60)),
+    # The deep-cove block with its underside edges along X bevelled 15 mm, so the cove's lips on
+    # the underside are shorter than the cove: still open to the underside.
+    "drill_point_tapered_cove": cq.Workplane("XY")
+    .box(50, 50, 21, centered=(True, True, False))
+    .translate((0, 0, -6))
+    .edges("|X and <Z")
+    .chamfer(15)
+    .cut(
+        cq.Workplane("XY")
+        .circle(5)
+        .extrude(16)
+        .union(cq.Solid.makeCone(5, 0, 5 / math.tan(math.radians(59)), cq.Vector(0, 0, 0), cq.Vector(0, 0, -1)))
+    )
+    .cut(cq.Workplane("XZ", origin=(0, 30, -6 + 3 * math.cos(math.pi / 4))).circle(3).extrude(60)),
     # The same block with the cove's place taken by a 4 mm hole drilled across through the point:
     # the point stays closed, the hole blind.
     "drill_point_crossed": cq.Workplane("XY")
@@ -304,6 +318,21 @@ PARTS = {
     )
     .cut(cq.Workplane("YZ", origin=(-35, 0, -1.6)).circle(1.5).extrude(70))
     .cut(cq.Workplane("XY", origin=(12, 0, -3.1)).box(4, 2, 0.4)),
+    # The bevel-ended block again, with two 10.5 x 2 mm reliefs 0.4 mm deep milled into the 3 mm
+    # hole's underside either side of the point: the hole still closes the point.
+    "drill_point_two_reliefs_crossed": cq.Workplane("XY")
+    .box(60, 50, 30)
+    .edges("|Y and <Z")
+    .chamfer(25)
+    .cut(
+        cq.Workplane("XY")
+        .circle(5)
+        .extrude(16)
+        .union(cq.Solid.makeCone(5, 0, 5 / math.tan(math.radians(59)), cq.Vector(0, 0, 0), cq.Vector(0, 0, -1)))
+    )
+    .cut(cq.Workplane("YZ", origin=(-35, 0, -1.6)).circle(1.5).extrude(70))
+    .cut(cq.Workplane("XY", origin=(10.75, 0, -3.1)).box(10.5, 2, 0.4))
+    .cut(cq.Workplane("XY", origin=(-10.75, 0, -3.1)).box(10.5, 2, 0.4)),
     # 50 mm cube with a 14 mm through hole along X and an 8 mm one along Y crossing it at the
     # centre: the 8 mm hole is cut in two by the bigger one.
     "crossing_bores_unequal": cq.Workplane("XY")

@@ -333,8 +333,13 @@ fn a_drill_point_breaking_out_into_a_relief_leaves_the_hole_open() {
 
 #[test]
 fn a_drill_point_breaking_into_a_cove_leaves_the_hole_open() {
-    // Half round, and three quarters round: either way the cove opens onto the underside.
-    for name in ["drill_point_cove.step", "drill_point_deep_cove.step"] {
+    // Half round, three quarters round, and three quarters round with lips shortened by bevels:
+    // the cove opens onto the underside.
+    for name in [
+        "drill_point_cove.step",
+        "drill_point_deep_cove.step",
+        "drill_point_tapered_cove.step",
+    ] {
         let features = inspect(name, "model/step", None).features;
         let holes: Vec<_> = features
             .iter()
@@ -931,6 +936,11 @@ fn a_drill_point_crossed_by_a_slit_hole_stays_closed() {
 #[test]
 fn a_drill_point_crossed_by_a_relieved_hole_stays_closed() {
     drill_points_stay_closed("drill_point_relieved_crossed.step", 1);
+}
+
+#[test]
+fn a_drill_point_crossed_between_two_reliefs_stays_closed() {
+    drill_points_stay_closed("drill_point_two_reliefs_crossed.step", 1);
 }
 
 #[test]
