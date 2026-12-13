@@ -441,12 +441,25 @@ def uncommented(data: bytes) -> bytes:
     return bytes(out)
 
 
-def one_statement(data: bytes, pattern: re.Pattern, wanted: Any = None) -> tuple[int, int, str] | None:
-    """The one statement `pattern` matches (whose first group is `wanted`, when given), or None."""
+def referenced(plain: bytes) -> set[bytes]:
+    """The entity numbers some statement refers to, as `#n` outside strings and not starting a statement."""
+    out = bytearray(plain)
+    for token in STEP_TOKEN.finditer(plain):
+        if token.group().startswith(b"'"):
+            out[token.start():token.end()] = b" " * (token.end() - token.start())
+    return set(re.findall(rb"#(\d+)(?!\d)(?!\s*=)", bytes(out)))
+
+
+def one_statement(data: bytes, pattern: re.Pattern, wanted: Any = None,
+                  linked: bool = False) -> tuple[int, int, str] | None:
+    """The one statement `pattern` matches (whose first group is `wanted`, when given), or None.
+    With `linked`, only a statement another one refers to counts: an entity nothing uses states nothing."""
     plain = uncommented(data)
+    used = referenced(plain) if linked else set()
     hits = [(start, end) for start, end in statements(data)
             if (found := pattern.search(plain, start, end))
-            and (wanted is None or float(found.group(1)) == wanted)]
+            and (wanted is None or float(found.group(1)) == wanted)
+            and (not linked or re.match(rb"#(\d+)", data[start:end]).group(1) in used)]
     if len(hits) != 1:
         return None
     start, end = hits[0]
@@ -464,10 +477,12 @@ def quote(data: bytes, key: str, value: str) -> tuple[int, int, str] | None:
     """The one STEP statement that states `value` for `key`, as (start, end, excerpt), or None."""
     if key == "surface_finish" and (parsed := _RA_PATTERN.fullmatch(value.strip())):
         wanted = finite(float(parsed.group(1)), "roughness")
-        pattern = re.compile(rb"LENGTH_MEASURE\(([-+0-9.Ee]+)\).*REPRESENTATION_ITEM\('characteristic value'\)", re.S)
-        return one_statement(data, pattern, wanted)
-    pattern = re.compile(rb"DESCRIPTIVE_REPRESENTATION_ITEM\('(?:[^']|'')*'\s*,\s*'" + re.escape(step_text(value)) + rb"'\)")
-    return one_statement(data, pattern)
+        pattern = re.compile(rb"LENGTH_MEASURE\(\s*([-+0-9.Ee]+)\s*\).*"
+                             rb"REPRESENTATION_ITEM\(\s*'characteristic value'\s*\)", re.S)
+        return one_statement(data, pattern, wanted, linked=True)
+    pattern = re.compile(rb"DESCRIPTIVE_REPRESENTATION_ITEM\(\s*'(?:[^']|'')*'\s*,\s*'"
+                         + re.escape(step_text(value)) + rb"'\s*\)")
+    return one_statement(data, pattern, linked=True)
 
 
 def step_string(text: str) -> bytes:
@@ -553,7 +568,7 @@ def slot(requirement: dict) -> str | None:
     if requirement["kind"] == "note" and requirement["text"].startswith("general tolerance:"):
         return "general tolerance"
     if (requirement["kind"] == "note" and requirement["text"].startswith("surface finish:")
-            and re.search(r"\d", requirement["text"])):
+            and _RA_PATTERN.fullmatch(requirement["text"].removeprefix("surface finish:").strip())):
         return "surface_finish"
     return None
 
