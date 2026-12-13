@@ -473,6 +473,11 @@ class CrossCheck(unittest.TestCase):
             "diameter": 6.0, "depth": 5.0, "bottom": "through", "location": [0.0, 0.0, -7.0], "axis": [0.0, 0.0, 1.0],
             "cbore": None, "spotface": None, "bore_faces": [8], "csink": None}}, faces, sinks)
         self.assertEqual([c["major_diameter_mm"] for c in short["countersinks"]], [13.0])
+        # Specify PMI rounding the bore's depth down a little still keeps the far end's countersink.
+        rounded = specify_pmi.hole({"id": "holes:9", "record": {
+            "diameter": 6.0, "depth": 13.98, "bottom": "through", "location": [0.0, 0.0, -7.0], "axis": [0.0, 0.0, 1.0],
+            "cbore": None, "spotface": None, "bore_faces": [8], "csink": None}}, faces, sinks)
+        self.assertEqual([c["major_diameter_mm"] for c in rounded["countersinks"]], [13.0, 12.0])
         with self.assertRaises(specify_pmi.SpecifyPmiError):
             specify_pmi.countersinks(
                 {"axis": [0.0, 0.0, -1.0], "location": [0.0, 0.0, 7.0],

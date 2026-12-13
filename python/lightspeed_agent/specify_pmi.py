@@ -207,9 +207,10 @@ def own_sink_faces(record: dict) -> list:
     return (csink.get("faces") or []) if isinstance(csink, dict) else []
 
 
-def at_an_end(record: dict, sink: dict, tol: float = 1e-3) -> bool:
+def at_an_end(record: dict, sink: dict, tol: float = 1e-3, slack: float = 0.05) -> bool:
     """Whether the countersink feature `sink` opens one end of the hole: on its axis, pointing along
-    it, no further beyond either end than its own depth."""
+    it, no further beyond either end than its own depth, give or take `slack` mm for the depths
+    Specify PMI rounds."""
     stated = sink.get("record") or {}
     try:
         axis = unit(vector(record.get("axis"), "hole axis"))
@@ -217,7 +218,7 @@ def at_an_end(record: dict, sink: dict, tol: float = 1e-3) -> bool:
         rim = vector(record.get("location"), "hole location")
         at = vector(stated.get("location"), "countersink location")
         depth = finite(record.get("depth"), "hole depth")
-        reach = finite(stated.get("depth"), "countersink depth") + tol
+        reach = finite(stated.get("depth"), "countersink depth") + slack
     except SpecifyPmiError:
         return False
     if not axis or not other or abs(sum(a * b for a, b in zip(axis, other))) < 1 - 1e-9:
