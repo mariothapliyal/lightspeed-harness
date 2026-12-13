@@ -249,6 +249,19 @@ class Quote(unittest.TestCase):
         real = b"#1=DESCRIPTIVE_REPRESENTATION_ITEM('Aluminium 6061-T6','Aluminium 6061-T6');\n"
         self.assertIsNone(specify_pmi.quote(real + other, "material", "Aluminium 6061-T6"))
 
+    def test_a_material_on_the_parts_shape_or_as_a_material_property_is_quoted(self):
+        real = b"#1=DESCRIPTIVE_REPRESENTATION_ITEM('Aluminium 6061-T6','Aluminium 6061-T6');\n"
+        chains = {
+            "shape": self.USES.replace(b"'material name',#900", b"'material name',#905")
+            + b"#905=PRODUCT_DEFINITION_SHAPE('','',#900);\n",
+            "subtypes": self.USES.replace(b"#903=PROPERTY_DEFINITION('material property'", b"#903=MATERIAL_PROPERTY('material'")
+            .replace(b"#904=PROPERTY_DEFINITION_REPRESENTATION(#903,#5)", b"#904=MATERIAL_PROPERTY_REPRESENTATION(#903,#5,#906)"),
+        }
+        for name, chain in chains.items():
+            with self.subTest(name):
+                _, _, excerpt = specify_pmi.quote(real + chain, "material", "Aluminium 6061-T6")
+                self.assertEqual(excerpt, real.decode().strip())
+
     def test_a_datum_is_quoted_by_its_callout(self):
         entry = {"kind": "datum", "type": "A", "faces": [2], "text": "datum A"}
         self.assertEqual(specify_pmi.callout_name(entry), "Datum A")
