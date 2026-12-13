@@ -196,7 +196,7 @@ def hole(feature: dict, faces: dict[int, dict] | None = None, sinks: list[dict] 
         "recesses": recesses(record, faces),
         "countersinks": countersinks(record, faces) + [
             sink for other in sinks or []
-            if record.get("bottom") == "through" and at_an_end(record, other) and not set(other.get("faces") or []) & set(own_sink_faces(record))
+            if record.get("bottom") == "through" and at_an_end(record, other, faces) and not set(other.get("faces") or []) & set(own_sink_faces(record))
             for sink in countersinks(
                 {**record, "csink": {**(other.get("record") or {}), "faces": other.get("faces") or []}}, faces)],
     }
@@ -207,20 +207,24 @@ def own_sink_faces(record: dict) -> list:
     return (csink.get("faces") or []) if isinstance(csink, dict) else []
 
 
-def at_an_end(record: dict, sink: dict, tol: float = 1e-3, slack: float = 0.05) -> bool:
+def at_an_end(record: dict, sink: dict, faces: dict[int, dict] | None = None,
+              tol: float = 1e-3, slack: float = 0.05) -> bool:
     """Whether the countersink feature `sink` opens one end of the hole: sunk round a drill of the
-    hole's diameter, on its axis, pointing along it, no further beyond either end than its own depth,
-    give or take `slack` mm for the sizes Specify PMI rounds."""
+    hole's diameter or of one of its recesses (a land), on its axis, pointing along it, no further
+    beyond either end than its own depth, give or take `slack` mm for the sizes Specify PMI rounds.
+    The hole's stated depth is its bore alone, so its far end is past its recesses too."""
     stated = sink.get("record") or {}
     try:
-        if abs(finite(stated.get("drill_diameter"), "countersink drill diameter")
-               - finite(record.get("diameter"), "hole diameter")) > slack:
+        own = recesses(record, faces)
+        drill = finite(stated.get("drill_diameter"), "countersink drill diameter")
+        sizes = [finite(record.get("diameter"), "hole diameter")] + [r["diameter_mm"] for r in own]
+        if all(abs(drill - size) > slack for size in sizes):
             return False
         axis = unit(vector(record.get("axis"), "hole axis"))
         other = unit(vector(stated.get("axis"), "countersink axis"))
         rim = vector(record.get("location"), "hole location")
         at = vector(stated.get("location"), "countersink location")
-        depth = finite(record.get("depth"), "hole depth")
+        depth = finite(record.get("depth"), "hole depth") + sum(r["depth_mm"] for r in own)
         reach = finite(stated.get("depth"), "countersink depth") + slack
     except SpecifyPmiError:
         return False

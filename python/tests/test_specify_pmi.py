@@ -386,6 +386,30 @@ class CrossCheck(unittest.TestCase):
                   reader_hole(id="spotface", diameter_mm=20.0, length_mm=1.0, axis_origin_mm=[0.0, 0.0, 11.0])]
         self.assertTrue(cross_check([stepped], reader)["passed"])
 
+    def test_countersinks_behind_a_land_are_kept(self):
+        # Specify PMI 0.4.0's record of a Ø6 through hole in a 20 mm plate with a Ø13 x 98.8°
+        # countersink at z = 10 and, at z = -10, a Ø14 x 90° countersink round a Ø8 x 1 land. It names
+        # the land as the hole's spotface and the hole's depth as its bore alone.
+        h = {"id": "holes:8.9", "family": "holes", "faces": [8, 9], "record": {
+            "axis": [0.0, 0.0, 1.0], "location": [0.0, 0.0, -7.0], "diameter": 6.0, "depth": 13.0,
+            "bottom": "through", "cbore": None, "spotface": {"diameter": 8.0, "depth": 1.0, "faces": [9]},
+            "csink": None, "bore_faces": [8]}}
+        sinks = [{"family": "countersinks", "faces": [6], "record": {
+                      "axis": [0.0, 0.0, -1.0], "location": [0.0, 0.0, 10.0], "major_diameter": 13.0,
+                      "drill_diameter": 6.0, "included_angle": 98.8, "depth": 2.9999}},
+                 {"family": "countersinks", "faces": [7], "record": {
+                      "axis": [0.0, 0.0, 1.0], "location": [0.0, 0.0, -10.0], "major_diameter": 14.0,
+                      "drill_diameter": 8.0, "included_angle": 90.0, "depth": 3.0}}]
+        faces = {6: {"centroid": [0.0, 0.0, 8.684271]}, 7: {"centroid": [0.0, 0.0, -8.636364]},
+                 8: {"centroid": [0.0, 0.0, 0.500069]}, 9: {"centroid": [0.0, 0.0, -6.5]}}
+        got = specify_pmi.hole(h, faces, sinks)
+        self.assertEqual([(c["major_diameter_mm"], c["end"]) for c in got["countersinks"]],
+                         [(13.0, "far"), (14.0, "near")])
+        # A Ø6 hole with no Ø8 land still does not take the Ø8 drill's countersink.
+        bare = {**h, "record": {**h["record"], "spotface": None, "depth": 14.0}}
+        self.assertEqual([c["major_diameter_mm"] for c in specify_pmi.hole(bare, faces, sinks)["countersinks"]],
+                         [13.0])
+
     def test_every_recess_and_a_countersink_are_kept(self):
         # As specify-pmi 0.4.0 reads recessed_holes.step: a Ø6 hole counterbored Ø12 x 3 at both ends, a Ø4
         # hole under a Ø8 x 2 counterbore and a Ø12 x 2 step, and a Ø6 hole countersunk Ø12 x 90°.
