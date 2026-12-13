@@ -209,17 +209,16 @@ def own_sink_faces(record: dict) -> list:
 
 def at_an_end(record: dict, sink: dict, faces: dict[int, dict] | None = None,
               tol: float = 1e-3, slack: float = 0.05) -> bool:
-    """Whether the countersink feature `sink` opens one end of the hole: sunk round a drill of the
-    hole's diameter or of one of its recesses (a land), on its axis, pointing along it, no further
-    beyond either end than its own depth, give or take `slack` mm for the sizes Specify PMI rounds.
-    The hole's stated depth is its bore alone, so its far end is past its recesses too."""
+    """Whether the countersink feature `sink` opens one end of the hole: on its axis, pointing along
+    it, no further beyond that end than its own depth, and sunk round a drill of the widest recess at
+    that end (a land), or of the bore where that end has none, give or take `slack` mm for the sizes
+    Specify PMI rounds. The hole's stated depth is its bore alone, so its far end is past its recesses
+    too."""
     stated = sink.get("record") or {}
     try:
         own = recesses(record, faces)
         drill = finite(stated.get("drill_diameter"), "countersink drill diameter")
-        sizes = [finite(record.get("diameter"), "hole diameter")] + [r["diameter_mm"] for r in own]
-        if all(abs(drill - size) > slack for size in sizes):
-            return False
+        bore = finite(record.get("diameter"), "hole diameter")
         axis = unit(vector(record.get("axis"), "hole axis"))
         other = unit(vector(stated.get("axis"), "countersink axis"))
         rim = vector(record.get("location"), "hole location")
@@ -232,8 +231,14 @@ def at_an_end(record: dict, sink: dict, faces: dict[int, dict] | None = None,
         return False
     offset = [a - r for a, r in zip(at, rim)]
     along = sum(o * a for o, a in zip(offset, axis))
-    return (math.dist(offset, [along * a for a in axis]) <= tol
-            and (abs(along) <= reach or abs(along - depth) <= reach))
+    if math.dist(offset, [along * a for a in axis]) > tol:
+        return False
+
+    def sunk_round(end: str) -> bool:
+        return abs(drill - max((r["diameter_mm"] for r in own if r["end"] == end), default=bore)) <= slack
+
+    return ((abs(along) <= reach and sunk_round("near"))
+            or (abs(along - depth) <= reach and sunk_round("far")))
 
 
 def ends(record: dict, part: dict, faces: dict[int, dict] | None) -> list[str]:

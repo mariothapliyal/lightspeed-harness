@@ -405,6 +405,14 @@ class CrossCheck(unittest.TestCase):
         got = specify_pmi.hole(h, faces, sinks)
         self.assertEqual([(c["major_diameter_mm"], c["end"]) for c in got["countersinks"]],
                          [(13.0, "far"), (14.0, "near")])
+        # Nor does a countersink round a Ø8 drill at its far end, where it has no Ø8 land: that is
+        # another hole's.
+        other = {"family": "countersinks", "faces": [11], "record": {
+            "axis": [0.0, 0.0, -1.0], "location": [0.0, 0.0, 10.0], "major_diameter": 14.0,
+            "drill_diameter": 8.0, "included_angle": 90.0, "depth": 3.0}}
+        faces[11] = {"centroid": [0.0, 0.0, 8.6]}
+        self.assertEqual([c["major_diameter_mm"] for c in specify_pmi.hole(h, faces, [other, sinks[1]])["countersinks"]],
+                         [14.0])
         # A Ø6 hole with no Ø8 land still does not take the Ø8 drill's countersink.
         bare = {**h, "record": {**h["record"], "spotface": None, "depth": 14.0}}
         self.assertEqual([c["major_diameter_mm"] for c in specify_pmi.hole(bare, faces, sinks)["countersinks"]],
