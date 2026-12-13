@@ -962,17 +962,18 @@ fn edge_faces(model: &Model) -> Vec<HashMap<u64, Vec<usize>>> {
         .collect()
 }
 
-/// Whether another face on `edge` is a hole's bore whose axis crosses `direction`: a hole
-/// meeting this one from the side (a round part's outside is not one).
+/// Whether another face on `edge` is a hole's bore whose axis crosses the direction of `hole` (a
+/// point, direction and radius): a hole meeting this one from the side (a round part's outside is
+/// not one).
 fn crossing_cylinder(
     model: &Model,
     edges: &[HashMap<u64, Vec<usize>>],
     solid: usize,
     own: usize,
     edge: u64,
-    point: Vec3,
-    direction: Vec3,
+    hole: (Vec3, Vec3, f64),
 ) -> bool {
+    let (point, direction, hole) = hole;
     let faces = model.solids.get(solid);
     edges
         .get(solid)
@@ -991,7 +992,7 @@ fn crossing_cylinder(
                             at,
                             frame,
                             *radius,
-                            Some((edge, point, direction)),
+                            Some((edge, point, direction, hole)),
                         )
                     })
             }
@@ -1000,7 +1001,7 @@ fn crossing_cylinder(
 }
 
 /// Whether the bore through face `start`, on `frame` and `radius`, goes all the way round
-/// where a hole along `meeting`'s line (a point and direction) meets it on `meeting`'s edge (anywhere along it,
+/// where a hole along `meeting`'s line (a point, direction and radius) meets it on `meeting`'s edge (anywhere along it,
 /// without one): the rim arcs at one height, on the faces of that bore joined to `start` edge to
 /// edge, add up to a whole turn, as a drilled hole's rim does even when it is split into pieces;
 /// or, whatever its ends, it has no straight edge open to another face. A cove or a half-round
@@ -1011,7 +1012,7 @@ fn round_all_the_way(
     start: usize,
     frame: &Frame,
     radius: f64,
-    meeting: Option<(u64, Vec3, Vec3)>,
+    meeting: Option<(u64, Vec3, Vec3, f64)>,
 ) -> bool {
     let tol = 1e-7 * radius.max(1.0);
     let Some(axis) = unit(frame.axis) else {
@@ -1124,7 +1125,7 @@ fn round_all_the_way(
         high = ends.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     }
     // The hole opens only where it would come out: across the bore from where it meets it.
-    let exit = meeting.and_then(|(edge, point, drill)| {
+    let line = meeting.and_then(|(edge, point, drill, hole)| {
         let points: Vec<Vec3> = faces
             .get(start)?
             .loops
@@ -1137,31 +1138,44 @@ fn round_all_the_way(
         let middle = points
             .iter()
             .fold([0.0; 3], |sum, &p| add(sum, scale(p, 1.0 / count)));
-        let across = |v: Vec3| sub(v, scale(axis, dot(v, axis)));
-        let way = unit(across(drill))?;
-        let way = if dot(way, across(sub(middle, frame.origin))) > 0.0 {
+        let sideways = sub(drill, scale(axis, dot(drill, axis)));
+        let way = unit(sideways)?;
+        let inward = sub(middle, frame.origin);
+        let way = if dot(way, sub(inward, scale(axis, dot(inward, axis)))) > 0.0 {
             scale(way, -1.0)
         } else {
             way
         };
-        let from = across(sub(point, frame.origin));
-        let aside = sub(from, scale(way, dot(from, way)));
-        // A line missing the bore (the point's flank alone breaks in) is judged where it passes nearest.
-        let reach = (radius * radius - dot(aside, aside)).max(0.0).sqrt();
-        let out = add(aside, scale(way, reach));
-        let sideways = across(drill);
         let ray = if dot(sideways, way) < 0.0 {
             scale(drill, -1.0)
         } else {
             drill
         };
+        Some((point, ray, way, hole))
+    });
+    // Where a line along the hole from `p` leaves the bore on the far side, as an angle round it
+    // and a point: `None` if it misses the bore, unless `nearest`, when it is judged where it
+    // passes nearest (the point's flank alone breaks in).
+    let leave = |p: Vec3, nearest: bool| {
+        let (_, ray, way, _) = line?;
+        let across = |v: Vec3| sub(v, scale(axis, dot(v, axis)));
+        let from = across(sub(p, frame.origin));
+        let aside = sub(from, scale(way, dot(from, way)));
+        let left = radius * radius - dot(aside, aside);
+        if left < 0.0 && !nearest {
+            return None;
+        }
+        let out = add(aside, scale(way, left.max(0.0).sqrt()));
+        let sideways = across(ray);
         let t = dot(sub(out, from), sideways) / dot(sideways, sideways);
         Some((
             frame.angle(add(frame.origin, out)).rem_euclid(TAU),
-            add(point, scale(drill, t)),
-            ray,
+            add(p, scale(ray, t)),
         ))
-    });
+    };
+    let exit = line
+        .and_then(|(point, ..)| leave(point, true))
+        .map(|(angle, _)| angle);
     let mut joined = false;
     let mut lips: Vec<(f64, f64, f64, f64)> = Vec::new();
     let mut onto: HashSet<usize> = HashSet::new();
@@ -1273,6 +1287,7 @@ fn round_all_the_way(
     let mut depth = -deepest;
     let mut covered = 0.0;
     let mut out = exit.is_none();
+    let mut gaps: Vec<(f64, f64)> = Vec::new();
     for (i, &(angle, side)) in open.iter().enumerate() {
         let Some(&(next, _)) = open.get((i + 1) % open.len()) else {
             return false;
@@ -1281,13 +1296,41 @@ fn round_all_the_way(
         let turn = (next - angle).rem_euclid(TAU);
         if depth == 0 {
             covered += turn;
-        } else if exit.is_some_and(|(exit, ..)| (exit - angle).rem_euclid(TAU) < turn) {
-            out = true;
+        } else {
+            gaps.push((angle, turn));
+            if exit.is_some_and(|exit| (exit - angle).rem_euclid(TAU) < turn) {
+                out = true;
+            }
         }
     }
-    // It comes out only if nothing of the part lies beyond the gap along the hole's line: a
-    // closed slot or channel the bore opens into has a floor across it.
-    let beyond = exit.is_some_and(|(_, from, ray)| blocked(faces, from, ray, tol));
+    // It comes out only if nothing of the part lies beyond the gap across the hole's whole width:
+    // a closed slot or channel the bore opens into has a floor across it, even one with a smaller
+    // hole through it. Lines that leave the bore through its wall do not come out there.
+    let beyond = line.is_some_and(|(point, ray, _, hole)| {
+        let Some(wide) = unit(cross(ray, axis)) else {
+            return true;
+        };
+        let deep = cross(ray, wide);
+        (0..=16).any(|k| {
+            let (turned, reach) = if k == 0 {
+                (0.0, 0.0)
+            } else {
+                (
+                    TAU * f64::from(k % 8) / 8.0,
+                    if k > 8 { 0.95 } else { 0.5 } * hole,
+                )
+            };
+            let offset = add(
+                scale(wide, reach * turned.cos()),
+                scale(deep, reach * turned.sin()),
+            );
+            leave(add(point, offset), k == 0).is_some_and(|(angle, from)| {
+                gaps.iter()
+                    .any(|&(at, turn)| (angle - at).rem_euclid(TAU) < turn)
+                    && blocked(faces, from, ray, tol)
+            })
+        })
+    });
     !(out && !beyond && (cove_open || covered <= 1.25 * std::f64::consts::PI))
 }
 
@@ -1532,8 +1575,7 @@ fn has_floor(model: &Model, edges: &[HashMap<u64, Vec<usize>>], cylinder: &Cylin
                                 solid,
                                 at,
                                 step.edge,
-                                cylinder.point,
-                                cylinder.direction,
+                                (cylinder.point, cylinder.direction, cylinder.radius),
                             ) => {}
                         _ => return false,
                     }

@@ -16,9 +16,10 @@ from OCP.STEPControl import STEPControl_AsIs, STEPControl_Writer
 OUT = pathlib.Path(__file__).resolve().parent.parent / "crates/harness-geometry/tests/fixtures"
 
 
-def side_slotted(*slots, at=0.0):
+def side_slotted(*slots, at=0.0, pilot=0.0):
     """A 50 x 50 x 30 mm block drilled from the top with a pointed 10 mm hole, `at` mm out in Y, that
-    breaks into a 12 mm bore along X, with slots (y from, y to, z from, z to) the length of the block."""
+    breaks into a 12 mm bore along X, with slots (y from, y to, z from, z to) the length of the block,
+    and a `pilot` mm hole in line with the drill, 4 mm up from the bottom face."""
     part = (
         cq.Workplane("XY")
         .box(50, 50, 30)
@@ -32,6 +33,8 @@ def side_slotted(*slots, at=0.0):
     )
     for y0, y1, z0, z1 in slots:
         part = part.cut(cq.Workplane("XY").box(60, y1 - y0, z1 - z0).translate((0, (y0 + y1) / 2, (z0 + z1) / 2)))
+    if pilot:
+        part = part.cut(cq.Workplane("XY", origin=(0, at, -15)).circle(pilot / 2).extrude(4))
     return part
 
 PARTS = {
@@ -402,6 +405,8 @@ PARTS = {
     # The block with a closed 10 mm slot under the bore, swallowing its underside, and 0.5 mm of
     # solid below the slot: across the bore from the point the hole meets the slot's floor.
     "drill_point_under_slot_crossed": side_slotted((-5, 5, -14.5, -11.5)),
+    "drill_point_under_slot_piloted": side_slotted((-5, 5, -14.5, -11.5), pilot=3),
+    "drill_point_side_pocket_piloted": side_slotted((-30, 5, -14.5, -11.5), pilot=6),
     # A 60 x 50 x 30 mm block with the same drilled point crossed by a 3 mm hole along X, slit
     # 0.5 mm wide from the hole down through the underside: the slit hole still closes the point.
     "drill_point_slit_crossed": cq.Workplane("XY")
@@ -485,7 +490,8 @@ LEAN = {
     "drill_point_three_keyed_crossed", "drill_point_slant_keyed_crossed", "drill_point_slit_crossed",
     "drill_point_relieved_crossed", "drill_point_two_reliefs_crossed", "drill_point_top_slot_crossed",
     "drill_point_side_slot_crossed", "drill_point_two_side_slots_crossed", "drill_point_offset_cove",
-    "drill_point_flank_slotted", "drill_point_under_slot_crossed",
+    "drill_point_flank_slotted", "drill_point_under_slot_crossed", "drill_point_under_slot_piloted",
+    "drill_point_side_pocket_piloted",
 }
 
 
