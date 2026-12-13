@@ -214,6 +214,45 @@ PARTS = {
         .extrude(25)
         .union(cq.Solid.makeCone(5, 0, 5 / math.tan(math.radians(59)), cq.Vector(0, 0, -10), cq.Vector(0, 0, -1)))
     ),
+    # A 30 mm round shaft 40 mm long with a 10 mm hole drilled 15 mm along its axis from the top to a
+    # 118 degree point, and a 3 mm hole drilled right across the shaft through the point: the point
+    # stays closed, the hole blind, though the cross hole's ends are saddles on the round outside.
+    "drill_point_shaft_crossed": cq.Workplane("XY", origin=(0, 0, -25))
+    .circle(15)
+    .extrude(40)
+    .cut(
+        cq.Workplane("XY")
+        .circle(5)
+        .extrude(16)
+        .union(cq.Solid.makeCone(5, 0, 5 / math.tan(math.radians(59)), cq.Vector(0, 0, 0), cq.Vector(0, 0, -1)))
+    )
+    .cut(cq.Workplane("YZ", origin=(-20, 0, -1.6)).circle(1.5).extrude(40)),
+    # A 60 x 50 x 30 mm block with the same drilled point crossed by a 3 mm hole along X, whose two
+    # ends come out on 45 degree bevels along the bottom edges.
+    "drill_point_bevel_crossed": cq.Workplane("XY")
+    .box(60, 50, 30)
+    .edges("|Y and <Z")
+    .chamfer(25)
+    .cut(
+        cq.Workplane("XY")
+        .circle(5)
+        .extrude(16)
+        .union(cq.Solid.makeCone(5, 0, 5 / math.tan(math.radians(59)), cq.Vector(0, 0, 0), cq.Vector(0, 0, -1)))
+    )
+    .cut(cq.Workplane("YZ", origin=(-35, 0, -1.6)).circle(1.5).extrude(70)),
+    # A 60 x 40 x 30 mm block with two such holes 30 mm apart whose points are joined by a 3 mm
+    # passage inside the block: both points stay closed, both holes blind.
+    "drill_points_joined": cq.Workplane("XY")
+    .box(60, 40, 30)
+    .cut(
+        cq.Workplane("XY")
+        .pushPoints([(-15, 0), (15, 0)])
+        .circle(5)
+        .extrude(16)
+        .union(cq.Solid.makeCone(5, 0, 5 / math.tan(math.radians(59)), cq.Vector(-15, 0, 0), cq.Vector(0, 0, -1)))
+        .union(cq.Solid.makeCone(5, 0, 5 / math.tan(math.radians(59)), cq.Vector(15, 0, 0), cq.Vector(0, 0, -1)))
+    )
+    .cut(cq.Workplane("YZ", origin=(-15, 0, -1.6)).circle(1.5).extrude(30)),
 }
 
 

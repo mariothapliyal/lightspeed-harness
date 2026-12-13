@@ -852,3 +852,32 @@ fn stl_handles_negative_zero_welding_bom_uppercase_and_far_from_origin_volume() 
         })
         .is_err());
 }
+
+/// Every Ø10 drill-point hole in `name` reads blind: a smaller hole crossing its point keeps it closed.
+fn drill_points_stay_closed(name: &str, count: usize) {
+    let features = inspect(name, "model/step", None).features;
+    let points: Vec<_> = features
+        .iter()
+        .filter(|f| f.kind == FeatureKind::Hole && (f.diameter_mm - 10.0).abs() < 1e-6)
+        .collect();
+    assert_eq!(points.len(), count, "{features:?}");
+    for point in points {
+        assert_eq!(point.through, Some(false), "{point:?}");
+        assert!((point.length_mm - 15.0).abs() < 1e-6, "{point:?}");
+    }
+}
+
+#[test]
+fn a_drill_point_crossed_by_a_hole_across_a_round_shaft_stays_closed() {
+    drill_points_stay_closed("drill_point_shaft_crossed.step", 1);
+}
+
+#[test]
+fn a_drill_point_crossed_by_a_hole_ending_on_bevels_stays_closed() {
+    drill_points_stay_closed("drill_point_bevel_crossed.step", 1);
+}
+
+#[test]
+fn drill_points_joined_by_a_passage_stay_closed() {
+    drill_points_stay_closed("drill_points_joined.step", 2);
+}

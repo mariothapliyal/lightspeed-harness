@@ -886,9 +886,9 @@ fn crossing_cylinder(
 
 /// Whether the bore through face `start`, on `frame` and `radius`, goes all the way round
 /// somewhere: the rim arcs at one height, on the faces of that bore joined to `start` edge to
-/// edge, add up to a whole turn, as a drilled hole's rim does even when it is split into pieces.
-/// A cove or a half-round groove never closes a turn, and another bore on the same axis is not
-/// this one.
+/// edge, add up to a whole turn, as a drilled hole's rim does even when it is split into pieces;
+/// or, whatever its ends, it has no straight edge open to another face. A cove or a half-round
+/// groove does neither, and another bore on the same axis is not this one.
 fn round_all_the_way(
     faces: &[Face],
     map: &HashMap<u64, Vec<usize>>,
@@ -952,7 +952,30 @@ fn round_all_the_way(
             }
         }
     }
-    turns.iter().any(|(_, swept)| *swept >= TAU - 1e-6)
+    if turns.iter().any(|(_, swept)| *swept >= TAU - 1e-6) {
+        return true;
+    }
+    // Where its ends are saddles or ellipses (out through a round or sloped face, or into
+    // another hole), the bore still goes all the way round if every straight edge along it is a
+    // seam or joins two of its own faces: a cove's long edges meet the face it is cut into.
+    let mut joined = false;
+    for face in bore.iter().filter_map(|&at| faces.get(at)) {
+        for step in face.loops.iter().flatten() {
+            let Curve::Line { .. } = step.curve else {
+                continue;
+            };
+            let along = unit(sub(step.to, step.from));
+            if !along.is_some_and(|along| dot(along, axis).abs() >= 1.0 - 1e-9) {
+                continue;
+            }
+            let users = map.get(&step.edge).map(Vec::as_slice).unwrap_or_default();
+            if users.len() < 2 || users.iter().any(|other| !bore.contains(other)) {
+                return false;
+            }
+            joined = true;
+        }
+    }
+    joined
 }
 
 fn features(model: &Model) -> Vec<Feature> {
