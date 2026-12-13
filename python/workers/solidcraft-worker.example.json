@@ -1,0 +1,8 @@
+{
+  "name": "solidcraft",
+  "version": "0.57.0",
+  "command": ["/usr/bin/python3", "/path/to/lightspeed-harness/python/workers/solidcraft_worker.py", "/path/to/solidcraft-cli-0.57.0-linux-x86_64/solidcraft-cli"],
+  "pin": ["solidcraft_worker.py"],
+  "sandbox": "none",
+  "timeout_seconds": 280
+}
