@@ -3644,12 +3644,15 @@ struct JobEditorWords: Sendable, Equatable {
     let optional: String
     let choose: String
     let waiting: String
+    /// Shown in place of the ready words while the answer is for an earlier draft.
+    let checking: String
 
     init(json: JSON?) {
         title = json?["title"]?.string ?? ""
         optional = json?["optional"]?.string ?? ""
         choose = json?["choose"]?.string ?? ""
         waiting = json?["waiting"]?.string ?? ""
+        checking = json?["checking"]?.string ?? ""
     }
 }
 
@@ -3726,6 +3729,12 @@ struct JobEditorCheck: Sendable, Equatable {
     /// True when the shown answer is for this draft and these log positions.
     func current(_ draft: JobEditorDraft?, seqs: [Int]) -> Bool {
         draft != nil && answered == draft && answeredSeqs == seqs
+    }
+
+    /// True when the answer's summary and ready words may be shown as the hub's word on the draft
+    /// as it stands: the answer is for this draft and these log positions, and no check failed since.
+    func showsAnswer(_ draft: JobEditorDraft?, seqs: [Int], failed: Bool) -> Bool {
+        current(draft, seqs: seqs) && !failed
     }
 
     func recordable(_ answer: JobEditorAnswer?, draft: JobEditorDraft?, seqs: [Int], checking: Bool, failed: Bool) -> Bool {

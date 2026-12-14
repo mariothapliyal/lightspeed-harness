@@ -71,7 +71,7 @@ struct JobEditorSheet: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(answer?.words.title ?? "").font(Typeface.title).foregroundStyle(Palette.text)
                 if let answer {
-                    Text(answer.summary).font(Typeface.caption).foregroundStyle(Palette.secondary)
+                    Text(answerShown ? answer.summary : answer.words.checking).font(Typeface.caption).foregroundStyle(Palette.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
                 }
@@ -241,11 +241,15 @@ struct JobEditorSheet: View {
             // A failed check: the answer above is for an earlier draft, so its ready words are not shown.
             if let failure, answer != nil { JobRefusal(banner: failure) }
             HStack(alignment: .center, spacing: 12) {
-                if let answer, failure == nil {
+                if let answer, answerShown {
                     Image(systemName: answer.ready ? "checkmark.circle" : "exclamationmark.triangle")
                         .foregroundStyle(answer.ready ? Palette.positive : Palette.warning)
                     Text(answer.readyText).font(Typeface.caption).foregroundStyle(Palette.text)
                         .fixedSize(horizontal: false, vertical: true)
+                } else if let answer, failure == nil {
+                    // A change the hub has not answered yet: its words on the earlier draft are not shown.
+                    Spinner(size: 11)
+                    Text(answer.words.checking).font(Typeface.caption).foregroundStyle(Palette.secondary)
                 }
                 Spacer(minLength: 12)
                 // No Escape shortcut: one key press would drop the whole draft, which is saved nowhere.
@@ -262,6 +266,9 @@ struct JobEditorSheet: View {
         .padding(.horizontal, 22).padding(.vertical, 14)
         .background(Palette.card)
     }
+
+    /// The answer's summary and ready words are shown only while they are for the draft as it stands.
+    private var answerShown: Bool { shown.showsAnswer(draft, seqs: seqs, failed: failure != nil) }
 
     /// Record is offered only for the draft the hub has answered "ready" for, as it stands now.
     private var recordable: Bool {

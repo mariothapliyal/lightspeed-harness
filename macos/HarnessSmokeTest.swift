@@ -1639,7 +1639,7 @@ struct HarnessSmokeTest {
     static func jobEditorModelRules() throws {
         let reply = try Reply(json: try JSON.parse(Data("""
         {"ok": true, "summary": "New job draft: 2 problems to fix before the job can be recorded.", "metadata":
-        {"words": {"title": "New version of job j1", "optional": "optional", "choose": "Choose…", "waiting": "Waiting."},
+        {"words": {"title": "New version of job j1", "optional": "optional", "choose": "Choose…", "waiting": "Waiting.", "checking": "Asking."},
          "draft": {"format": "lightspeed-job-draft-1", "from": {"job": "j1", "version": "abc"}, "values": {"job_id": "j1"},
                    "fixtures": [], "tools": [{"values": {"assembly": "em10-a"}, "rows": [["35", "8"]]}], "operations": []},
          "sections": [
@@ -1667,7 +1667,7 @@ struct HarnessSmokeTest {
                      "Neighbours on one row are grouped under the row's name")
         let toggle = answer.sections[0].fields[1]
         precondition(toggle.on == "true" && toggle.off == "false" && answer.words.title == "New version of job j1"
-                     && answer.words.optional == "optional" && answer.words.choose == "Choose…",
+                     && answer.words.optional == "optional" && answer.words.choose == "Choose…" && answer.words.checking == "Asking.",
                      "A toggle's values and the editor's own words are the hub's")
         precondition(answer.findings("work_offset", field: "origin_x") == ["Origin X is not a number."]
                      && answer.findings("work_offset", field: "origin_y").isEmpty
@@ -1731,6 +1731,11 @@ struct HarnessSmokeTest {
                      "Not after a refused Record, which forgets the answer until the hub answers again")
         precondition(!shown.recordable(answer, draft: answered, seqs: [4, 7], checking: false, failed: false),
                      "Not when the hub's answer is not ready")
+        precondition(shown.showsAnswer(answered, seqs: [4, 7], failed: false)
+                     && !shown.showsAnswer(edited, seqs: [4, 7], failed: false)
+                     && !shown.showsAnswer(answered, seqs: [5, 7], failed: false)
+                     && !shown.showsAnswer(answered, seqs: [4, 7], failed: true),
+                     "The ready words show only for the draft and log the hub answered, with no failed check since")
     }
 
     /// The job editor through the client calls the editor sheet makes, against the packaged `lsh`:
