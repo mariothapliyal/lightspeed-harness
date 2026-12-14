@@ -5511,7 +5511,11 @@ fn each_refusal_of_job_declare_material_forces_comes_from_its_own_rule_and_recor
             with("kienzle_mc", json!(1.0)),
             "mc reads 1; it must be from 0 to less than 1.",
         ),
-        ("f-2", with("kc1_1_n_mm2", json!(0.0)), "kc1.1 must be more than 0."),
+        (
+            "f-2",
+            with("kc1_1_n_mm2", json!(0.0)),
+            "kc1.1 must be more than 0.",
+        ),
         (
             "f-2",
             with("radial_to_tangential_ratio", json!(-0.1)),
@@ -5522,7 +5526,11 @@ fn each_refusal_of_job_declare_material_forces_comes_from_its_own_rule_and_recor
             with("edge_force_n_per_mm", json!(-1.0)),
             "The edge force cannot be below 0.",
         ),
-        ("f-2", with("reference", json!(" ")), "Say where the numbers come from."),
+        (
+            "f-2",
+            with("reference", json!(" ")),
+            "Say where the numbers come from.",
+        ),
         (
             "f-2",
             with("material", json!("7075-T6")),
@@ -5579,7 +5587,10 @@ fn a_hand_written_force_data_record_is_refused_on_replay_by_each_rule() {
     );
     // The hub's ranges are not replay's: an old record past one still replays.
     assert_eq!(
-        shop_replay_check(&hub, &record("f-2", with("kc1_1_n_mm2", json!(20000.0)), None)),
+        shop_replay_check(
+            &hub,
+            &record("f-2", with("kc1_1_n_mm2", json!(20000.0)), None)
+        ),
         "accepted"
     );
     for (event, needle) in [
