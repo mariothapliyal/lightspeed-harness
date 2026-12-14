@@ -19,6 +19,7 @@ use crate::research::Number;
 use crate::state::TenantState;
 use crate::tooling::JobTool;
 
+pub mod editor;
 pub mod engine;
 pub mod export;
 pub mod reads;
@@ -120,6 +121,12 @@ pub enum JobCommand {
     /// setup sheet with `job_released` in one commit, and returns the program
     /// text for the file the person chose.
     Export { result: Digest },
+    /// The job editor's answer for a draft: the form, every problem against
+    /// its field, and the job file `job.import` would record. Writes nothing.
+    Draft { draft: editor::Draft },
+    /// A draft filled from a stored job version, for its next version, with
+    /// the editor's answer for it. Writes nothing.
+    DraftFrom { job: JobId, version: Option<Digest> },
 }
 
 impl JobCommand {
@@ -140,6 +147,8 @@ impl JobCommand {
             Self::DeclareFixture { .. } => "job.declare_fixture",
             Self::ShopRecords => "job.shop_records",
             Self::Export { .. } => "job.export",
+            Self::Draft { .. } => "job.draft",
+            Self::DraftFrom { .. } => "job.draft_from",
         }
     }
 
@@ -152,6 +161,8 @@ impl JobCommand {
                 | Self::ShowResult { .. }
                 | Self::SetupSheet { .. }
                 | Self::Gate { .. }
+                | Self::Draft { .. }
+                | Self::DraftFrom { .. }
         )
     }
 }
@@ -173,6 +184,8 @@ pub const COMMAND_KINDS: &[&str] = &[
     "job.declare_fixture",
     "job.shop_records",
     "job.export",
+    "job.draft",
+    "job.draft_from",
 ];
 
 /// The refusal text when no shop tenant is configured.

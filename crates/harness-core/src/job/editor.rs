@@ -1,0 +1,2769 @@
+//! The job editor's hub side. A person fills in a draft in the Mac app; the
+//! hub describes the form for it (sections, fields, choices, units and
+//! wording), reads every value, says what is wrong against the field it is
+//! wrong in, and composes the job file. Recording sends exactly those bytes
+//! through `job.import`, so there is one way in. See
+//! `docs/22-job-editor.md`.
+//!
+//! The machine profile, spindle limits, controller and spindle nose are
+//! never typed: the hub offers the machine setups of job versions already
+//! imported for the chosen shop machine.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use harness_kinematics::{ProfilePoint, ToolSegment};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use super::reads::quantity_text;
+use super::{library_entry, CamEngine, JobFile, ManifestSummary, GRID_CAP, JOB_FILE_FORMAT};
+use super::{MAX_JOB_FILE_BYTES, MAX_LIBRARY_TOOLS};
+use crate::canonical;
+use crate::error::{Error, Result};
+use crate::ids::{Digest, JobId, PartId, TenantId, ToolAssemblyId};
+use crate::result::ToolResult;
+use crate::shop::MachineProfile;
+use crate::state::TenantState;
+
+use super::stock::StockShape;
+
+/// The `format` word of a job editor draft.
+pub const DRAFT_FORMAT: &str = "lightspeed-job-draft-1";
+/// The most fixtures a draft may hold.
+pub const MAX_DRAFT_FIXTURES: usize = 32;
+/// The most operations a draft may hold.
+pub const MAX_DRAFT_OPERATIONS: usize = 64;
+/// The most rows (holes or structural sections) one draft item may hold.
+pub const MAX_DRAFT_ROWS: usize = 2000;
+/// The refusal when a draft that is not ready is recorded.
+pub const NOT_READY: &str = "The draft is not ready to record, so nothing was recorded.";
+/// What to do about it.
+pub const NOT_READY_HINT: &str =
+    "Fix each problem shown against its field, then record the job again.";
+
+/// What a person typed and chose, as text. The hub reads every value; the
+/// app checks nothing.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Draft {
+    pub format: String,
+    #[serde(default)]
+    pub values: BTreeMap<String, String>,
+    #[serde(default)]
+    pub fixtures: Vec<DraftItem>,
+    #[serde(default)]
+    pub tools: Vec<DraftItem>,
+    #[serde(default)]
+    pub operations: Vec<DraftItem>,
+}
+
+/// One fixture, tool or operation of a draft. `rows` are a tool's structural
+/// sections or a drill operation's holes.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DraftItem {
+    #[serde(default)]
+    pub values: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rows: Vec<Vec<String>>,
+}
+
+impl Draft {
+    /// An empty draft: a new job from nothing.
+    pub fn empty() -> Self {
+        Self {
+            format: DRAFT_FORMAT.to_owned(),
+            ..Self::default()
+        }
+    }
+}
+
+/// Where a compile problem sits in the manifest, as the checker found it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProblemPlace {
+    Job,
+    Setup,
+    WorkOffset,
+    Home,
+    Stock,
+    Subdivisions,
+    Material,
+    Fixture(String),
+    Tool(String),
+    Operations,
+    /// An operation by its id, and the manifest field the problem names, if any.
+    Operation {
+        id: String,
+        field: Option<String>,
+    },
+}
+
+/// The first problem compile finds in a resolved manifest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManifestProblem {
+    pub text: String,
+    pub place: ProblemPlace,
+}
+
+/// Compiles a resolved manifest as a run's first stage does, and gives its
+/// first problem. `lsh` gives the hub one; it records nothing.
+pub trait ManifestCheck: Send + Sync {
+    fn check(&self, resolved: &[u8]) -> Result<Option<ManifestProblem>>;
+}
+
+/// A job version already imported, read by the hub for the setups and
+/// cutting data it offers and for "New version".
+#[derive(Clone, Debug)]
+pub struct StoredVersion {
+    pub job: JobId,
+    /// 1 for the first version of its job.
+    pub number: usize,
+    pub version: Digest,
+    pub file: JobFile,
+    /// The whole job file as JSON.
+    pub whole: Value,
+    pub manifest: Value,
+}
+
+impl StoredVersion {
+    pub fn read(job: JobId, number: usize, version: Digest, bytes: &[u8]) -> Result<Self> {
+        let file = JobFile::parse(bytes)?;
+        let whole: Value = serde_json::from_slice(bytes)?;
+        let manifest: Value = serde_json::from_slice(&file.manifest)?;
+        Ok(Self {
+            job,
+            number,
+            version,
+            file,
+            whole,
+            manifest,
+        })
+    }
+
+    /// The digest of the file's content, whatever its spacing and key order.
+    fn content(&self) -> Result<Digest> {
+        canonical::digest(&self.whole)
+    }
+}
+
+/// What the editor reads besides the draft.
+pub struct EditorEnv<'a> {
+    pub tenant: &'a TenantId,
+    pub state: &'a TenantState,
+    /// The shop's records, when a shop is set.
+    pub shop: Option<&'a TenantState>,
+    /// The shop's declared machines, by name.
+    pub machines: Vec<MachineProfile>,
+    /// Every job version of the tenant, oldest job first.
+    pub versions: &'a [StoredVersion],
+    pub cam: &'a dyn CamEngine,
+    pub check: Option<&'a dyn ManifestCheck>,
+}
+
+/// One problem, placed against a section, an item of a list section and a field.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Finding {
+    pub section: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub item: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+    pub text: String,
+}
+
+// ---------------------------------------------------------------------------
+// Fields the hub describes
+
+#[derive(Clone, Debug, Serialize)]
+struct Choice {
+    value: String,
+    title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
+}
+
+fn choice(value: impl Into<String>, title: impl Into<String>, detail: Option<String>) -> Choice {
+    Choice {
+        value: value.into(),
+        title: title.into(),
+        detail,
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct Field {
+    key: String,
+    label: String,
+    /// text, number, integer, choice or toggle.
+    kind: &'static str,
+    required: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    row: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unit: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    choices: Option<Vec<Choice>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    help: Option<String>,
+}
+
+impl Field {
+    fn new(key: &str, label: &str, kind: &'static str) -> Self {
+        Self {
+            key: key.to_owned(),
+            label: label.to_owned(),
+            kind,
+            required: true,
+            row: None,
+            unit: None,
+            choices: None,
+            help: None,
+        }
+    }
+
+    fn text(key: &str, label: &str) -> Self {
+        Self::new(key, label, "text")
+    }
+
+    fn number(key: &str, label: &str, unit: &'static str) -> Self {
+        let mut field = Self::new(key, label, "number");
+        if !unit.is_empty() {
+            field.unit = Some(unit);
+        }
+        field
+    }
+
+    fn integer(key: &str, label: &str) -> Self {
+        Self::new(key, label, "integer")
+    }
+
+    fn choice(key: &str, label: &str, choices: Vec<Choice>) -> Self {
+        let mut field = Self::new(key, label, "choice");
+        field.choices = Some(choices);
+        field
+    }
+
+    fn toggle(key: &str, label: &str) -> Self {
+        let mut field = Self::new(key, label, "toggle");
+        field.required = false;
+        field
+    }
+
+    fn row(mut self, row: &str) -> Self {
+        self.row = Some(row.to_owned());
+        self
+    }
+
+    fn optional(mut self) -> Self {
+        self.required = false;
+        self
+    }
+
+    fn help(mut self, help: impl Into<String>) -> Self {
+        self.help = Some(help.into());
+        self
+    }
+}
+
+/// Three fields X, Y and Z on one row, keyed `{prefix}_x` and so on.
+fn xyz(prefix: &str, row: &str, unit: &'static str) -> Vec<Field> {
+    ["x", "y", "z"]
+        .iter()
+        .map(|axis| Field::number(&format!("{prefix}_{axis}"), &axis.to_uppercase(), unit).row(row))
+        .collect()
+}
+
+/// Two fields X and Y on one row.
+fn xy(prefix: &str, row: &str) -> Vec<Field> {
+    ["x", "y"]
+        .iter()
+        .map(|axis| Field::number(&format!("{prefix}_{axis}"), &axis.to_uppercase(), "mm").row(row))
+        .collect()
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct Column {
+    key: &'static str,
+    label: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unit: Option<&'static str>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct Rows {
+    key: &'static str,
+    title: &'static str,
+    add_title: &'static str,
+    columns: Vec<Column>,
+    max: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    help: Option<&'static str>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct Fact {
+    label: String,
+    value: String,
+}
+
+fn fact(label: impl Into<String>, value: impl Into<String>) -> Fact {
+    Fact {
+        label: label.into(),
+        value: value.into(),
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct Item {
+    title: String,
+    fields: Vec<Field>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    facts: Vec<Fact>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rows: Option<Rows>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct ListForm {
+    add_title: &'static str,
+    remove_title: &'static str,
+    max: usize,
+    empty: &'static str,
+    items: Vec<Item>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct Section {
+    key: &'static str,
+    title: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    facts: Vec<Fact>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    fields: Vec<Field>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    list: Option<ListForm>,
+}
+
+impl Section {
+    fn new(key: &'static str, title: &'static str) -> Self {
+        Self {
+            key,
+            title,
+            note: None,
+            facts: Vec::new(),
+            fields: Vec::new(),
+            list: None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reading values
+
+/// A label as it reads inside a sentence: "Spindle speed" becomes
+/// "spindle speed"; "X" stays "X".
+fn in_sentence(label: &str) -> String {
+    let mut chars = label.chars();
+    match (chars.next(), chars.next()) {
+        (Some(first), Some(second)) if second.is_lowercase() => {
+            let mut out: String = first.to_lowercase().collect();
+            out.push(second);
+            out.extend(chars);
+            out
+        }
+        _ => label.to_owned(),
+    }
+}
+
+/// Reads one section or item's values and records each problem against its field.
+struct Reader<'a> {
+    values: &'a BTreeMap<String, String>,
+    section: &'static str,
+    item: Option<usize>,
+    findings: &'a mut Vec<Finding>,
+    ok: bool,
+}
+
+impl<'a> Reader<'a> {
+    fn new(
+        values: &'a BTreeMap<String, String>,
+        section: &'static str,
+        item: Option<usize>,
+        findings: &'a mut Vec<Finding>,
+    ) -> Self {
+        Self {
+            values,
+            section,
+            item,
+            findings,
+            ok: true,
+        }
+    }
+
+    fn problem(&mut self, field: Option<&str>, text: String) {
+        self.ok = false;
+        self.findings.push(Finding {
+            section: self.section,
+            item: self.item,
+            field: field.map(str::to_owned),
+            text,
+        });
+    }
+
+    fn raw(&self, key: &str) -> Option<&str> {
+        self.values
+            .get(key)
+            .map(|text| text.trim())
+            .filter(|text| !text.is_empty())
+    }
+
+    fn text(&mut self, key: &str, label: &str) -> Option<String> {
+        match self.raw(key) {
+            Some(text) => Some(text.to_owned()),
+            None => {
+                self.problem(Some(key), format!("Enter the {}.", in_sentence(label)));
+                None
+            }
+        }
+    }
+
+    fn choice(&mut self, key: &str, label: &str, allowed: &[String]) -> Option<String> {
+        let Some(text) = self.raw(key).map(str::to_owned) else {
+            self.problem(Some(key), format!("Choose the {}.", in_sentence(label)));
+            return None;
+        };
+        if allowed.contains(&text) {
+            Some(text)
+        } else {
+            self.problem(
+                Some(key),
+                format!(
+                    "\"{text}\" is not one of the choices for the {}. Choose one from the list.",
+                    in_sentence(label)
+                ),
+            );
+            None
+        }
+    }
+
+    fn parse_number(&mut self, key: &str, label: &str, text: &str) -> Option<f64> {
+        match text.parse::<f64>() {
+            Ok(value) if value.is_finite() => Some(if value == 0.0 { 0.0 } else { value }),
+            _ => {
+                self.problem(
+                    Some(key),
+                    format!(
+                        "The {} reads \"{text}\", which is not a number. Type digits, a point and a minus sign only.",
+                        in_sentence(label)
+                    ),
+                );
+                None
+            }
+        }
+    }
+
+    fn number(&mut self, key: &str, label: &str) -> Option<f64> {
+        match self.raw(key).map(str::to_owned) {
+            Some(text) => self.parse_number(key, label, &text),
+            None => {
+                self.problem(Some(key), format!("Enter the {}.", in_sentence(label)));
+                None
+            }
+        }
+    }
+
+    /// `Some(None)` when left blank, `None` when it does not read.
+    fn optional_number(&mut self, key: &str, label: &str) -> Option<Option<f64>> {
+        match self.raw(key).map(str::to_owned) {
+            Some(text) => self.parse_number(key, label, &text).map(Some),
+            None => Some(None),
+        }
+    }
+
+    fn integer(&mut self, key: &str, label: &str, min: u32, max: u32) -> Option<u32> {
+        let Some(text) = self.raw(key).map(str::to_owned) else {
+            self.problem(Some(key), format!("Enter the {}.", in_sentence(label)));
+            return None;
+        };
+        match text.parse::<u32>() {
+            Ok(value) if (min..=max).contains(&value) => Some(value),
+            Ok(_) => {
+                self.problem(
+                    Some(key),
+                    format!("The {} must be from {min} to {max}.", in_sentence(label)),
+                );
+                None
+            }
+            Err(_) => {
+                self.problem(
+                    Some(key),
+                    format!(
+                        "The {} reads \"{text}\", which is not a whole number.",
+                        in_sentence(label)
+                    ),
+                );
+                None
+            }
+        }
+    }
+
+    fn toggle(&self, key: &str) -> bool {
+        self.raw(key) == Some("true")
+    }
+
+    fn xyz(&mut self, prefix: &str, row: &str) -> Option<[f64; 3]> {
+        let x = self.number(&format!("{prefix}_x"), &format!("{row} X"));
+        let y = self.number(&format!("{prefix}_y"), &format!("{row} Y"));
+        let z = self.number(&format!("{prefix}_z"), &format!("{row} Z"));
+        Some([x?, y?, z?])
+    }
+
+    fn xy(&mut self, prefix: &str, row: &str) -> Option<[f64; 2]> {
+        let x = self.number(&format!("{prefix}_x"), &format!("{row} X"));
+        let y = self.number(&format!("{prefix}_y"), &format!("{row} Y"));
+        Some([x?, y?])
+    }
+}
+
+fn words(list: &[(&str, &str)]) -> Vec<String> {
+    list.iter().map(|(value, _)| (*value).to_owned()).collect()
+}
+
+fn choices(list: &[(&str, &str)]) -> Vec<Choice> {
+    list.iter()
+        .map(|(value, title)| choice(*value, *title, None))
+        .collect()
+}
+
+fn mm_text(value: f64) -> String {
+    quantity_text(value, "mm")
+}
+
+fn number_text(value: &Value) -> String {
+    value.as_f64().map(|v| format!("{v}")).unwrap_or_default()
+}
+
+fn short(digest: &Digest) -> String {
+    digest.as_str().chars().take(12).collect()
+}
+
+// ---------------------------------------------------------------------------
+// What the hub offers
+
+/// A machine setup: the machine profile, spindle limits, controller and
+/// spindle nose of a job version already imported for a shop machine.
+#[derive(Clone, Debug)]
+struct Setup {
+    id: Digest,
+    machine: String,
+    value: Value,
+    from: (JobId, usize),
+}
+
+/// The setup a stored version declares, when it names a shop machine and a spindle nose.
+fn setup_of(version: &StoredVersion) -> Result<Option<(String, Digest, Value)>> {
+    let Some(machine) = &version.file.machine else {
+        return Ok(None);
+    };
+    let Some(nose) = version
+        .whole
+        .get("spindle_nose_mm")
+        .filter(|v| !v.is_null())
+    else {
+        return Ok(None);
+    };
+    let m = &version.manifest;
+    let mut dialect = m.get("dialect").cloned().unwrap_or(Value::Null);
+    if let Value::Object(object) = &mut dialect {
+        object.remove("work_coordinate_code");
+    }
+    let value = json!({
+        "machine_profile_id": m.get("machine_profile_id"),
+        "machine_profile_version": m.get("machine_profile_version"),
+        "machine_profile": m.get("machine_profile"),
+        "spindle_limits": m.get("spindle_limits"),
+        "dialect": dialect,
+        "spindle_nose_mm": nose,
+    });
+    let id = canonical::digest(&value)?;
+    Ok(Some((machine.clone(), id, value)))
+}
+
+fn setups(env: &EditorEnv) -> Result<Vec<Setup>> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for version in env.versions {
+        if let Some((machine, id, value)) = setup_of(version)? {
+            if seen.insert(id.clone()) {
+                out.push(Setup {
+                    id,
+                    machine,
+                    value,
+                    from: (version.job.clone(), version.number),
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn setup_title(value: &Value) -> String {
+    let text = |key: &str| value.get(key).and_then(Value::as_str).unwrap_or("");
+    let dialect = |key: &str| {
+        value
+            .get("dialect")
+            .and_then(|d| d.get(key))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+    };
+    format!(
+        "{} version {}, {} post {}",
+        text("machine_profile_id"),
+        text("machine_profile_version"),
+        dialect("dialect_id"),
+        dialect("post_version")
+    )
+}
+
+fn setup_facts(value: &Value) -> Vec<Fact> {
+    let mut facts = vec![fact("Machine profile", setup_title(value))];
+    if let Some(axes) = value
+        .get("machine_profile")
+        .and_then(|p| p.get("linear"))
+        .and_then(Value::as_array)
+    {
+        let text: Vec<String> = axes
+            .iter()
+            .map(|axis| {
+                let name = axis.get("name").and_then(Value::as_str).unwrap_or("?");
+                let travel = axis.get("travel_mm");
+                let min = travel.and_then(|t| t.get("min")).and_then(Value::as_f64);
+                let max = travel.and_then(|t| t.get("max")).and_then(Value::as_f64);
+                match (min, max) {
+                    (Some(min), Some(max)) => format!("{name} {min} to {max} mm"),
+                    _ => name.to_owned(),
+                }
+            })
+            .collect();
+        facts.push(fact("Linear axes", text.join(", ")));
+    }
+    let rotary = value
+        .get("machine_profile")
+        .and_then(|p| p.get("rotary"))
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    facts.push(fact(
+        "Rotary axes",
+        if rotary == 0 {
+            "None".to_owned()
+        } else {
+            rotary.to_string()
+        },
+    ));
+    if let Some(limits) = value.get("spindle_limits") {
+        let n = |key: &str| limits.get(key).map(number_text).unwrap_or_default();
+        facts.push(fact(
+            "Spindle",
+            format!(
+                "{} to {} rpm, {} kW, {} N·m",
+                n("min_rpm"),
+                n("max_rpm"),
+                n("max_power_kw"),
+                n("max_torque_nm")
+            ),
+        ));
+    }
+    if let Some(points) = value.get("spindle_nose_mm").and_then(Value::as_array) {
+        facts.push(fact(
+            "Spindle nose",
+            format!("{} points from the gauge line", points.len()),
+        ));
+    }
+    if let Some(dialect) = value.get("dialect") {
+        let n = |key: &str| dialect.get(key).map(number_text).unwrap_or_default();
+        facts.push(fact(
+            "Decimals",
+            format!(
+                "linear {}, rotary {}, feed {}, spindle {}",
+                n("linear_decimals"),
+                n("rotary_decimals"),
+                n("feed_decimals"),
+                n("spindle_decimals")
+            ),
+        ));
+        let comp = dialect
+            .get("use_tool_length_comp")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        facts.push(fact(
+            "Tool length compensation",
+            if comp { "Used" } else { "Not used" },
+        ));
+    }
+    facts
+}
+
+/// Cutting data of a stock material, as job versions already imported declare it.
+#[derive(Clone, Debug)]
+struct Material {
+    id: Digest,
+    value: Value,
+    from: (JobId, usize),
+}
+
+fn materials(env: &EditorEnv) -> Result<Vec<Material>> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for version in env.versions {
+        if let Some(value) = version
+            .manifest
+            .get("material_cutting")
+            .filter(|v| !v.is_null())
+        {
+            let id = canonical::digest(value)?;
+            if seen.insert(id.clone()) {
+                out.push(Material {
+                    id,
+                    value: value.clone(),
+                    from: (version.job.clone(), version.number),
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn material_title(value: &Value) -> String {
+    let name = value.get("name").and_then(Value::as_str).unwrap_or("?");
+    let n = |key: &str| value.get(key).map(number_text).unwrap_or_default();
+    format!(
+        "{name}: kc1.1 {} N/mm², mc {}, radial ratio {}",
+        n("kc1_1_n_mm2"),
+        n("kienzle_mc"),
+        n("radial_to_tangential_ratio")
+    )
+}
+
+const NO_MATERIAL: &str = "none";
+
+const WORK_COORDINATES: [(&str, &str); 6] = [
+    ("G54", "G54"),
+    ("G55", "G55"),
+    ("G56", "G56"),
+    ("G57", "G57"),
+    ("G58", "G58"),
+    ("G59", "G59"),
+];
+
+const SOURCES: [(&str, &str); 3] = [
+    ("maker_data", "Maker's data"),
+    ("measured_trial", "Measured trial"),
+    ("inferred", "Inferred"),
+];
+
+const STRATEGIES: [(&str, &str); 4] = [
+    ("face", "Face"),
+    ("pocket_rect", "Rectangular pocket"),
+    ("contour_rect", "Rectangular contour"),
+    ("drill", "Drill"),
+];
+
+const DIRECTIONS: [(&str, &str); 2] = [("climb", "Climb"), ("conventional", "Conventional")];
+
+const RETRACTS: [(&str, &str); 2] = [
+    ("rapid", "Rapid (G00), for a straight cutter only"),
+    ("feed", "At a feed (G01)"),
+];
+
+const BASE_FRAMES: [(&str, &str); 4] = [
+    ("part", "Part"),
+    ("machine", "Machine"),
+    ("table_linear", "Table (moves with the linear axes)"),
+    ("head_linear", "Head (moves with the linear axes)"),
+];
+
+/// The frames a fixture may be declared in, for a setup's rotary axes.
+fn frames(setup: Option<&Setup>) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = BASE_FRAMES
+        .iter()
+        .map(|(value, title)| ((*value).to_owned(), (*title).to_owned()))
+        .collect();
+    if let Some(rotary) = setup
+        .and_then(|s| s.value.get("machine_profile"))
+        .and_then(|p| p.get("rotary"))
+        .and_then(Value::as_array)
+    {
+        for (index, axis) in rotary.iter().enumerate() {
+            let name = axis.get("name").and_then(Value::as_str).unwrap_or("?");
+            let side = axis.get("side").and_then(Value::as_str).unwrap_or("");
+            let kind = if side == "head" {
+                "head_rotary"
+            } else {
+                "table_rotary"
+            };
+            out.push((
+                format!("{kind}:{index}"),
+                format!("Rotary axis {name} ({side})"),
+            ));
+        }
+    }
+    out
+}
+
+fn frame_value(frame: &str) -> Value {
+    match frame.split_once(':') {
+        Some((kind, index)) => json!({"kind": kind, "index": index.parse::<u64>().unwrap_or(0)}),
+        None => json!({"kind": frame}),
+    }
+}
+
+fn frame_word(frame: &Value) -> String {
+    let kind = frame.get("kind").and_then(Value::as_str).unwrap_or("");
+    match frame.get("index").and_then(Value::as_u64) {
+        Some(index) => format!("{kind}:{index}"),
+        None => kind.to_owned(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The sections
+
+struct JobPart {
+    job: JobId,
+    revision: Digest,
+    existing: Option<usize>,
+}
+
+fn job_section(
+    env: &EditorEnv,
+    draft: &Draft,
+    findings: &mut Vec<Finding>,
+) -> (Section, Option<JobPart>) {
+    let mut section = Section::new("job", "Job");
+    section.note = Some(
+        "A new job id makes a new job. The id of a job already recorded makes a new version of it."
+            .to_owned(),
+    );
+    let mut reader = Reader::new(&draft.values, "job", None, findings);
+    let job = reader
+        .text("job_id", "Job id")
+        .and_then(|text| match JobId::parse(&text) {
+            Ok(job) => Some(job),
+            Err(error) => {
+                reader.problem(
+                    Some("job_id"),
+                    format!("The job id {text} cannot be used: {error}."),
+                );
+                None
+            }
+        });
+    let parts: Vec<(&PartId, &crate::state::Part)> = env
+        .state
+        .parts
+        .iter()
+        .filter(|(_, part)| !part.revisions.is_empty())
+        .collect();
+    let existing = job.as_ref().and_then(|job| {
+        env.state
+            .jobs
+            .jobs
+            .get(job)
+            .map(|record| (record.part.clone(), record.versions.len()))
+    });
+    let part_choices: Vec<Choice> = parts
+        .iter()
+        .map(|(id, part)| {
+            choice(
+                id.as_str(),
+                format!("{} ({id})", part.name),
+                Some(format!("{} revisions", part.revisions.len())),
+            )
+        })
+        .collect();
+    let part_values: Vec<String> = parts.iter().map(|(id, _)| id.as_str().to_owned()).collect();
+    let part = reader.choice("part", "Part", &part_values);
+    let mut revision_choices = Vec::new();
+    let mut revision_values = Vec::new();
+    if let Some(part) = part
+        .as_deref()
+        .and_then(|p| parts.iter().find(|(id, _)| id.as_str() == p))
+    {
+        let count = part.1.revisions.len();
+        for (index, revision) in part.1.revisions.iter().enumerate().rev() {
+            let material = env
+                .state
+                .revisions
+                .get(revision)
+                .and_then(|content| content.material.clone());
+            let title = if index + 1 == count {
+                format!("Revision {} of {count} (latest)", index + 1)
+            } else {
+                format!("Revision {} of {count}", index + 1)
+            };
+            let detail = match material {
+                Some(material) => format!("{}…, {material}", short(revision)),
+                None => format!("{}…", short(revision)),
+            };
+            revision_choices.push(choice(revision.as_str(), title, Some(detail)));
+            revision_values.push(revision.as_str().to_owned());
+        }
+    }
+    let revision = if part.is_some() {
+        reader.choice("revision", "Revision", &revision_values)
+    } else {
+        None
+    };
+    let revision = revision.and_then(|text| Digest::parse(&text).ok());
+    if let (Some((job_part, _)), Some(part)) = (&existing, &part) {
+        if job_part.as_str() != part {
+            reader.problem(
+                Some("part"),
+                format!(
+                    "Job {} is for part {job_part}. Choose that part, or give a new job id.",
+                    job.as_ref().map(JobId::as_str).unwrap_or("")
+                ),
+            );
+        }
+    }
+    section.facts.push(match (&job, &existing) {
+        (Some(job), Some((_, versions))) => {
+            fact("Records", format!("Version {} of job {job}", versions + 1))
+        }
+        (Some(job), None) => fact("Records", format!("A new job, {job}")),
+        _ => fact("Records", "A new job once the id is entered"),
+    });
+    section.fields = vec![
+        Field::text("job_id", "Job id").help("a to z, 0 to 9, - and _, up to 64 characters"),
+        Field::choice("part", "Part", part_choices),
+        Field::choice("revision", "Revision", revision_choices),
+    ];
+    let ok = reader.ok;
+    let result = match (ok, job, revision) {
+        (true, Some(job), Some(revision)) => Some(JobPart {
+            job,
+            revision,
+            existing: existing.map(|(_, n)| n),
+        }),
+        _ => None,
+    };
+    (section, result)
+}
+
+fn machine_section<'s>(
+    env: &EditorEnv,
+    draft: &Draft,
+    setups: &'s [Setup],
+    findings: &mut Vec<Finding>,
+) -> (Section, Option<(String, &'s Setup)>) {
+    let mut section = Section::new("machine", "Machine and controller");
+    section.note = Some("The machine profile, spindle limits, controller and spindle nose are not typed here. The hub offers those of job versions already imported for the chosen shop machine.".to_owned());
+    let mut reader = Reader::new(&draft.values, "machine", None, findings);
+    let machine_choices: Vec<Choice> = env
+        .machines
+        .iter()
+        .map(|m| {
+            let [x, y, z] = m.travel_mm;
+            choice(
+                m.name.clone(),
+                m.name.clone(),
+                Some(format!(
+                    "Travel {} by {} by {}; takes {}",
+                    mm_text(x),
+                    mm_text(y),
+                    mm_text(z),
+                    m.materials.iter().cloned().collect::<Vec<_>>().join(", ")
+                )),
+            )
+        })
+        .collect();
+    let machine_values: Vec<String> = env.machines.iter().map(|m| m.name.clone()).collect();
+    if env.shop.is_none() {
+        reader.problem(None, super::NO_SHOP.to_owned());
+    }
+    let machine = reader.choice("machine", "Shop machine", &machine_values);
+    let offered: Vec<&Setup> = setups
+        .iter()
+        .filter(|s| Some(&s.machine) == machine.as_ref())
+        .collect();
+    let setup_choices: Vec<Choice> = offered
+        .iter()
+        .map(|s| {
+            choice(
+                s.id.as_str(),
+                setup_title(&s.value),
+                Some(format!("As in version {} of job {}", s.from.1, s.from.0)),
+            )
+        })
+        .collect();
+    let mut setup = None;
+    if let Some(name) = &machine {
+        if offered.is_empty() {
+            reader.problem(
+                Some("setup"),
+                format!("No job version imported for {name} declares a machine profile and spindle nose, so there is no setup to offer for it yet. A job file for {name} has to be imported once."),
+            );
+        } else {
+            let values: Vec<String> = offered.iter().map(|s| s.id.as_str().to_owned()).collect();
+            if let Some(id) = reader.choice("setup", "Machine setup", &values) {
+                setup = offered.iter().copied().find(|s| s.id.as_str() == id);
+            }
+        }
+    }
+    if let Some(setup) = setup {
+        section.facts = setup_facts(&setup.value);
+    }
+    section.fields = vec![
+        Field::choice("machine", "Shop machine", machine_choices),
+        Field::choice("setup", "Machine setup", setup_choices),
+    ];
+    let result = match (reader.ok, machine, setup) {
+        (true, Some(machine), Some(setup)) => Some((machine, setup)),
+        _ => None,
+    };
+    (section, result)
+}
+
+struct WorkOffset {
+    code: String,
+    origin: [f64; 3],
+    x_axis: [f64; 3],
+    z_axis: [f64; 3],
+    home: [f64; 3],
+}
+
+fn work_offset_section(
+    draft: &Draft,
+    findings: &mut Vec<Finding>,
+) -> (Section, Option<WorkOffset>) {
+    let mut section = Section::new("work_offset", "Work offset");
+    section.note = Some("Where the part's coordinates sit on the machine, as the person at the machine sets them. Directions are in part coordinates.".to_owned());
+    section.facts.push(fact(
+        "Tool axis",
+        "+Z (0, 0, 1), the only axis the engine plans for",
+    ));
+    let mut reader = Reader::new(&draft.values, "work_offset", None, findings);
+    let code = reader.choice(
+        "work_coordinate_code",
+        "Work coordinate",
+        &words(&WORK_COORDINATES),
+    );
+    let origin = reader.xyz("origin", "Origin");
+    let x_axis = reader.xyz("x_axis", "X direction");
+    let z_axis = reader.xyz("z_axis", "Z direction");
+    let home = reader.xyz("home", "Home position");
+    let mut fields = vec![Field::choice(
+        "work_coordinate_code",
+        "Work coordinate",
+        choices(&WORK_COORDINATES),
+    )];
+    fields.extend(xyz("origin", "Origin", "mm"));
+    fields.extend(xyz("x_axis", "X direction", ""));
+    fields.extend(xyz("z_axis", "Z direction", ""));
+    fields.extend(xyz("home", "Home position", "mm"));
+    section.fields = fields;
+    let result = match (reader.ok, code, origin, x_axis, z_axis, home) {
+        (true, Some(code), Some(origin), Some(x_axis), Some(z_axis), Some(home)) => {
+            Some(WorkOffset {
+                code,
+                origin,
+                x_axis,
+                z_axis,
+                home,
+            })
+        }
+        _ => None,
+    };
+    (section, result)
+}
+
+struct Stock {
+    record: String,
+    inner: [[f64; 3]; 2],
+    outer: [[f64; 3]; 2],
+    divisions: [u32; 3],
+    refinement: Option<[f64; 2]>,
+    subdivisions: u32,
+    material: Option<Value>,
+}
+
+fn stock_section(
+    env: &EditorEnv,
+    draft: &Draft,
+    materials: &[Material],
+    findings: &mut Vec<Finding>,
+) -> (Section, Option<Stock>) {
+    let mut section = Section::new("stock", "Stock and grid");
+    section.note = Some("The blank is a stock record of the shop. Its size comes from the record; place its lower corner in part coordinates.".to_owned());
+    let mut reader = Reader::new(&draft.values, "stock", None, findings);
+    let records: Vec<(String, &super::StockRecord)> = env
+        .shop
+        .map(|shop| {
+            shop.jobs
+                .stock
+                .iter()
+                .map(|(id, record)| (id.as_str().to_owned(), record))
+                .collect()
+        })
+        .unwrap_or_default();
+    let stock_choices: Vec<Choice> = records
+        .iter()
+        .map(|(id, record)| {
+            choice(
+                id.clone(),
+                id.clone(),
+                Some(format!(
+                    "{}, {}",
+                    record.spec.material,
+                    record.spec.shape.text()
+                )),
+            )
+        })
+        .collect();
+    let values: Vec<String> = records.iter().map(|(id, _)| id.clone()).collect();
+    let chosen = reader.choice("stock", "Stock", &values);
+    let mut size = None;
+    if let Some((id, record)) = chosen
+        .as_ref()
+        .and_then(|c| records.iter().find(|(id, _)| id == c))
+    {
+        section
+            .facts
+            .push(fact("Material", record.spec.material.clone()));
+        section.facts.push(fact("Size", record.spec.shape.text()));
+        match &record.spec.shape {
+            StockShape::Box { size_mm: [x, y, z] } => size = Some([x.get(), y.get(), z.get()]),
+            StockShape::RoundBar { .. } => reader.problem(
+                Some("stock"),
+                format!(
+                    "Stock {id} is a round bar. The editor places box stock only; choose a box."
+                ),
+            ),
+        }
+    }
+    let corner = reader.xyz("corner", "Lower corner");
+    let margin = reader.number("inner_margin", "Inner margin");
+    if margin.is_some_and(|m| m < 0.0) {
+        reader.problem(
+            Some("inner_margin"),
+            "The inner margin cannot be below 0.".to_owned(),
+        );
+    }
+    let dx = reader.integer("divisions_x", "Grid divisions X", 1, u32::MAX);
+    let dy = reader.integer("divisions_y", "Grid divisions Y", 1, u32::MAX);
+    let dz = reader.integer("divisions_z", "Grid divisions Z", 1, u32::MAX);
+    if let (Some(x), Some(y), Some(z)) = (dx, dy, dz) {
+        let cells = u64::from(x)
+            .saturating_mul(u64::from(y))
+            .saturating_mul(u64::from(z));
+        if cells > GRID_CAP {
+            reader.problem(
+                Some("divisions_x"),
+                format!("The stock grid has {cells} cells ({x} by {y} by {z} divisions), over the cap of {GRID_CAP} a run allows. Coarsen the divisions."),
+            );
+        }
+    }
+    let refine = reader.toggle("refine");
+    let refinement = if refine {
+        let band = reader.number("band", "Refinement band");
+        let cell = reader.number("max_cell", "Largest refined cell");
+        band.zip(cell).map(|(b, c)| Some([b, c]))
+    } else {
+        Some(None)
+    };
+    let subdivisions = reader.integer(
+        "verification_subdivisions",
+        "Verification subdivisions",
+        1,
+        1024,
+    );
+    let material_values: Vec<String> = std::iter::once(NO_MATERIAL.to_owned())
+        .chain(materials.iter().map(|m| m.id.as_str().to_owned()))
+        .collect();
+    let material = reader
+        .choice("material", "Cutting data of the material", &material_values)
+        .map(|id| {
+            materials
+                .iter()
+                .find(|m| m.id.as_str() == id)
+                .map(|m| m.value.clone())
+        });
+    let material_choices: Vec<Choice> = std::iter::once(choice(
+        NO_MATERIAL,
+        "Not declared: cutting forces, power and torque are not checked",
+        None,
+    ))
+    .chain(materials.iter().map(|m| {
+        choice(
+            m.id.as_str(),
+            material_title(&m.value),
+            Some(format!("As in version {} of job {}", m.from.1, m.from.0)),
+        )
+    }))
+    .collect();
+    let mut fields = vec![Field::choice("stock", "Stock", stock_choices)];
+    fields.extend(xyz("corner", "Lower corner", "mm"));
+    fields.push(
+        Field::number("inner_margin", "Inner margin", "mm")
+            .help("How much smaller than its size the blank may be on every face. 0 for a blank cut exactly to size."),
+    );
+    for axis in ["x", "y", "z"] {
+        fields.push(
+            Field::integer(&format!("divisions_{axis}"), &axis.to_uppercase())
+                .row("Grid divisions"),
+        );
+    }
+    fields.push(Field::toggle(
+        "refine",
+        "Refine the grid near the finished part",
+    ));
+    if refine {
+        fields.push(Field::number("band", "Band", "mm").row("Refinement"));
+        fields.push(Field::number("max_cell", "Largest cell", "mm").row("Refinement"));
+    }
+    fields.push(
+        Field::integer("verification_subdivisions", "Verification subdivisions")
+            .help("1 to 1024. Each move is sampled this many times in verification."),
+    );
+    fields.push(Field::choice(
+        "material",
+        "Cutting data of the material",
+        material_choices,
+    ));
+    section.fields = fields;
+    let result = match (
+        reader.ok,
+        chosen,
+        size,
+        corner,
+        margin,
+        dx,
+        dy,
+        dz,
+        refinement,
+        subdivisions,
+        material,
+    ) {
+        (
+            true,
+            Some(record),
+            Some(size),
+            Some(c),
+            Some(m),
+            Some(x),
+            Some(y),
+            Some(z),
+            Some(refinement),
+            Some(subdivisions),
+            Some(material),
+        ) => {
+            let outer = [c, [c[0] + size[0], c[1] + size[1], c[2] + size[2]]];
+            let inner = [
+                [c[0] + m, c[1] + m, c[2] + m],
+                [outer[1][0] - m, outer[1][1] - m, outer[1][2] - m],
+            ];
+            Some(Stock {
+                record,
+                inner,
+                outer,
+                divisions: [x, y, z],
+                refinement,
+                subdivisions,
+                material,
+            })
+        }
+        _ => None,
+    };
+    (section, result)
+}
+
+struct Target {
+    inner: [[f64; 3]; 2],
+    outer: [[f64; 3]; 2],
+    check_leftover: bool,
+}
+
+fn target_section(draft: &Draft, findings: &mut Vec<Finding>) -> (Section, Option<Target>) {
+    let mut section = Section::new("target", "Finished part envelope");
+    section.note = Some("The protected box must not be touched by any tool. Stock left outside the outer box at the end is reported as leftover when that is checked.".to_owned());
+    let mut reader = Reader::new(&draft.values, "target", None, findings);
+    let inner_min = reader.xyz("inner_min", "Protected box lower corner");
+    let inner_max = reader.xyz("inner_max", "Protected box upper corner");
+    let outer_min = reader.xyz("outer_min", "Outer box lower corner");
+    let outer_max = reader.xyz("outer_max", "Outer box upper corner");
+    let check_leftover = reader.toggle("check_leftover");
+    let mut fields = Vec::new();
+    fields.extend(xyz("inner_min", "Protected box lower corner", "mm"));
+    fields.extend(xyz("inner_max", "Protected box upper corner", "mm"));
+    fields.extend(xyz("outer_min", "Outer box lower corner", "mm"));
+    fields.extend(xyz("outer_max", "Outer box upper corner", "mm"));
+    fields.push(Field::toggle(
+        "check_leftover",
+        "Report stock left outside the outer box",
+    ));
+    section.fields = fields;
+    let result = match (reader.ok, inner_min, inner_max, outer_min, outer_max) {
+        (true, Some(a), Some(b), Some(c), Some(d)) => Some(Target {
+            inner: [a, b],
+            outer: [c, d],
+            check_leftover,
+        }),
+        _ => None,
+    };
+    (section, result)
+}
+
+struct Fixture {
+    record: String,
+    frame: String,
+    min: [f64; 3],
+    max: [f64; 3],
+    allow_stock_contact: bool,
+}
+
+fn fixtures_section(
+    env: &EditorEnv,
+    draft: &Draft,
+    setup: Option<&Setup>,
+    findings: &mut Vec<Finding>,
+) -> (Section, Option<Vec<Fixture>>) {
+    let mut section = Section::new("fixtures", "Fixtures");
+    section.note = Some("Each fixture is a fixture record of the shop, with the box it fills in its frame. A job may have none.".to_owned());
+    let records: Vec<(String, &super::FixtureRecord)> = env
+        .shop
+        .map(|shop| {
+            shop.jobs
+                .fixtures
+                .iter()
+                .map(|(id, record)| (id.as_str().to_owned(), record))
+                .collect()
+        })
+        .unwrap_or_default();
+    let values: Vec<String> = records.iter().map(|(id, _)| id.clone()).collect();
+    let record_choices: Vec<Choice> = records
+        .iter()
+        .map(|(id, record)| {
+            choice(
+                id.clone(),
+                id.clone(),
+                Some(format!(
+                    "{}: {}",
+                    record.spec.kind.title(),
+                    record.spec.description
+                )),
+            )
+        })
+        .collect();
+    let frames = frames(setup);
+    let frame_values: Vec<String> = frames.iter().map(|(v, _)| v.clone()).collect();
+    let frame_choices: Vec<Choice> = frames
+        .iter()
+        .map(|(v, t)| choice(v.clone(), t.clone(), None))
+        .collect();
+    let mut items = Vec::new();
+    let mut out = Vec::new();
+    let mut ok = true;
+    let mut seen = BTreeMap::new();
+    for (index, item) in draft.fixtures.iter().enumerate() {
+        let mut reader = Reader::new(&item.values, "fixtures", Some(index), findings);
+        let record = reader.choice("record", "Fixture record", &values);
+        if let Some(record) = &record {
+            if let Some(first) = seen.insert(record.clone(), index) {
+                reader.problem(
+                    Some("record"),
+                    format!(
+                        "Fixture {record} is already fixture {}. Name each fixture once.",
+                        first + 1
+                    ),
+                );
+            }
+        }
+        let frame = reader.choice("frame", "Frame", &frame_values);
+        let min = reader.xyz("min", "Lower corner");
+        let max = reader.xyz("max", "Upper corner");
+        let allow = reader.toggle("allow_stock_contact");
+        ok &= reader.ok;
+        if let (Some(record), Some(frame), Some(min), Some(max)) = (record, frame, min, max) {
+            out.push(Fixture {
+                record,
+                frame,
+                min,
+                max,
+                allow_stock_contact: allow,
+            });
+        }
+        let mut fields = vec![
+            Field::choice("record", "Fixture record", record_choices.clone()),
+            Field::choice("frame", "Frame", frame_choices.clone()),
+        ];
+        fields.extend(xyz("min", "Lower corner", "mm"));
+        fields.extend(xyz("max", "Upper corner", "mm"));
+        fields.push(Field::toggle(
+            "allow_stock_contact",
+            "The stock may touch it",
+        ));
+        items.push(Item {
+            title: format!("Fixture {}", index + 1),
+            fields,
+            facts: Vec::new(),
+            rows: None,
+        });
+    }
+    section.list = Some(ListForm {
+        add_title: "Add a fixture",
+        remove_title: "Remove this fixture",
+        max: MAX_DRAFT_FIXTURES,
+        empty: "No fixtures. Add each piece of workholding the tool could reach.",
+        items,
+    });
+    (section, ok.then_some(out))
+}
+
+struct Tool {
+    assembly: String,
+    station: u32,
+    sections: Vec<[f64; 4]>,
+}
+
+const SECTION_COLUMNS: [(&str, &str, Option<&str>); 4] = [
+    ("length", "Length", Some("mm")),
+    ("diameter", "Diameter", Some("mm")),
+    ("youngs_modulus", "Young's modulus", Some("GPa")),
+    ("poissons_ratio", "Poisson's ratio", None),
+];
+
+fn nose_of(setup: &Setup) -> Option<ToolSegment> {
+    let points = setup.value.get("spindle_nose_mm")?.as_array()?;
+    let profile = points
+        .iter()
+        .map(|p| {
+            Some(ProfilePoint {
+                z_mm: p.get("z_mm")?.as_f64()?,
+                radius_mm: p.get("radius_mm")?.as_f64()?,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(ToolSegment { profile })
+}
+
+fn read_rows(
+    item: &DraftItem,
+    section: &'static str,
+    index: usize,
+    what: &str,
+    columns: &[&str],
+    findings: &mut Vec<Finding>,
+) -> Option<Vec<Vec<f64>>> {
+    let mut ok = true;
+    let mut out = Vec::new();
+    if item.rows.len() > MAX_DRAFT_ROWS {
+        findings.push(Finding {
+            section,
+            item: Some(index),
+            field: Some("rows".to_owned()),
+            text: format!(
+                "There are {} {what}s; at most {MAX_DRAFT_ROWS} are allowed.",
+                item.rows.len()
+            ),
+        });
+        return None;
+    }
+    for (row_index, row) in item.rows.iter().enumerate() {
+        let mut values = Vec::new();
+        for (column, label) in columns.iter().enumerate() {
+            let text = row.get(column).map(|t| t.trim()).unwrap_or("");
+            match text.parse::<f64>() {
+                Ok(value) if value.is_finite() && !text.is_empty() => {
+                    values.push(if value == 0.0 { 0.0 } else { value })
+                }
+                _ => {
+                    ok = false;
+                    findings.push(Finding {
+                        section,
+                        item: Some(index),
+                        field: Some("rows".to_owned()),
+                        text: if text.is_empty() {
+                            format!("Enter the {label} of {what} {}.", row_index + 1)
+                        } else {
+                            format!(
+                                "The {label} of {what} {} reads \"{text}\", which is not a number.",
+                                row_index + 1
+                            )
+                        },
+                    });
+                }
+            }
+        }
+        out.push(values);
+    }
+    ok.then_some(out)
+}
+
+fn tools_section(
+    env: &EditorEnv,
+    draft: &Draft,
+    setup: Option<&Setup>,
+    findings: &mut Vec<Finding>,
+) -> (Section, Option<Vec<Tool>>) {
+    let mut section = Section::new("tools", "Tools");
+    section.note = Some("Each tool is an assembly of the shop's tool library, on the station the job expects. Structural sections are needed only for a deflection limit.".to_owned());
+    let assemblies: Vec<(String, String)> = env
+        .shop
+        .map(|shop| {
+            shop.tooling
+                .assemblies
+                .iter()
+                .filter(|(_, record)| record.dismantled.is_none())
+                .map(|(id, record)| {
+                    let cutter = shop.tooling.cutters.get(&record.spec.cutter);
+                    let detail = match cutter {
+                        Some(cutter) => format!(
+                            "{} {}, {} flutes, in holder {}",
+                            cutter.spec.kind.as_str(),
+                            mm_text(cutter.spec.diameter_mm.get()),
+                            cutter.spec.flutes,
+                            record.spec.holder
+                        ),
+                        None => format!("cutter {}", record.spec.cutter),
+                    };
+                    let loaded = match &record.loaded {
+                        Some(loading) => {
+                            format!("; in {} station {} now", loading.machine, loading.station)
+                        }
+                        None => String::new(),
+                    };
+                    (id.as_str().to_owned(), format!("{detail}{loaded}"))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let values: Vec<String> = assemblies.iter().map(|(id, _)| id.clone()).collect();
+    let assembly_choices: Vec<Choice> = assemblies
+        .iter()
+        .map(|(id, detail)| choice(id.clone(), id.clone(), Some(detail.clone())))
+        .collect();
+    let nose = setup.and_then(nose_of);
+    let mut items = Vec::new();
+    let mut out = Vec::new();
+    let mut ok = true;
+    let mut seen_assembly = BTreeMap::new();
+    let mut seen_station = BTreeMap::new();
+    if draft.tools.len() > MAX_LIBRARY_TOOLS {
+        ok = false;
+        findings.push(Finding {
+            section: "tools",
+            item: None,
+            field: None,
+            text: format!(
+                "There are {} tools; at most {MAX_LIBRARY_TOOLS} are allowed.",
+                draft.tools.len()
+            ),
+        });
+    }
+    if draft.tools.is_empty() {
+        ok = false;
+        findings.push(Finding {
+            section: "tools",
+            item: None,
+            field: None,
+            text: "Add at least one tool.".to_owned(),
+        });
+    }
+    for (index, item) in draft.tools.iter().enumerate() {
+        let mut reader = Reader::new(&item.values, "tools", Some(index), findings);
+        let assembly = reader.choice("assembly", "Tool assembly", &values);
+        let station = reader.integer("station", "Station", 1, u32::MAX);
+        if let Some(assembly) = &assembly {
+            if let Some(first) = seen_assembly.insert(assembly.clone(), index) {
+                reader.problem(
+                    Some("assembly"),
+                    format!(
+                        "Assembly {assembly} is already tool {}. Name each assembly once.",
+                        first + 1
+                    ),
+                );
+            }
+        }
+        if let Some(station) = station {
+            if let Some(first) = seen_station.insert(station, index) {
+                reader.problem(
+                    Some("station"),
+                    format!("Station {station} is already used by tool {}. Give each tool its own station.", first + 1),
+                );
+            }
+        }
+        if let (Some(assembly), Some(station), Some(shop)) = (&assembly, station, env.shop) {
+            if let Ok(id) = ToolAssemblyId::parse(assembly) {
+                if let Err(error) = library_entry(shop, &id, station) {
+                    reader.problem(Some("assembly"), sentence(&error));
+                } else if let Some(nose) = &nose {
+                    if let Err(error) = shop.tooling.engine_tool(&id, nose) {
+                        reader.problem(Some("assembly"), sentence(&error));
+                    }
+                }
+            }
+        }
+        ok &= reader.ok;
+        let labels: Vec<&str> = SECTION_COLUMNS.iter().map(|(_, label, _)| *label).collect();
+        let rows = read_rows(item, "tools", index, "section", &labels, findings);
+        ok &= rows.is_some();
+        if let (Some(assembly), Some(station), Some(rows)) = (assembly.clone(), station, rows) {
+            out.push(Tool {
+                assembly,
+                station,
+                sections: rows.into_iter().map(|r| [r[0], r[1], r[2], r[3]]).collect(),
+            });
+        }
+        let title = match (&assembly, station) {
+            (Some(assembly), Some(station)) => format!("Tool {}: T{station} {assembly}", index + 1),
+            _ => format!("Tool {}", index + 1),
+        };
+        items.push(Item {
+            title,
+            fields: vec![
+                Field::choice("assembly", "Tool assembly", assembly_choices.clone()),
+                Field::integer("station", "Station")
+                    .help("The tool number the program calls, and the station it must be loaded in"),
+            ],
+            facts: Vec::new(),
+            rows: Some(Rows {
+                key: "sections",
+                title: "Structural sections",
+                add_title: "Add a section",
+                columns: SECTION_COLUMNS
+                    .iter()
+                    .map(|(key, label, unit)| Column {
+                        key,
+                        label,
+                        unit: *unit,
+                    })
+                    .collect(),
+                max: MAX_DRAFT_ROWS,
+                help: Some("From the gauge line down. Needed only when an operation sets a deflection limit."),
+            }),
+        });
+    }
+    section.list = Some(ListForm {
+        add_title: "Add a tool",
+        remove_title: "Remove this tool",
+        max: MAX_LIBRARY_TOOLS,
+        empty: "No tools. Add each tool assembly the operations use.",
+        items,
+    });
+    (section, ok.then_some(out))
+}
+
+/// An error as a sentence for people.
+fn sentence(error: &Error) -> String {
+    let text = error.to_string();
+    let mut chars = text.chars();
+    let mut out = match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect::<String>(),
+        None => String::new(),
+    };
+    if !out.ends_with('.') {
+        out.push('.');
+    }
+    out
+}
+
+struct Operation {
+    id: String,
+    tool: String,
+    source: String,
+    rpm: f64,
+    feed: f64,
+    plunge: f64,
+    deflection: Option<f64>,
+    heights: [f64; 3],
+    strategy: Value,
+}
+
+fn operation_fields(kind: Option<&str>, tool_choices: &[Choice]) -> (Vec<Field>, Option<Rows>) {
+    let mut fields = vec![
+        Field::text("id", "Operation id").help("a to z, A to Z, 0 to 9, -, _ and ., up to 64 characters"),
+        Field::choice("tool", "Tool", tool_choices.to_vec()),
+        Field::choice("kind", "Strategy", choices(&STRATEGIES)),
+        Field::choice("source", "Cutting data from", choices(&SOURCES)),
+        Field::number("spindle_rpm", "Spindle speed", "rpm").row("Cutting"),
+        Field::number("feed", "Feed", "mm/min").row("Cutting"),
+        Field::number("plunge_feed", "Plunge feed", "mm/min").row("Cutting"),
+        Field::number("max_deflection", "Deflection limit", "mm")
+            .optional()
+            .help("Leave blank to not check deflection. A limit needs the tool's structural sections and the material's cutting data."),
+        Field::number("top_z", "Top", "mm").row("Heights"),
+        Field::number("retract_z", "Retract", "mm").row("Heights"),
+        Field::number("clearance_z", "Clearance", "mm").row("Heights"),
+    ];
+    let mut rows = None;
+    match kind {
+        Some("face") => {
+            fields.extend(xy("min", "Area lower corner"));
+            fields.extend(xy("max", "Area upper corner"));
+            fields.push(Field::number("bottom_z", "Bottom", "mm").row("Depth"));
+            fields.push(Field::number("max_stepdown", "Step-down", "mm").row("Depth"));
+            fields.push(Field::number("stepover", "Step-over", "mm").row("Passes"));
+            fields.push(Field::number("overhang", "Overhang", "mm").row("Passes"));
+        }
+        Some("pocket_rect") | Some("contour_rect") => {
+            let (low, high) = if kind == Some("pocket_rect") {
+                ("Pocket lower corner", "Pocket upper corner")
+            } else {
+                ("Boss lower corner", "Boss upper corner")
+            };
+            fields.extend(xy("min", low));
+            fields.extend(xy("max", high));
+            fields.push(Field::number("bottom_z", "Bottom", "mm").row("Depth"));
+            fields.push(Field::number("max_stepdown", "Step-down", "mm").row("Depth"));
+            fields.push(Field::number("stepover", "Step-over", "mm").row("Passes"));
+            if kind == Some("contour_rect") {
+                fields.push(Field::integer("passes", "Radial passes").row("Passes"));
+            }
+            fields.push(Field::number("radial_stock", "Radial", "mm").row("Stock to leave"));
+            fields.push(Field::number("axial_stock", "Axial", "mm").row("Stock to leave"));
+            fields.push(Field::choice(
+                "direction",
+                "Direction",
+                choices(&DIRECTIONS),
+            ));
+        }
+        Some("drill") => {
+            fields.push(Field::number("bottom_z", "Bottom", "mm").row("Depth"));
+            fields.push(
+                Field::number("peck_depth", "Peck depth", "mm")
+                    .row("Depth")
+                    .optional()
+                    .help("Leave blank to drill in one pass"),
+            );
+            fields.push(Field::choice("retract", "Retract", choices(&RETRACTS)));
+            fields.push(
+                Field::number("retract_feed", "Retract feed", "mm/min")
+                    .optional()
+                    .help("Needed for a retract at a feed"),
+            );
+            rows = Some(Rows {
+                key: "holes",
+                title: "Holes",
+                add_title: "Add a hole",
+                columns: vec![
+                    Column {
+                        key: "x",
+                        label: "X",
+                        unit: Some("mm"),
+                    },
+                    Column {
+                        key: "y",
+                        label: "Y",
+                        unit: Some("mm"),
+                    },
+                ],
+                max: MAX_DRAFT_ROWS,
+                help: Some("Hole centres in part coordinates, in the order they are drilled"),
+            });
+        }
+        _ => {}
+    }
+    (fields, rows)
+}
+
+fn strategy(kind: &str, reader: &mut Reader, item: &DraftItem, index: usize) -> Option<Value> {
+    match kind {
+        "face" => {
+            let min = reader.xy("min", "Area lower corner");
+            let max = reader.xy("max", "Area upper corner");
+            let bottom = reader.number("bottom_z", "Bottom");
+            let stepdown = reader.number("max_stepdown", "Step-down");
+            let stepover = reader.number("stepover", "Step-over");
+            let overhang = reader.number("overhang", "Overhang");
+            Some(json!({
+                "kind": "face",
+                "min_xy_mm": min?,
+                "max_xy_mm": max?,
+                "bottom_z_mm": bottom?,
+                "max_stepdown_mm": stepdown?,
+                "stepover_mm": stepover?,
+                "overhang_mm": overhang?,
+            }))
+        }
+        "pocket_rect" | "contour_rect" => {
+            let pocket = kind == "pocket_rect";
+            let (low, high) = if pocket {
+                ("Pocket lower corner", "Pocket upper corner")
+            } else {
+                ("Boss lower corner", "Boss upper corner")
+            };
+            let min = reader.xy("min", low);
+            let max = reader.xy("max", high);
+            let bottom = reader.number("bottom_z", "Bottom");
+            let stepdown = reader.number("max_stepdown", "Step-down");
+            let stepover = reader.number("stepover", "Step-over");
+            let passes = if pocket {
+                Some(0)
+            } else {
+                reader.integer("passes", "Radial passes", 1, 1024)
+            };
+            let radial = reader.number("radial_stock", "Radial stock to leave");
+            let axial = reader.number("axial_stock", "Axial stock to leave");
+            let direction = reader.choice("direction", "Direction", &words(&DIRECTIONS));
+            let (min, max, bottom, stepdown, stepover, passes, radial, axial, direction) = (
+                min?, max?, bottom?, stepdown?, stepover?, passes?, radial?, axial?, direction?,
+            );
+            Some(if pocket {
+                json!({
+                    "kind": "pocket_rect",
+                    "min_xy_mm": min,
+                    "max_xy_mm": max,
+                    "bottom_z_mm": bottom,
+                    "max_stepdown_mm": stepdown,
+                    "stepover_mm": stepover,
+                    "radial_stock_to_leave_mm": radial,
+                    "axial_stock_to_leave_mm": axial,
+                    "direction": direction,
+                })
+            } else {
+                json!({
+                    "kind": "contour_rect",
+                    "boss_min_xy_mm": min,
+                    "boss_max_xy_mm": max,
+                    "bottom_z_mm": bottom,
+                    "max_stepdown_mm": stepdown,
+                    "radial_offset_passes": passes,
+                    "stepover_mm": stepover,
+                    "radial_stock_to_leave_mm": radial,
+                    "axial_stock_to_leave_mm": axial,
+                    "direction": direction,
+                })
+            })
+        }
+        "drill" => {
+            let bottom = reader.number("bottom_z", "Bottom");
+            let peck = reader.optional_number("peck_depth", "Peck depth");
+            let retract = reader.choice("retract", "Retract", &words(&RETRACTS));
+            let retract = match retract.as_deref() {
+                Some("feed") => reader
+                    .number("retract_feed", "Retract feed")
+                    .map(|feed| json!({"mode": "feed", "feed_mm_min": feed})),
+                Some(_) => Some(json!({"mode": "rapid"})),
+                None => None,
+            };
+            let holes = read_rows(
+                item,
+                "operations",
+                index,
+                "hole",
+                &["X", "Y"],
+                reader.findings,
+            );
+            if holes.is_none() {
+                reader.ok = false;
+            }
+            if holes.as_ref().is_some_and(Vec::is_empty) {
+                reader.problem(Some("rows"), "Add at least one hole.".to_owned());
+            }
+            let mut strategy = json!({
+                "kind": "drill",
+                "holes_xy_mm": holes?,
+                "bottom_z_mm": bottom?,
+                "retract": retract?,
+            });
+            if let (Some(Some(peck)), Value::Object(object)) = (peck, &mut strategy) {
+                object.insert("peck_depth_mm".to_owned(), json!(peck));
+            }
+            peck?;
+            Some(strategy)
+        }
+        _ => None,
+    }
+}
+
+fn operations_section(
+    draft: &Draft,
+    tools: &[(String, Option<u32>)],
+    findings: &mut Vec<Finding>,
+) -> (Section, Option<Vec<Operation>>) {
+    let mut section = Section::new("operations", "Operations");
+    section.note = Some("In the order they run. Each names one of the job's tools, its strategy and its cutting numbers; the engine checks them against the spindle and the tool when the draft is checked.".to_owned());
+    let tool_values: Vec<String> = tools.iter().map(|(a, _)| a.clone()).collect();
+    let tool_choices: Vec<Choice> = tools
+        .iter()
+        .map(|(assembly, station)| {
+            let title = match station {
+                Some(station) => format!("T{station} {assembly}"),
+                None => assembly.clone(),
+            };
+            choice(assembly.clone(), title, None)
+        })
+        .collect();
+    let mut items = Vec::new();
+    let mut out = Vec::new();
+    let mut ok = true;
+    let mut seen = BTreeMap::new();
+    if draft.operations.is_empty() {
+        ok = false;
+        findings.push(Finding {
+            section: "operations",
+            item: None,
+            field: None,
+            text: "Add at least one operation.".to_owned(),
+        });
+    }
+    for (index, item) in draft.operations.iter().enumerate() {
+        let mut reader = Reader::new(&item.values, "operations", Some(index), findings);
+        let id = reader.text("id", "Operation id");
+        if let Some(id) = &id {
+            if let Some(first) = seen.insert(id.clone(), index) {
+                reader.problem(
+                    Some("id"),
+                    format!(
+                        "Operation {} is already named {id}. Give each operation its own id.",
+                        first + 1
+                    ),
+                );
+            }
+        }
+        let tool = if tool_values.is_empty() {
+            reader.problem(Some("tool"), "Add a tool to the job first.".to_owned());
+            None
+        } else {
+            reader.choice("tool", "Tool", &tool_values)
+        };
+        let kind = reader.choice("kind", "Strategy", &words(&STRATEGIES));
+        let source = reader.choice("source", "Cutting data from", &words(&SOURCES));
+        let rpm = reader.number("spindle_rpm", "Spindle speed");
+        let feed = reader.number("feed", "Feed");
+        let plunge = reader.number("plunge_feed", "Plunge feed");
+        let deflection = reader.optional_number("max_deflection", "Deflection limit");
+        let top = reader.number("top_z", "Top height");
+        let retract = reader.number("retract_z", "Retract height");
+        let clearance = reader.number("clearance_z", "Clearance height");
+        let strategy = kind
+            .as_deref()
+            .and_then(|kind| strategy(kind, &mut reader, item, index));
+        ok &= reader.ok;
+        if let (
+            true,
+            Some(id),
+            Some(tool),
+            Some(source),
+            Some(rpm),
+            Some(feed),
+            Some(plunge),
+            Some(deflection),
+            Some(top),
+            Some(retract),
+            Some(clearance),
+            Some(strategy),
+        ) = (
+            reader.ok,
+            id.clone(),
+            tool,
+            source,
+            rpm,
+            feed,
+            plunge,
+            deflection,
+            top,
+            retract,
+            clearance,
+            strategy,
+        ) {
+            out.push(Operation {
+                id,
+                tool,
+                source,
+                rpm,
+                feed,
+                plunge,
+                deflection,
+                heights: [clearance, retract, top],
+                strategy,
+            });
+        }
+        let (fields, rows) = operation_fields(kind.as_deref(), &tool_choices);
+        let kind_title = STRATEGIES
+            .iter()
+            .find(|(value, _)| Some(*value) == kind.as_deref())
+            .map(|(_, title)| *title);
+        let title = match (&id, kind_title) {
+            (Some(id), Some(kind)) => {
+                format!("Operation {}: {id}, {}", index + 1, in_sentence(kind))
+            }
+            (Some(id), None) => format!("Operation {}: {id}", index + 1),
+            _ => format!("Operation {}", index + 1),
+        };
+        items.push(Item {
+            title,
+            fields,
+            facts: Vec::new(),
+            rows,
+        });
+    }
+    section.list = Some(ListForm {
+        add_title: "Add an operation",
+        remove_title: "Remove this operation",
+        max: MAX_DRAFT_OPERATIONS,
+        empty: "No operations. Add the first one.",
+        items,
+    });
+    (section, ok.then_some(out))
+}
+
+// ---------------------------------------------------------------------------
+// The job file
+
+fn pair(a: [f64; 3], b: [f64; 3]) -> Value {
+    json!([a, b])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compose(
+    tenant: &TenantId,
+    job: &JobPart,
+    machine: &str,
+    setup: &Setup,
+    offset: &WorkOffset,
+    stock: &Stock,
+    target: &Target,
+    fixtures: &[Fixture],
+    tools: &[Tool],
+    operations: &[Operation],
+) -> Result<Vec<u8>> {
+    let mut dialect = setup.value.get("dialect").cloned().unwrap_or(Value::Null);
+    if let Value::Object(object) = &mut dialect {
+        object.insert("work_coordinate_code".to_owned(), json!(offset.code));
+    }
+    let mut stock_value = json!({
+        "record_id": stock.record,
+        "shape": {"kind": "box", "inner": pair(stock.inner[0], stock.inner[1]), "outer": pair(stock.outer[0], stock.outer[1])},
+        "divisions": stock.divisions,
+    });
+    if let (Some([band, cell]), Value::Object(object)) = (stock.refinement, &mut stock_value) {
+        object.insert(
+            "refinement".to_owned(),
+            json!({"band_mm": band, "max_cell_mm": cell}),
+        );
+    }
+    let fixtures: Vec<Value> = fixtures
+        .iter()
+        .map(|f| {
+            json!({
+                "record_id": f.record,
+                "frame": frame_value(&f.frame),
+                "min_mm": f.min,
+                "max_mm": f.max,
+                "allow_stock_contact": f.allow_stock_contact,
+            })
+        })
+        .collect();
+    let operations: Vec<Value> = operations
+        .iter()
+        .map(|op| {
+            let mut cutting = json!({
+                "source": op.source,
+                "spindle_rpm": op.rpm,
+                "feed_mm_min": op.feed,
+                "plunge_feed_mm_min": op.plunge,
+            });
+            if let (Some(limit), Value::Object(object)) = (op.deflection, &mut cutting) {
+                object.insert("max_deflection_mm".to_owned(), json!(limit));
+            }
+            json!({
+                "id": op.id,
+                "tool_record_id": op.tool,
+                "cutting": cutting,
+                "heights": {"clearance_z_mm": op.heights[0], "retract_z_mm": op.heights[1], "top_z_mm": op.heights[2]},
+                "strategy": op.strategy,
+            })
+        })
+        .collect();
+    let mut manifest = json!({
+        "tenant": tenant,
+        "job_id": job.job,
+        "revision": job.revision,
+        "machine_profile_id": setup.value.get("machine_profile_id"),
+        "machine_profile_version": setup.value.get("machine_profile_version"),
+        "machine_profile": setup.value.get("machine_profile"),
+        "spindle_limits": setup.value.get("spindle_limits"),
+        "dialect": dialect,
+        "work_offset": {"origin_mm": offset.origin, "x_axis": offset.x_axis, "z_axis": offset.z_axis},
+        "stock": stock_value,
+        "target": {"inner": pair(target.inner[0], target.inner[1]), "outer": pair(target.outer[0], target.outer[1]), "check_leftover": target.check_leftover},
+        "fixtures": fixtures,
+        "tools": [],
+        "home_position_part_mm": offset.home,
+        "tool_axis_part": [0.0, 0.0, 1.0],
+        "verification_subdivisions": stock.subdivisions,
+        "operations": operations,
+    });
+    if let (Some(material), Value::Object(object)) = (&stock.material, &mut manifest) {
+        object.insert("material_cutting".to_owned(), material.clone());
+    }
+    let library: Vec<Value> = tools
+        .iter()
+        .map(|tool| {
+            let mut value = json!({"assembly": tool.assembly, "station": tool.station});
+            if !tool.sections.is_empty() {
+                if let Value::Object(object) = &mut value {
+                    object.insert(
+                        "structural_sections".to_owned(),
+                        tool.sections
+                            .iter()
+                            .map(|[l, d, e, p]| {
+                                json!({"length_mm": l, "diameter_mm": d, "youngs_modulus_gpa": e, "poissons_ratio": p})
+                            })
+                            .collect(),
+                    );
+                }
+            }
+            value
+        })
+        .collect();
+    let file = json!({
+        "format": JOB_FILE_FORMAT,
+        "machine": machine,
+        "spindle_nose_mm": setup.value.get("spindle_nose_mm"),
+        "library_tools": library,
+        "manifest": manifest,
+    });
+    canonical::to_bytes(&file)
+}
+
+/// The import's own checks on job file bytes, before anything is recorded:
+/// the same ones `job.import` runs. Gives the resolved manifest.
+pub struct ImportCheck {
+    pub file: JobFile,
+    pub summary: ManifestSummary,
+    pub resolved: Vec<u8>,
+}
+
+/// Reads job file bytes as `job.import` does. `Ok(None)` when the file names
+/// a shop machine and no shop is set.
+pub fn check_import(
+    cam: &dyn CamEngine,
+    tenant: &TenantId,
+    state: &TenantState,
+    shop: Option<&TenantState>,
+    bytes: &[u8],
+) -> Result<Option<ImportCheck>> {
+    let file = JobFile::parse(bytes)?;
+    let summary = cam.read(&file.manifest)?;
+    if &summary.tenant != tenant {
+        return Err(Error::invalid(
+            "job manifest",
+            format!(
+                "its tenant is {}, not {tenant}; a job is imported into the tenant it names",
+                summary.tenant
+            ),
+        ));
+    }
+    if !state.revisions.contains_key(&summary.revision) {
+        return Err(Error::not_found("revision", &summary.revision));
+    }
+    file.check_against(&summary)?;
+    let resolution = match (&file.machine, shop) {
+        (None, _) => super::Resolution::default(),
+        (Some(_), None) => return Ok(None),
+        (Some(_), Some(shop)) => file.resolve_library(shop)?,
+    };
+    let resolved = cam.resolve(&file.manifest, &resolution.tools)?;
+    Ok(Some(ImportCheck {
+        file,
+        summary,
+        resolved,
+    }))
+}
+
+/// Where an import refusal belongs, by what it names.
+fn import_section(error: &Error) -> &'static str {
+    let what = match error {
+        Error::Invalid { what, .. } | Error::NotFound { what, .. } => *what,
+        _ => "",
+    };
+    match what {
+        "machine profile" | "spindle nose" => "machine",
+        "tool assembly" | "library tools" | "cutter" | "holder" | "cutter serial" | "station" => {
+            "tools"
+        }
+        "stock id" => "stock",
+        "fixture id" => "fixtures",
+        _ => "job",
+    }
+}
+
+/// The draft key an operation's manifest field is shown against.
+fn operation_key(field: &str) -> &'static str {
+    match field {
+        "spindle_rpm" => "spindle_rpm",
+        "plunge_feed_mm_min" => "plunge_feed",
+        "feed_mm_min" => "feed",
+        "max_deflection_mm" => "max_deflection",
+        "heights" | "top_z_mm" | "retract_z_mm" | "clearance_z_mm" => "top_z",
+        "bottom_z_mm" => "bottom_z",
+        "max_stepdown_mm" => "max_stepdown",
+        "stepover_mm" => "stepover",
+        "overhang_mm" => "overhang",
+        "min_xy_mm" | "boss_min_xy_mm" | "max_xy_mm" | "boss_max_xy_mm" => "min_x",
+        "radial_offset_passes" => "passes",
+        "stock_to_leave" | "radial_stock_to_leave_mm" => "radial_stock",
+        "axial_stock_to_leave_mm" => "axial_stock",
+        "peck_depth_mm" => "peck_depth",
+        "retract" => "retract",
+        "holes" => "rows",
+        "tool_record_id" => "tool",
+        "id" => "id",
+        _ => "kind",
+    }
+}
+
+fn place_problem(problem: ManifestProblem, draft: &Draft, findings: &mut Vec<Finding>) {
+    let find = |list: &[DraftItem], key: &str, value: &str| {
+        list.iter()
+            .position(|item| item.values.get(key).map(|v| v.trim()) == Some(value))
+    };
+    let (section, item, field) = match &problem.place {
+        ProblemPlace::Job => ("job", None, None),
+        ProblemPlace::Setup => ("machine", None, Some("setup")),
+        ProblemPlace::WorkOffset => ("work_offset", None, None),
+        ProblemPlace::Home => ("work_offset", None, Some("home_z")),
+        ProblemPlace::Stock => ("stock", None, None),
+        ProblemPlace::Subdivisions => ("stock", None, Some("verification_subdivisions")),
+        ProblemPlace::Material => ("stock", None, Some("material")),
+        ProblemPlace::Fixture(id) => ("fixtures", find(&draft.fixtures, "record", id), None),
+        ProblemPlace::Tool(id) => ("tools", find(&draft.tools, "assembly", id), None),
+        ProblemPlace::Operations => ("operations", None, None),
+        ProblemPlace::Operation { id, field } => {
+            let item = find(&draft.operations, "id", id);
+            (
+                "operations",
+                item,
+                item.and(field.as_deref().map(operation_key)),
+            )
+        }
+    };
+    findings.push(Finding {
+        section,
+        item,
+        field: field.map(str::to_owned),
+        text: problem.text,
+    });
+}
+
+/// The editor's answer for a draft: the form, every problem against its
+/// field, and, when nothing is wrong, the job file that recording sends to
+/// `job.import`.
+pub fn answer(env: &EditorEnv, draft: &Draft, notes: Vec<String>) -> Result<ToolResult> {
+    if draft.format != DRAFT_FORMAT {
+        return Err(Error::invalid(
+            "job draft",
+            format!(
+                "its format is {:?}, and only {DRAFT_FORMAT} is read",
+                draft.format
+            ),
+        ));
+    }
+    if draft.fixtures.len() > MAX_DRAFT_FIXTURES {
+        return Err(Error::invalid(
+            "job draft",
+            format!(
+                "it has {} fixtures; at most {MAX_DRAFT_FIXTURES} are allowed",
+                draft.fixtures.len()
+            ),
+        ));
+    }
+    if draft.operations.len() > MAX_DRAFT_OPERATIONS {
+        return Err(Error::invalid(
+            "job draft",
+            format!(
+                "it has {} operations; at most {MAX_DRAFT_OPERATIONS} are allowed",
+                draft.operations.len()
+            ),
+        ));
+    }
+    let setups = setups(env)?;
+    let materials = materials(env)?;
+    let mut findings = Vec::new();
+    let (job_form, job) = job_section(env, draft, &mut findings);
+    let (machine_form, machine) = machine_section(env, draft, &setups, &mut findings);
+    let setup = machine.as_ref().map(|(_, setup)| *setup);
+    let (offset_form, offset) = work_offset_section(draft, &mut findings);
+    let (stock_form, stock) = stock_section(env, draft, &materials, &mut findings);
+    let (target_form, target) = target_section(draft, &mut findings);
+    let (fixtures_form, fixtures) = fixtures_section(env, draft, setup, &mut findings);
+    let (tools_form, tools) = tools_section(env, draft, setup, &mut findings);
+    let tool_names: Vec<(String, Option<u32>)> = draft
+        .tools
+        .iter()
+        .filter_map(|item| {
+            let assembly = item.values.get("assembly")?.trim();
+            (!assembly.is_empty()).then(|| {
+                (
+                    assembly.to_owned(),
+                    item.values
+                        .get("station")
+                        .and_then(|s| s.trim().parse().ok()),
+                )
+            })
+        })
+        .collect();
+    let (operations_form, operations) = operations_section(draft, &tool_names, &mut findings);
+    let sections = vec![
+        job_form,
+        machine_form,
+        offset_form,
+        stock_form,
+        target_form,
+        fixtures_form,
+        tools_form,
+        operations_form,
+    ];
+
+    let mut job_file = None;
+    let mut compiled = None;
+    if let (
+        Some(job),
+        Some((machine, setup)),
+        Some(offset),
+        Some(stock),
+        Some(target),
+        Some(fixtures),
+        Some(tools),
+        Some(operations),
+    ) = (
+        &job,
+        &machine,
+        &offset,
+        &stock,
+        &target,
+        &fixtures,
+        &tools,
+        &operations,
+    ) {
+        if findings.is_empty() {
+            let bytes = compose(
+                env.tenant, job, machine, setup, offset, stock, target, fixtures, tools, operations,
+            )?;
+            if bytes.len() > MAX_JOB_FILE_BYTES {
+                findings.push(Finding {
+                    section: "job",
+                    item: None,
+                    field: None,
+                    text: format!("The job file would be {} bytes, more than the {MAX_JOB_FILE_BYTES} byte limit. Use fewer holes or operations.", bytes.len()),
+                });
+            } else {
+                match check_import(env.cam, env.tenant, env.state, env.shop, &bytes) {
+                    Ok(Some(checked)) => {
+                        let whole: Value = serde_json::from_slice(&bytes)?;
+                        let content = canonical::digest(&whole)?;
+                        for version in env.versions {
+                            if version.content()? == content {
+                                findings.push(Finding {
+                                    section: "job",
+                                    item: None,
+                                    field: None,
+                                    text: format!("This is the same job file as version {} of job {}: nothing has changed.", version.number, version.job),
+                                });
+                            }
+                        }
+                        match env.check {
+                            Some(check) => match check.check(&checked.resolved)? {
+                                Some(problem) => {
+                                    compiled = Some(false);
+                                    place_problem(problem, draft, &mut findings);
+                                }
+                                None => compiled = Some(true),
+                            },
+                            None => compiled = None,
+                        }
+                        job_file = Some(bytes);
+                    }
+                    Ok(None) => findings.push(Finding {
+                        section: "machine",
+                        item: None,
+                        field: None,
+                        text: super::NO_SHOP.to_owned(),
+                    }),
+                    Err(error) => findings.push(Finding {
+                        section: import_section(&error),
+                        item: None,
+                        field: None,
+                        text: sentence(&error),
+                    }),
+                }
+            }
+        }
+    }
+    let ready = findings.is_empty() && job_file.is_some();
+    let job_word = job.as_ref().map(|j| j.job.to_string());
+    let record_title = match &job {
+        Some(JobPart {
+            job,
+            existing: Some(n),
+            ..
+        }) => format!("Record version {} of job {job}", n + 1),
+        Some(JobPart { job, .. }) => format!("Record job {job}"),
+        None => "Record the job".to_owned(),
+    };
+    let problems = findings.len();
+    let ready_text = if ready {
+        match compiled {
+            Some(true) => "Ready to record. The hub composed the job file, ran the import's checks on it and compiled it as a run's first stage does.".to_owned(),
+            _ => "Ready to record. The hub composed the job file and ran the import's checks on it. This hub cannot compile it, so compile problems show only when the job runs.".to_owned(),
+        }
+    } else if problems == 1 {
+        "1 problem to fix before the job can be recorded.".to_owned()
+    } else {
+        format!("{problems} problems to fix before the job can be recorded.")
+    };
+    let summary = match &job_word {
+        Some(job) => format!("Draft of job {job}: {ready_text}"),
+        None => format!("New job draft: {ready_text}"),
+    };
+    let version = job_file.as_ref().filter(|_| ready).map(|b| Digest::of(b));
+    let job_text = job_file
+        .filter(|_| ready)
+        .map(String::from_utf8)
+        .transpose()
+        .map_err(|_| Error::invalid("job file", "it is not UTF-8"))?;
+    Ok(ToolResult::success(summary)
+        .meta("draft", serde_json::to_value(draft)?)
+        .meta("sections", serde_json::to_value(&sections)?)
+        .meta("findings", serde_json::to_value(&findings)?)
+        .meta("notes", notes)
+        .meta("ready", ready)
+        .meta("ready_text", ready_text)
+        .meta("compiled", compiled)
+        .meta("record_title", record_title)
+        .meta("job", job_word)
+        .meta("version", version.map(|d| d.as_str().to_owned()))
+        .meta("job_file", job_text))
+}
+
+// ---------------------------------------------------------------------------
+// New version: a draft filled from a stored version
+
+fn put(values: &mut BTreeMap<String, String>, key: &str, value: impl Into<String>) {
+    values.insert(key.to_owned(), value.into());
+}
+
+fn put_xyz(values: &mut BTreeMap<String, String>, prefix: &str, value: Option<&Value>) {
+    for (index, axis) in ["x", "y", "z"].iter().enumerate() {
+        if let Some(v) = value.and_then(|v| v.get(index)) {
+            put(values, &format!("{prefix}_{axis}"), number_text(v));
+        }
+    }
+}
+
+fn put_xy(values: &mut BTreeMap<String, String>, prefix: &str, value: Option<&Value>) {
+    for (index, axis) in ["x", "y"].iter().enumerate() {
+        if let Some(v) = value.and_then(|v| v.get(index)) {
+            put(values, &format!("{prefix}_{axis}"), number_text(v));
+        }
+    }
+}
+
+fn put_number(values: &mut BTreeMap<String, String>, key: &str, value: Option<&Value>) {
+    if let Some(v) = value.filter(|v| !v.is_null()) {
+        put(values, key, number_text(v));
+    }
+}
+
+/// A draft filled from a stored version, and what the editor could not carry
+/// over, worded for people.
+pub fn draft_from(env: &EditorEnv, source: &StoredVersion) -> Result<(Draft, Vec<String>)> {
+    let mut draft = Draft::empty();
+    let mut notes = Vec::new();
+    let m = &source.manifest;
+    let v = &mut draft.values;
+    put(v, "job_id", source.job.as_str());
+    if let Some(revision) = m.get("revision").and_then(Value::as_str) {
+        if let Some(content) = Digest::parse(revision)
+            .ok()
+            .and_then(|d| env.state.revisions.get(&d))
+        {
+            put(v, "part", content.part.as_str());
+        }
+        put(v, "revision", revision);
+    }
+    match &source.file.machine {
+        Some(machine) => put(v, "machine", machine.clone()),
+        None => notes.push("This version is a bare manifest: it names no shop machine. Choose the machine and its setup.".to_owned()),
+    }
+    if let Some((_, id, _)) = setup_of(source)? {
+        put(v, "setup", id.as_str());
+    }
+    let dialect = m.get("dialect");
+    if let Some(code) = dialect
+        .and_then(|d| d.get("work_coordinate_code"))
+        .and_then(Value::as_str)
+    {
+        put(v, "work_coordinate_code", code);
+    }
+    let offset = m.get("work_offset");
+    put_xyz(v, "origin", offset.and_then(|o| o.get("origin_mm")));
+    put_xyz(v, "x_axis", offset.and_then(|o| o.get("x_axis")));
+    put_xyz(v, "z_axis", offset.and_then(|o| o.get("z_axis")));
+    put_xyz(v, "home", m.get("home_position_part_mm"));
+    let stock = m.get("stock");
+    if let Some(record) = stock
+        .and_then(|s| s.get("record_id"))
+        .and_then(Value::as_str)
+    {
+        put(v, "stock", record);
+    }
+    let shape = stock.and_then(|s| s.get("shape"));
+    if shape.and_then(|s| s.get("kind")).and_then(Value::as_str) == Some("box") {
+        let corner = |which: &str, at: usize| -> Option<[f64; 3]> {
+            let point = shape?.get(which)?.get(at)?;
+            Some([
+                point.get(0)?.as_f64()?,
+                point.get(1)?.as_f64()?,
+                point.get(2)?.as_f64()?,
+            ])
+        };
+        put_xyz(
+            v,
+            "corner",
+            shape.and_then(|s| s.get("outer")).and_then(|o| o.get(0)),
+        );
+        if let (Some(o0), Some(o1), Some(i0), Some(i1)) = (
+            corner("outer", 0),
+            corner("outer", 1),
+            corner("inner", 0),
+            corner("inner", 1),
+        ) {
+            let margin = i0[0] - o0[0];
+            let uniform = (0..3).all(|a| {
+                (i0[a] - o0[a] - margin).abs() < 1e-9 && (o1[a] - i1[a] - margin).abs() < 1e-9
+            });
+            if uniform {
+                put(
+                    v,
+                    "inner_margin",
+                    format!("{}", if margin == 0.0 { 0.0 } else { margin }),
+                );
+            } else {
+                notes.push("The stock's inner box in this version is not the outer box less one margin on every face. Enter the inner margin.".to_owned());
+            }
+            let record = stock
+                .and_then(|s| s.get("record_id"))
+                .and_then(Value::as_str)
+                .and_then(|id| crate::ids::StockId::parse(id).ok())
+                .and_then(|id| env.shop.and_then(|shop| shop.jobs.stock.get(&id)));
+            if let Some(StockShape::Box { size_mm }) = record.map(|r| &r.spec.shape) {
+                let size = [o1[0] - o0[0], o1[1] - o0[1], o1[2] - o0[2]];
+                if (0..3).any(|a| (size[a] - size_mm[a].get()).abs() > 1e-9) {
+                    notes.push(format!(
+                        "The stock in this version is {} by {} by {} mm; its record is {}. The new version takes the record's size.",
+                        size[0], size[1], size[2], record.map(|r| r.spec.shape.text()).unwrap_or_default()
+                    ));
+                }
+            }
+        }
+    } else if shape.is_some() {
+        notes.push(
+            "This version's stock is a round bar. The editor places box stock only; choose a box."
+                .to_owned(),
+        );
+    }
+    if let Some(divisions) = stock.and_then(|s| s.get("divisions")) {
+        for (index, axis) in ["x", "y", "z"].iter().enumerate() {
+            put_number(v, &format!("divisions_{axis}"), divisions.get(index));
+        }
+    }
+    match stock
+        .and_then(|s| s.get("refinement"))
+        .filter(|r| !r.is_null())
+    {
+        Some(refinement) => {
+            put(v, "refine", "true");
+            put_number(v, "band", refinement.get("band_mm"));
+            put_number(v, "max_cell", refinement.get("max_cell_mm"));
+        }
+        None => put(v, "refine", "false"),
+    }
+    put_number(
+        v,
+        "verification_subdivisions",
+        m.get("verification_subdivisions"),
+    );
+    match m.get("material_cutting").filter(|v| !v.is_null()) {
+        Some(material) => put(v, "material", canonical::digest(material)?.as_str()),
+        None => put(v, "material", NO_MATERIAL),
+    }
+    let target = m.get("target");
+    let corner = |which: &str, at: usize| target.and_then(|t| t.get(which)).and_then(|b| b.get(at));
+    put_xyz(v, "inner_min", corner("inner", 0));
+    put_xyz(v, "inner_max", corner("inner", 1));
+    put_xyz(v, "outer_min", corner("outer", 0));
+    put_xyz(v, "outer_max", corner("outer", 1));
+    let leftover = target
+        .and_then(|t| t.get("check_leftover"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    put(v, "check_leftover", if leftover { "true" } else { "false" });
+    for fixture in m
+        .get("fixtures")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let mut item = DraftItem::default();
+        let iv = &mut item.values;
+        if let Some(id) = fixture.get("record_id").and_then(Value::as_str) {
+            put(iv, "record", id);
+        }
+        if let Some(frame) = fixture.get("frame") {
+            put(iv, "frame", frame_word(frame));
+        }
+        put_xyz(iv, "min", fixture.get("min_mm"));
+        put_xyz(iv, "max", fixture.get("max_mm"));
+        let allow = fixture
+            .get("allow_stock_contact")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        put(
+            iv,
+            "allow_stock_contact",
+            if allow { "true" } else { "false" },
+        );
+        draft.fixtures.push(item);
+    }
+    if m.get("allowed_body_contacts")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty())
+    {
+        notes.push("This version allows contact between fixtures. The editor does not carry that over: the new version allows none.".to_owned());
+    }
+    if m.get("rotary_workpieces")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty())
+    {
+        notes.push(
+            "This version declares rotary workpieces. The editor does not carry them over."
+                .to_owned(),
+        );
+    }
+    for tool in &source.file.library_tools {
+        let mut item = DraftItem::default();
+        put(&mut item.values, "assembly", tool.assembly.as_str());
+        put(&mut item.values, "station", tool.station.to_string());
+        for section in &tool.structural_sections {
+            item.rows.push(vec![
+                format!("{}", section.length_mm.get()),
+                format!("{}", section.diameter_mm.get()),
+                format!("{}", section.youngs_modulus_gpa.get()),
+                format!("{}", section.poissons_ratio.get()),
+            ]);
+        }
+        draft.tools.push(item);
+    }
+    for typed in m
+        .get("tools")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let id = typed
+            .get("record_id")
+            .and_then(Value::as_str)
+            .unwrap_or("?");
+        notes.push(format!("Tool {id} is typed in this version, not taken from the tool library. The editor offers library tools only, so it is left out; operations that use it need another tool."));
+    }
+    for op in m
+        .get("operations")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let mut item = DraftItem::default();
+        let iv = &mut item.values;
+        let text = |key: &str| op.get(key).and_then(Value::as_str).unwrap_or("").to_owned();
+        put(iv, "id", text("id"));
+        put(iv, "tool", text("tool_record_id"));
+        let cutting = op.get("cutting");
+        if let Some(source) = cutting
+            .and_then(|c| c.get("source"))
+            .and_then(Value::as_str)
+        {
+            put(iv, "source", source);
+        }
+        put_number(
+            iv,
+            "spindle_rpm",
+            cutting.and_then(|c| c.get("spindle_rpm")),
+        );
+        put_number(iv, "feed", cutting.and_then(|c| c.get("feed_mm_min")));
+        put_number(
+            iv,
+            "plunge_feed",
+            cutting.and_then(|c| c.get("plunge_feed_mm_min")),
+        );
+        put_number(
+            iv,
+            "max_deflection",
+            cutting.and_then(|c| c.get("max_deflection_mm")),
+        );
+        let heights = op.get("heights");
+        put_number(iv, "top_z", heights.and_then(|h| h.get("top_z_mm")));
+        put_number(iv, "retract_z", heights.and_then(|h| h.get("retract_z_mm")));
+        put_number(
+            iv,
+            "clearance_z",
+            heights.and_then(|h| h.get("clearance_z_mm")),
+        );
+        let s = op.get("strategy");
+        let get = |key: &str| s.and_then(|s| s.get(key));
+        let kind = get("kind").and_then(Value::as_str).unwrap_or("");
+        put(iv, "kind", kind);
+        match kind {
+            "face" => {
+                put_xy(iv, "min", get("min_xy_mm"));
+                put_xy(iv, "max", get("max_xy_mm"));
+                put_number(iv, "overhang", get("overhang_mm"));
+            }
+            "pocket_rect" => {
+                put_xy(iv, "min", get("min_xy_mm"));
+                put_xy(iv, "max", get("max_xy_mm"));
+            }
+            "contour_rect" => {
+                put_xy(iv, "min", get("boss_min_xy_mm"));
+                put_xy(iv, "max", get("boss_max_xy_mm"));
+                put_number(iv, "passes", get("radial_offset_passes"));
+            }
+            _ => {}
+        }
+        put_number(iv, "bottom_z", get("bottom_z_mm"));
+        put_number(iv, "max_stepdown", get("max_stepdown_mm"));
+        put_number(iv, "stepover", get("stepover_mm"));
+        put_number(iv, "radial_stock", get("radial_stock_to_leave_mm"));
+        put_number(iv, "axial_stock", get("axial_stock_to_leave_mm"));
+        if let Some(direction) = get("direction").and_then(Value::as_str) {
+            put(iv, "direction", direction);
+        }
+        if kind == "drill" {
+            put_number(iv, "peck_depth", get("peck_depth_mm"));
+            let retract = get("retract");
+            if let Some(mode) = retract.and_then(|r| r.get("mode")).and_then(Value::as_str) {
+                put(iv, "retract", mode);
+            }
+            put_number(
+                iv,
+                "retract_feed",
+                retract.and_then(|r| r.get("feed_mm_min")),
+            );
+            for hole in get("holes_xy_mm")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                item.rows.push(vec![
+                    hole.get(0).map(number_text).unwrap_or_default(),
+                    hole.get(1).map(number_text).unwrap_or_default(),
+                ]);
+            }
+        }
+        draft.operations.push(item);
+    }
+    Ok((draft, notes))
+}
