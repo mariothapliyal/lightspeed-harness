@@ -199,6 +199,182 @@ fn mesh_measurements_agree_with_hand_maths_and_the_exact_method() {
 }
 
 #[test]
+fn a_blind_hole_ending_in_a_drill_point_is_not_through() {
+    // The point's cone closes the hole as a flat floor would; the hole is the
+    // 15 mm drilled to full diameter, and the cone is left out of its length.
+    let features = inspect("drilled_blind_hole.step", "model/step", None).features;
+    let [hole] = features.as_slice() else {
+        panic!("{features:?}");
+    };
+    assert_eq!(hole.kind, FeatureKind::Hole);
+    assert!(
+        close(hole.diameter_mm, 10.0, 1e-9) && close(hole.length_mm, 15.0, 1e-9),
+        "{hole:?}"
+    );
+    assert_eq!(hole.through, Some(false));
+}
+
+#[test]
+fn a_drill_point_closes_only_the_hole_it_ends() {
+    // One axis: a hole through the top wall, a drilled blind hole below the gap.
+    let features = inspect("through_over_drilled.step", "model/step", None).features;
+    let mut ends: Vec<(f64, Option<bool>)> = features
+        .iter()
+        .map(|f| (f.axis_origin_mm[2], f.through))
+        .collect();
+    ends.sort_by(|a, b| a.0.total_cmp(&b.0));
+    assert_eq!(
+        ends,
+        [(-10.0, Some(false)), (5.0, Some(true))],
+        "{features:?}"
+    );
+}
+
+#[test]
+fn a_drill_point_breaking_out_through_a_slope_leaves_the_hole_open() {
+    let features = inspect("drill_point_breakout.step", "model/step", None).features;
+    let [hole] = features.as_slice() else {
+        panic!("{features:?}");
+    };
+    assert_eq!(hole.through, Some(true), "{hole:?}");
+}
+
+#[test]
+fn holes_that_cross_are_each_found_whole() {
+    // Each bore has a window where the other crosses it; its own circle still closes both ends.
+    let features = inspect("crossing_holes.step", "model/step", None).features;
+    let mut found: Vec<([f64; 3], f64, f64, Option<bool>)> = features
+        .iter()
+        .map(|f| (f.axis_direction, f.diameter_mm, f.length_mm, f.through))
+        .collect();
+    found.sort_by(|a, b| a.0[0].total_cmp(&b.0[0]));
+    assert_eq!(
+        found,
+        [
+            ([0.0, 1.0, 0.0], 10.0, 50.0, Some(true)),
+            ([1.0, 0.0, 0.0], 10.0, 50.0, Some(true)),
+        ],
+        "{features:?}"
+    );
+}
+
+/// Each hole in `name` as (axis, diameter, length, through), sorted by axis.
+fn holes_by_axis(name: &str) -> Vec<([f64; 3], f64, f64, Option<bool>)> {
+    let features = inspect(name, "model/step", None).features;
+    let mut found: Vec<_> = features
+        .iter()
+        .map(|f| (f.axis_direction, f.diameter_mm, f.length_mm, f.through))
+        .collect();
+    found.sort_by(|a, b| {
+        (a.0[0], a.0[1])
+            .partial_cmp(&(b.0[0], b.0[1]))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    found
+}
+
+#[test]
+fn a_smaller_hole_cut_in_two_by_a_bigger_one_is_found_whole() {
+    assert_eq!(
+        holes_by_axis("crossing_bores_unequal.step"),
+        [
+            ([0.0, 1.0, 0.0], 8.0, 50.0, Some(true)),
+            ([1.0, 0.0, 0.0], 14.0, 50.0, Some(true)),
+        ]
+    );
+}
+
+#[test]
+fn three_holes_crossing_are_each_found_whole() {
+    assert_eq!(
+        holes_by_axis("crossing_bores_three.step"),
+        [
+            ([0.0, 0.0, 1.0], 8.0, 50.0, Some(true)),
+            ([0.0, 1.0, 0.0], 10.0, 50.0, Some(true)),
+            ([1.0, 0.0, 0.0], 10.0, 50.0, Some(true)),
+        ]
+    );
+}
+
+#[test]
+fn holes_in_touching_solids_are_one_each() {
+    let features = inspect("stacked_plates.step", "model/step", None).features;
+    let mut found: Vec<(f64, f64, Option<bool>)> = features
+        .iter()
+        .map(|f| (f.axis_origin_mm[2], f.length_mm, f.through))
+        .collect();
+    found.sort_by(|a, b| a.0.total_cmp(&b.0));
+    assert_eq!(
+        found,
+        [(0.0, 10.0, Some(true)), (10.0, 10.0, Some(true))],
+        "{features:?}"
+    );
+}
+
+#[test]
+fn a_pin_in_another_solid_does_not_close_a_hole() {
+    let features = inspect("pinned_plates.step", "model/step", None).features;
+    let holes: Vec<Option<bool>> = features
+        .iter()
+        .filter(|f| f.kind == FeatureKind::Hole)
+        .map(|f| f.through)
+        .collect();
+    assert_eq!(holes, [Some(true), Some(true)], "{features:?}");
+}
+
+#[test]
+fn a_drill_point_breaking_out_into_a_relief_leaves_the_hole_open() {
+    let features = inspect("drill_point_relief.step", "model/step", None).features;
+    let [hole] = features.as_slice() else {
+        panic!("{features:?}");
+    };
+    assert_eq!(hole.through, Some(true), "{hole:?}");
+}
+
+#[test]
+fn a_drill_point_breaking_into_a_cove_leaves_the_hole_open() {
+    // Half round, three quarters round, and three quarters round with lips shortened by bevels:
+    // the cove opens onto the underside.
+    for name in [
+        "drill_point_cove.step",
+        "drill_point_deep_cove.step",
+        "drill_point_tapered_cove.step",
+    ] {
+        let features = inspect(name, "model/step", None).features;
+        let holes: Vec<_> = features
+            .iter()
+            .filter(|f| f.kind == FeatureKind::Hole)
+            .collect();
+        let [hole] = holes.as_slice() else {
+            panic!("{name}: {features:?}");
+        };
+        assert_eq!(hole.through, Some(true), "{name}: {hole:?}");
+    }
+}
+
+#[test]
+fn a_drill_point_crossed_by_a_hole_stays_closed() {
+    let features = inspect("drill_point_crossed.step", "model/step", None).features;
+    let point = features
+        .iter()
+        .find(|f| f.kind == FeatureKind::Hole && (f.diameter_mm - 10.0).abs() < 1e-6);
+    assert_eq!(point.and_then(|f| f.through), Some(false), "{features:?}");
+}
+
+#[test]
+fn a_drill_point_breaking_out_of_a_round_shaft_leaves_the_hole_open() {
+    let features = inspect("drill_point_shaft.step", "model/step", None).features;
+    let holes: Vec<_> = features
+        .iter()
+        .filter(|f| f.kind == FeatureKind::Hole)
+        .collect();
+    let [hole] = holes.as_slice() else {
+        panic!("{features:?}");
+    };
+    assert_eq!(hole.through, Some(true), "{hole:?}");
+}
+
+#[test]
 fn feature_identifiers_are_stable_and_distinct() {
     let first = inspect("plate_with_hole.step", "model/step", None).features;
     let again = inspect("plate_with_hole.step", "model/step", None).features;
@@ -575,6 +751,30 @@ fn step_refuses_assembly_transforms_bogus_unit_factors_and_zero_radius_and_accep
         })
         .is_err());
 
+    // A MAPPED_ITEM that moves its shape is refused; one mapping it in place, as an
+    // AP242 notes view does, changes no coordinate and is read.
+    let mapped = |target: &str| {
+        block.replacen(
+            "ENDSEC;\nEND-ISO",
+            &format!(
+                "#990=CARTESIAN_POINT('',(0.,0.,0.));\n#991=AXIS2_PLACEMENT_3D('',#990,$,$);\n\
+                 #992=CARTESIAN_POINT('',(5.,0.,0.));\n#993=AXIS2_PLACEMENT_3D('',#992,$,$);\n\
+                 #994=REPRESENTATION_MAP(#991,#995);\n#995=REPRESENTATION('',(),#991);\n\
+                 #996=MAPPED_ITEM('',#994,{target});\nENDSEC;\nEND-ISO"
+            ),
+            1,
+        )
+    };
+    for (target, read) in [("#993", false), ("#991", true)] {
+        let bytes = mapped(target);
+        let result = LocalGeometryWorker.inspect(&GeometryInput {
+            media_type: "model/step",
+            bytes: bytes.as_bytes(),
+            declared_unit: None,
+        });
+        assert_eq!(result.is_ok(), read, "{target}: {result:?}");
+    }
+
     // A CONVERSION_BASED_UNIT named 'INCH' with a bogus factor (10.0 mm instead of 25.4 mm) is refused.
     let bogus_inch = block
         .replace(
@@ -721,4 +921,131 @@ fn stl_handles_negative_zero_welding_bom_uppercase_and_far_from_origin_volume() 
             declared_unit: Some(LengthUnit::Millimetre),
         })
         .is_err());
+}
+
+/// Every Ø10 drill-point hole in `name` reads blind: a smaller hole crossing its point keeps it closed.
+fn drill_points_stay_closed(name: &str, count: usize) {
+    let features = inspect(name, "model/step", None).features;
+    let points: Vec<_> = features
+        .iter()
+        .filter(|f| f.kind == FeatureKind::Hole && (f.diameter_mm - 10.0).abs() < 1e-6)
+        .collect();
+    assert_eq!(points.len(), count, "{features:?}");
+    for point in points {
+        assert_eq!(point.through, Some(false), "{point:?}");
+        assert!((point.length_mm - 15.0).abs() < 1e-6, "{point:?}");
+    }
+}
+
+#[test]
+fn a_drill_point_crossed_by_a_hole_across_a_round_shaft_stays_closed() {
+    drill_points_stay_closed("drill_point_shaft_crossed.step", 1);
+}
+
+#[test]
+fn a_drill_point_crossed_by_a_hole_ending_on_bevels_stays_closed() {
+    drill_points_stay_closed("drill_point_bevel_crossed.step", 1);
+}
+
+#[test]
+fn a_drill_point_crossed_by_a_keyed_bore_stays_closed() {
+    drill_points_stay_closed("drill_point_keyed_crossed.step", 1);
+}
+
+#[test]
+fn a_drill_point_crossed_by_a_bore_whose_keyway_ends_at_a_slant_stays_closed() {
+    drill_points_stay_closed("drill_point_slant_keyed_crossed.step", 1);
+}
+
+#[test]
+fn a_drill_point_crossed_by_a_bore_with_two_keyways_in_line_stays_closed() {
+    drill_points_stay_closed("drill_point_two_keyed_crossed.step", 1);
+}
+
+#[test]
+fn a_drill_point_crossed_by_a_bore_keyed_along_both_sides_stays_closed() {
+    drill_points_stay_closed("drill_point_side_keyed_crossed.step", 1);
+}
+
+#[test]
+fn a_drill_point_crossed_by_a_wider_bore_with_three_keyways_stays_closed() {
+    drill_points_stay_closed("drill_point_three_keyed_crossed.step", 1);
+}
+
+#[test]
+fn a_hole_drilled_off_a_coves_axis_that_comes_out_through_the_cove_is_through() {
+    let features = inspect("drill_point_offset_cove.step", "model/step", None).features;
+    let holes: Vec<_> = features
+        .iter()
+        .filter(|f| f.kind == FeatureKind::Hole && (f.diameter_mm - 4.0).abs() < 1e-6)
+        .collect();
+    assert_eq!(holes.len(), 1, "{features:?}");
+    assert_eq!(holes[0].through, Some(true), "{:?}", holes[0]);
+}
+
+#[test]
+fn a_drill_point_whose_flank_alone_breaks_into_a_slotted_bores_whole_side_stays_closed() {
+    let features = inspect("drill_point_flank_slotted.step", "model/step", None).features;
+    let holes: Vec<_> = features
+        .iter()
+        .filter(|f| f.kind == FeatureKind::Hole && (f.diameter_mm - 10.0).abs() < 1e-6)
+        .collect();
+    assert_eq!(holes.len(), 1, "{features:?}");
+    assert_eq!(holes[0].through, Some(false), "{:?}", holes[0]);
+}
+
+#[test]
+fn a_drill_point_crossed_by_a_bore_with_a_slot_milled_down_its_side_stays_closed() {
+    drill_points_stay_closed("drill_point_top_slot_crossed.step", 1);
+}
+
+#[test]
+fn a_drill_point_crossed_by_a_bore_with_a_closed_slot_across_its_side_stays_closed() {
+    drill_points_stay_closed("drill_point_side_slot_crossed.step", 1);
+}
+
+#[test]
+fn a_drill_point_crossed_by_a_bore_with_closed_slots_across_both_sides_stays_closed() {
+    drill_points_stay_closed("drill_point_two_side_slots_crossed.step", 1);
+}
+
+#[test]
+fn a_drill_point_crossed_by_a_bore_over_a_closed_slot_stays_closed() {
+    drill_points_stay_closed("drill_point_under_slot_crossed.step", 1);
+}
+
+#[test]
+fn a_drill_point_over_a_slot_with_a_pilot_hole_in_its_floor_stays_closed() {
+    drill_points_stay_closed("drill_point_under_slot_piloted.step", 1);
+    drill_points_stay_closed("drill_point_side_pocket_piloted.step", 1);
+}
+
+#[test]
+fn a_drill_point_crossed_by_a_slit_hole_stays_closed() {
+    drill_points_stay_closed("drill_point_slit_crossed.step", 1);
+}
+
+#[test]
+fn a_drill_point_crossed_by_a_relieved_hole_stays_closed() {
+    drill_points_stay_closed("drill_point_relieved_crossed.step", 1);
+}
+
+#[test]
+fn a_drill_point_crossed_between_two_reliefs_stays_closed() {
+    drill_points_stay_closed("drill_point_two_reliefs_crossed.step", 1);
+}
+
+#[test]
+fn drill_points_joined_by_a_passage_stay_closed() {
+    drill_points_stay_closed("drill_points_joined.step", 2);
+}
+
+#[test]
+fn blind_holes_meeting_one_cross_hole_from_both_sides_are_not_one_through_hole() {
+    // Material lies between their floors; each breaks into the cross hole's side, so neither
+    // closes all the way round and neither is reported.
+    assert_eq!(
+        holes_by_axis("blind_holes_offset_cross.step"),
+        [([1.0, 0.0, 0.0], 10.0, 50.0, Some(true))]
+    );
 }

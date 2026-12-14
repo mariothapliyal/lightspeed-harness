@@ -26,7 +26,9 @@ use harness_core::exchange::{self, Format};
 use harness_core::gate::{ChangeRequest, GateCommand, GateTarget, Level};
 use harness_core::lots::UnitCommand;
 use harness_core::product::{Item, Line, ProductCommand, Target};
-use harness_core::requirement::{Measure, RequirementContent, RequirementKind, Source};
+use harness_core::requirement::{
+    Measure, QuestionContent, RequirementContent, RequirementKind, Source,
+};
 use harness_core::research::stock_model::{record_stock_trial, StockTrialSpec};
 use harness_core::research::{Number, Outcome, ResearchCommand, Subject, TruthKind};
 use harness_core::sourcing::SourcingCommand;
@@ -119,6 +121,31 @@ enum Action {
         #[arg(long)]
         feature: Option<String>,
         /// What you were told or read, in your words.
+        #[arg(long)]
+        said: String,
+    },
+    /// Record a requirement a recorded file states, quoting bytes START..END of it exactly.
+    /// REQUIREMENT is its JSON, e.g. {"kind":"material","spec":"Aluminium 6061-T6"}.
+    AddFileRequirement {
+        part: String,
+        artifact: String,
+        #[arg(long)]
+        start: u64,
+        #[arg(long)]
+        end: u64,
+        #[arg(long, allow_hyphen_values = true)]
+        excerpt: String,
+        #[arg(long)]
+        requirement: String,
+        /// The feature it applies to, as named by inspect-geometry.
+        #[arg(long)]
+        feature: Option<String>,
+    },
+    /// Raise an open question about a part.
+    RaiseQuestion {
+        part: String,
+        text: String,
+        /// Why it is asked, in your words.
         #[arg(long)]
         said: String,
     },
@@ -1951,6 +1978,39 @@ fn request(action: Action, actor: &ActorId) -> Result<Request, Error> {
             requirement: Digest::parse(&requirement)?,
             feature,
         },
+        Action::AddFileRequirement {
+            part,
+            artifact,
+            start,
+            end,
+            excerpt,
+            requirement,
+            feature,
+        } => Command::AddRequirement {
+            content: RequirementContent {
+                part: PartId::parse(&part)?,
+                feature,
+                requirement: serde_json::from_str(&requirement).map_err(|error| {
+                    Error::invalid("requirement", format!("it is not a requirement: {error}"))
+                })?,
+                source: Source::Artifact {
+                    artifact: Digest::parse(&artifact)?,
+                    start,
+                    end,
+                    excerpt,
+                },
+            },
+        },
+        Action::RaiseQuestion { part, text, said } => Command::RaiseQuestion {
+            content: QuestionContent {
+                part: PartId::parse(&part)?,
+                text,
+                source: Source::Stated {
+                    by: actor.clone(),
+                    text: said,
+                },
+            },
+        },
         Action::AnswerQuestion { question, answer } => Command::AnswerQuestion {
             question: Digest::parse(&question)?,
             answer,
@@ -2115,11 +2175,17 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
             cli.action,
             Action::Assembly(Assembly::Check { .. }) | Action::Assembly(Assembly::Import { .. })
         );
-    let hub = match cli.design_worker.as_ref().filter(|_| uses_design_worker) {
-        Some(declaration) => hub.with_design_worker(Box::new(worker::ProcessWorker::load(
-            "design worker",
-            declaration,
-        )?)),
+    let design_worker = cli
+        .design_worker
+        .as_ref()
+        .filter(|_| uses_design_worker)
+        .map(|declaration| worker::ProcessWorker::load("design worker", declaration))
+        .transpose()?;
+    let unsandboxed_design = design_worker
+        .as_ref()
+        .is_some_and(|worker| !harness_core::design::DesignWorker::id(worker).sandboxed);
+    let hub = match design_worker {
+        Some(worker) => hub.with_design_worker(Box::new(worker)),
         None => hub,
     };
     let hub = match cli
@@ -2141,6 +2207,7 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
     {
         let raw = read_bounded("credentials", credentials, MAX_CONFIG_BYTES)?;
         let credentials = Credentials::from_json(&raw)?;
+        check_shared_design_worker(credentials.tenant_count(), unsandboxed_design)?;
         let server = HttpServer::bind_with_body_limit(bind, &hub, credentials, *max_body_bytes)?;
         let address = server.local_addr()?;
         let _ = writeln!(io::stderr().lock(), "Listening on http://{address}");
@@ -2351,9 +2418,32 @@ fn main() -> ExitCode {
     }
 }
 
+/// A staff caller's design source runs with the server account's files, so
+/// an unsandboxed design worker would let one tenant reach another's.
+fn check_shared_design_worker(tenants: usize, unsandboxed: bool) -> Result<(), Error> {
+    if tenants > 1 && unsandboxed {
+        return Err(Error::invalid(
+            "design worker",
+            "it is declared with \"sandbox\": \"none\", and the credentials name more than one tenant; serve one tenant, from an account that can reach only that tenant's files, or declare a sandboxed design worker",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_shared_gateway_refuses_an_unsandboxed_design_worker() {
+        assert!(check_shared_design_worker(1, true).is_ok());
+        assert!(check_shared_design_worker(2, false).is_ok());
+        assert!(check_shared_design_worker(0, true).is_ok());
+        assert!(matches!(
+            check_shared_design_worker(2, true),
+            Err(Error::Invalid { .. })
+        ));
+    }
 
     #[test]
     fn an_exported_program_read_back_with_another_digest_is_reported() {
