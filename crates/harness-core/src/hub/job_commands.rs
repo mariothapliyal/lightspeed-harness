@@ -229,7 +229,7 @@ impl Hub {
         let Some(cam) = self.cam() else {
             return Ok(Plan::new(no_engine()));
         };
-        let Some(checked) = crate::job::editor::check_import(
+        let Some(checked) = crate::job::check_import(
             cam,
             &context.tenant,
             state,
@@ -239,7 +239,7 @@ impl Hub {
         else {
             return Ok(Plan::new(no_shop()));
         };
-        let crate::job::editor::ImportCheck { file, summary, .. } = checked;
+        let crate::job::ImportCheck { file, summary, .. } = checked;
         let job = JobId::parse(&summary.job_id)?;
         let version = Digest::of(&bytes);
         if let Some(owner) = state.jobs.version_owner(&version) {

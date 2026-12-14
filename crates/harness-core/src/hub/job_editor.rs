@@ -87,10 +87,9 @@ impl Hub {
             let Some(source) = env.versions.iter().find(|v| v.version == chosen) else {
                 return Err(crate::error::Error::not_found("job version", &chosen));
             };
-            // The draft names its source, and the answer reads the notes
-            // about it from there, as it does for every later check.
-            let (draft, _) = editor::draft_from(env, source)?;
-            editor::answer(env, &draft)
+            // The draft names its source, so every later check reads the
+            // notes about it from there.
+            editor::answer_for_version(env, source)
         })
     }
 }
