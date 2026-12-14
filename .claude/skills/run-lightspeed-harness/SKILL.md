@@ -7,7 +7,13 @@ description: Build, run, start, launch, drive and screenshot the Lightspeed Harn
 
 The harness is a Rust engine (`lsh`, a command-line program that answers in JSON) and a SwiftUI Mac app that calls it. It runs only on an Apple silicon Mac. You drive both with one script, `.claude/skills/run-lightspeed-harness/driver.py`: it builds the app, seeds a sample workspace through `lsh`, starts a separately signed test copy of the app in the background at a page, tab and sheet of your choice, presses keys in it, clicks, chooses and scrolls in it from inside, and saves screenshots of its window and of an open sheet.
 
-All paths are relative to the repository root (or the root of a git worktree). Everything the driver makes is under `target/run-skill/`, which git ignores. It never touches `/Applications/Lightspeed Harness.app` or that app's settings: the test copy has its own bundle id, `com.lightspeedmetal.harness.test`.
+All paths are relative to the repository root (or the root of a git worktree). The driver keeps its own files (the sample workspace, the test copy, the helper, the logs and the screenshots) under `target/run-skill/`, which git ignores. It never touches `/Applications/Lightspeed Harness.app` or that app's settings: the test copy has its own bundle id, `com.lightspeedmetal.harness.test`.
+
+Three things are written outside `target/run-skill/`, so deleting that folder does not remove them:
+
+- `build` writes `dist/Lightspeed-Harness.zip` (and Cargo's and Swift's build output under `target/`).
+- `launch` writes the test copy's window size to its own settings, `"NSWindow Frame main"` in the `com.lightspeedmetal.harness.test` domain in `~/Library/Preferences`, with `--size`, and deletes it without `--size`. The app keeps its other settings there too. `defaults read com.lightspeedmetal.harness.test` shows them.
+- macOS writes the test copy's saved window state to `$TMPDIR/com.lightspeedmetal.harness.test.savedState` (the app's standard error says so on each launch). `-ApplePersistenceIgnoreState YES` stops it being read back, not written.
 
 ## Prerequisites
 
