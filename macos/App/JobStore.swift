@@ -6,6 +6,12 @@ import UniformTypeIdentifiers
 // the hub records when it runs the engine. The hub reads the shop for the tool library. The app
 // shows the hub's answer as it is and decides nothing.
 
+/// The hub's answer for a job editor draft, or why it could not be asked.
+enum JobEditorOutcome {
+    case answer(JobEditorAnswer)
+    case failed(Banner)
+}
+
 /// One engine run or recheck going now, with the token that stops it.
 struct JobRun: Equatable {
     /// "run" or "recheck".
@@ -174,6 +180,66 @@ extension WorkspaceStore {
         guard let reply else { return }
         if let job = reply.metadata["job"]?.string { route = .job(job) }
         banner = Banner(reply: reply)
+    }
+
+    // MARK: The job editor
+
+    /// The hub's answer for a draft, or for an empty draft when none is given (a new job from
+    /// nothing). Read off the main thread with no banner: the editor shows the answer itself. A
+    /// failure to ask comes back in the words of the client or the hub.
+    func jobEditorAnswer(_ draft: JobEditorDraft?) async -> JobEditorOutcome {
+        guard let client else {
+            return .failed(Banner(kind: .failure, title: "This copy of the app is missing its bundled harness."))
+        }
+        var file: URL?
+        if let draft {
+            guard let written = writeDraftFile(draft) else {
+                return .failed(Banner(kind: .failure, title: "Could not write the draft for the hub to read."))
+            }
+            file = written
+        }
+        defer { if let file { try? FileManager.default.removeItem(at: file) } }
+        let outcome = await Task.detached { [file] in Result { try client.jobDraft(file) } }.value
+        return Self.outcome(outcome)
+    }
+
+    /// A draft filled from a stored job version, for its next version, with the hub's answer for it.
+    func jobEditorAnswer(from job: String, version: String?) async -> JobEditorOutcome {
+        guard let client else {
+            return .failed(Banner(kind: .failure, title: "This copy of the app is missing its bundled harness."))
+        }
+        let outcome = await Task.detached { Result { try client.jobDraftFrom(job, version: version) } }.value
+        return Self.outcome(outcome)
+    }
+
+    /// Records a draft through `lsh job draft --record`: only a draft the hub says is ready, and then
+    /// exactly the job file it composed, through `job import` and its own checks. On success the
+    /// job's page opens with the hub's summary; a refusal stays in the editor, word for word.
+    func recordJobDraft(_ draft: JobEditorDraft) async -> Bool {
+        guard client != nil else {
+            noteFailure(Banner(kind: .failure, title: "This copy of the app is missing its bundled harness."))
+            return false
+        }
+        guard let file = writeDraftFile(draft) else { return false }
+        defer { try? FileManager.default.removeItem(at: file) }
+        let reply: Reply? = await perform("jobs", "Recording the job…") { try $0.jobDraftRecord(file) }
+        guard let reply else { return false }
+        if let job = reply.metadata["job"]?.string { route = .job(job) }
+        banner = Banner(reply: reply)
+        return true
+    }
+
+    private func writeDraftFile(_ draft: JobEditorDraft) -> URL? {
+        writeDeclaration(draft.json, name: "job-draft")
+    }
+
+    private static func outcome(_ result: Result<Reply, Error>) -> JobEditorOutcome {
+        switch result {
+        case .success(let reply): .answer(JobEditorAnswer(reply: reply))
+        case .failure(let error):
+            .failed(Banner(kind: .failure, title: error.localizedDescription, detail: (error as? HarnessError)?.recoveryHint,
+                           findings: (error as? HarnessError)?.refusalFindings ?? []))
+        }
     }
 
     /// Runs are kept per workspace: a job id names a job in one data folder and tenant only.

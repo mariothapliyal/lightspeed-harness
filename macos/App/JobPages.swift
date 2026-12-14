@@ -53,14 +53,24 @@ struct JobStatePill: View {
 
 struct JobsPage: View {
     @EnvironmentObject private var store: WorkspaceStore
+    @State private var editor: JobEditorStart?
 
     var body: some View {
         PageScaffold(title: "Jobs", subtitle: "Machining job files imported in the workspace, \(store.tenant). The hub runs the CAM pipeline on each and records the result. Nothing here talks to a machine.") {
-            CommandButton("Import job…", systemImage: "square.and.arrow.down", key: "jobs") {
-                Task { await store.importJob() }
+            HStack(spacing: 8) {
+                CommandButton("Import job…", systemImage: "square.and.arrow.down", key: "jobs") {
+                    Task { await store.importJob() }
+                }
+                .buttonStyle(GhostButtonStyle())
+                .help("Choose a job file: a lightspeed-job-1 file or a bare job manifest")
+                Button {
+                    editor = .new
+                } label: {
+                    Label("New job…", systemImage: "plus")
+                }
+                .buttonStyle(AccentButtonStyle())
+                .help("Make a job in the editor: part, machine, stock, work offset, fixtures, tools and operations")
             }
-            .buttonStyle(AccentButtonStyle())
-            .help("Choose a job file: a lightspeed-job-1 file or a bare job manifest")
         } content: {
             HubAnswer(answer: store.jobsAnswer) { metadata in
                 let jobs = JobRow.list(metadata)
@@ -80,6 +90,7 @@ struct JobsPage: View {
                 }
             }
         }
+        .sheet(item: $editor) { start in JobEditorSheet(start: start).environmentObject(store) }
     }
 
     private func summary(_ jobs: [JobRow]) -> some View {

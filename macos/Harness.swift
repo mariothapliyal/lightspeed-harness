@@ -890,4 +890,21 @@ extension HarnessClient {
     func jobShopRecords() throws -> Reply {
         try command(["job", "shop-records"])
     }
+
+    /// The job editor: the hub's form for a draft file the app wrote (an empty draft when none is
+    /// given), every problem against its field, and whether it is ready to record. Writes nothing.
+    func jobDraft(_ file: URL?) throws -> Reply {
+        try command(["job", "draft"], positionals: file.map { [$0.path] } ?? [])
+    }
+
+    /// A draft filled from a stored job version, for its next version, with the hub's answer for it.
+    func jobDraftFrom(_ job: String, version: String? = nil) throws -> Reply {
+        try command(["job", "draft"], [.value("from", job)] + (version.map { [.value("version", $0)] } ?? []))
+    }
+
+    /// Records a draft: only when the hub says it is ready, `lsh` imports exactly the job file it
+    /// composed, through `job import` and its own checks. A draft that is not ready is refused.
+    func jobDraftRecord(_ file: URL) throws -> Reply {
+        try command(["job", "draft"], [.flag("record")], positionals: [file.path])
+    }
 }

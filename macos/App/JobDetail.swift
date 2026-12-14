@@ -14,6 +14,7 @@ struct JobPage: View {
     @State private var chosenResult: String?
     @State private var tab = JobTab.run
     @State private var sheet: JobSheet?
+    @State private var editor: JobEditorStart?
 
     var body: some View {
         let answer = store.jobAnswer(jobID, version: version)
@@ -45,6 +46,7 @@ struct JobPage: View {
             }
         }
         .sheet(item: $sheet) { sheet in JobSheetView(sheet: sheet).environmentObject(store) }
+        .sheet(item: $editor) { start in JobEditorSheet(start: start).environmentObject(store) }
     }
 
     private func subtitle(_ declaration: JobDeclaration?) -> String {
@@ -64,6 +66,13 @@ struct JobPage: View {
 
     @ViewBuilder private func actions(declaration: JobDeclaration?, result: JobResult?) -> some View {
         HStack(spacing: 8) {
+            Button {
+                editor = .version(job: jobID, version: declaration?.version)
+            } label: {
+                Label("New version…", systemImage: "square.and.pencil")
+            }
+            .buttonStyle(GhostButtonStyle())
+            .help("Open the version shown in the editor, change it and record the next version")
             CommandButton("Import new version…", systemImage: "square.and.arrow.down", key: "jobs") {
                 Task { await store.importJob() }
             }

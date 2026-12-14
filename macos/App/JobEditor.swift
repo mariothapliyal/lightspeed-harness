@@ -1,0 +1,501 @@
+import SwiftUI
+
+// The job editor: a new job from nothing, or the next version of a job, made in the app. The hub
+// describes every section, field, choice, unit and word (`lsh job draft`); the app shows them, sends
+// what was typed back after each change, and shows each problem the hub finds against its field.
+// Record sends the draft to `lsh job draft --record`, which imports exactly the job file the hub
+// composed, through `job import` and its own checks. The app checks nothing and decides nothing.
+
+/// Where the editor starts: an empty draft, or a draft the hub fills from a stored job version.
+enum JobEditorStart: Identifiable, Equatable {
+    case new
+    case version(job: String, version: String?)
+
+    var id: String {
+        switch self {
+        case .new: "new"
+        case .version(let job, let version): "version:\(job):\(version ?? "latest")"
+        }
+    }
+}
+
+struct JobEditorSheet: View {
+    let start: JobEditorStart
+    @EnvironmentObject private var store: WorkspaceStore
+    @Environment(\.dismiss) private var dismiss
+    @State private var draft: JobEditorDraft?
+    @State private var answer: JobEditorAnswer?
+    /// The draft the shown answer is for.
+    @State private var answered: JobEditorDraft?
+    @State private var failure: Banner?
+    @State private var checking = false
+    @State private var recording = false
+    @State private var recordFailure: Banner?
+    @State private var jump: String?
+
+    var body: some View {
+        VStack(spacing: 0) {
+            header
+            Divided()
+            HStack(spacing: 0) {
+                navigation
+                Rectangle().fill(Palette.hairline).frame(width: 1)
+                content
+            }
+            Divided()
+            footer
+        }
+        .frame(minWidth: 940, idealWidth: 1080, maxWidth: 1240, minHeight: 600, idealHeight: 800)
+        .background(Palette.canvas)
+        .task { await load() }
+        .task(id: draft) { await check() }
+    }
+
+    private var title: String {
+        switch start {
+        case .new: "New job"
+        case .version(let job, _): "New version of \(job)"
+        }
+    }
+
+    private var header: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title).font(Typeface.title).foregroundStyle(Palette.text)
+                if let answer {
+                    Text(answer.summary).font(Typeface.caption).foregroundStyle(Palette.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
+            }
+            Spacer(minLength: 8)
+            if checking { Spinner() }
+        }
+        .padding(.horizontal, 22).padding(.vertical, 16)
+        .background(Palette.card)
+    }
+
+    // MARK: Navigation
+
+    private var navigation: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            ForEach(answer?.sections ?? []) { section in
+                Button {
+                    jump = section.key
+                } label: {
+                    HStack(spacing: 8) {
+                        Text(section.title).font(Typeface.ui(12.5)).foregroundStyle(Palette.text)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        let count = answer?.count(section.key) ?? 0
+                        if count > 0 {
+                            Text("\(count)").font(Typeface.mono(10.5, .semibold)).foregroundStyle(Palette.warning)
+                                .padding(.horizontal, 6).padding(.vertical, 1)
+                                .background(Capsule().fill(Palette.warning.opacity(0.12)))
+                        } else {
+                            Image(systemName: "checkmark").font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(Palette.positive)
+                        }
+                    }
+                    .padding(.horizontal, 10).padding(.vertical, 7)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .background(RoundedRectangle(cornerRadius: Metric.smallRadius, style: .continuous)
+                    .fill(jump == section.key ? Palette.well : Color.clear))
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(10)
+        .frame(width: 220)
+        .background(Palette.sidebar)
+    }
+
+    // MARK: Sections
+
+    @ViewBuilder private var content: some View {
+        if let failure, answer == nil {
+            VStack(alignment: .leading) {
+                JobRefusal(banner: failure)
+                Spacer()
+            }
+            .padding(22)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else if let answer, draft != nil {
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: Metric.gutter) {
+                        if let failure { JobRefusal(banner: failure).card() }
+                        ForEach(answer.notes, id: \.self) { note in
+                            AlertRow(text: note, tone: .neutral)
+                        }
+                        ForEach(answer.sections) { section in
+                            sectionView(section, answer: answer).id(section.key)
+                        }
+                    }
+                    .padding(20)
+                }
+                .onChange(of: jump) { key in
+                    guard let key else { return }
+                    withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(key, anchor: .top) }
+                }
+            }
+        } else {
+            VStack { Spacer(); Spinner(); Spacer() }.frame(maxWidth: .infinity)
+        }
+    }
+
+    private func sectionView(_ section: JobEditorSection, answer: JobEditorAnswer) -> some View {
+        Panel(section.title, subtitle: section.note) {
+            VStack(alignment: .leading, spacing: 14) {
+                if !section.facts.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(section.facts, id: \.label) { fact in
+                            KeyValueRow(key: fact.label, value: fact.value, mono: false)
+                        }
+                    }
+                    .padding(12)
+                    .background(RoundedRectangle(cornerRadius: Metric.smallRadius, style: .continuous).fill(Palette.well))
+                }
+                if !section.fields.isEmpty {
+                    EditorFields(fields: section.fields, values: valuesBinding(), findings: { key in
+                        answer.findings(section.key, field: key)
+                    })
+                }
+                if let list = section.list {
+                    listView(section, list: list, answer: answer)
+                }
+                EditorProblems(problems: answer.general(section.key))
+            }
+        }
+    }
+
+    private func listView(_ section: JobEditorSection, list: JobEditorList, answer: JobEditorAnswer) -> some View {
+        let items = draft?.items(section.key) ?? []
+        return VStack(alignment: .leading, spacing: 12) {
+            if items.isEmpty {
+                Text(list.empty).font(Typeface.caption).foregroundStyle(Palette.secondary)
+            }
+            ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                let form = index < list.items.count ? list.items[index] : nil
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        Text(form?.title ?? "…").font(Typeface.ui(12.5, .semibold)).foregroundStyle(Palette.text)
+                        Spacer()
+                        Button {
+                            removeItem(section.key, id: item.id)
+                        } label: {
+                            Label(list.removeTitle, systemImage: "minus.circle").labelStyle(.iconOnly)
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(Palette.secondary)
+                        .help(list.removeTitle)
+                    }
+                    if let form {
+                        EditorFields(fields: form.fields, values: itemBinding(section.key, id: item.id), findings: { key in
+                            answer.findings(section.key, item: index, field: key)
+                        })
+                        if let rows = form.rows {
+                            EditorRows(rows: rows, values: rowsBinding(section.key, id: item.id),
+                                       problems: answer.findings(section.key, item: index, field: "rows"))
+                        }
+                    }
+                    EditorProblems(problems: answer.general(section.key, item: index))
+                }
+                .padding(14)
+                .background(RoundedRectangle(cornerRadius: Metric.smallRadius, style: .continuous).fill(Palette.well.opacity(0.6)))
+                .overlay(RoundedRectangle(cornerRadius: Metric.smallRadius, style: .continuous).strokeBorder(Palette.hairline))
+            }
+            Button {
+                addItem(section.key)
+            } label: {
+                Label(list.addTitle, systemImage: "plus")
+            }
+            .buttonStyle(GhostButtonStyle())
+            .disabled(items.count >= list.max)
+        }
+    }
+
+    // MARK: Footer
+
+    private var footer: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if let recordFailure { JobRefusal(banner: recordFailure) }
+            HStack(alignment: .center, spacing: 12) {
+                if let answer {
+                    Image(systemName: answer.ready ? "checkmark.circle" : "exclamationmark.triangle")
+                        .foregroundStyle(answer.ready ? Palette.positive : Palette.warning)
+                    Text(answer.readyText).font(Typeface.caption).foregroundStyle(Palette.text)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 12)
+                Button("Cancel") { dismiss() }.buttonStyle(GhostButtonStyle()).keyboardShortcut(.cancelAction)
+                Button {
+                    Task { await record() }
+                } label: {
+                    BusyLabel(title: answer?.recordTitle ?? "Record", systemImage: "square.and.arrow.down", busy: recording)
+                }
+                .buttonStyle(AccentButtonStyle())
+                .disabled(!recordable || recording)
+            }
+        }
+        .padding(.horizontal, 22).padding(.vertical, 14)
+        .background(Palette.card)
+    }
+
+    /// Record is offered only for the draft the hub has answered "ready" for, as it stands now.
+    private var recordable: Bool {
+        guard let answer, answer.ready, let draft else { return false }
+        return answered == draft && !checking
+    }
+
+    // MARK: Talking to the hub
+
+    private func load() async {
+        let outcome: JobEditorOutcome
+        switch start {
+        case .new: outcome = await store.jobEditorAnswer(nil)
+        case .version(let job, let version): outcome = await store.jobEditorAnswer(from: job, version: version)
+        }
+        switch outcome {
+        case .answer(let loaded):
+            answer = loaded
+            draft = loaded.draft
+            answered = loaded.draft
+        case .failed(let banner):
+            failure = banner
+        }
+    }
+
+    /// Asks the hub about the draft a moment after the last change, so typing is not interrupted.
+    private func check() async {
+        guard let sent = draft, sent != answered else { return }
+        try? await Task.sleep(nanoseconds: 350_000_000)
+        guard !Task.isCancelled, sent == draft else { return }
+        checking = true
+        let outcome = await store.jobEditorAnswer(sent)
+        checking = false
+        guard sent == draft else { return }
+        switch outcome {
+        case .answer(let checked):
+            answer = checked
+            answered = sent
+            failure = nil
+        case .failed(let banner):
+            failure = banner
+        }
+    }
+
+    private func record() async {
+        guard let draft else { return }
+        recording = true
+        recordFailure = nil
+        let done = await store.recordJobDraft(draft)
+        recording = false
+        if done { dismiss() } else { recordFailure = store.failureBanner }
+    }
+
+    // MARK: Bindings into the draft
+
+    private func valuesBinding() -> Binding<[String: String]> {
+        Binding(get: { draft?.values ?? [:] }, set: { draft?.values = $0 })
+    }
+
+    private func itemBinding(_ section: String, id: UUID) -> Binding<[String: String]> {
+        Binding(get: {
+            draft?.items(section).first { $0.id == id }?.values ?? [:]
+        }, set: { values in
+            guard var items = draft?.items(section), let index = items.firstIndex(where: { $0.id == id }) else { return }
+            items[index].values = values
+            draft?.setItems(section, items)
+        })
+    }
+
+    private func rowsBinding(_ section: String, id: UUID) -> Binding<[[String]]> {
+        Binding(get: {
+            draft?.items(section).first { $0.id == id }?.rows ?? []
+        }, set: { rows in
+            guard var items = draft?.items(section), let index = items.firstIndex(where: { $0.id == id }) else { return }
+            items[index].rows = rows
+            draft?.setItems(section, items)
+        })
+    }
+
+    private func addItem(_ section: String) {
+        guard var items = draft?.items(section) else { return }
+        items.append(JobEditorItem())
+        draft?.setItems(section, items)
+    }
+
+    private func removeItem(_ section: String, id: UUID) {
+        guard var items = draft?.items(section) else { return }
+        items.removeAll { $0.id == id }
+        draft?.setItems(section, items)
+    }
+}
+
+// MARK: - Fields
+
+/// The hub's fields in its order, neighbours on one row grouped under the row's name, each with the
+/// problems the hub placed on it.
+private struct EditorFields: View {
+    let fields: [JobEditorField]
+    @Binding var values: [String: String]
+    let findings: (String) -> [String]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            ForEach(JobEditorField.groups(fields)) { group in
+                if let row = group.row {
+                    VStack(alignment: .leading, spacing: 6) {
+                        MonoLabel(row, color: Palette.secondary)
+                        HStack(alignment: .top, spacing: 10) {
+                            ForEach(group.fields, id: \.key) { field in
+                                EditorField(field: field, text: binding(field.key), problems: findings(field.key), inRow: true)
+                            }
+                        }
+                    }
+                } else {
+                    ForEach(group.fields, id: \.key) { field in
+                        EditorField(field: field, text: binding(field.key), problems: findings(field.key), inRow: false)
+                    }
+                }
+            }
+        }
+    }
+
+    private func binding(_ key: String) -> Binding<String> {
+        Binding(get: { values[key] ?? "" }, set: { values[key] = $0 })
+    }
+}
+
+private struct EditorField: View {
+    let field: JobEditorField
+    @Binding var text: String
+    let problems: [String]
+    let inRow: Bool
+
+    private var label: String {
+        var label = field.label
+        if let unit = field.unit { label += " · \(unit)" }
+        if !field.required && field.kind != "toggle" { label += " · optional" }
+        return label
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            switch field.kind {
+            case "toggle":
+                Toggle(isOn: Binding(get: { text == "true" }, set: { text = $0 ? "true" : "false" })) {
+                    Text(field.label).font(Typeface.ui(12.5)).foregroundStyle(Palette.text)
+                }
+                .toggleStyle(.checkbox)
+            case "choice":
+                MonoLabel(label)
+                Picker("", selection: $text) {
+                    Text("Choose…").tag("")
+                    if !text.isEmpty && !field.choices.contains(where: { $0.value == text }) {
+                        Text(text).tag(text)
+                    }
+                    ForEach(field.choices, id: \.value) { choice in Text(choice.title).tag(choice.value) }
+                }
+                .labelsHidden()
+                .frame(maxWidth: 460, alignment: .leading)
+                if let detail = field.choices.first(where: { $0.value == text })?.detail {
+                    Text(detail).font(Typeface.caption).foregroundStyle(Palette.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            default:
+                MonoLabel(label)
+                TextField("", text: $text)
+                    .fieldStyle()
+                    .font(field.kind == "text" ? Typeface.ui(12.5) : Typeface.mono(12))
+                    .overlay(RoundedRectangle(cornerRadius: max(Metric.smallRadius - 1, 0), style: .continuous)
+                        .strokeBorder(problems.isEmpty ? Color.clear : Palette.warning, lineWidth: 1))
+                    .frame(maxWidth: inRow ? 150 : (field.kind == "text" ? 360 : 180), alignment: .leading)
+            }
+            if let help = field.help {
+                Text(help).font(Typeface.caption).foregroundStyle(Palette.tertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            EditorProblems(problems: problems)
+        }
+        .frame(maxWidth: inRow ? 150 : nil, alignment: .leading)
+    }
+}
+
+/// A table of rows as the hub describes its columns, with add and remove.
+private struct EditorRows: View {
+    let rows: JobEditorRows
+    @Binding var values: [[String]]
+    let problems: [String]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            MonoLabel(rows.title, color: Palette.secondary)
+            if let help = rows.help {
+                Text(help).font(Typeface.caption).foregroundStyle(Palette.tertiary).fixedSize(horizontal: false, vertical: true)
+            }
+            if !values.isEmpty {
+                HStack(spacing: 8) {
+                    Text("").frame(width: 22)
+                    ForEach(rows.columns, id: \.key) { column in
+                        MonoLabel(column.unit.map { "\(column.label) · \($0)" } ?? column.label)
+                            .frame(width: 130, alignment: .leading)
+                    }
+                }
+            }
+            ForEach(values.indices, id: \.self) { index in
+                HStack(spacing: 8) {
+                    Text("\(index + 1)").font(Typeface.mono(11)).foregroundStyle(Palette.tertiary).frame(width: 22, alignment: .trailing)
+                    ForEach(rows.columns.indices, id: \.self) { column in
+                        TextField("", text: cell(index, column)).fieldStyle().font(Typeface.mono(12)).frame(width: 130)
+                    }
+                    Button {
+                        values.remove(at: index)
+                    } label: {
+                        Image(systemName: "minus.circle")
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Palette.secondary)
+                }
+            }
+            Button {
+                values.append(Array(repeating: "", count: rows.columns.count))
+            } label: {
+                Label(rows.addTitle, systemImage: "plus")
+            }
+            .buttonStyle(GhostButtonStyle())
+            .disabled(values.count >= rows.max)
+            EditorProblems(problems: problems)
+        }
+    }
+
+    private func cell(_ row: Int, _ column: Int) -> Binding<String> {
+        Binding(get: {
+            row < values.count && column < values[row].count ? values[row][column] : ""
+        }, set: { text in
+            guard row < values.count else { return }
+            var updated = values[row]
+            while updated.count <= column { updated.append("") }
+            updated[column] = text
+            values[row] = updated
+        })
+    }
+}
+
+/// The hub's problems, word for word, one line each.
+private struct EditorProblems: View {
+    let problems: [String]
+
+    var body: some View {
+        ForEach(problems, id: \.self) { problem in
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 9)).foregroundStyle(Palette.warning)
+                Text(problem).font(Typeface.caption).foregroundStyle(Palette.text)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+        }
+    }
+}
