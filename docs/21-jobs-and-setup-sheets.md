@@ -1,7 +1,7 @@
 ---
 title: "Harness: jobs and setup sheets"
 status: "Steps A1, A2, B, C and D built: jobs, the release gate, export and the setup sheet in the hub and the Mac app; decisions pending"
-last_updated_utc: "2026-12-12"
+last_updated_utc: "2026-12-14"
 ---
 
 # Jobs and setup sheets: spec and plan
@@ -28,7 +28,7 @@ In this page "tool" means a cutting tool, as in [tool management](20-tool-manage
 8. Open the setup sheet, print it, or save it as PDF.
 9. Declare stock and fixture records, and use the tool forms that were `lsh` only (built in step D): define a cutter, define a holder, declare tool capacity, record cutting data, and attach evidence to a measurement.
 
-Not in this plan: a form-based job editor, any 3D viewer, feed optimisation, machine connection, and MCP or HTTP tools.
+Not in this plan: a form-based job editor, any 3D viewer, feed optimisation, machine connection, and MCP or HTTP tools. The job editor has its own page, [job editor](22-job-editor.md), and is built on branch `feat/job-editor`.
 
 ## The gap at the start
 
@@ -803,7 +803,8 @@ These would hold for what is designed here.
 | Acceptances, approvals, qualification steps and releases in the job page's History tab (they are on the Gate tab) | A small change to the tab |
 | The job screens looked at in the five themes other than Studio, and at the minimum window size | Nothing |
 | Key settings per operation and a fixture's frame on the Declaration tab | A small change to `job show` and the tab |
-| A form-based job editor, a 3D viewer, feed optimisation | Out of scope |
+| A form-based job editor | Out of scope here; planned in [job editor](22-job-editor.md) and built on branch `feat/job-editor` |
+| A 3D viewer, feed optimisation | Out of scope |
 | Sending a program to a machine | Phase 5 and the device ladder |
 | MCP and HTTP job tools | A decision to expose jobs to agents through the gateway |
 | Autonomy levels A2 and A3 for jobs | Proven run and inspection records, phase 5 and 7 |

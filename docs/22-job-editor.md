@@ -1,0 +1,126 @@
+---
+title: "Harness: job editor"
+status: "Steps M1 and M2 built on branch feat/job-editor: a job editor in the hub, lsh and the Mac app; design pending Mario's approval"
+last_updated_utc: "2026-12-14"
+---
+
+# Job editor: spec and plan
+
+The job editor lets a person make a machining job in the Mac app instead of importing a job file written elsewhere. It makes a new job from nothing, or the next version of a job already imported. The person chooses the part and revision, the shop machine and its setup, the stock, the work offset, the fixtures, the library tools per station and the operations with their cutting numbers. The hub shows each problem against its field as they type. Record puts the job into the hub through the existing job import, and through nothing else.
+
+**Status: steps M1 and M2 are built on branch `feat/job-editor` (see [built so far](#built-so-far)); the design is pending Mario's approval.** This page was written on 2026-12-14 from the code on `main` at `385df25` (the merge of PR 97, the release gate screens), read in the worktree for branch `feat/job-editor`. No design decision here is final until Mario approves it. Each [decision below](#decisions-for-mario) has a default that holds until Mario says otherwise.
+
+Mario works only through the Mac app. `lsh` is the engine the app calls and the surface for agents and tests. The app decides nothing: every section, field, choice, unit, limit, default and word of the editor comes from the hub as JSON, and the app sends back only what was typed and chosen, as text.
+
+This page continues [jobs and setup sheets](21-jobs-and-setup-sheets.md), which left a form-based job editor out of its plan. A job made here is a `lightspeed-job-1` file like any other: it is run, gated, exported and printed as that page describes.
+
+## What the person can do in the app
+
+1. On the Jobs page, press **New job…** to open the editor on an empty draft.
+2. On a job's page, press **New version…** to open the editor filled from the version shown.
+3. Fill in each section: job, machine and controller, work offset, stock and grid, finished part envelope, fixtures, tools and operations. Each section lists the hub's choices (parts, revisions, shop machines, setups, stock records, fixture records, tool assemblies, cutting data, operation kinds) and its units.
+4. Read each problem under the field it is about, in the hub's words, a moment after each change. The list of sections on the left shows how many problems each section has.
+5. Press **Record** when the hub says the draft is ready. The job opens on its page. A refusal stays in the editor, word for word.
+
+Not in this plan: a 3D or toolpath viewer, feed optimisation, machine connection, gateway (MCP or HTTP) job tools, and editing a machine profile or controller dialect field by field.
+
+## How it works
+
+The hub has two new reads, both staff only, both needing the shop's records and the CAM engine, and both writing nothing:
+
+| Read | `lsh` | What it answers |
+|---|---|---|
+| `job.draft` | `lsh job draft [<draft file>]` | The form for the draft (an empty draft when no file is given): every section with its fields and choices, every problem placed against its section, item and field, whether it is ready, the button's words, and, when ready, the job file the hub composed |
+| `job.draft_from` | `lsh job draft --from <job> [--version <digest>]` | The same answer for a draft the hub fills from a stored job version (the latest when no version is given), with a note naming the version |
+
+Record is `lsh job draft <draft file> --record`. `lsh` reads the draft as `job.draft` does. Only when the hub says it is ready does `lsh` send exactly the composed job file bytes to `job.import`, which runs every check it runs on an imported file. When the draft is not ready, `lsh` refuses with "The draft is not ready to record, so nothing was recorded." and every problem, and writes nothing. There is no second way into the hub.
+
+The draft is a small file the app writes to a temporary folder for each read:
+
+```json
+{"format": "lightspeed-job-draft-1",
+ "values": {"job_id": "job-plate-editor", "part": "plate", "...": "..."},
+ "fixtures": [{"values": {"record": "vise-jaw-front", "...": "..."}}],
+ "tools": [{"values": {"assembly": "em10-a", "station": "1"}, "rows": [["35", "8", "600", "0.22"]]}],
+ "operations": [{"values": {"id": "op1-face-top", "kind": "face", "...": "..."}}]}
+```
+
+Every value is text. The hub reads every number and choice, and a value it cannot read becomes a problem on its field, never a refusal of the whole read. The draft refuses unknown keys, more than 32 fixtures, more than 64 operations and more than 2000 rows in one list, and a draft file larger than a job file may be.
+
+### What the hub checks, and in what order
+
+1. Each field: present when required, a number or whole number where one is asked for, inside its limits, one of the choices offered.
+2. Each section's own rules: a job id the hub accepts, an existing job for the same part, a stock grid under the run's cap of 2,000,000 cells, each fixture record and each tool assembly named once, each station used once.
+3. The composed job file, through the same function `job.import` runs (`check_import` in `crates/harness-core/src/job/editor.rs`): the file is parsed, read by the engine, checked against the tenant, the revision and the shop's records, and resolved against the tool library. Each problem it finds is placed against the field it names.
+4. A job file with the same content as a stored version is a problem: "This is the same job file as version N of job X: nothing has changed."
+5. Compile, as a run's first stage does, when the hub has a manifest checker (`lsh` gives it one). Its first problem is placed against the section, operation or field it names.
+
+Only when all five find nothing is the draft ready.
+
+### Sections and fields
+
+| Section | Fields | Where the choices come from |
+|---|---|---|
+| Job | Job id, part, revision | The tenant's parts and their revisions |
+| Machine and controller | Shop machine, machine setup | The shop's declared machines; setups from job versions already imported for that machine ([decision 1](#decisions-for-mario)) |
+| Work offset | Work coordinate (G54 to G59), origin, X and Z directions, home position | Fixed list from the hub |
+| Stock and grid | Stock record, lower corner, inner margin, grid divisions, refinement, verification subdivisions, cutting data of the material | The shop's stock records (box stock only); cutting data from imported versions, or none |
+| Finished part envelope | Protected box, outer box, whether to report leftover stock | Typed |
+| Fixtures | Fixture record, frame, lower and upper corner, whether the stock may touch it | The shop's fixture records; frames from the setup |
+| Tools | Tool assembly, station, structural sections (rows) | The shop's assembled tools |
+| Operations | Id, tool, kind, cutting data source, spindle speed, feed, plunge feed, deflection limit, top, retract and clearance heights, then the kind's own fields | Kinds: face, rectangular pocket, rectangular contour, drill. Tools from the Tools section |
+
+A face operation takes its area, bottom, step-down, step-over and overhang. A pocket or contour takes its corners, bottom, step-down, step-over or radial passes, direction and stock to leave. A drill takes its holes (rows), bottom, retract (rapid or at a feed) and an optional peck depth.
+
+## Decisions for Mario
+
+None of these is final until Mario approves it.
+
+1. **Where a machine setup comes from.** The job file carries a machine profile (axes, limits), spindle limits, a controller dialect and the spindle nose length. The hub has no record of these apart from imported job files. Default (option b): the editor offers the setups of job versions already imported for the chosen shop machine, identified by the digest of their content, and the first job on a machine must still be imported once. Option a: a new shop record of machine setups, declared once, which the editor and the release gate would read. Option c: let the person type the profile in the editor, which the task ruled out. Option a is the clean end state and needs a new record and its screens.
+2. **Cutting data of the material** is offered the same way, from imported versions, or "none" (no force, power or torque check).
+3. **Box stock only.** A round bar stock record gives a problem on the stock field. The blank's size comes from the stock record. The inner box is the outer box less one uniform inner margin on every face.
+4. **Fixed and left out.** The tool axis is fixed at +Z. Allowed body contacts and rotary workpieces are not offered and are not carried into a new version. Typed (not library) tools are not offered; a new version of a job with typed tools says what it leaves out in a note.
+5. **Compile is checked outside the engine crates.** The hub defines a `ManifestCheck` trait; `lsh` implements it in `crates/harness-cli/src/job_check.rs` with `harness_cam::manifest::JobManifest::compile`. No `.rs` file in `harness-cam`, `harness-cutting` or `harness-kinematics` changed, so the engine revision is unchanged. A hub without the checker says so in the ready text.
+6. **Record is a read, then an import.** `lsh` reads the draft and imports the composed bytes. There is no `job.record_draft` command in the hub's log; the log shows `job_imported` as for any import.
+
+## Build order
+
+| Step | What | State |
+|---|---|---|
+| M1 | The hub reads `job.draft` and `job.draft_from` with every section but operations, the shared import check, `lsh job draft`, `--from`, `--record`, and the tests that a draft's job file is the one import accepts | Built on the branch |
+| M2 | The operations section (face, pocket, contour, drill), the compile check, the Mac app editor (New job and New version), a new job from nothing end to end, and the smoke test steps against the packaged `lsh` | Built on the branch |
+
+The two steps were built together in one pass, so there is no commit between them.
+
+## Built so far
+
+On branch `feat/job-editor`, not merged:
+
+- `crates/harness-core/src/job/editor.rs`: the draft, its sections and fields, each problem placed against its field, the composed job file, `check_import` (shared with `job.import`), and the draft filled from a stored version.
+- `crates/harness-core/src/hub/job_editor.rs`: the two reads; `crates/harness-core/src/hub/job_commands.rs`: import calls the shared check.
+- `crates/harness-cli/src/job.rs` and `main.rs`: `lsh job draft`, `--from`, `--version`, `--record`; `crates/harness-cli/src/job_check.rs`: the compile check.
+- Tests in `crates/harness-cli/tests/job_editor.rs`: a job from nothing whose composed file equals the sample job file (with a new job id), recorded, run clean on the engine and refused the second time; a new version filled from a stored version that equals the draft that made it, recorded as version 2; a job with a typed tool whose new version says what it leaves out; and 35 changes to a ready draft, each placed against its own section, item and field with nothing recorded, plus the refusals of a wrong format, too many operations, an unknown key and no shop. `crates/harness-core/tests/job.rs`: both reads are staff only, need the engine and write nothing.
+- The Mac app: `macos/App/JobEditor.swift` (the editor sheet), New job… on the Jobs page, New version… on a job's page, the client calls in `macos/Harness.swift`, the models in `macos/HarnessModels.swift` and the store calls in `macos/App/JobStore.swift`. The sheet draws every section, field, choice and row from the hub's answer and asks the hub again 0.35 s after each change. Record is enabled only for the draft the hub last answered ready.
+- Smoke test steps in `macos/HarnessSmokeTest.swift`, against the packaged `lsh`: how the app reads the answer; the empty draft; a draft from nothing whose setup the hub asks for; a refused Record that writes nothing; the draft made ready, recorded, refused the second time and run clean; and the next version filled from the stored one and recorded.
+
+## What was looked at on screen
+
+See [screens reviewed](#screens-reviewed) below; it lists exactly which screens were opened and which were not.
+
+## Screens reviewed
+
+Not yet reviewed.
+
+## Not built
+
+- A shop record of machine setups ([decision 1](#decisions-for-mario), option a). Until then the first job on a machine is imported as a file.
+- Round bar stock, rotary workpieces, allowed body contacts, a tool axis other than +Z, typed tools, and operation kinds other than the four above.
+- Any check of a draft against the release gate. The gate runs on a pipeline result, after Run, as before.
+- Gateway (MCP or HTTP) tools for the editor.
+- Saving a draft that is not ready. Closing the editor drops it.
+
+## Limits
+
+- The editor proves that a draft becomes a job file import accepts and compile accepts. It does not prove the job is a good one: the pipeline run and the release gate still decide that.
+- Compile problems come one at a time: compile stops at its first problem.
+- A problem compile reports is placed by matching words in its text to the manifest's field names. A text that names no field is shown against its section.
