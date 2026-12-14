@@ -77,6 +77,12 @@ extension View {
     func card(padding: CGFloat = Metric.gutter, fill: Color = Palette.card) -> some View {
         modifier(CardBackground(padding: padding, fill: fill))
     }
+
+    /// The well and hairline of a list or table set into a card.
+    func wellCard() -> some View {
+        background(RoundedRectangle(cornerRadius: Metric.smallRadius, style: .continuous).fill(Palette.well))
+            .overlay(RoundedRectangle(cornerRadius: Metric.smallRadius, style: .continuous).strokeBorder(Palette.hairline))
+    }
 }
 
 /// A titled card with an optional control on the right of its header.

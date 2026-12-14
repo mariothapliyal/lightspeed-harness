@@ -213,15 +213,7 @@ struct JobEditorSheet: View {
     private func sectionView(_ section: JobEditorSection, answer: JobEditorAnswer) -> some View {
         Panel(section.title, subtitle: section.note) {
             VStack(alignment: .leading, spacing: 14) {
-                if !section.facts.isEmpty {
-                    VStack(alignment: .leading, spacing: 6) {
-                        ForEach(section.facts, id: \.label) { fact in
-                            KeyValueRow(key: fact.label, value: fact.value, mono: false)
-                        }
-                    }
-                    .padding(12)
-                    .background(RoundedRectangle(cornerRadius: Metric.smallRadius, style: .continuous).fill(Palette.well))
-                }
+                if !section.facts.isEmpty { EditorFacts(facts: section.facts) }
                 if !section.fields.isEmpty {
                     EditorFields(fields: section.fields, words: answer.words, values: valuesBinding(), findings: { key in
                         answer.findings(section.key, field: key)

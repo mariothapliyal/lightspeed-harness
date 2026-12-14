@@ -363,11 +363,13 @@ private struct MachinesTab: View {
                     }
                 }
             }
-            ForEach(overview.machines) { machine in panel(machine) }
+            // The shop's setups are read once for every machine's card.
+            let setups = store.machineSetups
+            ForEach(overview.machines) { machine in panel(machine, setups: setups?.filter { $0.machine == machine.id }) }
         }
     }
 
-    private func panel(_ machine: ToolMachine) -> some View {
+    private func panel(_ machine: ToolMachine, setups: [MachineSetupRow]?) -> some View {
         Panel(machine.id, subtitle: capacityLine(machine)) {
             HStack(spacing: 10) {
                 if !machine.hasCapacity {
@@ -403,7 +405,7 @@ private struct MachinesTab: View {
                         stations(machine).frame(maxWidth: .infinity)
                     }
                 }
-                MachineSetupsBlock(machine: machine.id, sheet: $sheet)
+                MachineSetupsBlock(setups: setups, sheet: $sheet)
             }
         }
     }
@@ -457,8 +459,7 @@ private struct MachinesTab: View {
                     if station.id != machine.stations.last?.id { Divided() }
                 }
             }
-            .background(RoundedRectangle(cornerRadius: Metric.smallRadius, style: .continuous).fill(Palette.well))
-            .overlay(RoundedRectangle(cornerRadius: Metric.smallRadius, style: .continuous).strokeBorder(Palette.hairline))
+            .wellCard()
         }
     }
 
@@ -508,16 +509,21 @@ private struct MachinesTab: View {
 
 // MARK: - Machine setups
 
+/// Who declared a shop record and when, as the lists of declared records show it.
+private func declaredByLabel(by: String, at: Date?) -> String {
+    "Declared by \(by)\(at.map { " · \($0.formatted(date: .abbreviated, time: .shortened))" } ?? "")"
+}
+
 /// The declared setups of one machine, from the shop records the hub gives: each with the hub's
 /// title, who declared it and when, "Not current" when the machine was declared again since, and
 /// its facts under a disclosure.
 private struct MachineSetupsBlock: View {
-    let machine: String
+    /// The machine's setups, once the shop has answered.
+    let setups: [MachineSetupRow]?
     @Binding var sheet: ToolSheet?
     @EnvironmentObject private var store: WorkspaceStore
 
     var body: some View {
-        let setups = store.machineSetups?.filter { $0.machine == machine }
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Text("Machine setups").font(Typeface.headline).foregroundStyle(Palette.text)
@@ -538,8 +544,7 @@ private struct MachineSetupsBlock: View {
                             if setup.id != setups.last?.id { Divided() }
                         }
                     }
-                    .background(RoundedRectangle(cornerRadius: Metric.smallRadius, style: .continuous).fill(Palette.well))
-                    .overlay(RoundedRectangle(cornerRadius: Metric.smallRadius, style: .continuous).strokeBorder(Palette.hairline))
+                    .wellCard()
                 }
             } else {
                 Spinner(size: 11)
@@ -563,7 +568,7 @@ private struct MachineSetupsBlock: View {
             HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(setup.title).font(Typeface.ui(12.5, .semibold)).foregroundStyle(Palette.text).lineLimit(2)
-                    MonoLabel("Declared by \(setup.by)\(setup.at.map { " · \($0.formatted(date: .abbreviated, time: .shortened))" } ?? "")")
+                    MonoLabel(declaredByLabel(by: setup.by, at: setup.at))
                 }
                 Spacer(minLength: 8)
                 if !setup.current { StatusPill(text: "NOT CURRENT", tone: .warning) }
@@ -606,8 +611,7 @@ private struct MaterialForcesPanel: View {
                             if record.id != records.last?.id { Divided() }
                         }
                     }
-                    .background(RoundedRectangle(cornerRadius: Metric.smallRadius, style: .continuous).fill(Palette.well))
-                    .overlay(RoundedRectangle(cornerRadius: Metric.smallRadius, style: .continuous).strokeBorder(Palette.hairline))
+                    .wellCard()
                 }
             } else {
                 Spinner(size: 11)
@@ -626,7 +630,7 @@ private struct MaterialForcesPanel: View {
         } label: {
             VStack(alignment: .leading, spacing: 2) {
                 Text(record.title).font(Typeface.ui(12.5, .semibold)).foregroundStyle(Palette.text).lineLimit(2)
-                MonoLabel("Declared by \(record.by)\(record.at.map { " · \($0.formatted(date: .abbreviated, time: .shortened))" } ?? "")")
+                MonoLabel(declaredByLabel(by: record.by, at: record.at))
             }
         }
         .padding(.horizontal, 12).padding(.vertical, 8)

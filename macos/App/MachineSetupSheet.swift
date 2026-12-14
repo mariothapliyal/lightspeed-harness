@@ -107,15 +107,7 @@ struct MachineSetupSheet: View {
                 Text(note).font(Typeface.caption).foregroundStyle(Palette.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if !section.facts.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    ForEach(section.facts, id: \.label) { fact in
-                        KeyValueRow(key: fact.label, value: fact.value, mono: false)
-                    }
-                }
-                .padding(12)
-                .background(RoundedRectangle(cornerRadius: Metric.smallRadius, style: .continuous).fill(Palette.well))
-            }
+            if !section.facts.isEmpty { EditorFacts(facts: section.facts) }
             if !section.fields.isEmpty {
                 EditorFields(fields: section.fields, words: answer.words, values: valuesBinding(), findings: { key in
                     answer.findings(section.key, field: key)
@@ -153,7 +145,7 @@ struct MachineSetupSheet: View {
                 Button {
                     Task { await declare() }
                 } label: {
-                    BusyLabel(title: answer?.recordTitle ?? "", systemImage: form.kind == .setup ? "gearshape.2" : "scalemass",
+                    BusyLabel(title: answer?.recordTitle ?? "", systemImage: form.kind.systemImage,
                               busy: declaring)
                 }
                 .buttonStyle(AccentButtonStyle())

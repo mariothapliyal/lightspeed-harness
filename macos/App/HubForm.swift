@@ -214,6 +214,21 @@ struct EditorRows: View {
 }
 
 /// The hub's problems, word for word, one line each.
+/// A section's facts as the hub words them, in a well.
+struct EditorFacts: View {
+    let facts: [JobEditorFact]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(facts, id: \.label) { fact in
+                KeyValueRow(key: fact.label, value: fact.value, mono: false)
+            }
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: Metric.smallRadius, style: .continuous).fill(Palette.well))
+    }
+}
+
 struct EditorProblems: View {
     let problems: [String]
 
