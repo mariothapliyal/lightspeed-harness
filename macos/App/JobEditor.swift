@@ -268,10 +268,12 @@ struct JobEditorSheet: View {
     }
 
     /// Asks the hub about the draft a moment after the last change, so typing is not interrupted.
-    private func check() async {
+    private func check(waiting: Bool = true) async {
         guard let sent = draft, sent != answered else { return }
-        try? await Task.sleep(nanoseconds: 350_000_000)
-        guard !Task.isCancelled, sent == draft else { return }
+        if waiting {
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            guard !Task.isCancelled, sent == draft else { return }
+        }
         checking = true
         let outcome = await store.jobEditorAnswer(sent)
         checking = false
@@ -281,6 +283,8 @@ struct JobEditorSheet: View {
             answer = checked
             answered = sent
             failure = nil
+            // A change after a refused Record: the refusal was about the draft before it.
+            if waiting { recordFailure = nil }
         case .failed(let banner):
             failure = banner
         }
@@ -292,7 +296,15 @@ struct JobEditorSheet: View {
         recordFailure = nil
         let done = await store.recordJobDraft(draft)
         recording = false
-        if done { dismiss() } else { recordFailure = store.failureBanner }
+        if done {
+            dismiss()
+        } else {
+            recordFailure = store.failureBanner
+            // The hub refused what it had called ready, so something changed in the hub meanwhile: ask
+            // again, so each field and Record show the hub's answer now.
+            answered = nil
+            await check(waiting: false)
+        }
     }
 
     // MARK: Bindings into the draft
@@ -437,11 +449,11 @@ private struct EditorRows: View {
                 Text(help).font(Typeface.caption).foregroundStyle(Palette.tertiary).fixedSize(horizontal: false, vertical: true)
             }
             if !values.isEmpty {
-                HStack(spacing: 8) {
+                HStack(alignment: .bottom, spacing: 8) {
                     Text("").frame(width: 22)
                     ForEach(rows.columns, id: \.key) { column in
-                        MonoLabel(column.unit.map { "\(column.label) · \($0)" } ?? column.label)
-                            .frame(width: 130, alignment: .leading)
+                        MonoLabel(column.unit.map { "\(column.label) · \($0)" } ?? column.label, lines: 2)
+                            .frame(width: 150, alignment: .leading)
                     }
                 }
             }
@@ -449,7 +461,7 @@ private struct EditorRows: View {
                 HStack(spacing: 8) {
                     Text("\(index + 1)").font(Typeface.mono(11)).foregroundStyle(Palette.tertiary).frame(width: 22, alignment: .trailing)
                     ForEach(rows.columns.indices, id: \.self) { column in
-                        TextField("", text: cell(index, column)).fieldStyle().font(Typeface.mono(12)).frame(width: 130)
+                        TextField("", text: cell(index, column)).fieldStyle().font(Typeface.mono(12)).frame(width: 150)
                     }
                     Button {
                         values.remove(at: index)
