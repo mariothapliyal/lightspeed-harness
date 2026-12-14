@@ -647,7 +647,7 @@ fn recorded(env: &JobEnv, artifact: &Digest) -> Result<()> {
 /// hash of the specification, and a valid specification, in that order.
 /// `(field, noun, what)` word the refusals, such as ("stock id", "stock",
 /// "blank").
-fn check_declaration(
+pub(super) fn check_declaration(
     (field, noun, what): (&'static str, &'static str, &str),
     id: &str,
     exists: bool,

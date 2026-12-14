@@ -19,7 +19,7 @@ use crate::state::TenantState;
 
 impl Hub {
     /// The shop's declared machines, read from their records.
-    fn shop_machines(
+    pub(super) fn shop_machines(
         &self,
         shop: Option<(&TenantId, &TenantState)>,
     ) -> Result<Vec<crate::shop::MachineProfile>> {
@@ -138,10 +138,7 @@ impl Hub {
                 format!("force data {id} is already declared; changed force data needs a new id"),
             ));
         }
-        let mut problems = forces::structural(&spec);
-        problems.extend(forces::ranges(&spec));
-        problems.extend(forces::stock_problem(&state.jobs.stock, &spec));
-        forces::refusal(problems)?;
+        forces::refusal(forces::write_checks(&spec, &state.jobs.stock))?;
         let digest = canonical::digest(&spec)?;
         let reply = ToolResult::success(format!(
             "Declared material force data {}.",
@@ -175,12 +172,10 @@ impl Hub {
         result: &mut ToolResult,
     ) -> Result<()> {
         let mut materials: Vec<String> = forces::stock_materials(&state.jobs.stock);
-        for name in state.machine_profiles.keys() {
-            if let Some(profile) = self.machine_record(Some((&context.tenant, state)), name)? {
-                for material in profile.materials {
-                    if !materials.contains(&material) {
-                        materials.push(material);
-                    }
+        for profile in self.shop_machines(Some((&context.tenant, state)))? {
+            for material in profile.materials {
+                if !materials.contains(&material) {
+                    materials.push(material);
                 }
             }
         }

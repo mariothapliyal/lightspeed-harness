@@ -43,14 +43,7 @@ impl Hub {
             return Ok(no_engine());
         };
         let versions = self.stored_versions(context, state)?;
-        let mut machines = Vec::new();
-        if let Some((_, shop_state)) = shop {
-            for name in shop_state.machine_profiles.keys() {
-                if let Some(profile) = self.machine_record(shop, name)? {
-                    machines.push(profile);
-                }
-            }
-        }
+        let machines = self.shop_machines(shop)?;
         let env = EditorEnv {
             tenant: &context.tenant,
             state,

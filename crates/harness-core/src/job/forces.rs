@@ -17,7 +17,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::editor::{
-    choice, fact, numbers_as_floats, source_choices, Action, Choice, Fact, Field, Reader, Section,
+    choice, fact, numbers_as_floats, source_choices, word, Action, Choice, Fact, Field, Reader,
+    Section,
 };
 use super::stock::StockRecord;
 use crate::canonical;
@@ -140,10 +141,6 @@ pub fn refusal(problems: Vec<ForcesProblem>) -> Result<()> {
     }
 }
 
-fn word(value: f64) -> String {
-    format!("{value}")
-}
-
 /// The rules compile holds `material_cutting` to, and what a record must
 /// say. Checked on write and on replay. A test holds them to
 /// `JobManifest::compile`.
@@ -234,7 +231,11 @@ pub fn stock_problem(
     stock: &BTreeMap<StockId, StockRecord>,
     spec: &MaterialForcesSpec,
 ) -> Option<ForcesProblem> {
-    if spec.material.trim().is_empty() || stock_materials(stock).contains(&spec.material) {
+    if spec.material.trim().is_empty()
+        || stock
+            .values()
+            .any(|record| record.spec.material == spec.material)
+    {
         return None;
     }
     Some(problem(
@@ -244,6 +245,19 @@ pub fn stock_problem(
             spec.material
         ),
     ))
+}
+
+/// Every check a declare runs, in order: the structural rules, the hub's
+/// ranges, then the stock check. The form and `job.declare_material_forces`
+/// both read them from here.
+pub fn write_checks(
+    spec: &MaterialForcesSpec,
+    stock: &BTreeMap<StockId, StockRecord>,
+) -> Vec<ForcesProblem> {
+    let mut problems = structural(spec);
+    problems.extend(ranges(spec));
+    problems.extend(stock_problem(stock, spec));
+    problems
 }
 
 /// Checks a declaration against the shop's records and the replay-safe
@@ -391,15 +405,12 @@ pub fn answer(env: &ForcesEnv, draft: &ForcesDraft) -> Result<ToolResult> {
             choice(material.clone(), material, Some(detail))
         })
         .collect();
-    let material = if material_choices.is_empty() {
-        reader.problem(
-            Some("material"),
-            "No stock record is declared in the shop. Declare a stock record of the material first, with Declare stock… under this field.".to_owned(),
-        );
-        None
-    } else {
-        reader.choice("material", LABEL_MATERIAL, &material_choices)
-    };
+    let material = reader.choice_or(
+        "material",
+        LABEL_MATERIAL,
+        &material_choices,
+        "No stock record is declared in the shop. Declare a stock record of the material first, with Declare stock… under this field.",
+    );
     let sources = source_choices();
     let source = reader
         .choice("source", LABEL_SOURCE, &sources)
@@ -437,10 +448,7 @@ pub fn answer(env: &ForcesEnv, draft: &ForcesDraft) -> Result<ToolResult> {
             radial_to_tangential_ratio: ratio,
             edge_force_n_per_mm: edge,
         };
-        let mut problems = structural(&spec);
-        problems.extend(ranges(&spec));
-        problems.extend(stock_problem(stock, &spec));
-        for found in problems {
+        for found in write_checks(&spec, stock) {
             reader.problem(Some(found.field), found.text);
         }
         built = Some(spec);
@@ -543,7 +551,7 @@ fn source_title(source: ForceSource) -> String {
 
 /// The facts a person reads about a record.
 pub(super) fn facts(spec: &MaterialForcesSpec) -> Vec<Fact> {
-    let mut out = vec![
+    vec![
         fact("Material", spec.material.clone()),
         fact("Source", source_title(spec.source)),
         fact("Reference", spec.reference.clone()),
@@ -556,15 +564,14 @@ pub(super) fn facts(spec: &MaterialForcesSpec) -> Vec<Fact> {
             ),
         ),
         fact("Radial ratio", word(spec.radial_to_tangential_ratio.get())),
-    ];
-    out.push(fact(
-        "Edge force",
-        match spec.edge_force_n_per_mm {
-            Some(edge) => format!("{} N/mm", word(edge.get())),
-            None => "None".to_owned(),
-        },
-    ));
-    out
+        fact(
+            "Edge force",
+            match spec.edge_force_n_per_mm {
+                Some(edge) => format!("{} N/mm", word(edge.get())),
+                None => "None".to_owned(),
+            },
+        ),
+    ]
 }
 
 impl MaterialForcesRecord {

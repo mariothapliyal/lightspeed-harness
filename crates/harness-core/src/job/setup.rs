@@ -19,8 +19,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::editor::{
-    choice, fact, numbers_as_floats, typed_number, Choice, Column, Fact, Field, Finding, Reader,
-    Rows, Section,
+    choice, entered, fact, numbers_as_floats, typed_number, with_fills, word, Choice, Column, Fact,
+    Field, Finding, Reader, Rows, Section,
 };
 use super::reads::quantity_text;
 use super::NosePoint;
@@ -238,10 +238,6 @@ fn num(value: Option<&Value>) -> Option<f64> {
     value.and_then(Value::as_f64).filter(|v| v.is_finite())
 }
 
-fn word(value: f64) -> String {
-    format!("{value}")
-}
-
 /// Compile's identifier rule, as harness-cam's `check_identifier` has it.
 fn identifier_ok(value: &str) -> bool {
     !value.is_empty()
@@ -347,41 +343,37 @@ pub fn structural(spec: &SetupSpec) -> Vec<SetupProblem> {
             ),
         ));
     }
-    for (value, (low, high), key, label, section) in [
+    for (value, (low, high), key, label) in [
         (
             d.linear_decimals,
             LINEAR_DECIMALS,
             "linear_decimals",
             "linear decimals",
-            "controller",
         ),
         (
             d.rotary_decimals,
             ROTARY_DECIMALS,
             "rotary_decimals",
             "rotary decimals",
-            "controller",
         ),
         (
             d.feed_decimals,
             FEED_DECIMALS,
             "feed_decimals",
             "feed decimals",
-            "controller",
         ),
         (
             d.spindle_decimals,
             SPINDLE_DECIMALS,
             "spindle_decimals",
             "spindle decimals",
-            "controller",
         ),
     ] {
         if !(low..=high).contains(&value) {
             // Rotary decimals are the template's; the others are typed.
             let field = (key != "rotary_decimals").then_some(key);
             out.push(problem(
-                section,
+                "controller",
                 field,
                 format!("The {label} must be from {low} to {high}."),
             ));
@@ -452,11 +444,11 @@ fn profile_structure(spec: &SetupSpec, t: &Template) -> Vec<SetupProblem> {
     let gauge = profile["spindle_nose_mm"].as_array();
     match gauge {
         Some(point) if point.len() == 3 => {
-            for (index, axis) in ["x", "y", "z"].iter().enumerate() {
+            for (index, axis) in AXIS_NAMES.iter().enumerate() {
                 if num(point.get(index)).is_none() {
                     out.push(problem(
                         "spindle",
-                        Some(&format!("gauge_{axis}")),
+                        Some(&format!("gauge_{}", axis.to_lowercase())),
                         "The gauge line point must be a finite number on every axis.",
                     ));
                 }
@@ -645,7 +637,7 @@ fn nose_structure(points: &[NosePoint]) -> Vec<SetupProblem> {
 pub fn ranges(spec: &SetupSpec) -> Vec<SetupProblem> {
     let mut out = Vec::new();
     for (index, axis) in spec.axes().into_iter().enumerate() {
-        let name = ["X", "Y", "Z"].get(index).copied().unwrap_or("?");
+        let name = AXIS_NAMES.get(index).copied().unwrap_or("?");
         let key = name.to_lowercase();
         let travel = &axis["travel_mm"];
         for (which, label) in [("min", "travel from"), ("max", "travel to")] {
@@ -710,11 +702,11 @@ pub fn ranges(spec: &SetupSpec) -> Vec<SetupProblem> {
         }
     }
     if let Some(point) = spec.machine_profile["spindle_nose_mm"].as_array() {
-        for (index, axis) in ["x", "y", "z"].iter().enumerate() {
+        for (index, axis) in AXIS_NAMES.iter().enumerate() {
             if num(point.get(index)).is_some_and(|v| v.abs() > MAX_TRAVEL_MM) {
                 out.push(problem(
                     "spindle",
-                    Some(&format!("gauge_{axis}")),
+                    Some(&format!("gauge_{}", axis.to_lowercase())),
                     format!(
                         "The gauge line point must be from -{} to {} mm on every axis.",
                         word(MAX_TRAVEL_MM),
@@ -787,25 +779,21 @@ pub fn write_checks(spec: &SetupSpec) -> Vec<SetupProblem> {
 /// The kinematics' own check of the profile, on write only.
 pub fn kinematics(spec: &SetupSpec) -> Vec<SetupProblem> {
     let mut out = Vec::new();
-    {
-        match serde_json::from_value::<harness_kinematics::MachineProfile>(
-            spec.machine_profile.clone(),
-        ) {
-            Ok(profile) => {
-                if let Err(error) = profile.validate() {
-                    out.push(problem(
-                        "axes",
-                        None,
-                        format!("The machine profile does not hold: {error}."),
-                    ));
-                }
+    match harness_kinematics::MachineProfile::deserialize(&spec.machine_profile) {
+        Ok(profile) => {
+            if let Err(error) = profile.validate() {
+                out.push(problem(
+                    "axes",
+                    None,
+                    format!("The machine profile does not hold: {error}."),
+                ));
             }
-            Err(error) => out.push(problem(
-                "axes",
-                None,
-                format!("The machine profile does not read: {error}."),
-            )),
         }
+        Err(error) => out.push(problem(
+            "axes",
+            None,
+            format!("The machine profile does not read: {error}."),
+        )),
     }
     out
 }
@@ -836,10 +824,8 @@ pub fn checks_against(spec: &SetupSpec, machine: &ShopMachine) -> Vec<SetupProbl
 /// Each axis span against the shop machine's declared travel, on write only:
 /// replay cannot read the machine's record.
 pub fn travel(spec: &SetupSpec, machine: &ShopMachine) -> Vec<SetupProblem> {
-    spans(spec)
-        .into_iter()
-        .filter(|(index, _, span)| *span > machine.travel_mm[*index])
-        .map(|(index, name, span)| {
+    over_travel(&spans(spec), machine)
+        .map(|(name, span, travel)| {
             problem(
                 "axes",
                 Some(&format!("{}_max", name.to_lowercase())),
@@ -847,11 +833,24 @@ pub fn travel(spec: &SetupSpec, machine: &ShopMachine) -> Vec<SetupProblem> {
                     "{name} spans {}, longer than {}'s {name} travel of {}.",
                     quantity_text(span, "mm"),
                     machine.name,
-                    quantity_text(machine.travel_mm[index], "mm")
+                    quantity_text(travel, "mm")
                 ),
             )
         })
         .collect()
+}
+
+/// Each axis of `spans` that spans more than the shop machine's travel, by
+/// its name, span and that travel. The declare and the editor word it each
+/// their own way.
+pub fn over_travel<'s>(
+    spans: &'s [(usize, &'static str, f64)],
+    machine: &'s ShopMachine,
+) -> impl Iterator<Item = (&'static str, f64, f64)> + 's {
+    spans
+        .iter()
+        .map(|&(index, name, span)| (name, span, machine.travel_mm[index]))
+        .filter(|(_, span, travel)| span > travel)
 }
 
 /// Each linear axis by its place, name and span (to minus from).
@@ -860,7 +859,7 @@ pub fn spans(spec: &SetupSpec) -> Vec<(usize, &'static str, f64)> {
         .into_iter()
         .enumerate()
         .filter_map(|(index, axis)| {
-            let name = ["X", "Y", "Z"].get(index)?;
+            let name = AXIS_NAMES.get(index)?;
             let travel = &axis["travel_mm"];
             Some((
                 index,
@@ -911,33 +910,30 @@ pub fn check_record(
     digest: &Digest,
     spec: &SetupSpec,
 ) -> Result<()> {
-    if setups.contains_key(setup) {
-        return Err(Error::invalid(
-            "setup id",
-            format!("setup {setup} is already declared; a changed setup needs a new id"),
-        ));
-    }
-    if &canonical::digest(spec)? != digest {
-        return Err(Error::invalid(
-            "setup",
-            "its digest is not the hash of its specification",
-        ));
-    }
-    match machine_profiles.get(machine) {
-        None => return Err(Error::not_found("shop machine", machine)),
-        Some(current) if current != machine_record => {
-            return Err(Error::invalid(
-                "machine setup",
-                format!("it names a record of {machine} that is no longer current"),
-            ))
-        }
-        Some(_) => {}
-    }
-    refusal(structural(spec))?;
-    if clash(setups, machine, spec)?.is_some() {
-        return Err(Error::invalid("machine setup", clash_text(spec, machine)));
-    }
-    Ok(())
+    super::records::check_declaration(
+        ("setup id", "setup", "setup"),
+        setup.as_str(),
+        setups.contains_key(setup),
+        digest,
+        || canonical::digest(spec),
+        || {
+            match machine_profiles.get(machine) {
+                None => return Err(Error::not_found("shop machine", machine)),
+                Some(current) if current != machine_record => {
+                    return Err(Error::invalid(
+                        "machine setup",
+                        format!("it names a record of {machine} that is no longer current"),
+                    ))
+                }
+                Some(_) => {}
+            }
+            refusal(structural(spec))?;
+            if clash(setups, machine, spec)?.is_some() {
+                return Err(Error::invalid("machine setup", clash_text(spec, machine)));
+            }
+            Ok(())
+        },
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1024,9 +1020,7 @@ fn profile_version_fill(
 
 const AXIS_NAMES: [&str; 3] = ["X", "Y", "Z"];
 
-fn axes_note() -> String {
-    "Travel and the gauge line are machine positions, in the frame where every axis reads 0. On the sample machine X runs from -150 to 150 mm, a 300 mm span centred on 0, and the gauge line is at X 0, Y 0, Z 90 mm with every axis at 0. Jog to each end of an axis and read its machine position from the controller. The job's work offset origin is given in the same frame.".to_owned()
-}
+const AXES_NOTE: &str = "Travel and the gauge line are machine positions, in the frame where every axis reads 0. On the sample machine X runs from -150 to 150 mm, a 300 mm span centred on 0, and the gauge line is at X 0, Y 0, Z 90 mm with every axis at 0. Jog to each end of an axis and read its machine position from the controller. The job's work offset origin is given in the same frame.";
 
 /// A section's rows, read as numbers, each problem against the rows.
 fn read_nose(rows: &[Vec<String>], findings: &mut Vec<Finding>) -> Option<Vec<NosePoint>> {
@@ -1087,21 +1081,6 @@ fn number_of(value: f64) -> Option<Number> {
     Number::new(value).ok()
 }
 
-/// The values a draft is read with: what was typed, and each fill where the
-/// draft is blank.
-fn with_fills(
-    values: &BTreeMap<String, String>,
-    fills: &BTreeMap<String, String>,
-) -> BTreeMap<String, String> {
-    let mut out = values.clone();
-    for (key, fill) in fills {
-        if out.get(key).is_none_or(|v| v.trim().is_empty()) {
-            out.insert(key.clone(), fill.clone());
-        }
-    }
-    out
-}
-
 /// The form's answer for a setup draft: the form, every problem against its
 /// field, and, when nothing is wrong, the arguments of `job.declare_setup`.
 pub fn answer(env: &SetupEnv, draft: &SetupDraft) -> Result<ToolResult> {
@@ -1155,13 +1134,7 @@ pub fn answer(env: &SetupEnv, draft: &SetupDraft) -> Result<ToolResult> {
             (value.to_owned(), "The template's default".to_owned()),
         );
     }
-    let raw = |key: &str| {
-        draft
-            .values
-            .get(key)
-            .map(|v| v.trim())
-            .filter(|v| !v.is_empty())
-    };
+    let raw = |key: &str| entered(&draft.values, key);
     let machine_typed = raw("machine").map(str::to_owned);
     let machine_known = machine_typed
         .as_ref()
@@ -1316,7 +1289,7 @@ pub fn answer(env: &SetupEnv, draft: &SetupDraft) -> Result<ToolResult> {
 
     // Axes
     let mut axes_section = Section::new("axes", "Axes");
-    axes_section.note = Some(axes_note());
+    axes_section.note = Some(AXES_NOTE.to_owned());
     axes_section.facts = template
         .axes
         .iter()
@@ -1408,13 +1381,12 @@ pub fn answer(env: &SetupEnv, draft: &SetupDraft) -> Result<ToolResult> {
         Field::number("max_torque_nm", "Torque", "N·m").help("More than 0, at most 10000 N·m."),
     ];
     for axis in AXIS_NAMES {
-        spindle_fields.push(
-            Field::number(&format!("gauge_{}", axis.to_lowercase()), axis, "mm")
-                .row("Gauge line with every axis at 0"),
-        );
-    }
-    if let Some(last) = spindle_fields.last_mut() {
-        *last = last.clone().help("Where the gauge line is with every linear axis at 0, in the same machine frame as the travel and the work offset origin. Not the controller's home position.");
+        let mut field = Field::number(&format!("gauge_{}", axis.to_lowercase()), axis, "mm")
+            .row("Gauge line with every axis at 0");
+        if axis == "Z" {
+            field = field.help("Where the gauge line is with every linear axis at 0, in the same machine frame as the travel and the work offset origin. Not the controller's home position.");
+        }
+        spindle_fields.push(field);
     }
     spindle_section.fields = spindle_fields;
 
@@ -1702,9 +1674,9 @@ pub fn draft_from(env: &SetupEnv, from: &SetupId) -> Result<SetupDraft> {
     put("max_power_kw", word(l.max_power_kw.get()));
     put("max_torque_nm", word(l.max_torque_nm.get()));
     if let Some(point) = spec.machine_profile["spindle_nose_mm"].as_array() {
-        for (index, axis) in ["x", "y", "z"].iter().enumerate() {
+        for (index, axis) in AXIS_NAMES.iter().enumerate() {
             if let Some(n) = num(point.get(index)) {
-                put(&format!("gauge_{axis}"), word(n));
+                put(&format!("gauge_{}", axis.to_lowercase()), word(n));
             }
         }
     }

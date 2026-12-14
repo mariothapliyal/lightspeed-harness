@@ -616,10 +616,7 @@ impl<'a> Reader<'a> {
     }
 
     pub(super) fn raw(&self, key: &str) -> Option<&str> {
-        self.values
-            .get(key)
-            .map(|text| text.trim())
-            .filter(|text| !text.is_empty())
+        entered(self.values, key)
     }
 
     pub(super) fn text(&mut self, key: &str, label: &str) -> Option<String> {
@@ -648,6 +645,23 @@ impl<'a> Reader<'a> {
                 ),
             );
             None
+        }
+    }
+
+    /// A choice, or, when there is nothing to choose from, `none_text` as
+    /// the field's problem.
+    pub(super) fn choice_or(
+        &mut self,
+        key: &str,
+        label: &str,
+        allowed: &[Choice],
+        none_text: &str,
+    ) -> Option<String> {
+        if allowed.is_empty() {
+            self.problem(Some(key), none_text.to_owned());
+            None
+        } else {
+            self.choice(key, label, allowed)
         }
     }
 
@@ -758,6 +772,14 @@ impl<'a> Reader<'a> {
 }
 
 /// A typed number: finite, with -0 read as 0. None when the text is not one.
+/// What was typed under `key`, trimmed; blank reads as nothing typed.
+pub(super) fn entered<'v>(values: &'v BTreeMap<String, String>, key: &str) -> Option<&'v str> {
+    values
+        .get(key)
+        .map(|text| text.trim())
+        .filter(|text| !text.is_empty())
+}
+
 pub(super) fn typed_number(text: &str) -> Option<f64> {
     text.parse::<f64>()
         .ok()
@@ -868,6 +890,9 @@ struct Setup {
     key: String,
     machine: String,
     value: Value,
+    /// `value` with every number as a float: two setups mean the same when
+    /// these are equal.
+    meaning: Value,
     source: SetupSource,
     /// For an imported setup that means the same as a declared one of the
     /// same machine: the declared setup's id. It is offered only to a draft
@@ -876,21 +901,27 @@ struct Setup {
     twin: Option<String>,
 }
 
-/// The prefix of a declared setup's choice value; no digest starts with it.
-const DECLARED_SETUP: &str = "shop:";
+/// The prefix of a declared record's choice value; no digest starts with it.
+const DECLARED_PREFIX: &str = "shop:";
 
-/// The setup a stored version declares, when it names a shop machine and a spindle nose.
+/// The setup a stored version declares, when it names a shop machine and a
+/// spindle nose, with the digest of its value.
 fn setup_of(version: &StoredVersion) -> Result<Option<(String, Digest, Value)>> {
-    let Some(machine) = &version.file.machine else {
+    let Some((machine, value)) = setup_value_of(version) else {
         return Ok(None);
     };
-    let Some(nose) = version
+    let id = canonical::digest(&value)?;
+    Ok(Some((machine, id, value)))
+}
+
+/// The machine and setup value a stored version declares, when it names a
+/// shop machine and a spindle nose.
+fn setup_value_of(version: &StoredVersion) -> Option<(String, Value)> {
+    let machine = version.file.machine.as_ref()?;
+    let nose = version
         .whole
         .get("spindle_nose_mm")
-        .filter(|v| !v.is_null())
-    else {
-        return Ok(None);
-    };
+        .filter(|v| !v.is_null())?;
     let m = &version.manifest;
     let mut dialect = m.get("dialect").cloned().unwrap_or(Value::Null);
     if let Value::Object(object) = &mut dialect {
@@ -904,8 +935,7 @@ fn setup_of(version: &StoredVersion) -> Result<Option<(String, Digest, Value)>> 
         "dialect": dialect,
         "spindle_nose_mm": nose,
     });
-    let id = canonical::digest(&value)?;
-    Ok(Some((machine.clone(), id, value)))
+    Some((machine.clone(), value))
 }
 
 /// What the stored versions offer: the value `pick` takes from each version,
@@ -931,13 +961,36 @@ fn offered<T>(
 /// same as a declared one of the same machine names that one as its twin,
 /// and is offered only to a draft that names it already.
 fn setups(env: &EditorEnv) -> Result<Vec<Setup>> {
+    let mut out = declared_setups(env)?;
+    let offered = offered(env, |version| {
+        Ok(setup_of(version)?.map(|(machine, id, value)| (id, (machine, value))))
+    })?;
+    for (id, (machine, value), from) in offered {
+        let meaning = numbers_as_floats(&value);
+        let twin = declared_like(&out, &machine, &meaning).and_then(declared_setup_id);
+        out.push(Setup {
+            key: id.as_str().to_owned(),
+            machine,
+            value,
+            meaning,
+            source: SetupSource::Imported(from),
+            twin,
+        });
+    }
+    Ok(out)
+}
+
+/// The setups declared in the shop, in the order of their ids.
+fn declared_setups(env: &EditorEnv) -> Result<Vec<Setup>> {
     let mut out = Vec::new();
     if let Some(shop) = env.shop {
         for (id, record) in &shop.jobs.setups {
+            let value = record.spec.job_value()?;
             out.push(Setup {
-                key: format!("{DECLARED_SETUP}{id}"),
+                key: format!("{DECLARED_PREFIX}{id}"),
                 machine: record.machine.clone(),
-                value: record.spec.job_value()?,
+                meaning: numbers_as_floats(&value),
+                value,
                 source: SetupSource::Declared {
                     id: id.clone(),
                     title: setup::title(id, &record.spec),
@@ -950,45 +1003,24 @@ fn setups(env: &EditorEnv) -> Result<Vec<Setup>> {
             });
         }
     }
-    let declared: Vec<(String, Value, String)> = out
-        .iter()
-        .filter_map(|s| match &s.source {
-            SetupSource::Declared { id, .. } => Some((
-                s.machine.clone(),
-                numbers_as_floats(&s.value),
-                id.to_string(),
-            )),
-            SetupSource::Imported(_) => None,
-        })
-        .collect();
-    let offered = offered(env, |version| {
-        Ok(setup_of(version)?.map(|(machine, id, value)| (id, (machine, value))))
-    })?;
-    for (id, (machine, value), from) in offered {
-        let meaning = numbers_as_floats(&value);
-        let twin = declared
-            .iter()
-            .find(|(m, other, _)| m == &machine && other == &meaning)
-            .map(|(_, _, id)| id.clone());
-        out.push(Setup {
-            key: id.as_str().to_owned(),
-            machine,
-            value,
-            source: SetupSource::Imported(from),
-            twin,
-        });
-    }
     Ok(out)
 }
 
-/// The declared setup of a machine that means the same as `value`, if any.
-fn declared_like<'s>(setups: &'s [Setup], machine: &str, value: &Value) -> Option<&'s Setup> {
-    let meaning = numbers_as_floats(value);
+/// The declared setup of a machine whose meaning is `meaning`, if any.
+fn declared_like<'s>(setups: &'s [Setup], machine: &str, meaning: &Value) -> Option<&'s Setup> {
     setups.iter().find(|s| {
         matches!(s.source, SetupSource::Declared { .. })
             && s.machine == machine
-            && numbers_as_floats(&s.value) == meaning
+            && &s.meaning == meaning
     })
+}
+
+/// A declared setup's id, as a twin names it.
+fn declared_setup_id(setup: &Setup) -> Option<String> {
+    match &setup.source {
+        SetupSource::Declared { id, .. } => Some(id.to_string()),
+        SetupSource::Imported(_) => None,
+    }
 }
 
 fn setup_title(value: &Value) -> String {
@@ -1109,6 +1141,9 @@ struct Material {
     /// the digest of its content for an imported one.
     key: String,
     value: Value,
+    /// `value` with every number as a float: two records mean the same
+    /// when these are equal.
+    meaning: Value,
     source: MaterialSource,
     /// For imported force data that means the same as declared force data:
     /// the declared record's id. Offered only to a draft that names it.
@@ -1126,30 +1161,7 @@ impl Material {
 /// means the same as declared force data names it as its twin, and is
 /// offered only to a draft that names it already.
 fn materials(env: &EditorEnv) -> Result<Vec<Material>> {
-    let mut out = Vec::new();
-    if let Some(shop) = env.shop {
-        for (id, record) in &shop.jobs.material_forces {
-            out.push(Material {
-                key: format!("{DECLARED_SETUP}{id}"),
-                value: record.spec.job_value(),
-                source: MaterialSource::Declared {
-                    id: id.clone(),
-                    by: record.by.to_string(),
-                    at_ms: record.at_ms,
-                },
-                twin: None,
-            });
-        }
-    }
-    let declared: Vec<(Value, String)> = out
-        .iter()
-        .filter_map(|m| match &m.source {
-            MaterialSource::Declared { id, .. } => {
-                Some((numbers_as_floats(&m.value), id.to_string()))
-            }
-            MaterialSource::Imported(_) => None,
-        })
-        .collect();
+    let mut out = declared_materials(env);
     let offered = offered(env, |version| {
         version
             .manifest
@@ -1160,18 +1172,48 @@ fn materials(env: &EditorEnv) -> Result<Vec<Material>> {
     })?;
     for (id, value, from) in offered {
         let meaning = numbers_as_floats(&value);
-        let twin = declared
-            .iter()
-            .find(|(other, _)| other == &meaning)
-            .map(|(_, id)| id.clone());
+        let twin = declared_material_like(&out, &meaning).and_then(|m| match &m.source {
+            MaterialSource::Declared { id, .. } => Some(id.to_string()),
+            MaterialSource::Imported(_) => None,
+        });
         out.push(Material {
             key: id.as_str().to_owned(),
             value,
+            meaning,
             source: MaterialSource::Imported(from),
             twin,
         });
     }
     Ok(out)
+}
+
+/// The force data declared in the shop, in the order of their ids.
+fn declared_materials(env: &EditorEnv) -> Vec<Material> {
+    let mut out = Vec::new();
+    if let Some(shop) = env.shop {
+        for (id, record) in &shop.jobs.material_forces {
+            let value = record.spec.job_value();
+            out.push(Material {
+                key: format!("{DECLARED_PREFIX}{id}"),
+                meaning: numbers_as_floats(&value),
+                value,
+                source: MaterialSource::Declared {
+                    id: id.clone(),
+                    by: record.by.to_string(),
+                    at_ms: record.at_ms,
+                },
+                twin: None,
+            });
+        }
+    }
+    out
+}
+
+/// The declared force data whose meaning is `meaning`, if any.
+fn declared_material_like<'m>(materials: &'m [Material], meaning: &Value) -> Option<&'m Material> {
+    materials
+        .iter()
+        .find(|m| matches!(m.source, MaterialSource::Declared { .. }) && &m.meaning == meaning)
 }
 
 fn material_title(value: &Value) -> String {
@@ -1490,17 +1532,22 @@ fn imported_clash(env: &EditorEnv, chosen: &Setup) -> Result<Option<Clash>> {
         text(&chosen.value, "machine_profile_id"),
         text(&chosen.value, "machine_profile_version"),
     );
-    let meaning = numbers_as_floats(&chosen.value);
+    let chosen_unkeyed = unkeyed_parts(&chosen.value);
     let mut note = None;
     for stored in env.versions {
-        let Some((machine, _, value)) = setup_of(stored)? else {
+        // `setup_value_of` copies the machine and the profile id and
+        // version from these, so a version that differs is passed over
+        // before its setup is built.
+        if stored.file.machine.as_deref() != Some(chosen.machine.as_str())
+            || text(&stored.manifest, "machine_profile_id") != id
+            || text(&stored.manifest, "machine_profile_version") != version
+        {
+            continue;
+        }
+        let Some((_, value)) = setup_value_of(stored) else {
             continue;
         };
-        if machine != chosen.machine
-            || text(&value, "machine_profile_id") != id
-            || text(&value, "machine_profile_version") != version
-            || numbers_as_floats(&value) == meaning
-        {
+        if numbers_as_floats(&value) == chosen.meaning {
             continue;
         }
         let Some((theirs, ours)) = keys_of(env, stored, &chosen.value) else {
@@ -1511,7 +1558,7 @@ fn imported_clash(env: &EditorEnv, chosen: &Setup) -> Result<Option<Clash>> {
                 "Version {} of job {} uses profile {id} version {version} with other values. Their qualification steps are counted apart, but the gate and the qualification words name both the same.",
                 stored.number, stored.job
             ));
-        } else if unkeyed_parts(&value) != unkeyed_parts(&chosen.value) {
+        } else if unkeyed_parts(&value) != chosen_unkeyed {
             return Ok(Some(Clash::Problem(format!(
                 "Version {} of job {} uses profile {id} version {version} with the same profile and spindle limits but another spindle nose outline or other controller settings. The qualification key holds neither, so the qualification steps recorded for that version would count for this setup. Declare this setup again with a new profile version.",
                 stored.number, stored.job
@@ -1612,18 +1659,15 @@ fn machine_section<'s>(
                 .and_then(Value::as_str)
                 .unwrap_or("");
             if let Some(shop_machine) = env.machines.iter().find(|m| m.name == chosen.machine) {
-                for (index, name, span) in spans {
-                    let travel = shop_machine.travel_mm[*index];
-                    if *span > travel {
-                        reader.problem(
-                            Some("setup"),
-                            format!(
-                                "Axis {name} of profile {profile} spans {}, longer than the machine's {name} travel of {}.",
-                                quantity_text(*span, "mm"),
-                                quantity_text(travel, "mm")
-                            ),
-                        );
-                    }
+                for (name, span, travel) in setup::over_travel(spans, shop_machine) {
+                    reader.problem(
+                        Some("setup"),
+                        format!(
+                            "Axis {name} of profile {profile} spans {}, longer than the machine's {name} travel of {}.",
+                            quantity_text(span, "mm"),
+                            quantity_text(travel, "mm")
+                        ),
+                    );
                 }
             }
             match imported_clash(env, chosen)? {
@@ -1750,15 +1794,12 @@ fn stock_section(
             )
         })
         .collect();
-    let chosen = if stock_choices.is_empty() {
-        reader.problem(
-            Some("stock"),
-            "No stock record is declared in the shop. Declare one with Declare stock… under this field.".to_owned(),
-        );
-        None
-    } else {
-        reader.choice("stock", "Stock", &stock_choices)
-    };
+    let chosen = reader.choice_or(
+        "stock",
+        "Stock",
+        &stock_choices,
+        "No stock record is declared in the shop. Declare one with Declare stock… under this field.",
+    );
     let mut size = None;
     if let Some((id, record)) = chosen
         .as_ref()
@@ -2045,15 +2086,12 @@ fn fixtures_section(
     let mut seen = BTreeMap::new();
     for (index, item) in draft.fixtures.iter().enumerate() {
         let mut reader = Reader::new(&item.values, "fixtures", Some(index), findings);
-        let record = if record_choices.is_empty() {
-            reader.problem(
-                Some("record"),
-                "No fixture record is declared in the shop. Declare one with Declare fixture… under this field.".to_owned(),
-            );
-            None
-        } else {
-            reader.choice("record", "Fixture record", &record_choices)
-        };
+        let record = reader.choice_or(
+            "record",
+            "Fixture record",
+            &record_choices,
+            "No fixture record is declared in the shop. Declare one with Declare fixture… under this field.",
+        );
         let title = match &record {
             Some(record) => format!("Fixture {}: {record}", index + 1),
             None => format!("Fixture {}", index + 1),
@@ -2646,13 +2684,7 @@ fn cutter_of(tooling: &crate::tooling::ToolingState, assembly: &str) -> Option<C
 }
 
 fn lookup<'a>(env: &EditorEnv<'a>, draft: &Draft) -> Lookup<'a> {
-    let raw = |key: &str| {
-        draft
-            .values
-            .get(key)
-            .map(|v| v.trim())
-            .filter(|v| !v.is_empty())
-    };
+    let raw = |key: &str| entered(&draft.values, key);
     let tooling = env.shop.map(|shop| &shop.tooling);
     let material = raw("stock")
         .and_then(|id| crate::ids::StockId::parse(id).ok())
@@ -2693,7 +2725,8 @@ fn lookup<'a>(env: &EditorEnv<'a>, draft: &Draft) -> Lookup<'a> {
     }
 }
 
-fn plain(value: f64) -> String {
+/// A number as the hub writes it in words.
+pub(super) fn word(value: f64) -> String {
     format!("{value}")
 }
 
@@ -2709,16 +2742,16 @@ fn entry_title(spec: &crate::tooling::CuttingDataSpec) -> String {
     let truth = super::capitalised(spec.truth.as_str());
     let mut out = format!(
         "{truth}: {} rpm, feed {}, plunge {} mm/min",
-        plain(spec.spindle_rpm.get()),
-        plain(spec.feed_mm_min.get()),
-        plain(spec.plunge_mm_min.get())
+        word(spec.spindle_rpm.get()),
+        word(spec.feed_mm_min.get()),
+        word(spec.plunge_mm_min.get())
     );
     let mut steps = Vec::new();
     if let Some(down) = spec.stepdown_mm {
-        steps.push(format!("step-down {}", plain(down.get())));
+        steps.push(format!("step-down {}", word(down.get())));
     }
     if let Some(over) = spec.stepover_mm {
-        steps.push(format!("step-over {}", plain(over.get())));
+        steps.push(format!("step-over {}", word(over.get())));
     }
     if !steps.is_empty() {
         out.push_str(&format!(", {} mm", steps.join(", ")));
@@ -2804,12 +2837,17 @@ fn op_cutting(
         fills: Vec::new(),
         problem: None,
     };
-    let (Some(tooling), Some(cutter)) = (lookup.tooling, cutter) else {
+    // Without the cutter, the material and the machine nothing is looked
+    // up, and an entry chosen by hand cannot fit.
+    let unresolved = |mut out: OpCutting| -> Result<OpCutting> {
         out.field = out.field.help("Choose the tool, the stock and the shop machine first: cutting data is looked up by cutter, material and machine.");
         if let Some(digest) = chosen.filter(|c| *c != NO_CUTTING_DATA) {
             out.problem = Some(not_fitting(lookup.tooling, digest, None)?);
         }
-        return Ok(out);
+        Ok(out)
+    };
+    let (Some(tooling), Some(cutter)) = (lookup.tooling, cutter) else {
+        return unresolved(out);
     };
     out.field = out.field.action(
         Action::new(
@@ -2821,11 +2859,7 @@ fn op_cutting(
         .material(lookup.material.clone()),
     );
     let (Some(material), Some(machine)) = (&lookup.material, &lookup.machine) else {
-        out.field = out.field.help("Choose the tool, the stock and the shop machine first: cutting data is looked up by cutter, material and machine.");
-        if let Some(digest) = chosen.filter(|c| *c != NO_CUTTING_DATA) {
-            out.problem = Some(not_fitting(lookup.tooling, digest, None)?);
-        }
-        return Ok(out);
+        return unresolved(out);
     };
     let mut entries = tooling.cutting_data_for(cutter, Some(material), Some(machine));
     // Newest first already; a stable sort keeps that within each kind.
@@ -2895,24 +2929,23 @@ fn op_cutting(
             entry_words(cutter, entry)
         );
         let spec = &entry.spec;
-        for (key, value) in [
-            ("spindle_rpm", Some(spec.spindle_rpm)),
-            ("feed", Some(spec.feed_mm_min)),
-            ("plunge_feed", Some(spec.plunge_mm_min)),
-        ] {
-            if let Some(value) = value {
-                out.fills.push((key, plain(value.get()), from.clone()));
-            }
-        }
+        let mut numbers = vec![
+            ("spindle_rpm", spec.spindle_rpm),
+            ("feed", spec.feed_mm_min),
+            ("plunge_feed", spec.plunge_mm_min),
+        ];
         if kind.is_some_and(|k| STEPPED.contains(&k)) {
-            for (key, value) in [
-                ("max_stepdown", spec.stepdown_mm),
-                ("stepover", spec.stepover_mm),
-            ] {
-                if let Some(value) = value {
-                    out.fills.push((key, plain(value.get()), from.clone()));
-                }
-            }
+            numbers.extend(
+                [
+                    ("max_stepdown", spec.stepdown_mm),
+                    ("stepover", spec.stepover_mm),
+                ]
+                .into_iter()
+                .filter_map(|(key, value)| value.map(|value| (key, value))),
+            );
+        }
+        for (key, value) in numbers {
+            out.fills.push((key, word(value.get()), from.clone()));
         }
         let (source, words) = entry_source(entry, machine);
         out.fills.push(("source", source.to_owned(), words));
@@ -2978,12 +3011,7 @@ fn operations_section(
     }
     let sources = source_choices();
     for (index, item) in draft.operations.iter().enumerate() {
-        let raw = |key: &str| {
-            item.values
-                .get(key)
-                .map(|v| v.trim())
-                .filter(|v| !v.is_empty())
-        };
+        let raw = |key: &str| entered(&item.values, key);
         let cutter = raw("tool")
             .filter(|tool| tool_choices.iter().any(|c| c.value == *tool))
             .and_then(|tool| lookup.tooling.and_then(|t| cutter_of(t, tool)));
@@ -3031,7 +3059,7 @@ fn operations_section(
                             (
                                 format!(
                                     "You typed {}; the tool library gives {value}.",
-                                    plain(typed)
+                                    word(typed)
                                 ),
                                 format!("Use {value}"),
                             ),
@@ -3065,12 +3093,12 @@ fn operations_section(
                 );
             }
         }
-        let tool = if tool_choices.is_empty() {
-            reader.problem(Some("tool"), "Add a tool to the job first.".to_owned());
-            None
-        } else {
-            reader.choice("tool", "Tool", &tool_choices)
-        };
+        let tool = reader.choice_or(
+            "tool",
+            "Tool",
+            &tool_choices,
+            "Add a tool to the job first.",
+        );
         let kind = reader.choice("kind", "Strategy", &choices(&STRATEGIES));
         if let Some(problem) = &cutting.problem {
             reader.problem(Some(CUTTING_DATA), problem.clone());
@@ -3198,7 +3226,7 @@ fn operations_section(
 
 /// The values a draft item is read with: what was typed, and each fill
 /// where it is blank.
-fn with_fills(
+pub(super) fn with_fills(
     values: &BTreeMap<String, String>,
     fills: &BTreeMap<String, String>,
 ) -> BTreeMap<String, String> {
@@ -3699,8 +3727,8 @@ pub fn draft_from(env: &EditorEnv, source: &StoredVersion) -> Result<(Draft, Vec
         None => notes.push("This version is a bare manifest: it names no shop machine. Choose the machine and its setup.".to_owned()),
     }
     if let Some((machine, id, value)) = setup_of(source)? {
-        let offered = setups(env)?;
-        match declared_like(&offered, &machine, &value) {
+        let declared = declared_setups(env)?;
+        match declared_like(&declared, &machine, &numbers_as_floats(&value)) {
             Some(declared) => {
                 put(v, "setup", declared.key.clone());
                 if let SetupSource::Declared { id, .. } = &declared.source {
@@ -3807,18 +3835,14 @@ pub fn draft_from(env: &EditorEnv, source: &StoredVersion) -> Result<(Draft, Vec
     );
     match m.get("material_cutting").filter(|v| !v.is_null()) {
         Some(material) => {
-            let meaning = numbers_as_floats(material);
-            let declared = materials(env)?.into_iter().find(|offer| {
-                matches!(offer.source, MaterialSource::Declared { .. })
-                    && numbers_as_floats(&offer.value) == meaning
-            });
-            match declared {
+            let declared = declared_materials(env);
+            match declared_material_like(&declared, &numbers_as_floats(material)) {
                 Some(Material {
                     key,
                     source: MaterialSource::Declared { id, .. },
                     ..
                 }) => {
-                    put(v, "material", key);
+                    put(v, "material", key.clone());
                     notes.push(format!(
                         "The cutting data of the material in version {} is the same as declared force data {id}, so that one is chosen.",
                         source.number
