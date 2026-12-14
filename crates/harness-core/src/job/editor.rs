@@ -309,14 +309,17 @@ impl Action {
     }
 }
 
-/// A value the app writes into an item's draft values, under `key`, when
-/// the person types into one of `fields`. The app decides nothing: the hub
-/// says what to write and when.
+/// What the app writes into an item's draft values when the person types
+/// into, or clears, one of the fields named in `keys`: under that field's
+/// stamp key, the item's value of `from` as it is in the draft at that
+/// moment, or `none` when that value is blank. The app copies; it decides
+/// nothing.
 #[derive(Clone, Debug, Serialize)]
 struct Stamp {
-    key: &'static str,
-    value: String,
-    fields: Vec<&'static str>,
+    from: &'static str,
+    none: &'static str,
+    /// Each stamped field, by key, and the key its stamp is written under.
+    keys: BTreeMap<&'static str, String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -2451,8 +2454,45 @@ const NUMBER_KEYS: [&str; 5] = [
 const SPEED_KEYS: [&str; 3] = ["spindle_rpm", "feed", "plunge_feed"];
 /// The strategies that have a step-down and a step-over.
 const STEPPED: [&str; 3] = ["face", "pocket_rect", "contour_rect"];
-/// The draft value that says which cutter an operation's numbers were typed for.
-pub const NUMBERS_CUTTER: &str = "numbers_cutter";
+/// The end of the draft value that says which tool one cutting number was
+/// typed for: `spindle_rpm_typed_for` holds the operation's tool (its
+/// assembly) when the spindle speed was last typed.
+const TYPED_FOR: &str = "_typed_for";
+/// The stamp written for a number typed while the operation had no tool.
+/// No assembly id can be this: ids are lowercase letters, digits, - and _.
+const NO_TOOL_STAMP: &str = "(none)";
+
+/// The draft key that holds which tool a cutting number was typed for.
+fn typed_for_key(field: &str) -> String {
+    format!("{field}{TYPED_FOR}")
+}
+
+/// Which cutter a typed number was typed for, as its stamp says.
+enum TypedFor {
+    Cutter(String),
+    /// A tool the shop's library does not hold, by the stamp's text.
+    UnknownTool(String),
+    /// Typed while the operation had no tool.
+    NoTool,
+}
+
+impl TypedFor {
+    /// The problem on a typed number when the operation's cutter is now
+    /// `now`, or none when it was typed for that cutter.
+    fn problem(&self, now: &CutterId) -> Option<String> {
+        let start = match self {
+            Self::Cutter(cutter) if cutter == now.as_str() => return None,
+            Self::Cutter(cutter) => format!("This number was typed for cutter {cutter}"),
+            Self::UnknownTool(tool) => format!(
+                "This number was typed for tool {tool}, which the shop's tool library does not hold"
+            ),
+            Self::NoTool => "This number was typed before a tool was chosen".to_owned(),
+        };
+        Some(format!(
+            "{start}; the tool is now {now}. Type it again or clear it to use the tool library."
+        ))
+    }
+}
 const CUTTING_DATA: &str = "cutting_data";
 const NO_CUTTING_DATA: &str = "none";
 const FIRST_CHOICE: &str = "The hub's first choice: measured data before simulated before declared, data for this machine before data for any machine, the newest first";
@@ -2817,14 +2857,30 @@ fn operations_section(
             .and_then(|tool| lookup.tooling.and_then(|t| cutter_of(t, tool)));
         let kind_raw = raw("kind").filter(|k| STRATEGIES.iter().any(|(v, _)| v == k));
         let cutting = op_cutting(lookup, cutter.as_ref(), kind_raw, raw(CUTTING_DATA))?;
-        // Which cutter typed numbers were typed for: the stamp the app
-        // wrote, else the stored operation of a new version, else this one.
-        let typed_for = raw(NUMBERS_CUTTER)
-            .map(str::to_owned)
-            .or_else(|| raw("id").and_then(|id| lookup.stored_cutters.get(id).cloned()));
-        let moved = match (&typed_for, &cutter) {
-            (Some(typed), Some(now)) if typed != now.as_str() => Some((typed.clone(), now)),
-            _ => None,
+        // Which cutter each typed number was typed for: the tool its stamp
+        // names, else the stored operation of a new version, else the
+        // cutter in place now. Each number is read on its own, so typing
+        // one number again does not vouch for the others.
+        let stored_cutter = raw("id").and_then(|id| lookup.stored_cutters.get(id).cloned());
+        let moved: BTreeMap<&str, String> = match &cutter {
+            Some(now) => NUMBER_KEYS
+                .iter()
+                .filter(|key| raw(key).is_some())
+                .filter_map(|key| {
+                    let typed_for = match raw(&typed_for_key(key)) {
+                        Some(NO_TOOL_STAMP) => Some(TypedFor::NoTool),
+                        Some(tool) => Some(match lookup.tooling.and_then(|t| cutter_of(t, tool)) {
+                            Some(cutter) => TypedFor::Cutter(cutter.as_str().to_owned()),
+                            None => TypedFor::UnknownTool(tool.to_owned()),
+                        }),
+                        None => stored_cutter.clone().map(TypedFor::Cutter),
+                    };
+                    typed_for
+                        .and_then(|typed| typed.problem(now))
+                        .map(|problem| (*key, problem))
+                })
+                .collect(),
+            None => BTreeMap::new(),
         };
         let mut typed_over = BTreeMap::new();
         let mut speeds_typed_over = false;
@@ -2837,7 +2893,7 @@ fn operations_section(
             if let (Some(typed), Some(fill)) = (typed, fill) {
                 if typed != fill {
                     speeds_typed_over |= SPEED_KEYS.contains(key);
-                    if moved.is_none() {
+                    if !moved.contains_key(key) {
                         typed_over.insert(
                             *key,
                             (
@@ -2887,16 +2943,10 @@ fn operations_section(
         if let Some(problem) = &cutting.problem {
             reader.problem(Some(CUTTING_DATA), problem.clone());
         }
-        if let Some((typed, now)) = &moved {
-            let stepped = kind_raw.is_some_and(|k| STEPPED.contains(&k));
-            for key in NUMBER_KEYS {
-                let on_form = SPEED_KEYS.contains(&key) || stepped;
-                if on_form && raw(key).is_some() {
-                    reader.problem(
-                        Some(key),
-                        format!("These numbers were typed for cutter {typed}; the tool is now {now}. Type them again or clear them to use the tool library."),
-                    );
-                }
+        let stepped = kind_raw.is_some_and(|k| STEPPED.contains(&k));
+        for (key, problem) in &moved {
+            if SPEED_KEYS.contains(key) || stepped {
+                reader.problem(Some(key), problem.clone());
             }
         }
         let source = if raw("source").is_none() && speeds_typed_over {
@@ -2994,10 +3044,13 @@ fn operations_section(
             title,
             fields: with_cutting,
             rows,
-            stamp: cutter.as_ref().map(|cutter| Stamp {
-                key: NUMBERS_CUTTER,
-                value: cutter.as_str().to_owned(),
-                fields: NUMBER_KEYS.to_vec(),
+            stamp: Some(Stamp {
+                from: "tool",
+                none: NO_TOOL_STAMP,
+                keys: NUMBER_KEYS
+                    .iter()
+                    .map(|key| (*key, typed_for_key(key)))
+                    .collect(),
             }),
         });
     }

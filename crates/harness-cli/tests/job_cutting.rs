@@ -209,10 +209,22 @@ fn measured_data_on_this_machine_fills_every_number_and_the_source_and_the_job_f
         cutting["choices"][0]["title"],
         "Measured: 10000 rpm, feed 1200, plunge 300 mm/min, step-down 1, step-over 5 mm"
     );
-    // The app writes the stamp when a number is typed; the hub says what.
+    // The app writes the stamp when a number is typed; the hub says what:
+    // the operation's tool as the draft holds it then, under each number's
+    // own key. It is sent with or without a cutter in place.
+    let stamp = json!({"from": "tool", "none": "(none)", "keys": {
+        "spindle_rpm": "spindle_rpm_typed_for", "feed": "feed_typed_for",
+        "plunge_feed": "plunge_feed_typed_for", "max_stepdown": "max_stepdown_typed_for",
+        "stepover": "stepover_typed_for"}});
     assert_eq!(
         section(&answer, "operations")["list"]["items"][0]["stamp"],
-        json!({"key": "numbers_cutter", "value": "em10", "fields": NUMBERS})
+        stamp
+    );
+    let mut no_tool = draft.clone();
+    no_tool["operations"][0]["values"]["tool"] = json!("");
+    assert_eq!(
+        section(&lsh.draft(&no_tool), "operations")["list"]["items"][0]["stamp"],
+        stamp
     );
 
     // The composed job file is the one the same numbers typed in give.
@@ -247,8 +259,10 @@ fn entries_come_measured_simulated_declared_this_machine_first_newest_first_and_
     };
     lsh.cutting_data("em10", &with(8000.0, "declared", None));
     lsh.cutting_data("em10", &with(8500.0, "simulated", Some("mill-1")));
-    lsh.cutting_data("em10", &with(9000.0, "measured", None));
+    // Data for this machine comes before data for any machine, even when
+    // the data for any machine is newer.
     lsh.cutting_data("em10", &with(9500.0, "measured", Some("mill-1")));
+    lsh.cutting_data("em10", &with(9000.0, "measured", None));
     // The newest has a step-down and no step-over.
     let mut newest = with(10000.0, "measured", Some("mill-1"));
     newest["stepdown_mm"] = json!(1.5);
@@ -331,6 +345,29 @@ fn entries_come_measured_simulated_declared_this_machine_first_newest_first_and_
         assert_eq!(fill["value"], source, "entry {index}");
         assert_eq!(fill["from"], from, "entry {index}");
     }
+
+    // The newest entry of all, measured for any machine, still comes after
+    // every entry measured on mill-1: the hub's first choice and its
+    // numbers stay those of mill-1's trial.
+    lsh.cutting_data("em10", &with(11000.0, "measured", None));
+    let answer = lsh.draft(&draft);
+    let cutting = op_field(&answer, 0, "cutting_data");
+    assert_eq!(
+        cutting["choices"][0]["title"],
+        "Measured: 10000 rpm, feed 1200, plunge 300 mm/min, step-down 1.5 mm"
+    );
+    assert_eq!(
+        cutting["choices"][2]["title"],
+        "Measured: 11000 rpm, feed 1200, plunge 300 mm/min, step-down 1, step-over 5 mm"
+    );
+    assert_eq!(
+        op_field(&answer, 0, "spindle_rpm")["fill"]["value"],
+        "10000"
+    );
+    assert_eq!(
+        op_field(&answer, 0, "source")["fill"]["value"],
+        "measured_trial"
+    );
 }
 
 #[test]
@@ -455,7 +492,12 @@ fn numbers_typed_for_another_cutter_are_problems_in_a_new_job_and_in_a_new_versi
     second_cutter(&lsh);
     lsh.cutting_data("em10", &sample_data());
     lsh.cutting_data("em6", &data(15000.0, 900.0, 200.0));
-    let moved = "These numbers were typed for cutter em10; the tool is now em6. Type them again or clear them to use the tool library.";
+    let moved = "This number was typed for cutter em10; the tool is now em6. Type it again or clear it to use the tool library.";
+    let stamp_all = |draft: &mut Value, tool: &str| {
+        for key in NUMBERS {
+            draft["operations"][0]["values"][format!("{key}_typed_for")] = json!(tool);
+        }
+    };
 
     // Blank numbers follow the tool.
     let mut blank = on_em6(&typed);
@@ -467,9 +509,9 @@ fn numbers_typed_for_another_cutter_are_problems_in_a_new_job_and_in_a_new_versi
     );
     assert_eq!(op_field(&answer, 0, "feed")["fill"]["value"], "900");
 
-    // A new job whose numbers were stamped for em10.
+    // A new job whose numbers were typed with em10-a in place.
     let mut stamped = on_em6(&typed);
-    stamped["operations"][0]["values"]["numbers_cutter"] = json!("em10");
+    stamp_all(&mut stamped, "em10-a");
     let answer = lsh.draft(&stamped);
     for key in NUMBERS {
         has_finding(&answer, "operations", Some(0), Some(key), moved);
@@ -479,25 +521,69 @@ fn numbers_typed_for_another_cutter_are_problems_in_a_new_job_and_in_a_new_versi
             "{key}"
         );
     }
-    // Stamped for the cutter in place: no such problem, and the notes show.
-    stamped["operations"][0]["values"]["numbers_cutter"] = json!("em6");
-    let answer = lsh.draft(&stamped);
-    assert!(!texts(&answer)
+    // Typing one number again for em6 vouches for that number only: the
+    // other four were still typed for em10.
+    let mut one = stamped.clone();
+    one["operations"][0]["values"]["spindle_rpm"] = json!("15000");
+    one["operations"][0]["values"]["spindle_rpm_typed_for"] = json!("em6-a");
+    let answer = lsh.draft(&one);
+    for key in ["feed", "plunge_feed", "max_stepdown", "stepover"] {
+        has_finding(&answer, "operations", Some(0), Some(key), moved);
+    }
+    assert!(!answer["metadata"]["findings"]
+        .as_array()
+        .unwrap()
         .iter()
-        .any(|t| t.contains("typed for cutter")));
+        .any(|f| f["field"] == "spindle_rpm"));
+    assert_eq!(answer["metadata"]["ready"], false);
+    // Clearing one takes the library's number; the others stay problems.
+    let mut cleared = stamped.clone();
+    cleared["operations"][0]["values"]["plunge_feed"] = json!("");
+    cleared["operations"][0]["values"]["plunge_feed_typed_for"] = json!("em6-a");
+    let answer = lsh.draft(&cleared);
+    has_finding(&answer, "operations", Some(0), Some("spindle_rpm"), moved);
+    has_finding(&answer, "operations", Some(0), Some("feed"), moved);
+    assert_eq!(op_field(&answer, 0, "plunge_feed")["fill"]["value"], "200");
+    // Every number typed for the assembly in place: no such problem, and
+    // the notes show.
+    stamp_all(&mut stamped, "em6-a");
+    let answer = lsh.draft(&stamped);
+    assert!(!texts(&answer).iter().any(|t| t.contains("was typed")));
     assert_eq!(
         op_field(&answer, 0, "spindle_rpm")["fill"]["typed_over"],
         "You typed 10000; the tool library gives 15000."
     );
-    // No stamp reads as typed for the cutter in place, as before Step C.
-    stamped["operations"][0]["values"]
-        .as_object_mut()
-        .unwrap()
-        .remove("numbers_cutter");
+    // Typed before any tool was chosen: a problem once a tool is.
+    stamp_all(&mut stamped, "(none)");
     let answer = lsh.draft(&stamped);
-    assert!(!texts(&answer)
-        .iter()
-        .any(|t| t.contains("typed for cutter")));
+    for key in NUMBERS {
+        has_finding(
+            &answer,
+            "operations",
+            Some(0),
+            Some(key),
+            "This number was typed before a tool was chosen; the tool is now em6. Type it again or clear it to use the tool library.",
+        );
+    }
+    // A tool the library does not hold.
+    stamp_all(&mut stamped, "no-such-tool");
+    let answer = lsh.draft(&stamped);
+    has_finding(
+        &answer,
+        "operations",
+        Some(0),
+        Some("feed"),
+        "This number was typed for tool no-such-tool, which the shop's tool library does not hold; the tool is now em6. Type it again or clear it to use the tool library.",
+    );
+    // No stamp reads as typed for the cutter in place, as before Step C.
+    for key in NUMBERS {
+        stamped["operations"][0]["values"]
+            .as_object_mut()
+            .unwrap()
+            .remove(&format!("{key}_typed_for"));
+    }
+    let answer = lsh.draft(&stamped);
+    assert!(!texts(&answer).iter().any(|t| t.contains("was typed")));
 
     // A new version: the stored operation's cutter is em10.
     let from = lsh.ok("acme", &["job", "draft", "--from", "job-face-plate-01"]);
@@ -506,18 +592,23 @@ fn numbers_typed_for_another_cutter_are_problems_in_a_new_job_and_in_a_new_versi
     for key in NUMBERS {
         has_finding(&answer, "operations", Some(0), Some(key), moved);
     }
-    // Typing again stamps the cutter in place, and the problems go.
+    // Typing one again stamps that one; the others still follow em10.
     let mut retyped = version.clone();
-    retyped["operations"][0]["values"]["numbers_cutter"] = json!("em6");
+    retyped["operations"][0]["values"]["spindle_rpm_typed_for"] = json!("em6-a");
     let answer = lsh.draft(&retyped);
-    assert!(!texts(&answer)
+    assert!(!answer["metadata"]["findings"]
+        .as_array()
+        .unwrap()
         .iter()
-        .any(|t| t.contains("typed for cutter")));
+        .any(|f| f["field"] == "spindle_rpm" && f["text"] == moved));
+    has_finding(&answer, "operations", Some(0), Some("feed"), moved);
+    // Every number typed again: the problems go.
+    stamp_all(&mut retyped, "em6-a");
+    let answer = lsh.draft(&retyped);
+    assert!(!texts(&answer).iter().any(|t| t.contains("was typed")));
     // In the version as stored, every number follows em10 and is not a problem.
     let answer = lsh.draft(&from["metadata"]["draft"]);
-    assert!(!texts(&answer)
-        .iter()
-        .any(|t| t.contains("typed for cutter")));
+    assert!(!texts(&answer).iter().any(|t| t.contains("was typed")));
 }
 
 #[test]
