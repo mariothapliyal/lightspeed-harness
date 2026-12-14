@@ -141,8 +141,10 @@ struct HarnessSmokeTest {
         try workspaceFlow(app: app, root: root, step: step)
         try jobFlow(app: app, root: root, fixtures: jobFixtures)
         try releaseFlow(app: app, root: root, fixtures: jobFixtures)
+        try jobEditorModelRules()
+        try jobEditorFlow(app: app, root: root, fixtures: jobFixtures)
 
-        print("Packaged harness passed STEP, STL, refusal, failed-inspection, workspace, product, tool, job and release smoke tests.")
+        print("Packaged harness passed STEP, STL, refusal, failed-inspection, workspace, product, tool, job, release and job editor smoke tests.")
     }
 
     /// Runs a call that the hub must refuse and gives the refusal's summary. Any other error goes on up.
@@ -1401,26 +1403,7 @@ struct HarnessSmokeTest {
             try JSONEncoder().encode(json).write(to: file)
             return file
         }
-        _ = try shop.declareMachineProfile(write("mill", .object([
-            "name": .string("mill-1"), "travel_mm": .array([.number(300), .number(200), .number(150)]),
-            "materials": .array([.string("6061-T6")]),
-            "tools": .array([.object(["diameter_mm": .number(10), "reach_mm": .number(30)])])
-        ])))
-        _ = try shop.command(["tooling", "define-cutter"], positionals: ["em10", try write("em10", records["cutter"] ?? .null).path])
-        _ = try shop.command(["tooling", "define-holder"], positionals: ["bt30-er", try write("bt30", records["holder"] ?? .null).path])
-        _ = try shop.assembleTool("em10-a", spec: try write("em10-a", records["assembly"] ?? .null))
-        _ = try shop.command(["tooling", "declare-capacity"], positionals: ["mill-1", try write("capacity", .object([
-            "changer": .string("automatic"), "stations": .number(6), "spindle_interface": .string("BT30")
-        ])).path])
-        _ = try shop.loadTool("em10-a", machine: "mill-1", station: 1)
-        let measured = records["measurement"] ?? .null
-        _ = try shop.measureTool("em10-a", ToolMeasureDraft(
-            gauge: Format.exact(measured["gauge_length_mm"]?.double ?? 0), diameter: Format.exact(measured["diameter_mm"]?.double ?? 0),
-            method: measured["method"]?.string ?? "", instrument: measured["instrument"]?.string ?? ""))
-
-        try workspace.createPart("plate", name: "Plate")
-        let geometry = try workspace.addArtifact(fixtures.appendingPathComponent("job-plate-geometry.txt"), mediaType: "text/plain")
-        let revision = try workspace.createRevision(part: "plate", artifacts: ["geometry": geometry], material: "6061-T6", quantity: 1)
+        let revision = try prepareJobShop(workspace: workspace, records: records, fixtures: fixtures, write: write)
         let passingFile = fixtures.appendingPathComponent("job-face-plate.json")
         let passingJob = try JSON.parse(Data(contentsOf: passingFile))
         precondition(passingJob["manifest"]?["revision"]?.string == revision, "The fixture names the revision the hub records")
@@ -1621,6 +1604,185 @@ struct HarnessSmokeTest {
         let replayed = try workspace.verify()
         let shopReplayed = try shop.verify()
         precondition(replayed.ok && shopReplayed.ok, "Both logs replay with the job records")
+    }
+
+    /// The shop machine, the em10-a tool loaded and measured, and part plate with the revision the
+    /// job fixtures name: what the job fixtures and the job editor need. Gives the revision.
+    static func prepareJobShop(workspace: HarnessClient, records: JSON, fixtures: URL,
+                               write: (String, JSON) throws -> URL) throws -> String {
+        let shop = workspace.with(tenant: "shop")
+        _ = try shop.declareMachineProfile(write("mill", .object([
+            "name": .string("mill-1"), "travel_mm": .array([.number(300), .number(200), .number(150)]),
+            "materials": .array([.string("6061-T6")]),
+            "tools": .array([.object(["diameter_mm": .number(10), "reach_mm": .number(30)])])
+        ])))
+        _ = try shop.command(["tooling", "define-cutter"], positionals: ["em10", try write("em10", records["cutter"] ?? .null).path])
+        _ = try shop.command(["tooling", "define-holder"], positionals: ["bt30-er", try write("bt30", records["holder"] ?? .null).path])
+        _ = try shop.assembleTool("em10-a", spec: try write("em10-a", records["assembly"] ?? .null))
+        _ = try shop.command(["tooling", "declare-capacity"], positionals: ["mill-1", try write("capacity", .object([
+            "changer": .string("automatic"), "stations": .number(6), "spindle_interface": .string("BT30")
+        ])).path])
+        _ = try shop.loadTool("em10-a", machine: "mill-1", station: 1)
+        let measured = records["measurement"] ?? .null
+        _ = try shop.measureTool("em10-a", ToolMeasureDraft(
+            gauge: Format.exact(measured["gauge_length_mm"]?.double ?? 0), diameter: Format.exact(measured["diameter_mm"]?.double ?? 0),
+            method: measured["method"]?.string ?? "", instrument: measured["instrument"]?.string ?? ""))
+
+        try workspace.createPart("plate", name: "Plate")
+        let geometry = try workspace.addArtifact(fixtures.appendingPathComponent("job-plate-geometry.txt"), mediaType: "text/plain")
+        let revision = try workspace.createRevision(part: "plate", artifacts: ["geometry": geometry], material: "6061-T6", quantity: 1)
+        return revision
+    }
+
+    /// How the app reads the job editor's answer: sections, fields grouped by row, list forms with
+    /// their rows, and each finding against its section, item and field. No rule lives in the app.
+    static func jobEditorModelRules() throws {
+        let reply = try Reply(json: try JSON.parse(Data("""
+        {"ok": true, "summary": "New job draft: 2 problems to fix before the job can be recorded.", "metadata":
+        {"draft": {"format": "lightspeed-job-draft-1", "values": {"job_id": "j1"}, "fixtures": [],
+                   "tools": [{"values": {"assembly": "em10-a"}, "rows": [["35", "8"]]}], "operations": []},
+         "sections": [
+          {"key": "work_offset", "title": "Work offset", "fields": [
+            {"key": "work_coordinate_code", "label": "Work offset", "kind": "choice", "required": true,
+             "choices": [{"value": "G54", "title": "G54"}]},
+            {"key": "origin_x", "label": "X", "kind": "number", "required": true, "row": "Origin", "unit": "mm"},
+            {"key": "origin_y", "label": "Y", "kind": "number", "required": true, "row": "Origin", "unit": "mm"}]},
+          {"key": "tools", "title": "Tools", "list": {"add_title": "Add tool", "remove_title": "Remove tool", "max": 8,
+            "empty": "No tools yet.", "items": [{"title": "Tool 1", "fields": [], "rows": {"key": "sections",
+              "title": "Structural sections", "add_title": "Add section",
+              "columns": [{"key": "length", "label": "Length", "unit": "mm"}], "max": 16}}]}}],
+         "findings": [
+          {"section": "work_offset", "field": "origin_x", "text": "Origin X is not a number."},
+          {"section": "tools", "item": 0, "field": "rows", "text": "A section is too short."}],
+         "notes": [], "ready": false, "ready_text": "2 problems to fix before the job can be recorded.",
+         "compiled": null, "record_title": "Record job j1", "job": "j1"}}
+        """.utf8)), exitCode: 0)
+        let answer = JobEditorAnswer(reply: reply)
+        precondition(answer.sections.map { $0.key } == ["work_offset", "tools"] && !answer.ready && answer.recordTitle == "Record job j1",
+                     "The sections and the record word are the hub's")
+        let groups = JobEditorField.groups(answer.sections[0].fields)
+        precondition(groups.map { $0.row } == [nil, "Origin"] && groups[1].fields.map { $0.key } == ["origin_x", "origin_y"],
+                     "Neighbours on one row are grouped under the row's name")
+        precondition(answer.findings("work_offset", field: "origin_x") == ["Origin X is not a number."]
+                     && answer.findings("work_offset", field: "origin_y").isEmpty
+                     && answer.findings("tools", item: 0, field: "rows") == ["A section is too short."]
+                     && answer.count("tools") == 1, "Each finding shows against its own field")
+        let rows = answer.sections[1].list?.items.first?.rows
+        precondition(rows?.columns.map { $0.key } == ["length"] && rows?.max == 16 && answer.sections[1].list?.max == 8, "The list form is the hub's")
+        guard var draft = answer.draft else { preconditionFailure("The hub's draft is read") }
+        precondition(draft.tools.first?.rows == [["35", "8"]], "A tool's rows are read as typed")
+        draft.values["job_id"] = "j2"
+        draft.operations.append(JobEditorItem(values: ["id": "op1"]))
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let text = (try? encoder.encode(draft.json)).map { String(decoding: $0, as: UTF8.self) } ?? ""
+        precondition(text == #"{"fixtures":[],"format":"lightspeed-job-draft-1","operations":[{"rows":[],"values":{"id":"op1"}}],"#
+                     + #""tools":[{"rows":[["35","8"]],"values":{"assembly":"em10-a"}}],"values":{"job_id":"j2"}}"#,
+                     "The draft goes back as typed, every value text: \(text)")
+    }
+
+    /// The job editor through the client calls the editor sheet makes, against the packaged `lsh`:
+    /// the empty draft, a job made from nothing to ready, recorded through import and run clean, a
+    /// refused record that writes nothing, and the next version filled from the stored one.
+    static func jobEditorFlow(app: URL, root: URL, fixtures: URL) throws {
+        let workspace = HarnessClient(
+            executable: app.appendingPathComponent("Contents/MacOS/lsh"),
+            root: root.appendingPathComponent("Editor data"), tenant: "acme", actor: "mario", shop: "shop"
+        )
+        let records = try JSON.parse(Data(contentsOf: fixtures.appendingPathComponent("job-shop-records.json")))
+        let write = { (name: String, json: JSON) -> URL in
+            let file = root.appendingPathComponent("editor-\(name).json")
+            try JSONEncoder().encode(json).write(to: file)
+            return file
+        }
+        let revision = try prepareJobShop(workspace: workspace, records: records, fixtures: fixtures, write: write)
+        let shop = workspace.with(tenant: "shop")
+        let shopRecords = try JSON.parse(Data(contentsOf: fixtures.appendingPathComponent("job-release-records.json")))
+        for (id, spec) in shopRecords["stock"]?.object ?? [:] { _ = try shop.jobDeclareStock(id, spec: try write(id, spec)) }
+        for (id, spec) in shopRecords["fixtures"]?.object ?? [:] { _ = try shop.jobDeclareFixture(id, spec: try write(id, spec)) }
+
+        // Nothing imported for the machine yet: the hub says so against the setup field.
+        let empty = JobEditorAnswer(reply: try workspace.jobDraft(nil))
+        precondition(empty.sections.map(\.key) == ["job", "machine", "work_offset", "stock", "target", "fixtures", "tools", "operations"],
+                     "The empty draft has every section, in the hub's order: \(empty.sections.map(\.key))")
+        precondition(!empty.ready && !empty.findings.isEmpty && empty.draft?.values.isEmpty == true, "Nothing is filled in and nothing is ready")
+
+        // The first job on the machine is imported once; its setup and cutting data are then offered.
+        _ = try workspace.jobImport(fixtures.appendingPathComponent("job-face-plate.json"))
+        func values(_ pairs: [(String, String)]) -> [String: String] { Dictionary(uniqueKeysWithValues: pairs) }
+        guard var draft = empty.draft else { preconditionFailure("The hub echoes the draft") }
+        draft.values = values([
+            ("job_id", "job-plate-editor"), ("part", "plate"), ("revision", revision), ("machine", "mill-1"),
+            ("work_coordinate_code", "G54"), ("origin_x", "0"), ("origin_y", "0"), ("origin_z", "0"),
+            ("x_axis_x", "1"), ("x_axis_y", "0"), ("x_axis_z", "0"), ("z_axis_x", "0"), ("z_axis_y", "0"), ("z_axis_z", "1"),
+            ("home_x", "0"), ("home_y", "0"), ("home_z", "35"),
+            ("stock", "stock-al6061-40x30x12"), ("corner_x", "0"), ("corner_y", "0"), ("corner_z", "0"), ("inner_margin", "0"),
+            ("divisions_x", "16"), ("divisions_y", "12"), ("divisions_z", "6"), ("refine", "true"), ("band", "0.16"), ("max_cell", "0.08"),
+            ("verification_subdivisions", "32"),
+            ("inner_min_x", "0"), ("inner_min_y", "0"), ("inner_min_z", "0"), ("inner_max_x", "40"), ("inner_max_y", "30"), ("inner_max_z", "9.92"),
+            ("outer_min_x", "0"), ("outer_min_y", "0"), ("outer_min_z", "0"), ("outer_max_x", "40"), ("outer_max_y", "30"), ("outer_max_z", "10.08"),
+            ("check_leftover", "true"),
+        ])
+        draft.fixtures = [
+            JobEditorItem(values: values([("record", "vise-jaw-front"), ("frame", "part"), ("min_x", "-5"), ("min_y", "-12"), ("min_z", "-5"),
+                                          ("max_x", "45"), ("max_y", "0"), ("max_z", "7"), ("allow_stock_contact", "true")])),
+            JobEditorItem(values: values([("record", "vise-jaw-rear"), ("frame", "part"), ("min_x", "-5"), ("min_y", "30"), ("min_z", "-5"),
+                                          ("max_x", "45"), ("max_y", "42"), ("max_z", "7"), ("allow_stock_contact", "true")])),
+        ]
+        draft.tools = [JobEditorItem(values: values([("assembly", "em10-a"), ("station", "1")]), rows: [["35", "8", "600", "0.22"]])]
+        draft.operations = [JobEditorItem(values: values([
+            ("id", "op1-face-top"), ("tool", "em10-a"), ("kind", "face"), ("source", "maker_data"), ("spindle_rpm", "10000"),
+            ("feed", "1200"), ("plunge_feed", "300"), ("max_deflection", "0.02"), ("top_z", "12"), ("retract_z", "14"),
+            ("clearance_z", "20"), ("min_x", "0"), ("min_y", "0"), ("max_x", "40"), ("max_y", "30"), ("bottom_z", "10"),
+            ("max_stepdown", "1"), ("stepover", "5"), ("overhang", "6"),
+        ]))]
+        let choosing = JobEditorAnswer(reply: try workspace.jobDraft(write("choosing", draft.json)))
+        let setupField = choosing.sections.first { $0.key == "machine" }?.fields.first { $0.key == "setup" }
+        let materialField = choosing.sections.first { $0.key == "stock" }?.fields.first { $0.key == "material" }
+        precondition(setupField?.choices.count == 1 && materialField?.choices.map(\.value).first == "none"
+                     && materialField?.choices.count == 2 && !choosing.findings("machine", field: "setup").isEmpty,
+                     "The hub offers the setup and cutting data of the imported version, and asks for a setup")
+
+        // Before it is ready, Record is refused in the hub's words and nothing is recorded.
+        let notReady = try refusalInFull("A draft that is not ready is refused") {
+            try workspace.jobDraftRecord(write("not-ready", draft.json))
+        }
+        precondition(notReady.summary.contains("The draft is not ready to record, so nothing was recorded.")
+                     && notReady.findings.count == choosing.findings.count,
+                     "The refusal says why, with every problem: \(notReady)")
+        let listed = JobRow.list(try workspace.jobList().metadata)
+        precondition(listed.count == 1, "A refused record writes nothing")
+
+        draft.values["setup"] = setupField?.choices.first?.value ?? ""
+        draft.values["material"] = materialField?.choices.last?.value ?? ""
+        let ready = JobEditorAnswer(reply: try workspace.jobDraft(write("ready", draft.json)))
+        precondition(ready.ready && ready.findings.isEmpty && ready.compiled == true && ready.recordTitle == "Record job job-plate-editor",
+                     "The draft is ready, checked as import checks it and compiled: \(ready.findings)")
+        let recorded = try workspace.jobDraftRecord(write("record", draft.json))
+        precondition(recorded.metadata["job"]?.string == "job-plate-editor" && recorded.metadata["machine"]?.string == "mill-1",
+                     "Record imports the job: \(recorded.metadata.prettyText)")
+        let twice = try refusalInFull("The same draft is refused the second time") {
+            try workspace.jobDraftRecord(write("again", draft.json))
+        }
+        precondition(twice.findings.contains { $0.contains("nothing has changed") }, "A draft that changes nothing is refused: \(twice)")
+        let ran = try workspace.jobRun("job-plate-editor")
+        precondition(ran.checkPassed && ran.metadata["state"]?.string == "clean",
+                     "The job made in the editor runs clean on the real engine: \(ran.metadata.prettyText)")
+
+        // New version: the editor is filled from the stored version; change one number and record it.
+        let from = JobEditorAnswer(reply: try workspace.jobDraftFrom("job-plate-editor"))
+        guard var next = from.draft else { preconditionFailure("The hub fills the draft from the stored version") }
+        precondition(next == draft && from.notes.contains { $0.hasPrefix("Filled from version 1 of job job-plate-editor.") },
+                     "The stored version reads back as the draft that made it: \(from.notes)")
+        next.operations[0].values["spindle_rpm"] = "9000"
+        let nextAnswer = JobEditorAnswer(reply: try workspace.jobDraft(write("next", next.json)))
+        precondition(nextAnswer.ready && nextAnswer.recordTitle == "Record version 2 of job job-plate-editor",
+                     "The next version is ready: \(nextAnswer.findings)")
+        _ = try workspace.jobDraftRecord(write("next-record", next.json))
+        let shown = JobDeclaration(metadata: try workspace.jobShow("job-plate-editor").metadata)
+        precondition(shown.versions.count == 2, "The editor recorded the second version")
+        let replayed = try workspace.verify()
+        precondition(replayed.ok, "The log replays with the jobs the editor recorded")
     }
 
     /// Runs a call the hub must refuse, and gives the refusal as the app shows it: the summary, each
