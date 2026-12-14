@@ -302,7 +302,7 @@ pub struct ForcesEnv<'a> {
 
 const LABEL_ID: &str = "Force data id";
 const LABEL_MATERIAL: &str = "Material";
-const LABEL_SOURCE: &str = "Where the numbers come from";
+const LABEL_SOURCE: &str = "Source of the numbers";
 const LABEL_REFERENCE: &str = "Reference";
 const LABEL_KC: &str = "kc1.1";
 const LABEL_MC: &str = "mc";
