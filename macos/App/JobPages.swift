@@ -91,6 +91,9 @@ struct JobsPage: View {
             }
         }
         .sheet(item: $editor) { start in JobEditorSheet(start: start).environmentObject(store) }
+        .onAppear {
+            if store.takeLaunchSheet(for: .jobs) == .newJob { editor = .new }
+        }
     }
 
     private func summary(_ jobs: [JobRow]) -> some View {

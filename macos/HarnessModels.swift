@@ -3992,3 +3992,140 @@ struct MaterialForcesRow: Sendable, Equatable, Identifiable {
         (metadata?["material_forces"]?.array ?? []).compactMap(MaterialForcesRow.init(json:))
     }
 }
+
+// MARK: - Opening the app at a page
+
+/// Where the app opens when it is started with `-openRoute`, `-openTab` and `-openSheet`
+/// (docs/22-job-editor.md, part 3). These are for agents and the run skill: the app reads them once
+/// at start, never writes them, and does what it always does when none is given. A value that does
+/// not fit is left out with one problem line, and the app opens as far as the rest allows.
+struct LaunchTarget: Sendable, Equatable {
+    /// Every page the app has, named as in `-openRoute`. A page with a record takes its id after a slash.
+    enum Page: String, Sendable, CaseIterable {
+        case overview, parts, part, products, product, quotes, shop, tools, tool, jobs, job, research, activity
+
+        /// True for the pages of one record, such as `job/<job id>`.
+        var takesID: Bool { [.part, .product, .tool, .job].contains(self) }
+
+        /// The tabs of the page, as `-openTab` names them, in the page's order.
+        var tabs: [String] {
+            switch self {
+            case .job: ["declaration", "run", "tools", "gate", "sheet", "history"]
+            case .tools: ["tools", "machines", "library", "check"]
+            case .product: ["bom", "cost", "sourcing", "build", "requirements"]
+            default: []
+            }
+        }
+    }
+
+    /// A sheet the page opens once it is shown.
+    enum Sheet: Sendable, Equatable {
+        /// The job editor on an empty draft, on `jobs` or `job/<id>`.
+        case newJob
+        /// The job editor filled from the version the job's page shows, on `job/<id>`.
+        case newVersion
+        /// The declare setup sheet for a shop machine, on `tools`, which opens on its Machines tab.
+        case declareSetup(machine: String)
+        /// The declare force data sheet, on `tools`, which opens on its Library tab.
+        case declareMaterialForces
+
+        init?(_ text: String) {
+            switch text {
+            case "new-job": self = .newJob
+            case "new-version": self = .newVersion
+            case "declare-material-forces": self = .declareMaterialForces
+            default:
+                let prefix = "declare-setup/"
+                guard text.hasPrefix(prefix), LaunchTarget.isID(String(text.dropFirst(prefix.count))) else { return nil }
+                self = .declareSetup(machine: String(text.dropFirst(prefix.count)))
+            }
+        }
+
+        /// The pages the sheet opens on.
+        var pages: [Page] {
+            switch self {
+            case .newJob: [.jobs, .job]
+            case .newVersion: [.job]
+            case .declareSetup, .declareMaterialForces: [.tools]
+            }
+        }
+
+        /// The tab the page shows the sheet over, when it is not the page's first.
+        var tab: String? {
+            switch self {
+            case .declareSetup: "machines"
+            case .declareMaterialForces: "library"
+            case .newJob, .newVersion: nil
+            }
+        }
+    }
+
+    /// The start of every problem line, written to standard error.
+    static let problemPrefix = "Lightspeed Harness launch option:"
+    static let sheets = "new-job, new-version, declare-setup/<machine>, declare-material-forces"
+
+    let page: Page
+    let id: String?
+    let tab: String?
+    let sheet: Sheet?
+
+    /// A record id as a route carries it: not empty, with no space or slash.
+    static func isID(_ text: String) -> Bool {
+        !text.isEmpty && !text.contains("/") && text.rangeOfCharacter(from: .whitespacesAndNewlines) == nil
+    }
+
+    /// The target the three launch values name, and one problem for each value left out. No target
+    /// when none is given. An unknown route opens the default page, the overview.
+    static func parse(route: String?, tab: String?, sheet: String?) -> (target: LaunchTarget?, problems: [String]) {
+        func given(_ text: String?) -> String? {
+            guard let text = text?.trimmingCharacters(in: .whitespaces), !text.isEmpty else { return nil }
+            return text
+        }
+        let route = given(route), tab = given(tab), sheet = given(sheet)
+        guard route != nil || tab != nil || sheet != nil else { return (nil, []) }
+        var problems: [String] = []
+        var page = Page.overview
+        var id: String?
+        if let route {
+            let parts = route.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+            let named = Page(rawValue: parts[0])
+            let recordID = parts.count > 1 ? parts[1] : nil
+            if let named, named.takesID, let recordID, isID(recordID) {
+                page = named
+                id = recordID
+            } else if let named, !named.takesID, recordID == nil {
+                page = named
+            } else if let named, named.takesID {
+                problems.append("\(problemPrefix) -openRoute \(route) needs one record id, as in \(named.rawValue)/<id>; the overview opens.")
+            } else {
+                let pages = Page.allCases.map { $0.takesID ? "\($0.rawValue)/<id>" : $0.rawValue }.joined(separator: ", ")
+                problems.append("\(problemPrefix) -openRoute \(route) is not a page of the app; the overview opens. The pages are \(pages).")
+            }
+        }
+        var openSheet: Sheet?
+        if let sheet {
+            if let named = Sheet(sheet) {
+                if named.pages.contains(page) {
+                    openSheet = named
+                } else {
+                    let pages = named.pages.map { $0.takesID ? "\($0.rawValue)/<id>" : $0.rawValue }.joined(separator: " or ")
+                    problems.append("\(problemPrefix) -openSheet \(sheet) opens on \(pages), not on \(page.rawValue); it is left out.")
+                }
+            } else {
+                problems.append("\(problemPrefix) -openSheet \(sheet) is not a sheet the app opens at start; it is left out. The sheets are \(sheets).")
+            }
+        }
+        var openTab: String?
+        if let tab {
+            if !page.tabs.contains(tab) {
+                let tabs = page.tabs.isEmpty ? "it has no tabs" : "its tabs are \(page.tabs.joined(separator: ", "))"
+                problems.append("\(problemPrefix) -openTab \(tab) is not a tab of \(page.rawValue); it is left out, as \(tabs).")
+            } else if let needed = openSheet?.tab, needed != tab {
+                problems.append("\(problemPrefix) -openTab \(tab) is left out: the sheet \(sheet ?? "") opens on the \(needed) tab.")
+            } else {
+                openTab = tab
+            }
+        }
+        return (LaunchTarget(page: page, id: id, tab: openTab ?? openSheet?.tab, sheet: openSheet), problems)
+    }
+}

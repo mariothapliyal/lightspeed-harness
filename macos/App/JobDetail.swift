@@ -5,7 +5,7 @@ import SwiftUI
 // its own, so Stop ends only that run. Every word and number shown is the hub's, and every action
 // is offered from the hub's `allowed` list.
 
-enum JobTab: Hashable { case declaration, run, tools, gate, sheet, history }
+enum JobTab: String, Hashable { case declaration, run, tools, gate, sheet, history }
 
 struct JobPage: View {
     let jobID: String
@@ -53,6 +53,15 @@ struct JobPage: View {
                 chosenResult = nil
             })
             .environmentObject(store)
+        }
+        .onAppear {
+            // Opened by the launch option: its tab and sheet, once.
+            if let launched = store.takeLaunchTab(for: .job(jobID)).flatMap(JobTab.init(rawValue:)) { tab = launched }
+            switch store.takeLaunchSheet(for: .job(jobID)) {
+            case .newJob: editor = .new
+            case .newVersion: editor = .version(job: jobID, version: nil)
+            default: break
+            }
         }
     }
 

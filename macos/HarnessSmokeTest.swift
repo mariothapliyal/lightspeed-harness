@@ -145,9 +145,10 @@ struct HarnessSmokeTest {
         try jobEditorFlow(app: app, root: root, fixtures: jobFixtures)
         try setupModelRules()
         try cuttingModelRules()
+        launchTargetRules()
         try setupFlow(app: app, root: root, fixtures: jobFixtures)
 
-        print("Packaged harness passed STEP, STL, refusal, failed-inspection, workspace, product, tool, job, release, job editor, machine setup, cutting data and force data smoke tests.")
+        print("Packaged harness passed STEP, STL, refusal, failed-inspection, workspace, product, tool, job, release, job editor, machine setup, cutting data, force data and launch option smoke tests.")
     }
 
     /// Runs a call that the hub must refuse and gives the refusal's summary. Any other error goes on up.
@@ -2022,6 +2023,72 @@ struct HarnessSmokeTest {
     /// The model rules of cutting numbers from the tool library and force data: a fill's note on a
     /// typed value and its Use words, the stamp the hub asks for, the sheets a field's action opens,
     /// the cutting data form's material picker, and the force data the shop records list.
+    /// Where `-openRoute`, `-openTab` and `-openSheet` open the app (docs/22-job-editor.md, part 3).
+    static func launchTargetRules() {
+        let nothing = LaunchTarget.parse(route: nil, tab: nil, sheet: nil)
+        precondition(nothing.target == nil && nothing.problems.isEmpty, "Nothing given opens the app as it always opens")
+        let blank = LaunchTarget.parse(route: " ", tab: "", sheet: nil)
+        precondition(blank.target == nil && blank.problems.isEmpty, "Blank values are not given")
+        for page in LaunchTarget.Page.allCases {
+            let route = page.takesID ? "\(page.rawValue)/rec-1" : page.rawValue
+            let parsed = LaunchTarget.parse(route: route, tab: nil, sheet: nil)
+            precondition(parsed.problems.isEmpty && parsed.target == LaunchTarget(page: page, id: page.takesID ? "rec-1" : nil, tab: nil, sheet: nil),
+                         "Every page opens by its route: \(route)")
+            for tab in page.tabs {
+                let tabbed = LaunchTarget.parse(route: route, tab: tab, sheet: nil)
+                precondition(tabbed.problems.isEmpty && tabbed.target?.tab == tab, "Every tab of \(route) opens: \(tab)")
+            }
+            if page.tabs.isEmpty {
+                let wrong = LaunchTarget.parse(route: route, tab: "gate", sheet: nil)
+                precondition(wrong.target?.page == page && wrong.target?.tab == nil && wrong.problems.count == 1
+                             && wrong.problems[0].hasPrefix(LaunchTarget.problemPrefix), "A page without tabs opens without one: \(route)")
+            }
+        }
+        precondition(LaunchTarget.Page.job.tabs == ["declaration", "run", "tools", "gate", "sheet", "history"]
+                     && LaunchTarget.Page.tools.tabs == ["tools", "machines", "library", "check"]
+                     && LaunchTarget.Page.product.tabs == ["bom", "cost", "sourcing", "build", "requirements"],
+                     "The tabs are the pages' tabs, in order")
+        let gate = LaunchTarget.parse(route: "job/job-face-plate-01", tab: "gate", sheet: nil)
+        precondition(gate.target == LaunchTarget(page: .job, id: "job-face-plate-01", tab: "gate", sheet: nil) && gate.problems.isEmpty,
+                     "A job opens on its Gate tab")
+        let sheets: [(String, String, LaunchTarget.Sheet, String?)] = [
+            ("jobs", "new-job", .newJob, nil), ("job/j1", "new-job", .newJob, nil), ("job/j1", "new-version", .newVersion, nil),
+            ("tools", "declare-setup/mill-1", .declareSetup(machine: "mill-1"), "machines"),
+            ("tools", "declare-material-forces", .declareMaterialForces, "library"),
+        ]
+        for (route, text, sheet, tab) in sheets {
+            let parsed = LaunchTarget.parse(route: route, tab: nil, sheet: text)
+            precondition(parsed.problems.isEmpty && parsed.target?.sheet == sheet && parsed.target?.tab == tab,
+                         "\(text) opens on \(route), on its tab")
+        }
+        for (route, text) in [("jobs", "new-version"), ("tools", "new-job"), ("job/j1", "declare-material-forces"),
+                              ("overview", "declare-setup/mill-1"), ("tools", "declare-setup/"), ("tools", "declare-setup/a b"),
+                              ("jobs", "print")] {
+            let parsed = LaunchTarget.parse(route: route, tab: nil, sheet: text)
+            let plain = LaunchTarget.parse(route: route, tab: nil, sheet: nil).target
+            precondition(parsed.target?.page == plain?.page && parsed.target?.id == plain?.id
+                         && parsed.target?.sheet == nil && parsed.problems.count == 1
+                         && parsed.problems[0].hasPrefix(LaunchTarget.problemPrefix),
+                         "A sheet on the wrong page, or not a sheet, is left out with its problem: \(route) \(text)")
+        }
+        let clash = LaunchTarget.parse(route: "tools", tab: "check", sheet: "declare-setup/mill-1")
+        precondition(clash.target?.tab == "machines" && clash.target?.sheet == .declareSetup(machine: "mill-1") && clash.problems.count == 1,
+                     "A sheet opens on its own tab; another tab is left out with its problem")
+        let wrongTab = LaunchTarget.parse(route: "tools", tab: "gate", sheet: nil)
+        precondition(wrongTab.target == LaunchTarget(page: .tools, id: nil, tab: nil, sheet: nil) && wrongTab.problems.count == 1,
+                     "A tab the page does not have is left out with its problem")
+        for route in ["jobz", "job", "job/", "job/a/b", "jobs/j1", "overview/x", "job/a b"] {
+            let parsed = LaunchTarget.parse(route: route, tab: "gate", sheet: "new-job")
+            precondition(parsed.target?.page == .overview && parsed.target?.id == nil && parsed.target?.tab == nil
+                         && parsed.target?.sheet == nil && parsed.problems.count == 3
+                         && parsed.problems.allSatisfy { $0.hasPrefix(LaunchTarget.problemPrefix) },
+                         "An unknown route opens the default page, and its tab and sheet are left out: \(route)")
+        }
+        let tabOnly = LaunchTarget.parse(route: nil, tab: "gate", sheet: nil)
+        precondition(tabOnly.target == LaunchTarget(page: .overview, id: nil, tab: nil, sheet: nil) && tabOnly.problems.count == 1,
+                     "A tab with no route is left out on the default page")
+    }
+
     static func cuttingModelRules() throws {
         let fill = JobEditorFill(json: try JSON.parse(Data("""
         {"value": "10000", "from": "Tool library: measured", "typed_over": "You typed 9000; the tool library gives 10000.", "use": "Use 10000"}

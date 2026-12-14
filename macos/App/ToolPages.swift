@@ -64,7 +64,7 @@ struct UsablePill: View {
 
 // MARK: - Tools page
 
-enum ToolsTab: Hashable { case tools, machines, library, check }
+enum ToolsTab: String, Hashable { case tools, machines, library, check }
 
 /// One sheet of the Tools screens, with what it acts on.
 enum ToolSheet: Identifiable {
@@ -134,6 +134,15 @@ struct ToolsPage: View {
             }
         }
         .sheet(item: $sheet) { sheet in ToolSheetView(sheet: sheet).environmentObject(store) }
+        .onAppear {
+            // Opened by the launch option: its tab and sheet, once.
+            if let launched = store.takeLaunchTab(for: .tools).flatMap(ToolsTab.init(rawValue:)) { tab = launched }
+            switch store.takeLaunchSheet(for: .tools) {
+            case .declareSetup(let machine): sheet = .setup(machine: machine, from: nil)
+            case .declareMaterialForces: sheet = .forces
+            default: break
+            }
+        }
     }
 
     private func summary(_ overview: ToolsOverview) -> some View {
