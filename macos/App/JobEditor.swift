@@ -419,6 +419,8 @@ private struct EditorField: View {
     @Binding var text: String
     let problems: [String]
     let inRow: Bool
+    /// Wide enough for a row field's label with its unit and the hub's optional mark on one line.
+    static let rowWidth: CGFloat = 196
 
     private var label: String {
         var label = field.label
@@ -457,7 +459,7 @@ private struct EditorField: View {
                     .font(field.kind == "text" ? Typeface.ui(12.5) : Typeface.mono(12))
                     .overlay(RoundedRectangle(cornerRadius: max(Metric.smallRadius - 1, 0), style: .continuous)
                         .strokeBorder(problems.isEmpty ? Color.clear : Palette.warning, lineWidth: 1))
-                    .frame(maxWidth: inRow ? 150 : (field.kind == "text" ? 360 : 180), alignment: .leading)
+                    .frame(maxWidth: inRow ? Self.rowWidth : (field.kind == "text" ? 360 : 180), alignment: .leading)
             }
             if let help = field.help {
                 Text(help).font(Typeface.caption).foregroundStyle(Palette.tertiary)
@@ -465,7 +467,7 @@ private struct EditorField: View {
             }
             EditorProblems(problems: problems)
         }
-        .frame(maxWidth: inRow ? 150 : nil, alignment: .leading)
+        .frame(maxWidth: inRow ? Self.rowWidth : nil, alignment: .leading)
     }
 }
 
