@@ -810,6 +810,29 @@ pub fn kinematics(spec: &SetupSpec) -> Vec<SetupProblem> {
     out
 }
 
+/// Every check on write, then each axis span against the shop machine's
+/// travel for the axes whose travel from and to have no problem already, so
+/// one mistyped end of an axis is said once, on its field.
+pub fn checks_against(spec: &SetupSpec, machine: &ShopMachine) -> Vec<SetupProblem> {
+    let mut out = write_checks(spec);
+    let spans = travel(spec, machine);
+    for found in spans {
+        let axis = found
+            .field
+            .as_deref()
+            .and_then(|field| field.strip_suffix("_max"))
+            .unwrap_or("");
+        let ends = [format!("{axis}_min"), format!("{axis}_max")];
+        if !out
+            .iter()
+            .any(|p| p.field.as_ref().is_some_and(|f| ends.contains(f)))
+        {
+            out.push(found);
+        }
+    }
+    out
+}
+
 /// Each axis span against the shop machine's declared travel, on write only:
 /// replay cannot read the machine's record.
 pub fn travel(spec: &SetupSpec, machine: &ShopMachine) -> Vec<SetupProblem> {
@@ -1564,8 +1587,7 @@ pub fn answer(env: &SetupEnv, draft: &SetupDraft) -> Result<ToolResult> {
                 spindle_nose_mm: nose.clone(),
                 note: note.clone(),
             };
-            let mut problems = write_checks(&spec);
-            problems.extend(travel(&spec, machine));
+            let mut problems = checks_against(&spec, machine);
             if clash(setups, &machine.name, &spec)?.is_some() {
                 problems.push(problem(
                     "profile",

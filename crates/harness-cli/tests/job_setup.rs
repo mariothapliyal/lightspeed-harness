@@ -632,10 +632,9 @@ fn every_problem_is_placed_on_its_field_and_declare_writes_nothing() {
         let answer = lsh.setup_form(&draft);
         let found = findings(&answer);
         // Each mistake is said once, on its field, and not again by a
-        // later check of the same values. Travel from -10001 mm is also a
-        // span longer than the machine, a second fact said on Travel to.
-        let expected = if *value == "-10001" { 2 } else { 1 };
-        assert_eq!(found.len(), expected, "{key}={value:?}: {found:#?}");
+        // later check of the same values: travel from -10001 mm is not also
+        // a span longer than the machine on Travel to.
+        assert_eq!(found.len(), 1, "{key}={value:?}: {found:#?}");
         assert!(
             found
                 .iter()
