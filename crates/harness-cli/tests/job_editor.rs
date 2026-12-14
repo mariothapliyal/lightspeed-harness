@@ -1183,6 +1183,40 @@ fn every_problem_is_placed_against_its_field_and_nothing_is_recorded() {
         refused["summary"].as_str().unwrap().contains("at most 32"),
         "{refused:#}"
     );
+    // A draft at every limit, written compact as the app writes it, is read;
+    // a draft file over 8 MiB is refused as the draft file.
+    let mut full = base.clone();
+    let holes: Vec<Value> = (0..2000)
+        .map(|i| json!([format!("{}.456", 100 + i % 900), "98.765"]))
+        .collect();
+    full["operations"] = Value::Array(
+        (0..64)
+            .map(|i| {
+                let mut op = base["operations"][0].clone();
+                op["values"]["id"] = json!(format!("op{i}"));
+                op["values"]["kind"] = json!("drill");
+                op["rows"] = Value::Array(holes.clone());
+                op
+            })
+            .collect(),
+    );
+    let mut tool = base["tools"][0].clone();
+    tool["rows"] = Value::Array(vec![json!(["35.5", "8.25", "600", "0.22"]); 2000]);
+    full["tools"] = Value::Array(vec![tool; 16]);
+    let path = lsh.write("full.json", &full);
+    let size = std::fs::metadata(&path).unwrap().len();
+    assert!(size > 1024 * 1024 && size < 8 * 1024 * 1024, "{size}");
+    let (code, answer) = lsh.run("acme", &["job", "draft", &path]);
+    assert_eq!(code, 0, "{answer:#}");
+    let mut oversized = base.clone();
+    oversized["values"]["job_id"] = json!("x".repeat(8 * 1024 * 1024));
+    let path = lsh.write("oversized.json", &oversized);
+    let (code, refused) = lsh.run("acme", &["job", "draft", &path]);
+    assert_eq!(code, 1);
+    assert!(
+        refused["summary"].as_str().unwrap().contains("draft file"),
+        "{refused:#}"
+    );
     let mut unknown = base.clone();
     unknown["extra"] = json!(1);
     let path = lsh.write("unknown.json", &unknown);
