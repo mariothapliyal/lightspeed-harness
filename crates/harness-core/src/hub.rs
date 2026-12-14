@@ -1333,7 +1333,11 @@ impl Hub {
                         "Ask an authorised staff member to run it.",
                     )));
                 }
-                let (records, result) = state.tooling.plan(command, &state.tooling_env())?;
+                let overview = matches!(command, ToolingCommand::Overview);
+                let (records, mut result) = state.tooling.plan(command, &state.tooling_env())?;
+                if overview {
+                    self.add_form_materials(context, state, &mut result)?;
+                }
                 let mut plan = Plan::new(result);
                 plan.kinds.extend(
                     records

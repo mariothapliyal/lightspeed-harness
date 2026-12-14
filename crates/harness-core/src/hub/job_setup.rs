@@ -1,4 +1,4 @@
-//! Machine setups on the hub: the setup form's read, `job.setup_form`, and
+//! Machine setups and material force data on the hub: the setup form's read, `job.setup_form`, and
 //! `job.declare_setup`, which records one setup in the shop. The command
 //! runs every write check itself and does not trust the form: the shop
 //! tenant, the shop machine and its record in force, the hub's structural
@@ -10,7 +10,8 @@ use super::{Context, Hub, Plan};
 use crate::canonical;
 use crate::error::{Error, Result};
 use crate::event::EventKind;
-use crate::ids::{SetupId, TenantId};
+use crate::ids::{MaterialForcesId, SetupId, TenantId};
+use crate::job::forces::{self, ForcesDraft, ForcesEnv, MaterialForcesSpec};
 use crate::job::setup::{self, SetupDraft, SetupEnv, SetupSpec};
 use crate::job::JobEvent;
 use crate::result::ToolResult;
@@ -103,5 +104,92 @@ impl Hub {
                 spec,
             },
         }))
+    }
+
+    pub(super) fn job_material_form(
+        &self,
+        context: &Context,
+        shop: Option<(&TenantId, &TenantState)>,
+        draft: &ForcesDraft,
+    ) -> Result<ToolResult> {
+        let env = ForcesEnv {
+            tenant: &context.tenant,
+            shop_tenant: self.shop.as_ref(),
+            shop: shop.map(|(_, state)| state),
+        };
+        forces::answer(&env, draft)
+    }
+
+    pub(super) fn plan_declare_material_forces(
+        &self,
+        context: &Context,
+        state: &TenantState,
+        id: MaterialForcesId,
+        spec: MaterialForcesSpec,
+    ) -> Result<Plan> {
+        if self.shop.as_ref() != Some(&context.tenant) {
+            return Ok(Plan::new(super::job_record_commands::not_the_shop(
+                "Material force data",
+                self.shop.as_ref(),
+                &context.tenant,
+            )));
+        }
+        if state.jobs.material_forces.contains_key(&id) {
+            return Err(Error::invalid(
+                "force data id",
+                format!("force data {id} is already declared; changed force data needs a new id"),
+            ));
+        }
+        let mut problems = forces::structural(&spec);
+        problems.extend(forces::ranges(&spec));
+        problems.extend(forces::stock_problem(&state.jobs.stock, &spec));
+        forces::refusal(problems)?;
+        let digest = canonical::digest(&spec)?;
+        let reply = ToolResult::success(format!(
+            "Declared material force data {}.",
+            forces::title(&id, &spec)
+        ))
+        .meta("forces", id.as_str())
+        .meta("material", spec.material.as_str())
+        .meta("digest", digest.as_str())
+        .next(format!(
+            "The job editor offers it as the cutting data of the material for stock of {}.",
+            spec.material
+        ));
+        Ok(Plan::new(reply).event(EventKind::Job {
+            record: JobEvent::MaterialForcesDeclared {
+                forces: id,
+                digest,
+                spec,
+            },
+        }))
+    }
+
+    /// The tools overview's material choices for the cutting data form: the
+    /// materials of this tenant's stock records, then those its machines
+    /// take, each once, and the hub's word for typing another. The lookup
+    /// and the release gate compare materials as text, so the form offers
+    /// the names the shop already uses.
+    pub(super) fn add_form_materials(
+        &self,
+        context: &Context,
+        state: &TenantState,
+        result: &mut ToolResult,
+    ) -> Result<()> {
+        let mut materials: Vec<String> = forces::stock_materials(&state.jobs.stock);
+        for name in state.machine_profiles.keys() {
+            if let Some(profile) = self.machine_record(Some((&context.tenant, state)), name)? {
+                for material in profile.materials {
+                    if !materials.contains(&material) {
+                        materials.push(material);
+                    }
+                }
+            }
+        }
+        if let Some(serde_json::Value::Object(forms)) = result.metadata.get_mut("forms") {
+            forms.insert("materials".to_owned(), serde_json::json!(materials));
+            forms.insert("other_material".to_owned(), serde_json::json!("Other…"));
+        }
+        Ok(())
     }
 }

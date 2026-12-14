@@ -192,6 +192,10 @@ impl Hub {
             } => {
                 return self.plan_declare_setup(context, state, shop, setup, machine, spec);
             }
+            JobCommand::MaterialForm { draft } => self.job_material_form(context, shop, &draft)?,
+            JobCommand::DeclareMaterialForces { forces, spec } => {
+                return self.plan_declare_material_forces(context, state, forces, spec);
+            }
             JobCommand::DraftFrom { job, version } => {
                 self.job_draft_from(context, state, shop, &job, version.as_ref())?
             }

@@ -289,12 +289,19 @@ impl Hub {
                     .iter()
                     .map(|(id, record)| record.view(id, record.current(&state.machine_profiles)))
                     .collect::<Result<Vec<Value>>>()?;
+                let material_forces = state
+                    .jobs
+                    .material_forces
+                    .iter()
+                    .map(|(id, record)| record.view(id))
+                    .collect::<Result<Vec<Value>>>()?;
                 Ok(Plan::new(
                     ToolResult::success(format!(
-                        "{} stock record(s), {} fixture record(s) and {} machine setup(s) in {}.",
+                        "{} stock record(s), {} fixture record(s), {} machine setup(s) and {} material force record(s) in {}.",
                         stock.len(),
                         fixtures.len(),
                         setups.len(),
+                        material_forces.len(),
                         context.tenant
                     ))
                     .meta("tenant", context.tenant.as_str())
@@ -302,6 +309,8 @@ impl Hub {
                     .meta("stock", stock)
                     .meta("fixtures", fixtures)
                     .meta("setups", setups)
+                    .meta("material_forces", material_forces)
+                    .meta("no_forces_text", crate::job::forces::NO_FORCES_TEXT)
                     .meta("no_setup_text", crate::job::setup::NO_SETUP_TEXT)
                     .meta("forms", crate::job::stock::form_facts()),
                 ))

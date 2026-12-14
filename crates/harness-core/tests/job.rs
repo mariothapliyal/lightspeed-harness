@@ -5394,3 +5394,217 @@ fn every_profile_the_setup_structure_refuses_the_kinematics_refuse_too() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Material force data (docs/22-job-editor.md, Step C)
+
+fn forces_spec() -> Value {
+    json!({"material": "6061-T6", "source": "maker_data",
+           "reference": "Maker's table for 6061-T6, page 4",
+           "kc1_1_n_mm2": 750.0, "kienzle_mc": 0.23, "radial_to_tangential_ratio": 0.35,
+           "edge_force_n_per_mm": 5.0})
+}
+
+fn declare_forces(hub: &Hub, ctx: &Context, id: &str, spec: Value) -> ToolResult {
+    hub.execute(
+        ctx,
+        Command::Job(JobCommand::DeclareMaterialForces {
+            forces: harness_core::MaterialForcesId::parse(id).unwrap(),
+            spec: serde_json::from_value(spec).unwrap(),
+        }),
+    )
+}
+
+fn forces_form(hub: &Hub, ctx: &Context) -> ToolResult {
+    hub.execute(
+        ctx,
+        Command::Job(JobCommand::MaterialForm {
+            draft: harness_core::job::forces::ForcesDraft::empty(),
+        }),
+    )
+}
+
+#[test]
+fn material_force_data_is_declared_in_the_shop_read_and_replayed_and_its_form_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _engine, _revision) = ready(dir.path());
+    let shop = staff("shop");
+    ok(declare_stock(&hub, &shop, "bar-6061", stock_spec()));
+    let before = seq(&hub, "shop");
+    // The form needs no engine, is staff only and writes nothing.
+    let no_engine = Hub::with_clock(dir.path(), Box::new(FixedClock)).with_shop(tenant("shop"));
+    let form = ok(forces_form(&no_engine, &shop));
+    assert_eq!(form.metadata["ready"], false);
+    assert_eq!(
+        form.metadata["words"]["title"],
+        "Declare material force data"
+    );
+    let customer_in_shop = Context {
+        role: Role::Customer,
+        ..staff("shop")
+    };
+    refused(
+        &forces_form(&hub, &customer_in_shop),
+        "Machining jobs are staff-only.",
+    );
+    assert_eq!(seq(&hub, "shop"), before);
+
+    let declared = ok(declare_forces(&hub, &shop, "al6061-maker", forces_spec()));
+    assert_eq!(
+        declared.summary,
+        "Declared material force data al6061-maker: 6061-T6: kc1.1 750 N/mm², mc 0.23, radial ratio 0.35, edge force 5 N/mm."
+    );
+    let records = ok(hub.execute(&shop, Command::Job(JobCommand::ShopRecords)));
+    let forces = records.metadata["material_forces"].as_array().unwrap();
+    assert_eq!(forces.len(), 1);
+    assert_eq!(forces[0]["forces"], "al6061-maker");
+    assert_eq!(forces[0]["material"], "6061-T6");
+    assert_eq!(
+        records.metadata["no_forces_text"],
+        harness_core::job::forces::NO_FORCES_TEXT
+    );
+    let replayed =
+        TenantState::replay(&FsEventLog::new(dir.path()).read(&tenant("shop")).unwrap()).unwrap();
+    assert_eq!(replayed.jobs.material_forces.len(), 1);
+}
+
+#[test]
+fn each_refusal_of_job_declare_material_forces_comes_from_its_own_rule_and_records_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _engine, _revision) = ready(dir.path());
+    let shop = staff("shop");
+    ok(declare_stock(&hub, &shop, "bar-6061", stock_spec()));
+    ok(declare_forces(&hub, &shop, "al6061-maker", forces_spec()));
+    let before = seq(&hub, "shop");
+    let before_acme = seq(&hub, "acme");
+    let with = |key: &str, value: Value| {
+        let mut spec = forces_spec();
+        spec[key] = value;
+        spec
+    };
+    refused(
+        &declare_forces(&hub, &staff("acme"), "f-2", forces_spec()),
+        "Material force data is declared in the shop tenant, shop, not in acme.",
+    );
+    let no_shop =
+        Hub::with_clock(dir.path(), Box::new(FixedClock)).with_cam(Box::new(StandIn::default()));
+    refused(
+        &declare_forces(&no_shop, &shop, "f-2", forces_spec()),
+        "Material force data is declared in the shop tenant, and no shop is set.",
+    );
+    let customer_in_shop = Context {
+        role: Role::Customer,
+        ..staff("shop")
+    };
+    refused(
+        &declare_forces(&hub, &customer_in_shop, "f-2", forces_spec()),
+        "Machining jobs are staff-only.",
+    );
+    for (id, spec, needle) in [
+        (
+            "al6061-maker",
+            forces_spec(),
+            "force data al6061-maker is already declared; changed force data needs a new id",
+        ),
+        (
+            "f-2",
+            with("kienzle_mc", json!(1.0)),
+            "mc reads 1; it must be from 0 to less than 1.",
+        ),
+        ("f-2", with("kc1_1_n_mm2", json!(0.0)), "kc1.1 must be more than 0."),
+        (
+            "f-2",
+            with("radial_to_tangential_ratio", json!(-0.1)),
+            "The radial ratio cannot be below 0.",
+        ),
+        (
+            "f-2",
+            with("edge_force_n_per_mm", json!(-1.0)),
+            "The edge force cannot be below 0.",
+        ),
+        ("f-2", with("reference", json!(" ")), "Say where the numbers come from."),
+        (
+            "f-2",
+            with("material", json!("7075-T6")),
+            "No stock record of the shop is 7075-T6.",
+        ),
+        (
+            "f-2",
+            with("kc1_1_n_mm2", json!(20000.0)),
+            "kc1.1 must be at most 10000 N/mm².",
+        ),
+        (
+            "f-2",
+            with("radial_to_tangential_ratio", json!(11.0)),
+            "The radial ratio must be at most 10.",
+        ),
+        (
+            "f-2",
+            with("edge_force_n_per_mm", json!(1001.0)),
+            "The edge force must be at most 1000 N/mm.",
+        ),
+    ] {
+        refused(&declare_forces(&hub, &shop, id, spec), needle);
+    }
+    assert_eq!(seq(&hub, "shop"), before);
+    assert_eq!(seq(&hub, "acme"), before_acme);
+    // Another id with the same values is allowed: force data is never edited.
+    ok(declare_forces(&hub, &shop, "al6061-again", forces_spec()));
+}
+
+#[test]
+fn a_hand_written_force_data_record_is_refused_on_replay_by_each_rule() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _engine, _revision) = ready(dir.path());
+    let shop = staff("shop");
+    ok(declare_stock(&hub, &shop, "bar-6061", stock_spec()));
+    ok(declare_forces(&hub, &shop, "al6061-maker", forces_spec()));
+    let record = |id: &str, spec: Value, digest: Option<Digest>| {
+        let spec: harness_core::job::forces::MaterialForcesSpec =
+            serde_json::from_value(spec).unwrap();
+        JobEvent::MaterialForcesDeclared {
+            forces: harness_core::MaterialForcesId::parse(id).unwrap(),
+            digest: digest.unwrap_or_else(|| canonical::digest(&spec).unwrap()),
+            spec,
+        }
+    };
+    let with = |key: &str, value: Value| {
+        let mut spec = forces_spec();
+        spec[key] = value;
+        spec
+    };
+    assert_eq!(
+        shop_replay_check(&hub, &record("f-2", forces_spec(), None)),
+        "accepted"
+    );
+    // The hub's ranges are not replay's: an old record past one still replays.
+    assert_eq!(
+        shop_replay_check(&hub, &record("f-2", with("kc1_1_n_mm2", json!(20000.0)), None)),
+        "accepted"
+    );
+    for (event, needle) in [
+        (
+            record("f-2", forces_spec(), Some(d("other"))),
+            "its digest is not the hash of its specification",
+        ),
+        (
+            record("al6061-maker", forces_spec(), None),
+            "force data al6061-maker is already declared",
+        ),
+        (
+            record("f-2", with("kienzle_mc", json!(1.0)), None),
+            "mc reads 1; it must be from 0 to less than 1.",
+        ),
+        (
+            record("f-2", with("kc1_1_n_mm2", json!(-5.0)), None),
+            "kc1.1 must be more than 0.",
+        ),
+        (
+            record("f-2", with("material", json!("7075-T6")), None),
+            "No stock record of the shop is 7075-T6.",
+        ),
+    ] {
+        let message = shop_replay_check(&hub, &event);
+        assert!(message.contains(needle), "{needle:?}: {message}");
+    }
+}

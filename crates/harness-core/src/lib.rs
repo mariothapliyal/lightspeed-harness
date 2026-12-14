@@ -64,8 +64,8 @@ pub use event::RunLink;
 pub use hub::{Command, Context, Hub, Role};
 pub use ids::{
     ActorId, BuildId, CatalogueId, CutterId, CutterSerial, DesignClassId, Digest, ExperimentId,
-    FixtureId, HolderId, JobId, LotId, PartId, PracticeId, ProcedureId, ProductId, RunId, SerialId,
-    SetupId, StepId, StockId, StudyId, TenantId, ToolAssemblyId,
+    FixtureId, HolderId, JobId, LotId, MaterialForcesId, PartId, PracticeId, ProcedureId,
+    ProductId, RunId, SerialId, SetupId, StepId, StockId, StudyId, TenantId, ToolAssemblyId,
 };
 pub use ledger::LedgerCommand;
 pub use product::ProductCommand;

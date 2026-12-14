@@ -5,14 +5,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use super::engine::{ProfileIdentity, Stage, Stopped};
+use super::forces::{self, MaterialForcesRecord, MaterialForcesSpec};
 use super::reports::{Facts, FindingRow, ReportDigests, CODES, FINDING_STAGES, SEVERITIES};
 use super::setup::{self, SetupRecord, SetupSpec};
 use super::stock::{FixtureRecord, FixtureSpec, StockRecord, StockSpec};
 use crate::canonical;
 use crate::error::{Error, Result};
 use crate::ids::{
-    ActorId, CutterId, Digest, FixtureId, HolderId, JobId, PartId, SetupId, StockId, TenantId,
-    ToolAssemblyId,
+    ActorId, CutterId, Digest, FixtureId, HolderId, JobId, MaterialForcesId, PartId, SetupId,
+    StockId, TenantId, ToolAssemblyId,
 };
 use crate::research::Number;
 use crate::revision::RevisionContent;
@@ -330,6 +331,13 @@ pub enum JobEvent {
         digest: Digest,
         spec: SetupSpec,
     },
+    /// A material's cutting force data, declared in the shop. Never
+    /// changed: changed force data is a new id.
+    MaterialForcesDeclared {
+        forces: MaterialForcesId,
+        digest: Digest,
+        spec: MaterialForcesSpec,
+    },
     /// The release gate passed and the program was exported. The artifacts
     /// are stored in the same commit. The store names each by the SHA-256 of
     /// its bytes, so the program text is the artifact `program` and the
@@ -375,7 +383,8 @@ impl JobEvent {
             | Self::JobApproved { .. }
             | Self::StockDeclared { .. }
             | Self::FixtureDeclared { .. }
-            | Self::MachineSetupDeclared { .. } => Vec::new(),
+            | Self::MachineSetupDeclared { .. }
+            | Self::MaterialForcesDeclared { .. } => Vec::new(),
         }
     }
 
@@ -618,6 +627,9 @@ pub struct JobState {
     /// Machine setups, in the shop tenant.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub setups: BTreeMap<SetupId, SetupRecord>,
+    /// Material force data, in the shop tenant.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub material_forces: BTreeMap<MaterialForcesId, MaterialForcesRecord>,
     /// Exports, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub releases: Vec<Release>,
@@ -668,6 +680,7 @@ impl JobState {
             && self.stock.is_empty()
             && self.fixtures.is_empty()
             && self.setups.is_empty()
+            && self.material_forces.is_empty()
             && self.releases.is_empty()
     }
 
@@ -856,6 +869,9 @@ impl JobState {
             JobEvent::MachineSetupDeclared { spec, .. } => {
                 setup::refusal(setup::ranges(spec))?;
                 setup::refusal(setup::kinematics(spec))?;
+            }
+            JobEvent::MaterialForcesDeclared { spec, .. } => {
+                forces::refusal(forces::ranges(spec))?;
             }
             JobEvent::JobApproved { .. }
             | JobEvent::JobReleased { .. }
@@ -1072,6 +1088,11 @@ impl JobState {
                 digest,
                 spec,
             ),
+            JobEvent::MaterialForcesDeclared {
+                forces: id,
+                digest,
+                spec,
+            } => forces::check_record(&self.material_forces, &self.stock, id, digest, spec),
         }
     }
 
@@ -1493,6 +1514,21 @@ impl JobState {
                     SetupRecord {
                         machine: machine.clone(),
                         machine_record: machine_record.clone(),
+                        digest: digest.clone(),
+                        spec: spec.clone(),
+                        by: actor.clone(),
+                        at_ms,
+                    },
+                );
+            }
+            JobEvent::MaterialForcesDeclared {
+                forces: id,
+                digest,
+                spec,
+            } => {
+                self.material_forces.insert(
+                    id.clone(),
+                    MaterialForcesRecord {
                         digest: digest.clone(),
                         spec: spec.clone(),
                         by: actor.clone(),

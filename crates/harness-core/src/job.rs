@@ -14,7 +14,9 @@ use serde_json::Value;
 
 use crate::canonical;
 use crate::error::{Error, Result};
-use crate::ids::{Digest, FixtureId, JobId, SetupId, StockId, TenantId, ToolAssemblyId};
+use crate::ids::{
+    Digest, FixtureId, JobId, MaterialForcesId, SetupId, StockId, TenantId, ToolAssemblyId,
+};
 use crate::research::Number;
 use crate::state::TenantState;
 use crate::tooling::JobTool;
@@ -22,6 +24,7 @@ use crate::tooling::JobTool;
 pub mod editor;
 pub mod engine;
 pub mod export;
+pub mod forces;
 pub mod reads;
 pub mod records;
 pub mod release;
@@ -141,6 +144,14 @@ pub enum JobCommand {
         machine: String,
         spec: setup::SetupSpec,
     },
+    /// The material force data form's answer for a draft: the form, every
+    /// problem against its field, and the record it would declare. Writes nothing.
+    MaterialForm { draft: forces::ForcesDraft },
+    /// Declares a material's cutting force data, in the shop.
+    DeclareMaterialForces {
+        forces: MaterialForcesId,
+        spec: forces::MaterialForcesSpec,
+    },
 }
 
 impl JobCommand {
@@ -165,6 +176,8 @@ impl JobCommand {
             Self::DraftFrom { .. } => "job.draft_from",
             Self::SetupForm { .. } => "job.setup_form",
             Self::DeclareSetup { .. } => "job.declare_setup",
+            Self::MaterialForm { .. } => "job.material_form",
+            Self::DeclareMaterialForces { .. } => "job.declare_material_forces",
         }
     }
 
@@ -181,6 +194,7 @@ impl JobCommand {
                 | Self::DraftFrom { .. }
                 | Self::SetupForm { .. }
                 | Self::DeclareSetup { .. }
+                | Self::MaterialForm { .. }
         )
     }
 }
@@ -206,6 +220,8 @@ pub const COMMAND_KINDS: &[&str] = &[
     "job.draft_from",
     "job.setup_form",
     "job.declare_setup",
+    "job.material_form",
+    "job.declare_material_forces",
 ];
 
 /// The refusal text when no shop tenant is configured.
