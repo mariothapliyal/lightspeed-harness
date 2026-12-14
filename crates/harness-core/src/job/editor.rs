@@ -1494,7 +1494,7 @@ fn stock_section(
             )
         })
         .collect();
-    let chosen = if stock_choices.is_empty() && reader.raw("stock").is_none() {
+    let chosen = if stock_choices.is_empty() {
         reader.problem(
             Some("stock"),
             "No stock record is declared in the shop. Declare one with Declare stock… under this field.".to_owned(),
@@ -1745,7 +1745,7 @@ fn fixtures_section(
     let mut seen = BTreeMap::new();
     for (index, item) in draft.fixtures.iter().enumerate() {
         let mut reader = Reader::new(&item.values, "fixtures", Some(index), findings);
-        let record = if record_choices.is_empty() && reader.raw("record").is_none() {
+        let record = if record_choices.is_empty() {
             reader.problem(
                 Some("record"),
                 "No fixture record is declared in the shop. Declare one with Declare fixture… under this field.".to_owned(),

@@ -80,8 +80,7 @@ impl Hub {
                 format!("setup {setup_id} is already declared; a changed setup needs a new id"),
             ));
         }
-        let mut problems = setup::structural(&spec);
-        problems.extend(setup::ranges(&spec));
+        let mut problems = setup::write_checks(&spec);
         problems.extend(setup::travel(&spec, &profile));
         setup::refusal(problems)?;
         let digest = canonical::digest(&spec)?;

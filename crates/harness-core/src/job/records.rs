@@ -855,6 +855,7 @@ impl JobState {
             }
             JobEvent::MachineSetupDeclared { spec, .. } => {
                 setup::refusal(setup::ranges(spec))?;
+                setup::refusal(setup::kinematics(spec))?;
             }
             JobEvent::JobApproved { .. }
             | JobEvent::JobReleased { .. }

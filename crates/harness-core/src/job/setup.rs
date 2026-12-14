@@ -640,8 +640,8 @@ fn nose_structure(points: &[NosePoint]) -> Vec<SetupProblem> {
     out
 }
 
-/// The hub's ranges and the kinematics' own check, on write only: a later
-/// change to either must not stop an old record replaying.
+/// The hub's ranges, on write only: a later change to them must not stop an
+/// old record replaying.
 pub fn ranges(spec: &SetupSpec) -> Vec<SetupProblem> {
     let mut out = Vec::new();
     for (index, axis) in spec.axes().into_iter().enumerate() {
@@ -736,7 +736,8 @@ pub fn ranges(spec: &SetupSpec) -> Vec<SetupProblem> {
         ));
     }
     for (index, point) in nose.iter().enumerate() {
-        if point.radius_mm.get() <= 0.0 || point.radius_mm.get() > MAX_NOSE_MM {
+        // Below 0 is the structure's problem, said once there.
+        if point.radius_mm.get() == 0.0 || point.radius_mm.get() > MAX_NOSE_MM {
             out.push(problem(
                 "nose",
                 Some("rows"),
@@ -768,7 +769,25 @@ pub fn ranges(spec: &SetupSpec) -> Vec<SetupProblem> {
             ));
         }
     }
+    out
+}
+
+/// The rules a setup is declared under, in order: the structure, then the
+/// hub's ranges, then, only when those hold, the kinematics' own check, so
+/// one mistake is not reported twice.
+pub fn write_checks(spec: &SetupSpec) -> Vec<SetupProblem> {
+    let mut out = structural(spec);
+    out.extend(ranges(spec));
     if out.is_empty() {
+        out.extend(kinematics(spec));
+    }
+    out
+}
+
+/// The kinematics' own check of the profile, on write only.
+pub fn kinematics(spec: &SetupSpec) -> Vec<SetupProblem> {
+    let mut out = Vec::new();
+    {
         match serde_json::from_value::<harness_kinematics::MachineProfile>(
             spec.machine_profile.clone(),
         ) {
@@ -1545,8 +1564,7 @@ pub fn answer(env: &SetupEnv, draft: &SetupDraft) -> Result<ToolResult> {
                 spindle_nose_mm: nose.clone(),
                 note: note.clone(),
             };
-            let mut problems = structural(&spec);
-            problems.extend(ranges(&spec));
+            let mut problems = write_checks(&spec);
             problems.extend(travel(&spec, machine));
             if clash(setups, &machine.name, &spec)?.is_some() {
                 problems.push(problem(
