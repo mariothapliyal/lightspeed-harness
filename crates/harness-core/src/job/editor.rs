@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::reads::quantity_text;
-use super::{library_entry, CamEngine, JobFile, ManifestSummary, GRID_CAP, JOB_FILE_FORMAT};
+use super::{CamEngine, JobFile, ManifestSummary, GRID_CAP, JOB_FILE_FORMAT};
 use super::{MAX_JOB_FILE_BYTES, MAX_LIBRARY_TOOLS};
 use crate::canonical;
 use crate::error::{Error, Result};
@@ -35,6 +35,18 @@ pub const MAX_DRAFT_FIXTURES: usize = 32;
 pub const MAX_DRAFT_OPERATIONS: usize = 64;
 /// The most rows (holes or structural sections) one draft item may hold.
 pub const MAX_DRAFT_ROWS: usize = 2000;
+/// The largest draft file `lsh` reads. A draft holds every value as text, so
+/// it is larger than the job file it makes; this leaves room for a draft at
+/// every limit above, and the job file it composes is held to
+/// `MAX_JOB_FILE_BYTES` as a problem on the draft.
+pub const MAX_DRAFT_BYTES: usize = 8 * 1024 * 1024;
+/// A toggle's value in a draft when on.
+pub const TOGGLE_ON: &str = "true";
+/// A toggle's value in a draft when off.
+pub const TOGGLE_OFF: &str = "false";
+const REFINE_LABEL: &str = "Refine the grid near the finished part";
+const LEFTOVER_LABEL: &str = "Report stock left outside the outer box";
+const CONTACT_LABEL: &str = "The stock may touch it";
 /// The refusal when a draft that is not ready is recorded.
 pub const NOT_READY: &str = "The draft is not ready to record, so nothing was recorded.";
 /// What to do about it.
@@ -47,6 +59,11 @@ pub const NOT_READY_HINT: &str =
 #[serde(deny_unknown_fields)]
 pub struct Draft {
     pub format: String,
+    /// The stored version a "New version" draft was filled from. The hub
+    /// reads it again on every answer to say what the new version leaves
+    /// out; it changes nothing in the job file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<DraftSource>,
     #[serde(default)]
     pub values: BTreeMap<String, String>,
     #[serde(default)]
@@ -55,6 +72,14 @@ pub struct Draft {
     pub tools: Vec<DraftItem>,
     #[serde(default)]
     pub operations: Vec<DraftItem>,
+}
+
+/// A stored job version, named by its job and version digest.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DraftSource {
+    pub job: JobId,
+    pub version: Digest,
 }
 
 /// One fixture, tool or operation of a draft. `rows` are a tool's structural
@@ -140,9 +165,10 @@ impl StoredVersion {
         })
     }
 
-    /// The digest of the file's content, whatever its spacing and key order.
+    /// The digest of the file's meaning, whatever its spacing, key order or
+    /// the spelling of its numbers.
     fn content(&self) -> Result<Digest> {
-        canonical::digest(&self.whole)
+        meaning(&self.whole)
     }
 }
 
@@ -205,6 +231,11 @@ struct Field {
     choices: Option<Vec<Choice>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     help: Option<String>,
+    /// A toggle's values when on and off, as the draft holds them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    on: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    off: Option<&'static str>,
 }
 
 impl Field {
@@ -218,6 +249,8 @@ impl Field {
             unit: None,
             choices: None,
             help: None,
+            on: None,
+            off: None,
         }
     }
 
@@ -246,6 +279,8 @@ impl Field {
     fn toggle(key: &str, label: &str) -> Self {
         let mut field = Self::new(key, label, "toggle");
         field.required = false;
+        field.on = Some(TOGGLE_ON);
+        field.off = Some(TOGGLE_OFF);
         field
     }
 
@@ -509,8 +544,23 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn toggle(&self, key: &str) -> bool {
-        self.raw(key) == Some("true")
+    /// A toggle: blank or `false` is off, `true` is on, and anything else is
+    /// a problem on its field, read as off.
+    fn toggle(&mut self, key: &str, label: &str) -> bool {
+        match self.raw(key).map(str::to_owned) {
+            None => false,
+            Some(text) if text == TOGGLE_ON => true,
+            Some(text) if text == TOGGLE_OFF => false,
+            Some(text) => {
+                self.problem(
+                    Some(key),
+                    format!(
+                        "\"{text}\" is not a value for \"{label}\": it is {TOGGLE_ON} or {TOGGLE_OFF}."
+                    ),
+                );
+                false
+            }
+        }
     }
 
     fn xyz(&mut self, prefix: &str, row: &str) -> Option<[f64; 3]> {
@@ -535,6 +585,57 @@ fn choices(list: &[(&str, &str)]) -> Vec<Choice> {
     list.iter()
         .map(|(value, title)| choice(*value, *title, None))
         .collect()
+}
+
+/// The number of digits after the point in a number's shortest form.
+fn fraction_digits(value: f64) -> usize {
+    format!("{value}")
+        .split_once('.')
+        .map_or(0, |(_, fraction)| fraction.len())
+}
+
+/// `a + b` worked in decimals, as a person adds the numbers typed: 12.7 - 12
+/// is 0.7, not the 0.6999999999999993 binary arithmetic gives. The result is
+/// rounded to the digits its operands carry, which is exact for a sum.
+fn decimal_sum(a: f64, b: f64) -> f64 {
+    let digits = fraction_digits(a).max(fraction_digits(b));
+    let sum = a + b;
+    let rounded = format!("{sum:.digits$}").parse::<f64>().unwrap_or(sum);
+    if rounded == 0.0 {
+        0.0
+    } else {
+        rounded
+    }
+}
+
+/// `a - b` worked in decimals.
+fn decimal_difference(a: f64, b: f64) -> f64 {
+    decimal_sum(a, -b)
+}
+
+/// A JSON value with every number read as a binary64 float, so that 35 and
+/// 35.0 are the same number when two job files are compared for content.
+fn numbers_as_floats(value: &Value) -> Value {
+    match value {
+        Value::Number(number) => number
+            .as_f64()
+            .and_then(serde_json::Number::from_f64)
+            .map_or_else(|| value.clone(), Value::Number),
+        Value::Array(items) => Value::Array(items.iter().map(numbers_as_floats).collect()),
+        Value::Object(object) => Value::Object(
+            object
+                .iter()
+                .map(|(key, item)| (key.clone(), numbers_as_floats(item)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// The digest of a job file's meaning: its content whatever its spacing, key
+/// order or the spelling of its numbers.
+fn meaning(whole: &Value) -> Result<Digest> {
+    canonical::digest(&numbers_as_floats(whole))
 }
 
 fn mm_text(value: f64) -> String {
@@ -773,7 +874,10 @@ const STRATEGIES: [(&str, &str); 4] = [
 const DIRECTIONS: [(&str, &str); 2] = [("climb", "Climb"), ("conventional", "Conventional")];
 
 const RETRACTS: [(&str, &str); 2] = [
-    ("rapid", "Rapid (G00), for a straight cutter only"),
+    (
+        "rapid",
+        "Rapid (G00), only for a cutter of one radius with no diameter tolerance",
+    ),
     ("feed", "At a feed (G01)"),
 ];
 
@@ -1167,7 +1271,7 @@ fn stock_section(
             );
         }
     }
-    let refine = reader.toggle("refine");
+    let refine = reader.toggle("refine", REFINE_LABEL);
     let refinement = if refine {
         let band = reader.number("band", "Refinement band");
         let cell = reader.number("max_cell", "Largest refined cell");
@@ -1217,10 +1321,7 @@ fn stock_section(
                 .row("Grid divisions"),
         );
     }
-    fields.push(Field::toggle(
-        "refine",
-        "Refine the grid near the finished part",
-    ));
+    fields.push(Field::toggle("refine", REFINE_LABEL));
     if refine {
         fields.push(Field::number("band", "Band", "mm").row("Refinement"));
         fields.push(Field::number("max_cell", "Largest cell", "mm").row("Refinement"));
@@ -1261,10 +1362,13 @@ fn stock_section(
             Some(subdivisions),
             Some(material),
         ) => {
-            let outer = [c, [c[0] + size[0], c[1] + size[1], c[2] + size[2]]];
+            // Worked in decimals, so the boxes hold the numbers a person
+            // would write and no binary round-off.
+            let upper = [0, 1, 2].map(|a| decimal_sum(c[a], size[a]));
+            let outer = [c, upper];
             let inner = [
-                [c[0] + m, c[1] + m, c[2] + m],
-                [outer[1][0] - m, outer[1][1] - m, outer[1][2] - m],
+                [0, 1, 2].map(|a| decimal_sum(c[a], m)),
+                [0, 1, 2].map(|a| decimal_difference(upper[a], m)),
             ];
             Some(Stock {
                 record,
@@ -1295,16 +1399,13 @@ fn target_section(draft: &Draft, findings: &mut Vec<Finding>) -> (Section, Optio
     let inner_max = reader.xyz("inner_max", "Protected box upper corner");
     let outer_min = reader.xyz("outer_min", "Outer box lower corner");
     let outer_max = reader.xyz("outer_max", "Outer box upper corner");
-    let check_leftover = reader.toggle("check_leftover");
+    let check_leftover = reader.toggle("check_leftover", LEFTOVER_LABEL);
     let mut fields = Vec::new();
     fields.extend(xyz("inner_min", "Protected box lower corner", "mm"));
     fields.extend(xyz("inner_max", "Protected box upper corner", "mm"));
     fields.extend(xyz("outer_min", "Outer box lower corner", "mm"));
     fields.extend(xyz("outer_max", "Outer box upper corner", "mm"));
-    fields.push(Field::toggle(
-        "check_leftover",
-        "Report stock left outside the outer box",
-    ));
+    fields.push(Field::toggle("check_leftover", LEFTOVER_LABEL));
     section.fields = fields;
     let result = match (reader.ok, inner_min, inner_max, outer_min, outer_max) {
         (true, Some(a), Some(b), Some(c), Some(d)) => Some(Target {
@@ -1389,7 +1490,7 @@ fn fixtures_section(
         let frame = reader.choice("frame", "Frame", &frame_values);
         let min = reader.xyz("min", "Lower corner");
         let max = reader.xyz("max", "Upper corner");
-        let allow = reader.toggle("allow_stock_contact");
+        let allow = reader.toggle("allow_stock_contact", CONTACT_LABEL);
         ok &= reader.ok;
         if let (Some(record), Some(frame), Some(min), Some(max)) = (record, frame, min, max) {
             out.push(Fixture {
@@ -1406,10 +1507,7 @@ fn fixtures_section(
         ];
         fields.extend(xyz("min", "Lower corner", "mm"));
         fields.extend(xyz("max", "Upper corner", "mm"));
-        fields.push(Field::toggle(
-            "allow_stock_contact",
-            "The stock may touch it",
-        ));
+        fields.push(Field::toggle("allow_stock_contact", CONTACT_LABEL));
         items.push(Item {
             title,
             fields,
@@ -1600,14 +1698,13 @@ fn tools_section(
                 );
             }
         }
-        if let (Some(assembly), Some(station), Some(shop)) = (&assembly, station, env.shop) {
-            if let Ok(id) = ToolAssemblyId::parse(assembly) {
-                if let Err(error) = library_entry(shop, &id, station) {
+        if let (Some(assembly), Some(shop)) = (&assembly, env.shop) {
+            // The choices are the shop's assemblies that are not dismantled,
+            // so what is left to refuse is a tool the engine cannot build,
+            // such as one whose latest measurement is out of tolerance.
+            if let (Ok(id), Some(nose)) = (ToolAssemblyId::parse(assembly), &nose) {
+                if let Err(error) = shop.tooling.engine_tool(&id, nose) {
                     reader.problem(Some("assembly"), sentence(&error));
-                } else if let Some(nose) = &nose {
-                    if let Err(error) = shop.tooling.engine_tool(&id, nose) {
-                        reader.problem(Some("assembly"), sentence(&error));
-                    }
                 }
             }
         }
@@ -2259,7 +2356,7 @@ fn place_problem(problem: ManifestProblem, draft: &Draft, findings: &mut Vec<Fin
 /// The editor's answer for a draft: the form, every problem against its
 /// field, and, when nothing is wrong, the job file that recording sends to
 /// `job.import`.
-pub fn answer(env: &EditorEnv, draft: &Draft, notes: Vec<String>) -> Result<ToolResult> {
+pub fn answer(env: &EditorEnv, draft: &Draft) -> Result<ToolResult> {
     if draft.format != DRAFT_FORMAT {
         return Err(Error::invalid(
             "job draft",
@@ -2287,6 +2384,10 @@ pub fn answer(env: &EditorEnv, draft: &Draft, notes: Vec<String>) -> Result<Tool
             ),
         ));
     }
+    let notes = match &draft.from {
+        Some(from) => source_notes(env, from)?,
+        None => Vec::new(),
+    };
     let setups = setups(env)?;
     let materials = materials(env)?;
     let mut findings = Vec::new();
@@ -2361,7 +2462,7 @@ pub fn answer(env: &EditorEnv, draft: &Draft, notes: Vec<String>) -> Result<Tool
                 match check_import(env.cam, env.tenant, env.state, env.shop, &bytes) {
                     Ok(Some(checked)) => {
                         let whole: Value = serde_json::from_slice(&bytes)?;
-                        let content = canonical::digest(&whole)?;
+                        let content = meaning(&whole)?;
                         for version in env.versions {
                             if version.content()? == content {
                                 findings.push(Finding {
@@ -2432,7 +2533,18 @@ pub fn answer(env: &EditorEnv, draft: &Draft, notes: Vec<String>) -> Result<Tool
         .map(String::from_utf8)
         .transpose()
         .map_err(|_| Error::invalid("job file", "it is not UTF-8"))?;
+    let title = match &draft.from {
+        Some(from) => format!("New version of job {}", from.job),
+        None => "New job".to_owned(),
+    };
+    let words = json!({
+        "title": title,
+        "optional": "optional",
+        "choose": "Choose…",
+        "waiting": "Waiting for the hub to read this item.",
+    });
     Ok(ToolResult::success(summary)
+        .meta("words", words)
         .meta("draft", serde_json::to_value(draft)?)
         .meta("sections", serde_json::to_value(&sections)?)
         .meta("findings", serde_json::to_value(&findings)?)
@@ -2475,10 +2587,36 @@ fn put_number(values: &mut BTreeMap<String, String>, key: &str, value: Option<&V
     }
 }
 
+/// The notes for a draft filled from a stored version: which version, and
+/// what the editor could not carry over. Read again on every answer, so they
+/// stay in front of the person until the draft is recorded.
+fn source_notes(env: &EditorEnv, from: &DraftSource) -> Result<Vec<String>> {
+    let Some(source) = env
+        .versions
+        .iter()
+        .find(|v| v.job == from.job && v.version == from.version)
+    else {
+        return Err(Error::not_found("job version", &from.version));
+    };
+    let (_, mut notes) = draft_from(env, source)?;
+    notes.insert(
+        0,
+        format!(
+            "Filled from version {} of job {}. Change what the next version changes, then record it.",
+            source.number, source.job
+        ),
+    );
+    Ok(notes)
+}
+
 /// A draft filled from a stored version, and what the editor could not carry
 /// over, worded for people.
 pub fn draft_from(env: &EditorEnv, source: &StoredVersion) -> Result<(Draft, Vec<String>)> {
     let mut draft = Draft::empty();
+    draft.from = Some(DraftSource {
+        job: source.job.clone(),
+        version: source.version.clone(),
+    });
     let mut notes = Vec::new();
     let m = &source.manifest;
     let v = &mut draft.values;
@@ -2539,16 +2677,13 @@ pub fn draft_from(env: &EditorEnv, source: &StoredVersion) -> Result<(Draft, Vec
             corner("inner", 0),
             corner("inner", 1),
         ) {
-            let margin = i0[0] - o0[0];
+            let margin = decimal_difference(i0[0], o0[0]);
             let uniform = (0..3).all(|a| {
-                (i0[a] - o0[a] - margin).abs() < 1e-9 && (o1[a] - i1[a] - margin).abs() < 1e-9
+                (decimal_difference(i0[a], o0[a]) - margin).abs() < 1e-9
+                    && (decimal_difference(o1[a], i1[a]) - margin).abs() < 1e-9
             });
             if uniform {
-                put(
-                    v,
-                    "inner_margin",
-                    format!("{}", if margin == 0.0 { 0.0 } else { margin }),
-                );
+                put(v, "inner_margin", format!("{margin}"));
             } else {
                 notes.push("The stock's inner box in this version is not the outer box less one margin on every face. Enter the inner margin.".to_owned());
             }
@@ -2558,7 +2693,7 @@ pub fn draft_from(env: &EditorEnv, source: &StoredVersion) -> Result<(Draft, Vec
                 .and_then(|id| crate::ids::StockId::parse(id).ok())
                 .and_then(|id| env.shop.and_then(|shop| shop.jobs.stock.get(&id)));
             if let Some(StockShape::Box { size_mm }) = record.map(|r| &r.spec.shape) {
-                let size = [o1[0] - o0[0], o1[1] - o0[1], o1[2] - o0[2]];
+                let size = [0, 1, 2].map(|a| decimal_difference(o1[a], o0[a]));
                 if (0..3).any(|a| (size[a] - size_mm[a].get()).abs() > 1e-9) {
                     notes.push(format!(
                         "The stock in this version is {} by {} by {} mm; its record is {}. The new version takes the record's size.",
@@ -2583,11 +2718,11 @@ pub fn draft_from(env: &EditorEnv, source: &StoredVersion) -> Result<(Draft, Vec
         .filter(|r| !r.is_null())
     {
         Some(refinement) => {
-            put(v, "refine", "true");
+            put(v, "refine", TOGGLE_ON);
             put_number(v, "band", refinement.get("band_mm"));
             put_number(v, "max_cell", refinement.get("max_cell_mm"));
         }
-        None => put(v, "refine", "false"),
+        None => put(v, "refine", TOGGLE_OFF),
     }
     put_number(
         v,
@@ -2608,7 +2743,11 @@ pub fn draft_from(env: &EditorEnv, source: &StoredVersion) -> Result<(Draft, Vec
         .and_then(|t| t.get("check_leftover"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    put(v, "check_leftover", if leftover { "true" } else { "false" });
+    put(
+        v,
+        "check_leftover",
+        if leftover { TOGGLE_ON } else { TOGGLE_OFF },
+    );
     for fixture in m
         .get("fixtures")
         .and_then(Value::as_array)
@@ -2632,7 +2771,7 @@ pub fn draft_from(env: &EditorEnv, source: &StoredVersion) -> Result<(Draft, Vec
         put(
             iv,
             "allow_stock_contact",
-            if allow { "true" } else { "false" },
+            if allow { TOGGLE_ON } else { TOGGLE_OFF },
         );
         draft.fixtures.push(item);
     }

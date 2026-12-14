@@ -70,9 +70,7 @@ impl Hub {
         shop: Option<(&TenantId, &TenantState)>,
         draft: &Draft,
     ) -> Result<ToolResult> {
-        self.editor_answer(context, state, shop, |env| {
-            editor::answer(env, draft, Vec::new())
-        })
+        self.editor_answer(context, state, shop, |env| editor::answer(env, draft))
     }
 
     pub(super) fn job_draft_from(
@@ -89,16 +87,10 @@ impl Hub {
             let Some(source) = env.versions.iter().find(|v| v.version == chosen) else {
                 return Err(crate::error::Error::not_found("job version", &chosen));
             };
-            let (draft, notes) = editor::draft_from(env, source)?;
-            let mut notes = notes;
-            notes.insert(
-                0,
-                format!(
-                    "Filled from version {} of job {job}. Change what the next version changes, then record it.",
-                    source.number
-                ),
-            );
-            editor::answer(env, &draft, notes)
+            // The draft names its source, and the answer reads the notes
+            // about it from there, as it does for every later check.
+            let (draft, _) = editor::draft_from(env, source)?;
+            editor::answer(env, &draft)
         })
     }
 }
