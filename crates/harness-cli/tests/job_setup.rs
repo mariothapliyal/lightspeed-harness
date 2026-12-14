@@ -927,6 +927,168 @@ fn a_declared_profile_an_imported_version_uses_with_other_values_gets_the_note()
     );
 }
 
+/// The setup field's problems, by their text.
+fn setup_problems(answer: &Value) -> Vec<String> {
+    findings(answer)
+        .into_iter()
+        .filter(|(section, field, _)| section == "machine" && field.as_deref() == Some("setup"))
+        .map(|(_, _, text)| text)
+        .collect()
+}
+
+#[test]
+fn a_declared_setup_with_the_key_of_an_imported_version_and_another_nose_or_decimals_is_a_problem()
+{
+    // The qualification key holds neither the nose outline nor the
+    // decimals, so the steps recorded for the imported version would count
+    // for the declared setup: a problem, not the note that says they are
+    // counted apart.
+    for (case, change) in [
+        (
+            "another nose outline",
+            ("nose", json!([["0", "40"], ["20", "40"]])),
+        ),
+        ("other decimals", ("linear_decimals", json!("5"))),
+    ] {
+        let lsh = Lsh::new();
+        let revision = setup_with_travel(&lsh, [400, 300, 300]);
+        lsh.ok(
+            "acme",
+            &[
+                "job",
+                "import",
+                fixture("job-face-plate.json").to_str().unwrap(),
+            ],
+        );
+        let mut draft = sample_setup();
+        match change {
+            ("nose", rows) => draft["nose"] = rows,
+            (key, value) => draft["values"][key] = value,
+        }
+        let (code, declared) = lsh.declare_setup(&draft);
+        assert_eq!(code, 0, "{case}: {declared:#}");
+        let probe = draft_from_nothing("probe", &revision, "shop:mill-1-setup-1", "");
+        let answer = lsh.draft(&probe);
+        has_finding(
+            &answer,
+            "machine",
+            None,
+            Some("setup"),
+            "Version 1 of job job-face-plate-01 uses profile mill-3x-v1 version 1.0.0 with the same profile and spindle limits but another spindle nose outline or other controller settings. The qualification key holds neither, so the qualification steps recorded for that version would count for this setup. Declare this setup again with a new profile version.",
+        );
+        let setup = field(&section(&answer, "machine")["fields"], "setup");
+        assert_eq!(
+            setup.get("help"),
+            None,
+            "{case}: no note that says otherwise"
+        );
+    }
+}
+
+#[test]
+fn a_declared_setup_that_differs_from_an_imported_one_only_in_how_it_is_written_gets_no_note() {
+    let lsh = Lsh::new();
+    let revision = setup_with_travel(&lsh, [400, 300, 300]);
+    // The sample with no pole_cone_deg key and no accelerations, as an older
+    // job file may be written.
+    let mut file = read_fixture("job-face-plate.json");
+    let profile = file["manifest"]["machine_profile"].as_object_mut().unwrap();
+    profile.remove("pole_cone_deg");
+    for axis in profile["linear"].as_array_mut().unwrap() {
+        axis.as_object_mut().unwrap().remove("max_accel");
+    }
+    file["manifest"]["revision"] = json!(revision);
+    let path = lsh.write("written-otherwise.json", &file);
+    lsh.ok("acme", &["job", "import", &path]);
+    // Declared with the accelerations left blank, so written as null.
+    let mut draft = sample_setup();
+    for key in ["x_accel", "y_accel", "z_accel"] {
+        draft["values"][key] = json!("");
+    }
+    let (code, declared) = lsh.declare_setup(&draft);
+    assert_eq!(code, 0, "{declared:#}");
+    let mut probe = draft_from_nothing("probe", &revision, "shop:mill-1-setup-1", "none");
+    // No force data, so no deflection limit.
+    probe["operations"][0]["values"]["max_deflection"] = json!("");
+    let answer = lsh.draft(&probe);
+    // Both are offered, since their JSON differs, but they give one key and
+    // the same nose and controller: nothing is said, and the job is ready.
+    assert_eq!(
+        choice_values(field(&section(&answer, "machine")["fields"], "setup")).len(),
+        2
+    );
+    let setup = field(&section(&answer, "machine")["fields"], "setup");
+    assert_eq!(setup.get("help"), None, "{setup:#}");
+    assert!(setup_problems(&answer).is_empty(), "{answer:#}");
+    assert_eq!(answer["metadata"]["ready"], true, "{answer:#}");
+}
+
+#[test]
+fn a_draft_naming_an_imported_setup_or_force_data_stays_ready_when_its_twin_is_declared() {
+    let lsh = Lsh::new();
+    let revision = setup_with_travel(&lsh, [400, 300, 300]);
+    lsh.ok(
+        "acme",
+        &[
+            "job",
+            "import",
+            fixture("job-face-plate.json").to_str().unwrap(),
+        ],
+    );
+    let (setup, material) = common::editor::offered(&lsh, &revision);
+    let draft = draft_from_nothing("job-face-plate-02", &revision, &setup, &material);
+    assert_eq!(lsh.draft(&draft)["metadata"]["ready"], true);
+    // The same setup and force data declared in the shop, as from the
+    // editor's own Declare setup… and Declare force data… buttons.
+    let (code, declared) = lsh.declare_setup(&sample_setup());
+    assert_eq!(code, 0, "{declared:#}");
+    let forces = lsh.write(
+        "forces-draft.json",
+        &json!({"format": "lightspeed-material-forces-draft-1", "values": values(&[
+            ("forces", "al6061-maker"), ("material", "6061-T6"), ("source", "maker_data"),
+            ("reference", "Maker's table for 6061-T6"), ("kc1_1_n_mm2", "750"),
+            ("kienzle_mc", "0.23"), ("radial_to_tangential_ratio", "0.35"),
+            ("edge_force_n_per_mm", "5")])}),
+    );
+    let (code, declared) = lsh.run("shop", &["job", "material-form", &forces, "--declare"]);
+    assert_eq!(code, 0, "{declared:#}");
+    // The draft that was ready stays ready, each choice still offered with
+    // the declared twin it means the same as.
+    let answer = lsh.draft(&draft);
+    assert_eq!(answer["metadata"]["ready"], true, "{answer:#}");
+    let setups = field(&section(&answer, "machine")["fields"], "setup");
+    assert_eq!(
+        choice_values(setups),
+        ["shop:mill-1-setup-1", setup.as_str()]
+    );
+    assert_eq!(
+        setups["choices"][1]["detail"],
+        "As in version 1 of job job-face-plate-01, the same as declared setup mill-1-setup-1"
+    );
+    let materials = field(&section(&answer, "stock")["fields"], "material");
+    assert_eq!(
+        choice_values(materials),
+        ["none", "shop:al6061-maker", material.as_str()]
+    );
+    assert_eq!(
+        materials["choices"][2]["detail"],
+        "As in version 1 of job job-face-plate-01, the same as declared force data al6061-maker"
+    );
+    // A draft that names neither is offered the declared ones only.
+    let mut fresh = draft.clone();
+    fresh["values"]["setup"] = json!("");
+    fresh["values"]["material"] = json!("");
+    let answer = lsh.draft(&fresh);
+    assert_eq!(
+        choice_values(field(&section(&answer, "machine")["fields"], "setup")),
+        ["shop:mill-1-setup-1"]
+    );
+    assert_eq!(
+        choice_values(field(&section(&answer, "stock")["fields"], "material")),
+        ["none", "shop:al6061-maker"]
+    );
+}
+
 #[test]
 fn a_stored_version_without_pole_cone_deg_keeps_its_own_setup_in_a_new_version() {
     let lsh = Lsh::new();

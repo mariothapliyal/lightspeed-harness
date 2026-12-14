@@ -856,6 +856,11 @@ struct Setup {
     machine: String,
     value: Value,
     source: SetupSource,
+    /// For an imported setup that means the same as a declared one of the
+    /// same machine: the declared setup's id. It is offered only to a draft
+    /// that already names it, so declaring its twin does not turn a choice
+    /// made earlier into a problem.
+    twin: Option<String>,
 }
 
 /// The prefix of a declared setup's choice value; no digest starts with it.
@@ -909,8 +914,9 @@ fn offered<T>(
 }
 
 /// The setups the editor offers: first those declared in the shop, then
-/// those of job versions already imported, without an imported one that
-/// means the same as a declared one of the same machine.
+/// those of job versions already imported. An imported one that means the
+/// same as a declared one of the same machine names that one as its twin,
+/// and is offered only to a draft that names it already.
 fn setups(env: &EditorEnv) -> Result<Vec<Setup>> {
     let mut out = Vec::new();
     if let Some(shop) = env.shop {
@@ -927,29 +933,36 @@ fn setups(env: &EditorEnv) -> Result<Vec<Setup>> {
                     current: record.current(&shop.machine_profiles),
                     spans: setup::spans(&record.spec),
                 },
+                twin: None,
             });
         }
     }
-    let declared: Vec<(String, Value)> = out
+    let declared: Vec<(String, Value, String)> = out
         .iter()
-        .map(|s| (s.machine.clone(), numbers_as_floats(&s.value)))
+        .filter_map(|s| match &s.source {
+            SetupSource::Declared { id, .. } => Some((
+                s.machine.clone(),
+                numbers_as_floats(&s.value),
+                id.to_string(),
+            )),
+            SetupSource::Imported(_) => None,
+        })
         .collect();
     let offered = offered(env, |version| {
         Ok(setup_of(version)?.map(|(machine, id, value)| (id, (machine, value))))
     })?;
     for (id, (machine, value), from) in offered {
         let meaning = numbers_as_floats(&value);
-        if declared
+        let twin = declared
             .iter()
-            .any(|(m, other)| m == &machine && other == &meaning)
-        {
-            continue;
-        }
+            .find(|(m, other, _)| m == &machine && other == &meaning)
+            .map(|(_, _, id)| id.clone());
         out.push(Setup {
             key: id.as_str().to_owned(),
             machine,
             value,
             source: SetupSource::Imported(from),
+            twin,
         });
     }
     Ok(out)
@@ -1084,6 +1097,9 @@ struct Material {
     key: String,
     value: Value,
     source: MaterialSource,
+    /// For imported force data that means the same as declared force data:
+    /// the declared record's id. Offered only to a draft that names it.
+    twin: Option<String>,
 }
 
 impl Material {
@@ -1093,8 +1109,9 @@ impl Material {
 }
 
 /// The force data the editor may offer: first that declared in the shop,
-/// then that of job versions already imported, without an imported one that
-/// means the same as a declared one.
+/// then that of job versions already imported. Imported force data that
+/// means the same as declared force data names it as its twin, and is
+/// offered only to a draft that names it already.
 fn materials(env: &EditorEnv) -> Result<Vec<Material>> {
     let mut out = Vec::new();
     if let Some(shop) = env.shop {
@@ -1107,10 +1124,19 @@ fn materials(env: &EditorEnv) -> Result<Vec<Material>> {
                     by: record.by.to_string(),
                     at_ms: record.at_ms,
                 },
+                twin: None,
             });
         }
     }
-    let declared: Vec<Value> = out.iter().map(|m| numbers_as_floats(&m.value)).collect();
+    let declared: Vec<(Value, String)> = out
+        .iter()
+        .filter_map(|m| match &m.source {
+            MaterialSource::Declared { id, .. } => {
+                Some((numbers_as_floats(&m.value), id.to_string()))
+            }
+            MaterialSource::Imported(_) => None,
+        })
+        .collect();
     let offered = offered(env, |version| {
         version
             .manifest
@@ -1120,13 +1146,16 @@ fn materials(env: &EditorEnv) -> Result<Vec<Material>> {
             .transpose()
     })?;
     for (id, value, from) in offered {
-        if declared.contains(&numbers_as_floats(&value)) {
-            continue;
-        }
+        let meaning = numbers_as_floats(&value);
+        let twin = declared
+            .iter()
+            .find(|(other, _)| other == &meaning)
+            .map(|(_, id)| id.clone());
         out.push(Material {
             key: id.as_str().to_owned(),
             value,
             source: MaterialSource::Imported(from),
+            twin,
         });
     }
     Ok(out)
@@ -1370,10 +1399,73 @@ fn job_section(
     (section, result)
 }
 
-/// The note on a declared setup whose profile id and version a job version
-/// imported for the same machine uses with other values. Not a problem: the
-/// declare rule cannot see other tenants, and the digest keeps the counts apart.
-fn imported_clash(env: &EditorEnv, chosen: &Setup) -> Result<Option<String>> {
+/// What the editor says of a declared setup whose profile id and version a
+/// job version imported for the same machine also uses.
+enum Clash {
+    /// The qualification keys differ, so the steps are counted apart; only
+    /// the words name both the same.
+    Note(String),
+    /// The keys are the same but the spindle nose outline or the controller
+    /// settings differ, which the key does not hold: the steps recorded for
+    /// one would count for the other.
+    Problem(String),
+}
+
+/// The setup's spindle nose outline and its dialect without the work
+/// coordinate: the parts of a setup the qualification key does not hold.
+fn unkeyed_parts(value: &Value) -> Value {
+    let mut dialect = value.get("dialect").cloned().unwrap_or(Value::Null);
+    if let Value::Object(object) = &mut dialect {
+        object.remove("work_coordinate_code");
+    }
+    numbers_as_floats(&json!([value.get("spindle_nose_mm"), dialect]))
+}
+
+/// The qualification key's profile and post the engine gives `stored`'s
+/// manifest as it is, and with `chosen`'s setup in place of its own: the
+/// same function compile and the gate use, so the digest is compile's own.
+fn keys_of(
+    env: &EditorEnv,
+    stored: &StoredVersion,
+    chosen: &Value,
+) -> Option<(super::ProfileIdentity, super::ProfileIdentity)> {
+    let mut swapped = stored.manifest.clone();
+    let object = swapped.as_object_mut()?;
+    for key in [
+        "machine_profile_id",
+        "machine_profile_version",
+        "machine_profile",
+        "spindle_limits",
+    ] {
+        object.insert(key.to_owned(), chosen.get(key)?.clone());
+    }
+    let mut dialect = chosen.get("dialect")?.clone();
+    if let (Some(dialect), Some(code)) = (
+        dialect.as_object_mut(),
+        stored
+            .manifest
+            .get("dialect")
+            .and_then(|d| d.get("work_coordinate_code")),
+    ) {
+        dialect.insert("work_coordinate_code".to_owned(), code.clone());
+    }
+    object.insert("dialect".to_owned(), dialect);
+    let bytes = |value: &Value| serde_json::to_vec(value).ok();
+    let theirs = env.cam.profile(&bytes(&stored.manifest)?).ok()?;
+    let ours = env.cam.profile(&bytes(&swapped)?).ok()?;
+    Some((theirs, ours))
+}
+
+/// What to say of a declared setup whose profile id and version a job
+/// version imported for the same machine uses with other values. The
+/// declare rule cannot see other tenants, so the editor says it. When the
+/// two give different qualification keys it is a note. When they give the
+/// same key, because only the nose outline or the controller settings
+/// differ, it is a problem: the steps recorded for one would count for a
+/// setup that was never qualified. Values that differ only in how they are
+/// written, such as a missing `pole_cone_deg` against `null`, give the same
+/// key and the same parts, and nothing is said.
+fn imported_clash(env: &EditorEnv, chosen: &Setup) -> Result<Option<Clash>> {
     let text = |value: &Value, key: &str| {
         value
             .get(key)
@@ -1386,21 +1478,34 @@ fn imported_clash(env: &EditorEnv, chosen: &Setup) -> Result<Option<String>> {
         text(&chosen.value, "machine_profile_version"),
     );
     let meaning = numbers_as_floats(&chosen.value);
+    let mut note = None;
     for stored in env.versions {
-        if let Some((machine, _, value)) = setup_of(stored)? {
-            if machine == chosen.machine
-                && text(&value, "machine_profile_id") == id
-                && text(&value, "machine_profile_version") == version
-                && numbers_as_floats(&value) != meaning
-            {
-                return Ok(Some(format!(
-                    "Version {} of job {} uses profile {id} version {version} with other values. Their qualification steps are counted apart, but the gate and the qualification words name both the same.",
-                    stored.number, stored.job
-                )));
-            }
+        let Some((machine, _, value)) = setup_of(stored)? else {
+            continue;
+        };
+        if machine != chosen.machine
+            || text(&value, "machine_profile_id") != id
+            || text(&value, "machine_profile_version") != version
+            || numbers_as_floats(&value) == meaning
+        {
+            continue;
+        }
+        let Some((theirs, ours)) = keys_of(env, stored, &chosen.value) else {
+            continue;
+        };
+        if theirs != ours {
+            note.get_or_insert_with(|| format!(
+                "Version {} of job {} uses profile {id} version {version} with other values. Their qualification steps are counted apart, but the gate and the qualification words name both the same.",
+                stored.number, stored.job
+            ));
+        } else if unkeyed_parts(&value) != unkeyed_parts(&chosen.value) {
+            return Ok(Some(Clash::Problem(format!(
+                "Version {} of job {} uses profile {id} version {version} with the same profile and spindle limits but another spindle nose outline or other controller settings. The qualification key holds neither, so the qualification steps recorded for that version would count for this setup. Declare this setup again with a new profile version.",
+                stored.number, stored.job
+            ))));
         }
     }
-    Ok(None)
+    Ok(note.map(Clash::Note))
 }
 
 fn machine_section<'s>(
@@ -1434,9 +1539,11 @@ fn machine_section<'s>(
         reader.problem(None, super::NO_SHOP.to_owned());
     }
     let machine = reader.choice("machine", "Shop machine", &machine_choices);
+    let named = reader.raw("setup").map(str::to_owned);
     let offered: Vec<&Setup> = setups
         .iter()
         .filter(|s| Some(&s.machine) == machine.as_ref())
+        .filter(|s| s.twin.is_none() || named.as_deref() == Some(s.key.as_str()))
         .collect();
     let setup_choices: Vec<Choice> = offered
         .iter()
@@ -1460,11 +1567,13 @@ fn machine_section<'s>(
                 }
                 choice(s.key.clone(), title.clone(), Some(detail))
             }
-            SetupSource::Imported(from) => choice(
-                s.key.clone(),
-                setup_title(&s.value),
-                Some(format!("As in version {} of job {}", from.1, from.0)),
-            ),
+            SetupSource::Imported(from) => {
+                let mut detail = format!("As in version {} of job {}", from.1, from.0);
+                if let Some(twin) = &s.twin {
+                    detail.push_str(&format!(", the same as declared setup {twin}"));
+                }
+                choice(s.key.clone(), setup_title(&s.value), Some(detail))
+            }
         })
         .collect();
     let mut setup = None;
@@ -1504,7 +1613,11 @@ fn machine_section<'s>(
                     }
                 }
             }
-            help = imported_clash(env, chosen)?;
+            match imported_clash(env, chosen)? {
+                Some(Clash::Note(note)) => help = Some(note),
+                Some(Clash::Problem(problem)) => reader.problem(Some("setup"), problem),
+                None => {}
+            }
         }
     }
     let setup_field = Field::choice("setup", "Machine setup", setup_choices).action(Action::new(
@@ -1695,20 +1808,26 @@ fn stock_section(
         .and_then(|c| records.iter().find(|(id, _)| id == c))
         .map(|(_, record)| record.spec.material.clone());
     let fits = |m: &Material| stock_material.as_deref().is_none_or(|s| m.name() == s);
+    let named = reader.raw("material").map(str::to_owned);
+    let shown = |m: &Material| m.twin.is_none() || named.as_deref() == Some(m.key.as_str());
     let material_choices: Vec<Choice> = std::iter::once(choice(
         NO_MATERIAL,
         "Not declared: cutting forces, power and torque are not checked",
         None,
     ))
-    .chain(materials.iter().filter(|m| fits(m)).map(|m| {
-        let detail = match &m.source {
-            MaterialSource::Declared { id, by, at_ms } => format!(
+    .chain(materials.iter().filter(|m| fits(m) && shown(m)).map(|m| {
+        let detail = match (&m.source, &m.twin) {
+            (MaterialSource::Declared { id, by, at_ms }, _) => format!(
                 "Force data {id}, declared by {by} on {}",
                 crate::study::rfc3339(*at_ms).get(..10).unwrap_or("")
             ),
-            MaterialSource::Imported(from) => {
+            (MaterialSource::Imported(from), None) => {
                 format!("As in version {} of job {}", from.1, from.0)
             }
+            (MaterialSource::Imported(from), Some(twin)) => format!(
+                "As in version {} of job {}, the same as declared force data {twin}",
+                from.1, from.0
+            ),
         };
         choice(m.key.clone(), material_title(&m.value), Some(detail))
     }))
