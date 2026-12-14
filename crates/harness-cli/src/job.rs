@@ -7,8 +7,9 @@ use std::path::PathBuf;
 
 use clap::Subcommand;
 use harness_core::job::editor::{Draft, MAX_DRAFT_BYTES};
+use harness_core::job::setup::{SetupDraft, MAX_SETUP_DRAFT_BYTES};
 use harness_core::job::{JobCommand, MAX_JOB_FILE_BYTES};
-use harness_core::{Command, Digest, Error, FixtureId, JobId, StockId};
+use harness_core::{Command, Digest, Error, FixtureId, JobId, SetupId, StockId};
 
 use super::{read_bounded, spec_file, Request};
 
@@ -93,6 +94,22 @@ pub(super) enum Action {
         /// Import the draft's job file when it has no problem.
         #[arg(long, requires = "file")]
         record: bool,
+    },
+    /// The machine setup form: check a setup draft (an empty one when no
+    /// file is given) and answer with the form, every problem against its
+    /// field, and the setup it would declare. Writes nothing, unless
+    /// `--declare` is given: then, only when the draft has no problem, the
+    /// setup is declared in the shop through `job.declare_setup`.
+    SetupForm {
+        /// A setup draft file (`lightspeed-setup-draft-1`), as the Mac app writes it.
+        file: Option<PathBuf>,
+        /// Fill a draft from this declared setup, with its setup id and
+        /// profile version left to their fills.
+        #[arg(long, conflicts_with_all = ["file", "declare"])]
+        from: Option<String>,
+        /// Declare the setup when the draft has no problem.
+        #[arg(long, requires = "file")]
+        declare: bool,
     },
 }
 
@@ -184,6 +201,30 @@ pub(super) fn request(action: Action) -> Result<Request, Error> {
             let command = Box::new(Command::Job(command));
             return Ok(if record {
                 Request::RecordDraft(command)
+            } else {
+                Request::Command(command)
+            });
+        }
+        Action::SetupForm {
+            file,
+            from,
+            declare,
+        } => {
+            let draft = match &file {
+                Some(file) => serde_json::from_slice(&read_bounded(
+                    "setup draft file",
+                    file,
+                    MAX_SETUP_DRAFT_BYTES as u64,
+                )?)
+                .map_err(|error| Error::invalid("setup draft file", error.to_string()))?,
+                None => SetupDraft::empty(),
+            };
+            let command = Box::new(Command::Job(JobCommand::SetupForm {
+                draft,
+                from: from.as_deref().map(SetupId::parse).transpose()?,
+            }));
+            return Ok(if declare {
+                Request::DeclareSetup(command)
             } else {
                 Request::Command(command)
             });

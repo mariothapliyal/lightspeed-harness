@@ -5359,3 +5359,38 @@ fn a_hand_written_setup_record_is_refused_on_replay_by_each_rule() {
     let message = shop_replay_check(&hub, &record("s-2", "mill-1", other, None, &in_force));
     assert!(message.contains("no longer current"), "{message}");
 }
+
+/// Every profile shape the setup's structural check refuses as not a valid
+/// profile, the kinematics' own `MachineProfile::validate` refuses too; the
+/// values a template fixes are the hub's own rule and not checked here.
+#[test]
+fn every_profile_the_setup_structure_refuses_the_kinematics_refuse_too() {
+    let base = setup_spec();
+    let spec_of = |value: &Value| -> harness_core::job::setup::SetupSpec {
+        serde_json::from_value(value.clone()).unwrap()
+    };
+    assert!(harness_core::job::setup::structural(&spec_of(&base)).is_empty());
+    for (pointer, value) in [
+        ("/machine_profile/linear/0/travel_mm/max", json!(-150.0)),
+        ("/machine_profile/linear/0/travel_mm/min", json!(100.0)),
+        ("/machine_profile/linear/1/travel_mm/margin", json!(80.0)),
+        ("/machine_profile/linear/1/travel_mm/margin", json!(-1.0)),
+        ("/machine_profile/linear/2/max_rate", json!(0.0)),
+        ("/machine_profile/linear/2/max_rate", json!(-5.0)),
+        ("/machine_profile/linear/0/max_accel", json!(0.0)),
+    ] {
+        let mut changed = base.clone();
+        *changed.pointer_mut(pointer).unwrap() = value.clone();
+        let spec = spec_of(&changed);
+        assert!(
+            !harness_core::job::setup::structural(&spec).is_empty(),
+            "{pointer}={value}: the structure takes it"
+        );
+        let profile: harness_kinematics::MachineProfile =
+            serde_json::from_value(changed["machine_profile"].clone()).unwrap();
+        assert!(
+            profile.validate().is_err(),
+            "{pointer}={value}: the kinematics take it"
+        );
+    }
+}

@@ -4,6 +4,8 @@
 
 #![allow(dead_code, clippy::unwrap_used, clippy::panic)]
 
+pub mod editor;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
