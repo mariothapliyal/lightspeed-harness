@@ -42,6 +42,18 @@ extension Banner {
         self.init(kind: (passed ?? reply.findings.isEmpty) ? .success : .info, title: reply.summary,
                   detail: reply.findings.isEmpty ? nil : reply.findings.joined(separator: " "))
     }
+
+    /// A call that failed or was refused: the error's words, the hub's hint as the detail, and each
+    /// finding of a refusal.
+    init(error: Error) {
+        self.init(kind: .failure, title: error.localizedDescription, detail: (error as? HarnessError)?.recoveryHint,
+                  findings: (error as? HarnessError)?.refusalFindings ?? [])
+    }
+
+    static let missingHarnessText = "This copy of the app is missing its bundled harness."
+
+    /// A new banner each time, so two showings are two banners.
+    static var missingHarness: Banner { Banner(kind: .failure, title: missingHarnessText) }
 }
 
 /// Keys for settings shared between the store and the Settings window.
@@ -250,7 +262,7 @@ final class WorkspaceStore: ObservableObject {
 
     func refresh() async {
         guard client != nil, shopClient != nil else {
-            banner = Banner(kind: .failure, title: "This copy of the app is missing its bundled harness.")
+            banner = .missingHarness
             return
         }
         let ticket = refreshOrder.next(workspace: workspaceKey)
@@ -459,7 +471,7 @@ final class WorkspaceStore: ObservableObject {
         _ work: @escaping @Sendable (HarnessClient) throws -> T
     ) async -> T? {
         guard let runner = identity ?? client else {
-            banner = Banner(kind: .failure, title: "This copy of the app is missing its bundled harness.")
+            banner = .missingHarness
             commandFailure = banner
             return nil
         }
@@ -484,9 +496,7 @@ final class WorkspaceStore: ObservableObject {
             value = result
             failure = nil
         case .failure(let error):
-            let hint = (error as? HarnessError)?.recoveryHint
-            let shown = Banner(kind: .failure, title: error.localizedDescription, detail: hint,
-                               findings: (error as? HarnessError)?.refusalFindings ?? [])
+            let shown = Banner(error: error)
             banner = shown
             value = nil
             failure = shown
@@ -739,18 +749,24 @@ final class WorkspaceStore: ObservableObject {
 
     /// Writes a request file for one lsh call to the temporary folder.
     func writeDeclaration<T: Encodable>(_ value: T, name: String) -> URL? {
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("lightspeed-harness", isDirectory: true)
-        let file = folder.appendingPathComponent("\(name)-\(UUID().uuidString).json")
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         do {
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            try encoder.encode(value).write(to: file)
-            return file
+            return try Self.writeRequestFile(value, name: name, encoder: encoder)
         } catch {
             noteFailure(Banner(kind: .failure, title: "Could not prepare the request", detail: error.localizedDescription))
             return nil
         }
+    }
+
+    /// Writes `value` as a request file for one lsh call, named `<name>-<UUID>.json` in the app's
+    /// temporary folder. Callable off the main thread.
+    nonisolated static func writeRequestFile<T: Encodable>(_ value: T, name: String, encoder: JSONEncoder) throws -> URL {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("lightspeed-harness", isDirectory: true)
+        let file = folder.appendingPathComponent("\(name)-\(UUID().uuidString).json")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try encoder.encode(value).write(to: file)
+        return file
     }
 
     /// Shows a failure that stopped a command before it reached the hub, and keeps it as that

@@ -114,7 +114,7 @@ extension WorkspaceStore {
     private func declareRecord(_ spec: JSON?, name: String, _ message: String,
                                _ work: @escaping @Sendable (HarnessClient, URL) throws -> Reply) async -> Bool {
         guard let shopClient else {
-            noteFailure(Banner(kind: .failure, title: "This copy of the app is missing its bundled harness."))
+            noteFailure(.missingHarness)
             return false
         }
         guard let spec else {
@@ -190,32 +190,31 @@ extension WorkspaceStore {
     /// asks stops the `lsh` call, so a check overtaken by a newer one does not keep running.
     func jobEditorAnswer(_ draft: JobEditorDraft?) async -> JobEditorOutcome {
         guard let client else {
-            return .failed(Banner(kind: .failure, title: "This copy of the app is missing its bundled harness."))
+            return .failed(.missingHarness)
         }
         let token = ProcessCancelToken()
         let own = client.withOwnCancelToken(token)
-        let json = draft?.json
-        let outcome = await withTaskCancellationHandler {
+        // The draft is written, and the answer read, off the main thread: a draft with many holes is
+        // large, and so is the hub's answer for it.
+        return await withTaskCancellationHandler {
             await Task.detached {
-                Result { () throws -> Reply in
-                    let file = try json.map(Self.writeDraftFile)
+                Self.outcome(Result { () throws -> Reply in
+                    let file = try draft.map { try Self.writeDraftFile($0.json) }
                     defer { if let file { try? FileManager.default.removeItem(at: file) } }
                     return try own.jobDraft(file)
-                }
+                })
             }.value
         } onCancel: {
             token.cancel()
         }
-        return Self.outcome(outcome)
     }
 
     /// A draft filled from a stored job version, for its next version, with the hub's answer for it.
     func jobEditorAnswer(from job: String, version: String?) async -> JobEditorOutcome {
         guard let client else {
-            return .failed(Banner(kind: .failure, title: "This copy of the app is missing its bundled harness."))
+            return .failed(.missingHarness)
         }
-        let outcome = await Task.detached { Result { try client.jobDraftFrom(job, version: version) } }.value
-        return Self.outcome(outcome)
+        return await Task.detached { Self.outcome(Result { try client.jobDraftFrom(job, version: version) }) }.value
     }
 
     /// Records a draft through `lsh job draft --record`: only a draft the hub says is ready, and then
@@ -223,11 +222,10 @@ extension WorkspaceStore {
     /// job's page opens with the hub's summary; a refusal stays in the editor, word for word.
     func recordJobDraft(_ draft: JobEditorDraft) async -> Bool {
         guard client != nil else {
-            noteFailure(Banner(kind: .failure, title: "This copy of the app is missing its bundled harness."))
+            noteFailure(.missingHarness)
             return false
         }
-        let json = draft.json
-        let written = await Task.detached { Result { try Self.writeDraftFile(json) } }.value
+        let written = await Task.detached { Result { try Self.writeDraftFile(draft.json) } }.value
         guard case .success(let file) = written else {
             if case .failure(let error) = written {
                 noteFailure(Banner(kind: .failure, title: error.localizedDescription))
@@ -245,23 +243,17 @@ extension WorkspaceStore {
     /// Writes a draft file for one `lsh job draft` call, compact, off the main thread: a draft with
     /// many holes is large, and spaces would only make it larger.
     nonisolated private static func writeDraftFile(_ json: JSON) throws -> URL {
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("lightspeed-harness", isDirectory: true)
-        let file = folder.appendingPathComponent("job-draft-\(UUID().uuidString).json")
         do {
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            try JSONEncoder().encode(json).write(to: file)
-            return file
+            return try writeRequestFile(json, name: "job-draft", encoder: JSONEncoder())
         } catch {
             throw DraftFileError()
         }
     }
 
-    private static func outcome(_ result: Result<Reply, Error>) -> JobEditorOutcome {
+    nonisolated private static func outcome(_ result: Result<Reply, Error>) -> JobEditorOutcome {
         switch result {
         case .success(let reply): .answer(JobEditorAnswer(reply: reply))
-        case .failure(let error):
-            .failed(Banner(kind: .failure, title: error.localizedDescription, detail: (error as? HarnessError)?.recoveryHint,
-                           findings: (error as? HarnessError)?.refusalFindings ?? []))
+        case .failure(let error): .failed(Banner(error: error))
         }
     }
 

@@ -28,7 +28,7 @@ extension WorkspaceStore {
     @discardableResult
     func runTooling(_ message: String, _ work: @escaping @Sendable (HarnessClient) throws -> Reply) async -> Reply? {
         guard let shopClient else {
-            banner = Banner(kind: .failure, title: "This copy of the app is missing its bundled harness.")
+            banner = .missingHarness
             return nil
         }
         let reply: Reply? = await perform("tools", message, as: shopClient, work)
@@ -80,7 +80,7 @@ extension WorkspaceStore {
     /// The R&D practices in force in the shop, where cutting data is checked against them, or the
     /// hub's refusal. Read once when the cutting data form opens; nothing is filtered.
     func shopPractices() async -> (practices: [PracticeChoice], refusal: String?) {
-        guard let shopClient else { return ([], "This copy of the app is missing its bundled harness.") }
+        guard let shopClient else { return ([], Banner.missingHarnessText) }
         let outcome = await Task.detached { Result { try shopClient.researchPractices() } }.value
         switch outcome {
         case .success(let answer): return (PracticeChoice.list(answer), nil)
