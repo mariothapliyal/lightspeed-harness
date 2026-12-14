@@ -197,6 +197,7 @@ fn measured_data_on_this_machine_fills_every_number_and_the_source_and_the_job_f
     }
     let source = &op_field(&answer, 0, "source")["fill"];
     assert_eq!(source["value"], "measured_trial");
+    assert_eq!(source["title"], "Filled: Measured trial");
     assert_eq!(
         source["from"],
         "Tool library: measured on mill-1, so it is a measured trial"
@@ -205,6 +206,10 @@ fn measured_data_on_this_machine_fills_every_number_and_the_source_and_the_job_f
     let entry = choice_values(cutting)[0].clone();
     assert_eq!(choice_values(cutting), [entry.as_str(), "none"]);
     assert_eq!(cutting["fill"]["value"], entry);
+    assert_eq!(
+        cutting["fill"]["title"],
+        "Filled: Measured: 10000 rpm, feed 1200, plunge 300 mm/min, step-down 1, step-over 5 mm"
+    );
     assert_eq!(
         cutting["choices"][0]["title"],
         "Measured: 10000 rpm, feed 1200, plunge 300 mm/min, step-down 1, step-over 5 mm"

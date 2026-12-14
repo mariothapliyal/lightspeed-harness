@@ -158,6 +158,13 @@ fn the_empty_setup_form_comes_whole_from_the_hub_and_writes_nothing() {
     let template = field(&section(&empty, "setup")["fields"], "template");
     assert_eq!(choice_values(template), ["vmc-3-axis-iso"]);
     assert_eq!(template["fill"]["value"], "vmc-3-axis-iso");
+    // The hub's words for the empty choice while it reads the fill; a text
+    // field's fill has none.
+    assert_eq!(
+        template["fill"]["title"],
+        "Filled: 3-axis vertical mill, ISO RS-274 (G-code) controller"
+    );
+    assert_eq!(margin["fill"].get("title"), None);
     let machine = field(&section(&empty, "setup")["fields"], "machine");
     assert_eq!(choice_values(machine), ["mill-1"]);
     assert_eq!(

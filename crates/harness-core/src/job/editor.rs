@@ -264,6 +264,11 @@ pub(super) fn choice(
 pub(super) struct Fill {
     value: String,
     from: String,
+    /// On a choice field, the words for the empty choice while the field is
+    /// blank, so a pop-up shows the choice the hub reads without listing it
+    /// twice under one title.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
     /// When the person typed another number: what they typed against the fill.
     #[serde(skip_serializing_if = "Option::is_none")]
     typed_over: Option<String>,
@@ -419,9 +424,17 @@ impl Field {
 
     /// The value the hub reads while the field is blank, and where it comes from.
     pub(super) fn fill(mut self, value: impl Into<String>, from: impl Into<String>) -> Self {
+        let value = value.into();
+        let title = self
+            .choices
+            .iter()
+            .flatten()
+            .find(|choice| choice.value == value)
+            .map(|choice| format!("Filled: {}", choice.title));
         self.fill = Some(Fill {
-            value: value.into(),
+            value,
             from: from.into(),
+            title,
             typed_over: None,
             use_text: None,
         });
