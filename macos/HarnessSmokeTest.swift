@@ -2099,16 +2099,26 @@ struct HarnessSmokeTest {
         let plain = JobEditorFill(json: .object(["value": .string("5"), "from": .string("F")]))
         precondition(plain?.typedOver == nil && plain?.typedOverNote("4") == nil, "No note unless the hub gives one")
         guard let stamp = JobEditorStamp(json: try JSON.parse(Data("""
-        {"key": "numbers_cutter", "value": "em10", "fields": ["spindle_rpm", "feed"]}
+        {"from": "tool", "none": "(none)", "keys": {"spindle_rpm": "spindle_rpm_typed_for", "feed": "feed_typed_for"}}
         """.utf8))) else { preconditionFailure("The hub's stamp is read") }
-        let old = ["tool": "em10-a", "spindle_rpm": ""]
-        precondition(stamp.stamped(["tool": "em10-a", "spindle_rpm": "9000"], was: old)["numbers_cutter"] == "em10",
-                     "Typing a number writes the hub's stamp")
-        precondition(stamp.stamped(["tool": "em6-a", "spindle_rpm": ""], was: old)["numbers_cutter"] == nil,
+        let old = ["tool": "em10-a", "spindle_rpm": "", "feed": "800", "feed_typed_for": "em10-a"]
+        let typedRpm = stamp.stamped(old.merging(["spindle_rpm": "9000"]) { $1 }, was: old)
+        precondition(typedRpm["spindle_rpm_typed_for"] == "em10-a" && typedRpm["feed_typed_for"] == "em10-a",
+                     "Typing a number writes its own stamp, the tool in the draft now")
+        // The tool changed and one number typed again before the hub answers: that number is stamped
+        // with the tool now in the draft, and the other keeps its own stamp.
+        let moved = old.merging(["tool": "em6-a"]) { $1 }
+        let retyped = stamp.stamped(moved.merging(["spindle_rpm": "15000"]) { $1 }, was: moved)
+        precondition(retyped["spindle_rpm_typed_for"] == "em6-a" && retyped["feed_typed_for"] == "em10-a",
+                     "One number typed again vouches for that number only: \(retyped)")
+        precondition(stamp.stamped(moved, was: old)["spindle_rpm_typed_for"] == nil,
                      "Changing another field writes no stamp")
-        precondition(stamp.stamped(["tool": "em10-a", "spindle_rpm": "", "numbers_cutter": "em6"],
-                                   was: ["tool": "em10-a", "spindle_rpm": "9000", "numbers_cutter": "em6"])["numbers_cutter"] == "em10",
-                     "Clearing a number with Use writes the stamp too")
+        let noTool = ["tool": "", "spindle_rpm": ""]
+        precondition(stamp.stamped(["tool": "", "spindle_rpm": "18000"], was: noTool)["spindle_rpm_typed_for"] == "(none)",
+                     "A number typed with no tool is stamped with the hub's word for none")
+        precondition(stamp.stamped(["tool": "em10-a", "spindle_rpm": "", "feed": "800"],
+                                   was: ["tool": "em10-a", "spindle_rpm": "9000", "feed": "800"])["spindle_rpm_typed_for"] == "em10-a",
+                     "Clearing a number with Use writes its stamp too")
         let record = JobEditorAction(json: try JSON.parse(Data("""
         {"kind": "record_cutting_data", "title": "Record cutting data…", "machine": "mill-1", "cutter": "em10", "material": "6061-T6"}
         """.utf8)))
@@ -2205,10 +2215,11 @@ struct HarnessSmokeTest {
         precondition(material?.choices.map(\.value).contains("shop:al6061-maker") == true
                      && material?.action?.kind == "declare_material_forces", "The editor offers the declared force data")
         // Typed over: noted with the hub's Use words, and the stamp is written as the editor writes it.
-        guard let stamp = form?.stamp else { preconditionFailure("The hub asks for the numbers' cutter") }
+        guard let stamp = form?.stamp else { preconditionFailure("The hub asks for each number's tool") }
         var typed = op
         typed.values = stamp.stamped(op.values.merging(["spindle_rpm": "9000"]) { $1 }, was: op.values)
-        precondition(typed.values["numbers_cutter"] == "em10", "Typing a number stamps the cutter")
+        precondition(typed.values["spindle_rpm_typed_for"] == op.values["tool"] && typed.values["feed_typed_for"] == nil,
+                     "Typing a number stamps that number with the tool: \(typed.values)")
         var over = second
         over.setItems("operations", [typed])
         let noted = JobEditorAnswer(reply: try workspace.jobDraft(write("typed-over", over.json)))

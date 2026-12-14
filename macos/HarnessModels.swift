@@ -3566,25 +3566,37 @@ struct JobEditorFill: Sendable, Equatable {
     }
 }
 
-/// What the hub asks the app to write into an item when the person types one of its fields, such as
-/// the cutter the operation's numbers were typed for. The app writes the hub's value, as given.
+/// What the hub asks the app to write into an item when the person types into, or clears, one of its
+/// fields: under that field's own stamp key, the item's value of `from` as the draft holds it at that
+/// moment (the operation's tool), or the hub's `none` when that value is blank. So the hub can tell,
+/// number by number, which tool each was typed for. The app copies; it decides nothing.
 struct JobEditorStamp: Sendable, Equatable {
-    let key: String
-    let value: String
-    let fields: [String]
+    let from: String
+    let none: String
+    /// Each stamped field, by key, and the key its stamp is written under.
+    let keys: [String: String]
 
     init?(json: JSON?) {
-        guard let key = json?["key"]?.string, let value = json?["value"]?.string, let fields = json?["fields"]?.strings else { return nil }
-        self.key = key
-        self.value = value
-        self.fields = fields
+        guard let from = json?["from"]?.string, let none = json?["none"]?.string,
+              let object = json?["keys"]?.object else { return nil }
+        var keys: [String: String] = [:]
+        for (field, key) in object {
+            guard let key = key.string else { return nil }
+            keys[field] = key
+        }
+        self.from = from
+        self.none = none
+        self.keys = keys
     }
 
-    /// The item's values after a change: written under the stamp's key when one of its fields changed.
+    /// The item's values after a change: each stamped field that changed gets its stamp, the value
+    /// of `from` in the new values.
     func stamped(_ new: [String: String], was old: [String: String]) -> [String: String] {
-        guard fields.contains(where: { new[$0] ?? "" != old[$0] ?? "" }) else { return new }
         var out = new
-        out[key] = value
+        let source = (new[from] ?? "").trimmingCharacters(in: .whitespaces)
+        for (field, key) in keys where new[field] ?? "" != old[field] ?? "" {
+            out[key] = source.isEmpty ? none : source
+        }
         return out
     }
 }
