@@ -141,6 +141,9 @@ struct EditorField: View {
 
 /// A table of rows as the hub describes its columns, with add and remove.
 struct EditorRows: View {
+    /// A cell is as wide as the room allows up to the most, so four columns fit the narrowest sheet.
+    static let cellMin: CGFloat = 84
+    static let cellMax: CGFloat = 150
     let rows: JobEditorRows
     @Binding var values: [[String]]
     let problems: [String]
@@ -156,8 +159,10 @@ struct EditorRows: View {
                     Text("").frame(width: 22)
                     ForEach(rows.columns, id: \.key) { column in
                         MonoLabel(column.unit.map { "\(column.label) · \($0)" } ?? column.label, lines: 2)
-                            .frame(width: 150, alignment: .leading)
+                            .frame(minWidth: Self.cellMin, maxWidth: Self.cellMax, alignment: .leading)
                     }
+                    // The width of a row's remove button, so the headings sit over their cells.
+                    Image(systemName: "minus.circle").hidden()
                 }
             }
             // Drawn as they scroll into view: a drill may have up to the hub's limit of holes.
@@ -166,7 +171,8 @@ struct EditorRows: View {
                 HStack(spacing: 8) {
                     Text("\(index + 1)").font(Typeface.mono(11)).foregroundStyle(Palette.tertiary).frame(width: 22, alignment: .trailing)
                     ForEach(rows.columns.indices, id: \.self) { column in
-                        TextField("", text: cell(index, column)).fieldStyle().font(Typeface.mono(12)).frame(width: 150)
+                        TextField("", text: cell(index, column)).fieldStyle().font(Typeface.mono(12))
+                            .frame(minWidth: Self.cellMin, maxWidth: Self.cellMax)
                     }
                     Button {
                         values.remove(at: index)
