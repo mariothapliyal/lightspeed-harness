@@ -186,20 +186,26 @@ extension WorkspaceStore {
 
     /// The hub's answer for a draft, or for an empty draft when none is given (a new job from
     /// nothing). Read off the main thread with no banner: the editor shows the answer itself. A
-    /// failure to ask comes back in the words of the client or the hub.
+    /// failure to ask comes back in the words of the client or the hub. Cancelling the task that
+    /// asks stops the `lsh` call, so a check overtaken by a newer one does not keep running.
     func jobEditorAnswer(_ draft: JobEditorDraft?) async -> JobEditorOutcome {
         guard let client else {
             return .failed(Banner(kind: .failure, title: "This copy of the app is missing its bundled harness."))
         }
-        var file: URL?
-        if let draft {
-            guard let written = writeDraftFile(draft) else {
-                return .failed(Banner(kind: .failure, title: "Could not write the draft for the hub to read."))
-            }
-            file = written
+        let token = ProcessCancelToken()
+        let own = client.withOwnCancelToken(token)
+        let json = draft?.json
+        let outcome = await withTaskCancellationHandler {
+            await Task.detached {
+                Result { () throws -> Reply in
+                    let file = try json.map(Self.writeDraftFile)
+                    defer { if let file { try? FileManager.default.removeItem(at: file) } }
+                    return try own.jobDraft(file)
+                }
+            }.value
+        } onCancel: {
+            token.cancel()
         }
-        defer { if let file { try? FileManager.default.removeItem(at: file) } }
-        let outcome = await Task.detached { [file] in Result { try client.jobDraft(file) } }.value
         return Self.outcome(outcome)
     }
 
@@ -220,7 +226,14 @@ extension WorkspaceStore {
             noteFailure(Banner(kind: .failure, title: "This copy of the app is missing its bundled harness."))
             return false
         }
-        guard let file = writeDraftFile(draft) else { return false }
+        let json = draft.json
+        let written = await Task.detached { Result { try Self.writeDraftFile(json) } }.value
+        guard case .success(let file) = written else {
+            if case .failure(let error) = written {
+                noteFailure(Banner(kind: .failure, title: error.localizedDescription))
+            }
+            return false
+        }
         defer { try? FileManager.default.removeItem(at: file) }
         let reply: Reply? = await perform("jobs", "Recording the job…") { try $0.jobDraftRecord(file) }
         guard let reply else { return false }
@@ -229,8 +242,18 @@ extension WorkspaceStore {
         return true
     }
 
-    private func writeDraftFile(_ draft: JobEditorDraft) -> URL? {
-        writeDeclaration(draft.json, name: "job-draft")
+    /// Writes a draft file for one `lsh job draft` call, compact, off the main thread: a draft with
+    /// many holes is large, and spaces would only make it larger.
+    nonisolated private static func writeDraftFile(_ json: JSON) throws -> URL {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("lightspeed-harness", isDirectory: true)
+        let file = folder.appendingPathComponent("job-draft-\(UUID().uuidString).json")
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try JSONEncoder().encode(json).write(to: file)
+            return file
+        } catch {
+            throw DraftFileError()
+        }
     }
 
     private static func outcome(_ result: Result<Reply, Error>) -> JobEditorOutcome {
@@ -288,4 +311,9 @@ extension WorkspaceStore {
                             detail: "The hub records a run only when it finishes. The page shows what it holds now.")
         }
     }
+}
+
+/// The draft could not be written for the hub to read.
+private struct DraftFileError: LocalizedError {
+    var errorDescription: String? { "Could not write the draft for the hub to read." }
 }

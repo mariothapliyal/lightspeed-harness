@@ -46,7 +46,14 @@ struct JobPage: View {
             }
         }
         .sheet(item: $sheet) { sheet in JobSheetView(sheet: sheet).environmentObject(store) }
-        .sheet(item: $editor) { start in JobEditorSheet(start: start).environmentObject(store) }
+        .sheet(item: $editor) { start in
+            // Once recorded, the page shows the latest version: the one just recorded.
+            JobEditorSheet(start: start, onRecorded: {
+                version = nil
+                chosenResult = nil
+            })
+            .environmentObject(store)
+        }
     }
 
     private func subtitle(_ declaration: JobDeclaration?) -> String {

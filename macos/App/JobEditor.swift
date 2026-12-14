@@ -21,17 +21,31 @@ enum JobEditorStart: Identifiable, Equatable {
 
 struct JobEditorSheet: View {
     let start: JobEditorStart
+    /// Called once the hub has recorded the draft, before the sheet closes.
+    var onRecorded: () -> Void = {}
     @EnvironmentObject private var store: WorkspaceStore
     @Environment(\.dismiss) private var dismiss
     @State private var draft: JobEditorDraft?
     @State private var answer: JobEditorAnswer?
-    /// The draft the shown answer is for.
-    @State private var answered: JobEditorDraft?
+    /// The draft and log positions the shown answer is for.
+    @State private var shown = JobEditorCheck()
+    /// A failure to ask the hub: the shown answer is then not for the draft as it stands.
     @State private var failure: Banner?
     @State private var checking = false
+    /// Counts the checks started, so only the latest one hides the spinner and shows its answer.
+    @State private var generation = 0
     @State private var recording = false
     @State private var recordFailure: Banner?
     @State private var jump: String?
+
+    /// What a check asks about: the draft, and the workspace and shop as they are now, so a change
+    /// in the hub made elsewhere asks again.
+    private struct CheckKey: Equatable {
+        let draft: JobEditorDraft?
+        let seqs: [Int]
+    }
+
+    private var seqs: [Int] { [store.state.seq, store.shopState.seq] }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -47,21 +61,15 @@ struct JobEditorSheet: View {
         }
         .frame(minWidth: 940, idealWidth: 1080, maxWidth: 1240, minHeight: 600, idealHeight: 800)
         .background(Palette.canvas)
+        .interactiveDismissDisabled(recording)
         .task { await load() }
-        .task(id: draft) { await check() }
-    }
-
-    private var title: String {
-        switch start {
-        case .new: "New job"
-        case .version(let job, _): "New version of \(job)"
-        }
+        .task(id: CheckKey(draft: draft, seqs: seqs)) { await check() }
     }
 
     private var header: some View {
         HStack(alignment: .firstTextBaseline, spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
-                Text(title).font(Typeface.title).foregroundStyle(Palette.text)
+                Text(answer?.words.title ?? "").font(Typeface.title).foregroundStyle(Palette.text)
                 if let answer {
                     Text(answer.summary).font(Typeface.caption).foregroundStyle(Palette.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -125,7 +133,6 @@ struct JobEditorSheet: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: Metric.gutter) {
-                        if let failure { JobRefusal(banner: failure).card() }
                         ForEach(answer.notes, id: \.self) { note in
                             AlertRow(text: note, tone: .neutral)
                         }
@@ -140,6 +147,8 @@ struct JobEditorSheet: View {
                     withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(key, anchor: .top) }
                 }
             }
+            // While Record runs, nothing changes under it: what is recorded is what is shown.
+            .disabled(recording)
         } else {
             VStack { Spacer(); Spinner(); Spacer() }.frame(maxWidth: .infinity)
         }
@@ -158,7 +167,7 @@ struct JobEditorSheet: View {
                     .background(RoundedRectangle(cornerRadius: Metric.smallRadius, style: .continuous).fill(Palette.well))
                 }
                 if !section.fields.isEmpty {
-                    EditorFields(fields: section.fields, values: valuesBinding(), findings: { key in
+                    EditorFields(fields: section.fields, words: answer.words, values: valuesBinding(), findings: { key in
                         answer.findings(section.key, field: key)
                     })
                 }
@@ -176,11 +185,20 @@ struct JobEditorSheet: View {
             if items.isEmpty {
                 Text(list.empty).font(Typeface.caption).foregroundStyle(Palette.secondary)
             }
-            ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                let form = index < list.items.count ? list.items[index] : nil
+            ForEach(items) { item in
+                // The form and problems the hub gave this item, found by the item itself, not by
+                // where it now sits in the list.
+                let placed = answer.itemForm(section.key, id: item.id, answered: shown.answered)
                 VStack(alignment: .leading, spacing: 12) {
                     HStack {
-                        Text(form?.title ?? "…").font(Typeface.ui(12.5, .semibold)).foregroundStyle(Palette.text)
+                        if let placed {
+                            Text(placed.form.title).font(Typeface.ui(12.5, .semibold)).foregroundStyle(Palette.text)
+                        } else {
+                            HStack(spacing: 8) {
+                                Spinner(size: 11)
+                                Text(answer.words.waiting).font(Typeface.caption).foregroundStyle(Palette.secondary)
+                            }
+                        }
                         Spacer()
                         Button {
                             removeItem(section.key, id: item.id)
@@ -191,16 +209,15 @@ struct JobEditorSheet: View {
                         .foregroundStyle(Palette.secondary)
                         .help(list.removeTitle)
                     }
-                    if let form {
-                        EditorFields(fields: form.fields, values: itemBinding(section.key, id: item.id), findings: { key in
-                            answer.findings(section.key, item: index, field: key)
-                        })
-                        if let rows = form.rows {
+                    if let placed {
+                        EditorFields(fields: placed.form.fields, words: answer.words, values: itemBinding(section.key, id: item.id),
+                                     findings: { key in answer.findings(section.key, item: placed.index, field: key) })
+                        if let rows = placed.form.rows {
                             EditorRows(rows: rows, values: rowsBinding(section.key, id: item.id),
-                                       problems: answer.findings(section.key, item: index, field: "rows"))
+                                       problems: answer.findings(section.key, item: placed.index, field: "rows"))
                         }
+                        EditorProblems(problems: answer.general(section.key, item: placed.index))
                     }
-                    EditorProblems(problems: answer.general(section.key, item: index))
                 }
                 .padding(14)
                 .background(RoundedRectangle(cornerRadius: Metric.smallRadius, style: .continuous).fill(Palette.well.opacity(0.6)))
@@ -221,19 +238,22 @@ struct JobEditorSheet: View {
     private var footer: some View {
         VStack(alignment: .leading, spacing: 10) {
             if let recordFailure { JobRefusal(banner: recordFailure) }
+            // A failed check: the answer above is for an earlier draft, so its ready words are not shown.
+            if let failure, answer != nil { JobRefusal(banner: failure) }
             HStack(alignment: .center, spacing: 12) {
-                if let answer {
+                if let answer, failure == nil {
                     Image(systemName: answer.ready ? "checkmark.circle" : "exclamationmark.triangle")
                         .foregroundStyle(answer.ready ? Palette.positive : Palette.warning)
                     Text(answer.readyText).font(Typeface.caption).foregroundStyle(Palette.text)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 12)
-                Button("Cancel") { dismiss() }.buttonStyle(GhostButtonStyle()).keyboardShortcut(.cancelAction)
+                // No Escape shortcut: one key press would drop the whole draft, which is saved nowhere.
+                Button("Cancel") { dismiss() }.buttonStyle(GhostButtonStyle()).disabled(recording)
                 Button {
                     Task { await record() }
                 } label: {
-                    BusyLabel(title: answer?.recordTitle ?? "Record", systemImage: "square.and.arrow.down", busy: recording)
+                    BusyLabel(title: answer?.recordTitle ?? "", systemImage: "square.and.arrow.down", busy: recording)
                 }
                 .buttonStyle(AccentButtonStyle())
                 .disabled(!recordable || recording)
@@ -245,8 +265,7 @@ struct JobEditorSheet: View {
 
     /// Record is offered only for the draft the hub has answered "ready" for, as it stands now.
     private var recordable: Bool {
-        guard let answer, answer.ready, let draft else { return false }
-        return answered == draft && !checking
+        shown.recordable(answer, draft: draft, seqs: seqs, checking: checking, failed: failure != nil)
     }
 
     // MARK: Talking to the hub
@@ -261,27 +280,38 @@ struct JobEditorSheet: View {
         case .answer(let loaded):
             answer = loaded
             draft = loaded.draft
-            answered = loaded.draft
+            shown = JobEditorCheck(answered: loaded.draft, answeredSeqs: seqs)
         case .failed(let banner):
             failure = banner
         }
     }
 
-    /// Asks the hub about the draft a moment after the last change, so typing is not interrupted.
+    /// Asks the hub about the draft a moment after the last change, so typing is not interrupted. A
+    /// check overtaken by a newer one is cancelled, which stops its `lsh` call, and only the newest
+    /// check hides the spinner and shows its answer.
     private func check(waiting: Bool = true) async {
-        guard let sent = draft, sent != answered else { return }
+        guard let sent = draft, !recording else { return }
+        let asked = seqs
+        if shown.current(sent, seqs: asked) {
+            // Back to the draft the shown answer is for: that answer is current again.
+            failure = nil
+            return
+        }
         if waiting {
             try? await Task.sleep(nanoseconds: 350_000_000)
             guard !Task.isCancelled, sent == draft else { return }
         }
+        generation += 1
+        let mine = generation
         checking = true
         let outcome = await store.jobEditorAnswer(sent)
+        guard mine == generation else { return }
         checking = false
-        guard sent == draft else { return }
+        guard !Task.isCancelled, sent == draft else { return }
         switch outcome {
         case .answer(let checked):
             answer = checked
-            answered = sent
+            shown = JobEditorCheck(answered: sent, answeredSeqs: asked)
             failure = nil
             // A change after a refused Record: the refusal was about the draft before it.
             if waiting { recordFailure = nil }
@@ -295,14 +325,15 @@ struct JobEditorSheet: View {
         recording = true
         recordFailure = nil
         let done = await store.recordJobDraft(draft)
-        recording = false
         if done {
+            onRecorded()
             dismiss()
         } else {
+            recording = false
             recordFailure = store.failureBanner
             // The hub refused what it had called ready, so something changed in the hub meanwhile: ask
             // again, so each field and Record show the hub's answer now.
-            answered = nil
+            shown = JobEditorCheck()
             await check(waiting: false)
         }
     }
@@ -352,6 +383,7 @@ struct JobEditorSheet: View {
 /// problems the hub placed on it.
 private struct EditorFields: View {
     let fields: [JobEditorField]
+    let words: JobEditorWords
     @Binding var values: [String: String]
     let findings: (String) -> [String]
 
@@ -363,13 +395,13 @@ private struct EditorFields: View {
                         MonoLabel(row, color: Palette.secondary)
                         HStack(alignment: .top, spacing: 10) {
                             ForEach(group.fields, id: \.key) { field in
-                                EditorField(field: field, text: binding(field.key), problems: findings(field.key), inRow: true)
+                                EditorField(field: field, words: words, text: binding(field.key), problems: findings(field.key), inRow: true)
                             }
                         }
                     }
                 } else {
                     ForEach(group.fields, id: \.key) { field in
-                        EditorField(field: field, text: binding(field.key), problems: findings(field.key), inRow: false)
+                        EditorField(field: field, words: words, text: binding(field.key), problems: findings(field.key), inRow: false)
                     }
                 }
             }
@@ -383,6 +415,7 @@ private struct EditorFields: View {
 
 private struct EditorField: View {
     let field: JobEditorField
+    let words: JobEditorWords
     @Binding var text: String
     let problems: [String]
     let inRow: Bool
@@ -390,7 +423,7 @@ private struct EditorField: View {
     private var label: String {
         var label = field.label
         if let unit = field.unit { label += " · \(unit)" }
-        if !field.required && field.kind != "toggle" { label += " · optional" }
+        if !field.required && field.kind != "toggle" && !words.optional.isEmpty { label += " · \(words.optional)" }
         return label
     }
 
@@ -398,14 +431,14 @@ private struct EditorField: View {
         VStack(alignment: .leading, spacing: 5) {
             switch field.kind {
             case "toggle":
-                Toggle(isOn: Binding(get: { text == "true" }, set: { text = $0 ? "true" : "false" })) {
+                Toggle(isOn: Binding(get: { text == field.on }, set: { text = ($0 ? field.on : field.off) ?? "" })) {
                     Text(field.label).font(Typeface.ui(12.5)).foregroundStyle(Palette.text)
                 }
                 .toggleStyle(.checkbox)
             case "choice":
                 MonoLabel(label)
                 Picker("", selection: $text) {
-                    Text("Choose…").tag("")
+                    Text(words.choose).tag("")
                     if !text.isEmpty && !field.choices.contains(where: { $0.value == text }) {
                         Text(text).tag(text)
                     }
@@ -457,6 +490,8 @@ private struct EditorRows: View {
                     }
                 }
             }
+            // Drawn as they scroll into view: a drill may have up to the hub's limit of holes.
+            LazyVStack(alignment: .leading, spacing: 6) {
             ForEach(values.indices, id: \.self) { index in
                 HStack(spacing: 8) {
                     Text("\(index + 1)").font(Typeface.mono(11)).foregroundStyle(Palette.tertiary).frame(width: 22, alignment: .trailing)
@@ -471,6 +506,7 @@ private struct EditorRows: View {
                     .buttonStyle(.plain)
                     .foregroundStyle(Palette.secondary)
                 }
+            }
             }
             Button {
                 values.append(Array(repeating: "", count: rows.columns.count))
