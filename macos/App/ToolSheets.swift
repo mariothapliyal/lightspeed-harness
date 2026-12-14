@@ -20,7 +20,8 @@ struct ToolSheetView: View {
         case .defineHolder: DefineHolderSheet(facts: store.toolsOverview?.forms)
         case .capacity(let machine): CapacitySheet(machine: machine)
         case .cuttingData(let cutter): CuttingDataSheet(fixedCutter: cutter)
-        case .setup(let machine, let from): MachineSetupSheet(machine: machine, from: from)
+        case .setup(let machine, let from): MachineSetupSheet(form: .setup(machine: machine, from: from))
+        case .forces: MachineSetupSheet(form: .forces(material: nil))
         case .dismantle(let id):
             TextPromptSheet(
                 title: "Dismantle \(id)?",

@@ -12,6 +12,13 @@ enum JobEditorOutcome {
     case failed(Banner)
 }
 
+/// A shop record form the hub describes and the app draws with the job editor's views: a machine
+/// setup, or material force data. Each is asked and declared as the shop.
+enum ShopFormKind: Sendable, Equatable {
+    case setup
+    case forces
+}
+
 /// One engine run or recheck going now, with the token that stops it.
 struct JobRun: Equatable {
     /// "run" or "recheck".
@@ -66,6 +73,17 @@ extension WorkspaceStore {
     var machineSetups: [MachineSetupRow]? {
         guard let answer = jobShopRecordsAnswer, answer["ok"]?.bool == true else { return nil }
         return MachineSetupRow.list(answer["metadata"])
+    }
+
+    /// The shop's declared material force data, in the hub's order, once the shop has answered.
+    var materialForces: [MaterialForcesRow]? {
+        guard let answer = jobShopRecordsAnswer, answer["ok"]?.bool == true else { return nil }
+        return MaterialForcesRow.list(answer["metadata"])
+    }
+
+    /// The hub's words for a shop with no force data, from the shop records read.
+    var noForcesText: String? {
+        jobShopRecordsAnswer?["metadata"]?["no_forces_text"]?.string
     }
 
     /// The hub's words for a machine with no setup, from the shop records read.
@@ -268,12 +286,12 @@ extension WorkspaceStore {
         }
     }
 
-    // MARK: Machine setups
+    // MARK: Machine setups and material force data
 
-    /// The hub's answer for a setup draft, or for an empty draft when none is given, asked as the
-    /// shop. Read off the main thread with no banner: the sheet shows the answer itself. Cancelling
-    /// the task that asks stops the `lsh` call.
-    func setupFormAnswer(_ draft: JobEditorDraft?) async -> JobEditorOutcome {
+    /// The hub's answer for a setup or force data draft, or for an empty draft when none is given,
+    /// asked as the shop. Read off the main thread with no banner: the sheet shows the answer itself.
+    /// Cancelling the task that asks stops the `lsh` call.
+    func shopFormAnswer(_ kind: ShopFormKind, _ draft: JobEditorDraft?) async -> JobEditorOutcome {
         guard let shopClient else {
             return .failed(.missingHarness)
         }
@@ -284,7 +302,10 @@ extension WorkspaceStore {
                 Self.outcome(Result { () throws -> Reply in
                     let file = try draft.map { try Self.writeDraftFile($0.json) }
                     defer { if let file { try? FileManager.default.removeItem(at: file) } }
-                    return try own.jobSetupForm(file)
+                    switch kind {
+                    case .setup: return try own.jobSetupForm(file)
+                    case .forces: return try own.jobMaterialForm(file)
+                    }
                 })
             }.value
         } onCancel: {
@@ -300,10 +321,10 @@ extension WorkspaceStore {
         return await Task.detached { Self.outcome(Result { try shopClient.jobSetupFormFrom(setup) }) }.value
     }
 
-    /// Declares a setup through `lsh job setup-form --declare`, as the shop: only a draft the hub
-    /// says is ready, and then exactly the setup it names, checked again. A refusal stays in the
-    /// sheet, word for word.
-    func declareSetup(_ draft: JobEditorDraft) async -> Bool {
+    /// Declares a setup through `lsh job setup-form --declare`, or force data through `lsh job
+    /// material-form --declare`, as the shop: only a draft the hub says is ready, and then exactly the
+    /// record it names, checked again. A refusal stays in the sheet, word for word.
+    func declareShopForm(_ kind: ShopFormKind, _ draft: JobEditorDraft) async -> Bool {
         guard let shopClient else {
             noteFailure(.missingHarness)
             return false
@@ -316,7 +337,12 @@ extension WorkspaceStore {
             return false
         }
         defer { try? FileManager.default.removeItem(at: file) }
-        return await jobRecord("Declaring the machine setup…", as: shopClient) { try $0.jobDeclareSetup(file) }
+        switch kind {
+        case .setup:
+            return await jobRecord("Declaring the machine setup…", as: shopClient) { try $0.jobDeclareSetup(file) }
+        case .forces:
+            return await jobRecord("Declaring the material force data…", as: shopClient) { try $0.jobDeclareMaterialForces(file) }
+        }
     }
 
     /// Runs are kept per workspace: a job id names a job in one data folder and tenant only.

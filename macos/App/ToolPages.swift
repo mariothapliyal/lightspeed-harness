@@ -82,6 +82,8 @@ enum ToolSheet: Identifiable {
     case cuttingData(String?)
     /// A machine setup of this machine, filled from a declared setup when one is named.
     case setup(machine: String, from: String?)
+    /// Material force data, declared in the shop.
+    case forces
 
     var id: String {
         switch self {
@@ -97,6 +99,7 @@ enum ToolSheet: Identifiable {
         case .capacity(let machine): "capacity:\(machine.id)"
         case .cuttingData(let cutter): "cutting-data:\(cutter ?? "")"
         case .setup(let machine, let from): "setup:\(machine):\(from ?? "")"
+        case .forces: "forces"
         }
     }
 }
@@ -551,6 +554,60 @@ private struct MachineSetupsBlock: View {
     }
 }
 
+// MARK: - Material force data
+
+/// The shop's declared material force data, from the shop records the hub gives: each with the hub's
+/// title, who declared it and when, and its numbers under a disclosure. The job editor offers the
+/// force data of the stock's material.
+private struct MaterialForcesPanel: View {
+    @Binding var sheet: ToolSheet?
+    @EnvironmentObject private var store: WorkspaceStore
+
+    var body: some View {
+        let records = store.materialForces
+        Panel("Material force data", subtitle: "Cutting force coefficients of a material, with where they come from. A job takes one of the stock's material.") {
+            CommandButton("Declare force data…", systemImage: "plus", key: "job-record") { sheet = .forces }
+                .buttonStyle(GhostButtonStyle(compact: true))
+                .fixedSize()
+        } content: {
+            if let records {
+                if records.isEmpty {
+                    Text(store.noForcesText ?? "").font(Typeface.caption).foregroundStyle(Palette.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    VStack(spacing: 0) {
+                        ForEach(records) { record in
+                            row(record)
+                            if record.id != records.last?.id { Divided() }
+                        }
+                    }
+                    .background(RoundedRectangle(cornerRadius: Metric.smallRadius, style: .continuous).fill(Palette.well))
+                    .overlay(RoundedRectangle(cornerRadius: Metric.smallRadius, style: .continuous).strokeBorder(Palette.hairline))
+                }
+            } else {
+                Spinner(size: 11)
+            }
+        }
+    }
+
+    private func row(_ record: MaterialForcesRow) -> some View {
+        DisclosureGroup {
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(record.facts, id: \.label) { fact in
+                    KeyValueRow(key: fact.label, value: fact.value, mono: false)
+                }
+            }
+            .padding(.top, 6)
+        } label: {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(record.title).font(Typeface.ui(12.5, .semibold)).foregroundStyle(Palette.text).lineLimit(2)
+                MonoLabel("Declared by \(record.by)\(record.at.map { " · \($0.formatted(date: .abbreviated, time: .shortened))" } ?? "")")
+            }
+        }
+        .padding(.horizontal, 12).padding(.vertical, 8)
+    }
+}
+
 // MARK: - Library
 
 private struct LibraryTab: View {
@@ -590,6 +647,7 @@ private struct LibraryTab: View {
                     holderTable
                 }
             }
+            MaterialForcesPanel(sheet: $sheet)
             Panel("Cutters out of every holder", subtitle: "Physical cutters, by serial, in no assembly now. Their use and status stay with them.") {
                 if overview.looseSerials.isEmpty {
                     empty("Every recorded cutter is in a holder.")

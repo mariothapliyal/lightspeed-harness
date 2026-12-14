@@ -103,6 +103,17 @@ struct EditorField: View {
                         Text(fill.from).font(Typeface.caption).foregroundStyle(Palette.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
+                    // Typed over the fill: the hub's note, and its button that clears the field so
+                    // the fill is read instead.
+                    if let typed = field.fill?.typedOverNote(text) {
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Text(typed.note).font(Typeface.caption).foregroundStyle(Palette.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Button(typed.use) { text = "" }
+                                .buttonStyle(GhostButtonStyle(compact: true))
+                                .fixedSize()
+                        }
+                    }
                 }
             }
             ForEach(field.facts, id: \.label) { fact in

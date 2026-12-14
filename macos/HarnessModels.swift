@@ -2332,6 +2332,11 @@ struct ToolFormFacts: Sendable, Equatable {
     let cutterKinds: [String: CutterKind]
     let fewestBodyRows: Int
     let mostBodyRows: Int
+    /// The shop's materials the cutting data form offers: its stock records' and its machines',
+    /// each once, in the hub's order. Empty when the hub gave none.
+    let materials: [String]
+    /// The hub's words for a material the person types; nil when the hub gave none.
+    let otherMaterial: String?
 
     /// Nil when the hub gave no facts, or gave them in a shape the app does not read.
     init?(json: JSON?) {
@@ -2347,6 +2352,8 @@ struct ToolFormFacts: Sendable, Equatable {
         cutterKinds = read
         fewestBodyRows = fewest
         mostBodyRows = most
+        materials = json["materials"]?.strings ?? []
+        otherMaterial = json["other_material"]?.string
     }
 
     func cutter(_ kind: String) -> CutterKind? { cutterKinds[kind] }
@@ -2556,6 +2563,30 @@ struct CuttingDataDraft: Sendable, Equatable {
     var plunge = ""
     var stepdown = ""
     var stepover = ""
+    /// True once the person chose the hub's words for another material, to type its name.
+    var typesOtherMaterial = false
+
+    /// The material picker's tag for the hub's "Other…" choice; never a material name.
+    static let otherMaterialTag = "\u{0}other"
+
+    /// What the material picker shows: the material when the hub lists it, nothing before a choice,
+    /// and the "Other…" tag for a material typed by hand, or preset and not in the hub's list.
+    func materialSelection(in materials: [String]) -> String {
+        if !typesOtherMaterial && (material.isEmpty || materials.contains(material)) { return material }
+        return Self.otherMaterialTag
+    }
+
+    /// A choice in the material picker: one of the hub's materials, or "Other…", which keeps a typed
+    /// name and clears a listed one for the person to type.
+    mutating func chooseMaterial(_ value: String, in materials: [String]) {
+        if value == Self.otherMaterialTag {
+            if materials.contains(material) { material = "" }
+            typesOtherMaterial = true
+        } else {
+            material = value
+            typesOtherMaterial = false
+        }
+    }
 
     private var built: SpecFields {
         var out = SpecFields()
@@ -3507,46 +3538,95 @@ struct JobEditorChoice: Sendable, Equatable {
     let detail: String?
 }
 
-/// The value the hub reads for a field left blank, and where that value comes from.
+/// The value the hub reads for a field left blank, and where that value comes from. When the field
+/// holds a typed value that differs from it, the hub says so and gives the words of the button that
+/// clears the field, so the fill is read instead.
 struct JobEditorFill: Sendable, Equatable {
     let value: String
     let from: String
+    /// The hub's note on a typed value that differs from the fill, such as "You typed 9000; the
+    /// tool library gives 10000."; nil when nothing differs.
+    let typedOver: String?
+    /// The words of the button that clears the typed value; shown only with the note.
+    let use: String?
 
     init?(json: JSON?) {
         guard let value = json?["value"]?.string, let from = json?["from"]?.string else { return nil }
         self.value = value
         self.from = from
+        typedOver = json?["typed_over"]?.string
+        use = json?["use"]?.string
+    }
+
+    /// The note and the button's words shown under a field holding `text`: only for a typed value,
+    /// and only when the hub gave both. Use clears the field.
+    func typedOverNote(_ text: String) -> (note: String, use: String)? {
+        guard !text.isEmpty, let typedOver, let use else { return nil }
+        return (typedOver, use)
+    }
+}
+
+/// What the hub asks the app to write into an item when the person types one of its fields, such as
+/// the cutter the operation's numbers were typed for. The app writes the hub's value, as given.
+struct JobEditorStamp: Sendable, Equatable {
+    let key: String
+    let value: String
+    let fields: [String]
+
+    init?(json: JSON?) {
+        guard let key = json?["key"]?.string, let value = json?["value"]?.string, let fields = json?["fields"]?.strings else { return nil }
+        self.key = key
+        self.value = value
+        self.fields = fields
+    }
+
+    /// The item's values after a change: written under the stamp's key when one of its fields changed.
+    func stamped(_ new: [String: String], was old: [String: String]) -> [String: String] {
+        guard fields.contains(where: { new[$0] ?? "" != old[$0] ?? "" }) else { return new }
+        var out = new
+        out[key] = value
+        return out
     }
 }
 
 /// A command the hub offers under a field, such as declaring the setup the field has none of: its
-/// kind, the button's words, and the machine it is for when the hub names one.
+/// kind, the button's words, and the machine, cutter and material it is for when the hub names them.
 struct JobEditorAction: Sendable, Equatable, Identifiable {
     let kind: String
     let title: String
     let machine: String?
-    var id: String { "\(kind):\(machine ?? "")" }
+    let cutter: String?
+    let material: String?
+    var id: String { "\(kind):\(machine ?? ""):\(cutter ?? ""):\(material ?? "")" }
 
     init?(json: JSON?) {
         guard let kind = json?["kind"]?.string, let title = json?["title"]?.string else { return nil }
         self.kind = kind
         self.title = title
         machine = json?["machine"]?.string
+        cutter = json?["cutter"]?.string
+        material = json?["material"]?.string
     }
 }
 
-/// What a field's action opens: a machine setup sheet for the machine the hub names, or a stock or
-/// fixture sheet with an id the person types. Nil for an action kind this app does not know.
+/// What a field's action opens: a machine setup sheet for the machine the hub names, a stock or
+/// fixture sheet with an id the person types, the cutting data sheet for the cutter, material and
+/// machine the hub names, or the force data sheet for its material. Nil for an action kind this app
+/// does not know.
 enum JobEditorActionTarget: Sendable, Equatable {
     case setup(machine: String?)
     case stock
     case fixture
+    case cuttingData(cutter: String?, material: String?, machine: String?)
+    case forces(material: String?)
 
     init?(_ action: JobEditorAction) {
         switch action.kind {
         case "declare_setup": self = .setup(machine: action.machine)
         case "declare_stock": self = .stock
         case "declare_fixture": self = .fixture
+        case "record_cutting_data": self = .cuttingData(cutter: action.cutter, material: action.material, machine: action.machine)
+        case "declare_material_forces": self = .forces(material: action.material)
         default: return nil
         }
     }
@@ -3659,6 +3739,8 @@ struct JobEditorItemForm: Sendable, Equatable {
     let title: String
     let fields: [JobEditorField]
     let rows: JobEditorRows?
+    /// What to write into the item when one of the named fields is typed; nil when the hub asks none.
+    var stamp: JobEditorStamp? = nil
 }
 
 struct JobEditorList: Sendable, Equatable {
@@ -3698,7 +3780,8 @@ struct JobEditorSection: Sendable, Equatable, Identifiable {
                 items: (form["items"]?.array ?? []).map { item in
                     JobEditorItemForm(title: item["title"]?.string ?? "",
                                       fields: (item["fields"]?.array ?? []).compactMap(JobEditorField.init(json:)),
-                                      rows: JobEditorRows(json: item["rows"]))
+                                      rows: JobEditorRows(json: item["rows"]),
+                                      stamp: JobEditorStamp(json: item["stamp"]))
                 })
         } else {
             list = nil
@@ -3879,5 +3962,33 @@ struct MachineSetupRow: Sendable, Equatable, Identifiable {
     /// Every setup of the shop records read, in the hub's order.
     static func list(_ metadata: JSON?) -> [MachineSetupRow] {
         (metadata?["setups"]?.array ?? []).compactMap(MachineSetupRow.init(json:))
+    }
+}
+
+// MARK: - Material force data
+
+/// One declared material force data record as `job.shop_records` gives it: the hub's title and facts,
+/// and who declared it and when.
+struct MaterialForcesRow: Sendable, Equatable, Identifiable {
+    let id: String
+    let material: String
+    let title: String
+    let facts: [JobEditorFact]
+    let by: String
+    let at: Date?
+
+    init?(json: JSON) {
+        guard let id = json["forces"]?.string, let material = json["material"]?.string else { return nil }
+        self.id = id
+        self.material = material
+        title = json["title"]?.string ?? id
+        facts = JobEditorFact.list(json["facts"])
+        by = json["by"]?.string ?? ""
+        at = json["at_ms"]?.double.map { Date(timeIntervalSince1970: $0 / 1000) }
+    }
+
+    /// Every force data record of the shop records read, in the hub's order.
+    static func list(_ metadata: JSON?) -> [MaterialForcesRow] {
+        (metadata?["material_forces"]?.array ?? []).compactMap(MaterialForcesRow.init(json:))
     }
 }

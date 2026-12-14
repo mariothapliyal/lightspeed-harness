@@ -7,26 +7,47 @@ import SwiftUI
 // composed, through `job import` and its own checks. The app checks nothing and decides nothing.
 
 /// A sheet the editor opens on top of itself from a field's action: a machine setup of the machine
-/// the hub names, or stock or a fixture under an id the person types. Each declares in the shop with
-/// the same command and checks as from the Tools and Gate pages; the editor then asks the hub again.
+/// the hub names, stock or a fixture under an id the person types, cutting data for the cutter,
+/// material and machine the hub names, or force data of its material. Each declares or records in
+/// the shop with the same command and checks as from the Tools and Gate pages; the editor then asks
+/// the hub again.
 enum JobEditorActionSheet: Identifiable {
-    case setup(machine: String?)
+    case shop(ShopForm)
     case record(JobSheet)
+    case cuttingData(cutter: String?, material: String?, machine: String?)
 
     var id: String {
         switch self {
-        case .setup(let machine): "setup:\(machine ?? "")"
+        case .shop(.setup(let machine, let from)): "setup:\(machine ?? ""):\(from ?? "")"
+        case .shop(.forces(let material)): "forces:\(material ?? "")"
         case .record(let sheet): sheet.id
+        case .cuttingData(let cutter, let material, let machine): "cutting-data:\(cutter ?? ""):\(material ?? ""):\(machine ?? "")"
         }
     }
 
     /// The sheet for an action the hub offers; nil for a kind this app does not know.
     init?(_ action: JobEditorAction) {
         switch JobEditorActionTarget(action) {
-        case .setup(let machine): self = .setup(machine: machine)
+        case .setup(let machine): self = .shop(.setup(machine: machine, from: nil))
         case .stock: self = .record(.newStock)
         case .fixture: self = .record(.newFixture)
+        case .cuttingData(let cutter, let material, let machine): self = .cuttingData(cutter: cutter, material: material, machine: machine)
+        case .forces(let material): self = .shop(.forces(material: material))
         case nil: return nil
+        }
+    }
+}
+
+/// The sheet a field's action opens.
+struct JobEditorActionView: View {
+    let sheet: JobEditorActionSheet
+
+    var body: some View {
+        switch sheet {
+        case .shop(let form): MachineSetupSheet(form: form)
+        case .record(let record): JobSheetView(sheet: record)
+        case .cuttingData(let cutter, let material, let machine):
+            CuttingDataSheet(fixedCutter: cutter, material: material, machine: machine)
         }
     }
 }
@@ -93,12 +114,7 @@ struct JobEditorSheet: View {
         .task { await load() }
         .task(id: CheckKey(draft: draft, seqs: seqs)) { await check() }
         // Declared in the shop on top of the editor: the shop's log moves, so the editor asks again.
-        .sheet(item: $actionSheet) { sheet in
-            switch sheet {
-            case .setup(let machine): MachineSetupSheet(machine: machine).environmentObject(store)
-            case .record(let record): JobSheetView(sheet: record).environmentObject(store)
-            }
-        }
+        .sheet(item: $actionSheet) { sheet in JobEditorActionView(sheet: sheet).environmentObject(store) }
     }
 
     private func open(_ action: JobEditorAction) {
@@ -251,7 +267,8 @@ struct JobEditorSheet: View {
                         .help(list.removeTitle)
                     }
                     if let placed {
-                        EditorFields(fields: placed.form.fields, words: answer.words, values: itemBinding(section.key, id: item.id),
+                        EditorFields(fields: placed.form.fields, words: answer.words,
+                                     values: itemBinding(section.key, id: item.id, stamp: placed.form.stamp),
                                      findings: { key in answer.findings(section.key, item: placed.index, field: key) }, onAction: open)
                         if let rows = placed.form.rows {
                             EditorRows(rows: rows, values: rowsBinding(section.key, id: item.id),
@@ -386,8 +403,12 @@ struct JobEditorSheet: View {
         Binding(get: { draft?.values ?? [:] }, set: { draft?.values = $0 })
     }
 
-    private func itemBinding(_ section: String, id: UUID) -> Binding<[String: String]> {
-        Binding(get: { item(section, id)?.values ?? [:] }, set: { setItem(section, id, \.values, $0) })
+    /// An item's values; a change to a field the hub's stamp names also writes the stamp's value.
+    private func itemBinding(_ section: String, id: UUID, stamp: JobEditorStamp? = nil) -> Binding<[String: String]> {
+        Binding(get: { item(section, id)?.values ?? [:] }, set: { values in
+            let old = item(section, id)?.values ?? [:]
+            setItem(section, id, \.values, stamp?.stamped(values, was: old) ?? values)
+        })
     }
 
     private func rowsBinding(_ section: String, id: UUID) -> Binding<[[String]]> {

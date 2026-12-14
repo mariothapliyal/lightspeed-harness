@@ -1,17 +1,39 @@
 import SwiftUI
 
-// The machine setup sheet: declare a setup of a shop machine, from nothing or from a declared one.
-// The hub describes every section, field, fill, choice, unit and word (`lsh job setup-form`); the
-// app draws them with the job editor's views, sends what was typed back after each change, and
-// shows each problem against its field. Declare sends the draft to `lsh job setup-form --declare`,
-// which declares exactly the setup the hub's answer names, through `job.declare_setup` and its own
-// checks. Everything runs as the shop. The app checks nothing and decides nothing.
+// The shop record sheets the hub describes: a machine setup of a shop machine, from nothing or from
+// a declared one (`lsh job setup-form`), and material force data (`lsh job material-form`). The hub
+// describes every section, field, fill, choice, unit and word; the app draws them with the job
+// editor's views, sends what was typed back after each change, and shows each problem against its
+// field. Declare sends the draft with `--declare`, which declares exactly the record the hub's
+// answer names, through `job.declare_setup` or `job.declare_material_forces` and its own checks.
+// Everything runs as the shop. The app checks nothing and decides nothing.
+
+/// What a shop record sheet is opened for, and what its draft starts with.
+enum ShopForm: Equatable {
+    /// A machine setup; its draft starts with the machine chosen, or filled from a declared setup.
+    case setup(machine: String?, from: String?)
+    /// Material force data; its draft starts with the material chosen when one is named.
+    case forces(material: String?)
+
+    var kind: ShopFormKind {
+        switch self {
+        case .setup: .setup
+        case .forces: .forces
+        }
+    }
+
+    /// The draft's value the sheet presets, by the hub's field key.
+    var preset: (key: String, value: String)? {
+        switch self {
+        case .setup(let machine?, .none): ("machine", machine)
+        case .forces(let material?): ("material", material)
+        default: nil
+        }
+    }
+}
 
 struct MachineSetupSheet: View {
-    /// The machine the sheet was opened for; its draft starts with it chosen.
-    let machine: String?
-    /// A declared setup to fill the draft from.
-    var from: String? = nil
+    let form: ShopForm
     @EnvironmentObject private var store: WorkspaceStore
     @Environment(\.dismiss) private var dismiss
     @State private var draft: JobEditorDraft?
@@ -22,6 +44,7 @@ struct MachineSetupSheet: View {
     @State private var generation = 0
     @State private var declaring = false
     @State private var declareFailure: Banner?
+    @State private var actionSheet: JobEditorActionSheet?
 
     private struct CheckKey: Equatable {
         let draft: JobEditorDraft?
@@ -41,6 +64,9 @@ struct MachineSetupSheet: View {
         .interactiveDismissDisabled(declaring)
         .task { await load() }
         .task(id: CheckKey(draft: draft, seqs: seqs)) { await check() }
+        // Declared in the shop on top of this sheet, such as the stock record force data needs: the
+        // shop's log moves, so the sheet asks again.
+        .sheet(item: $actionSheet) { sheet in JobEditorActionView(sheet: sheet).environmentObject(store) }
     }
 
     private func message(answerShown: Bool) -> String {
@@ -93,7 +119,7 @@ struct MachineSetupSheet: View {
             if !section.fields.isEmpty {
                 EditorFields(fields: section.fields, words: answer.words, values: valuesBinding(), findings: { key in
                     answer.findings(section.key, field: key)
-                })
+                }, onAction: { actionSheet = JobEditorActionSheet($0) })
             }
             if let rows = section.rows, let key = rows.key {
                 EditorRows(rows: rows, values: rowsBinding(key), problems: answer.findings(section.key, field: "rows"))
@@ -127,7 +153,8 @@ struct MachineSetupSheet: View {
                 Button {
                     Task { await declare() }
                 } label: {
-                    BusyLabel(title: answer?.recordTitle ?? "", systemImage: "gearshape.2", busy: declaring)
+                    BusyLabel(title: answer?.recordTitle ?? "", systemImage: form.kind == .setup ? "gearshape.2" : "scalemass",
+                              busy: declaring)
                 }
                 .buttonStyle(AccentButtonStyle())
                 .disabled(!shown.recordable(answer, shown: answerShown, checking: checking) || declaring)
@@ -138,14 +165,19 @@ struct MachineSetupSheet: View {
     // MARK: Talking to the hub
 
     private func load() async {
-        let outcome = if let from { await store.setupFormAnswer(from: from) } else { await store.setupFormAnswer(nil) }
+        let outcome = if case .setup(_, let from?) = form {
+            await store.setupFormAnswer(from: from)
+        } else {
+            await store.shopFormAnswer(form.kind, nil)
+        }
         switch outcome {
         case .answer(let loaded):
             answer = loaded
             shown = JobEditorCheck(answered: loaded.draft, answeredSeqs: seqs)
             var start = loaded.draft
-            // Opened for a machine: the draft starts with it chosen, and the hub is asked again.
-            if from == nil, let machine { start?.values["machine"] = machine }
+            // Opened for a machine or a material: the draft starts with it chosen, and the hub is
+            // asked again.
+            if let preset = form.preset { start?.values[preset.key] = preset.value }
             draft = start
         case .failed(let banner):
             failure = banner
@@ -167,7 +199,7 @@ struct MachineSetupSheet: View {
         generation += 1
         let mine = generation
         checking = true
-        let outcome = await store.setupFormAnswer(sent)
+        let outcome = await store.shopFormAnswer(form.kind, sent)
         guard mine == generation else { return }
         checking = false
         guard !Task.isCancelled, sent == draft else { return }
@@ -186,7 +218,7 @@ struct MachineSetupSheet: View {
         guard let draft else { return }
         declaring = true
         declareFailure = nil
-        let done = await store.declareSetup(draft)
+        let done = await store.declareShopForm(form.kind, draft)
         if done {
             dismiss()
         } else {

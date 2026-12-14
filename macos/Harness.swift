@@ -886,8 +886,8 @@ extension HarnessClient {
         try command(["job", "declare-fixture"], positionals: [fixture, spec.path])
     }
 
-    /// The stock, fixture and machine setup records of this tenant, with the hub's facts for the
-    /// stock and fixture forms.
+    /// The stock, fixture, machine setup and material force data records of this tenant, with the
+    /// hub's facts for the stock and fixture forms.
     func jobShopRecords() throws -> Reply {
         try command(["job", "shop-records"])
     }
@@ -909,6 +909,20 @@ extension HarnessClient {
     /// the answer names through `job.declare_setup`, which checks it again. Runs as the shop.
     func jobDeclareSetup(_ file: URL) throws -> Reply {
         try command(["job", "setup-form"], [.flag("declare")], positionals: [file.path])
+    }
+
+    /// The material force data form: the hub's form for a force data draft file the app wrote (an
+    /// empty draft when none is given), every problem against its field, and whether it is ready to
+    /// declare. Writes nothing. Runs as the shop.
+    func jobMaterialForm(_ file: URL?) throws -> Reply {
+        try command(["job", "material-form"], positionals: file.map { [$0.path] } ?? [])
+    }
+
+    /// Declares material force data: only when the hub says the draft is ready, `lsh` declares exactly
+    /// the record the answer names through `job.declare_material_forces`, which checks it again.
+    /// Runs as the shop.
+    func jobDeclareMaterialForces(_ file: URL) throws -> Reply {
+        try command(["job", "material-form"], [.flag("declare")], positionals: [file.path])
     }
 
     /// The job editor: the hub's form for a draft file the app wrote (an empty draft when none is
