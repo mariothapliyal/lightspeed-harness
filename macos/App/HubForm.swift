@@ -22,7 +22,8 @@ struct EditorFields: View {
                 if let row = group.row {
                     VStack(alignment: .leading, spacing: 6) {
                         MonoLabel(row, color: Palette.secondary)
-                        HStack(alignment: .top, spacing: 10) {
+                        // Labels may wrap in a narrow row; the inputs stay on one line.
+                        HStack(alignment: .fieldTop, spacing: 10) {
                             ForEach(group.fields, id: \.key) { field in fieldView(field, inRow: true) }
                         }
                     }
@@ -53,6 +54,11 @@ struct EditorField: View {
     /// Wide enough for a row field's label with its unit and the hub's optional mark on one line.
     static let rowWidth: CGFloat = 196
 
+    /// The title of the choice the hub reads while the field is blank, when it gives a fill.
+    private var fillTitle: String? {
+        field.fill.map { fill in field.choices.first(where: { $0.value == fill.value })?.title ?? fill.value }
+    }
+
     private var label: String {
         var label = field.label
         if let unit = field.unit { label += " · \(unit)" }
@@ -69,35 +75,41 @@ struct EditorField: View {
                 }
                 .toggleStyle(.checkbox)
             case "choice":
-                LabeledField(label: label) {
+                LabeledField(label: label, lines: inRow ? 3 : 1) {
+                    // Left blank, the hub reads its fill, so the pop-up shows the fill's choice where it
+                    // would show the empty choice. That choice is not listed again unless it was chosen.
+                    let filled = field.fill?.value
                     Picker("", selection: $text) {
-                        Text(words.choose).tag("")
+                        Text(fillTitle ?? words.choose).tag("")
                         if !text.isEmpty && !field.choices.contains(where: { $0.value == text }) {
                             Text(text).tag(text)
                         }
-                        ForEach(field.choices, id: \.value) { choice in Text(choice.title).tag(choice.value) }
+                        ForEach(field.choices.filter { $0.value != filled || $0.value == text }, id: \.value) { choice in
+                            Text(choice.title).tag(choice.value)
+                        }
                     }
                     .labelsHidden()
                     .frame(maxWidth: 460, alignment: .leading)
-                    if let detail = field.choices.first(where: { $0.value == text })?.detail {
+                    .alignmentGuide(.fieldTop) { $0[.top] }
+                    if let detail = field.choices.first(where: { $0.value == (text.isEmpty ? filled ?? "" : text) })?.detail {
                         Text(detail).font(Typeface.caption).foregroundStyle(Palette.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                    // Left on "Choose…", the hub reads its fill: shown with where it comes from.
+                    // Left blank, the hub reads its fill: where it comes from.
                     if text.isEmpty, let fill = field.fill {
-                        let title = field.choices.first(where: { $0.value == fill.value })?.title ?? fill.value
-                        Text("\(title) · \(fill.from)").font(Typeface.caption).foregroundStyle(Palette.secondary)
+                        Text(fill.from).font(Typeface.caption).foregroundStyle(Palette.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
             default:
-                LabeledField(label: label) {
+                LabeledField(label: label, lines: inRow ? 3 : 1) {
                     TextField("", text: $text, prompt: field.fill.map { Text($0.value) })
                         .fieldStyle()
                         .font(field.kind == "text" ? Typeface.ui(12.5) : Typeface.mono(12))
                         .overlay(RoundedRectangle(cornerRadius: max(Metric.smallRadius - 1, 0), style: .continuous)
                             .strokeBorder(problems.isEmpty ? Color.clear : Palette.warning, lineWidth: 1))
                         .frame(maxWidth: inRow ? Self.rowWidth : (field.kind == "text" ? 360 : 180), alignment: .leading)
+                        .alignmentGuide(.fieldTop) { $0[.top] }
                     // Left blank, the hub reads its fill, shown in the field: where it comes from.
                     if text.isEmpty, let fill = field.fill {
                         Text(fill.from).font(Typeface.caption).foregroundStyle(Palette.secondary)
