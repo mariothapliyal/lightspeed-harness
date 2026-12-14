@@ -12,7 +12,7 @@ use harness_core::job::setup::{SetupDraft, MAX_SETUP_DRAFT_BYTES};
 use harness_core::job::{JobCommand, MAX_JOB_FILE_BYTES};
 use harness_core::{Command, Digest, Error, FixtureId, JobId, SetupId, StockId};
 
-use super::{read_bounded, spec_file, Request};
+use super::{draft_file, read_bounded, spec_file, Request};
 
 #[derive(Subcommand)]
 pub(super) enum Action {
@@ -200,12 +200,7 @@ pub(super) fn request(action: Action) -> Result<Request, Error> {
                     version: version(v)?,
                 },
                 (Some(file), None) => JobCommand::Draft {
-                    draft: serde_json::from_slice(&read_bounded(
-                        "draft file",
-                        &file,
-                        MAX_DRAFT_BYTES as u64,
-                    )?)
-                    .map_err(|error| Error::invalid("draft file", error.to_string()))?,
+                    draft: draft_file("draft file", &file, MAX_DRAFT_BYTES)?,
                 },
                 (None, None) => JobCommand::Draft {
                     draft: Draft::empty(),
@@ -224,12 +219,7 @@ pub(super) fn request(action: Action) -> Result<Request, Error> {
             declare,
         } => {
             let draft = match &file {
-                Some(file) => serde_json::from_slice(&read_bounded(
-                    "setup draft file",
-                    file,
-                    MAX_SETUP_DRAFT_BYTES as u64,
-                )?)
-                .map_err(|error| Error::invalid("setup draft file", error.to_string()))?,
+                Some(file) => draft_file("setup draft file", file, MAX_SETUP_DRAFT_BYTES)?,
                 None => SetupDraft::empty(),
             };
             let command = Box::new(Command::Job(JobCommand::SetupForm {
@@ -244,12 +234,7 @@ pub(super) fn request(action: Action) -> Result<Request, Error> {
         }
         Action::MaterialForm { file, declare } => {
             let draft = match &file {
-                Some(file) => serde_json::from_slice(&read_bounded(
-                    "force data draft file",
-                    file,
-                    MAX_FORCES_DRAFT_BYTES as u64,
-                )?)
-                .map_err(|error| Error::invalid("force data draft file", error.to_string()))?,
+                Some(file) => draft_file("force data draft file", file, MAX_FORCES_DRAFT_BYTES)?,
                 None => ForcesDraft::empty(),
             };
             let command = Box::new(Command::Job(JobCommand::MaterialForm { draft }));

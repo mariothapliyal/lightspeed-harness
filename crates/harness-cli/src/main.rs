@@ -1883,6 +1883,17 @@ fn read_bounded(what: &'static str, path: &Path, max_bytes: u64) -> Result<Vec<u
     Ok(bytes)
 }
 
+/// Reads a form's draft file of at most `max_bytes`; a draft that does not
+/// parse is refused under the same label as one that is too big.
+fn draft_file<T: serde::de::DeserializeOwned>(
+    what: &'static str,
+    path: &Path,
+    max_bytes: usize,
+) -> Result<T, Error> {
+    serde_json::from_slice(&read_bounded(what, path, max_bytes as u64)?)
+        .map_err(|error| Error::invalid(what, error.to_string()))
+}
+
 fn request(action: Action, actor: &ActorId) -> Result<Request, Error> {
     Ok(Request::Command(Box::new(match action {
         Action::CreatePart { part, name } => Command::CreatePart {
@@ -2120,17 +2131,7 @@ fn record_draft(hub: &Hub, context: &Context, command: Command) -> harness_core:
                 bytes: text.as_bytes().to_vec(),
             }),
         ),
-        _ => {
-            let mut refusal = harness_core::ToolResult::refusal(NOT_READY, NOT_READY_HINT);
-            if let Some(serde_json::Value::Array(findings)) = draft.metadata.get("findings") {
-                refusal.findings = findings
-                    .iter()
-                    .filter_map(|f| f.get("text").and_then(serde_json::Value::as_str))
-                    .map(str::to_owned)
-                    .collect();
-            }
-            refusal
-        }
+        _ => not_ready(&draft, NOT_READY, NOT_READY_HINT),
     }
 }
 
@@ -2147,60 +2148,24 @@ fn declare_setup(hub: &Hub, context: &Context, command: Command) -> harness_core
         machine: String,
         spec: SetupSpec,
     }
-    let form = hub.execute(context, command);
-    if !form.ok {
-        return form;
-    }
-    let ready = form.metadata.get("ready") == Some(&serde_json::Value::Bool(true));
-    let declare = form
-        .metadata
-        .get("declare")
-        .filter(|_| ready)
-        .cloned()
-        .map(serde_json::from_value::<Declare>);
-    match declare {
-        Some(Ok(Declare {
-            setup,
-            machine,
-            spec,
-        })) => hub.execute(
-            context,
+    declare_from_form(
+        hub,
+        context,
+        command,
+        "setup",
+        (NOT_READY, NOT_READY_HINT),
+        |Declare {
+             setup,
+             machine,
+             spec,
+         }| {
             Command::Job(harness_core::job::JobCommand::DeclareSetup {
                 setup,
                 machine,
                 spec,
-            }),
-        ),
-        Some(Err(error)) => harness_core::ToolResult::refusal(
-            format!("The hub's setup could not be read back: {error}. Nothing was declared."),
-            "This is a fault in the hub. Ask a person to look at it; do not retry.",
-        ),
-        None => {
-            let mut refusal = harness_core::ToolResult::refusal(NOT_READY, NOT_READY_HINT);
-            if let Some(serde_json::Value::Array(findings)) = form.metadata.get("findings") {
-                refusal.findings = findings
-                    .iter()
-                    .filter_map(|f| f.get("text").and_then(serde_json::Value::as_str))
-                    .map(str::to_owned)
-                    .collect();
-            }
-            refusal
-        }
-    }
-}
-
-/// The problems of a form's answer as the findings of a refusal that says
-/// nothing was declared.
-fn not_ready(form: &harness_core::ToolResult, text: &str, hint: &str) -> harness_core::ToolResult {
-    let mut refusal = harness_core::ToolResult::refusal(text, hint);
-    if let Some(serde_json::Value::Array(findings)) = form.metadata.get("findings") {
-        refusal.findings = findings
-            .iter()
-            .filter_map(|f| f.get("text").and_then(serde_json::Value::as_str))
-            .map(str::to_owned)
-            .collect();
-    }
-    refusal
+            })
+        },
+    )
 }
 
 /// Reads a force data draft and, only when the hub says it is ready,
@@ -2220,6 +2185,30 @@ fn declare_material_forces(
         forces: harness_core::MaterialForcesId,
         spec: MaterialForcesSpec,
     }
+    declare_from_form(
+        hub,
+        context,
+        command,
+        "force data",
+        (NOT_READY, NOT_READY_HINT),
+        |Declare { forces, spec }| {
+            Command::Job(harness_core::job::JobCommand::DeclareMaterialForces { forces, spec })
+        },
+    )
+}
+
+/// Runs a shop form and, only when its answer is ready, runs the write
+/// command built from the answer's `declare` arguments. A form that is not
+/// ready declares nothing and its problems become the refusal's findings;
+/// arguments that do not read back are a fault in the hub, named by `noun`.
+fn declare_from_form<D: serde::de::DeserializeOwned>(
+    hub: &Hub,
+    context: &Context,
+    command: Command,
+    noun: &str,
+    (text, hint): (&str, &str),
+    build: impl FnOnce(D) -> Command,
+) -> harness_core::ToolResult {
     let form = hub.execute(context, command);
     if !form.ok {
         return form;
@@ -2229,19 +2218,29 @@ fn declare_material_forces(
         .metadata
         .get("declare")
         .filter(|_| ready)
-        .cloned()
-        .map(serde_json::from_value::<Declare>);
+        .map(D::deserialize);
     match declare {
-        Some(Ok(Declare { forces, spec })) => hub.execute(
-            context,
-            Command::Job(harness_core::job::JobCommand::DeclareMaterialForces { forces, spec }),
-        ),
+        Some(Ok(declare)) => hub.execute(context, build(declare)),
         Some(Err(error)) => harness_core::ToolResult::refusal(
-            format!("The hub's force data could not be read back: {error}. Nothing was declared."),
+            format!("The hub's {noun} could not be read back: {error}. Nothing was declared."),
             "This is a fault in the hub. Ask a person to look at it; do not retry.",
         ),
-        None => not_ready(&form, NOT_READY, NOT_READY_HINT),
+        None => not_ready(&form, text, hint),
     }
+}
+
+/// The problems of a form's answer as the findings of a refusal that says
+/// nothing was declared.
+fn not_ready(form: &harness_core::ToolResult, text: &str, hint: &str) -> harness_core::ToolResult {
+    let mut refusal = harness_core::ToolResult::refusal(text, hint);
+    if let Some(serde_json::Value::Array(findings)) = form.metadata.get("findings") {
+        refusal.findings = findings
+            .iter()
+            .filter_map(|f| f.get("text").and_then(serde_json::Value::as_str))
+            .map(str::to_owned)
+            .collect();
+    }
+    refusal
 }
 
 fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
