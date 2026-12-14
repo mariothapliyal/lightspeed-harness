@@ -3549,6 +3549,9 @@ struct JobEditorFill: Sendable, Equatable {
     let typedOver: String?
     /// The words of the button that clears the typed value; shown only with the note.
     let use: String?
+    /// On a choice field, the hub's words for the empty choice while the field is blank, naming the
+    /// choice it reads; nil on other fields.
+    let title: String?
 
     init?(json: JSON?) {
         guard let value = json?["value"]?.string, let from = json?["from"]?.string else { return nil }
@@ -3556,6 +3559,7 @@ struct JobEditorFill: Sendable, Equatable {
         self.from = from
         typedOver = json?["typed_over"]?.string
         use = json?["use"]?.string
+        title = json?["title"]?.string
     }
 
     /// The note and the button's words shown under a field holding `text`: only for a typed value,

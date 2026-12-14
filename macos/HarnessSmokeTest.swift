@@ -2097,7 +2097,8 @@ struct HarnessSmokeTest {
                      && fill?.typedOverNote("9000")?.use == "Use 10000" && fill?.typedOverNote("") == nil,
                      "A note on a typed value is the hub's, and is shown only while a value is typed")
         let plain = JobEditorFill(json: .object(["value": .string("5"), "from": .string("F")]))
-        precondition(plain?.typedOver == nil && plain?.typedOverNote("4") == nil, "No note unless the hub gives one")
+        precondition(plain?.typedOver == nil && plain?.typedOverNote("4") == nil && plain?.title == nil,
+                     "No note and no title unless the hub gives them")
         guard let stamp = JobEditorStamp(json: try JSON.parse(Data("""
         {"from": "tool", "none": "(none)", "keys": {"spindle_rpm": "spindle_rpm_typed_for", "feed": "feed_typed_for"}}
         """.utf8))) else { preconditionFailure("The hub's stamp is read") }
@@ -2209,7 +2210,8 @@ struct HarnessSmokeTest {
         precondition(filled.ready && filled.findings.isEmpty, "Blank numbers are filled, so it is ready: \(filled.findings)")
         precondition(field("spindle_rpm")?.fill?.value == "10000" && field("stepover")?.fill?.value == "5"
                      && field("spindle_rpm")?.fill?.from.hasPrefix("Tool library: measured, em10 in 6061-T6 on mill-1") == true
-                     && field("source")?.fill?.value == "measured_trial" && field("cutting_data")?.choices.count == 2,
+                     && field("source")?.fill?.value == "measured_trial" && field("source")?.fill?.title == "Filled: Measured trial"
+                     && field("cutting_data")?.choices.count == 2,
                      "Each number is filled with its source named: \(String(describing: field("spindle_rpm")))")
         let material = filled.sections.first { $0.key == "stock" }?.fields.first { $0.key == "material" }
         precondition(material?.choices.map(\.value).contains("shop:al6061-maker") == true

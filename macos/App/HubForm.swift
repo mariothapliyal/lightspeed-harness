@@ -54,11 +54,6 @@ struct EditorField: View {
     /// Wide enough for a row field's label with its unit and the hub's optional mark on one line.
     static let rowWidth: CGFloat = 196
 
-    /// The title of the choice the hub reads while the field is blank, when it gives a fill.
-    private var fillTitle: String? {
-        field.fill.map { fill in field.choices.first(where: { $0.value == fill.value })?.title ?? fill.value }
-    }
-
     private var label: String {
         var label = field.label
         if let unit = field.unit { label += " · \(unit)" }
@@ -76,17 +71,15 @@ struct EditorField: View {
                 .toggleStyle(.checkbox)
             case "choice":
                 LabeledField(label: label, lines: inRow ? 3 : 1) {
-                    // Left blank, the hub reads its fill, so the pop-up shows the fill's choice where it
-                    // would show the empty choice. That choice is not listed again unless it was chosen.
+                    // Left blank, the hub reads its fill, so the empty choice carries the hub's words
+                    // naming it. Every choice the hub sent is listed, so the fill's own can be chosen.
                     let filled = field.fill?.value
                     Picker("", selection: $text) {
-                        Text(fillTitle ?? words.choose).tag("")
+                        Text(field.fill?.title ?? words.choose).tag("")
                         if !text.isEmpty && !field.choices.contains(where: { $0.value == text }) {
                             Text(text).tag(text)
                         }
-                        ForEach(field.choices.filter { $0.value != filled || $0.value == text }, id: \.value) { choice in
-                            Text(choice.title).tag(choice.value)
-                        }
+                        ForEach(field.choices, id: \.value) { choice in Text(choice.title).tag(choice.value) }
                     }
                     .labelsHidden()
                     .frame(maxWidth: 460, alignment: .leading)
