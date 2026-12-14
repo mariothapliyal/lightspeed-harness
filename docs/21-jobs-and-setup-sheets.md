@@ -1,7 +1,7 @@
 ---
 title: "Harness: jobs and setup sheets"
 status: "Steps A1, A2, B, C and D built: jobs, the release gate, export and the setup sheet in the hub and the Mac app; decisions pending"
-last_updated_utc: "2026-12-14"
+last_updated_utc: "2026-12-15"
 ---
 
 # Jobs and setup sheets: spec and plan
@@ -313,6 +313,8 @@ All are staff only. Customers are refused, like tooling. None is on the gateway.
 | `job.declare_stock` | `lsh job declare-stock <id> <spec.json>` | Shop | Staff |
 | `job.declare_fixture` | `lsh job declare-fixture <id> <spec.json>` | Shop | Staff |
 | `job.shop_records` | `lsh job shop-records` | Shop | Staff |
+| `job.setup_form` | `lsh job setup-form [<draft file>] [--from <setup>]` | Shop | Staff |
+| `job.declare_setup` | `lsh job setup-form <draft file> --declare` | Shop | Staff |
 | `job.list` | `lsh job list` | Workspace | Staff |
 | `job.show` | `lsh job show <job> [--version <digest>]` | Workspace | Staff |
 | `job.result` | `lsh job result <result>` | Workspace | Staff |
@@ -554,6 +556,7 @@ What was checked, on 2026-12-12:
 How this part differs from the plan:
 
 - `job.shop_records` (`lsh job shop-records`) is a read the plan did not name. It reads the tenant it runs in, so it is run as the shop.
+- Machine setups are shop records too, built as Step S of the [job editor](22-job-editor.md#part-1-machine-setups) on branch `feat/job-machine-setups`: `job.declare_setup` (sent by `lsh job setup-form --declare`) records `machine_setup_declared` in the shop, refused outside the shop tenant and checked on write and on replay like stock and fixtures, and `job.shop_records` lists them under `setups`, each marked not current once its machine is declared again. The job file, the gate and the qualification key do not change: a job made from a declared setup is the same file as one made from an imported setup.
 - `job_qualification_recorded` also names the result it was read from, so replay can check that the shop machine is the job's. Replay cannot check the profile fields against the manifest, because it cannot call the engine.
 - The trait has a method the plan did not list, `profile`, and the engine revision changed for it.
 - `job.declare_stock` and `job.declare_fixture` are refused outside the shop tenant. The plan said only that they run as the shop.
