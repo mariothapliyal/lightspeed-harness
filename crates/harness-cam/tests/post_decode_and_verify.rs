@@ -401,3 +401,45 @@ N130 M30\n\
         Vec3(0.0, 0.0, 35.0)
     );
 }
+
+#[test]
+fn round_bar_tolerance_floor_uses_oriented_axis_envelope() {
+    use harness_cam::{
+        compute_tolerance_floor, StockBlankShape, StockDeclaration, TargetDeclaration,
+    };
+    use harness_kinematics::stock::CylinderExtent;
+
+    let mut manifest = sample_facing_manifest();
+    manifest.stock = StockDeclaration {
+        record_id: "bar-x".into(),
+        shape: StockBlankShape::RoundBar {
+            origin_mm: Vec3(0.0, 0.0, 0.0),
+            axis: Vec3(1.0, 0.0, 0.0),
+            inner: CylinderExtent {
+                min_axial_mm: 0.0,
+                max_axial_mm: 200.0,
+                radius_mm: 9.5,
+            },
+            outer: CylinderExtent {
+                min_axial_mm: 0.0,
+                max_axial_mm: 200.0,
+                radius_mm: 10.0,
+            },
+        },
+        divisions: [10, 10, 100],
+        refinement: None,
+    };
+    manifest.target = TargetDeclaration {
+        inner: [Vec3(5.0, -5.0, -5.0), Vec3(195.0, 5.0, 5.0)],
+        outer: [Vec3(1.0, -9.0, -9.0), Vec3(199.0, 9.0, 9.0)],
+        check_leftover: false,
+    };
+    let compiled = manifest.compile().unwrap();
+    let floor = compute_tolerance_floor(&compiled);
+    // True X-axis cell edge is 200 / 10 = 20.0 mm (not 2.0 mm from hardcoded Z-axis).
+    assert!(
+        (floor.max_stock_cell_edge_mm - 20.0).abs() < 1e-6,
+        "expected ~20.0 mm max cell edge for X-aligned bar, got {}",
+        floor.max_stock_cell_edge_mm
+    );
+}

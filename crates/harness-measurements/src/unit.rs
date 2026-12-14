@@ -393,7 +393,10 @@ impl Unit {
     }
 
     fn entry(self) -> Option<&'static Entry> {
-        TABLE.iter().find(|entry| entry.unit == self)
+        TABLE
+            .get(self as usize)
+            .filter(|entry| entry.unit == self)
+            .or_else(|| TABLE.iter().find(|entry| entry.unit == self))
     }
 
     /// The canonical symbol, which `parse` reads back.

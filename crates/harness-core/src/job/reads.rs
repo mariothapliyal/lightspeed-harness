@@ -153,7 +153,14 @@ fn result_brief(id: &Digest, record: &ResultRecord) -> Value {
 
 /// `job.list`: every job with the state the hub gives it.
 pub fn list(env: &ReadEnv) -> Result<ToolResult> {
-    let mut jobs = Vec::new();
+    let mut latest_release_by_result: std::collections::HashMap<
+        &Digest,
+        (usize, &super::records::Release),
+    > = std::collections::HashMap::with_capacity(env.state.jobs.releases.len());
+    for (idx, release) in env.state.jobs.releases.iter().enumerate() {
+        latest_release_by_result.insert(&release.result, (idx, release));
+    }
+    let mut jobs = Vec::with_capacity(env.state.jobs.jobs.len());
     for (job, record) in &env.state.jobs.jobs {
         let Some(latest) = record.latest() else {
             continue;
@@ -164,7 +171,11 @@ pub fn list(env: &ReadEnv) -> Result<ToolResult> {
             .get(&record.part)
             .map(|part| part.name.as_str());
         let result = latest_result(env.state, record, &latest.version);
-        let released = result.and_then(|(id, _)| env.state.jobs.latest_release(id));
+        let released = result.and_then(|(id, _)| {
+            latest_release_by_result
+                .get(id)
+                .map(|(_, release)| *release)
+        });
         let (state, state_text) = match (result, released) {
             (Some(_), Some(release)) => (
                 "released",
@@ -177,14 +188,12 @@ pub fn list(env: &ReadEnv) -> Result<ToolResult> {
             (None, _) => ("imported", "Imported; not run yet".to_owned()),
         };
         // The latest export of any result of this job.
-        let latest_release = env
-            .state
-            .jobs
-            .releases
+        let latest_release = record
+            .results
             .iter()
-            .rev()
-            .find(|found| record.results.contains(&found.result))
-            .map(|found| {
+            .filter_map(|id| latest_release_by_result.get(id).copied())
+            .max_by_key(|(idx, _)| *idx)
+            .map(|(_, found)| {
                 json!({"result": found.result, "release": found.release,
                        "at_ms": found.at_ms, "at": rfc3339(found.at_ms), "by": found.by})
             });
@@ -380,6 +389,15 @@ pub fn result(env: &ReadEnv, id: &Digest) -> Result<ToolResult> {
             })
         })
         .collect();
+    let mut acceptances_by_finding: std::collections::HashMap<
+        &Digest,
+        &super::records::Acceptance,
+    > = std::collections::HashMap::new();
+    for acceptance in &env.state.jobs.acceptances {
+        if acceptance.manifest == content.manifest {
+            acceptances_by_finding.insert(&acceptance.finding, acceptance);
+        }
+    }
     let findings: Vec<Value> = content
         .findings
         .iter()
@@ -397,7 +415,7 @@ pub fn result(env: &ReadEnv, id: &Digest) -> Result<ToolResult> {
                 "operation": finding.operation,
                 "move_index": finding.move_index,
                 "detail": details.get(finding.id.as_str()).cloned().unwrap_or(Value::Null),
-                "acceptance": env.state.jobs.acceptance(&content.manifest, &finding.id).map(|found| json!({
+                "acceptance": acceptances_by_finding.get(&finding.id).map(|found| json!({
                     "by": found.by,
                     "at_ms": found.at_ms,
                     "reason": found.reason,

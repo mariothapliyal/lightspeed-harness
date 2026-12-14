@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -76,8 +76,11 @@ impl Plan {
             arm.index = index;
         }
         Self {
+            strategy: self.strategy,
+            max_arms: self.max_arms,
+            combinations: self.combinations,
+            partial: self.partial,
             arms,
-            ..self.clone()
         }
     }
 
@@ -118,9 +121,11 @@ impl Plan {
             }
         }
         Ok(Self {
-            arms,
+            strategy: self.strategy,
             max_arms: self.max_arms.max(total),
-            ..self.clone()
+            combinations: self.combinations,
+            partial: self.partial,
+            arms,
         })
     }
 }
@@ -305,29 +310,143 @@ impl Grid {
         let mut rows: Vec<Vec<usize>> = (0..count)
             .map(|row| columns.iter().map(|col| col[row]).collect())
             .collect();
-        // Resolve rare duplicate rows deterministically by swapping one column entry
-        // with another row while preserving exact column level counts.
-        let mut seen = BTreeSet::new();
-        for i in 0..rows.len() {
-            if seen.insert(rows[i].clone()) {
+        // Resolve duplicate rows deterministically by swapping column entries
+        // between rows while preserving exact column level counts.
+        let n = rows.len();
+        let f = self.factors.len();
+        let mut seen: HashSet<Vec<usize>> = HashSet::with_capacity(n);
+        let mut in_seen = vec![false; n];
+        let mut dups = Vec::new();
+        for (i, row) in rows.iter().enumerate() {
+            if seen.insert(row.clone()) {
+                in_seen[i] = true;
+            } else {
+                dups.push(i);
+            }
+        }
+        // Pass 1: resolve every duplicate possible with a single column swap.
+        let mut remaining = Vec::new();
+        for i in dups {
+            if in_seen[i] {
                 continue;
             }
-            'resolve: for col in 0..self.factors.len() {
-                for j in (i + 1)..rows.len() {
-                    if rows[i][col] == rows[j][col] {
+            if seen.insert(rows[i].clone()) {
+                in_seen[i] = true;
+                continue;
+            }
+            let mut resolved = false;
+            'resolve: for col in 0..f {
+                for j in ((i + 1)..n).chain(0..i) {
+                    let a = rows[i][col];
+                    let b = rows[j][col];
+                    if a == b {
                         continue;
                     }
-                    let mut cand_i = rows[i].clone();
-                    let mut cand_j = rows[j].clone();
-                    std::mem::swap(&mut cand_i[col], &mut cand_j[col]);
-                    if !seen.contains(&cand_i) && cand_i != cand_j {
-                        rows[i] = cand_i;
-                        rows[j] = cand_j;
+                    rows[i][col] = b;
+                    rows[j][col] = a;
+                    let ok = rows[i] != rows[j]
+                        && !seen.contains(&rows[i])
+                        && (!in_seen[j] || !seen.contains(&rows[j]));
+                    if ok {
+                        if in_seen[j] {
+                            rows[j][col] = b;
+                            seen.remove(&rows[j]);
+                            rows[j][col] = a;
+                            seen.insert(rows[j].clone());
+                        }
                         seen.insert(rows[i].clone());
+                        in_seen[i] = true;
+                        resolved = true;
                         break 'resolve;
                     }
+                    rows[i][col] = a;
+                    rows[j][col] = b;
                 }
             }
+            if !resolved {
+                remaining.push(i);
+            }
+        }
+        // Pass 2 (ultra-dense grids where missing combinations are >=2 edits away):
+        // perform bounded column-preserving augmenting walks until all duplicates clear.
+        let mut walk_state = state ^ 0xA5A5_5A5A_1234_5678;
+        let max_steps = remaining.len().saturating_mul(64).max(64);
+        let mut steps = 0usize;
+        while let Some(i) = remaining.pop() {
+            if in_seen[i] {
+                continue;
+            }
+            if seen.insert(rows[i].clone()) {
+                in_seen[i] = true;
+                continue;
+            }
+            let mut resolved = false;
+            'direct: for col in 0..f {
+                for j in ((i + 1)..n).chain(0..i) {
+                    let a = rows[i][col];
+                    let b = rows[j][col];
+                    if a == b {
+                        continue;
+                    }
+                    rows[i][col] = b;
+                    rows[j][col] = a;
+                    let ok = rows[i] != rows[j]
+                        && !seen.contains(&rows[i])
+                        && (!in_seen[j] || !seen.contains(&rows[j]));
+                    if ok {
+                        if in_seen[j] {
+                            rows[j][col] = b;
+                            seen.remove(&rows[j]);
+                            rows[j][col] = a;
+                            seen.insert(rows[j].clone());
+                        }
+                        seen.insert(rows[i].clone());
+                        in_seen[i] = true;
+                        resolved = true;
+                        break 'direct;
+                    }
+                    rows[i][col] = a;
+                    rows[j][col] = b;
+                }
+            }
+            if resolved || steps >= max_steps {
+                continue;
+            }
+            // No 1-hop swap worked; kick along a deterministic column swap to escape
+            // the local neighborhood while keeping exact column level counts.
+            let col = (splitmix64(&mut walk_state) as usize) % f;
+            let start_j = (splitmix64(&mut walk_state) as usize) % n;
+            let mut kicked = false;
+            for offset in 0..n {
+                let j = (start_j + offset) % n;
+                if j == i || rows[i][col] == rows[j][col] {
+                    continue;
+                }
+                let a = rows[i][col];
+                let b = rows[j][col];
+                if in_seen[j] {
+                    seen.remove(&rows[j]);
+                    in_seen[j] = false;
+                }
+                rows[i][col] = b;
+                rows[j][col] = a;
+                if seen.insert(rows[i].clone()) {
+                    in_seen[i] = true;
+                } else {
+                    remaining.push(i);
+                }
+                if seen.insert(rows[j].clone()) {
+                    in_seen[j] = true;
+                } else {
+                    remaining.push(j);
+                }
+                kicked = true;
+                break;
+            }
+            if !kicked {
+                break;
+            }
+            steps += 1;
         }
         rows
     }
@@ -380,4 +499,40 @@ fn splitmix64(state: &mut u64) -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^ (z >> 31)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::grid::{Factor, Grid, Level};
+
+    #[test]
+    fn latin_hypercube_resolves_all_duplicates_including_tail_rows() {
+        // 3x3x3 = 27 combinations; requesting 26 arms forces many collisions,
+        // frequently landing on the final row.
+        let grid = Grid::new(vec![
+            Factor::new(
+                "a",
+                vec![Level::Number(1.0), Level::Number(2.0), Level::Number(3.0)],
+            ),
+            Factor::new(
+                "b",
+                vec![Level::Number(1.0), Level::Number(2.0), Level::Number(3.0)],
+            ),
+            Factor::new(
+                "c",
+                vec![Level::Number(1.0), Level::Number(2.0), Level::Number(3.0)],
+            ),
+        ]);
+        for seed in 0..32u64 {
+            let plan = grid.plan(Strategy::LatinHypercube { seed }, 26).unwrap();
+            assert_eq!(plan.arms.len(), 26);
+            let unique: HashSet<String> = plan
+                .arms
+                .iter()
+                .map(|arm| serde_json::to_string(&arm.settings).unwrap())
+                .collect();
+            assert_eq!(unique.len(), 26, "seed {seed} produced duplicate arm(s)");
+        }
+    }
 }

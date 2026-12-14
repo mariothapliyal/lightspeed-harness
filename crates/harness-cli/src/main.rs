@@ -1375,7 +1375,9 @@ fn write_released_program(
     text: &str,
     write: impl FnOnce(&mut std::fs::File, &[u8]) -> io::Result<()>,
 ) -> (harness_core::ToolResult, bool) {
-    let written = empty_if_regular(file).and_then(|()| write(file, text.as_bytes()));
+    let written = empty_if_regular(file)
+        .and_then(|()| write(file, text.as_bytes()))
+        .and_then(|()| file.sync_all());
     if let Err(error) = written {
         let cleared = clear_bad_program(out, existed);
         let program = released_program(&result);
@@ -2303,15 +2305,17 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
         Some(worker) => hub.with_design_worker(Box::new(worker)),
         None => hub,
     };
-    let hub = match cli
+    let assembly_worker = cli
         .assembly_worker
         .as_ref()
         .filter(|_| uses_assembly_worker)
-    {
-        Some(declaration) => hub.with_assembly_worker(Box::new(worker::ProcessWorker::load(
-            "assembly worker",
-            declaration,
-        )?)),
+        .map(|declaration| worker::ProcessWorker::load("assembly worker", declaration))
+        .transpose()?;
+    let unsandboxed_assembly = assembly_worker
+        .as_ref()
+        .is_some_and(|worker| !harness_core::assembly::AssemblyWorker::id(worker).sandboxed);
+    let hub = match assembly_worker {
+        Some(worker) => hub.with_assembly_worker(Box::new(worker)),
         None => hub,
     };
     if let Action::ServeHttp {
@@ -2322,7 +2326,10 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
     {
         let raw = read_bounded("credentials", credentials, MAX_CONFIG_BYTES)?;
         let credentials = Credentials::from_json(&raw)?;
-        check_shared_design_worker(credentials.tenant_count(), unsandboxed_design)?;
+        let tenants = credentials.tenant_count()
+            + usize::from(hub.shop().is_some_and(|shop| !credentials.has_tenant(shop)));
+        check_shared_design_worker(tenants, unsandboxed_design)?;
+        check_shared_assembly_worker(tenants, unsandboxed_assembly)?;
         let server = HttpServer::bind_with_body_limit(bind, &hub, credentials, *max_body_bytes)?;
         let address = server.local_addr()?;
         let _ = writeln!(io::stderr().lock(), "Listening on http://{address}");
@@ -2340,6 +2347,15 @@ fn run(cli: Cli) -> Result<Option<(serde_json::Value, u8)>, Error> {
             .ok_or_else(|| Error::invalid("actor", "set --actor or LSH_ACTOR"))?,
     )?;
     if let Action::ServeMcp { staff } = cli.action {
+        if hub.shop() == Some(&tenant) {
+            return Err(Error::invalid(
+                "tenant",
+                format!(
+                    "MCP gateway credentials must not grant access to the shop tenant {:?}",
+                    tenant.as_str()
+                ),
+            ));
+        }
         let identity = if staff {
             Identity::staff(tenant, actor)
         } else {
@@ -2555,6 +2571,18 @@ fn check_shared_design_worker(tenants: usize, unsandboxed: bool) -> Result<(), E
     Ok(())
 }
 
+/// An unsandboxed assembly worker runs with the server account's files, so
+/// it must not be shared across multiple tenants.
+fn check_shared_assembly_worker(tenants: usize, unsandboxed: bool) -> Result<(), Error> {
+    if tenants > 1 && unsandboxed {
+        return Err(Error::invalid(
+            "assembly worker",
+            "it is declared with \"sandbox\": \"none\", and the server spans more than one tenant; serve one tenant, from an account that can reach only that tenant's files, or declare a sandboxed assembly worker",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2566,6 +2594,12 @@ mod tests {
         assert!(check_shared_design_worker(0, true).is_ok());
         assert!(matches!(
             check_shared_design_worker(2, true),
+            Err(Error::Invalid { .. })
+        ));
+        assert!(check_shared_assembly_worker(1, true).is_ok());
+        assert!(check_shared_assembly_worker(2, false).is_ok());
+        assert!(matches!(
+            check_shared_assembly_worker(2, true),
             Err(Error::Invalid { .. })
         ));
     }

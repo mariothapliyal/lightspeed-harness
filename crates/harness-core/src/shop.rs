@@ -281,32 +281,38 @@ fn joined_extent(hole: &Feature, other: &Feature) -> Option<(f64, f64)> {
         .then_some((low, high))
 }
 
-fn merge_bores(holes: Vec<Feature>) -> Vec<Feature> {
-    let mut pending: std::collections::VecDeque<_> = holes.into();
-    let mut merged = Vec::new();
-    while let Some(mut bore) = pending.pop_front() {
-        while let Some((index, (low, high))) =
-            pending.iter().enumerate().find_map(|(index, section)| {
-                let diameter_tolerance = 2e-9 * (bore.diameter_mm / 2.0).max(1.0);
-                ((bore.diameter_mm - section.diameter_mm).abs() <= diameter_tolerance)
-                    .then(|| joined_extent(&bore, section))
-                    .flatten()
-                    .map(|extent| (index, extent))
-            })
-        {
-            let Some(section) = pending.remove(index) else {
-                break;
-            };
-            let start = low.min(0.0);
-            bore.length_mm = high.max(bore.length_mm) - start;
-            for (origin, direction) in bore.axis_origin_mm.iter_mut().zip(bore.axis_direction) {
-                *origin += start * direction;
+fn merge_bores(mut pending: Vec<Feature>) -> Vec<Feature> {
+    // Reverse so pop() processes input in original order.
+    pending.reverse();
+    let mut merged = Vec::with_capacity(pending.len());
+    while let Some(mut bore) = pending.pop() {
+        let mut changed = true;
+        while changed {
+            changed = false;
+            let diameter_tolerance = 2e-9 * (bore.diameter_mm / 2.0).max(1.0);
+            let mut i = pending.len();
+            while i > 0 {
+                i -= 1;
+                let section = &pending[i];
+                if (bore.diameter_mm - section.diameter_mm).abs() <= diameter_tolerance {
+                    if let Some((low, high)) = joined_extent(&bore, section) {
+                        let section = pending.swap_remove(i);
+                        let start = low.min(0.0);
+                        bore.length_mm = high.max(bore.length_mm) - start;
+                        for (origin, direction) in
+                            bore.axis_origin_mm.iter_mut().zip(bore.axis_direction)
+                        {
+                            *origin += start * direction;
+                        }
+                        bore.through = match (bore.through, section.through) {
+                            (Some(false), _) | (_, Some(false)) => Some(false),
+                            (Some(true), Some(true)) => Some(true),
+                            _ => None,
+                        };
+                        changed = true;
+                    }
+                }
             }
-            bore.through = match (bore.through, section.through) {
-                (Some(false), _) | (_, Some(false)) => Some(false),
-                (Some(true), Some(true)) => Some(true),
-                _ => None,
-            };
         }
         merged.push(bore);
     }

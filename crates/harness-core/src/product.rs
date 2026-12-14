@@ -483,10 +483,15 @@ impl ProductCommand {
         matches!(
             self,
             Self::Sourcing(SourcingCommand::RollUp { .. })
-                | Self::Export { .. }
-                | Self::Verify(_)
-                | Self::Study(_)
-                | Self::Gate(_)
+                | Self::Export {
+                    cost_at: Some(_),
+                    ..
+                }
+                | Self::Verify(
+                    VerificationCommand::RunChecks { .. } | VerificationCommand::Matrix { .. }
+                )
+                | Self::Study(StudyCommand::Conclude { .. })
+                | Self::Gate(GateCommand::Check { .. } | GateCommand::Pass { .. })
                 | Self::Impact { .. }
                 | Self::Revise { .. }
                 | Self::Update { .. }

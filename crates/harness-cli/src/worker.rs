@@ -1116,9 +1116,14 @@ impl AssemblyWorker for ProcessWorker {
             },
             |out| {
                 let tree: TreeFile = self.read_report(&out.join("tree.json"))?;
-                let mut parts = Vec::new();
+                if tree.parts.len() > MAX_OUTPUTS {
+                    return Err(self.bad(format!("it produced more than {MAX_OUTPUTS} outputs")));
+                }
+                let mut parts = Vec::with_capacity(tree.parts.len());
                 for entry in tree.parts {
                     let plain = !entry.file.is_empty()
+                        && entry.file != "."
+                        && entry.file != ".."
                         && entry
                             .file
                             .bytes()

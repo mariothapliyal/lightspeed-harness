@@ -94,7 +94,8 @@ def contained(commands: list) -> None:
             if name.split(".")[0] in _OUTSIDE:
                 raise Refused(f"step {index}: {name} reaches outside the design")
         for text in strings({key: value for key, value in step.items() if key not in ("command", "id")}):
-            if text.startswith(("/", "~")) or _PARENT.search(text) or "\\" in text or "://" in text:
+            trimmed = text.strip()
+            if trimmed.startswith(("/", "~")) or _PARENT.search(trimmed) or "\\" in text or "://" in text:
                 raise Refused(f"step {index}: {text!r} names a file outside the source tree")
 
 

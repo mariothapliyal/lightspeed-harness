@@ -254,7 +254,7 @@ impl<'a> HttpServer<'a> {
             let _ = write_response(stream, response.status, response.allow, &response.body);
         }
         let _ = stream.shutdown(Shutdown::Write);
-        if !expired {
+        if !expired && !response.fully_read {
             discard_unread(stream);
         }
     }
@@ -323,7 +323,11 @@ impl<'a> HttpServer<'a> {
         };
         if path == "/v1/tools" {
             if method == "GET" {
-                return HttpResponse::new(200, json!({"tools": tools_for(identity.role())}));
+                let no_body = matches!(header(headers, "Content-Length"), Ok(None) | Ok(Some("0")))
+                    && matches!(header(headers, "Transfer-Encoding"), Ok(None));
+                let mut resp = HttpResponse::new(200, json!({"tools": tools_for(identity.role())}));
+                resp.fully_read = no_body;
+                return resp;
             }
             return HttpResponse::method_not_allowed(
                 "GET",
@@ -410,32 +414,34 @@ impl<'a> HttpServer<'a> {
             Err(BodyError::TooLarge) => return too_large(),
             Err(BodyError::Invalid) => return HttpResponse::from_tuple(bad_request()),
         }
-        let Ok(arguments) = serde_json::from_slice(&body) else {
-            return HttpResponse::from_tuple(refusal(
+        let mut resp = match serde_json::from_slice(&body) {
+            Err(_) => HttpResponse::from_tuple(refusal(
                 400,
                 "Invalid JSON body.",
                 "Send a JSON object of tool arguments.",
-            ));
+            )),
+            Ok(arguments) => match call(self.hub, identity, name, &arguments) {
+                Ok(result) => HttpResponse::new(200, json!(result)),
+                Err(CallError::Internal(result)) => HttpResponse::new(500, json!(result)),
+                Err(CallError::UnknownTool) => HttpResponse::from_tuple(refusal(
+                    404,
+                    "Unknown tool.",
+                    "List the available tools with GET /v1/tools.",
+                )),
+                Err(CallError::InvalidArguments(message)) => HttpResponse::from_tuple(refusal(
+                    400,
+                    &message,
+                    "Use the tool schema from GET /v1/tools.",
+                )),
+                Err(CallError::Fault(message)) => HttpResponse::from_tuple(refusal(
+                    500,
+                    &message,
+                    "This is a fault in the gateway, not in the request. Nothing was changed.",
+                )),
+            },
         };
-        match call(self.hub, identity, name, &arguments) {
-            Ok(result) => HttpResponse::new(200, json!(result)),
-            Err(CallError::Internal(result)) => HttpResponse::new(500, json!(result)),
-            Err(CallError::UnknownTool) => HttpResponse::from_tuple(refusal(
-                404,
-                "Unknown tool.",
-                "List the available tools with GET /v1/tools.",
-            )),
-            Err(CallError::InvalidArguments(message)) => HttpResponse::from_tuple(refusal(
-                400,
-                &message,
-                "Use the tool schema from GET /v1/tools.",
-            )),
-            Err(CallError::Fault(message)) => HttpResponse::from_tuple(refusal(
-                500,
-                &message,
-                "This is a fault in the gateway, not in the request. Nothing was changed.",
-            )),
-        }
+        resp.fully_read = true;
+        resp
     }
 }
 
@@ -443,6 +449,7 @@ struct HttpResponse {
     status: u16,
     allow: Option<&'static str>,
     body: Value,
+    fully_read: bool,
 }
 
 impl HttpResponse {
@@ -451,6 +458,7 @@ impl HttpResponse {
             status,
             allow: None,
             body,
+            fully_read: false,
         }
     }
 
@@ -464,6 +472,7 @@ impl HttpResponse {
             status,
             allow: Some(allow),
             body,
+            fully_read: false,
         }
     }
 }
@@ -729,12 +738,13 @@ fn write_response(
     let allow_header = allow
         .map(|methods| format!("Allow: {methods}\r\n"))
         .unwrap_or_default();
-    let body = body.to_string();
-    let response = format!(
-        "HTTP/1.1 {status} {reason}\r\n{auth}{allow_header}X-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+    let body = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
+    let headers = format!(
+        "HTTP/1.1 {status} {reason}\r\n{auth}{allow_header}X-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
         body.len()
     );
-    stream.write_all(response.as_bytes())
+    stream.write_all(headers.as_bytes())?;
+    stream.write_all(&body)
 }
 
 fn bad_request() -> (u16, Value) {

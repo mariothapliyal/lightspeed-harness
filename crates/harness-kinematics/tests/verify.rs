@@ -1295,3 +1295,61 @@ fn tall_spindle_nose_well_above_stock_clears_via_oriented_aabb() {
     assert!(report.contacts.is_empty(), "{report:?}");
     assert!(report.next_stock.is_some());
 }
+
+#[test]
+fn verification_session_in_place_matches_verify_move_and_rolls_back_on_finding() {
+    let machine = Machine::new(declared_profile()).unwrap();
+    let tool = tool();
+    let stock = Stock::new(Vec3(8.0, -5.0, -5.0), Vec3(18.0, 5.0, 0.0), [16, 16, 8]).unwrap();
+    let target = stock
+        .box_on_grid(
+            [Vec3(8.0, -5.0, -5.0), Vec3(18.0, 5.0, -3.0)],
+            [Vec3(8.0, -5.0, -5.0), Vec3(18.0, 5.0, -3.0)],
+        )
+        .unwrap();
+    let setup = VerificationSetup {
+        cutting_limits: Some(CuttingLimits {
+            max_feed_mm_min: 1000.0,
+            max_plunge_mm_min: 500.0,
+        }),
+        subdivisions: 4,
+        ..setup(&machine, &tool, &target)
+    };
+    let mut start = joint(0.0, 0.0);
+    start.linear_mm = [1.0, 0.0, -0.5];
+    let mut mid = start.clone();
+    mid.linear_mm = [5.0, 0.0, -0.5];
+    let mut gouge = mid.clone();
+    gouge.linear_mm = [5.0, 0.0, -4.0];
+
+    let cut1 = JointMove {
+        start: &start,
+        end: &mid,
+        duration_s: 1.0,
+        kind: MoveKind::Cut,
+        mode: MotionMode::Feed,
+    };
+    let cut2_bad = JointMove {
+        start: &mid,
+        end: &gouge,
+        duration_s: 1.0,
+        kind: MoveKind::Cut,
+        mode: MotionMode::Feed,
+    };
+
+    let ref_after_1 = setup.verify_move(cut1, &stock).unwrap().next_stock.unwrap();
+    let ref_bad = setup.verify_move(cut2_bad, &ref_after_1).unwrap();
+    assert!(!ref_bad.contacts.is_empty());
+
+    let mut live = stock.clone();
+    let mut session = setup.prepare().unwrap();
+    let r1 = session.verify_move_in_place(cut1, &mut live).unwrap();
+    assert!(r1.applied);
+    assert_eq!(live.volume_bounds(), ref_after_1.volume_bounds());
+
+    let vol_before_bad = live.volume_bounds();
+    let r2 = session.verify_move_in_place(cut2_bad, &mut live).unwrap();
+    assert!(!r2.applied);
+    assert_eq!(r2.contacts, ref_bad.contacts);
+    assert_eq!(live.volume_bounds(), vol_before_bad);
+}

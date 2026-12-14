@@ -128,7 +128,129 @@ pub struct TargetDifference {
     pub leftover: Option<Evidence>,
 }
 
-impl VerificationSetup<'_> {
+#[derive(Debug)]
+pub struct InPlaceMoveReport {
+    pub scope: VerificationScope,
+    pub limits: Vec<LimitFinding>,
+    pub contacts: Vec<Contact>,
+    /// True when the move had no findings and `stock` was advanced in place.
+    /// False when findings were produced and `stock` was restored unchanged.
+    pub applied: bool,
+}
+
+/// Reusable prepared verifier for replaying a sequence of moves against a
+/// mutable [`Stock`] without cloning the grid or re-validating static setup on
+/// every move.
+pub struct VerificationSession<'a> {
+    setup: &'a VerificationSetup<'a>,
+    frame: crate::work_offset::PartFrame,
+    prepared: collision::PreparedCollision,
+    undo: Vec<(usize, super::Material)>,
+    last_verified_pose: Option<JointPose>,
+    cached_scope: Option<(u64, VerificationScope)>,
+}
+
+impl<'a> VerificationSession<'a> {
+    /// Verifies one move and advances `stock` in place when clear. If any
+    /// limit or contact finding occurs, `stock` is rolled back to its exact
+    /// pre-move state and `applied` is `false`.
+    pub fn verify_move_in_place(
+        &mut self,
+        movement: JointMove<'_>,
+        stock: &mut Stock,
+    ) -> Result<InPlaceMoveReport, VerificationError> {
+        if !movement.duration_s.is_finite() || movement.duration_s <= 0.0 {
+            return Err(VerificationError::Duration);
+        }
+        if self.last_verified_pose.as_ref() != Some(movement.start) {
+            self.setup
+                .machine
+                .forward(movement.start, self.setup.tool, self.setup.work_offset)?;
+        }
+        if movement.end != movement.start {
+            self.setup
+                .machine
+                .forward(movement.end, self.setup.tool, self.setup.work_offset)?;
+        }
+        self.last_verified_pose = Some(movement.end.clone());
+
+        let motion = JointMotion {
+            machine: self.setup.machine,
+            tool: self.setup.tool,
+            frame: &self.frame,
+            start: movement.start,
+            end: movement.end,
+        };
+        let limits = limits::check(self.setup, &movement, &motion);
+        let kind = if movement.mode == MotionMode::Rapid {
+            MoveKind::Traverse
+        } else {
+            movement.kind
+        };
+        let allow_retract = kind == MoveKind::Traverse && movement.kind == MoveKind::Traverse;
+        self.undo.clear();
+        let contacts = self.prepared.check_in_place(
+            self.setup,
+            &motion,
+            kind,
+            allow_retract,
+            stock,
+            Some(&mut self.undo),
+        );
+        let applied = limits.is_empty() && contacts.is_empty();
+        if applied {
+            stock.last_verified_cut = (kind == MoveKind::Cut).then(|| {
+                Box::new(VerifiedCutEnd {
+                    profile: self.setup.machine.profile().clone(),
+                    tool: self.setup.tool.clone(),
+                    work_offset: *self.setup.work_offset,
+                    joints: movement.end.clone(),
+                })
+            });
+        } else if !self.undo.is_empty() {
+            stock.rollback(&self.undo);
+        }
+        let scope = match self.cached_scope {
+            Some((id, scope)) if id == stock.grid_id => scope,
+            _ => {
+                let scope = if stock.uniform_volume.is_none()
+                    && self.setup.target.uniform_volume.is_none()
+                    && stock.axes == self.setup.target.axes
+                {
+                    VerificationScope::TargetRefinedGrid
+                } else {
+                    VerificationScope::UnrefinedGrid
+                };
+                self.cached_scope = Some((stock.grid_id, scope));
+                scope
+            }
+        };
+        Ok(InPlaceMoveReport {
+            scope,
+            limits,
+            contacts,
+            applied,
+        })
+    }
+}
+
+impl<'a> VerificationSetup<'a> {
+    /// Validates static setup declarations and precomputes tool shapes, body
+    /// bounds, and allowed-contact pairs for replaying many moves in place.
+    pub fn prepare(&'a self) -> Result<VerificationSession<'a>, VerificationError> {
+        self.validate_setup()?;
+        let frame = self.work_offset.frame().map_err(SolveError::from)?;
+        let prepared = collision::PreparedCollision::new(self);
+        Ok(VerificationSession {
+            setup: self,
+            frame,
+            prepared,
+            undo: Vec::new(),
+            last_verified_pose: None,
+            cached_scope: None,
+        })
+    }
+
     /// Verifies one move without changing the input stock. Replay a sequence
     /// by passing the previous report's next stock, stopping at any finding.
     pub fn verify_move(
@@ -152,9 +274,10 @@ impl VerificationSetup<'_> {
             movement.kind
         };
         let allow_retract = kind == MoveKind::Traverse && movement.kind == MoveKind::Traverse;
-        let (contacts, mut replayed) = collision::check(self, &motion, kind, allow_retract, stock);
+        let (contacts, replayed) = collision::check(self, &motion, kind, allow_retract, stock);
         let next_stock = (limits.is_empty() && contacts.is_empty()).then(|| {
-            replayed.last_verified_cut = (kind == MoveKind::Cut).then(|| {
+            let mut next = replayed.unwrap_or_else(|| stock.clone());
+            next.last_verified_cut = (kind == MoveKind::Cut).then(|| {
                 Box::new(VerifiedCutEnd {
                     profile: self.machine.profile().clone(),
                     tool: self.tool.clone(),
@@ -162,7 +285,7 @@ impl VerificationSetup<'_> {
                     joints: movement.end.clone(),
                 })
             });
-            replayed
+            next
         });
         Ok(MoveReport {
             scope: if stock.uniform_volume.is_none()
@@ -204,10 +327,7 @@ impl VerificationSetup<'_> {
         })
     }
 
-    fn validate(&self, movement: &JointMove<'_>) -> Result<(), VerificationError> {
-        if !movement.duration_s.is_finite() || movement.duration_s <= 0.0 {
-            return Err(VerificationError::Duration);
-        }
+    fn validate_setup(&self) -> Result<(), VerificationError> {
         if !(1..=MAX_SWEEP_STEPS).contains(&self.subdivisions) {
             return Err(VerificationError::Subdivisions);
         }
@@ -241,6 +361,14 @@ impl VerificationSetup<'_> {
                 ));
             }
         }
+        Ok(())
+    }
+
+    fn validate(&self, movement: &JointMove<'_>) -> Result<(), VerificationError> {
+        if !movement.duration_s.is_finite() || movement.duration_s <= 0.0 {
+            return Err(VerificationError::Duration);
+        }
+        self.validate_setup()?;
         self.machine
             .forward(movement.start, self.tool, self.work_offset)?;
         self.machine

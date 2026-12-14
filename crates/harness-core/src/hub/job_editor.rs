@@ -2,6 +2,8 @@
 //! nothing. Recording a draft is `job.import` with the bytes the draft read
 //! composed, so there is one way in.
 
+use std::sync::Arc;
+
 use super::job_commands::no_engine;
 use super::{Context, Hub};
 use crate::error::Result;
@@ -11,22 +13,37 @@ use crate::result::ToolResult;
 use crate::state::TenantState;
 
 impl Hub {
-    /// Every job version of the tenant, read from its stored job file.
+    /// Every job version of the tenant, read from its stored job file and
+    /// cached by immutable `(tenant, digest)` key on the hub.
     fn stored_versions(
         &self,
         context: &Context,
         state: &TenantState,
-    ) -> Result<Vec<StoredVersion>> {
+    ) -> Result<Vec<Arc<StoredVersion>>> {
         let mut out = Vec::new();
         for (job, record) in &state.jobs.jobs {
             for (index, version) in record.versions.iter().enumerate() {
+                let key = (context.tenant.clone(), version.version.clone());
+                let cached = {
+                    let guard = Self::lock(&self.job_versions)?;
+                    guard.get(&key).cloned()
+                };
+                if let Some(found) = cached {
+                    out.push(found);
+                    continue;
+                }
                 let bytes = self.artifacts.get(&context.tenant, &version.version)?;
-                out.push(StoredVersion::read(
+                let parsed = Arc::new(StoredVersion::read(
                     job.clone(),
                     index + 1,
                     version.version.clone(),
                     &bytes,
                 )?);
+                {
+                    let mut guard = Self::lock(&self.job_versions)?;
+                    guard.insert(key, Arc::clone(&parsed));
+                }
+                out.push(parsed);
             }
         }
         Ok(out)

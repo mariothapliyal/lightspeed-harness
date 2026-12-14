@@ -90,6 +90,15 @@ fn records(text: &str) -> Result<RawCsv, ReadError> {
                         }
                     }
                 }
+                Some('\r') if quoted => {
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                        line += 1;
+                        field.push('\n');
+                    } else {
+                        return Err(error(line, "carriage return without a line feed"));
+                    }
+                }
                 Some(c) if quoted => {
                     if c == '\n' {
                         line += 1;
@@ -370,4 +379,18 @@ pub(crate) fn parse(text: &str) -> Result<Parsed, ReadError> {
         metrics,
         notes,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quoted_bare_cr_is_rejected_while_crlf_is_accepted() {
+        let bare = "name,value,unit,note\nwidth,10,mm,\"a\rb\"\n";
+        assert!(matches!(parse(bare), Err(ReadError::Csv { .. })));
+
+        let crlf = "name,value,unit,note\r\nwidth,10,mm,\"a\r\nb\"\r\n";
+        assert!(parse(crlf).is_ok());
+    }
 }

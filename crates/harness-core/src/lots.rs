@@ -249,13 +249,15 @@ impl BuildState {
                     ));
                 }
                 for other in self.builds.values() {
-                    if let Some(taken) =
-                        serials.iter().find(|serial| other.serials.contains(serial))
-                    {
-                        return Err(Error::invalid(
-                            "serial numbers",
-                            format!("{taken} already names a unit of another build"),
-                        ));
+                    if other.serials.iter().any(|s| distinct.contains(s)) {
+                        if let Some(taken) =
+                            serials.iter().find(|serial| other.serials.contains(serial))
+                        {
+                            return Err(Error::invalid(
+                                "serial numbers",
+                                format!("{taken} already names a unit of another build"),
+                            ));
+                        }
                     }
                 }
                 Ok(())

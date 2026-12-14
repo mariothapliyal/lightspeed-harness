@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -152,7 +152,29 @@ fn parse_seq(bytes: &[u8]) -> Option<u64> {
         .map(|head| head.seq)
 }
 
-type TenantHeadSlot = Arc<Mutex<Option<(Head, u64)>>>;
+#[derive(Clone)]
+struct CachedHead {
+    head: Head,
+    committed_len: u64,
+    head_bytes: Option<Vec<u8>>,
+}
+
+/// Outcome of reading new events since a previously known log offset and digest.
+pub(crate) enum TailRead {
+    UpToDate,
+    Delta {
+        events: Vec<Event>,
+        committed_len: u64,
+        head_digest: Digest,
+    },
+    Full {
+        events: Vec<Event>,
+        committed_len: u64,
+        head_digest: Digest,
+    },
+}
+
+type TenantHeadSlot = Arc<Mutex<Option<CachedHead>>>;
 
 /// Stores each tenant's log as one JSON object per line in `<root>/<tenant>/events.jsonl`.
 ///
@@ -222,21 +244,22 @@ impl FsEventLog {
         })
     }
 
-    fn write_head(&self, tenant: &TenantId, head: &Head) -> Result<()> {
-        self.publish_head(tenant, head)?;
+    fn write_head(&self, tenant: &TenantId, head: &Head) -> Result<Vec<u8>> {
+        let bytes = self.publish_head(tenant, head)?;
         self.sync_dir(tenant)?;
-        Ok(())
+        Ok(bytes)
     }
 
     /// Replaces the head record. Once this returns, the entries it names are committed.
-    fn publish_head(&self, tenant: &TenantId, head: &Head) -> Result<()> {
+    fn publish_head(&self, tenant: &TenantId, head: &Head) -> Result<Vec<u8>> {
         let path = self.head_path(tenant);
         let temp = path.with_extension("head.tmp");
+        let bytes = serde_json::to_vec(head)?;
         let mut file = fs::File::create(&temp)?;
-        file.write_all(&serde_json::to_vec(head)?)?;
+        file.write_all(&bytes)?;
         file.sync_all()?;
         fs::rename(&temp, &path)?;
-        Ok(())
+        Ok(bytes)
     }
 
     /// Makes the head's rename durable by syncing the directory that holds it.
@@ -269,6 +292,19 @@ impl FsEventLog {
         Ok(Some(bytes))
     }
 
+    fn parse_head_bytes(bytes: &[u8], seq_on_error: u64) -> Result<Head> {
+        if bytes.len() as u64 > MAX_HEAD_BYTES {
+            return Err(Error::DamagedLog {
+                seq: seq_on_error,
+                reason: "the record of the newest entry exceeds maximum size".into(),
+            });
+        }
+        serde_json::from_slice(bytes).map_err(|error| Error::DamagedLog {
+            seq: seq_on_error,
+            reason: format!("the record of the newest entry is unreadable: {error}"),
+        })
+    }
+
     /// Checks the entries against the head record read at the start of the same read,
     /// so a writer committing meanwhile cannot make a sound log look damaged.
     fn check_head(&self, events: &[Event], head: Option<&[u8]>) -> Result<()> {
@@ -281,20 +317,12 @@ impl FsEventLog {
                 reason: "the record of the newest entry is missing".into(),
             });
         };
+        let seq_on_error = events.len() as u64 + 1;
         let damaged = |reason: String| Error::DamagedLog {
-            seq: events.len() as u64 + 1,
+            seq: seq_on_error,
             reason,
         };
-        if bytes.len() as u64 > MAX_HEAD_BYTES {
-            return Err(damaged(
-                "the record of the newest entry exceeds maximum size".into(),
-            ));
-        }
-        let head: Head = serde_json::from_slice(bytes).map_err(|error| {
-            damaged(format!(
-                "the record of the newest entry is unreadable: {error}"
-            ))
-        })?;
+        let head = Self::parse_head_bytes(bytes, seq_on_error)?;
         let found = head
             .seq
             .checked_sub(1)
@@ -319,17 +347,7 @@ impl FsEventLog {
         let Some(bytes) = self.head_bytes(tenant)? else {
             return Ok(None);
         };
-        if bytes.len() as u64 > MAX_HEAD_BYTES {
-            return Err(Error::DamagedLog {
-                seq: 1,
-                reason: "the record of the newest entry exceeds maximum size".into(),
-            });
-        }
-        let head: Head = serde_json::from_slice(&bytes).map_err(|error| Error::DamagedLog {
-            seq: 1,
-            reason: format!("the record of the newest entry is unreadable: {error}"),
-        })?;
-        Ok(Some(head.seq))
+        Ok(Some(Self::parse_head_bytes(&bytes, 1)?.seq))
     }
 
     /// Reads and verifies the whole log for a tenant.
@@ -337,20 +355,183 @@ impl FsEventLog {
         Ok(self.read_committed(tenant)?.0)
     }
 
+    fn cache_head(
+        &self,
+        tenant: &TenantId,
+        head: Head,
+        committed_len: u64,
+        head_bytes: Option<Vec<u8>>,
+    ) {
+        if let Ok(slot) = self.head_slot(tenant) {
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(CachedHead {
+                    head,
+                    committed_len,
+                    head_bytes,
+                });
+            }
+        }
+    }
+
+    /// Reads and verifies the whole committed log, returning events, committed
+    /// byte length, and head digest.
+    pub(crate) fn read_committed_with_offset(
+        &self,
+        tenant: &TenantId,
+    ) -> Result<(Vec<Event>, u64, Digest)> {
+        let head_bytes = self.head_bytes(tenant)?;
+        let (events, len) = self.read_against(tenant, head_bytes.as_deref())?;
+        let head = match events.last() {
+            Some(last) => Head {
+                seq: last.body.seq,
+                digest: last.digest.clone(),
+            },
+            None => Head {
+                seq: 0,
+                digest: Digest::zero(),
+            },
+        };
+        let digest = head.digest.clone();
+        self.cache_head(tenant, head, len, head_bytes);
+        Ok((events, len, digest))
+    }
+
+    /// Reads only newly appended events after `(known_seq, known_digest, known_offset)`,
+    /// falling back to a full verified read if the log does not continue cleanly.
+    pub(crate) fn read_tail_since(
+        &self,
+        tenant: &TenantId,
+        known_seq: u64,
+        known_digest: &Digest,
+        known_offset: u64,
+    ) -> Result<TailRead> {
+        let head_bytes = self.head_bytes(tenant)?;
+        let Some(ref raw_head) = head_bytes else {
+            if known_seq == 0 && known_offset == 0 && !self.path(tenant).exists() {
+                return Ok(TailRead::UpToDate);
+            }
+            let (events, committed_len, head_digest) = self.read_committed_with_offset(tenant)?;
+            return Ok(TailRead::Full {
+                events,
+                committed_len,
+                head_digest,
+            });
+        };
+        let head = Self::parse_head_bytes(raw_head, known_seq + 1)?;
+        if head.seq == known_seq && &head.digest == known_digest {
+            return Ok(TailRead::UpToDate);
+        }
+        if head.seq > known_seq {
+            if let Some((events, committed_len)) =
+                self.try_read_tail(tenant, &head, known_seq, known_digest, known_offset)?
+            {
+                let head_digest = head.digest.clone();
+                self.cache_head(tenant, head, committed_len, head_bytes);
+                return Ok(TailRead::Delta {
+                    events,
+                    committed_len,
+                    head_digest,
+                });
+            }
+        }
+        // Fallback: full verified read against the head we already read.
+        let (events, committed_len) = self.read_against(tenant, head_bytes.as_deref())?;
+        let final_head = match events.last() {
+            Some(last) => Head {
+                seq: last.body.seq,
+                digest: last.digest.clone(),
+            },
+            None => Head {
+                seq: 0,
+                digest: Digest::zero(),
+            },
+        };
+        let head_digest = final_head.digest.clone();
+        self.cache_head(tenant, final_head, committed_len, head_bytes);
+        Ok(TailRead::Full {
+            events,
+            committed_len,
+            head_digest,
+        })
+    }
+
+    fn try_read_tail(
+        &self,
+        tenant: &TenantId,
+        head: &Head,
+        known_seq: u64,
+        known_digest: &Digest,
+        known_offset: u64,
+    ) -> Result<Option<(Vec<Event>, u64)>> {
+        let mut file = match fs::File::open(self.path(tenant)) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        if file.metadata()?.len() < known_offset {
+            return Ok(None);
+        }
+        file.seek(SeekFrom::Start(known_offset))?;
+        let mut reader = BufReader::new(file);
+        let target_count = (head.seq - known_seq) as usize;
+        let mut events = Vec::with_capacity(target_count.min(1024));
+        let mut prev = known_digest.clone();
+        let mut total_bytes = known_offset;
+        let mut buf = Vec::new();
+        let line_cap = (self.max_line_bytes as u64).saturating_add(1);
+        while (events.len() as u64) < (head.seq - known_seq) {
+            buf.clear();
+            let read = (&mut reader).take(line_cap).read_until(b'\n', &mut buf)?;
+            if read == 0 {
+                return Ok(None);
+            }
+            if buf.len() > self.max_line_bytes {
+                return Ok(None);
+            }
+            total_bytes = total_bytes.saturating_add(buf.len() as u64);
+            if total_bytes > self.max_log_bytes {
+                return Ok(None);
+            }
+            if !buf.ends_with(b"\n") {
+                return Ok(None);
+            }
+            let Ok(text) = std::str::from_utf8(&buf) else {
+                return Ok(None);
+            };
+            let line = text.trim_end_matches('\n').trim_end_matches('\r');
+            let Ok(event) = serde_json::from_str::<Event>(line) else {
+                return Ok(None);
+            };
+            let expected_seq = known_seq + events.len() as u64 + 1;
+            if event.body.seq != expected_seq
+                || &event.body.tenant != tenant
+                || event.body.prev != prev
+                || canonical::digest(&event.body)? != event.digest
+            {
+                return Ok(None);
+            }
+            prev = event.digest.clone();
+            events.push(event);
+        }
+        if prev != head.digest {
+            return Ok(None);
+        }
+        Ok(Some((events, total_bytes)))
+    }
+
     /// Reads the entries the head record commits, and the log's length up to them.
     /// Anything after them was being written when the writer stopped, so it never happened.
     fn read_committed(&self, tenant: &TenantId) -> Result<(Vec<Event>, u64)> {
-        // The head is read once, before the log: the log only grows past what it commits.
-        let head = self.head_bytes(tenant)?;
-        self.read_against(tenant, head)
+        let (events, len, _) = self.read_committed_with_offset(tenant)?;
+        Ok((events, len))
     }
 
     /// Reads the log against a head record read before it.
-    fn read_against(&self, tenant: &TenantId, head: Option<Vec<u8>>) -> Result<(Vec<Event>, u64)> {
+    fn read_against(&self, tenant: &TenantId, head: Option<&[u8]>) -> Result<(Vec<Event>, u64)> {
         let file = match fs::File::open(self.path(tenant)) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                self.check_head(&[], head.as_deref())?;
+                self.check_head(&[], head)?;
                 return Ok((Vec::new(), 0));
             }
             Err(error) => return Err(error.into()),
@@ -360,7 +541,7 @@ impl FsEventLog {
             // log was begun after the head was read: nothing was committed then.
             return Ok((Vec::new(), 0));
         }
-        let committed = head.as_deref().and_then(parse_seq).unwrap_or(u64::MAX);
+        let committed = head.and_then(parse_seq).unwrap_or(u64::MAX);
         let mut reader = BufReader::new(file);
         let mut events = Vec::new();
         let mut prev = Digest::zero();
@@ -413,7 +594,7 @@ impl FsEventLog {
             prev = event.digest.clone();
             events.push(event);
         }
-        self.check_head(&events, head.as_deref())?;
+        self.check_head(&events, head)?;
         Ok((events, total_bytes))
     }
 
@@ -442,10 +623,13 @@ impl FsEventLog {
         kinds: Vec<EventKind>,
     ) -> Result<Vec<Event>> {
         let lock = self.lock_tenant(tenant)?;
-        self.append_all_locked(&lock, actor, at_ms, base_seq, None, kinds)
+        Ok(self
+            .append_all_locked(&lock, actor, at_ms, base_seq, None, kinds)?
+            .0)
     }
 
     /// `append_all` for a caller that already holds the tenant's lock.
+    /// Returns the appended events and the new committed byte length of the log.
     pub(crate) fn append_all_locked(
         &self,
         lock: &TenantLock,
@@ -454,7 +638,7 @@ impl FsEventLog {
         base_seq: Option<u64>,
         run: Option<&RunLink>,
         kinds: Vec<EventKind>,
-    ) -> Result<Vec<Event>> {
+    ) -> Result<(Vec<Event>, u64)> {
         let tenant = &lock.tenant;
         if lock.dir != self.root.join(tenant.as_str()) {
             return Err(Error::invalid(
@@ -467,10 +651,15 @@ impl FsEventLog {
             .lock()
             .map_err(|_| Error::invalid("event log", "an earlier write failed part-way"))?;
         let on_disk = fs::metadata(self.path(tenant)).map_or(0, |meta| meta.len());
+        let current_head_bytes = self.head_bytes(tenant)?;
         let (mut head, committed_len) = match cached_head.as_ref() {
-            Some((head, len)) if *len == on_disk => (head.clone(), *len),
+            Some(cached)
+                if cached.committed_len == on_disk && cached.head_bytes == current_head_bytes =>
+            {
+                (cached.head.clone(), cached.committed_len)
+            }
             _ => {
-                let (events, len) = self.read_committed(tenant)?;
+                let (events, len) = self.read_against(tenant, current_head_bytes.as_deref())?;
                 let head = match events.last() {
                     Some(last) => Head {
                         seq: last.body.seq,
@@ -481,6 +670,11 @@ impl FsEventLog {
                         digest: Digest::zero(),
                     },
                 };
+                *cached_head = Some(CachedHead {
+                    head: head.clone(),
+                    committed_len: len,
+                    head_bytes: current_head_bytes,
+                });
                 (head, len)
             }
         };
@@ -527,7 +721,7 @@ impl FsEventLog {
             events.push(event);
         }
         if events.is_empty() {
-            return Ok(events);
+            return Ok((events, committed_len));
         }
         let path = self.path(tenant);
         if let Some(parent) = path.parent() {
@@ -561,12 +755,15 @@ impl FsEventLog {
             *cached_head = None;
             return Err(error.into());
         }
-        if let Err(error) = self.publish_head(tenant, &head) {
-            // The entries must not outlive a refused command, so take them back out.
-            let _ = file.set_len(length_before).and_then(|()| file.sync_all());
-            *cached_head = None;
-            return Err(error);
-        }
+        let published_bytes = match self.publish_head(tenant, &head) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                // The entries must not outlive a refused command, so take them back out.
+                let _ = file.set_len(length_before).and_then(|()| file.sync_all());
+                *cached_head = None;
+                return Err(error);
+            }
+        };
         if let Err(error) = self.sync_dir(tenant) {
             // The head already commits the entries, so they stay; only their durability is unknown.
             *cached_head = None;
@@ -576,8 +773,12 @@ impl FsEventLog {
             )));
         }
         let committed_len = length_before + lines.len() as u64;
-        *cached_head = Some((head, committed_len));
-        Ok(events)
+        *cached_head = Some(CachedHead {
+            head,
+            committed_len,
+            head_bytes: Some(published_bytes),
+        });
+        Ok((events, committed_len))
     }
 }
 
@@ -784,7 +985,7 @@ mod tests {
         assert!(matches!(refused, Err(Error::Invalid { .. })), "{refused:?}");
         assert_eq!(log.read(&tenant()).unwrap().len(), 3);
         let right = log.lock_tenant(&tenant()).unwrap();
-        let appended = log
+        let (appended, _) = log
             .append_all_locked(&right, &actor, 9, None, None, vec![part_created("d")])
             .unwrap();
         assert_eq!(appended[0].body.seq, 4);
@@ -984,5 +1185,61 @@ mod tests {
             Err(Error::Invalid { .. })
         ));
         assert_eq!(fits_one_more.read(&tenant()).unwrap().len(), 4);
+    }
+
+    #[test]
+    fn warm_cache_detects_missing_or_corrupted_head_on_append() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = log_with_three(dir.path());
+        let actor = ActorId::parse("mario").unwrap();
+
+        // Deleting events.head while cached_head is warm must fail with DamagedLog, not overwrite it.
+        fs::remove_file(log.head_path(&tenant())).unwrap();
+        assert!(matches!(
+            log.append(&tenant(), &actor, 4, part_created("d")),
+            Err(Error::DamagedLog { .. })
+        ));
+    }
+
+    #[test]
+    fn incremental_tail_reads_only_new_events_and_falls_back_on_tamper() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = log_with_three(dir.path());
+        let reader = FsEventLog::new(dir.path());
+        let actor = ActorId::parse("mario").unwrap();
+
+        let (initial, offset, digest) = reader.read_committed_with_offset(&tenant()).unwrap();
+        assert_eq!(initial.len(), 3);
+        assert!(matches!(
+            reader
+                .read_tail_since(&tenant(), 3, &digest, offset)
+                .unwrap(),
+            TailRead::UpToDate
+        ));
+
+        writer
+            .append(&tenant(), &actor, 4, part_created("d"))
+            .unwrap();
+        writer
+            .append(&tenant(), &actor, 5, part_created("e"))
+            .unwrap();
+
+        match reader
+            .read_tail_since(&tenant(), 3, &digest, offset)
+            .unwrap()
+        {
+            TailRead::Delta {
+                events,
+                committed_len,
+                head_digest,
+            } => {
+                assert_eq!(events.len(), 2);
+                assert_eq!(events[0].body.seq, 4);
+                assert_eq!(events[1].body.seq, 5);
+                assert!(committed_len > offset);
+                assert_eq!(head_digest, events[1].digest);
+            }
+            _ => panic!("expected incremental TailRead::Delta"),
+        }
     }
 }
