@@ -878,7 +878,10 @@ fn job_section(
             choice(
                 id.as_str(),
                 format!("{} ({id})", part.name),
-                Some(format!("{} revisions", part.revisions.len())),
+                Some(match part.revisions.len() {
+                    1 => "1 revision".to_owned(),
+                    n => format!("{n} revisions"),
+                }),
             )
         })
         .collect();
@@ -1368,6 +1371,10 @@ fn fixtures_section(
     for (index, item) in draft.fixtures.iter().enumerate() {
         let mut reader = Reader::new(&item.values, "fixtures", Some(index), findings);
         let record = reader.choice("record", "Fixture record", &values);
+        let title = match &record {
+            Some(record) => format!("Fixture {}: {record}", index + 1),
+            None => format!("Fixture {}", index + 1),
+        };
         if let Some(record) = &record {
             if let Some(first) = seen.insert(record.clone(), index) {
                 reader.problem(
@@ -1404,7 +1411,7 @@ fn fixtures_section(
             "The stock may touch it",
         ));
         items.push(Item {
-            title: format!("Fixture {}", index + 1),
+            title,
             fields,
             facts: Vec::new(),
             rows: None,
