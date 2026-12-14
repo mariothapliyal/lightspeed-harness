@@ -17,6 +17,38 @@ enum JobEditorOutcome {
 enum ShopFormKind: Sendable, Equatable {
     case setup
     case forces
+
+    /// The sheet's declare button icon.
+    var systemImage: String {
+        switch self {
+        case .setup: "gearshape.2"
+        case .forces: "scalemass"
+        }
+    }
+
+    /// The busy words while the record is declared.
+    var declaringText: String {
+        switch self {
+        case .setup: "Declaring the machine setup…"
+        case .forces: "Declaring the material force data…"
+        }
+    }
+
+    /// The hub's answer for a draft file, or for an empty draft when none is given.
+    func ask(_ client: HarnessClient, _ file: URL?) throws -> Reply {
+        switch self {
+        case .setup: try client.jobSetupForm(file)
+        case .forces: try client.jobMaterialForm(file)
+        }
+    }
+
+    /// Declares exactly the record the hub's answer for the draft file names.
+    func declare(_ client: HarnessClient, _ file: URL) throws -> Reply {
+        switch self {
+        case .setup: try client.jobDeclareSetup(file)
+        case .forces: try client.jobDeclareMaterialForces(file)
+        }
+    }
 }
 
 /// One engine run or recheck going now, with the token that stops it.
@@ -218,24 +250,44 @@ extension WorkspaceStore {
     /// failure to ask comes back in the words of the client or the hub. Cancelling the task that
     /// asks stops the `lsh` call, so a check overtaken by a newer one does not keep running.
     func jobEditorAnswer(_ draft: JobEditorDraft?) async -> JobEditorOutcome {
+        await draftAnswer(client, draft) { try $0.jobDraft($1) }
+    }
+
+    /// Asks `call` for the hub's answer for a draft as `client`, with a cancel token of its own.
+    /// The draft is written, and the answer read, off the main thread: a draft with many holes is
+    /// large, and so is the hub's answer for it. Cancelling the task that asks stops the `lsh` call.
+    private func draftAnswer(_ client: HarnessClient?, _ draft: JobEditorDraft?,
+                             _ call: @escaping @Sendable (HarnessClient, URL?) throws -> Reply) async -> JobEditorOutcome {
         guard let client else {
             return .failed(.missingHarness)
         }
         let token = ProcessCancelToken()
         let own = client.withOwnCancelToken(token)
-        // The draft is written, and the answer read, off the main thread: a draft with many holes is
-        // large, and so is the hub's answer for it.
         return await withTaskCancellationHandler {
             await Task.detached {
                 Self.outcome(Result { () throws -> Reply in
                     let file = try draft.map { try Self.writeDraftFile($0.json) }
                     defer { if let file { try? FileManager.default.removeItem(at: file) } }
-                    return try own.jobDraft(file)
+                    return try call(own, file)
                 })
             }.value
         } onCancel: {
             token.cancel()
         }
+    }
+
+    /// Writes the draft for one `lsh` call off the main thread and runs `body` with the file, which
+    /// is removed after. A draft that cannot be written leaves its reason in `commandFailure`.
+    private func withWrittenDraft(_ draft: JobEditorDraft, _ body: (URL) async -> Bool) async -> Bool {
+        let written = await Task.detached { Result { try Self.writeDraftFile(draft.json) } }.value
+        guard case .success(let file) = written else {
+            if case .failure(let error) = written {
+                noteFailure(Banner(kind: .failure, title: error.localizedDescription))
+            }
+            return false
+        }
+        defer { try? FileManager.default.removeItem(at: file) }
+        return await body(file)
     }
 
     /// A draft filled from a stored job version, for its next version, with the hub's answer for it.
@@ -254,19 +306,13 @@ extension WorkspaceStore {
             noteFailure(.missingHarness)
             return false
         }
-        let written = await Task.detached { Result { try Self.writeDraftFile(draft.json) } }.value
-        guard case .success(let file) = written else {
-            if case .failure(let error) = written {
-                noteFailure(Banner(kind: .failure, title: error.localizedDescription))
-            }
-            return false
+        return await withWrittenDraft(draft) { file in
+            let reply: Reply? = await perform("jobs", "Recording the job…") { try $0.jobDraftRecord(file) }
+            guard let reply else { return false }
+            if let job = reply.metadata["job"]?.string { route = .job(job) }
+            banner = Banner(reply: reply)
+            return true
         }
-        defer { try? FileManager.default.removeItem(at: file) }
-        let reply: Reply? = await perform("jobs", "Recording the job…") { try $0.jobDraftRecord(file) }
-        guard let reply else { return false }
-        if let job = reply.metadata["job"]?.string { route = .job(job) }
-        banner = Banner(reply: reply)
-        return true
     }
 
     /// Writes a draft file for one `lsh job draft` call, compact, off the main thread: a draft with
@@ -292,25 +338,7 @@ extension WorkspaceStore {
     /// asked as the shop. Read off the main thread with no banner: the sheet shows the answer itself.
     /// Cancelling the task that asks stops the `lsh` call.
     func shopFormAnswer(_ kind: ShopFormKind, _ draft: JobEditorDraft?) async -> JobEditorOutcome {
-        guard let shopClient else {
-            return .failed(.missingHarness)
-        }
-        let token = ProcessCancelToken()
-        let own = shopClient.withOwnCancelToken(token)
-        return await withTaskCancellationHandler {
-            await Task.detached {
-                Self.outcome(Result { () throws -> Reply in
-                    let file = try draft.map { try Self.writeDraftFile($0.json) }
-                    defer { if let file { try? FileManager.default.removeItem(at: file) } }
-                    switch kind {
-                    case .setup: return try own.jobSetupForm(file)
-                    case .forces: return try own.jobMaterialForm(file)
-                    }
-                })
-            }.value
-        } onCancel: {
-            token.cancel()
-        }
+        await draftAnswer(shopClient, draft) { try kind.ask($0, $1) }
     }
 
     /// A setup draft filled from a declared setup, with the hub's answer for it.
@@ -329,19 +357,8 @@ extension WorkspaceStore {
             noteFailure(.missingHarness)
             return false
         }
-        let written = await Task.detached { Result { try Self.writeDraftFile(draft.json) } }.value
-        guard case .success(let file) = written else {
-            if case .failure(let error) = written {
-                noteFailure(Banner(kind: .failure, title: error.localizedDescription))
-            }
-            return false
-        }
-        defer { try? FileManager.default.removeItem(at: file) }
-        switch kind {
-        case .setup:
-            return await jobRecord("Declaring the machine setup…", as: shopClient) { try $0.jobDeclareSetup(file) }
-        case .forces:
-            return await jobRecord("Declaring the material force data…", as: shopClient) { try $0.jobDeclareMaterialForces(file) }
+        return await withWrittenDraft(draft) { file in
+            await jobRecord(kind.declaringText, as: shopClient) { try kind.declare($0, file) }
         }
     }
 
