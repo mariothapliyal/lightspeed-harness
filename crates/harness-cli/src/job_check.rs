@@ -33,7 +33,17 @@ const OPERATION_FIELDS: [&str; 20] = [
     "flat-bottom",
 ];
 
+/// Phrases that name a field in words where a field name would otherwise
+/// be found first: "rapid hole retract" is about the retract, not the holes.
+const OPERATION_PHRASES: [(&str, &str); 1] = [("hole retract", "retract")];
+
 fn operation_field(reason: &str) -> Option<String> {
+    if let Some((_, field)) = OPERATION_PHRASES
+        .iter()
+        .find(|(phrase, _)| reason.contains(phrase))
+    {
+        return Some((*field).to_owned());
+    }
     let found = OPERATION_FIELDS
         .iter()
         .filter_map(|field| reason.find(field).map(|at| (at, *field)))
@@ -135,6 +145,17 @@ mod tests {
         assert_eq!(
             operation_field("facing requires a flat-bottom cutter").as_deref(),
             Some("tool_record_id")
+        );
+        assert_eq!(
+            operation_field(
+                "rapid hole retract requires a constant-radius cutter with [0, 0] radial tolerance; declare feed retract instead"
+            )
+            .as_deref(),
+            Some("retract")
+        );
+        assert_eq!(
+            operation_field("holes must lie inside the stock").as_deref(),
+            Some("holes")
         );
         assert_eq!(operation_field("something else"), None);
     }

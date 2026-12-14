@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 
 use clap::Subcommand;
-use harness_core::job::editor::Draft;
+use harness_core::job::editor::{Draft, MAX_DRAFT_BYTES};
 use harness_core::job::{JobCommand, MAX_JOB_FILE_BYTES};
 use harness_core::{Command, Digest, Error, FixtureId, JobId, StockId};
 
@@ -173,7 +173,7 @@ pub(super) fn request(action: Action) -> Result<Request, Error> {
                     draft: serde_json::from_slice(&read_bounded(
                         "draft file",
                         &file,
-                        MAX_JOB_FILE_BYTES as u64,
+                        MAX_DRAFT_BYTES as u64,
                     )?)
                     .map_err(|error| Error::invalid("draft file", error.to_string()))?,
                 },
